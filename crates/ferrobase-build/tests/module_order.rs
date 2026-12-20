@@ -351,7 +351,7 @@ fn a_slow_load_off_the_runtime_thread_does_not_release_the_waits() {
         let order = force_module_order(&["app/index.tsx", "app/about.tsx"]);
         let hold = order.hold("app/index.tsx");
         let parks = order.parks();
-        let releaser = std::thread::spawn(move || {
+        let releaser = ferrobase_spawn::spawn_thread(move || {
             parks.wait();
             hold.release();
         });
@@ -413,7 +413,7 @@ async fn a_forced_order_on_a_runtime_without_the_park_hook_fails_the_build() {
 fn a_forced_order_with_another_task_alive_fails_the_build() {
     run(async {
         let dir = small_app(&[("app/index.tsx", PAGE)]);
-        let other = tokio::spawn(std::future::pending::<()>());
+        let other = ferrobase_spawn::spawn(std::future::pending::<()>());
         let order = force_module_order(&["app/index.tsx"]);
         let error = try_build_web(&dir.path().join("app")).await.unwrap_err();
         assert!(error.to_string().contains("no task alive"), "{error}");

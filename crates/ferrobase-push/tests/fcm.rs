@@ -115,7 +115,7 @@ async fn f3_one_grant_for_many_sends() {
     let tasks: Vec<_> = (0..8)
         .map(|n| {
             let fcm = Arc::clone(&rig.fcm);
-            tokio::spawn(async move { fcm.send(&format!("tok-{n}"), &message()).await })
+            ferrobase_spawn::spawn(async move { fcm.send(&format!("tok-{n}"), &message()).await })
         })
         .collect();
     tokio::time::timeout(HANG_GUARD, rig.server.held_reach(8)).await.expect("the 8 sends are held");
@@ -268,7 +268,7 @@ async fn f9_a_stalled_send_is_a_timeout() {
     rig.server.hold();
     let task = {
         let fcm = Arc::clone(&rig.fcm);
-        tokio::spawn(async move { fcm.send("tok-1", &message()).await })
+        ferrobase_spawn::spawn(async move { fcm.send("tok-1", &message()).await })
     };
     tokio::time::timeout(HANG_GUARD, rig.server.held_reach(1)).await.expect("the request is held");
     rig.clock.advance(Duration::from_secs(10));
@@ -341,7 +341,7 @@ async fn f14_a_grant_cut_by_the_deadline_is_remembered() {
     rig.server.hold_grants();
     let first = {
         let fcm = Arc::clone(&rig.fcm);
-        tokio::spawn(async move { fcm.send("tok-0", &message()).await })
+        ferrobase_spawn::spawn(async move { fcm.send("tok-0", &message()).await })
     };
     tokio::time::timeout(HANG_GUARD, rig.server.held_grants_reach(1)).await.expect("the grant is held");
     rig.clock.advance(Duration::from_secs(10));

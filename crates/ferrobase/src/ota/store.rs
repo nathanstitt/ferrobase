@@ -2164,9 +2164,9 @@ mod tests {
         *LOCK_WAIT.lock().unwrap() = Some((store.root().to_path_buf(), event_tx.clone()));
         let writer_data = data.clone();
         std::thread::scope(|scope| {
-            let reader = scope.spawn(|| Store::open(&data).read_index());
+            let reader = ferrobase_log::spawn_scoped(scope, || Store::open(&data).read_index());
             read_rx.recv().expect("the reader read index.json");
-            let writer = scope.spawn(move || {
+            let writer = ferrobase_log::spawn_scoped(scope, move || {
                 let writer_store = Store::open(&writer_data);
                 let result = writer_store
                     .import(&next_dir, PlainJs::Refuse)

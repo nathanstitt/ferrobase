@@ -116,7 +116,7 @@ async fn hashes_use_the_memory_of_their_slots() {
     let tasks: Vec<_> = (0..20)
         .map(|n| {
             let hasher = hasher.clone();
-            tokio::spawn(async move { hasher.hash(&format!("a password of task {n}")).await })
+            ferrobase_spawn::spawn(async move { hasher.hash(&format!("a password of task {n}")).await })
         })
         .collect();
     let mut texts = Vec::new();
@@ -192,7 +192,7 @@ async fn hash_queue_bound() {
     for n in 0..40 {
         let hasher = hasher.clone();
         let done_tx = done_tx.clone();
-        tokio::spawn(async move {
+        ferrobase_spawn::spawn(async move {
             let _ = done_tx.send(hasher.hash(&format!("password number {n:02}")).await);
         });
     }
@@ -349,7 +349,7 @@ async fn a_cancelled_call_keeps_its_slot_until_the_hash_ends() {
     let hasher = Arc::new(Hasher::new(&settings_with(&[("auth.hashConcurrency", "1")])).expect("a hasher").with_gate(hook));
     let call = {
         let hasher = hasher.clone();
-        tokio::spawn(async move { hasher.verify("a password of a caller who goes", None).await })
+        ferrobase_spawn::spawn(async move { hasher.verify("a password of a caller who goes", None).await })
     };
     started.recv().await.expect("the hash starts");
     call.abort();

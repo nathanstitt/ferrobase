@@ -272,8 +272,7 @@ fn the_runtime_of_an_old_lease_is_dropped_on_a_helper_thread() {
     let (go, wait) = channel::<()>();
     let (held, leased) = channel::<()>();
     let lease = pool.lease().unwrap();
-    let writer = std::thread::Builder::new()
-        .name("the-writer".to_string())
+    let writer = ferrobase_log::thread("the-writer")
         .spawn(move || {
             held.send(()).unwrap();
             wait.recv().unwrap();

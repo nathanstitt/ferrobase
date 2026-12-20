@@ -415,10 +415,10 @@ async fn cancel_during_compile_kills_the_compiler_and_keeps_the_last_output() {
     let cancel = Cancel::new();
     let options = NativeOptions { cancel: cancel.clone(), ..options(Bytecode::Hermes(hanging)) };
     let (app_dir, out_dir) = (app.clone(), out.clone());
-    let task = tokio::spawn(async move { build_native(&app_dir, &out_dir, &options).await });
+    let task = ferrobase_spawn::spawn(async move { build_native(&app_dir, &out_dir, &options).await });
 
     // Opening the pipe for reading waits until the compiler opens it for writing.
-    let pid = tokio::task::spawn_blocking(move || std::fs::read_to_string(started).unwrap()).await.unwrap();
+    let pid = ferrobase_spawn::spawn_blocking(move || std::fs::read_to_string(started).unwrap()).await.unwrap();
     let pid = pid.trim().to_string();
     assert!(process_exists(&pid), "the compiler {pid} is not running");
     assert!(cancel.cancel());

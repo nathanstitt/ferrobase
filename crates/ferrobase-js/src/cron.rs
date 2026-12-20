@@ -102,9 +102,11 @@ impl Cron {
             span: tracing::Span::current(),
         });
         inner.sync()?;
-        let task = handle
-            .spawn(run_loop(inner.clone(), swaps).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()))
-            .abort_handle();
+        let task = ferrobase_log::spawn_on(
+            &handle,
+            run_loop(inner.clone(), swaps).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()),
+        )
+        .abort_handle();
         Ok(Arc::new(Cron { inner, task }))
     }
 

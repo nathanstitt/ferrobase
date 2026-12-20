@@ -180,7 +180,7 @@ async fn decide_rust(
     // begun one rolls back at its commit step.
     let _abandon = AbandonOnDrop(record.clone());
     let rule_call = RustRuleCall::new(call, key);
-    let mut task = Aborting(tokio::spawn(async move { tokio::time::timeout(limit, handler(rule_call)).await }));
+    let mut task = Aborting(ferrobase_log::spawn(async move { tokio::time::timeout(limit, handler(rule_call)).await }));
     let ended = (&mut task.0).await;
     // The rule is over: no write of its `db` commits after this point.
     record.end().await;

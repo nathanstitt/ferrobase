@@ -255,7 +255,7 @@ async fn s5_hold_and_release() {
         .map(|device| {
             let (client, url, access) =
                 (client.clone(), server.send_url().join("/v1/projects/test-project/messages:send").expect("a URL"), access.clone());
-            tokio::spawn(async move {
+            ferrobase_spawn::spawn(async move {
                 client.post(url).bearer_auth(access).json(&json!({"message": {"token": device}})).send().await.map(|answer| answer.status())
             })
         })
@@ -271,11 +271,11 @@ async fn s5_hold_and_release() {
     let token = es256(P256, KEY, TEAM);
     apns.hold();
     let h2 = h2_client(&chain);
-    let first = tokio::spawn({
+    let first = ferrobase_spawn::spawn({
         let (h2, apns_url, token) = (h2.clone(), apns.url(), token.clone());
         async move { h2.post(apns_url.join("/3/device/aa").expect("a URL")).bearer_auth(token).send().await.map(|answer| answer.status()) }
     });
-    let second = tokio::spawn({
+    let second = ferrobase_spawn::spawn({
         let (h2, apns_url, token) = (h2.clone(), apns.url(), token.clone());
         async move { h2.post(apns_url.join("/3/device/bb").expect("a URL")).bearer_auth(token).send().await.map(|answer| answer.status()) }
     });

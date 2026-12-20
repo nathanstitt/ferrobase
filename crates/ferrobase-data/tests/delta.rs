@@ -515,7 +515,7 @@ fn the_rows_the_deletes_and_the_seq_of_a_delta_come_from_one_read_transaction_wh
     let key = |k: u64| test_id(&format!("n{k:05}"));
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
+        let writer = ferrobase_spawn::spawn_scoped(scope, || {
             let mut k = 0;
             while !stop.load(Ordering::Relaxed) && k < 3_000 {
                 k += 1;

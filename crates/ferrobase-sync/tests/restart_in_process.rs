@@ -110,7 +110,7 @@ async fn a_socket_that_upgrades_during_close_all_is_closed_too() {
     // Each connection task waits at its end until the guard goes, so `close_all` stays in its wait for the tasks.
     let ends = server.hub.hold_task_ends().await;
     let hub = server.hub.clone();
-    let closing = tokio::spawn(async move { hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await });
+    let closing = ferrobase_spawn::spawn(async move { hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await });
     // The connection gave its places back before its close frame: `close_all` has begun.
     server.hub.until("the socket closed", |hub| hub.open_sockets() == 0).await;
     let late = Client::try_connect_raw(server.port, None).await;

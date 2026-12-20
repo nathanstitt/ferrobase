@@ -173,7 +173,7 @@ impl PushService {
     /// The devices that `target` names, at most one more than a call may reach.
     async fn devices(&self, target: AppPushTarget) -> Result<Vec<PushDeviceRow>, AppPushRefusal> {
         let auth = self.auth.upgrade().ok_or_else(stopping)?;
-        let found = tokio::task::spawn_blocking(move || match &target {
+        let found = ferrobase_log::spawn_blocking(move || match &target {
             AppPushTarget::Users(ids) => auth.push_targets(PushTargets::Users(ids), MAX_DEVICES_PER_CALL + 1),
             AppPushTarget::Devices(ids) => auth.push_targets(PushTargets::Devices(ids), MAX_DEVICES_PER_CALL + 1),
         })
@@ -206,7 +206,7 @@ impl PushService {
             return 0;
         }
         let Some(auth) = self.auth.upgrade() else { return 0 };
-        match tokio::task::spawn_blocking(move || auth.push_disable(started, &disables)).await {
+        match ferrobase_log::spawn_blocking(move || auth.push_disable(started, &disables)).await {
             Ok(Ok(count)) => u32::try_from(count).unwrap_or(u32::MAX),
             _ => {
                 tracing::warn!(event = "push_disable_failed", "the devices that a push service called invalid could not be disabled");

@@ -55,7 +55,7 @@ impl Server {
                 async move { clients.upgrade(&lists, headers, peer.ip(), upgrade).await }
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
+        ferrobase_log::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
         Server { port, clients, events }
     }
 
@@ -316,9 +316,11 @@ async fn send_bad_log_frames(count: usize) {
 #[tokio::test]
 async fn a_warning_that_another_thread_hit_first_is_in_the_capture() {
     let capture = Capture::start();
-    std::thread::spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(send_bad_log_frames(1)))
-        .join()
-        .unwrap();
+    ferrobase_log::spawn_thread(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(send_bad_log_frames(1));
+    })
+    .join()
+    .unwrap();
     send_bad_log_frames(1).await;
     let log = capture.text();
     assert_eq!(log.lines().filter(|line| line.contains("does not parse")).count(), 1, "{log}");

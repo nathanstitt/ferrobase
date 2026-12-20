@@ -138,11 +138,11 @@ async fn open() -> App {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let router = instance.router();
-    let serving = tokio::spawn(async move {
+    let serving = ferrobase_log::spawn(async move {
         let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
     });
     let at = data.path().to_path_buf();
-    let token = tokio::task::spawn_blocking(move || token_for(&at, USER)).await.unwrap();
+    let token = ferrobase_log::spawn_blocking(move || token_for(&at, USER)).await.unwrap();
     App { instance, port, data, _dirs: [app, supervisor, prebuilt], serving, token }
 }
 
@@ -289,7 +289,7 @@ async fn enter_waits_for_the_batch_in_progress() {
     let request = json_request("POST", "/api/notes/ro/note", Some(&note_body("held")));
     let mut request = request;
     request.extensions_mut().insert(ConnectInfo(SocketAddr::from(PEER)));
-    let writing = tokio::spawn(app.instance.router().oneshot(request));
+    let writing = ferrobase_log::spawn(app.instance.router().oneshot(request));
     tokio::time::timeout(HANG_GUARD, held).await.expect("the writer holds the batch").unwrap();
 
     let mut entering = Box::pin(app.instance.enter_read_only());
@@ -321,7 +321,7 @@ async fn jobs_do_not_start() {
     let (held, release) = app.instance.hold_next_write_for_tests("enqueue");
     let mut request = json_request("POST", "/api/notes/ro/job", Some(&note_body("job-row")));
     request.extensions_mut().insert(ConnectInfo(SocketAddr::from(PEER)));
-    let enqueuing = tokio::spawn(app.instance.router().oneshot(request));
+    let enqueuing = ferrobase_log::spawn(app.instance.router().oneshot(request));
     tokio::time::timeout(HANG_GUARD, held).await.expect("the writer holds the enqueue").unwrap();
     let mut entering = Box::pin(app.instance.enter_read_only());
     assert!(poll_once(&mut entering.as_mut()).await.is_pending(), "the enter waits for the enqueue");

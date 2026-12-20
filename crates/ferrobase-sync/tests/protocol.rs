@@ -292,7 +292,7 @@ async fn a_snapshot_and_later_changes_do_not_overlap() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    let writer = tokio::spawn(async move {
+    let writer = ferrobase_spawn::spawn(async move {
         for n in 0..50 {
             let id = test_id(&format!("n{n:02}"));
             let result = alice.write(&format!("w{n}"), insert(&id, "x", &test_id("alice"), false)).await;
@@ -340,7 +340,7 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
     assert_eq!(alice.next().await["t"], "commit");
     for round in 0..10 {
         let title = format!("r{round}");
-        let writes = tokio::spawn({
+        let writes = ferrobase_spawn::spawn({
             let title = title.clone();
             async move {
                 let mut last = 0;

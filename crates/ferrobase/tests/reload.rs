@@ -38,7 +38,7 @@ fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Receiver<Value>, St
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = BufReader::new(child.stderr.take().unwrap());
     let (sent, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in stderr.lines() {
             let Ok(line) = line else { break };
             if let Ok(value) = serde_json::from_str::<Value>(&line)
@@ -298,7 +298,7 @@ async fn a_reload_reads_the_help_values_again() {
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     let token = {
         let data = data.path().to_owned();
-        tokio::task::spawn_blocking(move || common::token_for(&data, "alice")).await.unwrap()
+        ferrobase_log::spawn_blocking(move || common::token_for(&data, "alice")).await.unwrap()
     };
     let before = help_values(&server, &token);
     assert_eq!(before["conditions"]["pkg.tips.hide"], Value::Null, "{before}");
@@ -394,7 +394,7 @@ fn a_sighup_before_the_arguments_are_read_is_kept_and_reloads_after_ready() {
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
     child.stdin.take().unwrap().write_all(b"go\n").unwrap();
     let (sent, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in stderr.lines() {
             let Ok(line) = line else { break };
             if let Ok(value) = serde_json::from_str::<Value>(&line)

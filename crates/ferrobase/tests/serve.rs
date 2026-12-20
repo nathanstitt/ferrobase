@@ -1551,7 +1551,7 @@ async fn serve_reads_the_layers_one_time_and_auth_takes_them() {
     let (sent, ready) = tokio::sync::oneshot::channel::<()>();
     let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
     let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());
-    let server = tokio::spawn(async move {
+    let server = ferrobase_log::spawn(async move {
         let serve = ferrobase::Serve {
             app_dir: &app_dir,
             data: &data_dir,
@@ -1817,7 +1817,7 @@ impl ServerLog {
     /// Waits for the first line that holds `needle` (from the lines not yet waited for).
     async fn wait_for(&self, needle: &str) -> String {
         let (needle, wanted, lines) = (needle.to_string(), self.wanted.clone(), self.lines.clone());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             let wanted = wanted.lock().unwrap();
             loop {
                 match wanted.recv_timeout(ferrobase_sync::test_support::HANG_GUARD) {
@@ -1879,7 +1879,7 @@ fn start_logged(app: &Path, data: &Path, more: &[&str]) -> (Server, ServerLog) {
     let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (sent, wanted) = std::sync::mpsc::channel();
     let kept = lines.clone();
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_log::spawn_thread(move || {
         for line in stderr.lines() {
             let Ok(line) = line else { break };
             kept.lock().unwrap().push(line.clone());

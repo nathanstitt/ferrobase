@@ -68,7 +68,7 @@ async fn start(State(slot): State<Arc<Slot>>, Json(body): Json<StartBody>) -> Re
     // The earlier task stops before the state is new, so it writes no more into it.
     drop(task.take());
     slot.seen.send_replace(Seen::default());
-    *task = Some(AbortOnDrop(tokio::spawn(run(follow, slot.seen.clone()).instrument(slot.cx.span()))));
+    *task = Some(AbortOnDrop(ferrobase_spawn::spawn(run(follow, slot.seen.clone()).instrument(slot.cx.span()))));
     Json(json!({ "after": after })).into_response()
 }
 

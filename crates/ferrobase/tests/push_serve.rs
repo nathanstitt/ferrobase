@@ -27,11 +27,11 @@ async fn the_routes_are_in_serve() {
     let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let server = {
         let data = data.path().to_owned();
-        tokio::task::spawn_blocking(move || start_app(Path::new(EXAMPLE), &data)).await.unwrap()
+        ferrobase_log::spawn_blocking(move || start_app(Path::new(EXAMPLE), &data)).await.unwrap()
     };
     let token = {
         let data = data.path().to_owned();
-        tokio::task::spawn_blocking(move || token_for(&data, "push-a")).await.unwrap()
+        ferrobase_log::spawn_blocking(move || token_for(&data, "push-a")).await.unwrap()
     };
     let client = ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap();
     let url = |path: &str| format!("{}{path}", server.url);
@@ -60,7 +60,7 @@ async fn the_routes_are_in_serve() {
 fn start_with_stderr(command: &mut Command) -> (Server, std::thread::JoinHandle<String>) {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_log::spawn_thread(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text
@@ -102,11 +102,11 @@ async fn a_route_of_the_app_sends_a_push_to_the_capture_file() {
     let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let (server, stderr) = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
-        tokio::task::spawn_blocking(move || start_with_stderr(&mut serve_command(&app, &data))).await.unwrap()
+        ferrobase_log::spawn_blocking(move || start_with_stderr(&mut serve_command(&app, &data))).await.unwrap()
     };
     let token = {
         let data = data.path().to_owned();
-        tokio::task::spawn_blocking(move || token_for(&data, "push-v1")).await.unwrap()
+        ferrobase_log::spawn_blocking(move || token_for(&data, "push-v1")).await.unwrap()
     };
     let client = ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap();
     let url = |path: &str| format!("{}{path}", server.url);

@@ -464,7 +464,7 @@ async fn recovery_answers_equal_at_the_route() {
     let (user, _secret) = enrolled(&auth).await;
     let codes = recovery::make_set(auth.auth(), &UserId::from(user.id.clone())).await.expect("a set");
     let (database, id) = (auth.database().clone(), user.id.clone());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute("DELETE FROM _recovery_codes WHERE user = ?1 AND idx = 5", [id])?;
             Ok::<(), WriteError>(())
@@ -958,10 +958,10 @@ async fn pending_enrol_tries_hold_for_requests_at_once() {
     let requests: Vec<_> = (0..HELD)
         .map(|_| {
             let (http, body) = (auth.http(), json!({"pending": pending, "code": wrong}));
-            tokio::spawn(async move { http.post("/api/auth/mfa/enrol/confirm", &body).await })
+            ferrobase_spawn::spawn(async move { http.post("/api/auth/mfa/enrol/confirm", &body).await })
         })
         .collect();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         for n in 0..HELD {
             reached.recv().unwrap_or_else(|_| panic!("request {n} did not reach its write"));
         }
@@ -1009,9 +1009,9 @@ async fn a_right_code_that_lost_its_step_shows_nothing() {
         let (reached, release) = auth.auth().hold_enrol_finish();
         let right = {
             let (client, body) = (client.clone(), body(code_now(&auth, &secret)));
-            tokio::spawn(async move { client.post("/api/auth/mfa/enrol/confirm", &body).await })
+            ferrobase_spawn::spawn(async move { client.post("/api/auth/mfa/enrol/confirm", &body).await })
         };
-        tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the right code was matched");
+        ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the right code was matched");
         for n in 1..=5 {
             let wrong = client.post("/api/auth/mfa/enrol/confirm", &body(wrong_code(&auth, &secret))).await;
             assert_eq!(refused(&wrong), (401, "invalid_code".to_string()), "{path}: wrong code {n}");

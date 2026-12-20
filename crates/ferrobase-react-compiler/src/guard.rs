@@ -119,7 +119,7 @@ mod tests {
             // After the guard installs its hook, a panic outside the guard prints the default message.
             Ok("outside") => {
                 let _ = guard(|| -> u32 { panic!("inside the guard") });
-                let outside = std::thread::spawn(|| panic!("outside the guard")).join();
+                let outside = ferrobase_spawn::spawn_thread(|| panic!("outside the guard")).join();
                 assert!(outside.is_err());
             }
             // The limit: a hook set after the first guard replaces the guard's hook. A panic in the guard is

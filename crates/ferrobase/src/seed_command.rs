@@ -229,13 +229,13 @@ fn pending_migrations(file: &Path, migrations: &[PackageMigrations]) -> anyhow::
 /// settings of the directory.
 async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
     let owned = file.to_path_buf();
-    let marked = tokio::task::spawn_blocking(move || has_dev_mark(&owned)).await.context("the check of the dev mark did not end")??;
+    let marked = ferrobase_log::spawn_blocking(move || has_dev_mark(&owned)).await.context("the check of the dev mark did not end")??;
     if !marked && !args.production_seed {
         bail!("production_seed_needed: this database was not made by `ferrobase dev` or a seed run: give --production-seed to seed it");
     }
     let Prepared { inputs, auth, env_values, secret_keys, restart_keys, settings, plan } = prepare(args).await?;
     let (owned, migrations) = (file.to_path_buf(), inputs.migrations.clone());
-    let pending = tokio::task::spawn_blocking(move || pending_migrations(&owned, &migrations))
+    let pending = ferrobase_log::spawn_blocking(move || pending_migrations(&owned, &migrations))
         .await
         .context("the check of the migrations did not end")??;
     if !pending.is_empty() {

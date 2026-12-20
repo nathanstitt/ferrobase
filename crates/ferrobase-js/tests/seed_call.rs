@@ -428,7 +428,7 @@ impl Seeded {
     fn start(&self) -> std::sync::mpsc::Receiver<Result<(), CallError>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, package) = (self.pool.clone(), name("demo"));
-        self.runtime.spawn(async move {
+        ferrobase_log::spawn_on(self.runtime.handle(), async move {
             let result = pool.run_seed(&package, run_info(), Duration::from_secs(3600)).await;
             // A test that failed first has dropped the receiver.
             let _ = sender.send(result);
@@ -474,7 +474,7 @@ impl Seeded {
     fn start_job(&self, job: &str) -> std::sync::mpsc::Receiver<Result<String, CallError>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, package, job) = (self.pool.clone(), name("demo"), job.to_string());
-        self.runtime.spawn(async move {
+        ferrobase_log::spawn_on(self.runtime.handle(), async move {
             let result = pool.run_package_for_tests(&package, &job, "null").await;
             // A test that failed first has dropped the receiver.
             let _ = sender.send(result);

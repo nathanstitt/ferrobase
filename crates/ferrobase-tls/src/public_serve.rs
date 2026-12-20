@@ -177,7 +177,7 @@ where
 {
     loop {
         let (io, peer) = listener.accept().await;
-        tokio::spawn(serve_connection(io, peer, router.clone(), limits));
+        ferrobase_spawn::spawn(serve_connection(io, peer, router.clone(), limits));
     }
 }
 
@@ -203,7 +203,7 @@ mod tests {
             .route("/", get(|| async { "ok" }))
             .route("/big", get(|| async { vec![b'a'; BIG] }))
             .route("/len", post(|body: Bytes| async move { body.len().to_string() }));
-        tokio::spawn(serve_connection(server, "192.0.2.9:40000".parse().unwrap(), router, Limits { head, progress }));
+        ferrobase_spawn::spawn(serve_connection(server, "192.0.2.9:40000".parse().unwrap(), router, Limits { head, progress }));
         client
     }
 

@@ -447,7 +447,7 @@ impl Inner {
             return Ok(Arc::clone(credentials));
         }
         let secret = Arc::clone(&self.secret);
-        let read = tokio::task::spawn_blocking(move || secret.secret()).await;
+        let read = ferrobase_spawn::spawn_blocking(move || secret.secret()).await;
         let valid = match read {
             Ok(Ok(Some(secret))) if secret_is_valid(&secret) => Some(secret),
             _ => None,
@@ -856,7 +856,7 @@ impl Inner {
         let expected = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
         if status == expected {
             let (sender, receiver) = mpsc::channel(DOWNLOAD_CHUNKS);
-            tokio::spawn(pump(response, sender, Arc::clone(&self.clock), self.limits.idle));
+            ferrobase_spawn::spawn(pump(response, sender, Arc::clone(&self.clock), self.limits.idle));
             return Ok(BlobStream::from_chunks(receiver, Some(permit)));
         }
         if range.is_some() && status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -892,7 +892,7 @@ impl Drop for AbortOnDrop {
             let inner = Arc::clone(&self.inner);
             let key = std::mem::take(&mut self.key);
             let id = std::mem::take(&mut self.id);
-            runtime.spawn(async move { inner.abort_logged(&key, &id).await });
+            ferrobase_spawn::spawn_on(&runtime, async move { inner.abort_logged(&key, &id).await });
         }
     }
 }

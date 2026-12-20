@@ -739,7 +739,7 @@ fn an_inactive_package_mounts_and_its_api_answers_503() {
     ]);
     let mut server = start_command(command.stderr(Stdio::piped()));
     let mut stderr = server.child.stderr.take().unwrap();
-    let log = std::thread::spawn(move || {
+    let log = ferrobase_log::spawn_thread(move || {
         let mut text = String::new();
         stderr.read_to_string(&mut text).unwrap();
         text

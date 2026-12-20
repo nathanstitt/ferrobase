@@ -152,7 +152,7 @@ impl Drop for Generation {
     fn drop(&mut self) {
         if Arc::strong_count(&self.pool) == 1 && !self.pool.is_retired() {
             let pool = self.pool.clone();
-            drop(self.handle.spawn_blocking(move || pool.retire()));
+            drop(ferrobase_log::spawn_blocking_on(&self.handle, move || pool.retire()));
         }
     }
 }

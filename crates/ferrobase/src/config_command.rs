@@ -192,7 +192,7 @@ async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow
     }
     let data = common.data.clone();
     // A read that makes no file: `config show` and `secret list` write nothing (spec ruling 38).
-    let operator = tokio::task::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
+    let operator = ferrobase_log::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
     for row in operator.iter().filter(|row| !added.contains(&row.name)) {
         let manifest: ferrobase_packages::manifest::CompiledManifest =
             anyhow::Context::with_context(serde_json::from_str(&row.manifest), || {

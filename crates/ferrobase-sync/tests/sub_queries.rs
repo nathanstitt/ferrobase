@@ -44,7 +44,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 /// Writes the inserts `from..to` as one commit each, on a blocking thread, and returns the last seq.
 async fn write_range(server: &TestServer, from: usize, to: usize) -> u64 {
     let database = server.database.clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         let mut last = 0;
         for index in from..to {
             let ops: Vec<ferrobase_sync::protocol::WriteOp> = serde_json::from_value(insert(index)).unwrap();

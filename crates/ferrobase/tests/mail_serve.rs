@@ -41,7 +41,7 @@ fn sink_options(user: &str, password: &str) -> SinkOptions {
 fn start_with_stderr(command: &mut Command) -> (Server, std::thread::JoinHandle<String>) {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_log::spawn_thread(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text
@@ -225,7 +225,7 @@ fn mail(to: &str) -> Mail {
 async fn send_on_a_thread(mailer: &Arc<dyn Mailer>, mail: Mail) -> Result<(), String> {
     let (answer, receive) = tokio::sync::oneshot::channel();
     let mailer = mailer.clone();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let _ = answer.send(mailer.send(mail).map_err(|error| error.0));
     });
     guarded("the send", receive).await.expect("the thread answers")

@@ -882,7 +882,7 @@ mod write_tests {
     /// Runs `sql` (when it is not empty) and the delete of the row `delete` of `app_passwords` in one system write.
     async fn run_sql(auth: &TestAuth, sql: &'static str, delete: Option<String>) {
         let database = auth.database().clone();
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             let ops = delete
                 .map(|id| vec![Op::Delete { collection: CollectionName::parse("app_passwords").expect("the name"), id: id.into() }])
                 .unwrap_or_default();

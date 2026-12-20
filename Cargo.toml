@@ -118,6 +118,8 @@ bytes = "1"
 # The seeded random streams of a seed run (plan 4d, ruling 3): ChaCha20, with no default features (no `getrandom`).
 rand_chacha = { version = "0.9", default-features = false }
 http-body-util = "0.1"
+# The trait `Body`: an answer body of a supervised instance that hyper polls in the `org` span (plan 9-1, ruling 16).
+http-body = "1"
 # `zeroize`: a hash state, also the two states of an HMAC key in ferrobase-auth, is erased on drop.
 sha2 = { version = "0.11", features = ["zeroize"] }
 # Password hashing of the auth crate: Argon2id (part 1c, spec section 13).

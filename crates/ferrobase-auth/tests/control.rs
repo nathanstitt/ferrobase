@@ -71,7 +71,7 @@ async fn control_socket_file() {
     // `serve` polls its stop signal first after the bind: the test waits for that poll.
     let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
     let home = TestHome::new();
-    let server = tokio::spawn({
+    let server = ferrobase_spawn::spawn({
         let (auth, data, dirs) = (auth.auth().clone(), dir.path().to_path_buf(), home.short_dirs());
         async move {
             control::serve_with(auth, &data, &dirs, async move {
@@ -113,7 +113,7 @@ async fn a_long_data_path_binds_in_a_short_private_directory() {
     let home = TestHome::new();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn({
+    let server = ferrobase_spawn::spawn({
         let (auth, data, dirs) = (auth.auth().clone(), data.clone(), home.short_dirs());
         async move {
             control::serve_with(auth, &data, &dirs, async move {
@@ -180,7 +180,7 @@ impl Served {
     async fn start(auth: &TestAuth, data: &std::path::Path, dirs: Vec<std::path::PathBuf>) -> Served {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn({
+        let task = ferrobase_spawn::spawn({
             let (auth, data) = (auth.auth().clone(), data.to_path_buf());
             async move {
                 control::serve_with(auth, &data, &dirs, async move {
@@ -392,7 +392,7 @@ async fn control_serves_8_at_a_time() {
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let path = path.clone();
-        tasks.push(tokio::spawn(async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }));
+        tasks.push(ferrobase_spawn::spawn(async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }));
     }
     gate.entered(8).await;
     let mut ninth = tokio::net::UnixStream::connect(&path).await.expect("the 9th connection");
@@ -433,14 +433,14 @@ async fn control_accept_error_waits_for_a_close() {
     let gate = ControlGate::default();
     auth.set_control_gate(Some(gate.clone()));
     let path = auth.data_dir().join(CONTROL_SOCKET);
-    let first = tokio::spawn({
+    let first = ferrobase_spawn::spawn({
         let path = path.clone();
         async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }
     });
     gate.entered(1).await;
     gate.set_no_reserve(true);
     gate.fail_accepts(usize::MAX);
-    let second = tokio::spawn({
+    let second = ferrobase_spawn::spawn({
         let path = path.clone();
         async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }
     });
@@ -481,7 +481,7 @@ async fn control_accept_loop_retries_after_a_shortage() {
     let path = auth.data_dir().join(CONTROL_SOCKET);
     gate.set_no_reserve(true);
     gate.fail_accepts(1);
-    let held = tokio::spawn({
+    let held = ferrobase_spawn::spawn({
         let path = path.clone();
         async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }
     });
@@ -509,7 +509,7 @@ async fn control_a_client_that_does_not_read_loses_its_permit() {
     let mut stuck = Vec::new();
     for _ in 0..8 {
         let path = path.clone();
-        stuck.push(tokio::spawn(async move { answer_bytes(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }));
+        stuck.push(ferrobase_spawn::spawn(async move { answer_bytes(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }));
     }
     gate.stalled(8).await;
     gate.loop_waited(1).await;

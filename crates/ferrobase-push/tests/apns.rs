@@ -258,7 +258,9 @@ async fn a11_each_device_of_an_expired_token_is_tried_again() {
         .map(|n: u8| {
             let apns = Arc::clone(&rig.apns);
             let token = hex(char::from(b'0' + n));
-            tokio::spawn(async move { apns.send(DeviceAddress { token: &token, environment: Environment::Production }, &message()).await })
+            ferrobase_spawn::spawn(async move {
+                apns.send(DeviceAddress { token: &token, environment: Environment::Production }, &message()).await
+            })
         })
         .collect();
     for task in tasks {
@@ -324,7 +326,9 @@ async fn a7_a_stalled_answer_is_a_timeout() {
     rig.production.hold();
     let task = {
         let apns = Arc::clone(&rig.apns);
-        tokio::spawn(async move { apns.send(DeviceAddress { token: &hex('a'), environment: Environment::Production }, &message()).await })
+        ferrobase_spawn::spawn(async move {
+            apns.send(DeviceAddress { token: &hex('a'), environment: Environment::Production }, &message()).await
+        })
     };
     tokio::time::timeout(HANG_GUARD, rig.production.held_reach(1)).await.expect("the request is held");
     rig.clock.advance(Duration::from_secs(10));

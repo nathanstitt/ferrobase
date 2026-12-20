@@ -317,7 +317,7 @@ async fn a_data_step_runs_sql_with_no_grant() {
     assert_eq!(server.run("crm", "update").await, "capability_missing");
     let conn = items_table();
     let mut steps = PoolDataSteps { pool: server.pool.clone(), limit: Duration::from_secs(3600) };
-    let (conn, result) = tokio::task::spawn_blocking(move || {
+    let (conn, result) = ferrobase_log::spawn_blocking(move || {
         let result = steps.run(&conn, &name("crm"), "0002_step", Direction::Up);
         (conn, result)
     })
@@ -336,7 +336,7 @@ async fn a_swap_changes_the_grants() {
     let swap = |grants: PackageGrants| {
         let pool = server.pool.clone();
         let next = bundle(&notes, &crm, grants);
-        async move { tokio::task::spawn_blocking(move || pool.swap(next)).await.unwrap() }
+        async move { ferrobase_log::spawn_blocking(move || pool.swap(next)).await.unwrap() }
     };
     swap(grants(true)).await.unwrap();
     assert!(server.run("crm", "raw").await["sql"].is_number());

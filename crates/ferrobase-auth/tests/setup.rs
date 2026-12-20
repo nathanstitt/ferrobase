@@ -185,10 +185,10 @@ async fn setup_once_held_at_the_write() {
         .into_iter()
         .map(|name| {
             let (http, body) = (auth.http(), body(&token, name));
-            tokio::spawn(async move { http.post("/api/auth/setup", &body).await })
+            ferrobase_spawn::spawn(async move { http.post("/api/auth/setup", &body).await })
         })
         .collect();
-    let reached = tokio::task::spawn_blocking(move || {
+    let reached = ferrobase_spawn::spawn_blocking(move || {
         reached.recv().expect("the first request reached its write");
         reached.recv().expect("the second request reached its write");
     });

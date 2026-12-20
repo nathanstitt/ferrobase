@@ -307,7 +307,7 @@ pub fn in_child_of(variable: &str, name: &str) -> bool {
     println!();
     let (keep, never) = std::sync::mpsc::channel::<()>();
     std::mem::forget(keep);
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         if never.recv_timeout(HANG_GUARD).is_err() {
             println!("WATCHDOG: a step of the child did not return");
             std::process::exit(3);
@@ -620,7 +620,7 @@ pub fn call_on_thread<S: HookSession + Send + 'static>(
 /// Runs `work` on a new thread and gives a receiver of its result.
 pub fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let _ = sender.send(work());
     });
     receiver
@@ -723,7 +723,7 @@ pub fn spawn_call(
 ) -> Receiver<Option<Result<String, CallError>>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let (pool, call) = (pool.clone(), job_call(pool, name, limit));
-    runtime.spawn(async move {
+    ferrobase_log::spawn_on(runtime.handle(), async move {
         // The job is named by its name: each attempt finds it in the table of its place's generation.
         let result = match pool.place(class).await {
             Some(place) => Some(place.run(call).await),

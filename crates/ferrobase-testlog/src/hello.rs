@@ -21,6 +21,10 @@ impl HelloListener {
     /// # Panics
     /// When the listener cannot be bound (a test helper).
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ferrobase-spawn is above this crate (its tests use it); the thread of a test listener logs nothing"
+    )]
     pub fn start() -> HelloListener {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
         let port = listener.local_addr().expect("an address").port();

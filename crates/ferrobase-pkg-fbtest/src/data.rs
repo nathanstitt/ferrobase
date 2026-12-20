@@ -120,7 +120,7 @@ fn data_op(body: &Value) -> Result<DataOp, String> {
 
 /// Runs the blocking call `work` of a data handle on the blocking pool, and answers its value or its refusal.
 async fn answer<T: Send + 'static>(work: impl FnOnce() -> Result<T, DataError> + Send + 'static, ok: impl FnOnce(T) -> Value) -> Response {
-    match tokio::task::spawn_blocking(work).await {
+    match ferrobase_spawn::spawn_blocking(work).await {
         Ok(Ok(value)) => Json(ok(value)).into_response(),
         Ok(Err(error)) => refused(&error),
         Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, "fbtest_join", &error.to_string()),

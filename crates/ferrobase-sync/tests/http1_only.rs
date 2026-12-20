@@ -16,7 +16,7 @@ const H2_START: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x
 fn serve() -> MemoryConnector {
     let (connector, listener) = listener();
     let app = Router::new().route("/", get(|| async { "ok" }));
-    tokio::spawn(axum::serve(listener, app).into_future());
+    ferrobase_spawn::spawn(axum::serve(listener, app).into_future());
     connector
 }
 

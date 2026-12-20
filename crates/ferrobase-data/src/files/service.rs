@@ -359,7 +359,7 @@ impl Files {
     /// Runs a database op on a blocking thread.
     pub(super) async fn run(&self, op: FilesOp) -> Result<FilesAnswer, DbError> {
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || database.files(op)).await.map_err(|_| db_failed("database"))?
+        ferrobase_spawn::spawn_blocking(move || database.files(op)).await.map_err(|_| db_failed("database"))?
     }
 
     /// Stores an upload: streams `body` to a temp file with its SHA-256, then makes the blob and the row.
@@ -400,7 +400,7 @@ impl Files {
     async fn start_hash(&self, hash: String) -> Result<PendingGuard, DbError> {
         let database = self.database.clone();
         let pending = self.pending.clone();
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             // The hash is pending before its intent, so that no sweep deletes the blob between the rename and the row.
             let guard = PendingGuard::new(&pending, hash.clone());
             database.files(FilesOp::Intent { hash })?;

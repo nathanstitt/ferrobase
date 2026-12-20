@@ -139,9 +139,13 @@ impl SentryServer {
             .route("/api/{project}/envelope/", axum::routing::post(take_envelope))
             .layer(axum::extract::DefaultBodyLimit::max(ENVELOPE_LIMIT))
             .with_state(Arc::clone(&state));
-        runtime.spawn(async move {
-            // A failed serve ends the task; the test then sees no body.
-            let _ = axum::serve(listener, app).await;
+        // The test Sentry server does no work of an org: its task starts with no span, so that its own lines never go to
+        // the delivery of an org (and from there back to a Sentry server).
+        tracing::Span::none().in_scope(|| {
+            crate::spawn_on(runtime.handle(), async move {
+                // A failed serve ends the task; the test then sees no body.
+                let _ = axum::serve(listener, app).await;
+            })
         });
         SentryServer { state, port, runtime: Some(runtime) }
     }

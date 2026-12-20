@@ -572,7 +572,7 @@ fn load(
                     seed: settings.seed.clone(),
                     counts: settings.counts.clone(),
                 };
-                scope.spawn(move || {
+                ferrobase_log::spawn_scoped(scope, move || {
                     tracing::dispatcher::with_default(dispatch, || {
                         RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, shares)
                     })

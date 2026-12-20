@@ -95,7 +95,7 @@ impl Server {
     fn job(&self, runtime: &tokio::runtime::Runtime, name: &str) -> Receiver<Result<String, CallError>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, name) = (self.pool.clone(), name.to_string());
-        runtime.spawn(async move {
+        ferrobase_log::spawn_on(runtime.handle(), async move {
             let _ = sender.send(pool.run_for_tests(&name, "null").await);
         });
         receiver

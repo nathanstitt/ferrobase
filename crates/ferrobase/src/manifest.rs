@@ -79,7 +79,7 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
         Err(other) => return Err(anyhow::Error::new(other_build_error(directory, &file, &other))),
     };
     // QuickJS blocks for up to the load limit; keep it off the async worker threads.
-    let evaluated = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
+    let evaluated = ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
         .await
         .context("the manifest evaluation thread panicked")?;
     // `evaluate_pure` words its messages for schemas.
@@ -136,7 +136,7 @@ async fn load_labeled(app: &Path, package_dir: &Path, file: &str, package: Optio
     let bundle = ferrobase_build::build_manifest_bundle_in(app, &label, package_dir)
         .await
         .map_err(|failure| error("manifest_bundle_failed", failure.to_string()))?;
-    let evaluated = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
+    let evaluated = ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
         .await
         .context("the manifest evaluation thread panicked")?;
     let json =

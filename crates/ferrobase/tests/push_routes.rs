@@ -121,7 +121,7 @@ impl Scene {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = router.clone().into_make_service_with_connect_info::<SocketAddr>();
-        tokio::spawn(axum::serve(listener, app).into_future());
+        ferrobase_log::spawn(axum::serve(listener, app).into_future());
         Scene {
             auth,
             base,
@@ -155,7 +155,7 @@ impl Scene {
         let mut waits = self.waits.lock().await;
         while waits.try_recv().is_ok() {}
         let router = self.router.clone();
-        let answer = tokio::spawn(async move {
+        let answer = ferrobase_log::spawn(async move {
             let mut request = request;
             request.extensions_mut().insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
             let response = router.oneshot(request).await.unwrap();

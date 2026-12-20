@@ -141,7 +141,7 @@ pub fn spawn_dev_command(mut command: Command) -> DevServer {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (send, lines) = mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if send.send(line).is_err() {
                 break;
@@ -151,7 +151,7 @@ pub fn spawn_dev_command(mut command: Command) -> DevServer {
     let stderr: StderrLines = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
     let shared = stderr.clone();
     let pipe = child.stderr.take().unwrap();
-    let stderr_reader = std::thread::spawn(move || {
+    let stderr_reader = ferrobase_log::spawn_thread(move || {
         for line in BufReader::new(pipe).lines().map_while(Result::ok) {
             shared.0.lock().unwrap().push(line);
             shared.1.notify_all();

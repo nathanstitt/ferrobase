@@ -11,7 +11,7 @@ description = "Log delivery: the line of an event, the log database and the Sent
 # Each dependency that the library does not use yet is left out or optional (an unused dependency fails the build with
 # warnings denied): Task 2 added `rusqlite` and `thiserror` and made `ferrobase-data` plain; Task 4 made `sentry` plain
 # and added `zeroize`.
-test-support = ["ferrobase-data/test-support", "dep:ferrobase-testlog", "dep:axum"]
+test-support = ["ferrobase-data/test-support", "dep:ferrobase-testlog", "dep:axum", "dep:tokio"]
 
 [dependencies]
 tracing.workspace = true
@@ -28,11 +28,13 @@ reqwest.workspace = true
 ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 zeroize.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The spawn helpers (plan 9-1, ruling 16), exported again as `ferrobase_log::spawn`, ….
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 # The test Sentry server (feature `test-support`).
 axum = { workspace = true, optional = true }
-# The spawn helpers (`spawn.rs`, plan 9-1, ruling 16) and the runtime of the test Sentry server.
-tokio.workspace = true
+# The runtime of the test Sentry server (feature `test-support`).
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen.workspace = true

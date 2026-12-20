@@ -458,7 +458,7 @@ mod tests {
         let kept = KeptMap::new(Arc::from(ONE_TOKEN));
         std::thread::scope(|scope| {
             for _ in 0..8 {
-                scope.spawn(|| assert!(kept.parsed().is_some()));
+                ferrobase_log::spawn_scoped(scope, || assert!(kept.parsed().is_some()));
             }
         });
         assert!(kept.parsed().is_some());

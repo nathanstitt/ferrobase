@@ -217,7 +217,7 @@ async fn a_re_registration_during_the_send_is_kept() {
     // The server decides its answer when the request comes; the hold keeps the answer from the client.
     rig.apns.answer(&hex(1), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
     rig.apns.hold();
-    let task = tokio::spawn({
+    let task = ferrobase_log::spawn({
         let service = rig.service.clone();
         let target = users(&[&a]);
         async move { service.send(request(target)).await }
@@ -366,7 +366,7 @@ async fn disabled_users_get_nothing() {
     assert_eq!(rig.send(request(users(&[&a]))).await, Ok(counts(1, 0, 0)));
     let database = rig.auth.database().clone();
     let id = a.clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&id])?;
             Ok::<(), ferrobase_data::WriteError>(())
@@ -398,7 +398,7 @@ async fn device_targets_skip_disabled_users_disabled_devices_and_unknown_ids() {
     assert_eq!(rig.send(request(devices(&[&disabled_device]))).await, Ok(counts(0, 0, 1)));
     let database = rig.auth.database().clone();
     let id = off_user.clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&id])?;
             Ok::<(), ferrobase_data::WriteError>(())
@@ -450,7 +450,7 @@ async fn a_disable_that_a_stop_cuts_is_no_error() {
     rig.apns.answer(&hex(1), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
     rig.apns.hold();
     let log = Capturing::start();
-    let task = tokio::spawn({
+    let task = ferrobase_log::spawn({
         let service = rig.service.clone();
         let target = users(&[&a]);
         async move { service.send(request(target)).await }
@@ -470,7 +470,7 @@ async fn a_disable_that_a_stop_cuts_is_no_error() {
     rig.apns.answer(&hex(2), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
     rig.apns.hold();
     let log = Capturing::start();
-    let task = tokio::spawn({
+    let task = ferrobase_log::spawn({
         let service = rig.service.clone();
         let target = users(&[&b]);
         async move { service.send(request(target)).await }

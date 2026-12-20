@@ -394,7 +394,7 @@ async fn the_sweep_waits_for_the_set() {
         }
         scene.files.delete_unattached(&late.id).unwrap();
         let mut waits = scene.files.sweep_waits();
-        let sweeper = tokio::spawn({
+        let sweeper = ferrobase_spawn::spawn({
             let files = scene.files.clone();
             async move { files.sweep().await }
         });

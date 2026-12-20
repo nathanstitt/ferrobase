@@ -144,7 +144,7 @@ fn the_writes_of_a_hook_pass_and_are_in_the_number_of_the_enter() {
         let (seen, db) = (seen.clone(), hook_db.clone());
         Box::pin(async move {
             let on = db.read_only().is_on();
-            let written = tokio::task::spawn_blocking(move || db.write_as(&Authority::Full, insert("from-hook"))).await.unwrap();
+            let written = ferrobase_spawn::spawn_blocking(move || db.write_as(&Authority::Full, insert("from-hook"))).await.unwrap();
             let _ = seen.send((on, written.map_err(|error| error.code().to_string())));
         })
     }));

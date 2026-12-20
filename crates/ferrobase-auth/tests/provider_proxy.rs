@@ -14,7 +14,7 @@ fn json_server() -> (u16, std::sync::mpsc::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
     let port = listener.local_addr().expect("an address").port();
     let (seen, connections) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let mut head = Vec::new();
             let mut byte = [0_u8; 1];

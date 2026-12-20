@@ -102,7 +102,7 @@ fn compile_all(root: &Path, files: &[PathBuf]) -> Vec<(String, FileOutcome)> {
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            let worker = std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, || {
+            let worker = ferrobase_spawn::thread("corpus").stack_size(STACK).spawn_scoped(scope, || {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(path) = files.get(index) else { break };

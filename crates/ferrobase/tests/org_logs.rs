@@ -28,7 +28,8 @@ use common::{
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
 use ferrobase_js::EngineCounts;
 use ferrobase_log::test_support::SentryServer;
-use ferrobase_sync::test_support::HANG_GUARD;
+use ferrobase_sync::protocol::PROTOCOL_VERSION;
+use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
@@ -112,7 +113,12 @@ impl Two {
 
     /// The supervised spec of `org`: its env file gives the DSN of its own Sentry server.
     fn spec<'a>(&'a self, org: &'a Org) -> InstanceSpec<'a> {
-        let env = format!("FERROBASE_LOG_SENTRY_DSN={}\n", org.sentry.dsn("orgkey"));
+        self.spec_with(org, "")
+    }
+
+    /// As [`Two::spec`], with the lines `more` at the end of the env file of the org.
+    fn spec_with<'a>(&'a self, org: &'a Org, more: &str) -> InstanceSpec<'a> {
+        let env = format!("FERROBASE_LOG_SENTRY_DSN={}\n{more}", org.sentry.dsn("orgkey"));
         InstanceSpec {
             app_dir: self.app.path(),
             data: org.data.path(),
@@ -283,4 +289,95 @@ fn a_line_with_no_org_goes_to_the_process() {
     }
     assert!(!two.a.lines_with("blocking-line-of-org-a").is_empty(), "the line of A is in the log database of A");
     assert!(lines_in(process_data.path(), Some("blocking-line-of-org-a")).is_empty(), "the line of A is in the log of the process");
+}
+
+/// L7 (Task 4b): a line that an answer body of A logs while the test reads it (with no span, after the handler
+/// returned, as hyper polls a body) goes to the log database of A only; the same for B.
+#[test]
+fn a_line_of_an_answer_body_goes_to_its_own_log_database() {
+    let two = Two::new();
+    run(body_lines(&two));
+}
+
+async fn body_lines(two: &Two) {
+    let (a, b) = two.open().await;
+    for (instance, name) in [(&a, "a"), (&b, "b")] {
+        let answer = post(instance, "/_test/log/body", json!({ "marker": format!("body-line-of-org-{name}") })).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+    }
+    close(a).await;
+    close(b).await;
+    only_in(&two.a, &two.b, "body-line-of-org-a");
+    only_in(&two.b, &two.a, "body-line-of-org-b");
+}
+
+/// L5: `clippy.toml` refuses each spawn function of Tokio and `std` that starts work with no span (plan 9-1, Task 4b);
+/// the clippy run of the last commands proves that no site of our crates calls one.
+#[test]
+fn the_lint_bans_tokio_spawn() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clippy.toml")).expect("clippy.toml");
+    let banned = [
+        "tokio::spawn",
+        "tokio::task::spawn",
+        "tokio::task::spawn_local",
+        "tokio::task::spawn_blocking",
+        "tokio::task::JoinSet::spawn",
+        "tokio::task::JoinSet::spawn_blocking",
+        "tokio::runtime::Handle::spawn",
+        "tokio::runtime::Handle::spawn_blocking",
+        "tokio::runtime::Runtime::spawn",
+        "tokio::runtime::Runtime::spawn_blocking",
+        "std::thread::spawn",
+        "std::thread::Builder::spawn",
+        "std::thread::Builder::spawn_scoped",
+        "std::thread::Scope::spawn",
+    ];
+    for path in banned {
+        let entry = text.lines().find(|line| line.contains(&format!("{{ path = \"{path}\", reason = ")));
+        let entry = entry.unwrap_or_else(|| panic!("clippy.toml has no entry for {path}"));
+        assert!(entry.contains("which keeps the app's log span"), "the reason of {path} names the helper: {entry}");
+    }
+}
+
+/// L6 (Task 4b): a line of a sync WebSocket session of A goes to the log database of A only, and the line of a session of
+/// B to that of B only. The test serves the router of each org with no span, as the front of a shard does. Each client
+/// sends a `hello` whose `build` is the marker of its org; the server keeps it in the field `client.build` of the
+/// `connection` span, so each later line of the session (its `connection closed` line at the latest) holds it.
+#[test]
+fn a_line_of_a_websocket_session_goes_to_its_own_log_database() {
+    let two = Two::new();
+    run(session_lines(&two));
+}
+
+/// The count of the lines of the log database of `org` whose spans hold `marker`.
+fn lines_in_spans(org: &Org, marker: &str) -> usize {
+    lines_in(org.data.path(), None).iter().filter(|line| line.spans.to_string().contains(marker)).count()
+}
+
+async fn session_lines(two: &Two) {
+    // The lines of a session are at `debug`.
+    const DEBUG: &str = "FERROBASE_LOG_SQLITE_LEVEL=debug\n";
+    let (a, b) = (open(two.spec_with(&two.a, DEBUG)).await, open(two.spec_with(&two.b, DEBUG)).await);
+    for (instance, marker) in [(&a, "ws-session-of-org-a"), (&b, "ws-session-of-org-b")] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = instance.router();
+        let serving = ferrobase_log::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        let mut client = Client::connect_raw(port).await;
+        let hello = json!({ "t": "hello", "protocol": PROTOCOL_VERSION, "token": "not-a-token", "build": marker });
+        client.send(hello).await;
+        let answer = tokio::time::timeout(HANG_GUARD, client.next()).await.expect("the hello gets an answer");
+        assert_ne!(answer["t"], "ready", "a hello with no valid token is refused: {answer}");
+        drop(client);
+        serving.abort();
+    }
+    // The close of each instance closes its sockets and waits for their sessions, then writes each line that waits.
+    close(a).await;
+    close(b).await;
+    for (own, other, marker) in [(&two.a, &two.b, "ws-session-of-org-a"), (&two.b, &two.a, "ws-session-of-org-b")] {
+        assert!(lines_in_spans(own, marker) > 0, "a line of the session {marker} is in the log database of org {}", own.name);
+        assert_eq!(lines_in_spans(other, marker), 0, "a line of the session {marker} is in the log database of org {}", other.name);
+    }
 }

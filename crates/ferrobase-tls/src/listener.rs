@@ -251,7 +251,7 @@ impl TlsListener {
                 #[cfg(feature = "test-support")]
                 probes: probes.clone(),
             };
-            tokio::spawn(accept_loop(listener, accepting, sender.clone()));
+            ferrobase_spawn::spawn(accept_loop(listener, accepting, sender.clone()));
         }
         TlsListener {
             addr,
@@ -381,7 +381,7 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
         let acceptor = accepting.acceptor.clone();
         let limits = accepting.limits;
         let closed = sender.clone();
-        tokio::spawn(async move {
+        ferrobase_spawn::spawn(async move {
             tokio::select! {
                 () = closed.closed() => {}
                 () = handshake(acceptor, stream, peer, limits, permit, held) => {}

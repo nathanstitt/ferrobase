@@ -211,7 +211,7 @@ async fn case_5_a_card_number_for_each_project() {
     let port = built.server.port;
     let mut tasks = Vec::new();
     for user in ["alice", "bob", "carol", "dave"] {
-        tasks.push(tokio::spawn(async move {
+        tasks.push(ferrobase_log::spawn(async move {
             let mut client = Client::connect(port, &test_id(user)).await;
             for n in 0..5 {
                 let id = format!("{user}-{n}");

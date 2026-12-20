@@ -226,7 +226,7 @@ fn held(
     let (entered_tx, entered) = mpsc::channel();
     let (release, release_rx) = mpsc::channel::<()>();
     let db = fx.db.clone();
-    let op = std::thread::spawn(move || {
+    let op = ferrobase_spawn::spawn_thread(move || {
         db.operation(
             move |conn| {
                 entered_tx.send(()).map_err(|error| error.to_string())?;
@@ -296,7 +296,7 @@ fn a_write_waits_for_the_hold_and_meets_the_new_schema() {
     let (entered, release, op) = held(&fx, || {});
     entered.recv_timeout(HANG_GUARD).expect("the work of the operation runs");
     let db = fx.db.clone();
-    let write = std::thread::spawn(move || db.write(&member(), vec![insert_tag("t1")]));
+    let write = ferrobase_spawn::spawn_thread(move || db.write(&member(), vec![insert_tag("t1")]));
     release.send(()).unwrap();
     let ran = op.join().unwrap();
     assert!(matches!(ran, Ok(7)), "{ran:?}");
@@ -354,7 +354,7 @@ fn a_write_decided_before_the_swap_is_refused_after_it() {
     let (entered, release, op) = held(&fx, || {});
     entered.recv_timeout(HANG_GUARD).expect("the work of the operation runs");
     let db = fx.db.clone();
-    let write = std::thread::spawn(move || stamped_write(&db, "0123456789abcde1", vec![insert_tag("t1")], decided));
+    let write = ferrobase_spawn::spawn_thread(move || stamped_write(&db, "0123456789abcde1", vec![insert_tag("t1")], decided));
     release.send(()).unwrap();
     assert!(matches!(op.join().unwrap(), Ok(7)));
     assert_eq!(write.join().unwrap().map_err(|error| error.code()), Err("server_busy"));
@@ -409,7 +409,7 @@ fn swap_runs_before_the_next_command() {
     let (entered, release, op) = held(&fx, move || events.lock().unwrap().push("swap"));
     entered.recv_timeout(HANG_GUARD).expect("the work of the operation runs");
     let db = fx.db.clone();
-    let write = std::thread::spawn(move || db.write(&member(), vec![insert_tag("t1")]));
+    let write = ferrobase_spawn::spawn_thread(move || db.write(&member(), vec![insert_tag("t1")]));
     release.send(()).unwrap();
     let ran = op.join().unwrap();
     assert!(ran.is_ok(), "{ran:?}");
@@ -447,7 +447,7 @@ fn swap_takes_no_lock_of_a_waiting_write() {
     entered.recv_timeout(HANG_GUARD).expect("the work of the operation runs");
     let (db, in_write) = (fx.db.clone(), lock.clone());
     let (sent_tx, sent) = mpsc::channel();
-    let write = std::thread::spawn(move || {
+    let write = ferrobase_spawn::spawn_thread(move || {
         *in_write.lock().unwrap() += 1;
         sent_tx.send(()).unwrap();
         db.write(&member(), vec![insert_tag("t1")])

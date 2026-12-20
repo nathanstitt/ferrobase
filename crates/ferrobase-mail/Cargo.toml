@@ -16,6 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 lettre.workspace = true
 tokio.workspace = true
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 # The roots of a private CA (`Roots::Only`), the random Message-ID, the password type, and the `debug` line of a send.
 rustls-pki-types.workspace = true
 getrandom.workspace = true

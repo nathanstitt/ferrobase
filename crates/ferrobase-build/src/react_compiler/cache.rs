@@ -813,14 +813,14 @@ mod tests {
         let seen = std::thread::scope(|scope| {
             for writer in [&one, &two] {
                 let (start, entry) = (&start, &entry);
-                scope.spawn(move || {
+                ferrobase_spawn::spawn_scoped(scope, move || {
                     start.wait();
                     for _ in 0..50 {
                         writer.put(entry);
                     }
                 });
             }
-            let read = scope.spawn(|| {
+            let read = ferrobase_spawn::spawn_scoped(scope, || {
                 start.wait();
                 (0..200).map(|_| reader.get(&k)).collect::<Vec<_>>()
             });

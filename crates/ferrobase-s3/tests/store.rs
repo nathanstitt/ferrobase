@@ -138,9 +138,9 @@ fn text_of(error: S3Error) -> String {
 async fn stub(reply: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
     let port = listener.local_addr().expect("address").port();
-    tokio::spawn(async move {
+    ferrobase_spawn::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
+            ferrobase_spawn::spawn(async move {
                 read_head(&mut stream).await;
                 let _ = stream.write_all(reply.as_bytes()).await;
                 let _ = stream.shutdown().await;
@@ -155,7 +155,7 @@ async fn drip() -> (u16, mpsc::UnboundedSender<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
     let port = listener.local_addr().expect("address").port();
     let (sender, mut bytes) = mpsc::unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
+    ferrobase_spawn::spawn(async move {
         let Ok((mut stream, _)) = listener.accept().await else { return };
         read_head(&mut stream).await;
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n").await;
@@ -273,7 +273,7 @@ async fn a_cancelled_multipart_upload_is_aborted() {
     let abort = scene.server.hold("DELETE");
     let store = Arc::clone(&scene.store);
     let temp = scene.temp(&pattern(2 * PART_BYTES + 5)).await;
-    let task = tokio::spawn(async move { store.put(LARGE, temp).await });
+    let task = ferrobase_spawn::spawn(async move { store.put(LARGE, temp).await });
     guard(part.reached()).await;
     task.abort();
     assert!(task.await.expect_err("cancelled").is_cancelled());
@@ -371,7 +371,7 @@ async fn a_stalled_head_ends_at_its_deadline() {
 
     let hold = scene.server.hold("HEAD");
     let store = Arc::clone(&scene.store);
-    let task = tokio::spawn(async move { store.exists(HELLO).await });
+    let task = ferrobase_spawn::spawn(async move { store.exists(HELLO).await });
     guard(hold.reached()).await;
     scene.clock.advance(Duration::from_secs(30));
     let error = guard(task).await.expect("the task").expect_err("the deadline");
@@ -386,7 +386,7 @@ async fn a_stalled_put_ends_at_its_deadline() {
     let hold = scene.server.hold("PUT");
     let store = Arc::clone(&scene.store);
     let temp = scene.temp(b"hello world").await;
-    let task = tokio::spawn(async move { store.put(HELLO, temp).await });
+    let task = ferrobase_spawn::spawn(async move { store.put(HELLO, temp).await });
     guard(hold.reached()).await;
     scene.clock.advance(Duration::from_secs(120));
     let error = guard(task).await.expect("the task").expect_err("the deadline");
@@ -412,7 +412,7 @@ async fn a_stalled_download_ends_at_its_idle_limit() {
         got += chunk.len();
     }
     assert_eq!(got, 65_536);
-    let next = tokio::spawn(async move { stream.next_chunk().await });
+    let next = ferrobase_spawn::spawn(async move { stream.next_chunk().await });
     scene.clock.advance(Duration::from_secs(30));
     let error = guard(next).await.expect("the task").expect_err("the idle limit");
     assert_eq!(error.kind(), ErrorKind::TimedOut);
@@ -493,7 +493,7 @@ async fn requests_are_bounded() {
     let tasks: Vec<_> = (0..3)
         .map(|_| {
             let store = Arc::clone(&scene.store);
-            tokio::spawn(async move { store.exists(HELLO).await })
+            ferrobase_spawn::spawn(async move { store.exists(HELLO).await })
         })
         .collect();
     guard(first.reached()).await;
@@ -654,7 +654,7 @@ async fn the_probe() {
 
     let hold = scene.server.hold("HEAD");
     let store = Arc::clone(&scene.store);
-    let task = tokio::spawn(async move { store.probe().await });
+    let task = ferrobase_spawn::spawn(async move { store.probe().await });
     guard(hold.reached()).await;
     scene.clock.advance(Duration::from_secs(30));
     assert_eq!(guard(task).await.expect("the task"), Err(S3Error::Timeout));
@@ -688,7 +688,7 @@ async fn a_complete_that_times_out_is_aborted_when_the_object_is_not_there() {
     let (create, complete) = (scene.server.hold("POST"), scene.server.hold("POST"));
     let store = Arc::clone(&scene.store);
     let temp = scene.temp(&pattern(2 * PART_BYTES + 5)).await;
-    let task = tokio::spawn(async move { store.put(LARGE, temp).await });
+    let task = ferrobase_spawn::spawn(async move { store.put(LARGE, temp).await });
     guard(create.reached()).await;
     create.release();
     guard(complete.reached()).await;
@@ -712,7 +712,7 @@ async fn a_complete_that_times_out_is_not_aborted_when_the_object_is_there() {
     let (create, complete) = (scene.server.hold("POST"), scene.server.hold("POST"));
     let store = Arc::clone(&scene.store);
     let temp = scene.temp(&pattern(size)).await;
-    let task = tokio::spawn(async move { store.put(LARGE, temp).await });
+    let task = ferrobase_spawn::spawn(async move { store.put(LARGE, temp).await });
     guard(create.reached()).await;
     create.release();
     guard(complete.reached()).await;
@@ -734,7 +734,7 @@ async fn a_cancel_during_the_abort_sends_no_second_abort() {
     let (first, second) = (scene.server.hold("DELETE"), scene.server.hold("DELETE"));
     let store = Arc::clone(&scene.store);
     let temp = scene.temp(&pattern(2 * PART_BYTES + 5)).await;
-    let task = tokio::spawn(async move { store.put(LARGE, temp).await });
+    let task = ferrobase_spawn::spawn(async move { store.put(LARGE, temp).await });
     guard(first.reached()).await;
     task.abort();
     assert!(task.await.expect_err("cancelled").is_cancelled());

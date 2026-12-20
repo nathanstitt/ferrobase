@@ -71,7 +71,7 @@ enum Mode {
 async fn run<T: Send + 'static>(mode: Mode, work: impl FnOnce() -> Result<T, BackupError> + Send + 'static) -> Result<T, BackupError> {
     match mode {
         Mode::Inline => work(),
-        Mode::Spawn => tokio::task::spawn_blocking(work).await.map_err(|_| BackupError::Io(ErrorKind::Other))?,
+        Mode::Spawn => ferrobase_spawn::spawn_blocking(work).await.map_err(|_| BackupError::Io(ErrorKind::Other))?,
     }
 }
 

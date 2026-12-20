@@ -193,7 +193,7 @@ async fn locked(args: &MigrateArgs) -> Result<Done, Value> {
 /// The store that `_file_store` names; none is `local`. A text that is not an identity stops the command.
 async fn recorded_identity(database: &Arc<Database>) -> Result<StoreIdentity, Value> {
     let database = database.clone();
-    let answer = tokio::task::spawn_blocking(move || database.files(FilesOp::StoreGet))
+    let answer = ferrobase_log::spawn_blocking(move || database.files(FilesOp::StoreGet))
         .await
         .map_err(|_| failure("storage", "the store of files was not read"))?
         .map_err(|error| failure("storage", &format!("the store of files was not read: {}", error.message)))?;

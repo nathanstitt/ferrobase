@@ -46,7 +46,7 @@ pub fn serve_counted(
     let (sent, url) = tokio::sync::oneshot::channel::<String>();
     let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
     let (app_dir, data_dir, counts) = (app.to_path_buf(), data.to_path_buf(), counts.clone());
-    let server = tokio::spawn(async move {
+    let server = ferrobase_log::spawn(async move {
         let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
         let settings = ferrobase::Settings {
             auth: ferrobase::AuthStart { flags, ..Default::default() },

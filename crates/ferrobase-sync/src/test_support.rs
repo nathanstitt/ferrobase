@@ -1199,7 +1199,7 @@ pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSett
     let bundle = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), bundle, None, "test-server");
     let parts = single(schema_json);
     let schema = Arc::new(test_schema(&parts));
-    let pool = match tokio::task::spawn_blocking(move || Pool::start(bundle, schema, settings)).await.unwrap() {
+    let pool = match ferrobase_spawn::spawn_blocking(move || Pool::start(bundle, schema, settings)).await.unwrap() {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -1227,7 +1227,7 @@ pub async fn start_with_bundle(
     let parts = single(schema_json);
     let schema = Arc::new(test_schema(&parts));
     let pool_timer = timer.clone();
-    let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
+    let pool = match ferrobase_spawn::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -1692,7 +1692,7 @@ async fn listen(hub: &Arc<Hub>) -> (u16, Listening, CurrentHub) {
             }
         }),
     );
-    (port, Listening(tokio::spawn(axum::serve(crate::server::listener(listener), router).into_future())), current)
+    (port, Listening(ferrobase_spawn::spawn(axum::serve(crate::server::listener(listener), router).into_future())), current)
 }
 
 /// The listener of the commits: the hub's first, then the `after` listener of `pool` when there is one (as `serve`).
@@ -1897,10 +1897,11 @@ impl TestServer {
         stop_database(hub, database, serve, current, true).await;
         let schema = Arc::new(test_schema(&reopen.parts));
         let pool_timer = timer.clone();
-        let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
-            Ok(pool) => pool,
-            Err(error) => panic!("the pool did not start: {error}"),
-        };
+        let pool =
+            match ferrobase_spawn::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
+                Ok(pool) => pool,
+                Err(error) => panic!("the pool did not start: {error}"),
+            };
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: on_commit(&hub, Some(&pool)),

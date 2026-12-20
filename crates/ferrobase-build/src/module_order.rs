@@ -296,7 +296,7 @@ impl Plugin for Gate {
         let hold =
             self.holds.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|hold| id.ends_with(hold.suffix.as_str())).cloned();
         if let Some(hold) = hold {
-            tokio::task::spawn_blocking(move || hold.wait()).await?;
+            ferrobase_spawn::spawn_blocking(move || hold.wait()).await?;
         }
         Ok(None)
     }

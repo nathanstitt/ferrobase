@@ -73,7 +73,7 @@ fn hold(pool: &Arc<Pool>) -> Held {
     let (seen, at_gate) = channel();
     let (tx, open) = MemoryTx::with_gate("g");
     let pool = pool.clone();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut tx = tx.and_seen(seen);
         let Ok(mut lease) = pool.lease() else {
             return;
@@ -113,7 +113,7 @@ enum Kind {
 fn take_on_thread(pool: &Arc<Pool>, kind: Kind, number: usize, answers: &Sender<(usize, Answer)>) -> Sender<()> {
     let (pool, answers) = (pool.clone(), answers.clone());
     let (release, released) = channel::<()>();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let (answer, lease) = match kind {
             Kind::Client => answer_of(pool.lease().map(Some)),
             Kind::Server => answer_of(pool.server_session_blocking(SessionFor::Transaction, far())),
@@ -548,7 +548,7 @@ fn the_cap_holds_while_many_server_sessions_come_and_go() {
 fn a_caller_that_panics_with_a_server_session_frees_it() {
     let (pool, _timer) = capped(2, 1);
     let caller = pool.clone();
-    let ended = std::thread::spawn(move || {
+    let ended = ferrobase_log::spawn_thread(move || {
         let _lease = caller.server_session_blocking(SessionFor::Transaction, far()).unwrap().unwrap();
         panic!("the caller panics while it holds its server session");
     })

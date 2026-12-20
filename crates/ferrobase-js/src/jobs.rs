@@ -192,8 +192,11 @@ impl Jobs {
             #[cfg(feature = "test-support")]
             places: ClaimHold::default(),
         });
-        let runner =
-            handle.spawn(run_loop(inner.clone()).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
+        let runner = ferrobase_log::spawn_on(
+            &handle,
+            run_loop(inner.clone()).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()),
+        )
+        .abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
     }
 
@@ -455,7 +458,8 @@ async fn run_loop(inner: Arc<Inner>) {
                     (place, key) = (next, next_key);
                 }
                 claim.on_pool(key);
-                runs.spawn(
+                ferrobase_log::spawn_in(
+                    &mut runs,
                     run_job(inner.clone(), job, place, permit, claim)
                         .instrument(inner.span.clone())
                         .with_subscriber(inner.dispatch.clone()),

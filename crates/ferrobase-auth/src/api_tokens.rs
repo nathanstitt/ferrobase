@@ -538,7 +538,7 @@ mod tests {
         let now = auth.clock().now_ms();
         for id in [app.clone(), token.clone()] {
             let service = auth.auth().clone();
-            tokio::task::spawn_blocking(move || service.note_token_use(&id, now)).await.expect("the write ends");
+            ferrobase_spawn::spawn_blocking(move || service.note_token_use(&id, now)).await.expect("the write ends");
         }
         assert_eq!(last_used(&auth, &app), None, "the app password keeps its last use");
         assert_eq!(last_used(&auth, &token), Some(now), "the positive control: the personal token has the time");

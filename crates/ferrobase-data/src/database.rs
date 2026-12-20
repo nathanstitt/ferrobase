@@ -5888,8 +5888,8 @@ impl Database {
         let writer_owner_role = owner_role.clone();
         let read_only = crate::ReadOnly::default();
         let writer_read_only = read_only.clone();
-        let writer_thread = std::thread::Builder::new()
-            .name("ferrobase-writer".into())
+        // The writer of this database runs in the span of its open: a line of a write goes to the org of the database.
+        let writer_thread = ferrobase_spawn::thread("ferrobase-writer")
             .spawn(move || {
                 let scope = ScopeFlag::default();
                 let opened = open_writer_connection(&data_dir, &scope, &writer_owner_role).and_then(|mut conn| {
@@ -8543,7 +8543,7 @@ mod tests {
         let all_open = std::sync::Barrier::new(BURST);
         std::thread::scope(|scope| {
             for _ in 0..BURST {
-                scope.spawn(|| {
+                ferrobase_spawn::spawn_scoped(scope, || {
                     db.with_reader(|conn| {
                         all_open.wait();
                         read_seq(conn)
@@ -8573,7 +8573,7 @@ mod tests {
         let all_open = std::sync::Barrier::new(BURST);
         std::thread::scope(|scope| {
             for _ in 0..BURST {
-                scope.spawn(|| {
+                ferrobase_spawn::spawn_scoped(scope, || {
                     db.with_reader(|conn| {
                         all_open.wait();
                         read_seq(conn)
@@ -8614,7 +8614,7 @@ mod tests {
         let (release, released) = mpsc::channel::<()>();
         let (db, order) = (&db, &order);
         std::thread::scope(|scope| {
-            scope.spawn(move || {
+            ferrobase_spawn::spawn_scoped(scope, move || {
                 db.with_reader(|conn| {
                     started.send(()).unwrap();
                     released.recv().unwrap();
@@ -8624,7 +8624,7 @@ mod tests {
                 .unwrap();
             });
             has_started.recv().unwrap();
-            scope.spawn(|| {
+            ferrobase_spawn::spawn_scoped(scope, || {
                 db.shutdown().unwrap();
                 assert_eq!(db.lock_use().in_use, 0, "shutdown returned while a query held a reader");
                 order.lock().unwrap().push("shutdown returned");

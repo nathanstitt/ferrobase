@@ -331,7 +331,7 @@ impl RustPackage for Fbtest {
                     socket.set_nonblocking(true).map_err(fault)?;
                     let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
                     let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
-                    Some(AbortOnDrop(tokio::spawn(greet(listener, greeting).instrument(cx.span()))))
+                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting).instrument(cx.span()))))
                 }
                 None => None,
             };
@@ -406,7 +406,7 @@ fn keyed(cx: &SeedContext, key: &str) -> Result<String, PackageError> {
 
 /// Runs the blocking work of a seed on the blocking pool (`PackageDb` and `SeedContext::put` block their thread).
 async fn blocking(work: impl FnOnce() -> Result<(), PackageError> + Send + 'static) -> Result<(), PackageError> {
-    tokio::task::spawn_blocking(work).await.map_err(|error| PackageError { code: "fbtest_seed_join", message: error.to_string() })?
+    ferrobase_spawn::spawn_blocking(work).await.map_err(|error| PackageError { code: "fbtest_seed_join", message: error.to_string() })?
 }
 
 /// The seed of `fbtest`: one item through `put` (owned check, write and mark in one transaction) and one token in its private
@@ -516,7 +516,7 @@ impl RustPackage for StartProbe {
             // `system()` skips the rules of `fbtest/items` (no user may create a row of it). It is safe here: this test
             // package writes one fixed row of its peer at its start, and no request reaches the write.
             let data = cx.system().ok_or_else(|| fault("the binary gave no data parts".to_string()))?;
-            let written = tokio::task::spawn_blocking(move || {
+            let written = ferrobase_spawn::spawn_blocking(move || {
                 let title = ferrobase_data::Row::from([("title".to_string(), ferrobase_data::Value::Text("start".to_string()))]);
                 match data.get("fbtest/items", START_ROW)? {
                     Some(_) => data.update("fbtest/items", START_ROW, title, None),
@@ -567,7 +567,7 @@ async fn seed_serial_probe(cx: SeedContext) -> Result<(), PackageError> {
 /// The seed of `fbstopprobe`: puts the rows `stop-<n>` on a blocking thread that it does not wait for, until a put fails; then
 /// logs `fbstopprobe_stopped` with the count of the puts and the code of the failure. The seed itself never returns.
 async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
-    drop(tokio::task::spawn_blocking(move || {
+    drop(ferrobase_spawn::spawn_blocking(move || {
         let mut puts: u64 = 0;
         loop {
             let id = format!("stop-{puts:06}");
@@ -641,7 +641,7 @@ fn storage_failure(message: &str) -> Response {
 async fn state(State(cx): State<Arc<PackageContext>>) -> Response {
     let db = cx.db().clone();
     // The database calls block their thread (`PackageDb`), so they run on the blocking pool.
-    let count = tokio::task::spawn_blocking(move || {
+    let count = ferrobase_spawn::spawn_blocking(move || {
         db.read(|conn| conn.query_row("SELECT count(*) FROM _fbtest_tokens", [], |row| row.get::<_, i64>(0)))
     })
     .await;
@@ -657,7 +657,7 @@ async fn add_token(State(cx): State<Arc<PackageContext>>, body: String) -> Respo
         return failure(StatusCode::BAD_REQUEST, "fbtest_token_invalid", "a token is a text of 1 to 64 bytes");
     }
     let db = cx.db().clone();
-    let written = tokio::task::spawn_blocking(move || {
+    let written = ferrobase_spawn::spawn_blocking(move || {
         db.write(move |tx| match tx.execute("INSERT INTO _fbtest_tokens (id, value) VALUES (?1, ?1)", [&body]) {
             Ok(_) => Ok(true),
             // A refused row leaves the transaction sound: the statement is the unit that failed.

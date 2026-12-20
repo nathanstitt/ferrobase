@@ -474,7 +474,7 @@ async fn no_write_of_the_store_lands_after_the_end() {
     let ended = Arc::new(AtomicBool::new(false));
     let flag = ended.clone();
     let tasks = run.guard;
-    let ending = tokio::spawn(async move {
+    let ending = ferrobase_spawn::spawn(async move {
         tasks.end().await;
         flag.store(true, Ordering::SeqCst);
     });
@@ -502,7 +502,7 @@ async fn the_stop_ends_the_tasks() {
     assert!(try_handshake(run.address, Some("a.example"), &[ACME_TLS_ALPN]).await.is_some());
 
     let tls = run.tls.clone();
-    let waiting = tokio::spawn(async move { tls.certificate("b.example").await.map(|_| ()) });
+    let waiting = ferrobase_spawn::spawn(async move { tls.certificate("b.example").await.map(|_| ()) });
     guard(run.guard.end()).await;
     assert_eq!(guard(waiting).await.expect("the task"), Err(TlsError::Stopped));
     assert_eq!(run.tls.certificate("a.example").await.unwrap_err(), TlsError::Stopped);

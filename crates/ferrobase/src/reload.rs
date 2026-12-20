@@ -170,7 +170,7 @@ impl Reloader {
                 if candidate.schema_version == running {
                     let build_id = candidate.build_id.clone();
                     let target = self.target.clone();
-                    match tokio::task::spawn_blocking(move || target.install(candidate)).await {
+                    match ferrobase_log::spawn_blocking(move || target.install(candidate)).await {
                         Ok(installed) => installed.map(|()| build_id),
                         Err(error) => Err(Refusal { code: "install", detail: format!("the swap did not end: {error}") }),
                     }
@@ -249,23 +249,20 @@ impl Reloader {
             return;
         }
         let this = self.clone();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
-            async move {
-                loop {
-                    this.reload().await;
-                    let mut requests = this.requests.lock().unwrap_or_else(PoisonError::into_inner);
-                    if requests.pending {
-                        requests.pending = false;
-                        continue;
-                    }
-                    requests.running = false;
-                    this.idle.send_replace(true);
-                    break;
+        // The reload keeps the span and the dispatch of the caller.
+        ferrobase_log::spawn(async move {
+            loop {
+                this.reload().await;
+                let mut requests = this.requests.lock().unwrap_or_else(PoisonError::into_inner);
+                if requests.pending {
+                    requests.pending = false;
+                    continue;
                 }
-            },
-            dispatch,
-        ));
+                requests.running = false;
+                this.idle.send_replace(true);
+                break;
+            }
+        });
     }
 
     /// Resolves when no reload runs or waits.
@@ -564,7 +561,7 @@ mod tests {
         let source = Gated { calls: calls.clone(), entered, gate: gate.clone() };
         let reloader = Arc::new(Reloader::new(Box::new(source), Arc::new(NoTarget), "v".to_string()));
         reloader.request();
-        let first = tokio::task::spawn_blocking(move || {
+        let first = ferrobase_log::spawn_blocking(move || {
             let first = enters.recv_timeout(ferrobase_sync::test_support::HANG_GUARD);
             (first, enters)
         })

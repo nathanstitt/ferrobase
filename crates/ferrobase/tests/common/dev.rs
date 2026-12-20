@@ -356,7 +356,7 @@ pub fn shared_ios() -> &'static SharedNative {
         let _ = std::fs::remove_dir_all(&own);
         std::fs::create_dir(&own).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             runtime.block_on(async move {
                 let dir = tempfile::Builder::new().prefix("app").tempdir_in(&own).unwrap();
@@ -585,12 +585,12 @@ impl Harness {
         });
         let plain_peers = session.router_for(peer_lists);
         let served = router.clone();
-        let server = tokio::spawn(async move {
+        let server = ferrobase_log::spawn(async move {
             let _ = axum::serve(listener, served.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
         });
         let (signal, on_signal) = oneshot::channel::<()>();
         let (close, listener_closed) = oneshot::channel();
-        let run = tokio::spawn(session.run_until(
+        let run = ferrobase_log::spawn(session.run_until(
             async {
                 // A harness that drops the sender stops the loop too.
                 let _ = on_signal.await;
@@ -715,7 +715,7 @@ impl Harness {
     /// The status and the body of a GET of `path`.
     pub async fn get(&self, path: &str) -> (u16, String) {
         let url = format!("http://127.0.0.1:{}{path}", self.port);
-        tokio::task::spawn_blocking(move || match ureq::get(&url).call() {
+        ferrobase_log::spawn_blocking(move || match ureq::get(&url).call() {
             Ok(response) => (response.status(), response.into_string().unwrap()),
             Err(ureq::Error::Status(status, response)) => (status, response.into_string().unwrap_or_default()),
             Err(error) => panic!("GET {url}: {error}"),

@@ -34,7 +34,7 @@ fn in_child(name: &str) -> bool {
     // The sender is never dropped, so the watchdog wakes only at its limit.
     let (keep, never) = mpsc::channel::<()>();
     std::mem::forget(keep);
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         if never.recv_timeout(WATCHDOG).is_err() {
             println!("WATCHDOG: a step of the child did not return");
             std::process::exit(3);
@@ -251,7 +251,7 @@ fn each_native_loop_of_the_engine_has_its_known_class() {
         let workers: Vec<_> = rows
             .chunks(rows.len().div_ceil(4))
             .map(|chunk| {
-                scope.spawn(move || {
+                ferrobase_log::spawn_scoped(scope, move || {
                     chunk
                         .iter()
                         .map(|(row, code)| {

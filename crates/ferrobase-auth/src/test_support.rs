@@ -581,7 +581,7 @@ impl TestAuth {
         let service =
             api_with(state, extra).merge(ferrobase_sync::server::router(hub.clone())).into_make_service_with_connect_info::<SocketAddr>();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
+        let task = ferrobase_spawn::spawn(async move {
             let _ = axum::serve(listener, service)
                 .with_graceful_shutdown(async move {
                     let _ = stopped.await;
@@ -592,7 +592,7 @@ impl TestAuth {
         // The socket exists when `start` returns: `serve` binds before its first await.
         let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
         let home = TestHome::new();
-        let control = tokio::spawn({
+        let control = ferrobase_spawn::spawn({
             let (auth, data, dirs) = (auth.clone(), dir.path().to_path_buf(), home.short_dirs());
             async move {
                 let served = crate::control::serve_with(auth, &data, &dirs, async move {
@@ -819,7 +819,7 @@ impl TestAuth {
         let users = CollectionName::parse("users").expect("users");
         let database = self.database.clone();
         let (credential_id, credential_email, credential_username) = (id.clone(), email.clone(), username.clone());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             database.system_write(vec![Op::Insert { collection: users, row }], move |tx| {
                 tx.execute(
                     "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, 0)",
@@ -873,7 +873,7 @@ impl TestAuth {
             self.auth.access_token_of(&target.id, &session, ferrobase_sync::auth::SessionKind::Impersonation, now);
         let (id, user, by) = (session.clone(), target.id.clone(), actor.id.clone());
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             database.system_write(Vec::new(), move |tx| {
                 let seq = crate::sessions::next_session_seq(tx)?;
                 tx.execute(
@@ -948,7 +948,7 @@ impl TestAuth {
         let secret = crate::totp::new_secret().expect("a new secret");
         let (auth, user, kept, now) =
             (self.auth.clone(), ferrobase_data::UserId::from(user.to_string()), secret.clone(), self.clock.now_ms());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             let database = auth.database().clone();
             database.system_write(Vec::new(), move |tx| {
                 let master = auth.master();
@@ -969,7 +969,7 @@ impl TestAuth {
     /// When the write fails.
     pub async fn totp_verify(&self, user: &str, code: &str, now: i64) -> bool {
         let (auth, user, code) = (self.auth.clone(), ferrobase_data::UserId::from(user.to_string()), code.to_string());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             let database = auth.database().clone();
             database.system_write(Vec::new(), move |tx| {
                 let master = auth.master();

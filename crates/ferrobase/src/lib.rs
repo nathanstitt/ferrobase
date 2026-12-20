@@ -874,7 +874,7 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
     let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
     let grants = app.grants();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
@@ -1866,7 +1866,7 @@ async fn start(
         // The platforms of the `--prebuilt-native` directories (their `native.json`): an operation does not build them.
         let prebuilt_platforms = {
             let dirs = settings.native.prebuilt.clone();
-            tokio::task::spawn_blocking(move || ota::prebuilt_platforms(&dirs))
+            ferrobase_log::spawn_blocking(move || ota::prebuilt_platforms(&dirs))
                 .await
                 .context("the platforms of the prebuilt native directories were not read")?
         };

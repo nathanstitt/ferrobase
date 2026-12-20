@@ -180,27 +180,25 @@ pub fn sweep_at_start(files: &Files, clock: &dyn Clock, limit: Option<Duration>)
     // The sweep is async (it waits on blocking tasks); the start is not, and can run on a runtime thread or off one. A
     // runtime of its own on a scoped thread works in both.
     std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime =
-                    tokio::runtime::Builder::new_current_thread().enable_all().build().context("cannot start the sweep of files")?;
-                let swept = match limit {
-                    Some(limit) => runtime.block_on(crate::routes_http::before(clock, limit, files.sweep())),
-                    None => Some(runtime.block_on(files.sweep())),
-                };
-                match swept {
-                    Some(result) => result.map(|_| ()).map_err(|error| anyhow!("the blobs of files were not swept: {}", error.message)),
-                    None => {
-                        tracing::warn!(
-                            event = "files_start_sweep_cut",
-                            "files_start_sweep_cut: the store did not answer in time; the trash stays for the hourly trim"
-                        );
-                        Ok(())
-                    }
+        ferrobase_log::spawn_scoped(scope, || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().context("cannot start the sweep of files")?;
+            let swept = match limit {
+                Some(limit) => runtime.block_on(crate::routes_http::before(clock, limit, files.sweep())),
+                None => Some(runtime.block_on(files.sweep())),
+            };
+            match swept {
+                Some(result) => result.map(|_| ()).map_err(|error| anyhow!("the blobs of files were not swept: {}", error.message)),
+                None => {
+                    tracing::warn!(
+                        event = "files_start_sweep_cut",
+                        "files_start_sweep_cut: the store did not answer in time; the trash stays for the hourly trim"
+                    );
+                    Ok(())
                 }
-            })
-            .join()
-            .map_err(|_| anyhow!("the sweep of files panicked"))?
+            }
+        })
+        .join()
+        .map_err(|_| anyhow!("the sweep of files panicked"))?
     })
 }
 
@@ -224,16 +222,15 @@ fn new_s3(keys: &S3Keys, database: &Arc<Database>, auth: &Arc<Auth>) -> anyhow::
 /// One HEAD of the bucket on a runtime of its own (ruling 13): a refusal stops the start, an outage does not.
 fn probe(store: &S3Blobs, bucket: &str, endpoint: &str) -> anyhow::Result<StoreStart> {
     let probed = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| anyhow!("cannot start the probe of the S3 store"))?;
-                Ok::<_, anyhow::Error>(runtime.block_on(store.probe()))
-            })
-            .join()
-            .map_err(|_| anyhow!("the probe of the S3 store panicked"))?
+        ferrobase_log::spawn_scoped(scope, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| anyhow!("cannot start the probe of the S3 store"))?;
+            Ok::<_, anyhow::Error>(runtime.block_on(store.probe()))
+        })
+        .join()
+        .map_err(|_| anyhow!("the probe of the S3 store panicked"))?
     })?;
     let Err(error) = probed else { return Ok(StoreStart::Ready) };
     match error {

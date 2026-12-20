@@ -677,18 +677,56 @@ impl Instance {
 
 /// The layer of the router of a supervised instance: the request runs in the `org` span of its org, so that its lines,
 /// and the tasks that it starts with the helpers of `ferrobase_log`, go to the org (plan 9-1, ruling 16). `Instrumented`
-/// also drops the handler future in the span, when a client goes away. A body that hyper polls after the handler
-/// returns runs outside the span (Task 4b).
+/// also drops the handler future in the span, when a client goes away. Hyper polls the answer body after the handler
+/// returns, on a task that `axum` starts with no span: the body is an [`InOrgSpan`], so each poll and its drop also run
+/// in the span (Task 4b).
 async fn in_org_span(
     axum::extract::State(span): axum::extract::State<tracing::Span>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    next.run(request).instrument(span).await
+    let response = next.run(request).instrument(span.clone()).await;
+    response.map(|body| axum::body::Body::new(InOrgSpan { body, span }))
 }
 
-/// The test routes of the log dispatch (`tests/org_logs.rs`, plan 9-1, Task 4): a task that panics, and a blocking task
-/// that logs the marker of the body at `warn`.
+/// An answer body that hyper polls in the `org` span of its org; its drop also runs in the span.
+struct InOrgSpan {
+    body: axum::body::Body,
+    span: tracing::Span,
+}
+
+impl http_body::Body for InOrgSpan {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, axum::Error>>> {
+        let this = &mut *self;
+        let _entered = this.span.enter();
+        std::pin::Pin::new(&mut this.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for InOrgSpan {
+    fn drop(&mut self) {
+        let body = std::mem::replace(&mut self.body, axum::body::Body::empty());
+        let _entered = self.span.enter();
+        drop(body);
+    }
+}
+
+/// The test routes of the log dispatch (`tests/org_logs.rs`, plan 9-1, Task 4): a task that panics, a blocking task that
+/// logs the marker of the body at `warn`, and an answer body that logs the marker at `warn` when it is polled.
 #[cfg(feature = "test-support")]
 fn log_test_router() -> axum::Router {
     use axum::routing::post;
@@ -706,6 +744,18 @@ fn log_test_router() -> axum::Router {
                 let marker = body["marker"].as_str().unwrap_or_default().to_owned();
                 let logged = ferrobase_log::spawn_blocking(move || tracing::warn!(target: "ferrobase::test", %marker, "org_log_test"));
                 axum::Json(serde_json::json!({ "ok": logged.await.is_ok() }))
+            }),
+        )
+        .route(
+            "/_test/log/body",
+            post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                let marker = body["marker"].as_str().unwrap_or_default().to_owned();
+                // The body logs the marker when hyper polls it, after the handler returned.
+                let chunks = futures_util::stream::once(async move {
+                    tracing::warn!(target: "ferrobase::test", %marker, "org_log_test");
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"{\"ok\":true}"))
+                });
+                axum::body::Body::from_stream(chunks)
             }),
         )
 }

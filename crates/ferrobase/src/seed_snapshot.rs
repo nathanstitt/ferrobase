@@ -316,7 +316,7 @@ impl SeedCache {
         make(path.clone()).await?;
         let (root, current) = (self.root.clone(), key.to_string());
         let pruned =
-            tokio::task::spawn_blocking(move || prune(&root, KEEP, &current)).await.context("the prune of the seed cache did not end")?;
+            ferrobase_log::spawn_blocking(move || prune(&root, KEEP, &current)).await.context("the prune of the seed cache did not end")?;
         // The snapshot is there and good; a prune that fails leaves old ones for the next make.
         let removed = pruned.unwrap_or_else(|error| {
             tracing::warn!(
@@ -342,7 +342,7 @@ impl SeedCache {
                     "seed_snapshot_lock_wait: another start holds the lock of the seed cache (it makes a snapshot or copies one); \
                      waiting for it"
                 );
-                tokio::task::spawn_blocking(move || if exclusive { file.lock() } else { file.lock_shared() }.map(|()| file))
+                ferrobase_log::spawn_blocking(move || if exclusive { file.lock() } else { file.lock_shared() }.map(|()| file))
                     .await
                     .context("the wait for the lock of the seed cache did not end")?
                     .context("cannot take the lock of the seed cache")
@@ -594,12 +594,12 @@ pub(crate) async fn start_seed(
     seams: &Seams,
 ) -> anyhow::Result<Started> {
     let owned = data.to_path_buf();
-    let empty = tokio::task::spawn_blocking(move || is_empty(&owned)).await.context("the check of the data directory did not end")??;
+    let empty = ferrobase_log::spawn_blocking(move || is_empty(&owned)).await.context("the check of the data directory did not end")??;
     if !empty {
         return Ok(Started { key: None, made: false, in_place: Some(on.env.clone()) });
     }
     refuse_key_from_env(auth.env())?;
-    let binary = tokio::task::spawn_blocking(binary_id).await.context("the hash of the executable did not end")??;
+    let binary = ferrobase_log::spawn_blocking(binary_id).await.context("the hash of the executable did not end")??;
     let key = snapshot_key(inputs, &on.env, on.start_ms, &binary)?;
     let cache = SeedCache::new(&on.cache);
     // The lock stays until the copy ends: a prune of another start cannot remove the snapshot before.
@@ -610,7 +610,7 @@ pub(crate) async fn start_seed(
         hold_line("seed_snapshot_restore_held").await?;
     }
     let target = data.to_path_buf();
-    tokio::task::spawn_blocking(move || restore(&snapshot, &target)).await.context("the restore did not end")??;
+    ferrobase_log::spawn_blocking(move || restore(&snapshot, &target)).await.context("the restore did not end")??;
     drop(held);
     auth.reload_master()?;
     Ok(Started { key: Some(key), made, in_place: None })
@@ -621,7 +621,7 @@ pub(crate) async fn start_seed(
 #[cfg(feature = "test-support")]
 pub(crate) async fn hold_line(event: &'static str) -> anyhow::Result<()> {
     tracing::info!(event, "{event}");
-    tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+    ferrobase_log::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
         .await
         .context("the hold of the make did not end")?
         .context("cannot read stdin")?;
@@ -671,7 +671,7 @@ async fn make_snapshot(
     let result = match done {
         Ok(_) => {
             let (from, to) = (run.clone(), path);
-            tokio::task::spawn_blocking(move || copy_out(&from, &to)).await.context("the copy of the snapshot did not end")?
+            ferrobase_log::spawn_blocking(move || copy_out(&from, &to)).await.context("the copy of the snapshot did not end")?
         }
         Err(error) => Err(error),
     };

@@ -1572,7 +1572,9 @@ pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
         }
         // The results of the tasks that ended are taken out, so the set holds about the live tasks only.
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(task);
+        // The session runs in the current span, the `org` span of the request of a supervised instance (plan 9-1,
+        // ruling 16); its `connection` span is a child of it.
+        ferrobase_spawn::spawn_in(&mut tasks, task);
     }
     let accept = derive_accept_key(key.as_bytes());
     Response::builder()
@@ -2304,7 +2306,7 @@ fn keys_error(code: &str, message: impl Into<String>, sub: String, n: u64) -> Se
 /// context.
 pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
     let context = ferrobase_data::TraceContext::capture();
-    tokio::task::spawn_blocking(move || context.run(work)).await
+    ferrobase_spawn::spawn_blocking(move || context.run(work)).await
 }
 
 /// The random part of a request id when the system gives no random bytes: the count of `fallback` in the last 8 bytes.
@@ -2920,16 +2922,14 @@ impl Connection {
         let run = self.next_channel_rule;
         self.next_channel_rule += 1;
         let task_id = id.to_string();
-        let abort = self.channel_rules.spawn(
-            async move {
-                let decision = running.await.unwrap_or_else(|_| {
-                    tracing::error!(id = %shown(&task_id), "the future of a channel rule panicked");
-                    Err(ErrorBody::new("server_error", "the rule failed".into()))
-                });
-                (task_id, run, rule, decision)
-            }
-            .in_current_span(),
-        );
+        // The task runs in the current span (the connection, in the `org` span of its org).
+        let abort = ferrobase_spawn::spawn_in(&mut self.channel_rules, async move {
+            let decision = running.await.unwrap_or_else(|_| {
+                tracing::error!(id = %shown(&task_id), "the future of a channel rule panicked");
+                Err(ErrorBody::new("server_error", "the rule failed".into()))
+            });
+            (task_id, run, rule, decision)
+        });
         Some((run, abort))
     }
 
@@ -3238,16 +3238,14 @@ impl Connection {
         // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
         self.call_ids.insert(id.clone());
-        self.calls.spawn(
-            async move {
-                let answer = running.await.unwrap_or_else(|_| {
-                    tracing::error!(call = %shown(&id), "the future of a call panicked");
-                    CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), None)
-                });
-                (id, answer)
-            }
-            .in_current_span(),
-        );
+        // The task runs in the current span (the connection, in the `org` span of its org).
+        ferrobase_spawn::spawn_in(&mut self.calls, async move {
+            let answer = running.await.unwrap_or_else(|_| {
+                tracing::error!(call = %shown(&id), "the future of a call panicked");
+                CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), None)
+            });
+            (id, answer)
+        });
         Vec::new()
     }
 

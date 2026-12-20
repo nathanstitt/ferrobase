@@ -55,7 +55,7 @@ async fn start(devices: &[&str], edit: impl FnOnce(&mut ferrobase::dev::session:
 /// Makes the user `name` through the control socket of the session, and gives its email.
 async fn make_user(h: &Harness, name: &str) -> String {
     let (data, name) = (h.data.clone(), name.to_string());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         common::token_for(&data, &name);
         format!("{name}@example.test")
     })

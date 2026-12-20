@@ -43,7 +43,7 @@ fn transport() -> Arc<dyn TransportFactory> {
 /// Closes the client of `delivery` on a thread; a hang fails the test.
 fn close_guarded(delivery: Delivery) {
     let (done, wait) = mpsc::channel();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_log::spawn_thread(move || {
         delivery.set_sentry(None);
         let _ = done.send(());
     });
@@ -116,7 +116,7 @@ fn g3_no_key_in_the_log_of_the_transport() {
 fn hung_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
     let port = listener.local_addr().expect("an address").port();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept() {
             held.push(stream);
@@ -138,7 +138,7 @@ fn g9_close_gives_up_at_its_deadline_and_says_so() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
     let port = listener.local_addr().expect("an address").port();
     let (accepted, wait_accepted) = mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept() {
             held.push(stream);
@@ -163,7 +163,7 @@ fn g10_the_flush_of_the_panic_hook_gives_up_at_its_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
     let port = listener.local_addr().expect("an address").port();
     let (accepted, wait_accepted) = mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept() {
             held.push(stream);
@@ -238,7 +238,7 @@ fn g7_a_redirect_is_not_followed() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
     let port = listener.local_addr().expect("an address").port();
     let (hit, hits) = mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             read_head(&mut stream);
             let reply =
@@ -271,7 +271,7 @@ fn g8_a_self_signed_server_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
     let port = listener.local_addr().expect("an address").port();
     let (done, answer) = mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let Ok((stream, _)) = listener.accept() else { return };
         let Ok(connection) = rustls::ServerConnection::new(Arc::new(config)) else { return };
         let mut tls = rustls::StreamOwned::new(connection, stream);

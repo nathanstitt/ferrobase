@@ -183,7 +183,7 @@ impl FileService {
 /// again. The task holds the service weakly and ends at the first hour after the service is gone.
 pub fn start_trim(files: &Arc<Files>, clock: Arc<dyn Clock>) -> tokio::task::JoinHandle<()> {
     let files = Arc::downgrade(files);
-    tokio::spawn(async move {
+    ferrobase_log::spawn(async move {
         loop {
             let hour = i64::try_from(ferrobase_data::TRIM_INTERVAL.as_millis()).unwrap_or(i64::MAX);
             clock.sleep_until(clock.now_ms().saturating_add(hour)).await;
@@ -311,7 +311,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
     let Some(body) = body.take() else { return refuse(400, "invalid_request", "the upload has no body") };
     let (sender, chunks) = mpsc::channel(UPLOAD_CHUNKS);
     let (idle_sender, mut idle) = oneshot::channel();
-    tokio::spawn(pump(BodyStream::new(body), Pump { sender, idle: idle_sender, declared, clock: service.clock.clone() }));
+    ferrobase_log::spawn(pump(BodyStream::new(body), Pump { sender, idle: idle_sender, declared, clock: service.clock.clone() }));
     let claimed = headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok());
     let put = PutFile { owner: Some(&user), name: &name, claimed_type: claimed };
     match files.put(put, chunks).await {
@@ -323,7 +323,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
                 // request cannot leave the row between the two.
                 let id = record.id.clone();
                 let files = files.clone();
-                let gone = tokio::task::spawn_blocking(move || {
+                let gone = ferrobase_log::spawn_blocking(move || {
                     if recheck.0.check().is_ok() {
                         return false;
                     }
@@ -424,7 +424,7 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
     };
     let end = files.now_ms().saturating_add(service.url_ms);
     let user = identity.user;
-    let signed = tokio::task::spawn_blocking({
+    let signed = ferrobase_log::spawn_blocking({
         let files = files.clone();
         move || signed_urls(&files, &user, &ids, end)
     })
@@ -555,7 +555,7 @@ pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &Fil
         return Ok(false);
     }
     let (database, user, place, file) = (database.clone(), user.clone(), place.clone(), record.id.clone());
-    let held = tokio::task::spawn_blocking(move || {
+    let held = ferrobase_log::spawn_blocking(move || {
         let snapshot = match database.query_ids(&user, &place.collection, None, std::slice::from_ref(&place.record)) {
             Ok(snapshot) => snapshot,
             // A reference that the start sweep kept names a collection that the schema no longer has: no record of the
@@ -710,7 +710,7 @@ async fn bearer_read(
 /// The row of a file, read on a blocking thread.
 async fn row_of(service: &FileService, files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<Response>> {
     let (files, file) = (files.clone(), id.to_string());
-    match tokio::task::spawn_blocking(move || files.get(&file)).await {
+    match ferrobase_log::spawn_blocking(move || files.get(&file)).await {
         Ok(Ok(record)) => Ok(record),
         Ok(Err(error)) => Err(Box::new(server_error(service, id, &format!("the row of the file could not be read: {}", error.code)))),
         Err(_) => Err(Box::new(server_error(service, id, "the task that reads the row of the file panicked or was cancelled"))),
@@ -950,7 +950,7 @@ pub(crate) async fn send_served(
         Err(error) => return blob_fault(service, files, served, &error).await,
     };
     let (sender, chunks) = mpsc::channel(DOWNLOAD_CHUNKS);
-    tokio::spawn(async move {
+    ferrobase_log::spawn(async move {
         loop {
             match stream.next_chunk().await {
                 Ok(Some(chunk)) => {

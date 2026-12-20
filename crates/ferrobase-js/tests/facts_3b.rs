@@ -194,7 +194,7 @@ async fn a_custom_resolver_decides_each_address_but_not_an_ip_literal() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let served = tokio::spawn(answer_once(listener, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"));
+    let served = ferrobase_log::spawn(answer_once(listener, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"));
     let by_name = tokio::time::timeout(HANG_GUARD, client.get(format!("http://example.invalid:{port}/")).send()).await.unwrap().unwrap();
     assert_eq!(by_name.status(), 204);
     assert_eq!(asked.lock().unwrap().as_slice(), ["example.invalid"]);
@@ -202,7 +202,7 @@ async fn a_custom_resolver_decides_each_address_but_not_an_ip_literal() {
     // A new listener on a new free port: no second bind of the same port, which another process could take between.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let served = tokio::spawn(answer_once(listener, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"));
+    let served = ferrobase_log::spawn(answer_once(listener, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"));
     tokio::time::timeout(HANG_GUARD, client.get(format!("http://127.0.0.1:{port}/")).send()).await.unwrap().unwrap();
     assert_eq!(asked.lock().unwrap().len(), 1, "an IP literal does not reach the resolver");
     served.await.unwrap();
@@ -216,7 +216,7 @@ async fn with_no_redirect_policy_a_3xx_comes_back() {
     let port = listener.local_addr().unwrap().port();
     let client = ferrobase_client_tls::builder().unwrap().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let served =
-        tokio::spawn(answer_once(listener, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/next\r\nContent-Length: 0\r\n\r\n"));
+        ferrobase_log::spawn(answer_once(listener, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/next\r\nContent-Length: 0\r\n\r\n"));
     let answer = tokio::time::timeout(HANG_GUARD, client.get(format!("http://127.0.0.1:{port}/")).send()).await.unwrap().unwrap();
     assert_eq!(answer.status(), 302);
     assert_eq!(answer.headers().get("location").unwrap(), "http://127.0.0.1:1/next");

@@ -348,7 +348,7 @@ mod tests {
             // The test sends once; a drop of the sender also ends the wait.
             let _ = wait_go.recv();
         }));
-        let leaver = std::thread::spawn(move || drop(leaving));
+        let leaver = crate::spawn_thread(move || drop(leaving));
         wait_paused.recv_timeout(HANG_GUARD).expect("the caller that leaves waits at the pause");
 
         let data = tempfile::tempdir().expect("a directory");

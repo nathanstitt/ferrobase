@@ -104,6 +104,8 @@ clap.workspace = true
 futures-util.workspace = true
 # `routes_http`: the request body of a route as frames (`BodyStream`) and its answer body from a channel (`StreamBody`).
 http-body-util.workspace = true
+# `instance`: the answer body of a supervised instance, which hyper polls in the `org` span of its org.
+http-body.workspace = true
 hyper.workspace = true
 bytes.workspace = true
 # The update store's `index.json` (`ota::store`) and the JSON events of `ferrobase dev`.

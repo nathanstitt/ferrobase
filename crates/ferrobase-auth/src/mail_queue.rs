@@ -137,8 +137,7 @@ impl MailQueue {
     pub(crate) fn start_workers(queue: &Arc<MailQueue>, auth: &Weak<Auth>) -> AuthResult<()> {
         for n in 0..MAIL_WORKERS {
             let (queue, auth) = (queue.clone(), auth.clone());
-            std::thread::Builder::new()
-                .name(format!("ferrobase-mail-{n}"))
+            ferrobase_spawn::thread(&format!("ferrobase-mail-{n}"))
                 .spawn(move || queue.work(&auth))
                 .map_err(|error| AuthError::storage(format!("a mail worker cannot start: {error}")))?;
         }

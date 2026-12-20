@@ -63,7 +63,7 @@ async fn handshake(server: Arc<ServerConfig>, roots: RootCertStore, client_alpn:
     let acceptor = TlsAcceptor::from(server);
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from("a.example.com").expect("name");
-    let serving = tokio::spawn(async move { acceptor.accept(server_io).await.map(|_| ()) });
+    let serving = ferrobase_spawn::spawn(async move { acceptor.accept(server_io).await.map(|_| ()) });
     let client = connector.connect(name, client_io).await;
     let served = serving.await.expect("the server task ends");
     match (client, served) {

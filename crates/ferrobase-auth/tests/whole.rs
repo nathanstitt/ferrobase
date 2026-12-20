@@ -642,7 +642,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let app_id = app.json()["id"].as_str().expect("an id").to_string();
     let delete = Op::Delete { collection: CollectionName::parse("app_passwords").expect("name"), id: app_id.into() };
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
+    ferrobase_spawn::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
         .await
         .expect("the write ends")
         .expect("the delete of the app password");
@@ -711,7 +711,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
         auth.auth().send_test_mail(&format!("worker{n}@example.test"));
     }
     let reached = hold.reached;
-    let reached = tokio::task::spawn_blocking(move || {
+    let reached = ferrobase_spawn::spawn_blocking(move || {
         for _ in 0..MAIL_WORKERS {
             reached.recv().expect("a worker reached the mailer");
         }
@@ -835,7 +835,7 @@ async fn marker(auth: &TestAuth, user: &str) -> u64 {
     let set: Row = [("name".to_string(), DataValue::Text("marker".to_string()))].into_iter().collect();
     let op = Op::Update { collection: users, id: user.to_string().into(), set };
     let database = auth.database().clone();
-    let (seq, ()) = tokio::task::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
+    let (seq, ()) = ferrobase_spawn::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
         .await
         .expect("the write ends")
         .expect("the marker");

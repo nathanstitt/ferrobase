@@ -23,6 +23,7 @@ rustls-pki-types.workspace = true
 x509-parser.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 tokio-rustls.workspace = true
 axum.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }

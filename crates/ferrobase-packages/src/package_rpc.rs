@@ -195,7 +195,7 @@ impl CallInner {
     /// token ended) gets `session_ended`; a read that failed gets `server_busy` (it says nothing about the caller).
     async fn fresh(&self) -> Result<RouteIdentity, RustRpcError> {
         let Some(recheck) = self.identity.recheck.clone() else { return Ok(self.identity.clone()) };
-        match tokio::task::spawn_blocking(move || recheck.0.check()).await {
+        match ferrobase_spawn::spawn_blocking(move || recheck.0.check()).await {
             Ok(Ok(identity)) => Ok(identity),
             Ok(Err(CallerGone::Ended)) => {
                 self.record.seq.mark_caller_gone();
@@ -317,7 +317,7 @@ impl CallerDb {
     pub async fn get(&self, collection: &str, id: &str) -> Result<Option<Row>, RustRpcError> {
         let collection = self.call.collection(collection)?;
         let (db, user, id) = (self.call.cx.db().clone(), self.call.identity.user.clone(), RowId::from(id));
-        let read = tokio::task::spawn_blocking(move || db.get_for_user(&user, &collection, &id)).await;
+        let read = ferrobase_spawn::spawn_blocking(move || db.get_for_user(&user, &collection, &id)).await;
         read.map_err(|error| join_failure(&error))?.map_err(RustRpcError::from)
     }
 
@@ -336,7 +336,7 @@ impl CallerDb {
             ),
         };
         let (db, user) = (self.call.cx.db().clone(), self.call.identity.user.clone());
-        let read = tokio::task::spawn_blocking(move || db.find_for_user(&user, &collection, filter.as_ref())).await;
+        let read = ferrobase_spawn::spawn_blocking(move || db.find_for_user(&user, &collection, filter.as_ref())).await;
         read.map_err(|error| join_failure(&error))?.map_err(RustRpcError::from)
     }
 
@@ -364,7 +364,7 @@ impl CallerDb {
         };
         let (db, record, code) = (self.call.cx.db().clone(), self.call.record.clone(), self.call.code.clone());
         let (claim, done) = record.open();
-        let written = tokio::task::spawn_blocking(move || {
+        let written = ferrobase_spawn::spawn_blocking(move || {
             // The sender drops when this closure ends, so the end of the call knows the write is settled.
             let _done = done;
             let written = db.write_for_user(&fresh.user, (origin, fresh.mark), ops, (code.as_ref(), claim))?;
@@ -396,7 +396,7 @@ impl AdminDb {
         self.call.fresh().await?;
         let (db, record) = (self.call.cx.db().clone(), self.call.record.clone());
         let (claim, done) = record.open();
-        let written = tokio::task::spawn_blocking(move || {
+        let written = ferrobase_spawn::spawn_blocking(move || {
             let _done = done;
             let (seq, value) = db.write_claimed(claim, work)?;
             if let Some(seq) = seq {
@@ -417,7 +417,7 @@ impl AdminDb {
         work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, RustRpcError> {
         let db = self.call.cx.db().clone();
-        let read = tokio::task::spawn_blocking(move || db.read(work)).await;
+        let read = ferrobase_spawn::spawn_blocking(move || db.read(work)).await;
         read.map_err(|error| join_failure(&error))?.map_err(RustRpcError::from)
     }
 }

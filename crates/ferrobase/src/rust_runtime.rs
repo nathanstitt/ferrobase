@@ -1616,7 +1616,7 @@ mod tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
+        ferrobase_log::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
 
         let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1000000\r\n\r\n");
@@ -1678,7 +1678,7 @@ mod tests {
             ..PoolSettings::default()
         };
         let bundle = Bundle::single(PackageName::parse("crm").unwrap(), "", None, "b1");
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             Pool::start_with_timer(bundle, Arc::new(Schema::default()), settings, Arc::new(ferrobase_data::FrozenTimer::new()))
         })
         .await

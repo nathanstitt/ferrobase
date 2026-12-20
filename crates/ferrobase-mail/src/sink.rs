@@ -190,7 +190,7 @@ impl SmtpSink {
             gate: watch::channel(Gate::default()).0,
             auth: Mutex::new(None),
         });
-        let task = tokio::spawn(accept_loop(listener, shared.clone()));
+        let task = ferrobase_spawn::spawn(accept_loop(listener, shared.clone()));
         Ok(SmtpSink { port, shared, task })
     }
 
@@ -269,7 +269,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { return };
-                sessions.spawn(serve(stream, shared.clone()));
+                ferrobase_spawn::spawn_in(&mut sessions, serve(stream, shared.clone()));
             }
             Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
         }

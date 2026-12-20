@@ -41,7 +41,7 @@ fn a_writer_that_dies_is_seen_and_each_later_write_is_server_busy() {
     db.write_as(&Authority::Full, insert("n1")).unwrap();
     let watcher = db.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let _ = sender.send(watcher.wait_for_writer_end());
     });
     db.kill_writer_for_tests();

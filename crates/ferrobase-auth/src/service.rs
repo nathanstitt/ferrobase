@@ -602,7 +602,7 @@ impl Auth {
     /// Runs `work` on a blocking thread: the database calls wait for the writer or a reader.
     pub(crate) async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&Auth) -> AuthResult<T> + Send + 'static) -> AuthResult<T> {
         let auth = self.arc()?;
-        tokio::task::spawn_blocking(move || work(&auth))
+        ferrobase_spawn::spawn_blocking(move || work(&auth))
             .await
             .map_err(|error| AuthError::storage(format!("an auth task did not end: {error}")))?
     }
@@ -987,7 +987,7 @@ impl Auth {
         let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
         match (tokio::runtime::Handle::try_current(), self.arc()) {
             (Ok(runtime), Ok(auth)) => {
-                runtime.spawn_blocking(move || {
+                ferrobase_spawn::spawn_blocking_on(&runtime, move || {
                     let _write = write;
                     auth.mail_event(event, kind);
                 });
@@ -1147,7 +1147,7 @@ impl Auth {
         };
         match (tokio::runtime::Handle::try_current(), self.arc()) {
             (Ok(runtime), Ok(auth)) => {
-                runtime.spawn_blocking(move || {
+                ferrobase_spawn::spawn_blocking_on(&runtime, move || {
                     let _lookup = lookup;
                     work(&auth);
                     let _ = done.send(());

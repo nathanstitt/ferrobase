@@ -129,7 +129,7 @@ async fn u2_at_most_16_in_flight() {
     let pusher = Arc::new(pusher(&rig, true, true, PushLimits::default()));
     let message = Arc::new(message());
     let targets = (0..40).map(|number| ios(&format!("d{number}"), Environment::Production, &hex(number))).collect::<Vec<_>>();
-    let task = tokio::spawn({
+    let task = ferrobase_spawn::spawn({
         let pusher = Arc::clone(&pusher);
         async move { pusher.push(&message, targets).await }
     });
@@ -150,7 +150,7 @@ async fn u3_the_call_deadline() {
     let pusher = Arc::new(pusher(&rig, true, true, limits));
     let message = Arc::new(message());
     let targets = (0..3).map(|number| ios(&format!("d{number}"), Environment::Production, &hex(number))).collect::<Vec<_>>();
-    let task = tokio::spawn({
+    let task = ferrobase_spawn::spawn({
         let pusher = Arc::clone(&pusher);
         async move { pusher.push(&message, targets).await }
     });

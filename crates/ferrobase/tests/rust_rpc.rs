@@ -150,7 +150,7 @@ impl Scene {
     /// Waits until the write of a `HELD` item is in the writer, inside its `before` hook.
     async fn until_held(&mut self) {
         let held = self.held.take().expect("one hold for each scene");
-        let held = tokio::task::spawn_blocking(move || {
+        let held = ferrobase_log::spawn_blocking(move || {
             held.started.recv().expect("the hook starts");
             held
         })

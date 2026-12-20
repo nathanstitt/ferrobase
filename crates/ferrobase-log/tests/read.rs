@@ -32,7 +32,7 @@ fn data_dir() -> TempDir {
 
 fn guarded<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
     let (done, wait) = mpsc::channel();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_log::spawn_thread(move || {
         let _ = done.send(work());
     });
     let result = wait.recv_timeout(HANG_GUARD).expect("the work ended within the hang guard");

@@ -202,7 +202,7 @@ pub(crate) async fn start_control(auth: Arc<Auth>, data: &Path) -> anyhow::Resul
     let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
     let (failed, failure) = tokio::sync::oneshot::channel::<String>();
     let data = data.to_path_buf();
-    let task = tokio::spawn(async move {
+    let task = ferrobase_log::spawn(async move {
         // `serve` polls its stop signal first right after the bind.
         let served = ferrobase_auth::control::serve(auth, &data, async move {
             let _ = bound.send(());
@@ -554,7 +554,7 @@ impl Backend {
         drop(jobs);
         // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
         // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
-        let shutdown = tokio::task::spawn_blocking(move || {
+        let shutdown = ferrobase_log::spawn_blocking(move || {
             let stopped = database.shutdown();
             drop(pool);
             stopped
@@ -581,7 +581,7 @@ fn shutdown_within(
     wait: impl FnOnce(&ShutdownEnd) -> Result<Result<(), WriterPanicked>, std::sync::mpsc::RecvTimeoutError>,
 ) -> Result<(), StopError> {
     let (ended, end) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         // A send to a wait that gave up at its limit has no one to read it.
         let _ = ended.send(database.shutdown());
     });
@@ -775,7 +775,7 @@ pub(crate) async fn start_pool(
     settings: PoolSettings,
     timer: Arc<dyn HookTimer>,
 ) -> anyhow::Result<Arc<Pool>> {
-    tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, Arc::new(schema), settings, timer))
+    ferrobase_log::spawn_blocking(move || Pool::start_with_timer(bundle, Arc::new(schema), settings, timer))
         .await
         .context("the load of the server code did not end")?
         .context("the server code failed to load")
@@ -1544,7 +1544,7 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> 
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
     let settings = app.pool_settings(settings, Arc::default(), &ferrobase_js::EngineCounts::new())?;
     let pool = start_pool(bundle, app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
-    tokio::task::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
+    ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }
 
 /// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
@@ -1697,7 +1697,7 @@ mod tests {
         nix::unistd::mkfifo(&app.path().join("mail/pipe.txt"), nix::sys::stat::Mode::S_IRWXU).unwrap();
         let (done, answer) = std::sync::mpsc::channel();
         let path = app.path().to_path_buf();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             let _ = done.send(mail_files(&path));
         });
         let (watched, kept) = answer.recv_timeout(HANG_GUARD).expect("the read of mail/ did not end: a FIFO was opened");
@@ -1887,7 +1887,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let router = ferrobase_sync::server::router(backend.hub.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        ferrobase_log::spawn(async move { axum::serve(listener, router).await });
         let mut client = Client::connect_raw(port).await;
         backend.hub.until("one open sync socket", |hub| hub.open_sockets() == 1).await;
         let database = backend.database.clone();
@@ -1916,7 +1916,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let router = ferrobase_sync::server::router(backend.hub.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        ferrobase_log::spawn(async move { axum::serve(listener, router).await });
         let (mut client, ready) = Client::connect_with_token(port, &token).await;
         assert_eq!(ready["t"], "ready", "{ready}");
         let row = serde_json::json!({"id": test_id("u1"), "name": "Ann", "user": test_id("u1")});
@@ -1947,7 +1947,7 @@ mod tests {
         let database = backend.database.clone();
         let (entered, on_entered) = std::sync::mpsc::channel();
         let (release, on_release) = std::sync::mpsc::channel::<()>();
-        let holder = std::thread::spawn(move || {
+        let holder = ferrobase_log::spawn_thread(move || {
             database.with_writer(move |_| {
                 entered.send(()).unwrap();
                 on_release.recv().unwrap();
@@ -1955,7 +1955,7 @@ mod tests {
         });
         on_entered.recv_timeout(HANG_GUARD).expect("the writer did not take the held job");
         let (fire, limit) = tokio::sync::oneshot::channel::<()>();
-        let stopping = tokio::spawn(backend.stop_until(Stop::Restart, async move {
+        let stopping = ferrobase_log::spawn(backend.stop_until(Stop::Restart, async move {
             let _ = limit.await;
         }));
         fire.send(()).unwrap();
@@ -2008,7 +2008,7 @@ mod tests {
         let held = database.clone();
         let (entered, on_entered) = std::sync::mpsc::channel();
         let (release, on_release) = std::sync::mpsc::channel::<()>();
-        let holder = std::thread::spawn(move || {
+        let holder = ferrobase_log::spawn_thread(move || {
             held.with_writer(move |_| {
                 entered.send(()).unwrap();
                 on_release.recv().unwrap();
@@ -2036,13 +2036,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let router = ferrobase_sync::server::router(backend.hub.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        ferrobase_log::spawn(async move { axum::serve(listener, router).await });
         let mut client = Client::connect_raw(port).await;
         backend.hub.until("one open sync socket", |hub| hub.open_sockets() == 1).await;
         let hub = backend.hub.clone();
         let held = hub.hold_task_ends().await;
         let (fire, limit) = tokio::sync::oneshot::channel::<()>();
-        let stopping = tokio::spawn(backend.stop_until(Stop::Restart, async move {
+        let stopping = ferrobase_log::spawn(backend.stop_until(Stop::Restart, async move {
             let _ = limit.await;
         }));
         // The task sent its close frame and waits at its end: `close_all` cannot end.

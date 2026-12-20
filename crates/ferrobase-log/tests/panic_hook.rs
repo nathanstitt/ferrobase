@@ -18,7 +18,7 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 static OLD_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn panic_in_thread() {
-    let outcome = std::thread::spawn(|| panic!("panic-marker-g4")).join();
+    let outcome = ferrobase_log::spawn_thread(|| panic!("panic-marker-g4")).join();
     assert!(outcome.is_err(), "the thread panicked");
 }
 
@@ -37,7 +37,7 @@ fn client_of(transport: &Arc<RecordingTransport>) -> SentryClient {
 fn reach(transport: &Arc<RecordingTransport>, n: usize) {
     let (done, wait) = mpsc::channel();
     let waiting = Arc::clone(transport);
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_log::spawn_thread(move || {
         waiting.reach(n);
         let _ = done.send(());
     });
@@ -77,8 +77,7 @@ fn g4_a_panic_is_an_event_and_the_old_hook_runs() {
     assert_eq!(OLD_HOOK_CALLS.load(Ordering::SeqCst), 1, "the old hook ran one time");
 
     // A panic on the thread of the transport is not sent (ruling 18: its consumer would wait on itself).
-    let outcome =
-        std::thread::Builder::new().name("sentry-transport".to_owned()).spawn(|| panic!("panic-marker-g4")).expect("a thread").join();
+    let outcome = ferrobase_log::thread("sentry-transport").spawn(|| panic!("panic-marker-g4")).expect("a thread").join();
     assert!(outcome.is_err(), "the thread panicked");
     assert_eq!(transport.envelopes().len(), 1, "no envelope for a panic on the transport thread");
     assert_eq!(OLD_HOOK_CALLS.load(Ordering::SeqCst), 2, "the old hook still ran");

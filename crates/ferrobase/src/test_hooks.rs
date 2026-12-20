@@ -246,7 +246,7 @@ pub(crate) fn dev_end_on_stdin(source: Box<dyn ChangeSource>) -> (Box<dyn Change
     }
     let (hooks_sender, hooks) = std::sync::mpsc::channel::<BackendHooks>();
     let (end_sender, end) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let Ok(hooks) = hooks.recv() else { return };
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
@@ -269,7 +269,7 @@ pub(crate) fn dev_end_on_stdin(source: Box<dyn ChangeSource>) -> (Box<dyn Change
 pub(crate) fn dev_hold_write_on_stdin() -> Option<std::sync::mpsc::Sender<BackendHooks>> {
     std::env::var_os(DEV_HOLD_WRITE_ON_STDIN)?;
     let (hooks_sender, hooks) = std::sync::mpsc::channel::<BackendHooks>();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let Ok(hooks) = hooks.recv() else { return };
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
@@ -304,7 +304,7 @@ pub(crate) fn hold_schema_evaluation(bundle: &str) {
 pub(crate) fn time_limit_on_stdin() -> Option<impl Future<Output = ()>> {
     std::env::var_os(TIME_LIMIT_ON_STDIN)?;
     let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
         let _ = sender.send(());

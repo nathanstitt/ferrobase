@@ -630,7 +630,7 @@ fn the_root_and_every_node_are_the_state_at_their_seq_while_a_writer_commits() {
     let stop = AtomicBool::new(false);
     let plan = plan(&["author", "comments_via_note"]);
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
+        let writer = ferrobase_spawn::spawn_scoped(scope, || {
             let mut k = 0_u64;
             while !stop.load(Ordering::Relaxed) && k < 3_000 {
                 k += 1;

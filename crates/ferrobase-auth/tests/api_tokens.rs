@@ -72,7 +72,7 @@ async fn marker(auth: &TestAuth, user: &str) -> u64 {
     let set: Row = [("name".to_string(), DataValue::Text(format!("marker {}", auth.clock().now_ms())))].into_iter().collect();
     let op = Op::Update { collection: users, id: user.to_string().into(), set };
     let database = auth.database().clone();
-    let (seq, ()) = tokio::task::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
+    let (seq, ()) = ferrobase_spawn::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
         .await
         .expect("the write ends")
         .expect("the marker");
@@ -512,9 +512,9 @@ async fn held_admin_sign_out(auth: &TestAuth, token: &str, target: &str) -> (tok
     let (reached, release) = auth.auth().hold_admin_write();
     let request = {
         let (http, target) = (auth.http().with_bearer(token), target.to_string());
-        tokio::spawn(async move { http.post(&format!("/api/auth/admin/users/{target}/sign-out"), &json!({})).await })
+        ferrobase_spawn::spawn(async move { http.post(&format!("/api/auth/admin/users/{target}/sign-out"), &json!({})).await })
     };
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("R47 reached its write");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("R47 reached its write");
     (request, release)
 }
 
@@ -637,7 +637,7 @@ async fn a_stale_disable_closes_token_sockets() {
                 Ok::<(), WriteError>(())
             })
             .expect("the disable and the enable");
-        tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker is held");
+        ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker is held");
         let waiting = || {
             auth.database()
                 .auth_read(|conn| conn.query_row("SELECT count(*) FROM _api_tokens WHERE revoked_at = 0", [], |row| row.get::<_, i64>(0)))

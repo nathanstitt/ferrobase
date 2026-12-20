@@ -70,7 +70,7 @@ pub fn wait_guarded(child: &mut Child) -> Result<ExitStatus, String> {
     let pid = child.id();
     let (sent, ended) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        ferrobase_log::spawn_scoped(scope, || {
             let _ = sent.send(child.wait());
         });
         match ended.recv_timeout(HANG_GUARD) {
@@ -262,7 +262,7 @@ pub fn exit_output(command: &mut Command) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     // The pipe of stderr is read on its own thread, so that a process that writes much to it never blocks.
-    let stderr = std::thread::spawn(move || {
+    let stderr = ferrobase_log::spawn_thread(move || {
         let mut bytes = Vec::new();
         stderr.read_to_end(&mut bytes).map(|_| bytes)
     });
@@ -297,7 +297,7 @@ pub fn exit_output(command: &mut Command) -> Output {
 pub fn guarded_output(command: &mut Command) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let read = |mut pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             let mut bytes = Vec::new();
             pipe.read_to_end(&mut bytes).map(|_| bytes)
         })

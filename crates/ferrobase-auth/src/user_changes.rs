@@ -94,8 +94,7 @@ impl UserChanges {
             handle(auth, changes);
         }
         let service: Weak<Auth> = Arc::downgrade(auth);
-        std::thread::Builder::new()
-            .name("ferrobase-auth-user-changes".into())
+        ferrobase_spawn::thread("ferrobase-auth-user-changes")
             .spawn(move || {
                 while let Ok(changes) = receiver.recv() {
                     // A service that has stopped does nothing: the rows stay in the table for the next open.

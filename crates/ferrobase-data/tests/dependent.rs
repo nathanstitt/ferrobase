@@ -447,7 +447,7 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
     );
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
+        let writer = ferrobase_spawn::spawn_scoped(scope, || {
             let mut n = 0;
             // at most 5 000 commits: alice then sees at most 2 500 notes, far below the row limit
             while !stop.load(Ordering::Relaxed) && n < 5_000 {

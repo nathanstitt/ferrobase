@@ -17,11 +17,11 @@ async fn listener(reply: String) -> (SocketAddr, Arc<AtomicUsize>) {
     let address = listener.local_addr().expect("address");
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&hits);
-    tokio::spawn(async move {
+    ferrobase_spawn::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             counted.fetch_add(1, Ordering::SeqCst);
             let reply = reply.clone();
-            tokio::spawn(async move {
+            ferrobase_spawn::spawn(async move {
                 let mut buffer = [0_u8; 4096];
                 let _ = stream.read(&mut buffer).await;
                 let _ = stream.write_all(reply.as_bytes()).await;
@@ -113,7 +113,7 @@ async fn the_proxy_of_the_environment_is_not_used() {
 async fn a_reset_connection_is_a_connect_kind() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
     let address = listener.local_addr().expect("address");
-    tokio::spawn(async move {
+    ferrobase_spawn::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             drop(stream);
         }

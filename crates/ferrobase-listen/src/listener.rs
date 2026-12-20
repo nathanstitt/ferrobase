@@ -165,11 +165,12 @@ impl Listener {
             stopping_lock: tokio::sync::Mutex::new(()),
         });
         let local = accepts.iter().filter_map(|accept| accept.local_addr().ok()).collect();
-        let loops: Vec<JoinHandle<()>> = accepts.into_iter().map(|accept| tokio::spawn(accept_loop(accept, shared.clone()))).collect();
+        let loops: Vec<JoinHandle<()>> =
+            accepts.into_iter().map(|accept| ferrobase_spawn::spawn(accept_loop(accept, shared.clone()))).collect();
         *shared.accepts.lock().unwrap_or_else(PoisonError::into_inner) = loops;
         let watched = shared.clone();
         let grace = limits.grace;
-        let watcher = tokio::spawn(async move {
+        let watcher = ferrobase_spawn::spawn(async move {
             let mut stop = stop;
             stopped(&mut stop).await;
             watched.stop(grace).await;
@@ -368,7 +369,7 @@ fn spawn_conn(shared: &Arc<Shared>, conn: Conn, place: Option<OwnedSemaphorePerm
     };
     // The lock is held over the spawn: a task that ends at once removes its entry only after the entry is in.
     let mut tasks = shared.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-    let task = tokio::spawn(async move {
+    let task = ferrobase_spawn::spawn(async move {
         let _guard = guard;
         serving.await;
     });

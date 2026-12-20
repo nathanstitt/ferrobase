@@ -511,7 +511,7 @@ impl Drop for Starting<'_> {
 
 /// Runs `work` on a blocking thread.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, AuthError> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| AuthError::storage("a blocking step of the operation stopped"))
+    ferrobase_log::spawn_blocking(work).await.map_err(|_| AuthError::storage("a blocking step of the operation stopped"))
 }
 
 impl Operations {
@@ -739,7 +739,7 @@ impl Operations {
     fn spawn_task(self: &Arc<Self>, task: Task, ended: Option<tokio::sync::oneshot::Sender<()>>) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let (database, id) = (task.context.database.clone(), task.id.clone());
-        tokio::spawn(async move {
+        ferrobase_log::spawn(async move {
             let run = std::panic::AssertUnwindSafe(this.run_task(task));
             if futures_util::FutureExt::catch_unwind(run).await.is_err() {
                 tracing::error!(operation = %id, "operation_panicked: the task of the operation panicked");
@@ -796,7 +796,7 @@ impl Operations {
         let mut secret_keys: Vec<String> = dir.registry.secret_keys().map(String::from).collect();
         secret_keys.extend(settings.secret_keys);
         // The reads of the plan block (the database, the `dbstat` counts): on a blocking thread, with the app back after.
-        let (plan, app) = tokio::task::spawn_blocking(move || {
+        let (plan, app) = ferrobase_log::spawn_blocking(move || {
             let read = super::record::read_only(&data)
                 .map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?
                 .ok_or_else(|| OpRefused::new("no_database", "the database is gone"))?;
@@ -871,7 +871,7 @@ impl Operations {
         }
         let channel = self.channel();
         let (data, platforms, check_channel) = (self.parts.data.clone(), native.platforms.clone(), channel.clone());
-        let (planned_back, schema_version, lines) = tokio::task::spawn_blocking(move || {
+        let (planned_back, schema_version, lines) = ferrobase_log::spawn_blocking(move || {
             let version = backend::schema_version_of(&planned.new_app);
             let new = native_modules_of(&planned.new_app);
             let lines = if platforms.is_empty() {
@@ -1082,7 +1082,7 @@ impl Operations {
         let pool = self.until_stop("load", async {
             record("load").await.map_err(|message| failed("storage", "load", message))?;
             // The free memory comes from files of `/proc` and of the cgroup: read on a blocking thread.
-            let free = tokio::task::spawn_blocking(free_memory)
+            let free = ferrobase_log::spawn_blocking(free_memory)
                 .await
                 .map_err(|error| failed("memory_read_failed", "memory", format!("the free memory was not read: {error}")))?;
             memory_check(request, planned.memory_need, free).map_err(|refused| failed(&refused.code, "memory", refused.message))?;
@@ -1172,7 +1172,7 @@ impl Operations {
         // It reads the migration files and the mail templates of the new set: on a blocking thread.
         let next = {
             let (rust_packages, old, pool) = (self.parts.rust_packages.clone(), old.clone(), pool.clone());
-            tokio::task::spawn_blocking(move || next_generation(&rust_packages, &old, set, &pool)).await
+            ferrobase_log::spawn_blocking(move || next_generation(&rust_packages, &old, set, &pool)).await
         };
         let (next_generation, next) = match next {
             Ok(Ok(next)) => next,
@@ -1227,7 +1227,7 @@ impl Operations {
             }
         };
         let database = context.database.clone();
-        let result = match tokio::task::spawn_blocking(move || database.operation(work, next, swap)).await {
+        let result = match ferrobase_log::spawn_blocking(move || database.operation(work, next, swap)).await {
             Ok(result) => result,
             Err(error) => {
                 self.after_failure(context, &pool, &stopped).await;
@@ -1528,7 +1528,7 @@ impl Operations {
                 Ok(())
             }
         };
-        tokio::task::spawn_blocking(make)
+        ferrobase_log::spawn_blocking(make)
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| format!("the build directory {} cannot be made: {error}", ops_dir.display()))?;
@@ -1544,7 +1544,7 @@ impl Operations {
     /// operation stopped stays stopped and inactive with `restart_needed` until a restart (ruling 7).
     async fn after_failure(&self, context: &Context, pool: &Arc<Pool>, stopped: &[PackageName]) {
         let pool = pool.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || pool.retire()).await {
+        if let Err(error) = ferrobase_log::spawn_blocking(move || pool.retire()).await {
             tracing::error!(error = %error, "the pool of a failed operation did not end");
         }
         if stopped.is_empty() {
@@ -1589,7 +1589,7 @@ impl Operations {
                 settled.await;
                 jobs.await;
                 let rest = limit.saturating_sub(started.elapsed());
-                tokio::task::spawn_blocking(move || pool.wait_idle(rest, &cancel)).await.unwrap_or(false)
+                ferrobase_log::spawn_blocking(move || pool.wait_idle(rest, &cancel)).await.unwrap_or(false)
             }
         };
         let mut stop = self.stop.subscribe();
@@ -1607,7 +1607,7 @@ impl Operations {
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         old_pool.wake_waits();
         let retired = old_pool.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || retired.retire()).await {
+        if let Err(error) = ferrobase_log::spawn_blocking(move || retired.retire()).await {
             tracing::error!(error = %error, "the old pool did not end");
         }
         tracing::info!(event = "pool_retired", generation = old.number, "pool_retired: the pool of generation {} ended", old.number);
@@ -1752,7 +1752,7 @@ mod tests {
             let mut guard = RunGuard::new(one_run.try_take(HOLDER_OPERATION).unwrap());
             guard.trim = Some((app.clone(), data.clone()));
             let (held, holding) = tokio::sync::oneshot::channel();
-            runtime.spawn(async move {
+            ferrobase_log::spawn_on(runtime.handle(), async move {
                 let _guard = guard;
                 let _ = held.send(());
                 std::future::pending::<()>().await;

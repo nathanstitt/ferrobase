@@ -163,7 +163,7 @@ impl Server {
     /// The same, as a task: the test goes on while the call runs.
     fn spawn_route(&self, request: RouteRequest) -> tokio::task::JoinHandle<RouteResponse> {
         let pool = self.pool.clone();
-        self.runtime.spawn(async move { pool.route(request, limits()).await })
+        ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits()).await })
     }
 
     /// The text of the field `field` of the row `id`, or `None` for no row.

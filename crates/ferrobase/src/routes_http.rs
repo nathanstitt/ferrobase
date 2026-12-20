@@ -218,7 +218,7 @@ impl RouteCaller for AuthRouteCaller {
         let token_text = token.to_string();
         let token = token_text.clone();
         Box::pin(async move {
-            let identity = match tokio::task::spawn_blocking(move || authenticator.authenticate(&token)).await {
+            let identity = match ferrobase_log::spawn_blocking(move || authenticator.authenticate(&token)).await {
                 Ok(Ok(identity)) => identity,
                 Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
                 Err(error) => {
@@ -539,12 +539,12 @@ pub(crate) async fn drain_with(mut frames: BodyStream<Body>, clock: &dyn Clock, 
 /// Drains `body` on a task of its own, so that the answer goes out first.
 fn drain_later(service: &Arc<RouteService>, frames: BodyStream<Body>) {
     let service = service.clone();
-    tokio::spawn(async move { drain(frames, &service).await });
+    ferrobase_log::spawn(async move { drain(frames, &service).await });
 }
 
 /// [`drain_later`] with the clock and the limits given: the file routes use it with no route service.
 pub(crate) fn drain_later_with(frames: BodyStream<Body>, clock: Arc<dyn Clock>, bytes: u64, wait: Duration) {
-    tokio::spawn(async move { drain_with(frames, clock.as_ref(), bytes, wait).await });
+    ferrobase_log::spawn(async move { drain_with(frames, clock.as_ref(), bytes, wait).await });
 }
 
 /// The bytes of one body that wait for a place: counted in the total of the service until the call has its answer.
@@ -640,7 +640,7 @@ async fn request_body<'a>(
     }
     if stream {
         let (sender, chunks) = mpsc::channel(BODY_CHUNKS);
-        tokio::spawn(pump(frames, sender, limit, service.clone()));
+        ferrobase_log::spawn(pump(frames, sender, limit, service.clone()));
         return Ok(Taken { body: Some(RouteBody { chunks, limit }), bytes: None });
     }
     let mut bytes = Reservation { service, bytes: 0 };
@@ -1014,7 +1014,7 @@ mod tests {
         let (_sender, frames) = fed();
         let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
         let start = Instant::now();
-        tokio::spawn(pump(frames, chunks, 1024, service.clone()));
+        ferrobase_log::spawn(pump(frames, chunks, 1024, service.clone()));
         // The guard turns a missing cut into a failed assertion: the paused clock gets to it when the pump has no timer.
         let cut = tokio::time::timeout(service.settings.stream_idle * 2, receiver.recv()).await;
         assert!(matches!(cut, Ok(Some(Err(BodyEnd::Cut)))), "the body is cut at the idle limit: {cut:?}");
@@ -1040,7 +1040,7 @@ mod tests {
         let (sender, frames) = fed();
         let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
         let start = Instant::now();
-        let ended = tokio::spawn(pump(frames, chunks, 10, service.clone()));
+        let ended = ferrobase_log::spawn(pump(frames, chunks, 10, service.clone()));
         sender.send(Ok(Bytes::from(vec![1_u8; 64]))).await.unwrap();
         assert!(matches!(receiver.recv().await, Some(Ok(chunk)) if chunk.len() == 10));
         assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::TooLarge))));
@@ -1102,7 +1102,7 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        ferrobase_log::spawn(async move { axum::serve(listener, router).await });
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         client.write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n").await.unwrap();
         let mut answer = Vec::new();

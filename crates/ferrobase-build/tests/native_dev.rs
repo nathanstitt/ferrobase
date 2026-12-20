@@ -858,7 +858,7 @@ async fn an_older_bundle_request_does_not_replace_the_kept_text_of_a_newer_build
     let (dev, _) = start(&app).await;
     let dev = Arc::new(dev);
     let (reached, release) = dev.hold_next_bundle();
-    let older = tokio::spawn({
+    let older = ferrobase_spawn::spawn({
         let dev = dev.clone();
         async move { dev.bundle_for("a").await.unwrap() }
     });

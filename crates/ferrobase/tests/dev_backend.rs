@@ -44,7 +44,7 @@ async fn start() -> Harness {
 /// (`ferrobase auth`, part 1c); the user is made first when it is missing.
 async fn token(h: &Harness, name: &str) -> String {
     let (data, name) = (h.data.clone(), name.to_string());
-    tokio::task::spawn_blocking(move || common::token_for(&data, &name)).await.unwrap()
+    ferrobase_log::spawn_blocking(move || common::token_for(&data, &name)).await.unwrap()
 }
 
 /// The next `backend` event (the events of the web task before it are skipped): its state, schema version and message.
@@ -741,12 +741,12 @@ async fn a_stop_during_the_first_start_waits_for_it_with_the_lock_held() {
     let mut options = Harness::options(&app, &data, NO_LISTENER_PORT);
     options.threads = threads.clone();
     let (_sender, source) = ChannelSource::new();
-    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    let start = ferrobase_log::spawn(DevSession::start(options, Box::new(source)));
     tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
     start.abort();
     assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
     assert!(lock_is_held(&data).1, "the lock of the data directory is free while the start runs");
-    let mut end = tokio::spawn({
+    let mut end = ferrobase_log::spawn({
         let threads = threads.clone();
         async move { threads.end().await }
     });
@@ -778,7 +778,7 @@ async fn a_stop_during_the_first_build_stops_the_backend_in_order() {
     let mut options = Harness::options(&app, &data, NO_LISTENER_PORT);
     options.threads = threads.clone();
     let (_sender, source) = ChannelSource::new();
-    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    let start = ferrobase_log::spawn(DevSession::start(options, Box::new(source)));
     tokio::time::timeout(HANG_GUARD, entered).await.expect("the first build was not reached").unwrap();
     start.abort();
     assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
@@ -800,7 +800,7 @@ async fn the_last_close_closes_the_database_of_a_start_that_runs() {
     let mut options = Harness::options(&app, &data, NO_LISTENER_PORT);
     options.threads = threads.clone();
     let (_sender, source) = ChannelSource::new();
-    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    let start = ferrobase_log::spawn(DevSession::start(options, Box::new(source)));
     tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not open its database").unwrap();
     start.abort();
     assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
@@ -1113,7 +1113,7 @@ async fn dev_captures_its_mail() {
     .await;
     token(&h, "alice").await;
     let (data, id) = (h.data.clone(), test_id("alice"));
-    let answer = tokio::task::spawn_blocking(move || common::auth_json(&data, &["reset-mfa", "--user", &id], "")).await.unwrap();
+    let answer = ferrobase_log::spawn_blocking(move || common::auth_json(&data, &["reset-mfa", "--user", &id], "")).await.unwrap();
     assert_eq!(answer["ok"], true, "{answer}");
     h.hooks.mails_settled().await;
     let captured = std::fs::read_to_string(h.data.join("captured-mail.jsonl")).expect("the capture file");
