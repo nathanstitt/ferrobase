@@ -231,7 +231,6 @@ impl Secrets {
     /// [`MAX_SECRET_BYTES`] or holds a NUL; `forbidden` for a user who is not a superuser; `shard_level_key` in an org
     /// of a shard for a key that the service holds ([`Auth::supervise`]); `storage`.
     pub fn set(&self, auth: &Auth, actor: &Actor, key: &str, value: Zeroizing<String>) -> AuthResult<SecretView> {
-        auth.refuse_held_key(key)?;
         self.check_key(key)?;
         check_value(&value)?;
         let repeat = self.repeat.get(key).copied();
@@ -239,6 +238,7 @@ impl Secrets {
             check_item(&value, item_key)?;
         }
         superuser_only(actor)?;
+        auth.refuse_held_key(key)?;
         let service = auth.arc()?;
         let refusal = Refusal::default();
         let kept = refusal.clone();
@@ -291,9 +291,9 @@ impl Secrets {
     /// read any more can be removed: it is the only way to clear it); `forbidden` for a user who is not a superuser;
     /// `shard_level_key` in an org of a shard for a key that the service holds ([`Auth::supervise`]); `storage`.
     pub fn remove(&self, auth: &Auth, actor: &Actor, key: &str) -> AuthResult<bool> {
-        auth.refuse_held_key(key)?;
         let not_a_key = self.check_key(key).err();
         superuser_only(actor)?;
+        auth.refuse_held_key(key)?;
         let refusal = Refusal::default();
         let kept = refusal.clone();
         let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());

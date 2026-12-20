@@ -182,10 +182,12 @@ impl Layers {
     /// file, the configuration file and `package.json`. The settings and the env file of the supervisor may hold such a
     /// key; they are not checked here.
     ///
+    /// The keys of `judged` are not refused here: the caller judges them (an org may narrow `fetch.allowCidr`).
+    ///
     /// # Errors
     /// A `ConfigError` that starts with `shard_level_key` and names the key and the file, never the value.
-    pub fn check_org_files(&self, registry: &Registry) -> Result<(), ConfigError> {
-        let of_shard = |key: &str| registry.spec(key).is_some_and(|spec| spec.level == Level::Shard);
+    pub fn check_org_files(&self, registry: &Registry, judged: &[&str]) -> Result<(), ConfigError> {
+        let of_shard = |key: &str| !judged.contains(&key) && registry.spec(key).is_some_and(|spec| spec.level == Level::Shard);
         let refused = |key: &str, source: &Source| {
             refuse(format!(
                 "shard_level_key: the key {key} in {} is a key of the shard: only the supervisor sets it for an org",
@@ -193,7 +195,7 @@ impl Layers {
             ))
         };
         for (name, from) in self.env.names().filter(|(_, from)| *from == EnvSource::File) {
-            if let Some(spec) = registry.by_env_name(name).filter(|spec| spec.level == Level::Shard) {
+            if let Some(spec) = registry.by_env_name(name).filter(|spec| of_shard(spec.key)) {
                 return Err(refused(spec.key, &Source::Env(name.to_string(), from)));
             }
         }
@@ -202,7 +204,7 @@ impl Layers {
         {
             return Err(refused(key, &Source::File(file.path().to_path_buf())));
         }
-        if let Some(spec) = registry.keys().find(|spec| spec.level == Level::Shard && self.package_value(spec.key).is_some()) {
+        if let Some(spec) = registry.keys().find(|spec| of_shard(spec.key) && self.package_value(spec.key).is_some()) {
             return Err(refused(spec.key, &Source::Package));
         }
         Ok(())

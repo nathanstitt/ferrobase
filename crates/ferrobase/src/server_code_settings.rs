@@ -190,7 +190,9 @@ impl ServerCodeSettings {
         code_key("routes.bodyLimitMb"),
         code_key("routes.streamLimitMb"),
         code_key("routes.streamLimitMs"),
-        KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true, level: Level::Org },
+        // A key of the shard: the ranges open hosts of the shard to the server code of an org. An org may only narrow
+        // them (`shard_settings::org_start`).
+        KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true, level: Level::Shard },
         code_key("fetch.calls"),
         code_key("fetch.connections"),
     ];
@@ -500,7 +502,7 @@ impl RouteFlags {
 
 /// The ranges of a key of a list kind from the layers (a list, or one text with the ranges between commas); `None`
 /// when no layer has the key. Each range has the rule of `--fetch-allow-cidr`.
-fn ranges_from(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(Vec<IpNet>, Source)>> {
+pub(crate) fn ranges_from(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(Vec<IpNet>, Source)>> {
     let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
     let Raw::Texts(texts) = raw else { bail!("the setting {key} ({}): must be a list of texts", source.describe(key)) };
     let parse = cidr();

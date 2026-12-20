@@ -25,6 +25,12 @@ const fn backup_key_spec(key: &'static str, place: Place) -> KeySpec {
     KeySpec { key, place, repeat: false, level: Level::Org }
 }
 
+/// A path key of the backups: of the shard (plan 9-1), as a path of an org file could name the directory of another
+/// org. Only the supervisor gives it.
+const fn backup_path_key(key: &'static str) -> KeySpec {
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
+}
+
 /// The store of the sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupTargetChoice {
@@ -65,7 +71,7 @@ impl BackupSettings {
     pub const KEYS: &'static [KeySpec] = &[
         backup_key_spec("backup.schedule", Place::Deployment),
         backup_key_spec("backup.target", Place::Deployment),
-        backup_key_spec("backup.dir", Place::Deployment),
+        backup_path_key("backup.dir"),
         backup_key_spec("backup.keep", Place::Deployment),
         backup_key_spec("backup.s3.endpoint", Place::Deployment),
         backup_key_spec("backup.s3.region", Place::Deployment),

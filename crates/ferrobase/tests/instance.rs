@@ -10,8 +10,8 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
-    PUBLIC_URL, copy_dir, example_copy,
-    in_process::{backup_in, org_layers},
+    copy_dir, example_copy,
+    in_process::{backup_in, org_layers, prebuilt_of},
     private_dir,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings};
@@ -23,26 +23,41 @@ use tower::ServiceExt as _;
 /// The peer of each request: a loopback address, as the shard front gives it.
 const PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 40_000);
 
-/// The spec of an instance of `app` on `data`, with the settings of `serve_counted`.
-fn spec<'a>(app: &'a Path, data: &'a Path, embedding: Embedding) -> InstanceSpec<'a> {
-    let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
-    let settings = Settings { auth: ferrobase::AuthStart { flags, ..Default::default() }, backup: backup_in(data), ..Settings::default() };
-    InstanceSpec {
-        app_dir: app,
-        data,
-        prebuilt: None,
-        source_maps: false,
-        settings,
-        auth: AuthServe::product(),
-        engine_counts: EngineCounts::new(),
-        embedding,
-    }
+/// An org of a shard: its app, its build (an org never builds, ruling 2b), its data directory and the private directory
+/// of its supervisor, which holds the env file.
+struct Org {
+    app: tempfile::TempDir,
+    prebuilt: tempfile::TempDir,
+    data: tempfile::TempDir,
+    supervisor: tempfile::TempDir,
 }
 
-/// A supervised spec, with the org `org`: the public URL comes from the `set` of the supervisor, and its env file is in
-/// the data directory.
-fn supervised<'a>(app: &'a Path, data: &'a Path, org: &str) -> InstanceSpec<'a> {
-    spec(app, data, Embedding::Supervised { org: org.to_string(), layers: org_layers(data, "") })
+impl Org {
+    /// An org of `app`, built.
+    fn of(app: tempfile::TempDir) -> Org {
+        let prebuilt = prebuilt_of(app.path());
+        Org { app, prebuilt, data: private_dir(), supervisor: private_dir() }
+    }
+
+    /// An org of a copy of the example, built.
+    fn example() -> Org {
+        Org::of(example_copy())
+    }
+
+    /// The supervised spec of this org with the name `org`: the public URL comes from the `set` of the supervisor.
+    fn spec(&self, org: &str) -> InstanceSpec<'_> {
+        let settings = Settings { backup: backup_in(self.data.path()), ..Settings::default() };
+        InstanceSpec {
+            app_dir: self.app.path(),
+            data: self.data.path(),
+            prebuilt: Some(self.prebuilt.path()),
+            source_maps: false,
+            settings,
+            auth: AuthServe::product(),
+            engine_counts: EngineCounts::new(),
+            embedding: Embedding::Supervised { org: org.to_string(), layers: org_layers(self.supervisor.path(), "") },
+        }
+    }
 }
 
 /// The layers of a supervised `spec`.
@@ -62,6 +77,17 @@ async fn open(spec: InstanceSpec<'_>) -> anyhow::Result<Opened> {
 async fn close(instance: Instance) {
     let closed = tokio::time::timeout(HANG_GUARD, instance.close(1001)).await.expect("the close ends");
     assert!(closed.is_ok(), "the close stops in order: {closed:?}");
+}
+
+/// The error of an open of `spec` that must be refused. An open that succeeds is closed in order, then fails the test.
+async fn refused(spec: InstanceSpec<'_>, what: &str) -> anyhow::Error {
+    match open(spec).await {
+        Err(error) => error,
+        Ok(opened) => {
+            close(opened.instance).await;
+            panic!("{what}: the open is not refused");
+        }
+    }
 }
 
 /// The status and the body text of a request to the router of `instance`.
@@ -88,8 +114,8 @@ async fn json_of(instance: &Instance, method: &str, path: &str, body: Option<Val
 /// N1: a supervised instance serves the app through its router, and binds no TCP port: its ready value has no `url`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_supervised_instance_answers_through_its_router() {
-    let (app, data) = (example_copy(), private_dir());
-    let Opened { instance, ready } = open(supervised(app.path(), data.path(), "acme")).await.unwrap();
+    let org = Org::example();
+    let Opened { instance, ready } = open(org.spec("acme")).await.unwrap();
     assert_eq!(ready["event"], "ready", "{ready}");
     assert!(ready.get("url").is_none(), "a supervised instance listens on no port: {ready}");
     assert!(ready.get("tls").is_none(), "a supervised instance starts no TLS service: {ready}");
@@ -103,15 +129,15 @@ async fn a_supervised_instance_answers_through_its_router() {
 /// its twin before the close fails with `data_dir_locked`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_ends_the_instance_and_frees_the_lock() {
-    let (app, data) = (example_copy(), private_dir());
-    let first = open(supervised(app.path(), data.path(), "acme")).await.unwrap().instance;
-    let refused = open(supervised(app.path(), data.path(), "acme-twin")).await.err().expect("the twin open is refused");
+    let org = Org::example();
+    let first = open(org.spec("acme")).await.unwrap().instance;
+    let refused = refused(org.spec("acme-twin"), "the twin open").await;
     assert!(format!("{refused:#}").contains("data_dir_locked"), "the twin open fails with data_dir_locked: {refused:#}");
     let (status, _) = request(&first, "GET", "/", None).await;
     assert_eq!(status, 200, "the first instance still serves after the refused twin");
     close(first).await;
 
-    let second = open(supervised(app.path(), data.path(), "acme")).await.unwrap().instance;
+    let second = open(org.spec("acme")).await.unwrap().instance;
     let (status, _) = request(&second, "GET", "/", None).await;
     assert_eq!(status, 200, "the second open of the closed directory serves");
     close(second).await;
@@ -130,9 +156,9 @@ fn two_apps_example() -> tempfile::TempDir {
 /// N3: two instances in one process, each on its own data directory: the router of each one answers its own value only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_instances_in_one_process() {
-    let (app_a, data_a, app_b, data_b) = (two_apps_example(), private_dir(), two_apps_example(), private_dir());
-    let a = open(supervised(app_a.path(), data_a.path(), "a")).await.unwrap().instance;
-    let b = open(supervised(app_b.path(), data_b.path(), "b")).await.unwrap().instance;
+    let (org_a, org_b) = (Org::of(two_apps_example()), Org::of(two_apps_example()));
+    let a = open(org_a.spec("a")).await.unwrap().instance;
+    let b = open(org_b.spec("b")).await.unwrap().instance;
     let kv = "/api/notes/two-apps/kv";
     assert_eq!(json_of(&a, "POST", kv, Some(json!({"value": "of A"}))).await["ok"], true);
     assert_eq!(json_of(&a, "GET", kv, None).await["value"], "of A", "A reads its value");
@@ -150,14 +176,15 @@ async fn two_instances_in_one_process() {
 /// with no bind is N1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listener_bind_refuses_a_supervised_open() {
-    let (app, data) = (example_copy(), private_dir());
+    let app = example_copy();
     let file = app.path().join("package.json");
     let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     package["ferrobase"]["packages"] = json!(["fbtest"]);
     std::fs::write(file, package.to_string()).unwrap();
-    let mut spec = supervised(app.path(), data.path(), "acme");
+    let org = Org::of(app);
+    let mut spec = org.spec("acme");
     layers_of(&mut spec).set.insert("listeners.bind".to_string(), "fbtest.greet=127.0.0.1:0/plain".to_string());
-    let refused = open(spec).await.err().expect("a bind refuses the open");
+    let refused = refused(spec, "a bind").await;
     assert!(format!("{refused:#}").contains("invalid_config: the supervisor gives listeners.bind"), "{refused:#}");
 }
 
@@ -165,22 +192,37 @@ async fn a_listener_bind_refuses_a_supervised_open() {
 /// `invalid_config`, before the files are read; the twin with `tls.mode` off is N1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tls_on_refuses_a_supervised_open() {
-    let (app, data) = (example_copy(), private_dir());
-    let mut spec = supervised(app.path(), data.path(), "acme");
+    let org = Org::example();
+    let mut spec = org.spec("acme");
     let set = &mut layers_of(&mut spec).set;
     set.insert("http.publicUrl".to_string(), "https://acme.example.com".to_string());
     set.insert("tls.mode".to_string(), "files".to_string());
-    set.insert("tls.certFile".to_string(), data.path().join("no.crt").display().to_string());
-    set.insert("tls.keyFile".to_string(), data.path().join("no.key").display().to_string());
-    let refused = open(spec).await.err().expect("tls.mode on refuses the open");
+    set.insert("tls.certFile".to_string(), org.supervisor.path().join("no.crt").display().to_string());
+    set.insert("tls.keyFile".to_string(), org.supervisor.path().join("no.key").display().to_string());
+    let refused = refused(spec, "tls.mode on").await;
     assert!(format!("{refused:#}").contains("invalid_config: the supervisor gives tls.mode on"), "{refused:#}");
+}
+
+/// Ruling 2b: a shard never builds. A supervised open with no prebuilt directory, or with a native platform that no
+/// prebuilt native directory gives, is `prebuilt_required`; the twin with the prebuilt directory is N1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_supervised_open_needs_a_prebuilt_directory() {
+    let org = Org::example();
+    let mut spec = org.spec("acme");
+    spec.prebuilt = None;
+    let error = refused(spec, "no prebuilt directory").await;
+    assert!(format!("{error:#}").starts_with("prebuilt_required"), "{error:#}");
+    let mut spec = org.spec("acme");
+    spec.settings.native.platforms = vec![ferrobase_build::Platform::Ios];
+    let error = refused(spec, "a native platform to build").await;
+    assert!(format!("{error:#}").starts_with("prebuilt_required"), "{error:#}");
 }
 
 /// The engine counts of a spec are the ones that `kept_full` watches: counts past their bound end it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kept_full_ends_when_the_counts_pass_their_bound() {
-    let (app, data) = (example_copy(), private_dir());
-    let mut spec = supervised(app.path(), data.path(), "acme");
+    let org = Org::example();
+    let mut spec = org.spec("acme");
     let counts = EngineCounts::new();
     spec.engine_counts = Arc::clone(&counts);
     let instance = open(spec).await.unwrap().instance;

@@ -24,7 +24,7 @@ use axum::extract::ConnectInfo;
 use axum::http::Request;
 use common::{
     copy_dir, example_copy,
-    in_process::{backup_in, org_layers},
+    in_process::{backup_in, org_layers, prebuilt_of},
     private_dir, token_for,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
@@ -48,7 +48,8 @@ struct App {
     /// The port of the loopback listener that serves the router (for the sync socket).
     port: u16,
     data: tempfile::TempDir,
-    _app: tempfile::TempDir,
+    /// The app, the private directory of the supervisor and the prebuilt directory.
+    _dirs: [tempfile::TempDir; 3],
     serving: tokio::task::JoinHandle<()>,
     /// An access token of [`USER`].
     token: String,
@@ -115,17 +116,19 @@ async fn open() -> App {
     let env = data.path().join(".env");
     std::fs::write(&env, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
     std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
-    // The public URL comes from the `set` of the supervisor (plan 9-1, ruling 7).
+    // The public URL comes from the `set` of the supervisor (plan 9-1, ruling 7), whose env file is in its own private
+    // directory; a shard never builds (ruling 2b), so the app is built first.
+    let (supervisor, prebuilt) = (private_dir(), prebuilt_of(app.path()));
     let settings = Settings { backup: backup_in(data.path()), ..Settings::default() };
     let spec = InstanceSpec {
         app_dir: app.path(),
         data: data.path(),
-        prebuilt: None,
+        prebuilt: Some(prebuilt.path()),
         source_maps: false,
         settings,
         auth: AuthServe::product(),
         engine_counts: EngineCounts::new(),
-        embedding: Embedding::Supervised { org: "acme".to_string(), layers: org_layers(data.path(), "") },
+        embedding: Embedding::Supervised { org: "acme".to_string(), layers: org_layers(supervisor.path(), "") },
     };
     let instance = tokio::time::timeout(HANG_GUARD, Instance::open(spec)).await.expect("the open ends").unwrap().instance;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -136,7 +139,7 @@ async fn open() -> App {
     });
     let at = data.path().to_path_buf();
     let token = tokio::task::spawn_blocking(move || token_for(&at, USER)).await.unwrap();
-    App { instance, port, data, _app: app, serving, token }
+    App { instance, port, data, _dirs: [app, supervisor, prebuilt], serving, token }
 }
 
 /// The status, the `Retry-After` header and the JSON body of an answer.

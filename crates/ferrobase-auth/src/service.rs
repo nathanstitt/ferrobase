@@ -750,13 +750,16 @@ impl Auth {
         first
     }
 
-    /// Refuses an admin write of `key` when the service holds it ([`Auth::supervise`]).
+    /// Refuses an admin write of `key` when the service holds it ([`Auth::supervise`]): `held` names the key, or its env
+    /// name (a secret of a package that the env file of the supervisor gives). The caller checks the role of the actor
+    /// first, so that a user who may not write learns nothing of the held keys.
     ///
     /// # Errors
     ///
     /// `shard_level_key` (403), with the key.
     pub(crate) fn refuse_held_key(&self, key: &str) -> AuthResult<()> {
-        if self.held_keys.get().is_some_and(|held| held.contains(key)) {
+        let held = |held: &BTreeSet<String>| held.contains(key) || held.contains(&ferrobase_config::Registry::env_name(key));
+        if self.held_keys.get().is_some_and(held) {
             return Err(AuthError::new(
                 "shard_level_key",
                 403,

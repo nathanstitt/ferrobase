@@ -72,6 +72,9 @@ enum Command {
         /// The port of a standalone instance on 127.0.0.1; 0 is a free port.
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// A directory of `ferrobase build`; an org of a shard needs one.
+        #[arg(long, value_name = "DIR")]
+        prebuilt: Option<PathBuf>,
     },
     /// `ferrobase config`, with the registry of the test keys (`probe.secret`): the shipped binary has none of them.
     Config {
@@ -160,7 +163,9 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             test_without_rust_package,
             test_hold_seed,
         } => (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package, test_hold_seed),
-        Command::InstanceOpen { app, data, org, env_file, set, port } => return instance_open(&app, &data, org, env_file, set, port).await,
+        Command::InstanceOpen { app, data, org, env_file, set, port, prebuilt } => {
+            return instance_open(&app, &data, org, env_file, set, port, prebuilt).await;
+        }
         Command::Config { command } => {
             let outcome = ferrobase::config_command::run(command, registry()?).await?;
             print!("{}", outcome.stdout);
@@ -232,6 +237,7 @@ async fn instance_open(
     env_file: Option<PathBuf>,
     set: Vec<(String, String)>,
     port: u16,
+    prebuilt: Option<PathBuf>,
 ) -> anyhow::Result<u8> {
     let backup = ferrobase::backup_settings::BackupSettings {
         target: ferrobase::backup_settings::BackupTargetChoice::Local {
@@ -251,7 +257,7 @@ async fn instance_open(
     let spec = ferrobase::InstanceSpec {
         app_dir: app,
         data,
-        prebuilt: None,
+        prebuilt: prebuilt.as_deref(),
         source_maps: false,
         settings,
         auth: ferrobase::AuthServe::product(),

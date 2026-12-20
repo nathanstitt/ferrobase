@@ -15,6 +15,16 @@ pub fn org_layers(dir: &Path, env: &str) -> ferrobase::shard_settings::OrgLayers
     ferrobase::shard_settings::OrgLayers::new(set, file)
 }
 
+/// A prebuilt directory of `app`: the output of `ferrobase build` (an org of a shard never builds, plan 9-1 ruling 2b).
+/// The build runs with the empty environment of [`super::ferrobase`].
+pub fn prebuilt_of(app: &Path) -> tempfile::TempDir {
+    let out = super::private_dir();
+    let mut build = super::ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]);
+    let output = super::guarded_output(&mut build);
+    assert!(output.status.success(), "the build of {}: {}", app.display(), String::from_utf8_lossy(&output.stderr));
+    out
+}
+
 /// The backup settings with the default directory of `data` (`Settings::default` has no data directory to resolve).
 pub fn backup_in(data: &Path) -> ferrobase::backup_settings::BackupSettings {
     ferrobase::backup_settings::BackupSettings {
