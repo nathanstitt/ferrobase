@@ -323,7 +323,7 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
             waiting
         };
         for number in start {
-            tokio::spawn(dispatch_generation(shared.clone(), number));
+            ferrobase_log::spawn(dispatch_generation(shared.clone(), number));
         }
         notified.await;
     }
@@ -360,7 +360,7 @@ async fn dispatch_generation(shared: Arc<Shared>, number: u64) {
         // The guard is made here and moved into the task: a task that is dropped before its first poll (the drop of
         // this runtime) still counts the end of its run and logs it as lost.
         let running = Running::of(&shared, &run);
-        tokio::spawn(run_one(place, run, running));
+        ferrobase_log::spawn(run_one(place, run, running));
     }
 }
 

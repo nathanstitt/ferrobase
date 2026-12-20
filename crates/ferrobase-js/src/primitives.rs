@@ -1092,7 +1092,7 @@ pub(crate) fn hook_request(
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
     // The work runs in the context of its call (its span and its subscriber), as the writer does.
     let context = crate::TraceContext::capture();
-    match tokio::task::spawn_blocking(move || context.run(work)).await {
+    match ferrobase_log::spawn_blocking(move || context.run(work)).await {
         Ok(result) => result,
         Err(cause) => Err(error("server_error", format!("a database call of server code failed: {cause}"))),
     }

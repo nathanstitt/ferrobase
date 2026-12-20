@@ -229,7 +229,8 @@ pub struct Settings {
     /// The convert service (`convert.*`).
     pub convert: ferrobase_convert::service::ConvertSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
-    /// from the first step of `main`, with its filter off until the start opens the log database.
+    /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
+    /// puts the delivery of its own dispatch here (`Instance::open`, plan 9-1, ruling 16).
     pub delivery: Option<ferrobase_log::layer::Delivery>,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
@@ -1390,7 +1391,9 @@ async fn start(
             log.delivery().open_database(data, config).map_err(anyhow::Error::new)?;
             tracing::info!(event = "log_database_open", level = %config.level, "the log database is open");
         }
-        ferrobase_log::sentry::install_panic_hook(log.delivery());
+        // One hook for the process: it writes a panic to the default dispatch of the thread that panics (plan 9-1,
+        // ruling 17), which is the subscriber of `serve`, or the dispatch of the org while the work of an org runs.
+        ferrobase_log::sentry::install_panic_hook();
     }
     // A mail value that the sender refuses stops the start here, not at the first send.
     let public_host = auth_inputs.settings.public_url.host_str().unwrap_or("localhost").to_owned();

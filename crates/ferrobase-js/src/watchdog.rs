@@ -20,7 +20,7 @@ use crate::{RuntimeThread, THREAD_GRACE, after, shared};
 /// pool; the drop of the runtime then drops each run that still runs.
 pub(crate) fn spawn(shared: &Arc<Shared>) -> std::io::Result<()> {
     let shared = shared.clone();
-    std::thread::Builder::new().name("ferrobase-js-watchdog".to_string()).spawn(move || {
+    ferrobase_log::thread("ferrobase-js-watchdog").spawn(move || {
         let _dispatch = tracing::dispatcher::set_default(&shared.dispatch);
         match tokio::runtime::Builder::new_current_thread().enable_time().build() {
             Ok(runtime) => runtime.block_on(async {

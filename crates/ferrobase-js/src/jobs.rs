@@ -374,7 +374,7 @@ fn attempts_limit(registrations: &Registrations, settings: &JobSettings, package
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     // The work runs in the context of its caller (the span of a run, the subscriber of the runner).
     let context = crate::TraceContext::capture();
-    match tokio::task::spawn_blocking(move || context.run(work)).await {
+    match ferrobase_log::spawn_blocking(move || context.run(work)).await {
         Ok(result) => result,
         Err(error) => Err(format!("a database call of the job runner failed: {error}")),
     }

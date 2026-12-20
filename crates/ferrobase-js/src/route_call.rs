@@ -278,7 +278,7 @@ impl RouteChannels {
 fn pumped(body: RouteBody) -> Incoming {
     let RouteBody { chunks: mut source, limit } = body;
     let (sender, receiver) = mpsc::channel(OUTGOING_CHUNKS);
-    let pump = tokio::spawn(async move {
+    let pump = ferrobase_log::spawn(async move {
         while let Some(item) = source.recv().await {
             let item = item.map_err(|end| match end {
                 BodyEnd::TooLarge => StreamError::TooLarge { limit },
@@ -364,7 +364,7 @@ pub(crate) fn respond(text: &str, bytes: Option<Bytes>, streams: &StreamTable, h
             };
             let Some(source) = streams.take_body(stream) else { return refuse("the stream of the answer is gone") };
             let (sender, receiver) = mpsc::channel(OUTGOING_CHUNKS);
-            tokio::spawn(async move {
+            ferrobase_log::spawn(async move {
                 let mut source = source;
                 while let Some(item) = source.next().await {
                     let cut = item.is_err();
@@ -577,7 +577,7 @@ impl Pool {
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();
         let task_span = span.clone();
-        let mut task = tokio::spawn(async move {
+        let mut task = ferrobase_log::spawn(async move {
             trace
                 .instrument(async {
                     let result = place.run(call).await;

@@ -1652,7 +1652,7 @@ impl Pool {
             Grant::Live { .. } => Pool::lease_of(&shared, grant, Kind::Server).map(Some),
             // A panic of the start is `Busy`, as a start that failed.
             Grant::Dead { .. } => {
-                tokio::task::spawn_blocking(move || Pool::lease_of(&shared, grant, Kind::Server)).await.map_err(|_| Busy)?.map(Some)
+                ferrobase_log::spawn_blocking(move || Pool::lease_of(&shared, grant, Kind::Server)).await.map_err(|_| Busy)?.map(Some)
             }
         }
     }

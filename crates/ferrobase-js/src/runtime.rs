@@ -701,16 +701,13 @@ impl RuntimeThread {
         };
         let control = Arc::new(Control::new(answer_limit, start.counts.clone()));
         let thread_control = control.clone();
-        // The events of server code go to the subscriber of the thread that starts the runtime.
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let thread = std::thread::Builder::new()
-            .name("ferrobase-js".to_string())
+        // The events of server code go to the subscriber of the thread that starts the runtime (the helper keeps it).
+        let thread = ferrobase_log::thread("ferrobase-js")
             .stack_size(THREAD_STACK_BYTES)
             .spawn(move || {
                 let _ended = ended_sender;
                 #[cfg(feature = "test-support")]
                 let _test_ended = test_sender;
-                let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 let _forgotten = Forgotten;
                 serve(&start, inbox, &loaded, &thread_control);
             })

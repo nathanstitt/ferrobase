@@ -1,0 +1,253 @@
+//! The log dispatch of each org (plan 9-1, Task 4, rulings 16 and 17) [Security]: a line of the work of org A goes to
+//! the log database and the Sentry client of A, never to those of B or of the process, and a panic goes to the org that
+//! panicked.
+//!
+//! Each test opens two supervised instances, A and B, in this process, of one copy of the example with the server code
+//! of `tests/fixtures/org_logs`. Each org has its own data directory and its own env file, whose DSN names its own test
+//! Sentry server (`ferrobase_log::test_support::SentryServer`, an HTTP server on loopback port 0 that keeps each
+//! envelope). Requests go to the router of each instance with `oneshot`, as a shard gives them. A test reads the log
+//! database of each org after the close of both, when each line is written.
+//!
+//! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, the end count of the job runner or an
+//! envelope; `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use axum::{body::Body, extract::ConnectInfo, http::Request};
+use common::{
+    copy_dir, example_copy,
+    in_process::{backup_in, org_layers, prebuilt_of},
+    private_dir,
+};
+use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
+use ferrobase_js::EngineCounts;
+use ferrobase_log::test_support::SentryServer;
+use ferrobase_sync::test_support::HANG_GUARD;
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+/// The peer of each request: a loopback address, as the shard front gives it.
+const PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 40_000);
+
+/// One org: its data directory, the private directory of its supervisor (the env file) and its Sentry server.
+struct Org {
+    name: &'static str,
+    data: tempfile::TempDir,
+    supervisor: tempfile::TempDir,
+    sentry: SentryServer,
+}
+
+impl Org {
+    fn new(name: &'static str) -> Org {
+        Org { name, data: private_dir(), supervisor: private_dir(), sentry: SentryServer::start() }
+    }
+
+    /// The lines of the log database of this org that hold `marker`.
+    fn lines_with(&self, marker: &str) -> Vec<ferrobase_log::read::ReadLine> {
+        lines_in(self.data.path(), marker)
+    }
+
+    /// The panic events that came to the Sentry server of this org.
+    fn panic_events(&self) -> Vec<Value> {
+        self.sentry.events().into_iter().filter(|event| event["exception"]["values"][0]["type"] == "panic").collect()
+    }
+}
+
+/// The lines of the log database of the data directory `data` that hold `marker`.
+fn lines_in(data: &Path, marker: &str) -> Vec<ferrobase_log::read::ReadLine> {
+    // The read follows no link, and the temporary directory of macOS is below the link `/var`.
+    let data = std::fs::canonicalize(data).unwrap();
+    let query = ferrobase_log::read::Query { min_level: tracing::Level::TRACE, since: None, grep: Some(marker.to_string()), limit: 100 };
+    let (lines, _) = ferrobase_log::read::read(&ferrobase_log::database::log_file(&data), &query, 0).expect("the log rows");
+    lines
+}
+
+/// The app of both orgs and its build (an org never builds, ruling 2b), and the two orgs.
+struct Two {
+    app: tempfile::TempDir,
+    prebuilt: tempfile::TempDir,
+    a: Org,
+    b: Org,
+}
+
+impl Two {
+    fn new() -> Two {
+        ferrobase_testlog::keep_call_sites_open();
+        let app = example_copy();
+        copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/org_logs"), app.path());
+        let index = app.path().join("packages/notes/server/index.ts");
+        let source = std::fs::read_to_string(&index).unwrap();
+        std::fs::write(&index, source + "import './org-logs'\n").unwrap();
+        let prebuilt = prebuilt_of(app.path());
+        Two { app, prebuilt, a: Org::new("a"), b: Org::new("b") }
+    }
+
+    /// The supervised spec of `org`: its env file gives the DSN of its own Sentry server.
+    fn spec<'a>(&'a self, org: &'a Org) -> InstanceSpec<'a> {
+        let env = format!("FERROBASE_LOG_SENTRY_DSN={}\n", org.sentry.dsn("orgkey"));
+        InstanceSpec {
+            app_dir: self.app.path(),
+            data: org.data.path(),
+            prebuilt: Some(self.prebuilt.path()),
+            source_maps: false,
+            settings: Settings { backup: backup_in(org.data.path()), ..Settings::default() },
+            auth: AuthServe::product(),
+            engine_counts: EngineCounts::new(),
+            embedding: Embedding::Supervised { org: org.name.to_string(), layers: org_layers(org.supervisor.path(), &env) },
+        }
+    }
+
+    /// Opens A and B.
+    async fn open(&self) -> (Instance, Instance) {
+        (open(self.spec(&self.a)).await, open(self.spec(&self.b)).await)
+    }
+}
+
+/// Opens `spec` within the hang guard.
+async fn open(spec: InstanceSpec<'_>) -> Instance {
+    tokio::time::timeout(HANG_GUARD, Instance::open(spec)).await.expect("the open ends").expect("the open succeeds").instance
+}
+
+/// Closes `instance` in order, within the hang guard: its log writer writes each line that waits.
+async fn close(instance: Instance) {
+    let closed = tokio::time::timeout(HANG_GUARD, instance.close(1001)).await.expect("the close ends");
+    assert!(closed.is_ok(), "the close stops in order: {closed:?}");
+}
+
+/// The JSON answer of a POST of `body` to `path` of `instance`, which must succeed.
+async fn post(instance: &Instance, path: &str, body: Value) -> Value {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(SocketAddr::from(PEER)));
+    let response = tokio::time::timeout(HANG_GUARD, instance.router().oneshot(request)).await.expect("the request ends").unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!(status, 200, "POST {path}: {text}");
+    serde_json::from_str(&text).unwrap_or_else(|_| panic!("POST {path}: not JSON: {text}"))
+}
+
+/// Asserts that the line of `marker` is in the log database of `own` and not in that of `other`.
+fn only_in(own: &Org, other: &Org, marker: &str) {
+    assert!(!own.lines_with(marker).is_empty(), "the line {marker} is in the log database of org {}", own.name);
+    assert!(other.lines_with(marker).is_empty(), "the line {marker} of org {} is in the log database of org {}", own.name, other.name);
+}
+
+/// Runs `body` on a new runtime with four workers. The test Sentry servers own runtimes of their own, so a test makes
+/// them before this runtime, outside it.
+fn run(body: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap().block_on(body);
+}
+
+/// L1: a `warn` line of a job of A goes to the log database of A only, and the line of a job of B to that of B only.
+#[test]
+fn a_line_of_a_job_goes_to_its_own_log_database() {
+    let two = Two::new();
+    run(job_lines(&two));
+}
+
+async fn job_lines(two: &Two) {
+    let (a, b) = two.open().await;
+    for (instance, marker) in [(&a, "job-line-of-org-a"), (&b, "job-line-of-org-b")] {
+        let ended = instance.jobs_for_tests().ended_for_tests(1);
+        let enqueued = post(instance, "/api/notes/org-logs/job", json!({ "marker": marker })).await;
+        assert_eq!(enqueued["ok"], true, "{enqueued}");
+        tokio::time::timeout(HANG_GUARD, ended).await.expect("the job ends");
+    }
+    close(a).await;
+    close(b).await;
+    only_in(&two.a, &two.b, "job-line-of-org-a");
+    only_in(&two.b, &two.a, "job-line-of-org-b");
+}
+
+/// L2: a panic in a task that a route of A spawns goes to the Sentry client of A (and to its log database), and the
+/// panic of B to B's; neither reaches the other.
+#[test]
+fn a_panic_of_a_task_goes_to_its_org() {
+    let two = Two::new();
+    run(panics(&two));
+}
+
+async fn panics(two: &Two) {
+    let (a, b) = two.open().await;
+    let answer = post(&a, "/_test/log/panic-in-task", json!({})).await;
+    assert_eq!(answer["panicked"], true, "{answer}");
+    // The hook flushes the client of the org before the task ends, so the envelope is at the server after the answer.
+    assert_eq!(two.a.panic_events().len(), 1, "the panic of A is in the Sentry of A");
+    assert!(two.b.panic_events().is_empty(), "the panic of A is in the Sentry of B");
+
+    let answer = post(&b, "/_test/log/panic-in-task", json!({})).await;
+    assert_eq!(answer["panicked"], true, "{answer}");
+    assert_eq!(two.b.panic_events().len(), 1, "the panic of B is in the Sentry of B");
+    assert_eq!(two.a.panic_events().len(), 1, "the panic of B is in the Sentry of A");
+    close(a).await;
+    close(b).await;
+    // The text of the panic is in the log database of the org that panicked only.
+    for org in [&two.a, &two.b] {
+        let lines = org.lines_with("org-logs-panic-marker");
+        assert_eq!(lines.len(), 1, "one panic line in the log database of org {}", org.name);
+        assert_eq!(lines[0].target, ferrobase_log::sentry::PANIC_TARGET);
+    }
+}
+
+/// L3: a line of a blocking task that a route of A spawns, and a line of server code (a runtime thread of the pool of A),
+/// go to the log database of A only; the same for B.
+#[test]
+fn a_blocking_task_and_a_js_thread_keep_the_dispatch() {
+    let two = Two::new();
+    run(blocking_and_js_lines(&two));
+}
+
+async fn blocking_and_js_lines(two: &Two) {
+    let (a, b) = two.open().await;
+    for (instance, name) in [(&a, "a"), (&b, "b")] {
+        let answer = post(instance, "/_test/log/blocking", json!({ "marker": format!("blocking-line-of-org-{name}") })).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        let answer = post(instance, "/api/notes/org-logs/warn", json!({ "marker": format!("js-line-of-org-{name}") })).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+    }
+    close(a).await;
+    close(b).await;
+    for (own, other) in [(&two.a, &two.b), (&two.b, &two.a)] {
+        only_in(own, other, &format!("blocking-line-of-org-{}", own.name));
+        only_in(own, other, &format!("js-line-of-org-{}", own.name));
+    }
+}
+
+/// L4: a line that no org's work logs goes to the dispatch of the process (here the global subscriber of the test
+/// binary, with its own log database), not to an org; and a line of an org does not go to the process.
+#[test]
+fn a_line_with_no_org_goes_to_the_process() {
+    let process_data = private_dir();
+    let process = ferrobase_log::org_dispatch(None, false);
+    let config = ferrobase_log::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: 14 };
+    process.delivery.open_database(process_data.path(), config).expect("the log database of the process opens");
+    // The one test of this binary that sets the global subscriber.
+    tracing::dispatcher::set_global_default(process.dispatch.clone()).expect("the global subscriber");
+    let two = Two::new();
+    run(async {
+        let (a, b) = two.open().await;
+        // The thread of the test runs the work of no org.
+        tracing::warn!(target: "ferrobase::test", marker = "line-of-the-process", "org_log_test");
+        let answer = post(&a, "/_test/log/blocking", json!({ "marker": "blocking-line-of-org-a" })).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        close(a).await;
+        close(b).await;
+    });
+    // Later lines of the process are dropped: its directory goes at the end of the test.
+    process.delivery.stop();
+    assert!(!lines_in(process_data.path(), "line-of-the-process").is_empty(), "the line with no org is in the log of the process");
+    for org in [&two.a, &two.b] {
+        assert!(org.lines_with("line-of-the-process").is_empty(), "the line with no org is in the log database of org {}", org.name);
+    }
+    assert!(!two.a.lines_with("blocking-line-of-org-a").is_empty(), "the line of A is in the log database of A");
+    assert!(lines_in(process_data.path(), "blocking-line-of-org-a").is_empty(), "the line of A is in the log of the process");
+}

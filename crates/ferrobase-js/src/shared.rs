@@ -1037,7 +1037,7 @@ pub(crate) fn abandon(shared: &Arc<Shared>, slot: usize, thread: &Arc<SharedThre
 /// most `THREAD_GRACE`, and then abandons it (with the log of the pool).
 pub(crate) fn drop_later<T: Send + 'static>(shared: &Shared, thread: T) {
     let dispatch = shared.dispatch.clone();
-    let spawned = std::thread::Builder::new().name("ferrobase-js-drop".to_string()).spawn(move || {
+    let spawned = ferrobase_log::thread("ferrobase-js-drop").spawn(move || {
         tracing::dispatcher::with_default(&dispatch, || drop(thread));
     });
     if let Err(error) = spawned {
@@ -1065,7 +1065,7 @@ enum Loaded {
 fn restart(shared: Arc<Shared>, slot: usize, ended: Option<(&'static str, usize)>) {
     let dispatch = shared.dispatch.clone();
     let helper = shared.clone();
-    let spawned = std::thread::Builder::new().name("ferrobase-js-restart".to_string()).spawn(move || {
+    let spawned = ferrobase_log::thread("ferrobase-js-restart").spawn(move || {
         let shared = helper;
         tracing::dispatcher::with_default(&dispatch, || {
             loop {

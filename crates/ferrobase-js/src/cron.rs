@@ -358,7 +358,7 @@ fn next_run(spec: &CronSpec, due: i64, now: i64) -> i64 {
 /// Runs `work` on tokio's blocking pool, in the context of its caller. A panic of the work is an error.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
     let context = crate::TraceContext::capture();
-    match tokio::task::spawn_blocking(move || context.run(work)).await {
+    match ferrobase_log::spawn_blocking(move || context.run(work)).await {
         Ok(result) => result,
         Err(error) => Err(DbError {
             code: "server_error",

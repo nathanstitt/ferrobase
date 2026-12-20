@@ -10,6 +10,7 @@ use ferrobase_auth::{Auth, http::HttpState};
 use ferrobase_data::Database;
 use ferrobase_js::{Cron, EngineCounts, Jobs};
 use ferrobase_sync::server::{CLOSE_SERVICE_RESTART, Hub};
+use tracing::instrument::WithSubscriber as _;
 
 use crate::{
     AuthServe, Settings, StartParts, Started, backend, backend::StopError, backup_service, file_settings, files_http, help_values, http,
@@ -110,6 +111,8 @@ pub struct Instance {
     live: Arc<live::Live>,
     /// The log delivery. Before `lock`, so that it drops (and stops) before the lock is released.
     log: Option<log_service::LogGuard>,
+    /// The log dispatch of a supervised instance (plan 9-1, ruling 16); none for `serve`, which logs to the global one.
+    dispatch: Option<tracing::Dispatch>,
     /// The lock of the data directory. Last, so that it drops last.
     lock: std::fs::File,
 }
@@ -149,6 +152,11 @@ impl Instance {
     /// the pool, the services, the Rust packages, the control socket), then its router. With `Standalone`, also the TLS
     /// service, the listeners of `listeners.bind`, the HTTP listener, and the setup token on stderr.
     ///
+    /// A supervised instance makes its own log dispatch (plan 9-1, ruling 16): its log database, its Sentry client from
+    /// its env file, and a stderr layer that names the org. Its open, each request to its router, its read-only mode and
+    /// its close run in that dispatch, and the tasks and threads that they start with the helpers of `ferrobase_log`
+    /// keep it.
+    ///
     /// # Errors
     ///
     /// As `serve`; `data_dir_locked` for a data directory that another instance or process holds; with `Supervised`,
@@ -156,6 +164,18 @@ impl Instance {
     /// `private_target` for an egress target of an org file on a loopback or private host, `invalid_config` for
     /// `tls.mode` on or a bind in `listeners.bind` that the supervisor gives, and a refusal of the test server.
     pub async fn open(spec: InstanceSpec<'_>) -> anyhow::Result<Opened> {
+        match &spec.embedding {
+            Embedding::Supervised { org, .. } => {
+                let org_log = ferrobase_log::org_dispatch(Some(org), true);
+                let dispatch = org_log.dispatch.clone();
+                Instance::open_in(spec, Some(org_log)).with_subscriber(dispatch).await
+            }
+            Embedding::Standalone { .. } => Instance::open_in(spec, None).await,
+        }
+    }
+
+    /// The open of `spec`; `org_log` is the dispatch of a supervised instance, which the caller has entered.
+    async fn open_in(spec: InstanceSpec<'_>, org_log: Option<ferrobase_log::OrgDispatch>) -> anyhow::Result<Opened> {
         let InstanceSpec { app_dir, data, prebuilt, source_maps, settings, auth, engine_counts, embedding } = spec;
         let port = match &embedding {
             Embedding::Standalone { port } => Some(*port),
@@ -180,9 +200,13 @@ impl Instance {
             Embedding::Standalone { .. } => (settings, None),
             Embedding::Supervised { layers, .. } => {
                 let org = crate::shard_settings::org_start(layers, data, app_dir, prebuilt, settings)?;
-                (org.settings, Some(org.held))
+                let mut settings = org.settings;
+                // The start opens the log database of the org and binds its Sentry client on this delivery.
+                settings.delivery = org_log.as_ref().map(|org_log| org_log.delivery.clone());
+                (settings, Some(org.held))
             }
         };
+        let dispatch = org_log.map(|org_log| org_log.dispatch);
         let harness = settings.harness.clone();
         let route_settings = settings.server_code.routes();
         let file_settings = settings.files.clone();
@@ -268,7 +292,7 @@ impl Instance {
         #[cfg(feature = "test-support")]
         if kill_writer {
             let killed = database.clone();
-            tokio::spawn(async move {
+            ferrobase_log::spawn(async move {
                 let mut line = String::new();
                 let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
                 killed.kill_writer_for_tests();
@@ -278,12 +302,12 @@ impl Instance {
         if hold_job_ends {
             jobs.hold_ends_for_tests();
             let held = jobs.held_ends_for_tests(1);
-            tokio::spawn(async move {
+            ferrobase_log::spawn(async move {
                 held.await;
                 tracing::info!(event = "job_end_held", "a job run waits before the end of its row (--test-hold-job-ends)");
             });
             let released = Arc::downgrade(&jobs);
-            tokio::spawn(async move {
+            ferrobase_log::spawn(async move {
                 let mut line = String::new();
                 let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
                 if let Some(jobs) = released.upgrade() {
@@ -362,8 +386,10 @@ impl Instance {
         }));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes);
         #[cfg(feature = "test-support")]
-        let routes =
-            routes.merge(live::test_router(Arc::downgrade(&live))).merge(crate::convert_settings::test_router(Arc::downgrade(&convert)));
+        let routes = routes
+            .merge(live::test_router(Arc::downgrade(&live)))
+            .merge(crate::convert_settings::test_router(Arc::downgrade(&convert)))
+            .merge(log_test_router());
         let routes = match harness_control {
             Some(control) => routes.merge(control),
             None => routes,
@@ -371,6 +397,11 @@ impl Instance {
         // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
         let port80_rule = plain_http.clone();
         let router = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota, top_level);
+        // Each request of a supervised instance runs in the dispatch of its org (ruling 16).
+        let router = match &dispatch {
+            Some(dispatch) => router.layer(axum::middleware::from_fn_with_state(dispatch.clone(), in_dispatch)),
+            None => router,
+        };
         // With TLS on, each answer carries HSTS (ruling 10), also the loopback one. An answer that hyper makes before the
         // router sees the request (a head that does not parse, a head over the limit) cannot carry it: no layer is below
         // hyper. A supervised instance has no TLS service (the open refused `tls.mode` on).
@@ -410,6 +441,7 @@ impl Instance {
             database,
             live,
             log,
+            dispatch,
             lock,
         };
         Ok(Opened { instance, ready })
@@ -430,12 +462,13 @@ impl Instance {
     /// thread then. The wait does not own the database: a panic that unwinds the caller still closes it in order.
     pub fn writer_end(&self) -> impl Future<Output = String> + Send + 'static {
         let watched = self.database.writer_watch();
-        async move {
-            match tokio::task::spawn_blocking(move || watched.wait()).await {
+        let dispatch = self.dispatch.clone();
+        in_dispatch_of(dispatch, async move {
+            match ferrobase_log::spawn_blocking(move || watched.wait()).await {
                 Ok(end) => format!("{end:?}"),
                 Err(error) => format!("the wait for the writer failed: {error}"),
             }
-        }
+        })
     }
 
     /// The read-only mode of the app (plan 9-1, ruling 14): while it is on, each write is refused with `read_only`.
@@ -451,12 +484,15 @@ impl Instance {
     ///
     /// The writer has stopped, or the sequence number cannot be read.
     pub async fn enter_read_only(&self) -> Result<u64, ferrobase_data::WriterError> {
-        self.database.enter_read_only().await
+        in_dispatch_of(self.dispatch.clone(), self.database.enter_read_only()).await
     }
 
     /// Turns the read-only mode off: the app takes writes again, and the job runner and the scheduler go on.
     pub fn leave_read_only(&self) {
-        self.database.leave_read_only();
+        match &self.dispatch {
+            Some(dispatch) => tracing::dispatcher::with_default(dispatch, || self.database.leave_read_only()),
+            None => self.database.leave_read_only(),
+        }
     }
 
     /// Holds the next write command of the kind `kind` on the writer (`Database::hold_next_write_for_tests`).
@@ -513,6 +549,12 @@ impl Instance {
     /// [`Instance::close`], with `held` dropped after the log stops and before the lock of the data directory is
     /// released: `serve_until` gives its listeners, so that the port is free only when the data directory is.
     pub(crate) async fn close_holding<H: Send>(self, close_code: u16, held: H) -> Result<(), StopError> {
+        let dispatch = self.dispatch.clone();
+        in_dispatch_of(dispatch, self.close_in(close_code, held)).await
+    }
+
+    /// The close of [`Instance::close_holding`], in the dispatch of the instance.
+    async fn close_in<H: Send>(self, close_code: u16, held: H) -> Result<(), StopError> {
         // `lock` comes first, so that it drops last: the log delivery stops (a drop of its guard does it on an early exit)
         // before the lock of the data directory is released.
         let Instance {
@@ -541,6 +583,7 @@ impl Instance {
             database,
             live,
             log,
+            dispatch: _,
         } = self;
         // A local after `_lock`, so that it drops before the lock also at an early return.
         let held = held;
@@ -600,7 +643,7 @@ impl Instance {
         drop(cron);
         drop(jobs);
         drop(operations);
-        let closed = tokio::task::spawn_blocking(move || database.close()).await;
+        let closed = ferrobase_log::spawn_blocking(move || database.close()).await;
         match closed {
             Err(error) => return Err(StopError::Close(format!("the stop of the database did not end: {error}"))),
             Ok(Err(error)) => return Err(StopError::Close(format!("the database did not close in order: {error}"))),
@@ -609,7 +652,7 @@ impl Instance {
         // The pool of the live generation ends on a blocking thread, never on this worker (ruling 30 of plan 4c).
         let pool = live.current().pool.clone();
         drop(live);
-        if let Err(error) = tokio::task::spawn_blocking(move || pool.retire()).await {
+        if let Err(error) = ferrobase_log::spawn_blocking(move || pool.retire()).await {
             return Err(StopError::Close(format!("the stop of the pool did not end: {error}")));
         }
         // After the last line of the stop is logged, and before the lock is released: the writer of the log ends and the
@@ -622,4 +665,45 @@ impl Instance {
         drop((held, serving, router, reloader));
         Ok(())
     }
+}
+
+/// `work`, whose each poll runs with `dispatch` as the default dispatch, when one is given (a supervised instance).
+async fn in_dispatch_of<F: Future>(dispatch: Option<tracing::Dispatch>, work: F) -> F::Output {
+    match dispatch {
+        Some(dispatch) => work.with_subscriber(dispatch).await,
+        None => work.await,
+    }
+}
+
+/// The layer of the router of a supervised instance: the request runs in the dispatch of its org, so that its lines,
+/// and the tasks that it starts with the helpers of `ferrobase_log`, go to the org (plan 9-1, ruling 16).
+async fn in_dispatch(
+    axum::extract::State(dispatch): axum::extract::State<tracing::Dispatch>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    next.run(request).with_subscriber(dispatch).await
+}
+
+/// The test routes of the log dispatch (`tests/org_logs.rs`, plan 9-1, Task 4): a task that panics, and a blocking task
+/// that logs the marker of the body at `warn`.
+#[cfg(feature = "test-support")]
+fn log_test_router() -> axum::Router {
+    use axum::routing::post;
+    axum::Router::new()
+        .route(
+            "/_test/log/panic-in-task",
+            post(|| async {
+                let task = ferrobase_log::spawn(async { panic!("org-logs-panic-marker") });
+                axum::Json(serde_json::json!({ "panicked": task.await.is_err_and(|error| error.is_panic()) }))
+            }),
+        )
+        .route(
+            "/_test/log/blocking",
+            post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                let marker = body["marker"].as_str().unwrap_or_default().to_owned();
+                let logged = ferrobase_log::spawn_blocking(move || tracing::warn!(target: "ferrobase::test", %marker, "org_log_test"));
+                axum::Json(serde_json::json!({ "ok": logged.await.is_ok() }))
+            }),
+        )
 }

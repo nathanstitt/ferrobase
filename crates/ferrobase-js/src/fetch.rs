@@ -322,7 +322,7 @@ where
     let held = permits.clone();
     // The drop of `ready` without a send (the end of the body, after the release) also ends the wait below.
     let (ready, waited) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
+    let task = ferrobase_log::spawn(async move {
         let mut ready = Some(ready);
         let mut answer_now = move || {
             if let Some(ready) = ready.take() {
