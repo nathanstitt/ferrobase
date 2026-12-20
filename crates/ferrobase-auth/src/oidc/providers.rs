@@ -365,8 +365,8 @@ fn lose_only_method(auth: &Auth, tx: &Transaction<'_>, id: &str, force: bool, no
         // mark is kept and the user stays accepted (`invite::active`). Else the last-owner triggers would see an owner
         // whose only method was removed as a pending invite, and let it go (plan mail-1b, Task 4, fix round 3). An email
         // or a username that the row of another user holds (server code changed `users` and left the old row) is not
-        // copied: the unique index would stop the forced remove. A user whose email is not copied gets a password only by
-        // R45 (final wave of mail-1b, item R26(a)).
+        // copied: the unique index would stop the forced remove. A user whose email is not copied cannot sign in by email,
+        // and R13 sends no reset mail for that address, until the other row is gone (final wave of mail-1b, item R26(a)).
         tx.execute(
             "INSERT INTO _credentials (user, email, username, password, password_at, lost_method_at) \
              SELECT u.id, \

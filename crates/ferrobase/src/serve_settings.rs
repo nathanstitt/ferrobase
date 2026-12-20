@@ -263,6 +263,9 @@ static READS: std::sync::Mutex<BTreeMap<PathBuf, usize>> = std::sync::Mutex::new
 pub struct ServeGiven {
     /// `--port`.
     pub port: Option<u16>,
+    /// The port when no flag and no layer give `http.port`: `None` is 8080, the default of `serve`. `ferrobase-test
+    /// serve` gives `Some(0)` (a free port), so the check of the TLS ports sees the port that the server binds.
+    pub default_port: Option<u16>,
     /// `--source-maps`: given means true.
     pub source_maps: bool,
     /// `--prebuilt` is given.
@@ -370,7 +373,8 @@ pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyh
             None => Ok(whole(layers, registry, key, min, max)?.map_or(default, |(value, _)| value)),
         }
     };
-    let port = from("http.port", 0, u64::from(u16::MAX), given.port.map(u64::from), 8080)?;
+    let default_port = u64::from(given.default_port.unwrap_or(8080));
+    let port = from("http.port", 0, u64::from(u16::MAX), given.port.map(u64::from), default_port)?;
     let source_maps = match (given.source_maps, boolean(layers, registry, "http.sourceMaps")?) {
         (true, _) => true,
         (false, Some((true, source))) if given.prebuilt => {

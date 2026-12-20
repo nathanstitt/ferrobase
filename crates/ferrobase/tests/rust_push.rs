@@ -51,8 +51,13 @@ fn serve(app: &Path, data: &Path, set: &[&str]) -> std::process::Command {
 
 /// [`serve`] with no `--port` flag.
 fn serve_without_port(app: &Path, data: &Path, set: &[&str]) -> std::process::Command {
+    serve_at(app, data, PUBLIC_URL, set)
+}
+
+/// [`serve_without_port`] with the public URL `url`.
+fn serve_at(app: &Path, data: &Path, url: &str, set: &[&str]) -> std::process::Command {
     let (app, data) = (app.to_str().expect("a path"), data.to_str().expect("a path"));
-    let mut command = ferrobase_test(&["serve", "--app", app, "--data", data, "--public-url", PUBLIC_URL]);
+    let mut command = ferrobase_test(&["serve", "--app", app, "--data", data, "--public-url", url]);
     for pair in set {
         command.args(["--set", pair]);
     }
@@ -220,6 +225,26 @@ fn the_test_server_reads_http_port() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the start stops");
     assert!(stderr.contains("--port and --set http.port"), "the doubled value is refused: {stderr}");
+}
+
+/// Mail-1b ruling R38: the check of the TLS ports of `ferrobase-test serve` sees the port that it binds. With no
+/// `--port` and no value of `http.port` the port is 0, so `tls.port = 8080` starts. The twin: with `--set http.port=8080`
+/// the same `tls.port` is refused for `http.port`, before any bind.
+#[test]
+fn the_test_server_checks_the_tls_port_with_its_own_port() {
+    // The mode `acme` needs an https public URL. `ferrobase-test` starts no TLS service, so nothing binds port 8080.
+    const HTTPS_URL: &str = "https://a.example";
+    let app = app();
+    let tls = ["tls.mode=acme", "tls.port=8080"];
+    let data = private_dir();
+    let server = start_command(&mut serve_at(app.path(), data.path(), HTTPS_URL, &tls));
+    assert_ne!(server.port(), 0, "the server starts on a free port");
+    drop(server);
+    let twin = private_dir();
+    let output = exit_output(&mut serve_at(app.path(), twin.path(), HTTPS_URL, &["tls.mode=acme", "tls.port=8080", "http.port=8080"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the twin stops");
+    assert!(stderr.contains("tls.port") && stderr.contains("http.port"), "the twin is refused for http.port: {stderr}");
 }
 
 /// The source maps in the build directory of `data`.

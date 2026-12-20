@@ -1794,6 +1794,7 @@ async fn run(
             let registry = ferrobase::serve_settings::registry()?;
             let given = ferrobase::serve_settings::ServeGiven {
                 port,
+                default_port: None,
                 source_maps,
                 prebuilt: prebuilt.is_some(),
                 allow_origin,

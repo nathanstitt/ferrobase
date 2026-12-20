@@ -187,24 +187,17 @@ async fn run(command: Command) -> anyhow::Result<u8> {
     let flags = vec![("http.publicUrl".to_string(), public_url)];
     let start = ferrobase::AuthStart { flags, set, ..Default::default() };
     // The same read as `serve`: each `--set` key is read by its group, and a key that no group knows refuses the start.
-    // A `--port` flag and a `--set http.port` together are refused, as in `serve`.
-    let given = ferrobase::serve_settings::ServeGiven { port, ..Default::default() };
+    // A `--port` flag and a `--set http.port` together are refused, as in `serve`. With no flag and no value of
+    // `http.port`, the port is 0 (a free port) in place of the 8080 of `serve`: the read and its check of the TLS ports
+    // see the port that this server binds.
+    let given = ferrobase::serve_settings::ServeGiven { port, default_port: Some(0), ..Default::default() };
     let code = ferrobase::ServerCodeFlags::default();
     ferrobase::serve_settings::refuse_doubled(&given, &code, &start.set)?;
     let read = ferrobase::serve_settings::read(&given, code, start, (&data, &app, None), registry()?, sync)?;
-    let port = test_port(port, &read);
-    let source_maps = read.source_maps;
+    let (port, source_maps) = (read.port, read.source_maps);
     let settings =
         ferrobase::Settings { test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() }, ..read.settings };
     ferrobase::serve_for_tests(&app, &data, port, source_maps, settings, provider.as_ref()).await.map(|()| 0)
-}
-
-/// The port of the test server: the `--port` flag, else the value of `http.port` in a layer, else 0 (a free port, in
-/// place of the default 8080 of `serve`).
-fn test_port(flag: Option<u16>, read: &ferrobase::serve_settings::StartRead) -> u16 {
-    let layers = read.settings.layers.as_ref().zip(read.settings.registry.as_ref());
-    let set = layers.is_some_and(|(layers, registry)| layers.raw(registry, "http.port").is_some());
-    if flag.is_some() || set { read.port } else { 0 }
 }
 
 fn main() -> ExitCode {

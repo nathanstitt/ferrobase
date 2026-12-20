@@ -442,9 +442,10 @@ impl Follow {
     ///
     /// # Errors
     /// `FollowError::BelowHorizon { horizon }` when [`Follow::after`] is below the horizon of the database: the package
-    /// keeps `horizon`, reads its state again from the rows, and follows from `horizon`. `FollowError::CollectionsChanged` when an operation added or removed a
-    /// followed collection, or changed the definition of one: the package makes a new follow (`PackageContext::follow`) and reads its state again from the
-    /// rows; this follow gives the same error again. `FollowError::Storage` for a failed read.
+    /// keeps `horizon`, reads its state again from the rows, and follows from `horizon`. `FollowError::CollectionsChanged`
+    /// when an operation added or removed a followed collection, or changed the definition of one: the package makes a new
+    /// follow (`PackageContext::follow`) and reads its state again from the rows; this follow gives the same error again.
+    /// `FollowError::Storage` for a failed read.
     pub async fn next(&mut self) -> Result<ChangeBatch, FollowError> {
         loop {
             // Marked as seen before the read: a commit after this point wakes the wait below, so no commit is lost.
