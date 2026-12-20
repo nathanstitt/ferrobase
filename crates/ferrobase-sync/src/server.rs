@@ -5257,19 +5257,22 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             Some(ended) = connection.channel_rules.join_next(), if !connection.channel_rules.is_empty() => {
                 connection.channel_decided(ended)
             }
-            // The channel messages, after the commits (plan ruling 9): a full queue drops its own oldest messages and never
-            // waits, so it never slows the commit feed. While a commit waits (queued, or for a feed permit) the queue waits too: a
-            // message published after a commit that takes a right goes out only after the recheck of that commit (plan ruling
-            // 10). A push meanwhile keeps its wake-up.
-            () = connection.channel_queue.ready(), if connection.queued.is_empty() && connection.commit_wait.is_none() => {
-                connection.channel_frames()
-            }
+            // The ping before the channel queue: on a busy channel the queue can be ready at each turn, and a silent client
+            // that gets no ping sends no pong, so the idle time would close it. The ping comes once in each interval, so it
+            // cannot keep the queue from its turn.
             _ = pings.tick() => {
                 let ping = Message::Ping(Default::default());
                 if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
                     break;
                 }
                 continue;
+            }
+            // The channel messages, after the commits (plan ruling 9): a full queue drops its own oldest messages and never
+            // waits, so it never slows the commit feed. While a commit waits (queued, or for a feed permit) the queue waits too: a
+            // message published after a commit that takes a right goes out only after the recheck of that commit (plan ruling
+            // 10). A push meanwhile keeps its wake-up.
+            () = connection.channel_queue.ready(), if connection.queued.is_empty() && connection.commit_wait.is_none() => {
+                connection.channel_frames()
             }
             () = tokio::time::sleep_until(deadline), if reading => {
                 tracing::debug!(reason, "closing an idle connection");

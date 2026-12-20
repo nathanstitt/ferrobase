@@ -2250,6 +2250,28 @@ impl Client {
         self.next().await
     }
 
+    /// The next message, or `None` for a WebSocket ping of the server (the client library answers it with a pong). Panics
+    /// when the socket closes, or when nothing comes within `HANG_GUARD` (a hang).
+    pub async fn next_or_server_ping(&mut self) -> Option<Value> {
+        if let Some(message) = self.backlog.pop_front() {
+            return Some(message);
+        }
+        let end = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            let frame = tokio::time::timeout_at(end, self.socket.next())
+                .await
+                .expect("no frame within the hang guard")
+                .expect("the socket closed")
+                .unwrap();
+            match frame {
+                Message::Text(text) => return Some(serde_json::from_str(text.as_str()).unwrap()),
+                Message::Ping(_) => return None,
+                Message::Pong(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
     /// Reads WebSocket frames for `wait` and drops them: the client library answers a ping of the server
     /// with a pong while it reads. Panics when a text frame comes, or the socket closes.
     pub async fn listen(&mut self, wait: Duration) {

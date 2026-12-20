@@ -10,17 +10,27 @@
 //! Q1, Q2 and `a_refused_publish_rule_holds` need two properties for their exact frame order: the `current_thread`
 //! runtime of `#[tokio::test]` (a burst of `Hub::publish` calls from the test ends before a connection task runs), and the
 //! `biased` arm order of `serve` (the commits and the rule decisions before the channel queue, plan ruling 9). A test here
-//! that changes to `flavor = "multi_thread"`, or a change of that arm order, must change these tests too.
-use std::{sync::Arc, time::Duration};
+//! that changes to `flavor = "multi_thread"`, or a change of that arm order, must change these tests too. The ping arm
+//! comes before the channel queue arm too (`the_ping_goes_before_a_ready_channel_queue`).
+//!
+//! A `ping` cannot prove that no `chmsg` came: the socket arm of `serve` answers the `ping` before the channel queue arm
+//! runs, so a wrong message in the queue can go out after the `pong`. A test that proves that no `chmsg` came uses
+//! `no_chmsg_before_probe`: a probe message through the same queue, which keeps its order. `expect_nothing_before_pong`
+//! stays for the frames that the socket arm sends (the answers of `chsub` and `chpub`).
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use ferrobase_data::CollectionName;
 use ferrobase_sync::{
     auth::SessionKind,
     channels::{ChannelDef, ChannelRule, RowCan, RuleUse},
+    limits::{HubConfig, Limits},
     protocol::ErrorBody,
     test_support::{
-        Client, FakeChannels, FakeDecision, FakePanic, TestAuthenticator, TestClock, TestServer, start_with_channels, start_with_clock,
-        test_id,
+        Client, FakeChannels, FakeDecision, FakePanic, HANG_GUARD, TestAuthenticator, TestClock, TestServer, start_with_channels,
+        start_with_clock, start_with_config, test_id,
     },
 };
 use serde_json::{Value, json};
@@ -426,6 +436,19 @@ async fn subscriber(server: &TestServer, user: &str, id: &str, name: &str) -> Cl
     client
 }
 
+/// Proves that no `chmsg` waits for the connection of `client` (final review, Important 3). It subscribes `probe` to
+/// `notes.feed:<probe>` (a key that only this call uses), publishes one message there, and asserts that the next frame is
+/// that message. A wrong message that the hub put in the queue of the connection before the probe comes first: the queue
+/// keeps its order. The hub must have the `signedIn` channel `notes.feed`.
+async fn no_chmsg_before_probe(server: &TestServer, client: &mut Client, probe: &str) {
+    let answer = subscribe(client, probe, &format!("notes.feed:{probe}")).await;
+    assert_eq!(answer, ready(probe), "a frame came before the chready of the probe");
+    server.hub.publish("notes.feed", Some(probe), json!({ "probe": probe }), None, None);
+    let frame = client.next().await;
+    let seen = (frame["t"].as_str(), frame["id"].as_str(), &frame["data"]);
+    assert_eq!(seen, (Some("chmsg"), Some(probe), &json!({ "probe": probe })), "a frame came before the probe: {frame}");
+}
+
 /// D1: a publish of server code reaches each subscription of the channel on each connection, with `from: null` and the
 /// `at` of the hub's clock.
 #[tokio::test]
@@ -444,9 +467,9 @@ async fn a_server_publish_reaches_each_subscriber() {
     }
     clock.advance(Duration::from_millis(5));
     server.hub.publish("notes.feed", None, json!(2), None, None);
-    for client in &mut clients {
+    for (n, client) in clients.iter_mut().enumerate() {
         assert_eq!(client.next().await, chmsg("h1", json!(2), None, AT + 5));
-        client.expect_nothing_before_pong().await;
+        no_chmsg_before_probe(&server, client, &format!("p{n}")).await;
     }
 }
 
@@ -464,14 +487,14 @@ async fn no_echo_to_the_publishing_subscription() {
     one.send(chpub("h1", json!("hi"))).await;
     assert_eq!(two.next().await, chmsg("h1", json!("hi"), Some(&alice), AT));
     assert_eq!(bob.next().await, chmsg("h1", json!("hi"), Some(&alice), AT));
-    one.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut one, "p1").await;
     // The twin: a second subscription of connection one gets the next message of h1.
     assert_eq!(subscribe(&mut one, "h2", "notes.talk").await, ready("h2"));
     one.send(chpub("h1", json!("again"))).await;
     assert_eq!(one.next().await, chmsg("h2", json!("again"), Some(&alice), AT));
     assert_eq!(two.next().await, chmsg("h1", json!("again"), Some(&alice), AT));
     assert_eq!(bob.next().await, chmsg("h1", json!("again"), Some(&alice), AT));
-    one.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut one, "p2").await;
 }
 
 /// D3: a message goes only to the subscriptions of its channel and key.
@@ -484,12 +507,12 @@ async fn keys_do_not_mix() {
     let mut b = subscriber(&server, "bob", "h1", "notes.feed:b").await;
     server.hub.publish("notes.feed", Some("b"), json!(1), None, None);
     assert_eq!(b.next().await, chmsg("h1", json!(1), None, AT));
-    a.expect_nothing_before_pong().await;
-    none.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut a, "pa").await;
+    no_chmsg_before_probe(&server, &mut none, "pn").await;
     // The twin: a message of the key a reaches a.
     server.hub.publish("notes.feed", Some("a"), json!(2), None, None);
     assert_eq!(a.next().await, chmsg("h1", json!(2), None, AT));
-    b.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut b, "pb").await;
 }
 
 /// A message in the queue of a subscription that ends before the connection sends it is dropped, also when a new
@@ -515,7 +538,7 @@ async fn an_ended_subscription_gets_no_queued_message() {
     drop(permits);
     assert_eq!(client.next().await["t"], "snapshot");
     assert_eq!(client.next().await, ready("h1"));
-    client.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut client, "p1").await;
     // The twin: a message of the key b reaches the new subscription.
     server.hub.publish("notes.talk", Some("b"), json!("for b"), None, None);
     assert_eq!(client.next().await, chmsg("h1", json!("for b"), None, AT));
@@ -558,7 +581,7 @@ async fn the_publish_rate() {
     for n in 1..=4 {
         assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT));
     }
-    bob.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut bob, "p1").await;
     clock.advance(Duration::from_secs(1));
     for n in 6..=8 {
         alice.send(chpub("h1", json!(n))).await;
@@ -567,7 +590,7 @@ async fn the_publish_rate() {
     for n in 6..=7 {
         assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT + 1000));
     }
-    bob.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut bob, "p2").await;
 }
 
 /// P3: `maxBytes` bounds the JSON text of `data`: 101 bytes are refused, 100 pass.
@@ -627,7 +650,7 @@ async fn not_subscribed() {
     assert_eq!(alice.answer_of("s1").await["t"], "snapshot");
     alice.send(chpub("s1", json!(4))).await;
     assert_eq!(refusal(&answer_before_pong(&mut alice).await, "s1"), "not_subscribed");
-    bob.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut bob, "p1").await;
     // The twin.
     assert_eq!(subscribe(&mut alice, "h2", "notes.talk").await, ready("h2"));
     alice.send(chpub("h2", json!(5))).await;
@@ -652,7 +675,7 @@ async fn a_publish_function_rule_keeps_order() {
     }
     gate.wait_reached(1).await;
     alice.expect_nothing_before_pong().await;
-    bob.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut bob, "p1").await;
     gate.open();
     for n in 1..=3 {
         assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT));
@@ -691,7 +714,7 @@ async fn the_wait_list_of_a_publish_rule_is_bounded() {
     for n in 1..=4 {
         assert_eq!(bob.next().await, chmsg("h1", json!(n), Some(&alice_id), AT + 1000));
     }
-    bob.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut bob, "p1").await;
 }
 
 /// A `publish` function rule that refuses (`false` or an error) refuses the `chpub` frames that waited for it and each
@@ -728,7 +751,7 @@ async fn a_refused_publish_rule_holds() {
     assert_eq!(refusal(&alice.next().await, "h2"), "not_allowed");
     alice.send(chpub("h2", json!(5))).await;
     assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h2"), "not_allowed");
-    bob.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut bob, "p1").await;
     assert_eq!(channels.decisions().len(), 2, "one decision for each subscription");
 }
 
@@ -919,8 +942,8 @@ async fn a_lost_right_closes_the_subscription() {
     let mut bob = subscriber(&server, "bob", "h1", &format!("notes.rows:{note}")).await;
     server.hub.publish("notes.rows", Some(&note), json!("after"), None, None);
     assert_eq!(bob.next().await, chmsg("h1", json!("after"), None, AT));
-    alice.expect_nothing_before_pong().await;
-    // The twin: the `signedIn` subscription of alice is not closed and gets its messages.
+    // The twin, which is also the probe: the `signedIn` subscription of alice is not closed and gets its messages, and its
+    // message is her next frame, so the message of `notes.rows` did not come before it through the same queue.
     server.hub.publish("notes.feed", None, json!("feed"), None, None);
     assert_eq!(alice.next().await, chmsg("h2", json!("feed"), None, AT));
 }
@@ -991,7 +1014,7 @@ async fn an_affected_collection_rechecks() {
     through_commit(&mut alice, seq).await;
     assert_eq!(closed_before_pong(&mut alice, "h1").await, "not_allowed");
     server.hub.publish("boards.live", Some(&id), json!("after"), None, None);
-    alice.expect_nothing_before_pong().await;
+    no_chmsg_before_probe(&server, &mut alice, "p1").await;
 }
 
 /// The update rule of `boards` reads `editors`, which its read rule does not read: a change of `editors` checks a rule of
@@ -1074,4 +1097,90 @@ async fn a_message_after_a_lost_right_waits_for_a_feed_permit() {
     assert_eq!(closed(&alice.next().await, "h1"), "not_allowed");
     assert_eq!(alice.next().await, chmsg("h2", json!("kept"), None, AT));
     alice.expect_nothing_before_pong().await;
+}
+
+/// Server code whose guard holds each write: it tells `reached`, then waits for `release`. The guard runs in the write of
+/// the connection, so the connection's task does not turn its `select!` while the guard waits.
+struct HeldGuard {
+    reached: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// The session of a `HeldGuard` write: no hook.
+struct NoHooks(ferrobase_data::HookTable);
+
+impl ferrobase_data::HookSession for NoHooks {
+    fn table(&self) -> &ferrobase_data::HookTable {
+        &self.0
+    }
+
+    fn call(
+        &mut self,
+        _call: ferrobase_data::HookCall,
+        _tx: &mut dyn ferrobase_data::TxServer,
+        _deadline: std::time::Instant,
+    ) -> Result<ferrobase_data::HookReply, ferrobase_data::HookError> {
+        Ok(ferrobase_data::HookReply::Done)
+    }
+}
+
+impl ferrobase_data::ServerCode for HeldGuard {
+    fn session(&self, _ops: &[ferrobase_data::Op]) -> Result<Option<Box<dyn ferrobase_data::HookSession>>, ferrobase_data::Busy> {
+        Ok(Some(Box::new(NoHooks(ferrobase_data::HookTable::default()))))
+    }
+
+    fn guard(
+        &self,
+        _session: &mut dyn ferrobase_data::HookSession,
+        _user: &ferrobase_data::User,
+        _id: &str,
+        _ops: &[ferrobase_data::Op],
+        _old: &[Option<ferrobase_data::Row>],
+    ) -> Result<(), ferrobase_data::WriteError> {
+        let _ = self.reached.send(());
+        // A dropped sender (the end of the test) releases the write too.
+        let _ = self.release.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+        Ok(())
+    }
+}
+
+/// The ping goes before the channel queue (final review, Important 2): on a busy channel the queue can be ready at each
+/// turn of `serve`, and a silent client that gets no ping sends no pong, so the idle time closes it. Here both are ready
+/// at the same turn, and the ping comes first. With the queue arm before the ping arm, the `chmsg` comes first.
+///
+/// The order is made by events. The guard of alice's write holds her connection's task. While it waits, the hub puts a
+/// message in her queue, and bob connects and reads his first ping. Bob's socket opened after the hold began, so his first
+/// ping is due after the next ping of alice: alice's ping is due when the guard lets the write go.
+#[tokio::test]
+async fn the_ping_goes_before_a_ready_channel_queue() {
+    let (reached, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, waiting) = std::sync::mpsc::channel();
+    let code = Arc::new(HeldGuard { reached, release: Mutex::new(waiting) });
+    let limits = Limits { ping_interval: Duration::from_millis(200), ..Limits::default() };
+    let server = start_with_config(SCHEMA, HubConfig { limits, ..HubConfig::default() }).await;
+    server.hub.attach_server_code(code);
+    server.hub.attach_channels(channels());
+    let mut alice = subscriber(&server, "alice", "h1", "notes.feed").await;
+    alice.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef0123456789abcdef", "ops": insert("n1", "alice")})).await;
+    let reached = tokio::time::timeout(HANG_GUARD, held.recv()).await;
+    assert_eq!(reached, Ok(Some(())), "the guard did not run");
+    server.hub.publish("notes.feed", None, json!("queued"), None, None);
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
+    assert_eq!(bob.next_or_server_ping().await, None, "the first frame of bob after his ready is a ping");
+    assert!(release.send(()).is_ok(), "the guard is gone");
+    // The answer of the write and the frames of its commit come first; then the ping, then the message.
+    let mut frames = Vec::new();
+    loop {
+        let frame = alice.next_or_server_ping().await;
+        let is_message = frame.as_ref().is_some_and(|frame| frame["t"] == "chmsg");
+        frames.push(frame);
+        if is_message {
+            break;
+        }
+    }
+    // A ping of alice that went out before the hold is read first; the last ping is the one of the turn after the release.
+    let ping = frames.iter().rposition(Option::is_none);
+    assert_eq!(ping, Some(frames.len() - 2), "the ping comes just before the message: {frames:?}");
+    let message = frames.last().cloned().flatten().unwrap_or_default();
+    assert_eq!((&message["id"], &message["data"]), (&json!("h1"), &json!("queued")), "{message}");
 }
