@@ -50,7 +50,8 @@ fn app_with_routes() -> tempfile::TempDir {
     std::fs::write(app.path().join("packages/notes/server/index.ts"), SERVER).unwrap();
     let manifest = app.path().join("packages/notes/manifest.ts");
     let text = std::fs::read_to_string(&manifest).unwrap();
-    let asked = text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { fetch: ['*'] },");
+    // The example has one `capabilities` already (its listener): a second key of the same name would replace it.
+    let asked = text.replace("capabilities: { listen: ['hello'] },", "capabilities: { listen: ['hello'], fetch: ['*'] },");
     assert_ne!(text, asked, "the manifest of the example changed");
     std::fs::write(&manifest, asked).unwrap();
     app

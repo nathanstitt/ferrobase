@@ -259,6 +259,8 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
     MapSet(table, index, { __proto__: null, kind, operation, run, connect, P })
     if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)
+    // A function rule of a channel names its registration by this index (`channelRuleSpec`).
+    return index
 }
 
 /**
