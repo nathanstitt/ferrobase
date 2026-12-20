@@ -1,20 +1,21 @@
-//! The JS listeners of `serve` (plan 3c-2, Task 6; spec 8.2-8.12): one mail-1a `Listener` for each bound JS listener
-//! name, in `TlsMode::Plain` (ruling 22), whose handler is the framed handler of `ferrobase-listen`; the bridge from
-//! that handler to the pool of the live generation ([`LiveListenerCalls`]); and the check of a bearer for
-//! `ctx.authenticate` ([`AuthListenerAuth`]).
+//! The JS listeners of `serve` (plan 3c-2, Task 6; spec 8.2-8.12): one mail-1a `Listener`, in `TlsMode::Plain` (ruling
+//! 22), that serves the sockets of all bound JS listener names, whose handler is the framed handler of the name of each
+//! socket; the bridge from that handler to the pool of the live generation ([`LiveListenerCalls`]); and the check of a
+//! bearer for `ctx.authenticate` ([`AuthListenerAuth`]).
 //!
 //! The rules that keep a peer inside its rights:
-//! - The caps (`listeners.maxConnections`, `listeners.maxConnectionsPerAddress`) and throttle class L are mail-1a's: a
-//!   connection over them is closed with no byte before the framed handler or the pool sees it.
+//! - The caps (`listeners.maxConnections`, `listeners.maxConnectionsPerAddress`, for all JS names together) and throttle
+//!   class L are mail-1a's: a connection over them is closed with no byte before the framed handler or the pool sees it.
 //! - A connection holds the generation of its accept; a generation that does not define the listener gets no call.
 //! - The identity of a connection is in Rust (`ListenerSlot`), never in the state; each failed `ctx.authenticate`
-//!   counts one failure in throttle class T for the address of the peer.
+//!   counts one failure in throttle class T for the address of the peer, and an address over the limit of class T gets
+//!   no check of its token.
 //! - The calls of one connection run one at a time, in the order of the frames: the framed handler waits for the end of
 //!   a call before it reads the next frame.
 //!
 //! No `static` holds any of it: the service is a value of one start of `serve`.
-use std::collections::BTreeMap;
-use std::net::{IpAddr, TcpListener};
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -26,11 +27,12 @@ use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::Clock;
 use ferrobase_js::listener_call::{AuthFuture, WriteFuture};
 use ferrobase_js::{
-    ConnIdentity, ListenerAuth, ListenerAuthError, ListenerCallInput, ListenerEntry, ListenerOutput, ListenerSlot, Pool, RouteHold,
+    ConnIdentity, ListenerAuth, ListenerAuthError, ListenerCallFailure, ListenerCallInput, ListenerEntry, ListenerOutput, ListenerSlot,
+    Pool, RouteHold,
 };
 use ferrobase_listen::framed::calls::CallFuture;
 use ferrobase_listen::framed::{
-    ByteBudget, CallEnd, CallResult, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource, ListenerCalls,
+    ByteBudget, CallEnd, CallFailure, CallResult, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource, ListenerCalls,
     ListenerConnection, ListenerSpec, StopKind, UlidIds, WriteError, Writer,
 };
 use ferrobase_listen::{
@@ -49,29 +51,31 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// What the service and its handles share.
 struct Served {
-    /// The listeners, by full name, until the stop takes them.
-    listeners: Mutex<BTreeMap<String, Listener>>,
-    /// The closes of the framed connections of each listener, by full name.
+    /// The one listener of all JS names, until the stop takes it; `None` when no JS name is bound.
+    listener: Mutex<Option<Listener>>,
+    /// The closes of the framed connections of each JS name, by full name.
     framed: BTreeMap<String, Arc<FramedCounts>>,
-    /// The connections whose handler ended, on all listeners: each socket is closed and its cap place is free.
+    /// The connections whose handler ended, on all names: each socket is closed and its cap place is free.
     ended: Arc<watch::Sender<u64>>,
     /// The bridge to the pool.
     calls: Arc<LiveListenerCalls>,
 }
 
 impl Served {
-    fn listeners(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Listener>> {
-        self.listeners.lock().unwrap_or_else(PoisonError::into_inner)
+    fn listener(&self) -> std::sync::MutexGuard<'_, Option<Listener>> {
+        self.listener.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// The JS listeners of one start of `serve`: one mail-1a `Listener` for each bound JS name (ruling 22), the counts, and
-/// the stop.
+/// The JS listeners of one start of `serve`: one mail-1a `Listener` that serves the sockets of each bound JS name, so
+/// that `listeners.maxConnections` and `listeners.maxConnectionsPerAddress` cap the connections of all JS listeners
+/// together (spec 8.10, over plan ruling 22); its handler picks the name of a connection by its local address. The
+/// counts, and the stop.
 pub struct JsListeners {
     served: Arc<Served>,
     /// The stop of the connections (`StopKind`); the swap of Task 7 sends on it too.
     kind: watch::Sender<StopKind>,
-    /// The stop watch of the listeners; it is never sent: [`JsListeners::stop`] stops each listener itself.
+    /// The stop watch of the listener; it is never sent: [`JsListeners::stop`] stops the listener itself.
     _stop: watch::Sender<bool>,
 }
 
@@ -80,12 +84,14 @@ pub struct JsListeners {
 pub struct ListenerHandle(Arc<Served>);
 
 impl ListenerHandle {
-    /// The counts of the listener `name` (its full name): the counts of mail-1a's layer and the closes of the framed
-    /// connections. `None` for a name that is not bound, or after the stop.
+    /// The counts of the JS name `name` (its full name): the counts of mail-1a's layer, which are those of all JS names
+    /// together (one cap, one listener), and the closes of the framed connections of the name. `None` for a name that is
+    /// not bound, or after the stop.
     #[must_use]
     pub fn counts(&self, name: &str) -> Option<(ListenerCounts, Arc<FramedCounts>)> {
-        let counts = self.0.listeners().get(name).map(Listener::counts)?;
-        Some((counts, self.0.framed.get(name)?.clone()))
+        let framed = self.0.framed.get(name)?.clone();
+        let counts = self.0.listener().as_ref().map(Listener::counts)?;
+        Some((counts, framed))
     }
 
     /// The connections that reached the server code: each one that the caps and the throttle admitted and whose
@@ -103,31 +109,36 @@ impl ListenerHandle {
     }
 }
 
-/// The framed handler, with the count of its ends: the connection (and its place of the caps) drops when the future of
-/// the framed handler ends.
-struct Counted {
-    framed: FramedHandler,
+/// The handler of the one listener: the framed handler of the JS name whose socket took the connection (by its local
+/// address), with the count of its ends: the connection (and its place of the caps) drops when that future ends.
+struct ByName {
+    handlers: HashMap<SocketAddr, FramedHandler>,
     ended: Arc<watch::Sender<u64>>,
 }
 
-impl Handler for Counted {
+impl Handler for ByName {
     fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        let serving = self.framed.serve(conn);
         let ended = self.ended.clone();
+        let serving = self.handlers.get(&conn.local()).map(|framed| framed.serve(conn));
         Box::pin(async move {
-            serving.await;
+            // A connection on a socket that no name has cannot come: each socket of the listener is the socket of a name.
+            if let Some(serving) = serving {
+                serving.await;
+            }
             ended.send_modify(|count| *count += 1);
         })
     }
 }
 
 impl JsListeners {
-    /// Serves each bound JS listener of `sockets` (ruling 22): a mail-1a `Listener` in `TlsMode::Plain` with the caps of
-    /// `settings`, the throttle `throttle` (class L), and the framed handler over the pool of `live`. `auth` checks the
-    /// bearers of `ctx.authenticate`; the time limits of the connections run on `clock`.
+    /// Serves the sockets of each bound JS name of `sockets`: one mail-1a `Listener` in `TlsMode::Plain` (ruling 22) with
+    /// the caps of `settings` for all names together (spec 8.10), the throttle `throttle` (class L), and the framed handler
+    /// of each name over the pool of `live`. `auth` checks the bearers of `ctx.authenticate`; the time limits of the
+    /// connections run on `clock`.
     ///
     /// # Errors
-    /// A socket that the layer cannot use (`ListenError::Socket`), or no Tokio runtime.
+    /// A socket that the layer cannot use, or whose local address cannot be read (`ListenError::Socket`), or no Tokio
+    /// runtime.
     pub(crate) fn start(
         sockets: Vec<(ListenerEntry, Vec<TcpListener>)>,
         live: Weak<Live>,
@@ -150,7 +161,8 @@ impl JsListeners {
             handshake: HANDSHAKE,
             grace: DEFAULT_GRACE,
         };
-        let mut listeners = BTreeMap::new();
+        let mut all = Vec::new();
+        let mut handlers = HashMap::new();
         let mut framed = BTreeMap::new();
         for (entry, sockets) in sockets {
             let counts = Arc::new(FramedCounts::new());
@@ -169,12 +181,20 @@ impl JsListeners {
                 idle: entry.options.idle,
                 close_reply: entry.options.close_reply.clone(),
             };
-            let handler = Arc::new(Counted { framed: FramedHandler { spec, shared }, ended: ended.clone() });
-            let listener = Listener::serve(sockets, TlsMode::Plain, None, limits, throttle.clone(), handler, stops.clone())?;
-            framed.insert(entry.name.clone(), counts);
-            listeners.insert(entry.name, listener);
+            for socket in sockets {
+                let local = socket.local_addr().map_err(|_| ListenError::Socket)?;
+                handlers.insert(local, FramedHandler { spec: spec.clone(), shared: shared.clone() });
+                all.push(socket);
+            }
+            framed.insert(entry.name, counts);
         }
-        let served = Arc::new(Served { listeners: Mutex::new(listeners), framed, ended, calls });
+        let listener = if all.is_empty() {
+            None
+        } else {
+            let handler = Arc::new(ByName { handlers, ended: ended.clone() });
+            Some(Listener::serve(all, TlsMode::Plain, None, limits, throttle, handler, stops)?)
+        };
+        let served = Arc::new(Served { listener: Mutex::new(listener), framed, ended, calls });
         Ok(JsListeners { served, kind, _stop: stop })
     }
 
@@ -190,14 +210,16 @@ impl JsListeners {
         ListenerHandle(self.served.clone())
     }
 
-    /// The stop of `serve` (spec 8.9): each listener stops accepting, each connection gets the close reply and closes,
+    /// The stop of `serve` (spec 8.9): the listener stops accepting, each connection gets the close reply and closes,
     /// and a call in flight is cut at the grace time of mail-1a. One `info` line `listeners_stopped` gives the count of
     /// the connections that were open.
     pub async fn stop(self) {
-        let listeners = std::mem::take(&mut *self.served.listeners());
-        let count: usize = listeners.values().map(|listener| listener.counts().open).sum();
+        let listener = self.served.listener().take();
+        let count = listener.as_ref().map_or(0, |listener| listener.counts().open);
         self.kind.send_replace(StopKind::Stop);
-        futures_util::future::join_all(listeners.into_values().map(|listener| listener.stop(DEFAULT_GRACE))).await;
+        if let Some(listener) = listener {
+            listener.stop(DEFAULT_GRACE).await;
+        }
         tracing::info!(event = "listeners_stopped", count, "listeners_stopped: the JS listeners stopped and closed {count} connections");
     }
 }
@@ -273,8 +295,17 @@ impl LiveConnection {
                 }
                 CallEnd::Done(CallResult { next: next_of(answer.next), close: answer.close })
             }
-            Err(_) => CallEnd::Close,
+            Err(failure) => CallEnd::Close(failure_of(&failure)),
         }
+    }
+}
+
+/// The reason of the close of a call that gave no answer (ruling 24).
+fn failure_of(failure: &ListenerCallFailure) -> CallFailure {
+    match failure {
+        ListenerCallFailure::Busy => CallFailure::Busy,
+        ListenerCallFailure::SessionEnded => CallFailure::SessionEnded,
+        ListenerCallFailure::Invalid(_) | ListenerCallFailure::Failed(_) => CallFailure::Failed,
     }
 }
 
@@ -337,9 +368,18 @@ impl ListenerAuth for AuthListenerAuth {
         let authenticator = self.authenticator.clone();
         let throttle = self.throttle.clone();
         Box::pin(async move {
+            // An address over the limit of class T gets no check of its token, and the refusal does not count again (as
+            // the auth routes do).
+            if throttle.check(LimitClass::T, &ThrottleKey::Address(limit_key(peer))).is_err() {
+                return Err(ListenerAuthError::Invalid);
+            }
             let checked = token.clone();
             let check = authenticator.clone();
-            match tokio::task::spawn_blocking(move || check.authenticate(&checked)).await {
+            let checked = tokio::task::spawn_blocking(move || check.authenticate(&checked)).await;
+            if let Err(error) = &checked {
+                tracing::error!(%error, "the check of the token of a listener connection did not end");
+            }
+            match checked {
                 Ok(Ok(identity)) => {
                     // The connection reads its caller again before each call, as a route does before each write.
                     let identity = route_identity(identity, Some(recheck_of(authenticator, token)));
@@ -387,5 +427,29 @@ impl ListenerProbe {
     #[must_use]
     pub fn handle(&self) -> Option<ListenerHandle> {
         self.handle.get().cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
+    use ferrobase_js::{CallError, ListenerCallFailure};
+    use ferrobase_listen::framed::{CallFailure, CloseReason};
+
+    use super::failure_of;
+
+    /// Ruling 24: each failure of a listener call closes with its own reason.
+    #[test]
+    fn each_failure_of_a_call_has_its_reason() {
+        let cases = [
+            (ListenerCallFailure::Busy, CallFailure::Busy, CloseReason::Busy),
+            (ListenerCallFailure::SessionEnded, CallFailure::SessionEnded, CloseReason::SessionEnded),
+            (ListenerCallFailure::Invalid("state".to_string()), CallFailure::Failed, CloseReason::CallFailed),
+            (ListenerCallFailure::Failed(CallError::Recreated("thread_ended")), CallFailure::Failed, CloseReason::CallFailed),
+        ];
+        for (failure, wanted, reason) in cases {
+            assert_eq!(failure_of(&failure), wanted, "{failure:?}");
+            assert_eq!(wanted.reason(), reason, "{failure:?}");
+        }
     }
 }

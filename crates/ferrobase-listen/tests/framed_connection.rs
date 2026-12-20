@@ -16,8 +16,8 @@ use std::time::Duration;
 use ferrobase_data::TestClock;
 use ferrobase_listen::framed::calls::CallFuture;
 use ferrobase_listen::framed::{
-    ByteBudget, CallEnd, CallResult, CloseReason, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource, ListenerCalls,
-    ListenerConnection, ListenerSpec, OUTPUT_BYTES, StopKind, WriteError, Writer,
+    ByteBudget, CallEnd, CallFailure, CallResult, CloseReason, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource,
+    ListenerCalls, ListenerConnection, ListenerSpec, OUTPUT_BYTES, StopKind, WriteError, Writer,
 };
 use ferrobase_listen::{Accept, ConnThrottle, FrameLimits, ListenLimits, Listener, NextFrame, TlsMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,8 +46,8 @@ async fn within<T>(future: impl Future<Output = T>) -> Option<T> {
 enum Step {
     /// Writes the bytes (none when empty), then ends with this result.
     Reply { write: Vec<u8>, next: NextFrame, close: bool },
-    /// Ends with `CallEnd::Close`.
-    Fail,
+    /// Ends with `CallEnd::Close` of this failure.
+    Fail(CallFailure),
     /// Waits for a permit of the gate, then runs the step.
     Gate(Arc<Semaphore>, Box<Step>),
     /// Writes `FLOOD_WRITES` pieces of `PIECE` bytes, tells each write that ended, then ends with `close: true`.
@@ -188,10 +188,10 @@ async fn run(mut step: Step, mut frame: Option<HeldFrame>, writer: Writer, mut g
                 }
                 step = *inner;
             }
-            Step::Fail => break CallEnd::Close,
+            Step::Fail(failure) => break CallEnd::Close(failure),
             Step::Reply { write, next, close } => {
                 if !write.is_empty() && writer.write(&write).await.is_err() {
-                    break CallEnd::Close;
+                    break CallEnd::Close(CallFailure::Failed);
                 }
                 break CallEnd::Done(CallResult { next, close });
             }
@@ -205,7 +205,11 @@ async fn run(mut step: Step, mut frame: Option<HeldFrame>, writer: Writer, mut g
                     }
                     let _ = guard.events.send(Event::Written);
                 }
-                break if failed { CallEnd::Close } else { CallEnd::Done(CallResult { next: NextFrame::Line, close: true }) };
+                break if failed {
+                    CallEnd::Close(CallFailure::Failed)
+                } else {
+                    CallEnd::Done(CallResult { next: NextFrame::Line, close: true })
+                };
             }
         }
     };
@@ -505,7 +509,7 @@ async fn close_true_sends_the_rest_then_closes() {
 
 #[tokio::test]
 async fn a_call_that_fails_closes_with_the_reply() {
-    let (fake, mut events) = Fake::new(vec![script(vec![reply(b"ok\r\n"), Step::Fail])]);
+    let (fake, mut events) = Fake::new(vec![script(vec![reply(b"ok\r\n"), Step::Fail(CallFailure::Failed)])]);
     let started = start(fake.clone(), CONFIG);
     let mut client = connect(started.address).await;
     client.write_all(b"fine\r\nboom\r\n").await.unwrap();
@@ -513,6 +517,31 @@ async fn a_call_that_fails_closes_with_the_reply() {
     assert_eq!(next_event(&mut events).await, frame(0, b"boom"));
     assert_eq!(read_all(&mut client).await, b"ok\r\nbye\r\n", "the call that passed answers; the one that fails gets the reply");
     closed(&started, CloseReason::CallFailed, 1).await;
+}
+
+/// Ruling 24: a call that found no place counts `Busy`, a call whose caller is gone counts `SessionEnded`, and each
+/// other failure counts `CallFailed`; each closes with the reply.
+#[tokio::test]
+async fn a_failed_call_counts_its_reason() {
+    for (failure, reason) in [
+        (CallFailure::Busy, CloseReason::Busy),
+        (CallFailure::SessionEnded, CloseReason::SessionEnded),
+        (CallFailure::Failed, CloseReason::CallFailed),
+    ] {
+        let (fake, mut events) = Fake::new(vec![script(vec![Step::Fail(failure)])]);
+        let started = start(fake.clone(), CONFIG);
+        let mut client = connect(started.address).await;
+        client.write_all(b"one\r\n").await.unwrap();
+        assert_eq!(next_event(&mut events).await, frame(0, b"one"));
+        assert_eq!(read_all(&mut client).await, REPLY, "{failure:?}: the close reply");
+        closed(&started, reason, 1).await;
+        let others: u64 = [CloseReason::Busy, CloseReason::SessionEnded, CloseReason::CallFailed]
+            .into_iter()
+            .filter(|other| *other != reason)
+            .map(|other| started.counts.closed(other))
+            .sum();
+        assert_eq!(others, 0, "{failure:?} counts only {reason:?}");
+    }
 }
 
 #[tokio::test]
@@ -606,7 +635,8 @@ async fn write_waits_when_the_buffer_is_full() {
 #[tokio::test]
 async fn the_budget_returns_after_close() {
     let budget_size = 1 << 20;
-    let (fake, mut events) = Fake::new(vec![script(vec![reply(&[7_u8; 100_000]), reply(&[8_u8; 100_000]), Step::Fail])]);
+    let (fake, mut events) =
+        Fake::new(vec![script(vec![reply(&[7_u8; 100_000]), reply(&[8_u8; 100_000]), Step::Fail(CallFailure::Failed)])]);
     let started = start(fake.clone(), Config { budget: budget_size, ..CONFIG });
     assert_eq!(started.budget.free(), budget_size);
     let mut client = connect(started.address).await;

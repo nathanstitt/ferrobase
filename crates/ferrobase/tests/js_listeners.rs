@@ -165,23 +165,36 @@ fn as_strs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
+/// A free port of the loopback from the OS: a bind of `127.0.0.1:0`, its port, then the drop of the socket.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
 /// N1 (spec test 11; B3): each bad bind of a JS name stops the start, with its code and the key: a name that the bundle
 /// does not define, a bind on the HTTP port, two binds on one port, a plain bind on an address that is not loopback, and
 /// a TLS form of a JS name. The twin is N4: the good binds of the same names start the server.
+///
+/// A conflict needs a port that is not 0 (each port 0 is a free port of its own): the test takes a free port from the
+/// OS (a bind of `127.0.0.1:0`, its port, then the drop of the socket). The start fails at a check before any bind.
 #[test]
 fn bind_checks_stop_the_start() {
     let app = app();
-    let cases: [(&str, &[&str], &str); 6] = [
-        ("0", &["notes.nope=127.0.0.1:0/plain"], "listener_unknown"),
-        ("0", &["absent.hello=127.0.0.1:0/plain"], "listener_unknown"),
-        ("7911", &["notes.hello=127.0.0.1:7911/plain"], "listener_port_conflict"),
-        ("0", &["notes.hello=127.0.0.1:7912/plain", "notes.second=127.0.0.1:7912/plain"], "listener_port_conflict"),
-        ("0", &["notes.hello=10.0.0.5:7913/plain"], "listener_needs_tls"),
-        ("0", &["notes.hello=127.0.0.1:7914"], "listener_needs_tls"),
+    let (http, shared) = (free_port().to_string(), free_port().to_string());
+    let cases: Vec<(&str, Vec<String>, &str)> = vec![
+        ("0", vec!["notes.nope=127.0.0.1:0/plain".to_owned()], "listener_unknown"),
+        ("0", vec!["absent.hello=127.0.0.1:0/plain".to_owned()], "listener_unknown"),
+        (&http, vec![format!("notes.hello=127.0.0.1:{http}/plain")], "listener_port_conflict"),
+        (
+            "0",
+            vec![format!("notes.hello=127.0.0.1:{shared}/plain"), format!("notes.second=127.0.0.1:{shared}/plain")],
+            "listener_port_conflict",
+        ),
+        ("0", vec!["notes.hello=10.0.0.5:0/plain".to_owned()], "listener_needs_tls"),
+        ("0", vec!["notes.hello=127.0.0.1:0".to_owned()], "listener_needs_tls"),
     ];
     for (port, binds, code) in cases {
         let data = private_dir();
-        let args = listen_args(binds);
+        let args = listen_args(&as_strs(&binds));
         let output = exit_output(&mut serve_command(app.path(), data.path(), port, &as_strs(&args), "ferrobase=info"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{binds:?}: {stderr}");
@@ -313,6 +326,20 @@ fn settings_have_their_bounds() {
         let refused = ListenerSettings::resolve(&layers_of(&[(key, &over)]), &registry, usize::try_from(places).unwrap()).unwrap_err();
         assert!(refused.to_string().contains(key), "{key}: {refused}");
     }
+    // A call limit and a frame limit of 0 would cut each call and each frame: the least is 1 ms (the twin). Each count
+    // is at least 1. A wait of 0 passes below: it refuses a call at once when no place is free.
+    for key in [
+        "listeners.callLimitMs",
+        "listeners.frameMs",
+        "listeners.maxConnections",
+        "listeners.maxConnectionsPerAddress",
+        "listeners.calls",
+        "listeners.bufferMb",
+    ] {
+        let refused = ListenerSettings::resolve(&layers_of(&[(key, "0")]), &registry, 64).unwrap_err();
+        assert!(refused.to_string().contains(key), "{key}: {refused}");
+        ListenerSettings::resolve(&layers_of(&[(key, "1")]), &registry, 64).unwrap_or_else(|error| panic!("{key} at 1: {error}"));
+    }
     let given = ListenerSettings::resolve(
         &layers_of(&[("listeners.maxConnections", "7"), ("listeners.waitMs", "0"), ("listeners.calls", "3")]),
         &registry,
@@ -436,7 +463,8 @@ fn loopback_key() -> ThrottleKey {
 
 /// N3 (spec 8.8, 8.11): a token that the authenticator refuses and a token that Rust refuses before the check (longer
 /// than 4096 bytes) each count one failure in class T for the address of the peer: the count is 2, exactly. The twin: a
-/// good token counts nothing.
+/// good token counts nothing. When the address is over the limit of class T, the same good token is refused (the class
+/// is enforced, not only counted); its twin is the first `AUTH`, with a budget that is not spent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wrong_token_counts_in_t() {
     let app = app();
@@ -462,6 +490,9 @@ async fn a_wrong_token_counts_in_t() {
     assert!(throttle.check(LimitClass::T, &key).is_ok(), "the count was more than 2");
     throttle.fail(LimitClass::T, &key);
     assert!(throttle.check(LimitClass::T, &key).is_err(), "the count was less than 2");
+    // Over the limit of class T, the good token of the twin above is refused: no check of a token runs.
+    client.send(&format!("AUTH {good}")).await;
+    assert_eq!(client.line().await.as_deref(), Some("NO"), "an address over class T gets no check");
     client.send("QUIT").await;
     assert_eq!(client.line().await.as_deref(), Some("BYE"));
     server.stop().await;
@@ -546,4 +577,42 @@ async fn the_address_cap_holds_for_a_js_listener() {
     assert_eq!(again.line().await.as_deref(), Some("HELLO 127.0.0.1"), "a new client gets a place after the first closed");
     greet_and_quit(&server, &mut again, &mut ended, 2).await;
     server.stop().await;
+}
+
+/// Spec 8.10 (over plan ruling 22): one cap counts the connections of all JS listeners together. With `listeners`
+/// giving the cap 1, a connection to `notes.second` while one to `notes.hello` is open is refused with no byte, and its
+/// twin, after the first closed, gets `SECOND`. `refused` gives the refusals of the open cap and of the address cap.
+async fn one_cap_for_all_names(listeners: ListenerSettings, refused_counts: (u64, u64)) {
+    let app = app();
+    let data = private_dir();
+    let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO, BIND_SECOND], listeners).await;
+    let handle = server.handle();
+    let mut ended = handle.ended();
+    let second = port_in(&server.ready, "notes.second");
+
+    let mut first = Client::connect(server.port()).await;
+    assert_eq!(first.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    refused(second).await;
+    let counts = server.counts();
+    assert_eq!((counts.refused_open, counts.refused_peer, counts.accepted), (refused_counts.0, refused_counts.1, 1), "{counts:?}");
+    assert_eq!(handle.connects(), 1, "the server code saw no call for the refused client");
+    greet_and_quit(&server, &mut first, &mut ended, 1).await;
+
+    let mut again = Client::connect(second).await;
+    assert_eq!(again.line().await.as_deref(), Some("SECOND"), "the second name gets the place after the first closed");
+    assert_eq!(handle.connects(), 2);
+    drop(again);
+    server.stop().await;
+}
+
+/// `listeners.maxConnections` 1 holds for two JS names together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_open_cap_is_one_for_all_js_listeners() {
+    one_cap_for_all_names(ListenerSettings { max_connections: 1, ..ListenerSettings::default() }, (1, 0)).await;
+}
+
+/// `listeners.maxConnectionsPerAddress` 1 holds for two JS names together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_address_cap_is_one_for_all_js_listeners() {
+    one_cap_for_all_names(ListenerSettings { max_per_address: 1, ..ListenerSettings::default() }, (0, 1)).await;
 }

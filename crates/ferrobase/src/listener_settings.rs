@@ -69,9 +69,9 @@ pub const MAX_BUFFER_MB: u64 = 65_536;
 /// The limits of the JS listeners (spec 8.10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerSettings {
-    /// `listeners.maxConnections`: the open connections of each JS listener, 1,024.
+    /// `listeners.maxConnections`: the open connections of all JS listeners together, 1,024.
     pub max_connections: usize,
-    /// `listeners.maxConnectionsPerAddress`: the open connections of one peer address on each JS listener, 32.
+    /// `listeners.maxConnectionsPerAddress`: the open connections of one peer address on all JS listeners together, 32.
     pub max_per_address: usize,
     /// `listeners.calls`: the listener calls at one time; `None` is a quarter of the places of the shared threads.
     pub calls: Option<usize>,
@@ -112,17 +112,19 @@ impl ListenerSettings {
         let count = |key: &str, max: u64, default: usize| -> anyhow::Result<usize> {
             Ok(whole(key, 1, max)?.map_or(default, |(value, _)| size(value)))
         };
-        let millis = |key: &str, max: u64, default: Duration| -> anyhow::Result<Duration> {
-            Ok(whole(key, 0, max)?.map_or(default, |(value, _)| Duration::from_millis(value)))
+        let millis = |key: &str, min: u64, max: u64, default: Duration| -> anyhow::Result<Duration> {
+            Ok(whole(key, min, max)?.map_or(default, |(value, _)| Duration::from_millis(value)))
         };
         let places = u64::try_from(places.max(1)).unwrap_or(u64::MAX);
         Ok(ListenerSettings {
             max_connections: count("listeners.maxConnections", MAX_CONNECTIONS, defaults.max_connections)?,
             max_per_address: count("listeners.maxConnectionsPerAddress", MAX_PER_ADDRESS, defaults.max_per_address)?,
             calls: whole("listeners.calls", 1, places)?.map(|(value, _)| size(value)),
-            wait: millis("listeners.waitMs", MAX_WAIT_MS, defaults.wait)?,
-            call_limit: millis("listeners.callLimitMs", MAX_CALL_LIMIT_MS, defaults.call_limit)?,
-            frame: millis("listeners.frameMs", MAX_FRAME_MS, defaults.frame)?,
+            // A wait of 0 refuses a call at once when no place is free; a call limit or a frame limit of 0 would cut each
+            // call or frame, so those are at least 1 ms (a test that needs the cut uses a test clock).
+            wait: millis("listeners.waitMs", 0, MAX_WAIT_MS, defaults.wait)?,
+            call_limit: millis("listeners.callLimitMs", 1, MAX_CALL_LIMIT_MS, defaults.call_limit)?,
+            frame: millis("listeners.frameMs", 1, MAX_FRAME_MS, defaults.frame)?,
             buffer_mb: count("listeners.bufferMb", MAX_BUFFER_MB, defaults.buffer_mb)?,
         })
     }
@@ -142,22 +144,23 @@ pub struct ListenerFlags {
     /// listener. Give the flag again for each bind (default: none).
     #[arg(long = "listen", value_name = "BIND")]
     pub listen: Vec<String>,
-    /// The open connections of each JS listener (default 1024; at most 100000).
+    /// The open connections of all JS listeners together (default 1024; at most 100000).
     #[arg(long, value_name = "N")]
     pub listeners_max_connections: Option<u64>,
-    /// The open connections of one peer address on each JS listener (default 32; at most 10000).
+    /// The open connections of one peer address on all JS listeners together (default 32; at most 10000).
     #[arg(long, value_name = "N")]
     pub listeners_max_connections_per_address: Option<u64>,
     /// The listener calls at one time (default: a quarter of the places of the shared threads; at most the places).
     #[arg(long, value_name = "N")]
     pub listeners_calls: Option<u64>,
-    /// The longest wait of a listener call for a place, in ms (default 5000; at most 60000).
+    /// The longest wait of a listener call for a place, in ms; 0 refuses a call at once when no place is free (default
+    /// 5000; at most 60000).
     #[arg(long, value_name = "MS")]
     pub listeners_wait_ms: Option<u64>,
-    /// The time limit of one listener call, in ms (default 10000; at most 600000).
+    /// The time limit of one listener call, in ms (default 10000; 1 to 600000).
     #[arg(long, value_name = "MS")]
     pub listeners_call_limit_ms: Option<u64>,
-    /// The time from the first byte of a frame to its end, in ms (default 60000; at most 600000).
+    /// The time from the first byte of a frame to its end, in ms (default 60000; 1 to 600000).
     #[arg(long, value_name = "MS")]
     pub listeners_frame_ms: Option<u64>,
     /// The bytes of frames and output buffers that the server holds for all connections, in MiB (default 256; at most

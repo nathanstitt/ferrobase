@@ -112,7 +112,10 @@ impl Session<'_> {
                 _ = drain(conn, output) => return Err(End::Quiet(CloseReason::Peer)),
             }
         };
-        let CallEnd::Done(result) = ended else { return Err(End::Reply(CloseReason::CallFailed)) };
+        let result = match ended {
+            CallEnd::Done(result) => result,
+            CallEnd::Close(failure) => return Err(End::Reply(failure.reason())),
+        };
         // The rest of the output must go in the frame limit (spec 8.10), with or without a close; else the
         // connection is cut with no reply (the peer does not read).
         let deadline = self.shared.clock.now_ms().saturating_add(millis(self.shared.frame_limit));

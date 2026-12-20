@@ -1,5 +1,5 @@
 // The listeners of the tests of JS listeners (`crates/ferrobase/tests/js_listeners.rs`). `notes.hello` greets with the
-// address of the peer, signs in with `AUTH <token>`, and ends at `QUIT`; `notes.second` is only a second name to bind.
+// address of the peer, signs in with `AUTH <token>`, and ends at `QUIT`; `notes.second` is a second name to bind; it greets with `SECOND`.
 import { listeners } from 'ferrobase:server'
 
 const decoder = new TextDecoder()
@@ -31,5 +31,8 @@ listeners.define('notes.hello', {
 
 listeners.define('notes.second', {
     port: 7071,
+    async onConnect(ctx) {
+        await ctx.write('SECOND\r\n')
+    },
     onFrame() {},
 })

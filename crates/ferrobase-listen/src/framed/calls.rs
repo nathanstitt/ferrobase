@@ -32,8 +32,31 @@ pub struct CallResult {
 pub enum CallEnd {
     /// A valid result.
     Done(CallResult),
-    /// A throw, a limit, a wrong result, or the end of the session: the connection closes with the close reply.
-    Close,
+    /// The call gave no valid result: the connection closes with the close reply, counted by the reason (ruling 24).
+    Close(CallFailure),
+}
+
+/// Why a call gave no valid result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallFailure {
+    /// A throw, a limit, out of memory, the end of a thread, or a wrong result (`CloseReason::CallFailed`).
+    Failed,
+    /// No place came in the wait (`CloseReason::Busy`).
+    Busy,
+    /// A check of the identity in the call found the caller gone (`CloseReason::SessionEnded`).
+    SessionEnded,
+}
+
+impl CallFailure {
+    /// The reason of the close.
+    #[must_use]
+    pub fn reason(self) -> super::CloseReason {
+        match self {
+            CallFailure::Failed => super::CloseReason::CallFailed,
+            CallFailure::Busy => super::CloseReason::Busy,
+            CallFailure::SessionEnded => super::CloseReason::SessionEnded,
+        }
+    }
 }
 
 /// One frame and its bytes of the byte budget (`listeners.bufferMb`). The bytes stay reserved until the frame drops:

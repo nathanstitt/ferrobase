@@ -18,7 +18,7 @@ pub mod counts;
 pub mod output;
 
 pub use budget::{ByteBudget, Reserved};
-pub use calls::{CallEnd, CallResult, ConnInfo, HeldFrame, ListenerCalls, ListenerConnection, Writer};
+pub use calls::{CallEnd, CallFailure, CallResult, ConnInfo, HeldFrame, ListenerCalls, ListenerConnection, Writer};
 pub use connection::run_connection;
 pub use counts::{CloseReason, FramedCounts};
 #[cfg(feature = "test-support")]
