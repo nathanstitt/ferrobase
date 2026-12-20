@@ -25,6 +25,7 @@ use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryR
 use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
+use ferrobase_packages::peer_handles::HandleTable;
 use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
 use ferrobase_packages::rust_package::{BoundListener, PackageContext, PackageHandle, PoolSource};
 use ferrobase_tls::service::Tls;
@@ -65,6 +66,9 @@ pub struct RustRoutes {
     /// Each installed Rust package of the start, active or inactive, in dependency order: the packages whose claimed paths
     /// the top-level dispatch reads (plan dav-1c, ruling 9).
     claimers: Arc<Claimers>,
+    /// The typed handles of the start (plan mail-1b, ruling 14): the same table as the contexts, so that the
+    /// `PackagePool` of `claimed_paths` gives the same handles as `PackageContext::pool`.
+    peers: HandleTable,
 }
 
 /// The routes of now, as a function: `dev` replaces its backend, and with it the routers that hold its database.
@@ -104,6 +108,11 @@ impl RustRoutes {
         &self.claimers
     }
 
+    /// The typed handles of the start that made these routes.
+    pub(crate) fn peers(&self) -> &HandleTable {
+        &self.peers
+    }
+
     /// Each declared top-level path with the package that declared it.
     pub(crate) fn declared(&self) -> &[(String, String)] {
         &self.top_level
@@ -135,7 +144,7 @@ impl RustRoutes {
             top_level.extend(paths.iter().map(|path| (path.clone(), name.clone())));
         }
         let claimers: Claimers = self.claimers.iter().filter(|(name, _)| !removed.contains(name)).cloned().collect();
-        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers) }
+        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: self.peers.clone() }
     }
 
     /// These routes with the package `name` inactive with `restart_needed` (a package that an operation stopped). Its
@@ -146,7 +155,12 @@ impl RustRoutes {
         if by_name.contains_key(name) {
             by_name.insert(name.to_string(), RustRoute::Inactive { missing: Vec::new(), restart_needed: true });
         }
-        RustRoutes { by_name: Arc::new(by_name), top_level: self.top_level.clone(), claimers: self.claimers.clone() }
+        RustRoutes {
+            by_name: Arc::new(by_name),
+            top_level: self.top_level.clone(),
+            claimers: self.claimers.clone(),
+            peers: self.peers.clone(),
+        }
     }
 }
 
@@ -327,9 +341,22 @@ pub struct RustRunning {
     functions: RustFunctions,
     /// The channels of the started packages, in the table that the channel service reads.
     channels: RustChannels,
+    /// The typed handles of the started packages (plan mail-1b, ruling 14), shared by each context of this start. The
+    /// entry of a package goes out before its services stop.
+    peers: HandleTable,
 }
 
 impl RustRunning {
+    /// The value of a start that failed, only to stop the packages that started before the failure.
+    fn stopping(
+        handles: Vec<(PackageName, PackageHandle)>,
+        functions: RustFunctions,
+        channels: RustChannels,
+        peers: HandleTable,
+    ) -> RustRunning {
+        RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles), functions, channels, peers }
+    }
+
     /// Stops the services of the package `name` (plan 4c, ruling 7: a live uninstall stops them before the backup) and
     /// logs `package_stopped`. False when the package has no started services. A package that stopped has no function and
     /// no channel for a new request: a call of it is `unknown_function`, and a new `chsub` of its channel is
@@ -343,6 +370,8 @@ impl RustRunning {
         };
         self.functions.remove(name.as_str());
         self.channels.remove(name.as_str());
+        // No other package gets a handle of a package that stops.
+        self.peers.remove(name.as_str());
         handle.stop().await;
         tracing::info!(event = "package_stopped", package = %name, "package_stopped: the services of the package {name} ended");
         true
@@ -354,6 +383,7 @@ impl RustRunning {
         for (package, handle) in handles.into_iter().rev() {
             self.functions.remove(package.as_str());
             self.channels.remove(package.as_str());
+            self.peers.remove(package.as_str());
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
         }
@@ -656,6 +686,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     let mut top_level = Vec::new();
     let mut claimers: Claimers = Vec::new();
     let mut handles: Vec<(PackageName, PackageHandle)> = Vec::new();
+    // Ruling 14: an entry only for a package that started; an inactive package and one that failed have none.
+    let peers = HandleTable::default();
     for package in &app.packages {
         let Some(rust) = package.rust() else { continue };
         let decl = rust.decl();
@@ -689,14 +721,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             let (plain, bound) = match split {
                 Ok(split) => split,
                 Err(error) => {
-                    let running = RustRunning {
-                        states: Vec::new(),
-                        routes: RustRoutes::default(),
-                        handles: Mutex::new(handles),
-                        functions,
-                        channels,
-                    };
-                    running.stop().await;
+                    RustRunning::stopping(handles, functions, channels, peers).stop().await;
                     return Err(error);
                 }
             };
@@ -716,6 +741,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             .with_mac(PackageMac::new(package.name.clone(), auth.clone()))
             .with_users(PackageUsers::new(package.name.clone(), auth.clone()))
             .with_follow(database.clone())
+            .with_handles(peers.clone())
             .with_data(DataParts {
                 database: database.clone(),
                 access: access.clone(),
@@ -740,20 +766,14 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 Ok(handle) => {
                     by_name.insert(package.name.to_string(), RustRoute::Active(router));
                     handles.push((package.name.clone(), handle));
+                    peers.insert(package.name.as_str(), rust.handles(&cx));
                     // Only an active package that started has functions: a call of another is `unknown_function`.
                     functions.install(&package.name, &cx, declared.remove(&package.name).unwrap_or_default());
                     // The same for channels: a channel of a package that is not active is `unknown_channel`.
                     channels.install(&package.name, &cx, own_channels);
                 }
                 Err(error) => {
-                    let running = RustRunning {
-                        states: Vec::new(),
-                        routes: RustRoutes::default(),
-                        handles: Mutex::new(handles),
-                        functions,
-                        channels,
-                    };
-                    running.stop().await;
+                    RustRunning::stopping(handles, functions, channels, peers).stop().await;
                     return Err(anyhow::anyhow!("package_start_failed: the package {} did not start: {error}", package.name));
                 }
             }
@@ -762,8 +782,9 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         }
         states.push(state);
     }
-    let routes = RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers) };
-    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels })
+    let routes =
+        RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: peers.clone() };
+    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels, peers })
 }
 
 /// The state of each Rust row of `rows`, computed with no server (ruling 23): the process env, the `.env` file and the
@@ -940,6 +961,11 @@ mod tests {
                     })
                 }))
             })
+        }
+
+        /// The probe gives its name as a typed handle of the type `str`.
+        fn handles(&self, _cx: &Arc<PackageContext>) -> ferrobase_packages::peer_handles::PackageHandles {
+            ferrobase_packages::peer_handles::PackageHandles::default().with::<str>(Arc::from(self.decl.name))
         }
     }
 
@@ -1265,6 +1291,23 @@ mod tests {
         assert_eq!(*ends.lock().unwrap(), ["zzprobe", "aaprobe"], "the stop runs in reverse order");
     }
 
+    /// Ruling 14: a package that started has an entry with its handles; the entry goes out at `stop_one` (a live uninstall)
+    /// and at `stop` (the stop of `serve`, and of a `dev` backend before the next one starts). The twin: the other package
+    /// keeps its entry after the `stop_one`.
+    #[tokio::test]
+    async fn a_stop_removes_the_handles_of_the_package() {
+        let (result, _ends) = start_probes(false).await;
+        let running = result.expect("both start");
+        let name = |package: &str| running.peers.get::<str>(package).map(|handle| handle.to_string());
+        assert_eq!((name("aaprobe"), name("zzprobe")), (Some("aaprobe".to_string()), Some("zzprobe".to_string())));
+
+        assert!(running.stop_one(&PackageName::parse("aaprobe").unwrap()).await, "aaprobe had services");
+        assert_eq!((name("aaprobe"), name("zzprobe")), (None, Some("zzprobe".to_string())), "only aaprobe is out");
+
+        running.stop().await;
+        assert_eq!(name("zzprobe"), None, "no entry after the stop");
+    }
+
     const API: PackageDecl = decl("apix", &["/api/x"]);
     const OTA: PackageDecl = decl("otax", &["/ota"]);
     const WS: PackageDecl = decl("wsx", &["/ws/a"]);
@@ -1461,6 +1504,7 @@ mod tests {
             by_name: Arc::new(BTreeMap::from([("claimer".to_string(), RustRoute::Active(router))])),
             top_level: Arc::new(Vec::new()),
             claimers: Arc::new(vec![("claimer".to_string(), package)]),
+            ..Default::default()
         };
         let pool = pool.clone();
         TopLevel::new(Arc::new(move || routes.clone()), caller, PlainHttpPeers::loopback_only())
@@ -1514,6 +1558,7 @@ mod tests {
             )])),
             top_level: Arc::new(Vec::new()),
             claimers: Arc::new(vec![("claimer".to_string(), package)]),
+            ..Default::default()
         }
     }
 

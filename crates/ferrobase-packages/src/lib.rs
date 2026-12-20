@@ -2,6 +2,7 @@
 //! dependency order.
 
 pub mod grants;
+pub mod itip;
 pub mod manifest;
 pub mod native;
 pub mod npm;
@@ -11,6 +12,7 @@ pub mod package_data;
 pub mod package_handles;
 pub mod package_rpc;
 pub mod package_tls;
+pub mod peer_handles;
 pub mod plan;
 pub mod rust;
 pub mod rust_package;

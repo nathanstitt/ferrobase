@@ -13,9 +13,11 @@ use ferrobase_js::channels::RowCan;
 use ferrobase_js::rpc::FunctionScope;
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, TlsMode};
+use ferrobase_packages::itip::{ItipIncoming, ItipOutgoing, ItipReceiver, ItipRefusal, ItipStatus, ItipTransport};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{RustChannel, RustChannelRule, check_channels};
 use ferrobase_packages::package_rpc::{RustFunction, RustRpcError, check_functions};
+use ferrobase_packages::peer_handles::{HandleTable, PackageHandles};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, RustPackages,
@@ -186,7 +188,7 @@ fn the_default_claims_nothing() {
         ..ferrobase_js::PoolSettings::default()
     };
     let pool = ferrobase_js::Pool::start(ferrobase_js::Bundle::empty(), Arc::new(Schema::default()), settings).expect("the pool starts");
-    let claims = Demo.claimed_paths(&PackagePool::of(pool));
+    let claims = Demo.claimed_paths(&PackagePool::of(pool, HandleTable::default()));
     assert!(claims.is_empty());
 }
 
@@ -571,4 +573,69 @@ fn bad_channel_declarations_stop_the_start() {
 
     assert_eq!(refused_channels(&ferrobase_pkg_fbtest::Fbtest::default().channels()), None, "the channels of fbtest start");
     assert_eq!(refused_channels(&[]), None, "a package with no channel");
+}
+
+/// A receiver of the tests that takes each message.
+struct TakeAll;
+
+impl ItipReceiver for TakeAll {
+    fn receive(&self, _message: ItipIncoming) -> PackageFuture<'_, Result<(), ItipRefusal>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A transport of the tests that sends nothing.
+struct SendNone;
+
+impl ItipTransport for SendNone {
+    fn send(&self, _message: ItipOutgoing) -> PackageFuture<'_, Vec<(String, ItipStatus)>> {
+        Box::pin(async { Vec::new() })
+    }
+}
+
+/// H1 (ruling 14): a handle is taken by its type. The value of `dyn ItipReceiver` is the same `Arc`; a type that the
+/// package does not give is `None`.
+#[test]
+fn a_handle_is_taken_by_its_type() {
+    let receiver: Arc<dyn ItipReceiver> = Arc::new(TakeAll);
+    let handles = PackageHandles::default().with::<dyn ItipReceiver>(receiver.clone());
+
+    let taken = handles.get::<dyn ItipReceiver>().expect("the package gives a receiver");
+    assert!(Arc::ptr_eq(&taken, &receiver), "the same Arc");
+    assert!(handles.get::<dyn ItipTransport>().is_none(), "the package gives no transport");
+}
+
+/// H5 (fact B5): an `Arc` of a concrete type and of two `dyn` types each come back as the same `Arc` from one set of
+/// handles; a type with no value is `None`.
+#[test]
+fn a_dyn_handle_round_trips() {
+    let concrete = Arc::new(TakeAll);
+    let receiver: Arc<dyn ItipReceiver> = Arc::new(TakeAll);
+    let transport: Arc<dyn ItipTransport> = Arc::new(SendNone);
+    let handles = PackageHandles::default()
+        .with::<TakeAll>(concrete.clone())
+        .with::<dyn ItipReceiver>(receiver.clone())
+        .with::<dyn ItipTransport>(transport.clone());
+
+    assert!(Arc::ptr_eq(&handles.get::<TakeAll>().expect("the concrete value"), &concrete));
+    assert!(Arc::ptr_eq(&handles.get::<dyn ItipReceiver>().expect("the receiver"), &receiver));
+    assert!(Arc::ptr_eq(&handles.get::<dyn ItipTransport>().expect("the transport"), &transport));
+    assert!(handles.get::<SendNone>().is_none(), "a concrete type with no value");
+}
+
+/// The table of handles (ruling 14): an entry gives its handles until it is removed; a package with no entry gives `None`.
+#[test]
+fn the_table_gives_the_handles_of_an_entry_until_it_is_removed() {
+    let receiver: Arc<dyn ItipReceiver> = Arc::new(TakeAll);
+    let table = HandleTable::default();
+    table.insert("dav", PackageHandles::default().with::<dyn ItipReceiver>(receiver.clone()));
+    let shared = table.clone();
+
+    let taken = shared.get::<dyn ItipReceiver>("dav").expect("the entry of dav");
+    assert!(Arc::ptr_eq(&taken, &receiver), "a clone of the table reads the same entry");
+    assert!(shared.get::<dyn ItipReceiver>("mail").is_none(), "no entry for mail");
+
+    assert!(table.remove("dav"), "the entry was there");
+    assert!(shared.get::<dyn ItipReceiver>("dav").is_none(), "no handle after the remove");
+    assert!(!table.remove("dav"), "the second remove finds no entry");
 }

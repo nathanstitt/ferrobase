@@ -76,6 +76,11 @@ required-features = ["test-support"]
 name = "rust_follow"
 required-features = ["test-support"]
 
+# It runs `ferrobase-test serve` with the typed peer handles of the test packages `fbtest` and `fbitipprobe`.
+[[test]]
+name = "rust_handles"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

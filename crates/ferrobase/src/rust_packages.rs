@@ -92,6 +92,8 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
             Arc::new(ferrobase_pkg_fbtest::StartProbe),
             // A package whose start always fails (mail-1a, E7): the start of the server stops, and the TLS service ends.
             Arc::new(ferrobase_pkg_fbtest::FailProbe),
+            // A package that takes the typed handle of another package (plan mail-1b, Task 7): an app installs it by name.
+            Arc::new(ferrobase_pkg_fbtest::ItipProbe),
         ],
     ]
     .concat();
@@ -107,7 +109,17 @@ mod tests {
         let list = compiled_in().expect("each decl passes its check");
         assert_eq!(
             list.names().collect::<Vec<_>>(),
-            ["fbtest", "fbputprobe", "fbscopeprobe", "fbserialprobe", "fbstopprobe", "fbclient", "fbstartprobe", "fbfailprobe"]
+            [
+                "fbtest",
+                "fbputprobe",
+                "fbscopeprobe",
+                "fbserialprobe",
+                "fbstopprobe",
+                "fbclient",
+                "fbstartprobe",
+                "fbfailprobe",
+                "fbitipprobe"
+            ]
         );
         assert!(list.find("fbtest").is_some());
     }

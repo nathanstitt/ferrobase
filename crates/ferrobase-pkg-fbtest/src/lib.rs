@@ -6,6 +6,7 @@
 mod basic;
 mod channels;
 mod follow;
+mod itip;
 mod keys;
 mod push;
 mod rpc;
@@ -13,6 +14,7 @@ mod secure;
 mod users;
 
 pub use channels::{FEED_MAX_BYTES, GATED_TITLE};
+pub use itip::{ITIP_PROBE_DECL, ItipProbe};
 pub use rpc::Probes;
 
 use std::collections::{BTreeMap, HashMap};
@@ -28,8 +30,10 @@ use axum::routing::get;
 use ferrobase_data::WriteError;
 use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
+use ferrobase_packages::itip::ItipReceiver;
 use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::package_rpc::RustFunction;
+use ferrobase_packages::peer_handles::PackageHandles;
 use ferrobase_packages::rust::{
     CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
     WrappedTable,
@@ -255,6 +259,8 @@ fn check_label(value: &Value) -> Result<(), ValueFault> {
 pub struct Fbtest {
     gate: Arc<rpc::Gate>,
     probes: Arc<Probes>,
+    /// The receiver that the package gives as its typed handle `dyn ItipReceiver` (plan mail-1b, Task 7).
+    itip: Arc<itip::Recorder>,
 }
 
 impl Fbtest {
@@ -297,6 +303,11 @@ impl RustPackage for Fbtest {
             .merge(users::routes(cx))
             .merge(push::routes(cx))
             .merge(follow::routes(cx))
+            .merge(itip::routes(&self.itip))
+    }
+
+    fn handles(&self, _cx: &Arc<PackageContext>) -> PackageHandles {
+        PackageHandles::default().with::<dyn ItipReceiver>(self.itip.clone())
     }
 
     fn claimed_paths(&self, pool: &PackagePool) -> Vec<SharedPath> {
