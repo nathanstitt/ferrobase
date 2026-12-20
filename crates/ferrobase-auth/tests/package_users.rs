@@ -348,6 +348,34 @@ async fn an_invited_owner_does_not_count() {
     assert_eq!(disable(&auth, &accepted, REASON).await, Ok(true), "the twin: another accepted owner");
 }
 
+/// U12 `a_pending_owner_invite_can_go` (ruling R21): an owner who has not accepted the invite is not guarded, also when
+/// no accepted owner exists: an org with only pending owner invites can delete one, give another a new role, and
+/// disable the last. The twin: the last accepted owner is still `last_owner` on each of these paths.
+#[tokio::test]
+async fn a_pending_owner_invite_can_go() {
+    let auth = TestAuth::start(settings()).await;
+    let invite = || auth.make_user_with(NewTestUser { role: "owner".into(), password: None, ..NewTestUser::default() });
+    let (first, second, third) = (invite().await, invite().await, invite().await);
+    let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": first.id}})).await;
+    assert_eq!(deleted["ok"], true, "a pending owner invite is deleted: {deleted}");
+    assert_eq!(state(&auth, &first.id), None);
+    let role = auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": second.id, "role": "member"}})).await;
+    assert_eq!(role["ok"], true, "a pending owner invite gets another role: {role}");
+    assert_eq!(disable(&auth, &third, REASON).await, Ok(true), "the last pending owner invite is disabled");
+
+    let auth = TestAuth::start(settings()).await;
+    let accepted = auth.make_user("owner").await;
+    for (op, args) in [
+        ("user.delete", json!({"user": accepted.id})),
+        ("user.set_role", json!({"user": accepted.id, "role": "member"})),
+        ("user.disable", json!({"user": accepted.id})),
+    ] {
+        let answer = auth.control(&json!({"v": 1, "op": op, "args": args})).await;
+        assert_eq!(answer["error"]["code"], "last_owner", "the twin: the last accepted owner ({op}): {answer}");
+    }
+    assert_eq!(state(&auth, &accepted.id), Some(("owner".to_string(), false)), "the last accepted owner is as it was");
+}
+
 /// R43 of `root` on `id` with `body`, held after its reads while `meanwhile` (the CLI disable of `id`) runs.
 async fn raced_patch(auth: &TestAuth, token: &str, id: &str, body: Value) -> Reply {
     let (reached, release) = auth.auth().hold_admin_write();
