@@ -1881,6 +1881,7 @@ async fn run(
                 delivery,
                 native,
                 harness: None,
+                js_listener_defaults: false,
                 allow_acl,
                 seed: None,
                 seed_on_start: None,
@@ -1961,7 +1962,13 @@ async fn run(
             // layers, with the env and the `.env` file.
             flags.extend(listeners.flags());
             let auth = ferrobase::AuthStart { flags, set, env_file, config: None, no_config: true };
-            let settings = ferrobase::Settings { auth, allow_acl, server_code: routes.settings()?, ..ferrobase::Settings::default() };
+            let settings = ferrobase::Settings {
+                auth,
+                allow_acl,
+                server_code: routes.settings()?,
+                js_listener_defaults: true,
+                ..ferrobase::Settings::default()
+            };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,

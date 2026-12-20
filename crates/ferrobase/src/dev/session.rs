@@ -1435,7 +1435,7 @@ impl DevSession {
         // `listeners.calls` at each start of the backend.
         settings.server_code.listeners =
             crate::listener_settings::ListenerSettings::resolve(&package_layers, &registry, settings.server_code.places())?;
-        let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port)));
+        let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port, settings.js_listener_defaults)));
         kept_listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&loaded.app)?;
         let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
         for warning in &package_settings.warnings {

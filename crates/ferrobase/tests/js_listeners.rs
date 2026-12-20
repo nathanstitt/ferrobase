@@ -882,6 +882,9 @@ fn test_server_refuses_a_bad_listener_flag() {
     for (args, wanted) in [
         (vec!["--listen", "notes.nope=127.0.0.1:0/plain"], ["listener_unknown", "listeners.bind"]),
         (vec!["--listeners-max-connections", "0"], ["listeners.maxConnections", "must be a whole number"]),
+        // The client gives each listener the host 127.0.0.1: another loopback address is refused (the twin is the
+        // `--listen notes.hello=127.0.0.1:0/plain` of T12).
+        (vec!["--listen", "notes.hello=[::1]:0/plain"], ["on 127.0.0.1 only", "key listeners.bind, value notes.hello=[::1]:0/plain"]),
     ] {
         let output = exit_output(&mut test_server_command(app.path(), &args, "ferrobase=info"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1006,7 +1009,7 @@ async fn backend_state(h: &mut dev::Harness) -> ferrobase::dev::events::BackendS
 async fn dev_binds_and_keeps_the_port_across_a_restart() {
     let capture = ferrobase_testlog::Capturing::start();
     let added = [("packages/notes/manifest.ts", DEV_MANIFEST), ("packages/notes/server/index.ts", DEV_V1)];
-    let mut h = dev::Harness::start(&dev::repo().join("e2e/fixture-dev"), &added, |_| {}).await;
+    let mut h = dev_session(&added).await;
     let port = dev_port(&h, HELLO).expect("dev binds the JS listener with no value");
     assert_eq!(dev_port(&h, "notes.second"), None, "the code defines no notes.second yet");
     let mut old = Client::connect(port).await;
@@ -1023,8 +1026,93 @@ async fn dev_binds_and_keeps_the_port_across_a_restart() {
     let mut added = Client::connect(second).await;
     assert_eq!(added.line().await.as_deref(), Some("SECOND"));
     drop((new, added));
+    assert!(capture.named("listener_not_defined").is_empty(), "the change dropped no listener");
+
+    // A change that drops `notes.second` is no refusal (spec 8.9): the restart keeps its socket, a new connection to it
+    // closes with no byte, and the restart writes one `warn` line `listener_not_defined`.
+    h.send_one(h.write("packages/notes/server/index.ts", DEV_V1));
+    assert_eq!(backend_state(&mut h).await, ferrobase::dev::events::BackendState::Restarted);
+    assert_eq!(dev_port(&h, "notes.second"), Some(second), "the dropped listener keeps its socket");
+    let mut dropped = Client::connect(second).await;
+    assert_eq!(dropped.rest().await, b"", "a connection of a dropped listener gets no byte");
+    let mut hello = Client::connect(port).await;
+    assert_eq!(hello.line().await.as_deref(), Some("V1"), "the other listener serves the new code");
+    drop(hello);
     h.stop().await;
+    let not_defined: Vec<(tracing::Level, Option<String>)> =
+        capture.named("listener_not_defined").iter().map(|line| (line.level, line.field("listener").map(str::to_owned))).collect();
+    assert_eq!(not_defined, [(tracing::Level::WARN, Some("notes.second".to_owned()))]);
     let bound: Vec<String> = capture.named("listener_bound").iter().filter_map(|line| line.field("name").map(str::to_owned)).collect();
     assert_eq!(bound, [HELLO, "notes.second"], "each name is bound one time");
     assert!(capture.named("listener_not_bound").is_empty());
+}
+
+/// A `dev` session of the dev fixture with the files `added`, which binds a default for each JS listener (as `ferrobase
+/// dev` does).
+async fn dev_session(added: &[(&str, &str)]) -> dev::Harness {
+    dev::Harness::start(&dev::repo().join("e2e/fixture-dev"), added, |options| options.settings.js_listener_defaults = true).await
+}
+
+/// The bytes of the output of one `GO` of [`DEV_BUSY`]: more than the output buffer (256 KiB) and the socket buffers of
+/// the loopback hold, so the call waits on the peer until the test reads.
+const BUSY_BYTES: usize = 16 * 1024 * 1024;
+
+/// The code of `notes` for the tests of a busy call: `notes.hello` greets with `V1`; `GO` writes `START`, a line of
+/// `BUSY_BYTES` bytes `x`, and `END`.
+const DEV_BUSY: &str = "import { listeners } from 'ferrobase:server'\n\nlisteners.define('notes.hello', {\n    port: 7070,\n    closeReply: 'BYE closing\\r\\n',\n    async onConnect(ctx) {\n        await ctx.write('V1\\r\\n')\n    },\n    async onFrame(frame, ctx) {\n        await ctx.write('START\\r\\n')\n        for (let i = 0; i < 16; i++) await ctx.write('x'.repeat(1024 * 1024))\n        await ctx.write('\\r\\nEND\\r\\n')\n    },\n})\n";
+
+/// A `dev` session with [`DEV_BUSY`], one idle connection, and one connection whose call waits on the peer (it read
+/// `START` and nothing more).
+async fn busy_session() -> (dev::Harness, Client, Client) {
+    let added = [("packages/notes/manifest.ts", DEV_MANIFEST), ("packages/notes/server/index.ts", DEV_BUSY)];
+    let h = dev_session(&added).await;
+    let port = dev_port(&h, HELLO).expect("dev binds the JS listener");
+    let mut idle = Client::connect(port).await;
+    assert_eq!(idle.line().await.as_deref(), Some("V1"));
+    let mut busy = Client::connect(port).await;
+    assert_eq!(busy.line().await.as_deref(), Some("V1"));
+    busy.send("GO").await;
+    assert_eq!(busy.line().await.as_deref(), Some("START"), "the call runs and waits on the peer");
+    (h, idle, busy)
+}
+
+/// The lines of `client` up to the end of the stream.
+async fn all_lines(client: &mut Client) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(line) = client.line().await {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Item 1 of the review of Task 8 (spec 8.13: "a swap of dev follows section 8.9"): at a restart of `dev`, the idle
+/// connection gets the close reply at once; the busy one gets the whole output of its call, then the close reply. The
+/// idle one reads its reply before the test reads the busy one, so the swap reached the busy call while it was busy.
+#[tokio::test]
+async fn a_dev_restart_lets_a_busy_call_end() {
+    let (mut h, mut idle, mut busy) = busy_session().await;
+    h.send_one(h.write("packages/notes/server/index.ts", DEV_V1));
+    assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the idle connection gets the close reply at once");
+    assert_eq!(idle.rest().await, b"");
+    let lines = all_lines(&mut busy).await;
+    let shape: Vec<(usize, bool)> = lines.iter().map(|line| (line.len(), line.bytes().all(|byte| byte == b'x'))).collect();
+    assert_eq!(shape, [(BUSY_BYTES, true), (3, false), (11, false)], "the whole output of the call, then the reply");
+    assert_eq!(lines[1..], ["END", "BYE closing"]);
+    assert_eq!(backend_state(&mut h).await, ferrobase::dev::events::BackendState::Restarted);
+    h.stop().await;
+}
+
+/// The twin of item 1: the final stop of `dev` (not a restart) is the stop of spec 8.9: the busy call is cut, so the
+/// peer reads no `END`, and the close reply comes after a part of the output.
+#[tokio::test]
+async fn the_final_stop_of_dev_cuts_a_busy_call() {
+    let (h, mut idle, mut busy) = busy_session().await;
+    let read = async {
+        assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the stop reaches the idle connection");
+        all_lines(&mut busy).await
+    };
+    let (_, lines) = tokio::join!(h.stop(), read);
+    assert!(!lines.iter().any(|line| line == "END"), "the stop cut the call");
+    let last = lines.last().expect("the busy connection read a line");
+    assert!(last.ends_with("BYE closing") && last.len() < BUSY_BYTES, "a part of the output, then the reply: {} bytes", last.len());
 }

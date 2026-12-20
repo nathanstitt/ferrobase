@@ -85,6 +85,8 @@ struct Served {
     framed: BTreeMap<String, Arc<FramedCounts>>,
     /// The connections whose handler ended, on all names: each socket is closed and its cap place is free.
     ended: Arc<watch::Sender<u64>>,
+    /// The connections whose handler runs now, on all names (an aborted handler counts as ended).
+    live: Arc<watch::Sender<usize>>,
     /// The bridge to the pool.
     calls: Arc<LiveListenerCalls>,
 }
@@ -145,17 +147,36 @@ impl ListenerHandle {
 struct ByName {
     handlers: HashMap<SocketAddr, FramedHandler>,
     ended: Arc<watch::Sender<u64>>,
+    live: Arc<watch::Sender<usize>>,
+}
+
+/// One running handler in the count `live`; the drop takes it out, also when the layer aborts the task.
+struct Running(Arc<watch::Sender<usize>>);
+
+impl Running {
+    fn new(live: &Arc<watch::Sender<usize>>) -> Running {
+        live.send_modify(|count| *count += 1);
+        Running(live.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
 }
 
 impl Handler for ByName {
     fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let ended = self.ended.clone();
+        let running = Running::new(&self.live);
         let serving = self.handlers.get(&conn.local()).map(|framed| framed.serve(conn));
         Box::pin(async move {
             // A connection on a socket that no name has cannot come: each socket of the listener is the socket of a name.
             if let Some(serving) = serving {
                 serving.await;
             }
+            drop(running);
             ended.send_modify(|count| *count += 1);
         })
     }
@@ -168,8 +189,8 @@ impl JsListeners {
     /// connections run on `clock`.
     ///
     /// # Errors
-    /// A socket that the layer cannot use, or whose local address cannot be read (`ListenError::Socket`), or no Tokio
-    /// runtime (`ListenError::Socket`).
+    /// A socket that the layer cannot use, or whose local address cannot be read (`ListenError::Socket`); no Tokio
+    /// runtime (`ListenError::NoRuntime`).
     pub(crate) fn start(
         sockets: Vec<(ListenerEntry, Vec<TcpListener>)>,
         code: CodeSource,
@@ -179,7 +200,7 @@ impl JsListeners {
         clock: Arc<dyn Clock>,
     ) -> Result<JsListeners, ListenError> {
         // The task of the swaps and the listener need a runtime; without one `spawn` panics (also with no bound name).
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| ListenError::Socket)?;
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| ListenError::NoRuntime)?;
         let CodeSource { pool, swaps } = code;
         let calls = Arc::new(LiveListenerCalls {
             generations: Arc::new(Generations::new(pool.clone())),
@@ -194,6 +215,7 @@ impl JsListeners {
         let (kind, kinds) = watch::channel(StopKind::Run);
         let (stop, stops) = watch::channel(false);
         let ended = Arc::new(watch::channel(0).0);
+        let live = Arc::new(watch::channel(0).0);
         let limits = ListenLimits {
             max_open: settings.max_connections,
             max_per_peer: settings.max_per_address,
@@ -231,7 +253,7 @@ impl JsListeners {
         let listener = if all.is_empty() {
             None
         } else {
-            let handler = Arc::new(ByName { handlers, ended: ended.clone() });
+            let handler = Arc::new(ByName { handlers, ended: ended.clone(), live: live.clone() });
             Some(Listener::serve(all, TlsMode::Plain, None, limits, throttle, handler, stops)?)
         };
         // The swaps (spec 8.9, fact B5): the task ends when the live value drops (its watch ends), or at the stop.
@@ -240,7 +262,7 @@ impl JsListeners {
             let bound = framed.keys().cloned().collect();
             Some(runtime.spawn(watch_swaps(calls.pool.clone(), replaced, calls.generations.clone(), bound, defined)))
         });
-        let served = Arc::new(Served { listener: Mutex::new(listener), framed, ended, calls });
+        let served = Arc::new(Served { listener: Mutex::new(listener), framed, ended, live, calls });
         Ok(JsListeners { served, kind, swaps, _stop: stop })
     }
 
@@ -271,6 +293,30 @@ impl JsListeners {
             listener.stop(DEFAULT_GRACE).await;
         }
         tracing::info!(event = "listeners_stopped", count, "listeners_stopped: the JS listeners stopped and closed {count} connections");
+    }
+
+    /// The swap stop of a `dev` restart (spec 8.9, 8.13): the listener stops accepting (a peer that connects now waits in
+    /// the backlog of the kept socket for the next backend), each connection gets `StopKind::Swap` (an idle one gets the
+    /// close reply at once, a busy one closes when its call ends; `listeners.callLimitMs` bounds the call), and the wait
+    /// ends when no connection is open. Then the stop of [`JsListeners::stop`] runs, with no connection left. The caller
+    /// bounds the whole wait.
+    pub async fn swap_stop(self) {
+        let listener = self.served.listener().take();
+        if let Some(listener) = &listener {
+            listener.stop_accepts().await;
+        }
+        let count = listener.as_ref().map_or(0, |listener| listener.counts().open);
+        self.served.calls.generations.retire();
+        let mut live = self.served.live.subscribe();
+        // The sender lives in `served`, which `self` holds: the wait cannot fail.
+        let _ = live.wait_for(|running| *running == 0).await;
+        tracing::info!(
+            event = "listeners_swapped",
+            count,
+            "listeners_swapped: the JS listeners closed {count} connections of the old code"
+        );
+        *self.served.listener() = listener;
+        self.stop().await;
     }
 }
 
@@ -325,6 +371,8 @@ struct Generations {
 struct GenerationState {
     watches: Vec<GenerationWatch>,
     stopped: bool,
+    /// The code of the service is old as a whole (the swap stop of `dev`): each watch is `Swap`.
+    retired: bool,
 }
 
 struct GenerationWatch {
@@ -371,6 +419,8 @@ impl Generations {
         }
         let kind = if state.stopped {
             StopKind::Stop
+        } else if state.retired {
+            StopKind::Swap
         } else if current.as_ref().is_some_and(|(current, at)| Arc::ptr_eq(current, pool) && *at == number) {
             StopKind::Run
         } else {
@@ -397,6 +447,22 @@ impl Generations {
             }
         }
         state.watches.retain(|watch| watch.kind.receiver_count() > 0 || watch.is_current(current.as_ref()));
+    }
+
+    /// The swap stop of `dev`: the code of each generation is old, so each watch that is `Run` gets `Swap`, and so does
+    /// each watch made later.
+    fn retire(&self) {
+        let mut state = self.state();
+        state.retired = true;
+        for watch in &state.watches {
+            watch.kind.send_if_modified(|kind| {
+                let run = *kind == StopKind::Run;
+                if run {
+                    *kind = StopKind::Swap;
+                }
+                run
+            });
+        }
     }
 
     /// The stop: each watch gets `Stop`, and so does each watch made later.
@@ -672,10 +738,10 @@ mod tests {
     }
 
     /// The start needs a Tokio runtime also when no JS name is bound (its doc says so): outside one it is
-    /// `ListenError::Socket`, not a panic of `tokio::spawn`. The twin: in a runtime it starts.
+    /// `ListenError::NoRuntime`, not a panic of `tokio::spawn`. The twin: in a runtime it starts.
     #[test]
     fn the_start_needs_a_runtime() {
-        assert!(matches!(start_with_no_socket(), Err(ListenError::Socket)), "no runtime: refused");
+        assert!(matches!(start_with_no_socket(), Err(ListenError::NoRuntime)), "no runtime: refused");
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let started = runtime.block_on(async { start_with_no_socket().map(drop) });
         assert!(started.is_ok(), "in a runtime: {started:?}");

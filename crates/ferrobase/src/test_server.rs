@@ -139,9 +139,13 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let filled = server_code.fill_from(&layers, &registry)?;
     let mut server_code = server_code.settings_with_sources(&filled)?;
     server_code.listeners = crate::listener_settings::ListenerSettings::resolve(&layers, &registry, server_code.places())?;
+    // `@ferrobase/client/testing` gives each listener of the ready line the host 127.0.0.1 (the line has the ports only),
+    // so a bind on another address is refused here, with its key.
+    only_ipv4_loopback(&crate::listener_settings::resolve(&layers, &registry)?)?;
     let settings = Settings {
         // The clock of the writer and of the JS listeners (their idle and frame limits; plan 3c-2, ruling 17, fact B4).
         harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
+        js_listener_defaults: true,
         server_code,
         auth,
         layers: Some(layers),
@@ -175,6 +179,21 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
 /// The temporary data directory of the test server (mode 0700).
 fn data_dir() -> anyhow::Result<tempfile::TempDir> {
     crate::private_temp::private_tempdir("ferrobase-test-server-").context("cannot make the temporary data directory of the test server")
+}
+
+/// Refuses each value of `listeners.bind` whose address is not 127.0.0.1: the client of the tests connects to that host.
+fn only_ipv4_loopback(binds: &[crate::listener_settings::ListenerBind]) -> anyhow::Result<()> {
+    use crate::listener_settings::BindForm;
+    for bind in binds {
+        let on_host = matches!(bind.form, BindForm::Plain(address) if address.ip() == IpAddr::from([127, 0, 0, 1]));
+        if !on_host {
+            anyhow::bail!(
+                "invalid_config: test-server binds a listener on 127.0.0.1 only, as <package>.<name>=127.0.0.1:<port>/plain (@ferrobase/client/testing connects to that host) (key listeners.bind, value {})",
+                bind.text()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Makes `<data>/db` (0700) and its database file `data.sqlite` (empty, 0600) before the database opens: SQLite gives the

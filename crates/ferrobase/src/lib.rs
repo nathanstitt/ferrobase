@@ -229,6 +229,9 @@ pub struct Settings {
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
     pub harness: Option<test_server::Harness>,
+    /// True for `test-server` and `dev` (plan 3c-2, ruling 5): each JS listener of the bundle that no value of
+    /// `listeners.bind` names is bound on 127.0.0.1 with a free port. `serve` binds only the values.
+    pub js_listener_defaults: bool,
     /// The flags of the start-time settings and the `.env` file.
     pub auth: AuthStart,
     /// The registry of the keys that the start checks: the caller's, or [`serve_settings::registry`] when `None`.
@@ -2019,9 +2022,10 @@ async fn start(
     let packages_started = async {
         // `test-server` binds each JS listener that no value names on 127.0.0.1 with a free port (plan 3c-2, ruling 5;
         // spec 8.13); `serve` binds only the values.
-        let binds = match settings.harness {
-            Some(_) => listener_settings::with_defaults(&requested_binds, &js_defined),
-            None => requested_binds.clone(),
+        let binds = if settings.js_listener_defaults {
+            listener_settings::with_defaults(&requested_binds, &js_defined)
+        } else {
+            requested_binds.clone()
         };
         let listener_binds = listener_settings::bind(&inputs.app, &binds, &states, port, &settings.tls, &js_defined)?;
         // The JS listeners (plan 3c-2, ruling 22): the caps of `listeners.*`, class L of the same throttle as the Rust

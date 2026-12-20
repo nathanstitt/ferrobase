@@ -795,7 +795,8 @@ fn add_hello_listener(app: &Path) {
 /// Plan 3c-2, ruling 4: `dev` takes `--listen` and a flag for each key `listeners.*`, and it reads the keys from the env
 /// as `serve` does. A limit out of range (by its flag, and by its env name) and a bind of a name that the bundle does not
 /// define each stop the start with the key. The twin: good values of the same flags and env name start `dev`, which
-/// binds the listener of the value and serves it.
+/// binds the listener on the port of `--listen` and serves it, and the cap of `--listeners-max-connections 1` refuses a
+/// second connection with no byte.
 #[test]
 fn dev_takes_the_flags_and_the_env_of_the_listeners() {
     /// The flags, the env value, and the texts of the refusal.
@@ -822,8 +823,10 @@ fn dev_takes_the_flags_and_the_env_of_the_listeners() {
     }
     let (_dir, app, data) = dev_copy();
     add_hello_listener(&app);
+    // A port from the OS (a bind of `127.0.0.1:0`, its port, then the drop): `--listen` must give exactly this port.
+    let wanted = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut command = dev_command(&app, &data);
-    command.args(["--listen", "notes.hello=127.0.0.1:0/plain", "--listeners-max-connections", "1"]);
+    command.args(["--listen", &format!("notes.hello=127.0.0.1:{wanted}/plain"), "--listeners-max-connections", "1"]);
     command.env("FERROBASE_LISTENERS_FRAME_MS", "1000");
     let server = start_dev_command(command);
     server.wait_stderr(|line| line.contains("listener_bound: notes.hello listens on 127.0.0.1:"));
@@ -833,11 +836,18 @@ fn dev_takes_the_flags_and_the_env_of_the_listeners() {
         .find_map(|word| word.strip_prefix("port="))
         .and_then(|port| port.trim_matches('"').parse().ok())
         .unwrap_or_else(|| panic!("no port in {line:?}"));
+    assert_eq!(port, wanted, "the port of --listen: {line}");
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
     let mut greeting = [0u8; 7];
     stream.read_exact(&mut greeting).unwrap();
     assert_eq!(&greeting, b"HELLO\r\n");
+    // `--listeners-max-connections 1`: a second connection while the first is open gets no byte.
+    let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    second.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let mut rest = Vec::new();
+    second.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty(), "the cap refuses the second connection with no byte: {rest:?}");
 }
 
 #[test]

@@ -627,15 +627,18 @@ fn defaults_of(binds: &[ListenerBind], js: &JsDefined) -> Vec<ListenerBind> {
 /// The sockets of a `dev` session. The session keeps the sockets across the restarts of its backend, so that a client
 /// keeps its port; each start of the packages gets a clone of each socket. A restart binds the values of
 /// `listeners.bind` again only when the binds of the active packages changed. Each JS listener that no value names has a
-/// default socket (plan 3c-2, ruling 5), kept while the bundle of each start defines it.
+/// default socket (plan 3c-2, ruling 5). A JS socket stays bound for the whole session, also when a later bundle no longer
+/// defines its name (spec 8.9: a swap is never refused because of listeners); its new connections then close with no byte.
 #[derive(Debug)]
 pub struct KeptListeners {
     binds: Vec<ListenerBind>,
     http_port: u16,
     wanted: Option<Vec<ListenerBind>>,
     bound: Bound,
-    /// The default sockets of the JS listeners, by full name, with their ports.
-    defaults: BTreeMap<String, (Vec<TcpListener>, u16)>,
+    /// The default sockets of the JS listeners, by full name, with the last definition of the name and the port.
+    defaults: BTreeMap<String, (ListenerEntry, Vec<TcpListener>, u16)>,
+    /// `Settings::js_listener_defaults`: the session binds a default for each JS listener that no value names.
+    with_defaults: bool,
 }
 
 /// The sockets of one start of the packages of `dev`: those of the Rust packages, and those of the JS listeners with the
@@ -643,10 +646,11 @@ pub struct KeptListeners {
 pub type StartSockets = (Sockets, Vec<(ListenerEntry, Vec<TcpListener>)>);
 
 impl KeptListeners {
-    /// A session with the binds `binds`, whose HTTP listener has the port `http_port`.
+    /// A session with the binds `binds`, whose HTTP listener has the port `http_port`; with `with_defaults`, each JS
+    /// listener that no value names gets a default socket (plan 3c-2, ruling 5).
     #[must_use]
-    pub fn new(binds: Vec<ListenerBind>, http_port: u16) -> KeptListeners {
-        KeptListeners { binds, http_port, wanted: None, bound: Bound::default(), defaults: BTreeMap::new() }
+    pub fn new(binds: Vec<ListenerBind>, http_port: u16, with_defaults: bool) -> KeptListeners {
+        KeptListeners { binds, http_port, wanted: None, bound: Bound::default(), defaults: BTreeMap::new(), with_defaults }
     }
 
     /// Checks the binds against the packages of `app` (the checks that run before the database opens).
@@ -661,40 +665,56 @@ impl KeptListeners {
     #[must_use]
     pub fn ports(&self) -> BTreeMap<String, u16> {
         let mut ports = self.bound.ports.clone();
-        ports.extend(self.defaults.iter().map(|(name, (_, port))| (name.clone(), *port)));
+        ports.extend(self.defaults.iter().map(|(name, (_, _, port))| (name.clone(), *port)));
         ports
     }
 
     /// The sockets for a start of the packages, with the JS listeners `js` of the bundle of the start: a clone of each
-    /// kept socket, and each JS socket with the definition of `js`. The values are checked against `js` at each start
-    /// (a new bundle can drop a name that a value binds). The old sockets of the values close and the new ones bind first
-    /// when the binds of the active packages differ from the last start. A JS listener that no value names keeps its
-    /// default socket while `js` defines it; a new one is bound on `127.0.0.1` with a free port.
+    /// kept socket, and each JS socket with the definition of `js`. At the first start the values are checked against
+    /// `js`, as `serve` checks them (`listener_unknown`). At a later start a JS name that the session holds and `js` no
+    /// longer defines keeps its socket, with its last definition (the service closes its new connections with no byte),
+    /// and gets one `warn` line `listener_not_defined`: a restart is never refused because of listeners (spec 8.9). The
+    /// old sockets of the values close and the new ones bind first when the binds of the active packages differ from the
+    /// last start. Each JS listener that no value names and that has no socket yet is bound on `127.0.0.1` with a free
+    /// port.
     ///
     /// # Errors
     /// An error of [`bind`], or a socket that cannot be cloned.
     pub fn sockets(&mut self, app: &App, states: &[PackageState], js: &JsDefined) -> anyhow::Result<StartSockets> {
-        let tls = TlsSettings::default();
-        check_js_binds(app, &self.binds, self.http_port, &tls, js)?;
-        let rust = self.rust_sockets(app, states, js)?;
-        let defaults = defaults_of(&self.binds, js);
-        self.defaults.retain(|name, _| defaults.iter().any(|bind| bind.full() == *name));
-        for bind in &defaults {
+        let held = self.bound.js.iter().map(|(entry, _)| entry).chain(self.defaults.values().map(|(entry, _, _)| entry));
+        let mut known = js.clone();
+        for entry in held {
+            if !js.contains_key(&entry.name) {
+                tracing::warn!(
+                    event = "listener_not_defined",
+                    listener = %entry.name,
+                    "listener_not_defined: the new server code does not define the listener {}; its socket stays open, and each new connection closes with no byte",
+                    entry.name
+                );
+                known.insert(entry.name.clone(), entry.clone());
+            }
+        }
+        // At the first start (no socket held yet) the bind of the values checks them against `js` alone, as `serve` does.
+        let rust = self.rust_sockets(app, states, &known)?;
+        let defaults = if self.with_defaults { defaults_of(&self.binds, js) } else { Vec::new() };
+        for bind in defaults {
             let full = bind.full();
-            if self.defaults.contains_key(&full) {
+            let Some(entry) = js.get(&full) else { continue };
+            if let Some((kept, _, _)) = self.defaults.get_mut(&full) {
+                kept.clone_from(entry);
                 continue;
             }
             let BindForm::Plain(address) = bind.form else { continue };
             let plan = BindPlan { full: full.clone(), addresses: vec![address], mode: TlsMode::Plain, default_bind: false, js: None };
             let sockets = bind_plan(&plan, ferrobase_tls::listener::bind_std)?;
             let port = local_port(&full, &sockets)?;
-            self.defaults.insert(full, (sockets, port));
+            self.defaults.insert(full, (entry.clone(), sockets, port));
         }
         let named = self.bound.js.iter().map(|(entry, sockets)| (&entry.name, sockets));
         let mut started = Vec::new();
-        for (name, kept) in named.chain(self.defaults.iter().map(|(name, (sockets, _))| (name, sockets))) {
-            // The check above holds each value against `js`, and each default comes from `js`.
-            let entry = js.get(name).ok_or_else(|| anyhow!("listener_unknown: the bundle does not define the listener {name}"))?;
+        for (name, kept) in named.chain(self.defaults.iter().map(|(name, (_, sockets, _))| (name, sockets))) {
+            // `known` has each name that the session holds: the bundle's definition, else the last one.
+            let entry = known.get(name).ok_or_else(|| anyhow!("listener_unknown: no definition of the listener {name}"))?;
             started.push((entry.clone(), clones_of(name, kept)?));
         }
         Ok((rust, started))
@@ -870,7 +890,7 @@ mod tests {
     }
 
     /// A session keeps its sockets (the same port, and a socket that works) while the packages that are active stay the
-    /// same, and binds again when they change: the twin is the port that is closed while the package is inactive.
+    /// same, and binds again when they change: the twin is the session with no socket while the package is inactive.
     #[tokio::test]
     async fn kept_sockets_stay_until_the_active_binds_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -879,7 +899,7 @@ mod tests {
         let rust = RustPackages::new(vec![Arc::new(Listening) as Arc<dyn RustPackage>]).unwrap();
         let app = App::load(dir.path(), &[], rust).await.unwrap();
         let binds = parse_binds(&values(&["listening.greet=127.0.0.1:0/plain"])).unwrap();
-        let mut kept = KeptListeners::new(binds, 0);
+        let mut kept = KeptListeners::new(binds, 0, true);
         kept.check(&app).unwrap();
         assert!(kept.ports().is_empty(), "nothing is bound before the first start");
 
@@ -899,9 +919,8 @@ mod tests {
         drop(second);
 
         let (none, _) = kept.sockets(&app, &[state(Activity::Inactive)], &no_js).unwrap();
+        // The session holds no socket now. A connect to the old port is no proof: another test can bind that port.
         assert!(none.is_empty() && kept.ports().is_empty(), "an inactive package has no socket");
-        let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{refused}");
 
         drop(kept.sockets(&app, &[state(Activity::Active)], &no_js).unwrap());
         assert!(kept.ports().contains_key("listening.greet"), "the package is active again: bound again");
@@ -923,13 +942,17 @@ mod tests {
 
     /// The JS listeners of a `dev` session (plan 3c-2, ruling 5): each one of the bundle is bound on a free loopback port,
     /// and its socket is kept across the restarts while the bundle defines it, with the definition of the bundle of each
-    /// start; a name that a new bundle adds is bound at that start, and a name that it drops loses its socket. A Rust
-    /// listener with no value is not bound (the test above is the twin: a value binds it).
+    /// start; a name that a new bundle adds is bound at that start, and a name that it drops keeps its socket with its last
+    /// definition (spec 8.9). A Rust listener with no value is not bound (the test above is the twin: a value binds it).
+    /// With no defaults (`serve`), the session binds no JS listener that no value names.
     #[tokio::test]
     async fn kept_js_sockets_follow_the_bundle() {
         let (_dir, app) = app().await;
         let active = [state(Activity::Active)];
-        let mut kept = KeptListeners::new(Vec::new(), 0);
+        let mut off = KeptListeners::new(Vec::new(), 0, false);
+        let (_, js) = off.sockets(&app, &active, &defined("notes.hello")).unwrap();
+        assert!(js.is_empty() && off.ports().is_empty(), "no defaults: no JS socket");
+        let mut kept = KeptListeners::new(Vec::new(), 0, true);
         let (rust, js) = kept.sockets(&app, &active, &defined("notes.hello")).unwrap();
         assert!(rust.is_empty(), "a Rust listener with no value is not bound");
         let names: Vec<&str> = js.iter().map(|(entry, _)| entry.name.as_str()).collect();
@@ -952,22 +975,46 @@ mod tests {
         drop(js);
 
         let (_, js) = kept.sockets(&app, &active, &defined("notes.second")).unwrap();
-        assert_eq!(js.len(), 1);
+        let names: Vec<(&str, u64)> = js.iter().map(|(entry, _)| (entry.name.as_str(), entry.options.idle.as_secs())).collect();
+        assert_eq!(names, [("notes.hello", 120), ("notes.second", 60)], "a dropped name keeps its last definition");
         assert_eq!(kept.ports().get("notes.second"), Some(&second));
-        assert!(!kept.ports().contains_key("notes.hello"), "a dropped name has no socket: {:?}", kept.ports());
+        assert_eq!(kept.ports().get("notes.hello"), Some(&hello), "a dropped name keeps its socket");
     }
 
-    /// A value of `listeners.bind` for a JS name of a `dev` session wins over the default, and the check of the binds runs
-    /// at each start: a bundle that no longer defines the bound name is `listener_unknown` (the twin: the bundle before).
+    /// The events `listener_not_defined` of a capture, with their level and listener.
+    fn not_defined(capture: &ferrobase_testlog::Capturing) -> Vec<(tracing::Level, String)> {
+        capture
+            .all()
+            .into_iter()
+            .filter(|line| line.field("event") == Some("listener_not_defined"))
+            .map(|line| (line.level, line.field("listener").unwrap_or_default().to_owned()))
+            .collect()
+    }
+
+    /// A value of `listeners.bind` for a JS name of a `dev` session wins over the default. At the first start a value
+    /// whose name the bundle does not define is `listener_unknown`, as in `serve` (the twin: the bundle that defines it
+    /// starts). At a later start a bundle that no longer defines the bound name is no refusal (spec 8.9): the socket
+    /// stays, and the start writes one `warn` line `listener_not_defined`; the start before it wrote none.
     #[tokio::test]
-    async fn a_kept_js_bind_is_checked_at_each_start() {
+    async fn a_kept_js_bind_is_checked_at_the_first_start() {
         let (_dir, app) = app().await;
+        let binds = || binds_of(&["notes.hello=127.0.0.1:0/plain"]);
+        let mut refused = KeptListeners::new(binds(), 0, true);
+        assert_eq!(error_code(refused.sockets(&app, &[], &defined("notes.second"))), "listener_unknown");
+
         let mut two = defined("notes.hello");
         two.extend(defined("notes.second"));
-        let mut kept = KeptListeners::new(binds_of(&["notes.hello=127.0.0.1:0/plain"]), 0);
+        let capture = ferrobase_testlog::Capturing::start();
+        let mut kept = KeptListeners::new(binds(), 0, true);
         let (_, js) = kept.sockets(&app, &[], &two).unwrap();
         assert_eq!(js.len(), 2, "the bound name and the default of the other");
-        assert_eq!(error_code(kept.sockets(&app, &[], &defined("notes.second"))), "listener_unknown");
+        let hello = *kept.ports().get("notes.hello").expect("the value is bound");
+        assert!(not_defined(&capture).is_empty(), "the bundle defines each name");
+        let (_, js) = kept.sockets(&app, &[], &defined("notes.second")).unwrap();
+        let names: Vec<&str> = js.iter().map(|(entry, _)| entry.name.as_str()).collect();
+        assert_eq!(names, ["notes.hello", "notes.second"], "the bound name stays served");
+        assert_eq!(kept.ports().get("notes.hello"), Some(&hello), "the socket of the value stays");
+        assert_eq!(not_defined(&capture), [(tracing::Level::WARN, "notes.hello".to_owned())]);
     }
 
     /// An app with the Rust package `listening` and the JS package `notes`.

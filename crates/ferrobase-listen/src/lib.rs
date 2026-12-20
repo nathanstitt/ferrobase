@@ -112,4 +112,7 @@ pub enum ListenError {
     /// A listening socket cannot be used (no runtime, or the socket cannot be made non-blocking).
     #[error("the listening socket cannot be used")]
     Socket,
+    /// The caller runs outside a Tokio runtime: a listener and its tasks need one.
+    #[error("there is no Tokio runtime to run the listener")]
+    NoRuntime,
 }

@@ -472,6 +472,9 @@ pub(crate) enum StopError {
     /// The services of a Rust package did not end in the limit.
     #[error("the services of a Rust package did not stop in {} s", STOP_LIMIT.as_secs())]
     Packages,
+    /// The connections of the JS listeners did not end in the limit (a restart of `dev` waits for their calls).
+    #[error("the connections of the JS listeners did not end in {} s", STOP_LIMIT.as_secs())]
+    Listeners,
 }
 
 /// Why a backend stops: the close code and reason that its sync sockets get.
@@ -524,11 +527,19 @@ impl Backend {
             () = hub.close_all(code, reason) => {}
             () = &mut limit => return Err(StopError::Sockets),
         }
-        // The JS listeners (spec 8.9): each connection gets the close reply, and a call in flight is cut at the grace time
-        // of the listen layer, which bounds the wait. They use the pool and the database, so they end before both, as in
-        // `serve`.
+        // The JS listeners use the pool and the database, so they end before both, as in `serve`. A restart is the swap of
+        // `dev` (spec 8.9, 8.13): an idle connection gets the close reply at once, and a busy one closes when its call ends
+        // (`listeners.callLimitMs` bounds the call). The final stop is the stop of spec 8.9: a call in flight is cut at the
+        // grace time of the listen layer.
         if let Some(js_listeners) = js_listeners {
-            js_listeners.stop().await;
+            match stop {
+                Stop::Restart => tokio::select! {
+                    biased;
+                    () = js_listeners.swap_stop() => {}
+                    () = &mut limit => return Err(StopError::Listeners),
+                },
+                Stop::Final => js_listeners.stop().await,
+            }
         }
         // The services of the Rust packages use the database and the pool: they end before both.
         if let Some(rust) = rust {
