@@ -12,7 +12,7 @@ use ferrobase_data::{CollectionName, FieldType, PackageAccess, PackageName};
 use ferrobase_js::RegistryValue;
 use ferrobase_packages::package_data::PackageChanges;
 use ferrobase_packages::package_data::{DataError, PackageData};
-use ferrobase_packages::rust_package::{PackagePool, PoolKey};
+use ferrobase_packages::rust_package::{PackageContext, PackagePool, PoolKey};
 use serde_json::Value;
 
 use crate::auth::server_error;
@@ -494,14 +494,18 @@ fn replaces<K>(held: Option<(&K, u64)>, pool: &K, generation: u64, same: impl Fn
     }
 }
 
+/// The cached mapping, with the pool and the generation that it was built for.
+type Cached = Mutex<Option<(PoolKey, u64, Arc<Mapping>)>>;
+
 /// The mapping of the current pool generation (ruling 9, amended in Task 6 fix round 1). The key is the pool
 /// ([`PoolKey`]) and its generation: a live operation makes a new pool, which counts its generations from 0 again.
 #[derive(Default)]
 pub struct MappingCache {
-    cached: Mutex<Option<(PoolKey, u64, Arc<Mapping>)>>,
-    /// One build at a time: the build and its `watch` run behind it, so the watches of the package are always those of
-    /// the cached mapping. An async lock may be held across the await of the build.
-    gate: tokio::sync::Mutex<()>,
+    cached: Arc<Cached>,
+    /// One build at a time: the second check of the cache, the build, its `watch` and the write of the cache run in one
+    /// blocking task that holds the guard ([`gated`]). So the watches of the package are those of the cached mapping, also
+    /// when the request that started a build is cancelled.
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MappingCache {
@@ -512,57 +516,86 @@ impl MappingCache {
     /// # Errors
     /// 503 when no pool runs; 500 when the binary gave no data parts.
     pub async fn current(&self, state: &DavState) -> Result<Arc<Mapping>, DavError> {
-        let Some(pool) = state.cx.pool() else { return Err(DavError::Busy { retry_after: 1 }) };
-        if let Some(mapping) = self.cached_for(&pool.pool_key(), pool.generation()) {
-            return Ok(mapping);
+        {
+            // The pool of the entry is dropped before the wait at the gate: after a swap it must not stay alive.
+            let Some(pool) = state.cx.pool() else { return Err(DavError::Busy { retry_after: 1 }) };
+            if let Some(mapping) = cached_for(&self.cached, &pool.pool_key(), pool.generation()) {
+                return Ok(mapping);
+            }
         }
-        let _gate = self.gate.lock().await;
-        // The pool of the time of the build: a swap while this request waited at the gate gives the newer pool.
-        let Some(pool) = state.cx.pool() else { return Err(DavError::Busy { retry_after: 1 }) };
-        let (key, generation) = (pool.pool_key(), pool.generation());
-        if let Some(mapping) = self.cached_for(&key, generation) {
-            return Ok(mapping);
-        }
-        let Some(data) = state.cx.system() else {
-            tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
-            return Err(server_error());
-        };
-        let changes = state.cx.changes();
-        let retention = state.settings.sync_retention;
-        let (mapping, faults) =
-            tokio::task::spawn_blocking(move || build(&pool, &data, changes.as_ref(), retention)).await.map_err(|_| server_error())?;
-        let mapping = Arc::new(mapping);
-        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        if !replaces(cached.as_ref().map(|(held, held_generation, _)| (held, *held_generation)), &key, generation, PoolKey::same) {
-            return Ok(cached.as_ref().map_or(mapping, |(_, _, held)| held.clone()));
-        }
-        *cached = Some((key, generation, mapping.clone()));
-        drop(cached);
-        for fault in &faults {
-            tracing::error!(
-                event = "dav_mapping_invalid",
-                generation,
-                registry = fault.registry,
-                entry = %fault.entry,
-                field = %fault.field,
-                reason = %fault.reason,
-                "dav_mapping_invalid: the entry {} of {} is left out: {} {}",
-                fault.entry,
-                fault.registry,
-                fault.field,
-                fault.reason
-            );
-        }
-        Ok(mapping)
+        let (cx, cached, retention) = (state.cx.clone(), self.cached.clone(), state.settings.sync_retention);
+        gated(&self.gate, move || build_behind_gate(&cx, &cached, retention)).await.map_err(|_| server_error())?
     }
+}
 
-    fn cached_for(&self, pool: &PoolKey, generation: u64) -> Option<Arc<Mapping>> {
-        let cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        cached
-            .as_ref()
-            .filter(|(held, held_generation, _)| serves(held, *held_generation, pool, generation, PoolKey::same))
-            .map(|(_, _, mapping)| mapping.clone())
+/// Runs `work` in `spawn_blocking` behind `gate`. The owned guard moves into the blocking task, so the gate is released
+/// only when `work` ends, also when the future of the caller is dropped while `work` runs.
+///
+/// # Errors
+/// The `JoinError` of the blocking task.
+async fn gated<T: Send + 'static>(
+    gate: &Arc<tokio::sync::Mutex<()>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let guard = gate.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        work()
+    })
+    .await
+}
+
+/// The mapping in `cached` that serves `pool` at `generation`.
+fn cached_for(cached: &Cached, pool: &PoolKey, generation: u64) -> Option<Arc<Mapping>> {
+    let cached = cached.lock().unwrap_or_else(PoisonError::into_inner);
+    cached
+        .as_ref()
+        .filter(|(held, held_generation, _)| serves(held, *held_generation, pool, generation, PoolKey::same))
+        .map(|(_, _, mapping)| mapping.clone())
+}
+
+/// One `dav_mapping_invalid` line for each fault of the generation.
+fn log_faults(generation: u64, faults: &[Fault]) {
+    for fault in faults {
+        tracing::error!(
+            event = "dav_mapping_invalid",
+            generation,
+            registry = fault.registry,
+            entry = %fault.entry,
+            field = %fault.field,
+            reason = %fault.reason,
+            "dav_mapping_invalid: the entry {} of {} is left out: {} {}",
+            fault.entry,
+            fault.registry,
+            fault.field,
+            fault.reason
+        );
     }
+}
+
+/// The blocking part of [`MappingCache::current`], behind the gate: the pool of this time, the second check of the
+/// cache, the build with its `watch`, the write of the cache and the log.
+fn build_behind_gate(cx: &PackageContext, cached: &Cached, retention: Duration) -> Result<Arc<Mapping>, DavError> {
+    // The pool of the time of the build: a swap while the request waited at the gate gives the newer pool.
+    let Some(pool) = cx.pool() else { return Err(DavError::Busy { retry_after: 1 }) };
+    let (key, generation) = (pool.pool_key(), pool.generation());
+    if let Some(mapping) = cached_for(cached, &key, generation) {
+        return Ok(mapping);
+    }
+    let Some(data) = cx.system() else {
+        tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
+        return Err(server_error());
+    };
+    let (mapping, faults) = build(&pool, &data, cx.changes().as_ref(), retention);
+    let mapping = Arc::new(mapping);
+    let mut held = cached.lock().unwrap_or_else(PoisonError::into_inner);
+    if !replaces(held.as_ref().map(|(other, other_generation, _)| (other, *other_generation)), &key, generation, PoolKey::same) {
+        return Ok(held.as_ref().map_or(mapping, |(_, _, other)| other.clone()));
+    }
+    *held = Some((key, generation, mapping.clone()));
+    drop(held);
+    log_faults(generation, &faults);
+    Ok(mapping)
 }
 
 /// Each condition of the entry check (spec 9.6, ruling 11), each with its twin: the drive entry of the example passes.
@@ -708,6 +741,55 @@ mod tests {
         assert_eq!(kept.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["b"]);
         assert_eq!(faults.len(), 2, "{faults:?}");
         assert!(faults.iter().all(|fault| fault.entry == "a" && fault.field == "name"), "{faults:?}");
+    }
+
+    /// Fix round 2 (N1): a request that is cancelled while its build runs does not free the gate; a second build waits
+    /// until the first one ends, and no two builds run at one time. The build is a seam that waits on a channel of the
+    /// test: no sleep.
+    #[tokio::test]
+    async fn a_cancelled_build_keeps_the_gate_until_it_ends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let work = |name: &'static str, wait: Option<std::sync::mpsc::Receiver<()>>| {
+            let (log, running, most) = (log.clone(), running.clone(), most.clone());
+            move || {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                if let Some(wait) = wait {
+                    wait.recv().unwrap();
+                }
+                log.lock().unwrap().push(name);
+                running.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let (started, on_start) = std::sync::mpsc::channel::<()>();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let first_work = work("first ends", Some(on_release));
+        let first = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                gated(&gate, move || {
+                    started.send(()).unwrap();
+                    first_work();
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || on_start.recv()).await.unwrap().unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled(), "the request of the first build is cancelled");
+        assert!(gate.try_lock().is_err(), "the build of the cancelled request still holds the gate");
+        let second = tokio::spawn({
+            let (gate, second_work) = (gate.clone(), work("second runs", None));
+            async move { gated(&gate, second_work).await }
+        });
+        release.send(()).unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(*log.lock().unwrap(), ["first ends", "second runs"]);
+        assert_eq!(most.load(Ordering::SeqCst), 1, "one build at a time");
+        assert!(gate.try_lock().is_ok(), "the gate is free after both builds");
     }
 
     /// The key rule of the cache (fix round 1): the same pool at the same or a newer generation serves; another pool never
