@@ -328,6 +328,7 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 - A slow channel consumer never closes the socket and never slows the commit feed. The commit feed keeps its own bound (2a section 10, `fell_behind`).
 - A reconnect does not replay. The client sends `chsub` again for each live channel subscription.
 - Order: messages of one publisher to one channel and key arrive in order. No order holds across publishers.
+- Order of a call: a server function that publishes to a channel of the caller's own connection before it answers gives the `chmsg` before its `callResult`. This does not hold while a commit of the connection is queued or waits for a feed permit: then the `chmsg` waits for that commit (rulings 9 and 10 of plan 2d-2), and a `callResult` with no `seq` can go out before it. It also does not hold for a call whose caller lost its session (`session_ended`): the connection closes after the `callResult` and sends no queued `chmsg`.
 
 ## 10. The `yjs` field (2d-3)
 

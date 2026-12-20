@@ -244,6 +244,62 @@ routes.get('/hello', async () => {
 - `kv.get`, `kv.set(key, value, { ttl, ifAbsent })`, `kv.delete` and `kv.list({ prefix, after, limit })` keep JSON values (at most 64 KiB) under keys of 1 to 512 bytes. In a hook or in `db.transaction`, a KV call is part of the transaction. A guard cannot use KV.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
 
+### The DAV package: `dav.files` and `dav.hooks`
+
+The Rust package `dav` serves rows of the app to WebDAV clients (see "DAV" in the main README). A package that gives it entries names `dav` in `peerVersions`. Then `ferrobase types` adds the types of the four registries of `dav` to the declaration file of the package, so `registries.provide` checks each value.
+
+One call of `registries.provide('dav.files', …)` gives one entry (`DavFilesEntry`):
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.files', {
+    name: 'drive', // ^[a-z][a-z0-9-]{0,31}$, not `inbox` or `outbox`
+    aliases: ['/drive'], // optional, at most 4
+    items: {
+        collection: 'drive/items', // a collection of this package
+        parent: 'parent', // a relation to the same collection, the first field of an index; empty for a root row
+        name: 'name', // text
+        folder: 'is_folder', // bool
+        file: 'file', // a file field
+        owner: 'owner', // a relation to users
+        members: { collection: 'drive/shares', item: 'item', user: 'user' }, // optional: shares
+        deletedAt: 'trashed_at', // optional date: a DELETE sets it in place of a delete
+        modified: 'updated', // optional date: getlastmodified
+    },
+})
+```
+
+`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`) and before a DELETE (`beforeDelete`) of an entry of the package, as the signed-in user, with a limit of 5 s:
+
+```ts
+interface DavHookInput {
+    event: 'beforeWrite' | 'beforeDelete' | 'read' | 'delivered'
+    kind: 'calendars' | 'addressbooks' | 'files' // the registry of the entry, with no `dav.`
+    entry: string
+    user: string
+    resource?: string | null // the parent id for a new row, else the row id
+    create?: boolean
+    index?: Record<string, unknown>
+    set?: Record<string, unknown> // the columns that dav writes
+    row?: Record<string, unknown>
+    method?: string
+    uid?: string
+    organizer?: string
+}
+
+type DavHookResult =
+    | { ok: true; set?: Record<string, unknown>; index?: Record<string, unknown> }
+    | { refuse: { status: 403 | 409 | 507; reason: string } }
+```
+
+- `{ ok: true, set }` adds columns to the write. A `set` key must be a column of the collection that the entry does not map. Only `beforeWrite` takes `set`.
+- `{ refuse }` answers the client with that status, the code `dav_hook_refused` and the reason.
+- A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written.
+- In this version `kind` is `files`, and the events `read` and `delivered` do not come (they are for CalDAV and CardDAV).
+
+The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.addressbooks`) are declared too. Their entries pass the check, but this version does not serve them.
+
 ### Tests
 
 `@ferrobase/client/testing` starts `ferrobase test-server` for the tests of an app. Set `FERROBASE_BIN` to the binary.

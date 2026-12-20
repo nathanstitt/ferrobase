@@ -621,8 +621,14 @@ async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<fe
 /// Refuses to reverse a package while another package with applied migrations requires it: the dependant is reversed
 /// first. Only the manifest of each applied package is read, as for `down` itself, so a failing set does not block the
 /// way back. A package whose manifest cannot be read (or whose directory is gone) cannot be shown to not need `package`:
-/// it counts as a dependant, and the refusal names it.
-async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package) -> anyhow::Result<()> {
+/// it counts as a dependant, and the refusal names it. A Rust package of the binary (`rust`) has no directory: its
+/// required peers come from its decl.
+async fn refuse_while_required(
+    app: &Path,
+    conn: &Connection,
+    package: &Package,
+    rust: &ferrobase_packages::rust_package::RustPackages,
+) -> anyhow::Result<()> {
     let has_ledger =
         conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_migrations')", [], |row| row.get::<_, bool>(0))?;
     if !has_ledger {
@@ -633,15 +639,18 @@ async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package)
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     for name in applied.iter().filter(|name| name.as_str() != package.name.as_str() && name.as_str() != "core") {
-        let other = match find_one_package(app, name).await {
-            Ok(other) => other,
-            // It may require this package, and its tables may reference the tables of this one: it is not skipped.
-            Err(error) => bail!(
-                "package_required_by: the package {name} has applied migrations and its manifest cannot be read ({error:#}), so ferrobase cannot tell that it does not require {}: fix {name} or reverse it first",
-                package.name
-            ),
+        let manifest = match rust.find(name) {
+            Some(found) => ferrobase_packages::rust::compile_rust(found.decl())?,
+            None => match find_one_package(app, name).await {
+                Ok(other) => other.manifest,
+                // It may require this package, and its tables may reference the tables of this one: it is not skipped.
+                Err(error) => bail!(
+                    "package_required_by: the package {name} has applied migrations and its manifest cannot be read ({error:#}), so ferrobase cannot tell that it does not require {}: fix {name} or reverse it first",
+                    package.name
+                ),
+            },
         };
-        if other.manifest.required_peers().contains(&package.name.as_str()) {
+        if manifest.required_peers().contains(&package.name.as_str()) {
             bail!(
                 "package_required_by: the package {name} requires {}, and it has applied migrations: reverse {name} first (`ferrobase migrate down --package {name} --to none`)",
                 package.name
@@ -661,7 +670,8 @@ async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package)
 /// that fails (then nothing is changed).
 pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
     refuse_core(package)?;
-    refuse_rust(package, &crate::rust_packages::compiled_in()?)?;
+    let rust = crate::rust_packages::compiled_in()?;
+    refuse_rust(package, &rust)?;
     // The dependants of the package go first (spec ruling 10).
     let package = find_one_package(app, package).await?;
     let file = database_file(data)?;
@@ -676,7 +686,7 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
     }
     let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
-    refuse_while_required(app, &conn, &package).await?;
+    refuse_while_required(app, &conn, &package, &rust).await?;
     // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
     // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
     let target = if to == "none" { None } else { Some(to.to_string()) };

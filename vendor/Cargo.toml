@@ -11,7 +11,7 @@
 # `cargo fmt --all` reads path dependencies too: `.rustfmt.toml` beside this file turns rustfmt off below vendor/.
 [workspace]
 resolver = "3"
-members = ["oxc_react_compiler"]
+members = ["oxc_react_compiler", "quick-xml"]
 
 [workspace.package]
 authors = ["Boshen <boshenc@gmail.com>", "Oxc contributors"]

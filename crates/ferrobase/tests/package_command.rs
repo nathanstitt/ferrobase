@@ -68,7 +68,7 @@ fn a_lost_package_stops_the_start() {
     drop(start_app(app.path(), data.path()));
     let before = ledger(data.path());
     assert!(before.iter().any(|(package, _, _)| package == "notes"), "{before:?}");
-    assert_eq!(updated(data.path()).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["crm", "notes"]);
+    assert_eq!(updated(data.path()).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["crm", "dav", "drive", "notes"]);
 
     // A pending migration, so that the ledger can show a migration that ran before the check.
     std::fs::write(app.path().join("packages/notes/migrations/0006_probe.sql"), PROBE).unwrap();
@@ -93,14 +93,16 @@ fn list_after_a_start() {
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     let first = updated(data.path());
-    assert_eq!(first.len(), 1, "{first:?}");
+    // `drive` needs the Rust package `dav`: the start installs it too.
+    assert_eq!(first.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["dav", "drive", "notes"], "{first:?}");
 
     let listed = run(&["package", "list", "--data", text(data.path()), "--json"]);
     listed.assert_code(0);
     let value = listed.json();
     let packages = value["packages"].as_array().unwrap();
-    assert_eq!(packages.len(), 1, "{value}");
-    let notes = &packages[0];
+    let names: Vec<_> = packages.iter().map(|package| package["name"].clone()).collect();
+    assert_eq!(names, [json!("dav"), json!("drive"), json!("notes")], "{value}");
+    let notes = packages.iter().find(|package| package["name"] == "notes").unwrap_or_else(|| panic!("{value}"));
     assert_eq!(
         (notes["name"].clone(), notes["kind"].clone(), notes["origin"].clone(), notes["source"].clone(), notes["grants"].clone()),
         (json!("notes"), json!("js"), json!("app"), json!({"local": "packages/notes"}), json!({"fetch": [], "sql": false, "listen": []}))
@@ -110,7 +112,7 @@ fn list_after_a_start() {
 
     let plain = run(&["package", "list", "--data", text(data.path())]);
     plain.assert_code(0);
-    let line = plain.stdout.lines().next().unwrap_or_else(|| panic!("no line: {}", plain.stdout));
+    let line = plain.stdout.lines().find(|line| line.starts_with("notes ")).unwrap_or_else(|| panic!("no line of notes: {}", plain.stdout));
     assert_eq!(line.split_whitespace().collect::<Vec<_>>(), ["notes", "js", "app", "1.0.0", r#"{"local":"packages/notes"}"#]);
 
     drop(start_app(app.path(), data.path()));
@@ -148,7 +150,10 @@ fn check_prints_the_order() {
     ok.assert_code(0);
     assert_eq!(
         ok.json(),
-        json!({"status": "ok", "order": ["notes", "crm"], "packages": [
+        // The package `drive` of the example needs the Rust package `dav`, so the order has `dav` first.
+        json!({"status": "ok", "order": ["dav", "drive", "notes", "crm"], "packages": [
+            {"name": "dav", "kind": "rust", "source": {"builtin": "ferrobase-pkg-dav"}},
+            {"name": "drive", "kind": "js", "source": {"local": "packages/drive"}},
             {"name": "notes", "kind": "js", "source": {"local": "packages/notes"}},
             {"name": "crm", "kind": "js", "source": {"local": "packages/crm"}},
         ]})
@@ -168,7 +173,10 @@ fn check_prints_the_order() {
     std::fs::write(app.path().join("package.json"), "{}").unwrap();
     let plain = run(&["package", "check", "--app", text(app.path())]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout, "order: notes, crm\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\n");
+    assert_eq!(
+        plain.stdout,
+        "order: dav, drive, notes, crm\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\ndrive  js  {\"local\":\"packages/drive\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\n"
+    );
 
     write_manifest(app.path(), "crm", &[("mail", "^1")]);
     let failed = run(&["package", "check", "--app", text(app.path()), "--json"]);

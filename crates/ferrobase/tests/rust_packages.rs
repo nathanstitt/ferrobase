@@ -277,9 +277,13 @@ fn a_peer_reaches_a_rust_package() {
     let logged = start(app.path(), data.path(), &[], &[]);
     assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
     let log = logged.stop();
+    // The example's own `drive` needs the Rust package `dav`, which gives the other line.
     let added: Vec<&str> = log.lines().filter(|line| line.contains("rust_package_added_as_peer")).collect();
-    assert_eq!(added.len(), 1, "{log}");
-    assert!(added[0].contains("fbtest") && added[0].contains("crm"), "{}", added[0]);
+    assert_eq!(added.len(), 2, "{log}");
+    let fbtest: Vec<&&str> = added.iter().filter(|line| line.contains("the package fbtest is installed")).collect();
+    assert_eq!(fbtest.len(), 1, "{log}");
+    assert!(fbtest[0].contains("the package crm needs it"), "{}", fbtest[0]);
+    assert!(added.iter().any(|line| line.contains("the package dav is installed because the package drive needs it")), "{log}");
     assert_eq!(rows(data.path(), "SELECT kind, origin FROM _packages WHERE name = 'fbtest'"), [["rust", "app"].map(String::from).to_vec()]);
 
     // The twins: `fbtest` is named, and `solo` has no peer.
@@ -304,7 +308,11 @@ fn a_peer_reaches_a_rust_package() {
     assert_eq!(get(&logged.server, "/api/solo2/peer"), (200, r#"{"error":"collection_not_a_peer"}"#.to_string()));
     assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
     let log = logged.stop();
-    assert!(!log.contains("rust_package_added_as_peer"), "a named package is not added as a peer: {log}");
+    // `dav` is not named, so the example's `drive` still adds it.
+    let added: Vec<&str> = log.lines().filter(|line| line.contains("rust_package_added_as_peer")).collect();
+    assert!(!added.iter().any(|line| line.contains("fbtest")), "a named package is not added as a peer: {log}");
+    assert_eq!(added.len(), 1, "{log}");
+    assert!(added[0].contains("the package dav is installed because the package drive needs it"), "{log}");
 }
 
 /// P5: server code cannot read or write a private table; the collection table of a peer is open.

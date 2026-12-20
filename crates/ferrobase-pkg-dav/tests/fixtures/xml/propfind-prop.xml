@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CARD="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/" xmlns:X="urn:example:x">
+  <prop>
+    <displayname/>
+    <C:calendar-description/>
+    <CARD:addressbook-description/>
+    <CS:getctag/>
+    <X:unknown-thing/>
+  </prop>
+</propfind>

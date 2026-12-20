@@ -38,6 +38,13 @@ fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+/// The entry of the package `notes` in the JSON of `migrate status`. The example has more packages (`drive` and its
+/// peer `dav`), so the place of `notes` in the list is not fixed.
+fn notes_status(status: &Value) -> &Value {
+    let packages = status["packages"].as_array().unwrap_or_else(|| panic!("no packages: {status}"));
+    packages.iter().find(|entry| entry["package"] == "notes").unwrap_or_else(|| panic!("no notes: {status}"))
+}
+
 /// `migrate <command> --app <app>` and the other arguments.
 fn migrate(command: &str, app: &Path, args: &[&str]) -> Run {
     let mut all = vec!["migrate", command, "--app", text(app)];
@@ -502,7 +509,7 @@ fn down_refuses_a_down_step_that_copies_a_missing_column() {
     refused.assert_code(1);
     assert!(refused.stderr.contains(r#"no such column: "_version""#), "{}", refused.stderr);
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(status["packages"][1]["applied"].as_array().map(Vec::len), Some(RELEASED.len()), "{status}");
+    assert_eq!(notes_status(&status)["applied"].as_array().map(Vec::len), Some(RELEASED.len()), "{status}");
 }
 
 #[test]
@@ -552,10 +559,13 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
         core_applied,
         ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
     );
-    assert_eq!(json["packages"][1]["package"], "notes");
-    assert_eq!(json["packages"][1]["applied"][0]["checksum"], "ok");
-    assert_eq!(json["packages"][1]["pending"], json!([]));
-    let at = json["packages"][1]["applied"][0]["appliedAt"].as_str().unwrap();
+    // The example also has `drive` and its peer `dav`, which come before `notes` in the order.
+    let listed: Vec<&str> = json["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
+    assert_eq!(listed, ["core", "dav", "drive", "notes"]);
+    let notes = notes_status(&json);
+    assert_eq!(notes["applied"][0]["checksum"], "ok");
+    assert_eq!(notes["pending"], json!([]));
+    let at = notes["applied"][0]["appliedAt"].as_str().unwrap();
     assert!(at.len() == 24 && at.ends_with('Z') && at.as_bytes()[10] == b'T', "RFC 3339 UTC: {at}");
 
     let refused = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
@@ -581,12 +591,13 @@ fn status_shows_the_order() {
     let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     json.assert_code(0);
     let value = json.json();
-    assert_eq!(value["order"], json!(["core", "notes", "crm"]), "{value}");
+    // `drive` and its peer `dav` are packages of the example too; `crm` still comes after `notes`.
+    assert_eq!(value["order"], json!(["core", "dav", "drive", "notes", "crm"]), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["core", "notes", "crm"]);
+    assert_eq!(listed, ["core", "dav", "drive", "notes", "crm"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout.lines().next(), Some("order: core, notes, crm"), "{}", plain.stdout);
+    assert_eq!(plain.stdout.lines().next(), Some("order: core, dav, drive, notes, crm"), "{}", plain.stdout);
 }
 
 /// A set that fails its check does not stop `status`: it names each failure and still lists the migrations.
@@ -604,7 +615,8 @@ fn status_shows_the_errors_of_a_set_that_fails_its_check() {
     let errors = value["errors"].as_array().unwrap();
     assert!(!errors.is_empty() && errors.iter().any(|e| e.as_str().unwrap().contains("ghost")), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["core", "crm", "notes"]);
+    // With no set, the list is the package directories in name order: the Rust peer `dav` is not in it.
+    assert_eq!(listed, ["core", "crm", "drive", "notes"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(1);
     assert!(plain.stdout.starts_with("order: unavailable\nerror: "), "{}", plain.stdout);
@@ -709,6 +721,22 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     assert_eq!(nothing.stdout, "nothing to reverse\n");
 }
 
+/// The applied Rust package `dav` (the required peer of the example's `drive`) has no directory in `packages/`: `down`
+/// reads its required peers from its decl, sees that it does not need `notes`, and reverses `notes` (plan dav-2, Task 5).
+#[test]
+fn down_reads_the_peers_of_an_applied_rust_package_from_its_decl() {
+    let app = example_copy();
+    assert!(!app.path().join("packages/dav").exists(), "dav is a Rust package of the binary, with no directory");
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    let dav = status["packages"].as_array().unwrap().iter().find(|entry| entry["package"] == "dav").unwrap_or_else(|| panic!("{status}"));
+    assert!(!dav["applied"].as_array().unwrap().is_empty(), "dav has applied migrations: {status}");
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none", "--json"]);
+    down.assert_code(0);
+    assert_eq!(down.json()["status"], "reversed");
+}
+
 #[test]
 fn down_takes_the_target_with_or_without_the_sql_suffix() {
     let app = example_copy();
@@ -780,7 +808,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     assert_eq!(down.stdout, "reversed notes/0006_add_pinned.sql\n");
     assert!(down.stderr.contains("serve"), "the note about the next start: {}", down.stderr);
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(status["packages"][1]["pending"], json!(["0006_add_pinned.sql"]));
+    assert_eq!(notes_status(&status)["pending"], json!(["0006_add_pinned.sql"]));
 
     // Without its migration file, the schema and the tables differ: serve refuses and says so.
     std::fs::remove_file(app.path().join(MIGRATIONS).join("0006_add_pinned.sql")).unwrap();
@@ -807,7 +835,7 @@ fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
     assert_eq!(refused.status.code(), Some(1), "{stderr}");
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains("index.tsx")), "{stderr}");
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(status["packages"][1]["pending"], json!(["0006_add_pinned.sql"]));
+    assert_eq!(notes_status(&status)["pending"], json!(["0006_add_pinned.sql"]));
     let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let pinned: i64 =
         conn.query_row("SELECT count(*) FROM pragma_table_info('notes_notes') WHERE name = 'pinned'", [], |r| r.get(0)).unwrap();
@@ -877,7 +905,7 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
         "{stderr}"
     );
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(status["packages"][1]["pending"], json!(["0007_n_date.sql"]));
+    assert_eq!(notes_status(&status)["pending"], json!(["0007_n_date.sql"]));
 
     let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     conn.execute("UPDATE notes_notes SET n = 0 WHERE id = ?1", [test_id("n2")]).unwrap();

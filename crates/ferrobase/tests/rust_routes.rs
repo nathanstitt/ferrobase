@@ -107,9 +107,10 @@ fn get_json(server: &Server, path: &str) -> (u16, Value) {
     (status, serde_json::from_str(&body).unwrap_or_else(|error| panic!("{path}: {error}: {body}")))
 }
 
-/// The `package_state` lines of a log.
+/// The `package_state` lines of `fbtest` in a log. The example app has the Rust package `dav` too (the peer of `drive`),
+/// which writes its own line.
 fn state_lines(log: &str) -> Vec<&str> {
-    log.lines().filter(|line| line.contains("package_state")).collect()
+    log.lines().filter(|line| line.contains("package_state") && line.contains("the package fbtest is")).collect()
 }
 
 /// The answer of a 503 `package_inactive` for `fbtest`.

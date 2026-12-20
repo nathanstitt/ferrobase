@@ -1,0 +1,18 @@
+[package]
+name = "dav-litmus"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The spike of dav-2 (spec 13.1). It is not a member of the workspace and CI does not build it.
+[workspace]
+
+[dependencies]
+dav-server = { version = "=0.12.0", default-features = false, features = ["proppatch"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+headers = "0.4"
+futures-util = "0.3"
+bytes = "1"

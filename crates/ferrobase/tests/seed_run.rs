@@ -580,23 +580,27 @@ fn the_mark_of_a_user_comes_before_the_user() {
     assert_eq!(column(&table(&db, "users"), "id"), [ann]);
 }
 
-/// X1: the seed of the example app runs in the environment `test` (3 notes) and in `dev` (10 more), and each run makes the
-/// one user of the seed.
+/// X1: the seed of the example app runs in the environment `test` (3 notes) and in `dev` (10 more). The seed of `notes`
+/// makes Ann; the seed of `drive` makes Ann with the same values, and Bob and Carl.
 #[test]
 fn the_example_seeds() {
     let app = common::example_copy();
     let test_dir = tempfile::tempdir().unwrap();
     let report = report_of(&fresh(app.path(), test_dir.path(), "test"));
-    assert_eq!(report["seeded"], json!(["notes"]), "{report}");
+    assert_eq!(report["seeded"], json!(["drive", "notes"]), "{report}");
     let db = db_of(test_dir.path());
-    assert_eq!(column(&table(&db, "users"), "id"), [seed_user_id("ann@example.test")]);
+    let mut users = column(&table(&db, "users"), "id");
+    users.sort();
+    let mut seeded = ["ann", "bob", "carl"].map(|name| seed_user_id(&format!("{name}@example.test")));
+    seeded.sort();
+    assert_eq!(users, seeded);
     let notes = table(&db, "notes_notes");
     assert_eq!(notes.len(), 3, "{notes:?}");
     assert!(notes.iter().all(|note| note["owner"] == json!(seed_user_id("ann@example.test"))), "{notes:?}");
 
     let dev_dir = tempfile::tempdir().unwrap();
     let report = report_of(&fresh(app.path(), dev_dir.path(), "dev"));
-    assert_eq!(report["seeded"], json!(["notes"]), "{report}");
+    assert_eq!(report["seeded"], json!(["drive", "notes"]), "{report}");
     assert_eq!(table(&db_of(dev_dir.path()), "notes_notes").len(), 13);
 }
 

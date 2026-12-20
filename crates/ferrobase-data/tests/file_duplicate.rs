@@ -198,6 +198,23 @@ async fn a_duplicate_names_the_same_blob() {
     assert_eq!(data_encoding::HEXLOWER.encode(&Sha256::digest(b"hello world")), copy.hash);
 }
 
+/// F5 (plan dav-2, Task 9): a duplicate for a user is that user's (a DAV COPY by a reader of a share makes a row of the
+/// reader, and the attach check takes only a file of the writing user), of the same blob; the source keeps its owner.
+/// The twin is F3, which keeps the owner of the source.
+#[tokio::test]
+async fn a_duplicate_for_a_user_is_owned_by_that_user() {
+    let fx = open(None);
+    let source = fx.put(b"hello world").await;
+    let bob = ferrobase_data::UserId::from("bob");
+    let copy = fx.files.duplicate_for(&source, &bob);
+    let Ok(copy) = copy else { panic!("the duplicate gave {copy:?}") };
+    assert_ne!(copy.id, source.id);
+    assert_eq!(copy.hash, source.hash);
+    assert_eq!(copy.owner, Some(bob));
+    assert_eq!(fx.files.get(&source.id).unwrap().map(|row| row.owner), Some(source.owner.clone()), "the source keeps its owner");
+    assert_eq!(copy.attached_at, None);
+}
+
 /// F4: a duplicate of a source row that is gone is `not_found` and makes no row. The twin is F3.
 #[tokio::test]
 async fn a_duplicate_of_a_gone_source_is_not_found() {

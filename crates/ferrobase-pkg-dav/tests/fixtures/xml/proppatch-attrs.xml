@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:example:x" xmlns:Y="urn:example:y" xml:lang="en">
+  <D:set><D:prop xml:lang="fr"><X:note>Bonjour <X:b Y:attr="1" k="v" xml:lang="de">Welt</X:b></X:note></D:prop></D:set>
+  <D:set><D:prop><X:other/></D:prop></D:set>
+</D:propertyupdate>

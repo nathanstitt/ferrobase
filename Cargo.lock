@@ -1537,6 +1537,7 @@ dependencies = [
  "ferrobase-mail",
  "ferrobase-migrate",
  "ferrobase-packages",
+ "ferrobase-pkg-dav",
  "ferrobase-pkg-fbtest",
  "ferrobase-push",
  "ferrobase-s3",
@@ -1912,6 +1913,33 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zeroize",
+]
+
+[[package]]
+name = "ferrobase-pkg-dav"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "bytes",
+ "data-encoding",
+ "ferrobase-auth",
+ "ferrobase-data",
+ "ferrobase-js",
+ "ferrobase-packages",
+ "ferrobase-testlog",
+ "futures-util",
+ "getrandom 0.4.3",
+ "jiff",
+ "percent-encoding",
+ "quick-xml",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -4989,6 +5017,13 @@ name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quote"

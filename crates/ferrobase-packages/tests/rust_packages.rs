@@ -192,6 +192,30 @@ fn the_default_claims_nothing() {
     assert!(claims.is_empty());
 }
 
+/// The key of a pool (plan dav-2, Task 6 fix round 1): two handles of one pool have the same key; another pool, which
+/// also counts its generations from 0, has another key.
+#[test]
+fn a_pool_key_names_one_pool() {
+    let start = || {
+        let settings = ferrobase_js::PoolSettings {
+            write_runtimes: 2,
+            shared_threads: 0,
+            server_sessions: ferrobase_js::default_server_sessions(2),
+            ..ferrobase_js::PoolSettings::default()
+        };
+        ferrobase_js::Pool::start(ferrobase_js::Bundle::empty(), Arc::new(Schema::default()), settings).expect("the pool starts")
+    };
+    let (first, second) = (start(), start());
+    let (one, again, other) = (
+        PackagePool::of(first.clone(), HandleTable::default()),
+        PackagePool::of(first, HandleTable::default()),
+        PackagePool::of(second, HandleTable::default()),
+    );
+    assert!(one.pool_key().same(&again.pool_key()), "the same pool");
+    assert_eq!(one.generation(), other.generation(), "both pools are at their first generation");
+    assert!(!one.pool_key().same(&other.pool_key()), "another pool");
+}
+
 const TYPED_LABELS: ferrobase_js::RegistryDecl = ferrobase_js::RegistryDecl {
     name: "typed.labels",
     form: ferrobase_js::RegistryForm::Data,

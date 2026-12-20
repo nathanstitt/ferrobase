@@ -401,6 +401,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::write_keyed_with", Bound::Authority),
     // Plan dav-1b, Task 1: a record write with the versions that its caller read.
     ("database::Database::write_checked", Bound::Authority),
+    // Plan dav-2, Task 7 fix round 2: `write_checked` with a step on the same transaction; the ops take the authority, and
+    // the caller gives the step its scope (`package_scope::scoped`).
+    ("database::Database::write_checked_also", Bound::Authority),
     // Part 1c (the merge of 2026-12-12): a write with the impersonation mark takes its authority as `write_keyed_with`
     // does; the user of `write_keyed_marked` has the rules of that user.
     ("database::Database::write_keyed_marked_with", Bound::Authority),
@@ -442,6 +445,12 @@ const ENTRIES: &[(&str, Bound)] = &[
         "package_scope::write_after_core",
         Bound::Unruled(
             "a free function that takes the `Database` (no package handle gives one): `package_scope::write` with a step of core code before the statement layer (the key check of the seal handle of a package, plan mail-1b, Task 3); the work of the package runs under the layer",
+        ),
+    ),
+    (
+        "package_scope::scoped",
+        Bound::Unruled(
+            "the `also` step of a record write of a Rust package (`write_checked_also`): its SQL is held to the package's own private tables by the statement layer of its scope; it reaches no collection",
         ),
     ),
     ("database::Database::user_changes_again", Bound::NoRows),

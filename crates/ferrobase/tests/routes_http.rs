@@ -350,6 +350,40 @@ async fn a_query_string_is_not_a_part_of_a_path_parameter() {
     assert_eq!((status, body), (200, json!({ "rest": "a?b" })));
 }
 
+impl Served {
+    /// The status and the JSON body of `GET path`, sent as raw bytes: `reqwest` removes the dot segments of a URL before it
+    /// sends it.
+    async fn raw_get(&self, path: &str) -> (u16, Value) {
+        let mut socket = self.connect().await;
+        socket.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let answer = guard("the answer", Self::read_to_close(socket)).await.unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: no head in {answer:?}"));
+        let status = head.split(' ').nth(1).and_then(|status| status.parse().ok()).unwrap_or_else(|| panic!("{path}: {head}"));
+        (status, serde_json::from_str(body).unwrap_or_else(|error| panic!("{path}: the body {body:?} is not JSON: {error}")))
+    }
+}
+
+/// Fix round 1 of Task 1b of dav-2: the path below `/api/<package>` has no dot segment when the route sees it, and a path
+/// that climbs above `/api/<package>` is the 404 JSON of a package that is not installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dot_segments_below_a_package_are_removed_before_the_route() {
+    let served = serve_routes().await;
+    for (path, rest) in [
+        ("/api/notes/files/a/../b", "b"),
+        ("/api/notes/files/./b", "b"),
+        ("/api/notes/a/../files/x", "x"),
+        ("/api/notes/files/%2e%2E/files/y?q=1", "y"),
+        ("/api/notes/files/c", "c"),
+    ] {
+        assert_eq!(served.raw_get(path).await, (200, json!({ "rest": rest })), "{path}");
+    }
+    let unknown = served.raw_get("/api/nopackage/x").await;
+    assert_eq!((unknown.0, code(&unknown.1)), (404, "not_found"));
+    for path in ["/api/notes/../x", "/api/notes/files/../../x", "/api/notes/%2e%2e/files/x", "/api/notes/.."] {
+        assert_eq!(served.raw_get(path).await, unknown, "{path}");
+    }
+}
+
 /// Minor 2: an API token needs `read` for `GET` and `HEAD` and `write` for each other method, and a refused request
 /// never starts the route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

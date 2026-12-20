@@ -121,8 +121,12 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
         assert_eq!(result[key], manifest[key], "{key}");
     }
     assert_eq!(result["formatVersion"], 4);
-    assert_eq!(result["server"]["packages"][0]["entry"], "server/notes.js");
-    assert!(target.join("server/notes.js").is_file() && target.join("server/notes.js.map").is_file());
+    // One entry module for each package with server code, in the load order. `drive` and `notes` do not depend on each other, so the order is the name order.
+    let entries: Vec<&str> = result["server"]["packages"].as_array().unwrap().iter().map(|p| p["entry"].as_str().unwrap()).collect();
+    assert_eq!(entries, ["server/drive.js", "server/notes.js"]);
+    for entry in entries {
+        assert!(target.join(entry).is_file() && target.join(format!("{entry}.map")).is_file(), "{entry}");
+    }
     assert_eq!(result["out"], target.to_str().unwrap());
     assert!(result["durationMs"].is_u64(), "{result}");
     assert!(result["peakMemoryBytes"].as_u64().unwrap() > 1_000_000, "{result}");
@@ -545,11 +549,18 @@ fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let in_maps: Vec<_> = walk(&maps).into_iter().filter(|p| p.extension().is_some_and(|e| e == "map")).collect();
     assert!(!in_maps.is_empty(), "no map in {}", maps.display());
-    // The server bundle has its own map in the output (it is never served), whatever the flag says.
-    let server_map = target.join("server/notes.js.map");
-    assert!(server_map.is_file());
+    // The server bundle has its own maps in the output (they are never served), whatever the flag says: the map of each
+    // entry module (one for each package with server code) and of each shared chunk, as `build.json` names them.
+    let server_maps = |dir: &Path| -> Vec<std::path::PathBuf> {
+        let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("build.json")).unwrap()).unwrap();
+        let server = &manifest["server"];
+        let named = server["packages"].as_array().unwrap().iter().chain(server["modules"].as_array().unwrap());
+        named.map(|item| dir.join(item["map"].as_str().unwrap())).collect()
+    };
+    let maps_of_target = server_maps(&target);
+    assert!(maps_of_target.len() >= 2 && maps_of_target.iter().all(|map| map.is_file()), "{maps_of_target:?}");
     for file in walk(&target) {
-        assert!(file == server_map || file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
+        assert!(maps_of_target.contains(&file) || file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
         if file.extension().is_some_and(|e| e == "js") {
             assert!(!std::fs::read_to_string(&file).unwrap().contains("sourceMappingURL"), "{}", file.display());
         }
@@ -557,8 +568,8 @@ fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
     // Without the flag, no map of a web file is written anywhere.
     let plain = out.path().join("plain");
     assert_eq!(build(Path::new(EXAMPLE), &plain, &[]).status.code(), Some(0));
-    let server_map = plain.join("server/notes.js.map");
-    assert!(walk(&plain).iter().all(|p| *p == server_map || p.extension().is_none_or(|e| e != "map")));
+    let maps_of_plain = server_maps(&plain);
+    assert!(walk(&plain).iter().all(|p| maps_of_plain.contains(p) || p.extension().is_none_or(|e| e != "map")));
 }
 
 #[test]
@@ -743,8 +754,9 @@ fn a_limit_ends_the_process_promptly() {
         }
     }
     assert!(
-        // The text log of part 3a quotes each field: the close of a span is `message="close"`.
-        seen.iter().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("message=\"close\"")),
+        // The text log of part 3a quotes each field: the close of a span is `message="close"`. The first schema of the
+        // example in name order is the one of `drive`.
+        seen.iter().any(|line| line.contains("schema_bundle{package=\"drive\" ") && line.contains("message=\"close\"")),
         "the bundle of the schema ended before the hold:\n{}",
         seen.join("\n")
     );

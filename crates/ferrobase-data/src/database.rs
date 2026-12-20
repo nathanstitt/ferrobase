@@ -2447,6 +2447,8 @@ struct Run<'a> {
     claim: Option<&'a WriteClaim>,
     /// The mark of an impersonation session's batch, with the marks table: one row of it in the transaction.
     mark: Option<MarkRow<'a>>,
+    /// The statements that run after the ops and the `beforeCommit` hooks, in the same transaction.
+    also: Option<AlsoJob>,
 }
 
 /// The key of a keyed write: a key is scoped to a user, and the hash of the payload is stored with it.
@@ -2612,7 +2614,7 @@ fn write_batch(
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
-    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark } = run;
+    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark, also } = run;
     let limits = tools.limits;
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
@@ -2677,12 +2679,27 @@ fn write_batch(
     if let Some(error) = failure.or_else(|| batch.fatal.clone()).or_else(|| transaction_gone(&tx)) {
         return Err(error);
     }
+    // The statements of `also` see the rows that the ops wrote. An error of them returns before any commit, so the drop
+    // of `tx` rolls the ops back with them.
+    let ran_also = also.is_some();
+    if let Some(also) = also {
+        also(&tx)?;
+        if let Some(gone) = transaction_gone(&tx) {
+            return Err(gone);
+        }
+    }
     // An enqueue is a change too (plan 2, E10): a batch whose ops cancel out and whose hook enqueued commits its job.
     if !crate::jobs::commits(feed, &batch) {
-        // No net change, as an empty batch: no stamp, no new number, no publish. The writer stores the key after this.
-        drop(tx);
         let current = batch.seq - 1;
         let current = u64::try_from(current).map_err(|e| write_storage(format!("the sequence number {current} is out of range: {e}")))?;
+        if ran_also {
+            // Only private tables of `also` can have changed: they are not collections, so no new number and no commit
+            // event, as a system write that changed private tables only (`system_batch`).
+            tx.commit().map_err(write_storage)?;
+            return Ok((Applied::Unchanged(current), records_after_rollback(conn, schema, &records)?));
+        }
+        // No net change, as an empty batch: no stamp, no new number, no publish. The writer stores the key after this.
+        drop(tx);
         return Ok((Applied::Unchanged(current), records_after_rollback(conn, schema, &records)?));
     }
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
@@ -3132,6 +3149,9 @@ pub(crate) struct WriteCommand {
     decided: Option<u64>,
     /// The `_version` that the caller read for each op (`Database::write_checked`): empty, or one item for each op.
     expect: Vec<Option<i64>>,
+    /// Statements that run in the same transaction after the ops and the `beforeCommit` hooks
+    /// (`Database::write_checked_also`): an error of them rolls the whole batch back.
+    also: Option<AlsoJob>,
     span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
 }
@@ -4059,11 +4079,12 @@ fn writer_loop(
     while let Ok(command) = commands.recv() {
         match command {
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
-            WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() => {
+            WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() && write.also.is_none() => {
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, expect, span, reply } = *write;
+                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, expect, also, span, reply } =
+                    *write;
                 let _entered = span.enter();
                 // The hub decided its guards under another generation (an operation swapped the server code since): the
                 // write is not run and not stored; the client sends it again under the new generation (I1 of the review
@@ -4115,6 +4136,7 @@ fn writer_loop(
                     records,
                     claim: claim.as_deref(),
                     mark,
+                    also,
                 };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
                 let generation = session.as_ref().and_then(|session| session.generation());
@@ -7477,6 +7499,47 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         decided: Option<u64>,
     ) -> Result<Written, WriteError> {
+        self.write_checked_job(authority, origin, (ops, expect), session, decided, None)
+    }
+
+    /// [`Database::write_checked`] with `also`, which runs on the same transaction after the ops and the `beforeCommit`
+    /// hooks, before the commit: its statements commit with the ops or not at all. An error of `also` rolls the whole
+    /// batch back and is the error of the write. `also` itself has no scope and no rule: it runs as the writer, so each
+    /// caller must give it a scope (a Rust package: `PackageDb::scoped`, which holds it to the package's private tables).
+    /// When only `also` changed a table (the ops had no net change), the transaction commits with no new number.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_checked`], and the error of `also`.
+    pub fn write_checked_also<T: Send + 'static>(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        (ops, expect): (Vec<Op>, Vec<Option<i64>>),
+        (session, decided): (Option<Box<dyn HookSession>>, Option<u64>),
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Written, T), WriteError> {
+        let (value_tx, value_rx) = mpsc::channel();
+        let also: AlsoJob = Box::new(move |tx| {
+            let value = also(tx)?;
+            let _ = value_tx.send(value);
+            Ok(())
+        });
+        let written = self.write_checked_job(authority, origin, (ops, expect), session, decided, Some(also))?;
+        let value = value_rx.recv().map_err(|_| WriteError::Storage("the write gave no value of its also step".into()))?;
+        Ok((written, value))
+    }
+
+    /// The path of [`Database::write_checked`] and [`Database::write_checked_also`].
+    fn write_checked_job(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        (ops, expect): (Vec<Op>, Vec<Option<i64>>),
+        session: Option<Box<dyn HookSession>>,
+        decided: Option<u64>,
+        also: Option<AlsoJob>,
+    ) -> Result<Written, WriteError> {
         if !expect.is_empty() && expect.len() != ops.len() {
             // An empty batch has no collection to name; the core `writes` name stands for the batch itself.
             let collection = match ops.first() {
@@ -7509,6 +7572,7 @@ impl Database {
             mark: None,
             decided,
             expect,
+            also,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7625,6 +7689,7 @@ impl Database {
             mark: None,
             decided: None,
             expect: Vec::new(),
+            also: None,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7662,6 +7727,7 @@ impl Database {
             mark,
             decided,
             expect: Vec::new(),
+            also: None,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7700,6 +7766,7 @@ impl Database {
             mark: None,
             decided: None,
             expect: Vec::new(),
+            also: None,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -7826,6 +7893,7 @@ impl Database {
             mark,
             decided,
             expect: Vec::new(),
+            also: None,
             span: crate::TraceContext::capture(),
             reply,
         })

@@ -1,0 +1,57 @@
+[package]
+name = "ferrobase-pkg-dav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The test seams of the binary (`ferrobase/test-support`): the env variable `FERROBASE_TEST_DAV_WALK_STEPS` ends each walk
+# below a deleted folder after its count of steps (a stop in the middle of the walk), `FERROBASE_TEST_DAV_COPY_STEPS` ends
+# each tree COPY after its count of committed steps (a stop in the middle of the COPY), and the line `dav_put_streamed` of
+# a PUT is at `info`. A release build has none of them.
+test-support = []
+
+# Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses.
+[dependencies]
+ferrobase-packages = { path = "../ferrobase-packages" }
+ferrobase-js = { path = "../ferrobase-js" }
+ferrobase-data = { path = "../ferrobase-data" }
+# The Basic sign-in (`auth.rs`): `VerifiedUser` and `BasicRefusal` of `PackageAuth::verify_basic`.
+ferrobase-auth = { path = "../ferrobase-auth" }
+axum.workspace = true
+# The chunks of a PUT body on their way to `PackageFiles::put`.
+bytes.workspace = true
+# The frames of a request body and the chunks of a GET body (`methods/put_file.rs`, `methods/get.rs`).
+futures-util.workspace = true
+# The base64 of a Basic header.
+data-encoding.workspace = true
+# The random part of the error id of a failed hook (plan ruling 17).
+getrandom.workspace = true
+# The dates of `getlastmodified` (RFC 9110) and `creationdate` (RFC 3339).
+jiff.workspace = true
+# The statements of `_dav_props` (`dead_props.rs`) through `PackageDb`.
+rusqlite.workspace = true
+# The decode of a path segment and the encode of an href.
+percent-encoding.workspace = true
+quick-xml = { workspace = true }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# The password of a Basic header is cleared when it drops.
+zeroize.workspace = true
+
+[dev-dependencies]
+# The hash of the vendored copy (tests/vendored.rs).
+sha2.workspace = true
+# A context of the package on a real database (tests/decl.rs).
+tempfile.workspace = true
+# The `TestClock` of the lock tests (tests/locks.rs; plan ruling 14).
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+# The log line of a start with another context (tests/decl.rs).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+[lints]
+workspace = true

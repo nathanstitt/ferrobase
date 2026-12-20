@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:X="urn:example:x">
+  <D:set><D:prop><C:calendar-description>First</C:calendar-description></D:prop></D:set>
+  <D:remove><D:prop><X:gone/></D:prop></D:remove>
+  <D:set><D:prop><X:note>a <X:b k="v">t &amp; u</X:b><Y:c xmlns:Y="urn:example:y"/></X:note></D:prop></D:set>
+</D:propertyupdate>

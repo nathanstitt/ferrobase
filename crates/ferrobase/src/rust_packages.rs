@@ -75,6 +75,8 @@ pub(crate) fn unavailable_installed(data: &std::path::Path) -> anyhow::Result<Ve
 /// the list, so a build with no package has no `mut` that it does not use.
 fn packages() -> Vec<Arc<dyn RustPackage>> {
     let packages: Vec<Arc<dyn RustPackage>> = Vec::new();
+    #[cfg(feature = "pkg-dav")]
+    let packages = [packages, vec![Arc::new(ferrobase_pkg_dav::Dav::default()) as Arc<dyn RustPackage>]].concat();
     #[cfg(feature = "pkg-fbtest")]
     let packages = [
         packages,
@@ -110,6 +112,7 @@ mod tests {
         assert_eq!(
             list.names().collect::<Vec<_>>(),
             [
+                "dav",
                 "fbtest",
                 "fbputprobe",
                 "fbscopeprobe",

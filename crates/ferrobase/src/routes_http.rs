@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::rust_runtime::{RoutesSource, RustRoutes};
+use crate::rust_runtime::{RoutesSource, RustRoutes, normalize_dot_segments, with_path};
 
 /// The path below which the routes of the packages are: `/api/<package>`.
 const PREFIX: &str = "/api/";
@@ -734,7 +734,27 @@ pub(crate) fn admit_request(
     None
 }
 
+/// `request` with the dot segments of its path below `/api/<package>` removed (Task 1b of dav-2), so that no route of a
+/// package sees a dot segment. A path whose first segment is no package name is kept as it is (it is the 404 JSON).
+///
+/// # Errors
+/// The request, when its path climbs above `/api/<package>` (`/api/crm/../x`): it is the 404 JSON of a package that is
+/// not installed, and it does not reach the package.
+fn without_dot_segments(request: Request) -> Result<Request, Box<Request>> {
+    let Some((package, path)) = package_and_path(request.uri().path()) else { return Ok(request) };
+    if path.is_empty() {
+        return Ok(request);
+    }
+    let Some(normalized) = normalize_dot_segments(path) else { return Err(Box::new(request)) };
+    let full = format!("{PREFIX}{package}{normalized}");
+    with_path(request, &full)
+}
+
 async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let request = match without_dot_segments(request) {
+        Ok(request) => request,
+        Err(request) => return finish_unread_body(&service, Some(request.into_body()), not_found_json()),
+    };
     let rust = (service.rust)();
     let package = package_and_path(request.uri().path()).map(|(package, _)| package.to_owned());
     if let Some(package) = package

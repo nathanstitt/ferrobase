@@ -41,7 +41,8 @@ fn files(root: &Path, dir: &Path, found: &mut Vec<String>) {
 fn hash(root: &Path) -> String {
     let mut found = Vec::new();
     files(root, root, &mut found);
-    found.retain(|path| path != RECORD);
+    // `vendor/quick-xml/` is another copy, with its own record and test (`crates/ferrobase-pkg-dav/tests/vendored.rs`).
+    found.retain(|path| path != RECORD && !path.starts_with("quick-xml/"));
     found.sort();
     let mut list = Sha256::new();
     for path in &found {
@@ -122,7 +123,7 @@ const PATCH: &str = "oxc_react_compiler/LOCAL-CHANGES.patch";
 
 /// The hash ("The hash" of `VENDORED.md`) of `vendor/` as it was copied from the tag, before the local changes: the
 /// value that `VENDORED.md` recorded for the exact copy.
-const UPSTREAM_HASH: &str = "88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295";
+const UPSTREAM_HASH: &str = "3dddf0b848b49d66514d72b23355fa0fa3a84f612cb74eb7d904bd53eed72777";
 
 /// Copies each file of `from` to `to`.
 fn copy(from: &Path, to: &Path) {

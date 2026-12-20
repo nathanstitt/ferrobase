@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:displayname>a &amp; b &lt; c &#65;</D:displayname></D:prop></D:set></D:propertyupdate>

@@ -1,0 +1,53 @@
+{
+    "name": "calendar",
+    "parent": {
+        "collection": "calendar/calendars",
+        "owner": "owner",
+        "members": {
+            "collection": "calendar/members",
+            "parent": "calendar",
+            "user": "user",
+            "color": "color"
+        },
+        "name": "name",
+        "description": "description",
+        "color": "color",
+        "timezone": "timezone",
+        "order": "sort",
+        "deletedAt": "deleted_at"
+    },
+    "objects": {
+        "collection": "calendar/events",
+        "parent": "calendar",
+        "raw": "ics",
+        "mark": "ics_mark",
+        "href": "dav_name",
+        "deletedAt": "deleted_at",
+        "modified": "updated",
+        "index": {
+            "uid": "ical_uid",
+            "component": "kind",
+            "summary": "title",
+            "description": "description",
+            "location": "location",
+            "start": "start",
+            "end": "end",
+            "allDay": "all_day",
+            "tz": "timezone",
+            "rrule": "recurrence",
+            "recurrenceEnd": "recurrence_end",
+            "status": "status",
+            "due": "due",
+            "transp": "busy_status",
+            "organizer": "organizer_email"
+        }
+    },
+    "components": [
+        "VEVENT",
+        "VTODO"
+    ],
+    "aliases": [
+        "/calendar"
+    ],
+    "schedulingDefault": true
+}
