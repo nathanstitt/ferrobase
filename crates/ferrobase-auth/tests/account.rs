@@ -391,3 +391,38 @@ async fn impersonation_sessions_call_only_their_routes() {
 async fn super_whoami(auth: &TestAuth, access: &str) -> u16 {
     whoami(auth, access).await.status
 }
+
+/// Final wave of mail-1b, item R26(a): R12 makes the `_credentials` row of a user who has none from `users`. When the
+/// row of another user holds the user's email or username (server code changed `users` and left the old row), the
+/// change is `address_taken` (409) and writes nothing. The twin: with no such row, the change sets the password.
+#[tokio::test]
+async fn a_password_change_refuses_a_name_that_another_row_holds() {
+    for taken in ["none", "email", "username"] {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let user =
+            auth.make_user_with(ferrobase_auth::test_support::NewTestUser { username: Some("changer".into()), ..Default::default() }).await;
+        let other = auth.make_user("member").await;
+        let signed = auth.sign_in(&user).await;
+        let (id, other_id, email) = (user.id.clone(), other.id.clone(), user.email.clone());
+        auth.database()
+            .system_write(Vec::new(), move |tx| {
+                tx.execute("DELETE FROM _credentials WHERE user = ?1", [&id])?;
+                match taken {
+                    "email" => tx.execute("UPDATE _credentials SET email = ?1 WHERE user = ?2", [&email, &other_id])?,
+                    "username" => tx.execute("UPDATE _credentials SET username = 'changer' WHERE user = ?1", [&other_id])?,
+                    _ => 0,
+                };
+                Ok::<(), ferrobase_data::WriteError>(())
+            })
+            .expect("the rows change");
+        let password = "a new password of the changer";
+        let changed = auth.http().with_bearer(&signed.access_token).post("/api/auth/password/change", &json!({"password": password})).await;
+        if taken == "none" {
+            assert_eq!(changed.status, 204, "the twin: {changed:?}");
+            assert!(auth.stored_password(&user.id).is_some(), "the twin: the password is set");
+        } else {
+            assert_eq!((changed.status, code(&changed).as_str()), (409, "address_taken"), "{taken} taken: {changed:?}");
+            assert_eq!(auth.stored_password(&user.id), None, "{taken} taken: nothing is written");
+        }
+    }
+}

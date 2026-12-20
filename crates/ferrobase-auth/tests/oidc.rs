@@ -846,7 +846,9 @@ async fn microsoft_common_is_refused() {
 
 /// Plan mail-1b, Task 4, fix round 3, item 2: a forced provider remove marks each user who lost the only method with
 /// `lost_method_at`, also a user with no `_credentials` row (a `users` row that server code wrote): the user stays
-/// accepted, so the last owner of the org is still guarded. The twin: an owner with a `_credentials` row.
+/// accepted, so the last owner of the org is still guarded. The twin: an owner with a `_credentials` row. The
+/// `last_owner` refusal is checked first, so a fault of the mark or of the trigger makes that assertion fail on its own
+/// (final wave of mail-1b, item R26(b)).
 #[tokio::test]
 async fn a_forced_remove_keeps_an_owner_without_credentials_accepted() {
     let tinycld = SettingsPatch::default().set("auth.roles", "owner,admin,member").set("auth.firstRole", "owner");
@@ -869,17 +871,64 @@ async fn a_forced_remove_keeps_an_owner_without_credentials_accepted() {
         }
         let forced = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh", "force": true}})).await;
         assert_eq!(forced["ok"], true, "{forced}");
-        let marked: Option<Option<i64>> = {
-            use rusqlite::OptionalExtension as _;
-            let id = owner.id.clone();
-            auth.database()
-                .auth_read(move |conn| {
-                    conn.query_row("SELECT lost_method_at FROM _credentials WHERE user = ?1", [id], |row| row.get(0)).optional()
-                })
-                .expect("the read")
-        };
-        assert!(marked.flatten().is_some(), "with a row {with_row}: the owner is marked");
         let refused = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": owner.id}})).await;
         assert_eq!(refused["error"]["code"], "last_owner", "with a row {with_row}: the owner is still accepted: {refused}");
+        let marked = credentials_of(&auth, &owner.id).map(|row| row.2);
+        assert!(marked.flatten().is_some(), "with a row {with_row}: the owner is marked");
+    }
+}
+
+/// The `email`, `username` and `lost_method_at` of the `_credentials` row of `user`, or `None` with no row.
+fn credentials_of(auth: &TestAuth, user: &str) -> Option<(Option<String>, Option<String>, Option<i64>)> {
+    use rusqlite::OptionalExtension as _;
+    let id = user.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT email, username, lost_method_at FROM _credentials WHERE user = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()
+        })
+        .expect("the read")
+}
+
+/// Final wave of mail-1b, item R26(a): a forced remove makes the `_credentials` row of a user who has none. When the
+/// row of another user holds the user's email or username (server code changed `users` and left the old row), that
+/// field is not copied: the remove does not fail on the unique index, and the user is marked. The twin: with no such
+/// row, both fields are copied.
+#[tokio::test]
+async fn a_forced_remove_leaves_out_a_name_that_another_row_holds() {
+    for taken in ["none", "email", "username"] {
+        let (auth, _provider, bearer) = admin(SettingsPatch::default()).await;
+        let body = json!({"kind": "github", "name": "gh", "clientId": "c", "clientSecret": "s", "enabled": true});
+        assert_eq!(put(&auth, &bearer, "gh", &body).await.status, 200);
+        let user = auth
+            .make_user_with(ferrobase_auth::test_support::NewTestUser {
+                username: Some("linked".into()),
+                password: None,
+                ..Default::default()
+            })
+            .await;
+        let other = auth.make_user("member").await;
+        link(&auth, &[("https://github.com", "1", "gh", &user.id)]);
+        let (id, other_id, email) = (user.id.clone(), other.id.clone(), user.email.clone());
+        auth.database()
+            .system_write(Vec::new(), move |tx| {
+                tx.execute("DELETE FROM _credentials WHERE user = ?1", [&id])?;
+                match taken {
+                    "email" => tx.execute("UPDATE _credentials SET email = ?1 WHERE user = ?2", [&email, &other_id])?,
+                    "username" => tx.execute("UPDATE _credentials SET username = 'linked' WHERE user = ?1", [&other_id])?,
+                    _ => 0,
+                };
+                Ok::<(), ferrobase_data::WriteError>(())
+            })
+            .expect("the rows change");
+        let forced = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh", "force": true}})).await;
+        assert_eq!(forced["ok"], true, "{taken} taken: {forced}");
+        let (email, username, marked) = credentials_of(&auth, &user.id).unwrap_or_default();
+        assert!(marked.is_some(), "{taken} taken: the user is marked");
+        let expected_email = (taken != "email").then(|| user.email.clone());
+        let expected_username = (taken != "username").then(|| "linked".to_string());
+        assert_eq!((email, username), (expected_email, expected_username), "{taken} taken: the copied fields");
     }
 }

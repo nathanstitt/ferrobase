@@ -470,8 +470,25 @@ fn disabled_check(refusal: &Refusal, user: &str) -> impl FnOnce(&Transaction<'_>
     }
 }
 
-/// Sets the password hash of `user` in `tx`; the `_credentials` row is made from `users` when the user has none.
-fn set_password_in(tx: &Transaction<'_>, user: &str, phc: &str, now: i64) -> rusqlite::Result<()> {
+/// Sets the password hash of `user` in `tx`; the `_credentials` row is made from `users` when the user has none. When
+/// the user has no row and the row of another user holds its email or username (server code changed `users` and left
+/// the old row), the write is refused with `address_taken` through `refusal`, before any write (final wave of mail-1b,
+/// item R26(a)): else the unique index gives a storage error.
+fn set_password_in(tx: &Transaction<'_>, refusal: &Refusal, user: &str, phc: &str, now: i64) -> Result<(), WriteError> {
+    let taken: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users u JOIN _credentials c ON c.user <> u.id \
+         AND (c.email = u.email OR c.username = u.username) \
+         WHERE u.id = ?1 AND NOT EXISTS (SELECT 1 FROM _credentials own WHERE own.user = u.id))",
+        [user],
+        |row| row.get(0),
+    )?;
+    if taken {
+        return Err(refusal.refuse(AuthError::new(
+            "address_taken",
+            409,
+            "the email or the username of the user is the sign-in name of another account",
+        )));
+    }
     tx.execute(
         "INSERT INTO _credentials (user, email, username, password, password_at) \
          SELECT id, email, username, ?2, ?3 FROM users WHERE id = ?1 \
@@ -510,7 +527,7 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `reauth_required`, `session_ended`, `weak_password`, `invalid_request`, `busy`, `storage`.
+    /// `reauth_required`, `session_ended`, `weak_password`, `invalid_request`, `address_taken` (409), `busy`, `storage`.
     pub async fn password_change(&self, caller: &Caller, password: &str) -> AuthResult<()> {
         self.password_change_from(caller, password, &Source::default()).await
     }
@@ -543,7 +560,7 @@ impl Auth {
                         if !live {
                             return Err(kept.refuse(session_ended()));
                         }
-                        set_password_in(tx, caller.user.as_str(), &phc, now)?;
+                        set_password_in(tx, &kept, caller.user.as_str(), &phc, now)?;
                         let mut ended = service.ended_in(tx, Which::AllOfExcept(&caller.user, &caller.session), "password_change", now)?;
                         let started: Vec<String> = ended.iter().map(|session| session.id.clone()).collect();
                         for id in started {
@@ -647,7 +664,8 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `busy`, `storage`.
+    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409), `busy`,
+    /// `storage`.
     pub async fn password_reset_confirm(&self, token: &str, password: &str) -> AuthResult<()> {
         self.password_reset_confirm_from(token, password, &Source::default()).await
     }
@@ -679,7 +697,7 @@ impl Auth {
                         if used.user != user || (by_request && email.as_deref() != Some(used.sent_to.as_str())) {
                             return Err(kept.refuse(invalid_token()));
                         }
-                        set_password_in(tx, &user, &phc, now)?;
+                        set_password_in(tx, &kept, &user, &phc, now)?;
                         mail_tokens::revoke_all(tx, &user)?;
                         // As in R5: a phone that a thief registered must not outlive the take-back of the account.
                         tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&user])?;
