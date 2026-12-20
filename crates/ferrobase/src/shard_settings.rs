@@ -19,8 +19,8 @@ use anyhow::{Context as _, anyhow, bail};
 use ferrobase_config::{ConfigFile, EnvSource, EnvValues, KeySpec, Layers, Level, Place, Registry};
 
 use crate::{
-    ServerCodeFlags, ServerCodeSettings, Settings, backup_settings::BackupSettings, file_settings::FileSettings, log_settings::LogSettings,
-    mail_settings::MailSettings, push_settings::PushSettings, serve_settings, tls_settings::TlsSettings,
+    ServerCodeFlags, ServerCodeSettings, Settings, StartRefusal, backup_settings::BackupSettings, file_settings::FileSettings,
+    log_settings::LogSettings, mail_settings::MailSettings, push_settings::PushSettings, serve_settings, tls_settings::TlsSettings,
 };
 
 /// A key of the shard.
@@ -273,6 +273,9 @@ impl Sources {
     }
 }
 
+/// The start of the text of each error of `Layers::check_org_files`: the code, which the refusal carries apart.
+const SHARD_LEVEL_KEY_PREFIX: &str = "shard_level_key: ";
+
 /// The key that an org may give in its files when it narrows the value of the supervisor (the Task 3 ruling).
 const FETCH_ALLOW_CIDR: &str = "fetch.allowCidr";
 
@@ -302,7 +305,11 @@ pub(crate) fn org_start(org: &OrgLayers, data: &Path, app: &Path, prebuilt: Opti
     let mut set = OrgSizes::default().set_entries();
     set.extend(org.set.iter().map(|(key, value)| (key.clone(), value.clone())));
     let sources = org.read(data, app, prebuilt)?;
-    sources.layers(&set, &[]).check_org_files(&registry, &[FETCH_ALLOW_CIDR]).map_err(|error| anyhow!(error.message))?;
+    // Each error of `check_org_files` is a key of the shard in a file of the org; its text starts with the code.
+    sources.layers(&set, &[]).check_org_files(&registry, &[FETCH_ALLOW_CIDR]).map_err(|error| {
+        let message = error.message.strip_prefix(SHARD_LEVEL_KEY_PREFIX).unwrap_or(&error.message).to_string();
+        StartRefusal::new("shard_level_key", message)
+    })?;
     // An org may narrow the ranges of the supervisor: each of its ranges must be inside one of the supervisor's. Its list
     // then replaces the supervisor's, so the supervisor's is taken out of the upper layers.
     let narrowed = narrow_fetch(&sources, &set, &registry)?;
@@ -367,10 +374,11 @@ fn narrow_fetch(sources: &Sources, set: &BTreeMap<String, String>, registry: &Re
         .map(|(ranges, _)| ranges)
         .unwrap_or_default();
     if let Some(wider) = ranges.iter().find(|range| !shard.iter().any(|outer| outer.contains(*range))) {
-        bail!(
-            "shard_level_key: the key {FETCH_ALLOW_CIDR} in {} gives {wider}, which is in no range that the supervisor gives: an org may only narrow the ranges of the shard",
+        let message = format!(
+            "the key {FETCH_ALLOW_CIDR} in {} gives {wider}, which is in no range that the supervisor gives: an org may only narrow the ranges of the shard",
             source.describe(FETCH_ALLOW_CIDR)
         );
+        return Err(StartRefusal::new("shard_level_key", message).into());
     }
     Ok(true)
 }
@@ -390,10 +398,11 @@ fn refuse_private_targets(layers: &Layers, registry: &Registry) -> anyhow::Resul
             _ => false,
         };
         if of_org && is_private_host(&target_host(key, &text)) {
-            bail!(
-                "private_target: the key {key} in {} names a loopback or private host: an org of a shard must not reach the hosts of the shard",
+            let message = format!(
+                "the key {key} in {} names a loopback or private host: an org of a shard must not reach the hosts of the shard",
                 source.describe(key)
             );
+            return Err(StartRefusal::new("private_target", message).into());
         }
     }
     Ok(())

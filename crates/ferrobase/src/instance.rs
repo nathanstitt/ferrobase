@@ -5,7 +5,6 @@
 
 use std::{future::Future, path::Path, sync::Arc};
 
-use anyhow::bail;
 use ferrobase_auth::{Auth, http::HttpState};
 use ferrobase_data::Database;
 use ferrobase_js::{Cron, EngineCounts, Jobs};
@@ -13,9 +12,9 @@ use ferrobase_sync::server::{CLOSE_SERVICE_RESTART, Hub};
 use tracing::Instrument as _;
 
 use crate::{
-    AuthServe, Settings, StartParts, Started, backend, backend::StopError, backup_service, file_settings, files_http, help_values, http,
-    live, log_service, mail_service, operation, push_http, push_service, reload, routes_http, rust_runtime, test_server, tls_http,
-    tls_service,
+    AuthServe, Settings, StartParts, StartRefusal, Started, backend, backend::StopError, backup_service, file_settings, files_http,
+    help_values, http, live, log_service, mail_service, operation, push_http, push_service, reload, routes_http, rust_runtime, test_server,
+    tls_http, tls_service,
 };
 
 /// How an instance meets the world: a standalone `serve` binds its port and TLS; a supervised instance binds nothing.
@@ -190,18 +189,20 @@ impl Instance {
             Embedding::Supervised { .. } => None,
         };
         if port.is_none() && settings.harness.is_some() {
-            bail!("invalid_config: the test server listens on a port; a supervised instance has none");
+            return Err(StartRefusal::new("invalid_config", "the test server listens on a port; a supervised instance has none").into());
         }
         // A shard never builds (plan 9-1, ruling 2b): a build of an org would read the environment of the shard process
         // (its `FERROBASE_PUBLIC_*` values) into the bundle of the org.
         if port.is_none() && prebuilt.is_none() {
-            bail!("prebuilt_required: an org of a shard opens a directory of `ferrobase build`; give its prebuilt directory");
+            let message = "an org of a shard opens a directory of `ferrobase build`; give its prebuilt directory";
+            return Err(StartRefusal::new("prebuilt_required", message).into());
         }
         let prebuilt_native = crate::ota::prebuilt_platforms(&settings.native.prebuilt);
         if let Some(platform) =
             settings.native.platforms.iter().find(|platform| !prebuilt_native.contains(platform)).filter(|_| port.is_none())
         {
-            bail!("prebuilt_required: an org of a shard builds no native bundle; give a prebuilt native directory of {platform}");
+            let message = format!("an org of a shard builds no native bundle; give a prebuilt native directory of {platform}");
+            return Err(StartRefusal::new("prebuilt_required", message).into());
         }
         // An org of a shard reads its own layers, before the lock and before the database opens (plan 9-1, ruling 7).
         let (settings, held) = match &embedding {

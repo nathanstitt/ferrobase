@@ -379,6 +379,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_kept_at_open: usize,
+        /// Each boot of the org of this name panics.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true, value_name = "ORG")]
+        test_panic_boot: Option<String>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -1361,9 +1365,9 @@ impl Command {
         match self {
             Command::Dev { command: Some(_), .. } => "warn",
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
-            // The shard has the subscriber of its log routes, with its own level (`ferrobase_log::LogRoutes`).
-            Command::Shard { .. } => "info",
-            Command::Migrate { .. }
+            // `shard` never reads it: its subscriber is its log routes (`ferrobase_log::LogRoutes`).
+            Command::Shard { .. }
+            | Command::Migrate { .. }
             | Command::Package { .. }
             | Command::Schema { .. }
             | Command::Data { .. }
@@ -1730,16 +1734,16 @@ async fn run(
             test_hold_boot,
             #[cfg(feature = "test-support")]
             test_kept_at_open,
+            #[cfg(feature = "test-support")]
+            test_panic_boot,
         } => {
             let Some(routes) = routes else { bail!("the shard started with no log routes") };
-            let args = ferrobase::shard::ShardArgs {
-                config_socket,
-                http_socket,
-                listen_socket,
-                set,
-                #[cfg(feature = "test-support")]
-                seams: ferrobase::shard::ShardSeams { hold_boots: test_hold_boot, kept_at_open: test_kept_at_open },
-            };
+            #[cfg(feature = "test-support")]
+            let seams =
+                ferrobase::shard::ShardSeams { hold_boots: test_hold_boot, kept_at_open: test_kept_at_open, panic_boot: test_panic_boot };
+            #[cfg(not(feature = "test-support"))]
+            let seams = ferrobase::shard::ShardSeams::default();
+            let args = ferrobase::shard::ShardArgs { config_socket, http_socket, listen_socket, set, seams };
             let code = ferrobase::shard::run(args, routes).await?;
             Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
         }

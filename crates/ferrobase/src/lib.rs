@@ -119,6 +119,26 @@ pub use server_code_settings::{
 use sha2::Digest;
 use static_files::StaticSite;
 
+/// A refusal of a start with a code that a supervisor reads (plan 9-1, Task 5): `data_dir_locked`, `shard_level_key`,
+/// `prebuilt_required`, `private_target`, `invalid_config`. The text is `<code>: <message>`. A shard finds the code by
+/// the type of a cause of the error, never by its text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct StartRefusal {
+    /// The code.
+    pub code: &'static str,
+    /// The text after the code.
+    pub message: String,
+}
+
+impl StartRefusal {
+    /// The refusal `code` with `message`.
+    #[must_use]
+    pub fn new(code: &'static str, message: impl Into<String>) -> StartRefusal {
+        StartRefusal { code, message: message.into() }
+    }
+}
+
 /// How long the database keeps tombstones and write keys (`--tombstone-retention-days`,
 /// `--write-key-retention-days`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -765,11 +785,9 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            bail!(
-                "data_dir_locked: the data directory {} is in use by another ferrobase server (it holds {})",
-                data.display(),
-                path.display()
-            )
+            let message =
+                format!("the data directory {} is in use by another ferrobase server (it holds {})", data.display(), path.display());
+            return Err(StartRefusal::new("data_dir_locked", message).into());
         }
         Err(std::fs::TryLockError::Error(error)) => {
             return Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())));
@@ -1438,10 +1456,15 @@ async fn start(
     // supervisor gave, which it must not.
     if port.is_none() {
         if settings.tls.on() {
-            bail!("invalid_config: the supervisor gives tls.mode on, and an org of a shard starts no TLS service");
+            return Err(StartRefusal::new(
+                "invalid_config",
+                "the supervisor gives tls.mode on, and an org of a shard starts no TLS service",
+            )
+            .into());
         }
         if let Some(bind) = requested_binds.first() {
-            bail!("invalid_config: the supervisor gives listeners.bind {}, and an org of a shard binds no socket", bind.full());
+            let message = format!("the supervisor gives listeners.bind {}, and an org of a shard binds no socket", bind.full());
+            return Err(StartRefusal::new("invalid_config", message).into());
         }
     }
     // No conflict with the HTTP port of a supervised instance: it has none, and 0 is a free port.

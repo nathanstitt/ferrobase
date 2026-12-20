@@ -1,13 +1,16 @@
 //! One org of a shard: its slot in the table of the shard and the open app that it holds (plan 9-1, Task 5).
-use std::sync::{
-    Arc, Mutex, PoisonError,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use ferrobase_js::EngineCounts;
 
 use super::{
-    OrgName,
+    KeptTally, OrgName,
     protocol::{OrgReport, OrgState},
 };
 use crate::{Instance, StopError};
@@ -58,28 +61,33 @@ pub struct OrgCounters {
 /// in flight. The log of the org (its `OrgDispatch`) is a part of the instance, which ends it after its log stops.
 pub struct OrgApp {
     name: OrgName,
+    /// The data directory, canonical.
+    data: PathBuf,
     /// The instance until its close takes it.
     instance: Mutex<Option<Instance>>,
     router: axum::Router,
-    counts: Arc<EngineCounts>,
+    /// The kept runtimes of the org and their part in the total of the shard.
+    tally: Arc<KeptTally>,
     counters: OrgCounters,
     closing: AtomicBool,
     in_flight: AtomicUsize,
     /// The memory that the open counts, in MiB.
     need_mb: u64,
-    /// The task that adds the kept runtimes of the org to the sum of the shard; the close ends it.
+    /// The task that adds the kept runtimes of the org to the total of the shard; the close ends it.
     watcher: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl OrgApp {
-    /// The app of the open `instance` of `name`; `opened_ms` is the clock time of the open.
-    pub(crate) fn new(name: OrgName, instance: Instance, counts: Arc<EngineCounts>, need_mb: u64, opened_ms: u64) -> OrgApp {
+    /// The app of the open `instance` of `name` on the data directory `data` (canonical); `opened_ms` is the clock time of
+    /// the open.
+    pub(super) fn new(name: OrgName, data: PathBuf, instance: Instance, tally: Arc<KeptTally>, need_mb: u64, opened_ms: u64) -> OrgApp {
         let counters = OrgCounters { last_activity_ms: AtomicU64::new(opened_ms), ..OrgCounters::default() };
         OrgApp {
             name,
+            data,
             router: instance.router(),
             instance: Mutex::new(Some(instance)),
-            counts,
+            tally,
             counters,
             closing: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
@@ -92,6 +100,12 @@ impl OrgApp {
     #[must_use]
     pub fn name(&self) -> &OrgName {
         &self.name
+    }
+
+    /// The data directory of the org, canonical.
+    #[must_use]
+    pub fn data(&self) -> &Path {
+        &self.data
     }
 
     /// The full app router of the org.
@@ -108,13 +122,13 @@ impl OrgApp {
     /// The runtimes that the engine of the org kept aside.
     #[must_use]
     pub fn kept(&self) -> usize {
-        self.counts.kept()
+        self.tally.counts.kept()
     }
 
     /// The engine counts of the org.
     #[must_use]
     pub fn engine_counts(&self) -> &Arc<EngineCounts> {
-        &self.counts
+        &self.tally.counts
     }
 
     /// The memory that the open of the org counts, in MiB.
@@ -156,7 +170,7 @@ impl OrgApp {
     }
 
     /// Marks the org closing and closes its instance in order with `close_code` for its sync sockets. A second call does
-    /// nothing.
+    /// nothing. The kept runtimes of the org stay in the total of the shard.
     ///
     /// # Errors
     ///
@@ -167,9 +181,12 @@ impl OrgApp {
             watcher.abort();
         }
         let instance = self.instance.lock().unwrap_or_else(PoisonError::into_inner).take();
-        match instance {
+        let closed = match instance {
             Some(instance) => instance.close(close_code).await,
             None => Ok(()),
-        }
+        };
+        // A runtime that the close kept counts too: the watcher ended before the close.
+        self.tally.flush();
+        closed
     }
 }

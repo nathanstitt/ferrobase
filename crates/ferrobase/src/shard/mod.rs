@@ -16,9 +16,12 @@ pub mod protocol;
 mod slot;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Context as _, bail};
@@ -31,7 +34,7 @@ use futures_util::{
 pub use slot::{OrgApp, OrgCounters, OrgSlot};
 
 use crate::{
-    AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings,
+    AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings, StartRefusal,
     shard_settings::{OrgLayers, OrgSizes, ShardSettings},
 };
 use protocol::{Ceilings, OrgReport, ShardReport};
@@ -83,7 +86,7 @@ impl std::fmt::Display for OrgName {
 
 /// The open of one org (ruling 7): its name, its app, its data directory, its build, and the settings and the env file of
 /// the supervisor.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenRequest {
     /// The name of the org.
     pub org: OrgName,
@@ -129,6 +132,20 @@ impl OpenRequest {
         }
         Ok(OpenRequest { org, app_dir: body.app_dir, data: body.data, prebuilt: body.prebuilt, set: body.set, env_file: body.env_file })
     }
+
+    /// The name (in the body of the open) of the first field where `other` differs from this request, if any.
+    fn first_difference(&self, other: &OpenRequest) -> Option<&'static str> {
+        [
+            ("appDir", self.app_dir == other.app_dir),
+            ("data", self.data == other.data),
+            ("prebuilt", self.prebuilt == other.prebuilt),
+            ("set", self.set == other.set),
+            ("envFile", self.env_file == other.env_file),
+        ]
+        .into_iter()
+        .find(|(_, same)| !same)
+        .map(|(name, _)| name)
+    }
 }
 
 /// The code of a refusal of a shard.
@@ -138,7 +155,7 @@ pub enum ShardCode {
     InvalidOrg,
     /// The body of a request is not valid.
     InvalidRequest,
-    /// The org is open already.
+    /// The org is open already, or its boot runs for another request.
     AlreadyOpen,
     /// Another org of this shard, or another process, holds the data directory (ruling 10).
     DataDirLocked,
@@ -158,23 +175,14 @@ pub enum ShardCode {
     PrivateTarget,
     /// The supervisor gave a value that an org of a shard cannot use.
     InvalidConfig,
-    /// The boot of the org failed for another cause, or panicked (ruling 9).
+    /// The boot of the org failed for another cause or panicked, or the org or its data directory is quarantined after
+    /// a panic (ruling 9 and the Task 5 ruling I3).
     OpenFailed,
     /// The stop of an org did not end in order (ruling 10).
     StopFailed,
 }
 
 impl ShardCode {
-    /// The codes that an error of `Instance::open` can start with, and their values here.
-    const OF_OPEN: [(&'static str, ShardCode); 6] = [
-        ("data_dir_locked", ShardCode::DataDirLocked),
-        ("shard_level_key", ShardCode::ShardLevelKey),
-        ("listener_in_shard", ShardCode::ListenerInShard),
-        ("prebuilt_required", ShardCode::PrebuiltRequired),
-        ("private_target", ShardCode::PrivateTarget),
-        ("invalid_config", ShardCode::InvalidConfig),
-    ];
-
     /// The code as text.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -193,6 +201,19 @@ impl ShardCode {
             ShardCode::InvalidConfig => "invalid_config",
             ShardCode::OpenFailed => "open_failed",
             ShardCode::StopFailed => "stop_failed",
+        }
+    }
+
+    /// The code of a [`StartRefusal`] of `Instance::open`; `open_failed` for a code that a shard does not pass on.
+    fn of_refusal(code: &str) -> ShardCode {
+        match code {
+            "data_dir_locked" => ShardCode::DataDirLocked,
+            "shard_level_key" => ShardCode::ShardLevelKey,
+            "listener_in_shard" => ShardCode::ListenerInShard,
+            "prebuilt_required" => ShardCode::PrebuiltRequired,
+            "private_target" => ShardCode::PrivateTarget,
+            "invalid_config" => ShardCode::InvalidConfig,
+            _ => ShardCode::OpenFailed,
         }
     }
 
@@ -236,15 +257,13 @@ impl ShardError {
         ShardError::new(ShardCode::InvalidRequest, message)
     }
 
-    /// The refusal of an error of `Instance::open`: the code that a cause of the error starts with, else `open_failed`.
+    /// The refusal of an error of `Instance::open`: the code of the first [`StartRefusal`] in its causes, else
+    /// `open_failed`. The text of a cause never gives the code: a text of the app can start with any word.
     fn of_open(error: &anyhow::Error) -> ShardError {
         let code = error
             .chain()
-            .find_map(|cause| {
-                let text = cause.to_string();
-                ShardCode::OF_OPEN.iter().find(|(prefix, _)| text.starts_with(prefix)).map(|(_, code)| *code)
-            })
-            .unwrap_or(ShardCode::OpenFailed);
+            .find_map(|cause| cause.downcast_ref::<StartRefusal>())
+            .map_or(ShardCode::OpenFailed, |refusal| ShardCode::of_refusal(refusal.code));
         ShardError::new(code, format!("{error:#}"))
     }
 }
@@ -262,9 +281,13 @@ type Boot = Shared<BoxFuture<'static, Result<(), ShardError>>>;
 
 /// An org whose boot runs.
 struct Opening {
+    /// The request of the boot: only an equal request joins it.
+    request: OpenRequest,
     boot: Boot,
     /// The memory that the open counts, in MiB.
     need_mb: u64,
+    /// The data directory, canonical.
+    data: PathBuf,
 }
 
 /// The table of the orgs of a shard.
@@ -272,18 +295,59 @@ struct Opening {
 struct Table {
     slots: HashMap<OrgName, OrgSlot>,
     opening: HashMap<OrgName, Opening>,
+    /// The orgs whose boot panicked, and their data directories (canonical): a half-started instance can still have a
+    /// live writer, so neither opens again in this process (the Task 5 ruling I3).
+    quarantined_orgs: HashSet<OrgName>,
+    quarantined_data: HashSet<PathBuf>,
     /// True after the stop started: each open is refused with `stopping`.
     stopping: bool,
 }
 
-/// The seams of the tests of a shard (feature `test-support`).
-#[cfg(feature = "test-support")]
+impl Table {
+    /// The org of this table whose data directory (canonical) is `data`, holds it or is inside it.
+    fn data_holder(&self, data: &Path) -> Option<OrgName> {
+        let open = self.slots.iter().map(|(org, slot)| (org, slot.app().data()));
+        let opening = self.opening.iter().map(|(org, opening)| (org, opening.data.as_path()));
+        open.chain(opening).find(|(_, other)| nested(data, other)).map(|(org, _)| org.clone())
+    }
+}
+
+/// True when `a` is `b`, is inside `b`, or holds `b` (by components).
+fn nested(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The seams of the tests of a shard. A build without the feature `test-support` has no field.
 #[derive(Debug, Clone, Default)]
 pub struct ShardSeams {
     /// Each boot logs `org_boot_held` and waits for [`Shard::release_boot_for_tests`].
+    #[cfg(feature = "test-support")]
     pub hold_boots: bool,
     /// After each open, the engine of the org counts this many kept runtimes.
+    #[cfg(feature = "test-support")]
     pub kept_at_open: usize,
+    /// Each boot of the org of this name panics after its line `org_boot`.
+    #[cfg(feature = "test-support")]
+    pub panic_boot: Option<String>,
+}
+
+/// The kept runtimes of one org that the total of the shard has counted. The total only grows: a kept runtime is never
+/// freed, also when its org closes or its boot fails (the Task 5 ruling I2).
+struct KeptTally {
+    counts: Arc<EngineCounts>,
+    /// The count of `counts` that the total holds.
+    seen: AtomicUsize,
+    /// The total of the shard.
+    total: Arc<AtomicUsize>,
+}
+
+impl KeptTally {
+    /// Adds the kept runtimes of the org since the last call to the total of the shard.
+    fn flush(&self) {
+        let now = self.counts.kept();
+        let before = self.seen.fetch_max(now, Ordering::SeqCst);
+        self.total.fetch_add(now.saturating_sub(before), Ordering::SeqCst);
+    }
 }
 
 /// The parts of a shard that its boots and its watchers share.
@@ -291,12 +355,14 @@ struct Inner {
     table: Mutex<Table>,
     settings: ShardSettings,
     log_routes: ferrobase_log::LogRoutes,
-    /// True when the kept runtimes of all orgs passed `shard.maxKeptRuntimes`.
+    /// The kept runtimes of all orgs that this shard ever had (ruling 12).
+    kept_total: Arc<AtomicUsize>,
+    /// True when `kept_total` passed `shard.maxKeptRuntimes`.
     kept_over: tokio::sync::watch::Sender<bool>,
     #[cfg(feature = "test-support")]
     seams: ShardSeams,
     #[cfg(feature = "test-support")]
-    held_boots: Arc<tokio::sync::Semaphore>,
+    held_boots: tokio::sync::Semaphore,
 }
 
 /// The table of the orgs of a shard, its ceilings and its log. Its org table, counters and ceilings are fields of this
@@ -310,29 +376,28 @@ impl Shard {
     /// `log_routes`, whose dispatch is the global subscriber of the process.
     #[must_use]
     pub fn new(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes) -> Shard {
+        Shard::with_seams(settings, log_routes, ShardSeams::default())
+    }
+
+    /// A shard as [`Shard::new`], with the seams of the tests.
+    #[must_use]
+    pub fn with_seams(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes, seams: ShardSeams) -> Shard {
+        // A build without the feature `test-support` has seams with no field.
+        #[cfg(not(feature = "test-support"))]
+        let ShardSeams {} = seams;
         Shard {
             inner: Arc::new(Inner {
                 table: Mutex::new(Table::default()),
                 settings,
                 log_routes,
+                kept_total: Arc::new(AtomicUsize::new(0)),
                 kept_over: tokio::sync::watch::Sender::new(false),
                 #[cfg(feature = "test-support")]
-                seams: ShardSeams::default(),
+                seams,
                 #[cfg(feature = "test-support")]
-                held_boots: Arc::new(tokio::sync::Semaphore::new(0)),
+                held_boots: tokio::sync::Semaphore::new(0),
             }),
         }
-    }
-
-    /// A shard as [`Shard::new`], with the seams of the tests.
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn with_seams(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes, seams: ShardSeams) -> Shard {
-        let mut shard = Shard::new(settings, log_routes);
-        if let Some(inner) = Arc::get_mut(&mut shard.inner) {
-            inner.seams = seams;
-        }
-        shard
     }
 
     /// Lets one held boot go on ([`ShardSeams::hold_boots`]).
@@ -348,29 +413,74 @@ impl Shard {
     }
 
     /// Opens the org of `request`: the checks of the table, then one boot of an `Instance` with `Supervised`, with the
-    /// `set` of the request and the sizes of the shard. A second open of an org whose boot runs awaits the same boot
-    /// (ruling 9). The boot runs to its end when the caller goes away.
+    /// `set` of the request and the sizes of the shard. A second open of an org whose boot runs awaits the same boot when
+    /// its request is equal (ruling 9). The boot runs to its end when the caller goes away.
     ///
     /// # Errors
     ///
-    /// `stopping`, `already_open`, `shard_full` (`shard.maxOrgs`), `memory_full` (`shard.memoryMb`); a refusal of the
-    /// open (`data_dir_locked`, `shard_level_key`, `prebuilt_required`, …); `open_failed` for another failure or a
-    /// panic of the boot.
+    /// `invalid_request` for a data directory that cannot be resolved, or that is the app directory or the build;
+    /// `stopping`; `open_failed` for an org or a data directory that a panic quarantined; `already_open` for an open org
+    /// or a boot of another request; `data_dir_locked` for a data directory that holds, or is inside, the one of another
+    /// org; `shard_full` (`shard.maxOrgs`), `memory_full` (`shard.memoryMb`); a refusal of the open (`data_dir_locked`,
+    /// `shard_level_key`, `prebuilt_required`, …); `open_failed` for another failure or a panic of the boot.
     pub async fn open(&self, request: OpenRequest) -> Result<(), ShardError> {
         let org = request.org.clone();
+        let opened = self.open_checked(request).await;
+        if let Err(error) = &opened {
+            tracing::info!(event = "open_refused", %org, code = error.code.as_str(), "an open of the org is refused");
+        }
+        opened
+    }
+
+    /// The open of [`Shard::open`], with no line for its refusal.
+    async fn open_checked(&self, request: OpenRequest) -> Result<(), ShardError> {
+        let org = request.org.clone();
+        let data = canonical(&request.data)?;
+        for (name, path) in [("appDir", &request.app_dir), ("prebuilt", &request.prebuilt)] {
+            if canonical(path).is_ok_and(|path| nested(&data, &path)) {
+                return Err(ShardError::invalid_request(format!(
+                    "the data directory {} is the {name} {} of the open, holds it or is inside it",
+                    request.data.display(),
+                    path.display()
+                )));
+            }
+        }
         let need = need_mb(&self.inner.settings.org);
         let boot = {
             let mut table = self.inner.table.lock().unwrap_or_else(PoisonError::into_inner);
             if table.stopping {
                 return Err(ShardError::new(ShardCode::Stopping, "the shard stops: it opens no org"));
             }
+            if table.quarantined_orgs.contains(&org) || table.quarantined_data.iter().any(|other| nested(&data, other)) {
+                return Err(ShardError::new(
+                    ShardCode::OpenFailed,
+                    format!(
+                        "the org {org} or its data directory is quarantined: an earlier boot panicked in this shard; open it in another shard"
+                    ),
+                ));
+            }
             if table.slots.contains_key(&org) {
                 return Err(ShardError::new(ShardCode::AlreadyOpen, format!("the org {org} is open already")));
             }
             if let Some(opening) = table.opening.get(&org) {
+                if let Some(field) = opening.request.first_difference(&request) {
+                    return Err(ShardError::new(
+                        ShardCode::AlreadyOpen,
+                        format!("the boot of the org {org} runs for another request: its {field} differs"),
+                    ));
+                }
                 tracing::info!(event = "open_joined", %org, "an open of the org waits for the boot that runs");
                 opening.boot.clone()
             } else {
+                if let Some(holder) = table.data_holder(&data) {
+                    return Err(ShardError::new(
+                        ShardCode::DataDirLocked,
+                        format!(
+                            "the data directory {} is, holds or is inside the data directory of the org {holder}",
+                            request.data.display()
+                        ),
+                    ));
+                }
                 let settings = &self.inner.settings;
                 let count = table.slots.len() + table.opening.len();
                 if count >= settings.max_orgs {
@@ -389,8 +499,8 @@ impl Shard {
                         ),
                     ));
                 }
-                let boot = Inner::start_boot(&self.inner, request, need);
-                table.opening.insert(org, Opening { boot: boot.clone(), need_mb: need });
+                let boot = Inner::start_boot(&self.inner, request.clone(), need, data.clone());
+                table.opening.insert(org, Opening { request, boot: boot.clone(), need_mb: need, data });
                 boot
             }
         };
@@ -406,7 +516,8 @@ impl Shard {
         orgs
     }
 
-    /// The totals of the orgs and the ceilings of the shard.
+    /// The totals of the orgs and the ceilings of the shard. `keptRuntimes` is the total of the shard, with the orgs that
+    /// left.
     #[must_use]
     pub fn stats(&self) -> ShardReport {
         let orgs = self.orgs();
@@ -419,7 +530,7 @@ impl Shard {
             request_nanos: orgs.iter().map(|org| org.request_nanos).sum(),
             sockets: orgs.iter().map(|org| org.sockets).sum(),
             listener_conns: orgs.iter().map(|org| org.listener_conns).sum(),
-            kept_runtimes: orgs.iter().map(|org| org.kept_runtimes).sum(),
+            kept_runtimes: self.inner.kept_total.load(Ordering::SeqCst),
             memory_mb: used_mb(&table),
             stopping: table.stopping,
             ceilings: Ceilings {
@@ -428,6 +539,12 @@ impl Shard {
                 memory_mb: settings.memory_mb,
             },
         }
+    }
+
+    /// True when the kept runtimes of all orgs passed `shard.maxKeptRuntimes` (ruling 12).
+    #[must_use]
+    pub fn kept_is_over(&self) -> bool {
+        *self.inner.kept_over.borrow()
     }
 
     /// Resolves when the kept runtimes of all orgs passed `shard.maxKeptRuntimes` (ruling 12): the shard must then stop
@@ -478,6 +595,7 @@ impl Shard {
                 }
             }
         }
+        self.inner.check_kept();
         self.inner.table.lock().unwrap_or_else(PoisonError::into_inner).slots.clear();
         if failed.is_empty() { Ok(()) } else { Err(ShardError::new(ShardCode::StopFailed, failed.join("; "))) }
     }
@@ -486,18 +604,18 @@ impl Shard {
 impl Inner {
     /// Starts the boot of the org of `request` on a task of its own, and gives the future that each open of the org
     /// awaits. The task runs to its end also when no open waits for it any more; a panic of the task fails its opens
-    /// with `open_failed` and nothing else (ruling 9).
-    fn start_boot(inner: &Arc<Inner>, request: OpenRequest, need: u64) -> Boot {
+    /// with `open_failed` and quarantines the org and its data directory `data` (ruling 9, the Task 5 ruling I3).
+    fn start_boot(inner: &Arc<Inner>, request: OpenRequest, need: u64, data: PathBuf) -> Boot {
         let org = request.org.clone();
         // A detached task: the boot is of the org, not of the request that started it. The open enters the `org` span
         // of the org itself.
-        let task = ferrobase_log::spawn_detached(Inner::boot(Arc::clone(inner), request, need));
+        let task = ferrobase_log::spawn_detached(Inner::boot(Arc::clone(inner), request, need, data));
         async move {
             match task.await {
                 Ok(result) => result,
                 Err(error) => {
                     let what = if error.is_panic() { "panicked" } else { "was cancelled" };
-                    tracing::error!(event = "org_boot_failed", %org, "the boot of the org {what}");
+                    tracing::error!(event = "org_boot_failed", %org, "the boot of the org {what}; the org and its data directory are quarantined");
                     Err(ShardError::new(ShardCode::OpenFailed, format!("the boot of the org {org} {what}")))
                 }
             }
@@ -506,12 +624,16 @@ impl Inner {
         .shared()
     }
 
-    /// The boot of one org: the open of its instance, then its slot in the table and the watch of its kept runtimes. Its
+    /// The boot of one org: the watch of its kept runtimes, the open of its instance, then its slot in the table. Its
     /// entry in `opening` goes at its end, also at a refusal and at a panic.
-    async fn boot(inner: Arc<Inner>, request: OpenRequest, need: u64) -> Result<(), ShardError> {
+    async fn boot(inner: Arc<Inner>, request: OpenRequest, need: u64, data: PathBuf) -> Result<(), ShardError> {
         let org = request.org.clone();
-        let mut leave = LeaveOpening { inner: &inner, org: Some(org.clone()) };
+        let mut leave = LeaveOpening { inner: &inner, org: Some(org.clone()), data: data.clone() };
         tracing::info!(event = "org_boot", %org, "the boot of an org starts");
+        #[cfg(feature = "test-support")]
+        if inner.seams.panic_boot.as_deref() == Some(org.as_str()) {
+            panic!("the boot of the org {org} panics (--test-panic-boot)");
+        }
         #[cfg(feature = "test-support")]
         if inner.seams.hold_boots {
             tracing::info!(event = "org_boot_held", %org, "the boot of the org waits for a line on stdin (--test-hold-boot)");
@@ -520,15 +642,23 @@ impl Inner {
             }
         }
         let counts = EngineCounts::new();
+        // From the start of the boot: a runtime that a failed boot kept counts too.
+        let tally = Arc::new(KeptTally { counts: Arc::clone(&counts), seen: AtomicUsize::new(0), total: Arc::clone(&inner.kept_total) });
+        // A worker of the shard: detached, so that its lines are of the shard, not of the org.
+        let watcher = ferrobase_log::spawn_detached(Inner::watch_kept(Arc::clone(&inner), Arc::clone(&tally)));
         let Opened { instance, .. } = match inner.open_instance(&request, Arc::clone(&counts)).await {
             Ok(opened) => opened,
             Err(error) => {
+                watcher.abort();
+                tally.flush();
+                inner.check_kept();
                 let refusal = ShardError::of_open(&error);
                 tracing::warn!(event = "org_open_refused", %org, code = refusal.code.as_str(), "the open of the org failed: {error:#}");
                 return Err(refusal);
             }
         };
-        let app = Arc::new(OrgApp::new(org.clone(), instance, counts, need, now_ms()));
+        let app = Arc::new(OrgApp::new(org.clone(), data, instance, Arc::clone(&tally), need, now_ms()));
+        app.set_watcher(watcher.abort_handle());
         {
             let mut table = inner.table.lock().unwrap_or_else(PoisonError::into_inner);
             table.opening.remove(&org);
@@ -540,9 +670,9 @@ impl Inner {
         for _ in 0..inner.seams.kept_at_open {
             app.engine_counts().note_kept_for_tests();
         }
-        // A worker of the shard: detached, so that its lines are of the shard, not of the org.
-        let watcher = ferrobase_log::spawn_detached(Inner::watch_kept(Arc::clone(&inner), Arc::clone(app.engine_counts())));
-        app.set_watcher(watcher.abort_handle());
+        // The ceiling is judged before the answer of the open.
+        tally.flush();
+        inner.check_kept();
         Ok(())
     }
 
@@ -563,22 +693,21 @@ impl Inner {
         Instance::open(spec).await
     }
 
-    /// Adds the kept runtimes of the org of `counts` to the sum of the shard at each change, until the close of the org
-    /// ends the task.
-    async fn watch_kept(inner: Arc<Inner>, counts: Arc<EngineCounts>) {
+    /// Adds each kept runtime of the org of `tally` to the total of the shard as it comes, until the close of the org
+    /// (or the failure of its boot) ends the task.
+    async fn watch_kept(inner: Arc<Inner>, tally: Arc<KeptTally>) {
         loop {
-            let seen = counts.kept();
+            let seen = tally.seen.load(Ordering::SeqCst);
+            Arc::clone(&tally.counts).kept_above(seen).await;
+            tally.flush();
             inner.check_kept();
-            Arc::clone(&counts).kept_above(seen).await;
         }
     }
 
-    /// Marks the shard over its bound when the kept runtimes of all orgs pass `shard.maxKeptRuntimes` (ruling 12).
+    /// Marks the shard over its bound when the kept runtimes of all orgs (also the orgs that left) pass
+    /// `shard.maxKeptRuntimes` (ruling 12).
     fn check_kept(&self) {
-        let kept: usize = {
-            let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-            table.slots.values().map(|slot| slot.app().kept()).sum()
-        };
+        let kept = self.kept_total.load(Ordering::SeqCst);
         let bound = self.settings.max_kept_runtimes;
         if kept > bound && !self.kept_over.send_replace(true) {
             tracing::error!(
@@ -592,18 +721,41 @@ impl Inner {
 }
 
 /// Takes the entry of an org out of `opening` at its drop, unless the boot gave the org its slot (`org` is then
-/// `None`): a boot that fails or panics leaves no entry, so that a later open boots again.
+/// `None`): a boot that fails leaves no entry, so that a later open boots again. At a panic, the org and its data
+/// directory are quarantined under the same lock, so that no open starts between the two.
 struct LeaveOpening<'a> {
     inner: &'a Inner,
     org: Option<OrgName>,
+    /// The data directory, canonical.
+    data: PathBuf,
 }
 
 impl Drop for LeaveOpening<'_> {
     fn drop(&mut self) {
         if let Some(org) = self.org.take() {
-            self.inner.table.lock().unwrap_or_else(PoisonError::into_inner).opening.remove(&org);
+            let mut table = self.inner.table.lock().unwrap_or_else(PoisonError::into_inner);
+            table.opening.remove(&org);
+            if std::thread::panicking() {
+                table.quarantined_data.insert(std::mem::take(&mut self.data));
+                table.quarantined_orgs.insert(org);
+            }
         }
     }
+}
+
+/// The path `path` with each link resolved: the path itself when it exists, else its parent resolved and its last
+/// part (a data directory that the open makes).
+///
+/// # Errors
+///
+/// `invalid_request` when neither the path nor its parent can be resolved.
+fn canonical(path: &Path) -> Result<PathBuf, ShardError> {
+    if let Ok(found) = std::fs::canonicalize(path) {
+        return Ok(found);
+    }
+    let resolved =
+        path.parent().zip(path.file_name()).and_then(|(parent, name)| std::fs::canonicalize(parent).ok().map(|parent| parent.join(name)));
+    resolved.ok_or_else(|| ShardError::invalid_request(format!("the path {} cannot be resolved", path.display())))
 }
 
 /// The memory that the orgs of `table` count, open and opening, in MiB.
@@ -613,13 +765,21 @@ fn used_mb(table: &Table) -> u64 {
     open.chain(opening).fold(0, u64::saturating_add)
 }
 
-/// The memory that an org of the sizes `sizes` counts, in MiB (the need of `memory::pool_need_bytes`): one runtime of
-/// each write runtime and one call place of each shared thread. It counts limits, not use (ruling 12).
+/// The memory that an org of the sizes `sizes` counts, in MiB: the need of its pool (`memory::pool_need_bytes`), one
+/// runtime of each write runtime and one call place of each shared thread. It counts limits, not use (ruling 12).
 fn need_mb(sizes: &OrgSizes) -> u64 {
-    let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
-    let runtimes = wide(sizes.write_runtimes).saturating_mul(wide(sizes.runtime_memory_mb));
-    let calls = wide(sizes.shared_threads).saturating_mul(wide(sizes.shared_call_memory_mb));
-    runtimes.saturating_add(calls)
+    const MIB: usize = 1024 * 1024;
+    let pool = ferrobase_js::PoolSettings {
+        write_runtimes: sizes.write_runtimes,
+        shared_threads: sizes.shared_threads,
+        runtime: ferrobase_js::RuntimeSettings {
+            memory_bytes: sizes.runtime_memory_mb.saturating_mul(MIB),
+            ..ferrobase_js::RuntimeSettings::default()
+        },
+        shared_call_memory_bytes: sizes.shared_call_memory_mb.saturating_mul(MIB),
+        ..ferrobase_js::PoolSettings::default()
+    };
+    crate::memory::pool_need_bytes(&pool).div_ceil(1024 * 1024)
 }
 
 /// The clock time now, in ms since the Unix epoch.
@@ -640,41 +800,43 @@ pub struct ShardArgs {
     /// Each `--set shard.<key>=<value>`.
     pub set: Vec<(String, String)>,
     /// The seams of the tests.
-    #[cfg(feature = "test-support")]
     pub seams: ShardSeams,
 }
 
 /// The command `ferrobase shard`: the settings of the shard, the check of the directory of each socket (ruling 5), the
 /// bind of the three sockets, the ready line on stdout (ruling 6), then the service until SIGTERM or SIGINT, or until the
 /// kept runtimes pass their bound. `log_routes` is the global subscriber of the process. Gives the exit code: 0 after a
-/// stop in order; 70 after a stop that failed, or after the kept runtimes passed their bound.
+/// stop in order; 70 after a stop that failed, or when the kept runtimes passed their bound.
 ///
 /// # Errors
 ///
 /// A value of `--set` that is not a key `shard.*` or not valid; a socket path that is not absolute, that names the path
-/// of another socket, or that is not a socket file; a socket directory that does not exist, is not a directory, belongs
-/// to another user or has a mode other than 0700; a socket that cannot be bound; a ready line that cannot be written.
+/// of another socket, or that names a file that is not a socket; `socket_in_use` for a socket that answers; a socket
+/// directory that does not exist, is a link or not a directory, belongs to another user, has a mode other than 0700, or
+/// changes during the bind; a socket that cannot be bound; a ready line that cannot be written. The sockets that were
+/// bound are removed.
 pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyhow::Result<u8> {
     let settings = shard_settings_of(&args.set)?;
     let paths = [args.config_socket.clone(), args.http_socket.clone(), args.listen_socket.clone()];
     let euid = nix::unistd::geteuid().as_raw();
+    let mut dirs = Vec::new();
     for (index, path) in paths.iter().enumerate() {
-        check_socket_path(path, euid)?;
         if paths[..index].contains(path) {
             bail!("the socket path {} is given for two sockets", path.display());
         }
+        dirs.push(check_socket_dir(path, euid)?);
     }
     // Before the ready line: a SIGTERM after it always reaches the stop.
     let stop = crate::stop_signal().context("the shard cannot catch SIGTERM and SIGINT")?;
-    let config_listener = bind_socket(&args.config_socket)?;
-    let http_listener = bind_socket(&args.http_socket)?;
-    let listen_listener = bind_socket(&args.listen_socket)?;
+    let mut bound = BoundSockets(Vec::new());
+    let config_listener = bind_socket(&args.config_socket, &dirs[0], &mut bound)?;
+    let http_listener = bind_socket(&args.http_socket, &dirs[1], &mut bound)?;
+    let listen_listener = bind_socket(&args.listen_socket, &dirs[2], &mut bound)?;
     #[cfg(feature = "test-support")]
-    let shard = Arc::new(Shard::with_seams(settings, log_routes, args.seams.clone()));
-    #[cfg(not(feature = "test-support"))]
-    let shard = Arc::new(Shard::new(settings, log_routes));
+    let hold_boots = args.seams.hold_boots;
+    let shard = Arc::new(Shard::with_seams(settings, log_routes, args.seams));
     #[cfg(feature = "test-support")]
-    if args.seams.hold_boots {
+    if hold_boots {
         let released = Arc::downgrade(&shard);
         ferrobase_log::spawn_detached(async move {
             let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(tokio::io::stdin()));
@@ -696,34 +858,35 @@ pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyho
         http_socket: args.http_socket.clone(),
         listen_socket: args.listen_socket.clone(),
     };
-    {
+    let printed = serde_json::to_string(&ready).map_err(anyhow::Error::new).and_then(|line| {
         use std::io::Write as _;
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", serde_json::to_string(&ready)?)?;
+        writeln!(stdout, "{line}")?;
         stdout.flush()?;
+        Ok(())
+    });
+    if let Err(error) = printed {
+        for task in [config.abort_handle(), http.abort_handle(), listen.abort_handle()] {
+            task.abort();
+        }
+        return Err(error.context("the ready line cannot be written"));
     }
     tracing::info!(event = "shard_ready", "the shard is ready");
-    let kept_over = tokio::select! {
-        signal = stop => {
-            tracing::info!(event = "shard_stop", %signal, "the shard stops");
-            false
-        }
-        () = shard.kept_past_bound() => true,
-    };
-    // The shard stops accepting on its three sockets, and their files go.
+    tokio::select! {
+        signal = stop => tracing::info!(event = "shard_stop", %signal, "the shard stops"),
+        () = shard.kept_past_bound() => {}
+    }
+    // The shard stops accepting on its three sockets, and their files go. A connection of the config socket that is
+    // open already is not cut (axum serves each connection on its own task): an open on it gets `stopping`.
     for task in [config.abort_handle(), http.abort_handle(), listen.abort_handle()] {
         task.abort();
     }
-    for path in &paths {
-        if let Err(error) = std::fs::remove_file(path) {
-            tracing::warn!(path = %path.display(), %error, "the socket file cannot be removed");
-        }
-    }
+    drop(bound);
     let stopped = shard.stop().await;
     if let Err(error) = &stopped {
         tracing::error!(event = "shard_stop_failed", %error, "the stop of the shard did not end in order");
     }
-    Ok(if kept_over || stopped.is_err() { EXIT_STOP_FAILED } else { 0 })
+    Ok(if shard.kept_is_over() || stopped.is_err() { EXIT_STOP_FAILED } else { 0 })
 }
 
 /// The settings of the shard from its `--set` values: each key must be a key `shard.*`. The settings of an org come in
@@ -737,19 +900,32 @@ fn shard_settings_of(set: &[(String, String)]) -> anyhow::Result<ShardSettings> 
     ShardSettings::resolve(&layers, &registry)
 }
 
-/// Checks a socket path (ruling 5): it is absolute, and its directory exists, is a directory (not a link), belongs to
-/// the user `euid` and has the mode 0700, so that no other user can reach the socket.
+/// The directory of a socket as the check found it: its path, its device and its inode.
+struct SocketDir {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Checks a socket path (ruling 5): it is absolute, and its directory exists, is a directory and not a link (it is opened
+/// with `O_DIRECTORY | O_NOFOLLOW` and read with `fstat`), belongs to the user `euid` and has the mode 0700, so that no
+/// other user can reach the socket.
 ///
 /// # Errors
 ///
 /// Each check that fails, with the path.
-fn check_socket_path(path: &Path, euid: u32) -> anyhow::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
+fn check_socket_dir(path: &Path, euid: u32) -> anyhow::Result<SocketDir> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     if !path.is_absolute() {
         bail!("the socket path {} is not absolute", path.display());
     }
     let Some(dir) = path.parent() else { bail!("the socket path {} has no directory", path.display()) };
-    let meta = std::fs::symlink_metadata(dir).with_context(|| format!("the socket directory {} cannot be read", dir.display()))?;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(dir)
+        .with_context(|| format!("the socket directory {} cannot be read as a directory that is not a link", dir.display()))?;
+    let meta = opened.metadata().with_context(|| format!("the socket directory {} cannot be read", dir.display()))?;
     if !meta.is_dir() {
         bail!("the socket directory {} is not a directory", dir.display());
     }
@@ -760,19 +936,37 @@ fn check_socket_path(path: &Path, euid: u32) -> anyhow::Result<()> {
     if mode != 0o700 {
         bail!("the socket directory {} has the mode {mode:04o}; it must have the mode 0700", dir.display());
     }
-    Ok(())
+    Ok(SocketDir { path: dir.to_path_buf(), dev: meta.dev(), ino: meta.ino() })
 }
 
-/// Binds a Unix socket at `path` with the mode 0600. A socket file of an earlier process at the path is removed: the
-/// directory is private to this user.
+/// The socket files that a start bound: each goes at the drop (the stop, or a start that fails after a bind).
+struct BoundSockets(Vec<PathBuf>);
+
+impl Drop for BoundSockets {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if let Err(error) = std::fs::remove_file(path) {
+                tracing::warn!(path = %path.display(), %error, "the socket file cannot be removed");
+            }
+        }
+    }
+}
+
+/// Binds a Unix socket at `path` in the checked directory `dir`, with the mode 0600, and adds it to `bound`. A socket
+/// file of an earlier process at the path is removed when a connect to it fails; a socket that answers belongs to a
+/// process that runs. After the bind, the directory must still be the one that the check found.
 ///
 /// # Errors
 ///
-/// A file at the path that is not a socket; a bind or a change of the mode that fails.
-fn bind_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+/// A file at the path that is not a socket; `socket_in_use` for a socket that answers; a bind or a change of the mode
+/// that fails; a directory that another one replaced during the bind.
+fn bind_socket(path: &Path, dir: &SocketDir, bound: &mut BoundSockets) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                bail!("socket_in_use: the socket {} answers: another process serves it", path.display());
+            }
             std::fs::remove_file(path).with_context(|| format!("the old socket {} cannot be removed", path.display()))?;
         }
         Ok(_) => bail!("the socket path {} names a file that is not a socket", path.display()),
@@ -780,8 +974,14 @@ fn bind_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
         Err(error) => return Err(anyhow::Error::new(error).context(format!("the socket path {} cannot be read", path.display()))),
     }
     let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("the socket {} cannot be bound", path.display()))?;
+    bound.0.push(path.to_path_buf());
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("the mode of the socket {} cannot be set", path.display()))?;
+    let now =
+        std::fs::symlink_metadata(&dir.path).with_context(|| format!("the socket directory {} cannot be read", dir.path.display()))?;
+    if now.dev() != dir.dev || now.ino() != dir.ino {
+        bail!("the socket directory {} changed during the bind of {}", dir.path.display(), path.display());
+    }
     Ok(listener)
 }
 
@@ -816,13 +1016,14 @@ mod tests {
         }
     }
 
-    /// An error of the open gives the code that a cause starts with; another error is `open_failed`.
+    /// An error of the open gives the code of its `StartRefusal`; an error whose text only starts with a code is
+    /// `open_failed`.
     #[test]
     fn the_code_of_an_open_error() {
-        let locked = anyhow::anyhow!("data_dir_locked: the data directory is in use").context("the start failed");
+        let locked = anyhow::Error::new(StartRefusal::new("data_dir_locked", "the data directory is in use")).context("the start failed");
         assert_eq!(ShardError::of_open(&locked).code, ShardCode::DataDirLocked);
-        let other = anyhow::anyhow!("the disk is full");
-        assert_eq!(ShardError::of_open(&other).code, ShardCode::OpenFailed);
+        let text = anyhow::anyhow!("data_dir_locked: a text of the app");
+        assert_eq!(ShardError::of_open(&text).code, ShardCode::OpenFailed);
     }
 
     /// The shard starts the open of an instance on a task of its own, and holds the instance in a table that its tasks
@@ -845,5 +1046,34 @@ mod tests {
     #[test]
     fn the_need_of_an_org() {
         assert_eq!(need_mb(&OrgSizes::default()), 2 * 64 + 16);
+    }
+
+    /// The Task 5 ruling I2: the total only grows, and a flush that comes late adds nothing twice.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_kept_total_only_grows() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let counts = EngineCounts::new();
+        let tally = KeptTally { counts: Arc::clone(&counts), seen: AtomicUsize::new(0), total: Arc::clone(&total) };
+        counts.note_kept_for_tests();
+        tally.flush();
+        tally.flush();
+        assert_eq!(total.load(Ordering::SeqCst), 1);
+        drop(tally);
+        let other = EngineCounts::new();
+        let tally = KeptTally { counts: Arc::clone(&other), seen: AtomicUsize::new(0), total: Arc::clone(&total) };
+        other.note_kept_for_tests();
+        tally.flush();
+        assert_eq!(total.load(Ordering::SeqCst), 2, "the runtimes of an org that left stay counted");
+    }
+
+    /// Minor 2 of the review: a data directory that is, holds or is inside another is nested; a sibling is not.
+    #[test]
+    fn nested_data_directories() {
+        assert!(nested(Path::new("/d/a"), Path::new("/d/a")));
+        assert!(nested(Path::new("/d/a/b"), Path::new("/d/a")));
+        assert!(nested(Path::new("/d"), Path::new("/d/a")));
+        assert!(!nested(Path::new("/d/a"), Path::new("/d/ab")));
+        assert!(!nested(Path::new("/d/a"), Path::new("/d/b")));
     }
 }

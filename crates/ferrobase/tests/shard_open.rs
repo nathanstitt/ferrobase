@@ -69,6 +69,14 @@ impl Lines {
         list.iter().find(|line| needles.iter().all(|needle| line.contains(needle))).cloned().unwrap_or_default()
     }
 
+    /// Waits until `done` is true of the lines; the wait ends at `HANG_GUARD` with a failure.
+    fn wait_until(&self, what: &str, done: impl Fn(&[String]) -> bool) {
+        let (list, changed) = &*self.0;
+        let list = list.lock().unwrap_or_else(PoisonError::into_inner);
+        let (list, timeout) = changed.wait_timeout_while(list, HANG_GUARD, |list| !done(list)).unwrap_or_else(PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "no {what} in the stderr of the shard:\n{}", list.join("\n"));
+    }
+
     /// The count of the lines that hold each of `needles` now.
     fn count(&self, needles: &[&str]) -> usize {
         let (list, _) = &*self.0;
@@ -111,6 +119,12 @@ impl ShardChild {
     fn start(more: &[&str]) -> ShardChild {
         let sockets = private_dir();
         let paths = socket_paths(sockets.path());
+        ShardChild::start_in(sockets, paths, more)
+    }
+
+    /// Starts `ferrobase shard` with the sockets `paths` in `sockets` and the arguments `more`, and waits for its ready
+    /// line.
+    fn start_in(sockets: tempfile::TempDir, paths: [PathBuf; 3], more: &[&str]) -> ShardChild {
         let args = shard_args(&paths, more);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut child = ferrobase(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -282,7 +296,15 @@ fn concurrent_opens_share_one_boot() {
         let first = ferrobase_log::spawn_scoped(scope, || shard.open(&acme));
         shard.stderr.wait_for(&["event=\"org_boot_held\"", "org=acme"]);
         let second = ferrobase_log::spawn_scoped(scope, || shard.open(&acme));
-        shard.stderr.wait_for(&["event=\"open_joined\"", "org=acme"]);
+        // The second open joins the boot, starts a second one, or is refused: wait for one of these lines, then assert
+        // which.
+        let boots = |lines: &[String]| lines.iter().filter(|line| line.contains("event=\"org_boot\"") && line.contains("org=acme")).count();
+        let ended = ["event=\"open_joined\"", "event=\"open_refused\""];
+        shard.stderr.wait_until("a join, a second boot or a refusal", |lines| {
+            boots(lines) > 1 || lines.iter().any(|line| line.contains("org=acme") && ended.iter().any(|event| line.contains(event)))
+        });
+        assert_eq!(shard.stderr.count(&["event=\"open_joined\"", "org=acme"]), 1, "the second open joined:\n{}", shard.stderr.text());
+        assert_eq!(shard.stderr.count(&["event=\"org_boot\"", "org=acme"]), 1, "no second boot:\n{}", shard.stderr.text());
         release.write_all(b"go\n").unwrap();
         release.flush().unwrap();
         let (first, second) = (first.join().unwrap(), second.join().unwrap());
@@ -417,16 +439,208 @@ fn sigterm_closes_each_org_and_exits_0() {
     }
 }
 
-/// Ruling 12: when the kept runtimes of all orgs pass `shard.maxKeptRuntimes`, the shard closes each org and exits 70.
-/// The twin: O8, whose orgs keep no runtime, exits 0.
+/// Ruling 12 and the Task 5 ruling I2: the kept runtimes of all orgs add up. Two orgs keep one runtime each, and with
+/// `shard.maxKeptRuntimes` 1 the shard closes each org and exits 70; the bound is judged before the answer of the open,
+/// so the exit code after SIGTERM shows it. The twin: one org that keeps one runtime does not pass the bound and exits 0.
 #[test]
-fn kept_runtimes_past_the_bound_end_the_shard_with_70() {
-    let mut shard = ShardChild::start(&["--set", "shard.maxKeptRuntimes=1", "--test-kept-at-open", "2"]);
-    let acme = Org::new("acme");
-    // The answer can come before the stop, or the stop can close the connection first.
-    let _ = shard.try_request("POST", "/shard/open", Some(&acme.body()));
-    let status = shard.wait();
+fn kept_runtimes_of_all_orgs_past_the_bound_end_the_shard_with_70() {
+    let args = ["--set", "shard.maxKeptRuntimes=1", "--test-kept-at-open", "1"];
+    let mut twin = ShardChild::start(&args);
+    let alone = Org::new("alone");
+    assert_eq!(twin.open(&alone).0, 200, "{}", twin.stderr.text());
+    let (_, stats) = twin.request("GET", "/shard/stats", None);
+    assert_eq!(stats["keptRuntimes"], 1, "{stats}");
+    assert_eq!(twin.terminate().code(), Some(0), "one kept runtime is not past the bound:\n{}", twin.stderr.text());
+    let mut shard = ShardChild::start(&args);
+    let (acme, beta) = (Org::new("acme"), Org::new("beta"));
+    assert_eq!(shard.open(&acme).0, 200, "{}", shard.stderr.text());
+    // The answer can come before the stop, or the stop can end the process first.
+    let _ = shard.try_request("POST", "/shard/open", Some(&beta.body()));
+    let status = shard.terminate();
     assert_eq!(status.code(), Some(70), "{}", shard.stderr.text());
-    shard.stderr.wait_for(&["event=\"kept_runtimes_past_bound\""]);
-    assert_eq!(shard.stderr.count(&["event=\"org_closed\"", "org=acme"]), 1, "{}", shard.stderr.text());
+    assert_eq!(shard.stderr.count(&["event=\"kept_runtimes_past_bound\""]), 1, "{}", shard.stderr.text());
+    for name in ["acme", "beta"] {
+        assert_eq!(shard.stderr.count(&["event=\"org_closed\"", &format!("org={name}")]), 1, "{name}:\n{}", shard.stderr.text());
+    }
+}
+
+/// Ruling 9 and the Task 5 ruling I3: a boot that panics fails its open with `open_failed`, and quarantines the org and
+/// its data directory for the life of the shard: a later open of the org, or of another org on that data directory, is
+/// `open_failed` (quarantined). The twin: another org opens and is listed.
+#[test]
+fn a_panic_in_a_boot_quarantines_the_org_and_its_data() {
+    let shard = ShardChild::start(&["--test-panic-boot", "acme"]);
+    let acme = Org::new("acme");
+    let (status, answer) = shard.open(&acme);
+    assert_eq!((status, code_of(&answer)), (500, "open_failed"), "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap_or_default().contains("panicked"), "{answer}");
+    let (status, again) = shard.open(&Org::new("acme"));
+    assert_eq!((status, code_of(&again)), (500, "open_failed"), "{again}");
+    assert!(again["error"]["message"].as_str().unwrap_or_default().contains("quarantined"), "the org is quarantined: {again}");
+    let mut on_data = acme.body();
+    on_data["org"] = json!("other");
+    let (status, other) = shard.request("POST", "/shard/open", Some(&on_data));
+    assert_eq!((status, code_of(&other)), (500, "open_failed"), "{other}");
+    assert!(other["error"]["message"].as_str().unwrap_or_default().contains("quarantined"), "the data is quarantined: {other}");
+    let beta = Org::new("beta");
+    assert_eq!(shard.open(&beta), (200, json!({"opened": true})), "{}", shard.stderr.text());
+    assert_eq!(shard.org_names(), ["beta"]);
+}
+
+/// Ruling 9 and the Task 5 ruling I1: a second open of an org whose boot runs joins it only when its request is equal
+/// (the twin is O2); another data directory is `already_open`, named in the message, and the first open still opens.
+#[test]
+fn a_join_needs_an_equal_request() {
+    let mut shard = ShardChild::start(&["--test-hold-boot"]);
+    let acme = Org::new("acme");
+    let other = Org::new("acme");
+    let mut release = shard.stdin.take().unwrap();
+    let shard = &shard;
+    std::thread::scope(|scope| {
+        let first = ferrobase_log::spawn_scoped(scope, || shard.open(&acme));
+        shard.stderr.wait_for(&["event=\"org_boot_held\"", "org=acme"]);
+        let second = ferrobase_log::spawn_scoped(scope, || shard.open(&other));
+        // The second open is refused at once, or it joins the held boot: wait for either line, then assert which.
+        shard.stderr.wait_until("a refusal or a join", |lines| {
+            lines.iter().any(|line| {
+                line.contains("org=acme") && (line.contains("event=\"open_refused\"") || line.contains("event=\"open_joined\""))
+            })
+        });
+        assert_eq!(shard.stderr.count(&["event=\"open_joined\""]), 0, "a different request does not join:\n{}", shard.stderr.text());
+        let (status, answer) = second.join().unwrap();
+        assert_eq!((status, code_of(&answer)), (409, "already_open"), "{answer}");
+        assert!(answer["error"]["message"].as_str().unwrap_or_default().contains("data differs"), "{answer}");
+        release.write_all(b"go\n").unwrap();
+        release.flush().unwrap();
+        assert_eq!(first.join().unwrap(), (200, json!({"opened": true})), "{}", shard.stderr.text());
+    });
+    assert_eq!(shard.org_names(), ["acme"]);
+}
+
+/// Ruling 9: a boot runs to its end when the caller goes away. The client closes its connection while the boot is held;
+/// after the release the org opens and is listed.
+#[test]
+fn a_boot_runs_to_its_end_when_the_caller_goes_away() {
+    let mut shard = ShardChild::start(&["--test-hold-boot"]);
+    let acme = Org::new("acme");
+    let body = acme.body().to_string();
+    let mut stream = UnixStream::connect(&shard.paths[0]).unwrap();
+    let head = format!(
+        "POST /shard/open HTTP/1.1\r\nhost: shard\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    shard.stderr.wait_for(&["event=\"org_boot_held\"", "org=acme"]);
+    drop(stream);
+    let stdin = shard.stdin.as_mut().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    stdin.flush().unwrap();
+    shard.stderr.wait_for(&["event=\"org_open\"", "org=acme"]);
+    assert_eq!(shard.org_names(), ["acme"]);
+}
+
+/// The Task 5 ruling on concern 5: an old socket file whose connect fails is removed and the shard starts (the twin);
+/// a socket that answers belongs to a live process, and the start fails with `socket_in_use`.
+#[test]
+fn a_live_socket_is_in_use_and_a_stale_one_is_replaced() {
+    let sockets = private_dir();
+    let paths = socket_paths(sockets.path());
+    drop(std::os::unix::net::UnixListener::bind(&paths[0]).unwrap());
+    assert!(paths[0].exists(), "the stale socket file stays after its listener is gone");
+    let shard = ShardChild::start_in(sockets, paths.clone(), &[]);
+    assert!(shard.org_names().is_empty(), "the shard serves on the place of the stale socket");
+    let second = private_dir();
+    // The live socket comes last, so that the second start binds two sockets first; they go when it fails.
+    let args = shard_args(&[second.path().join("c"), second.path().join("h"), paths[0].clone()], &[]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = exit_output(&mut ferrobase(&args));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("socket_in_use"), "{stderr}");
+    assert!(!second.path().join("c").exists() && !second.path().join("h").exists(), "no socket of the second start stays: {stderr}");
+    assert!(paths[0].exists(), "the live socket stays");
+    assert!(shard.org_names().is_empty(), "the first shard still answers");
+}
+
+/// The refusals of the start (review I5), each with its twin: the other tests start with shard keys, three paths,
+/// absolute paths in directories of mode 0700, and no file at the paths.
+#[test]
+fn the_start_refuses_bad_arguments_and_socket_paths() {
+    let root = private_dir();
+    let good = socket_paths(root.path());
+    let real = private_dir();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    let plain = root.path().join("plain");
+    std::fs::write(&plain, "").unwrap();
+    let cases: Vec<([PathBuf; 3], Vec<&str>, &str)> = vec![
+        (good.clone(), vec!["--set", "http.port=8080"], "the shard takes only the keys shard.*"),
+        ([good[0].clone(), good[0].clone(), good[2].clone()], vec![], "is given for two sockets"),
+        ([PathBuf::from("config.sock"), good[1].clone(), good[2].clone()], vec![], "is not absolute"),
+        ([link.join("s"), good[1].clone(), good[2].clone()], vec![], "cannot be read as a directory that is not a link"),
+        ([good[0].clone(), plain.clone(), good[2].clone()], vec![], "names a file that is not a socket"),
+    ];
+    for (paths, more, needle) in cases {
+        let args = shard_args(&paths, &more);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = exit_output(&mut ferrobase(&args));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{needle}: {stderr}");
+        assert!(stderr.contains(needle), "{needle}: {stderr}");
+        assert!(!good[0].exists(), "{needle}: no socket stays after the failed start");
+    }
+    assert!(plain.is_file(), "the file that is not a socket is not removed");
+}
+
+/// The refusals of the body of an open (review I5): a relative path, a body that is not JSON, and an unknown field are
+/// `invalid_request`; a data directory that is the app directory, or that holds or is inside the data directory of an
+/// open org, is refused. The twins: O1 opens orgs on sibling data directories with a valid body.
+#[test]
+fn the_open_refuses_a_bad_body_and_a_nested_data_directory() {
+    let shard = ShardChild::start(&[]);
+    let root = private_dir();
+    let acme = Org::on("acme", tempfile::Builder::new().tempdir_in(root.path()).unwrap());
+    assert_eq!(shard.open(&acme).0, 200, "{}", shard.stderr.text());
+    // Its env file stays while the test runs: a refusal that the shard missed would then open beta, not fail on it.
+    let beta = Org::new("beta");
+    let mut relative = beta.body();
+    relative["envFile"] = json!("supervisor.env");
+    let mut unknown = beta.body();
+    unknown["extra"] = json!(1);
+    for (what, body) in [("a relative path", relative), ("an unknown field", unknown)] {
+        let (status, answer) = shard.request("POST", "/shard/open", Some(&body));
+        assert_eq!((status, code_of(&answer)), (400, "invalid_request"), "{what}: {answer}");
+    }
+    let (status, answer) = raw_open(&shard, "{\"org\":");
+    assert_eq!((status, code_of(&answer)), (400, "invalid_request"), "not JSON: {answer}");
+    let mut on_app = beta.body();
+    on_app["data"] = json!(shared().app.path());
+    let (status, answer) = shard.request("POST", "/shard/open", Some(&on_app));
+    assert_eq!((status, code_of(&answer)), (400, "invalid_request"), "the app directory: {answer}");
+    let inside = acme.data.path().join("inner");
+    let holds = root.path().to_path_buf();
+    for (what, data) in [("inside", inside), ("holds", holds)] {
+        let mut body = beta.body();
+        body["data"] = json!(data);
+        let (status, answer) = shard.request("POST", "/shard/open", Some(&body));
+        assert_eq!((status, code_of(&answer)), (409, "data_dir_locked"), "{what}: {answer}");
+    }
+    assert_eq!(shard.org_names(), ["acme"]);
+}
+
+/// `POST /shard/open` with the raw body `body`.
+fn raw_open(shard: &ShardChild, body: &str) -> (u16, Value) {
+    let mut stream = UnixStream::connect(&shard.paths[0]).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let head = format!(
+        "POST /shard/open HTTP/1.1\r\nhost: shard\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap())
 }
