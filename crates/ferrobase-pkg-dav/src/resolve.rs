@@ -9,7 +9,7 @@ use ferrobase_packages::package_data::{DataError, PackageData, PackageFiles};
 
 use crate::auth::server_error;
 use crate::error::DavError;
-use crate::mapping::FileEntry;
+use crate::mapping::{FileEntry, Mapping};
 use crate::path::DavPath;
 use crate::state::DavState;
 
@@ -65,12 +65,13 @@ fn read_error(error: &DataError) -> DavError {
     server_error()
 }
 
-/// The resource of `path` for `user`. A path with another user's id is 404 (spec ruling 12), and so is the name of an
+/// The resource of `path` for `user`, with the entries of `mapping`: the mapping that the request parsed its path with,
+/// so one request sees one generation. A path with another user's id is 404 (spec ruling 12), and so is the name of an
 /// entry that the mapping does not have.
 ///
 /// # Errors
 /// 404 as above; 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
-pub async fn resolve(state: &DavState, user: &VerifiedUser, path: &DavPath) -> Result<Resource, DavError> {
+pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, path: &DavPath) -> Result<Resource, DavError> {
     let own = user.id.as_str();
     let of_user = match path {
         DavPath::Context => return Ok(Resource::Context),
@@ -103,7 +104,6 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, path: &DavPath) -> R
         DavPath::CardHome { .. } => Ok(Resource::CardHome),
         DavPath::FileHome { .. } => Ok(Resource::FileHome),
         DavPath::Files { entry, names, .. } => {
-            let mapping = state.mapping.current(state).await?;
             let Some(entry) = mapping.file(entry).cloned() else { return Err(not_found()) };
             if names.is_empty() {
                 return Ok(Resource::FileEntryRoot(entry));

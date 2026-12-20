@@ -313,6 +313,94 @@ fn an_alias_serves_dav_and_the_browser_gets_the_page() {
     assert_eq!(page("/drive/"), index, "a browser gets the page of the web shell");
 }
 
+/// The files of the operator package `locker`: one items collection of its own and a `dav.files` entry for it.
+const LOCKER: [(&str, &str); 4] = [
+    (
+        "manifest.ts",
+        "import { defineManifest } from '@ferrobase/client/manifest'\n\
+         export default defineManifest({ name: 'locker', version: '1.0.0', description: 'A second file entry', \
+         peerVersions: { ferrobase: '*', dav: '*' }, server: 'server/index.ts' })\n",
+    ),
+    (
+        "schema.ts",
+        "import { bool, collection, defineSchema, eq, file, relation, text, user } from '@ferrobase/client/schema'\n\
+         export default defineSchema({\n\
+             items: collection({\n\
+                 fields: {\n\
+                     parent: relation('items', { onDelete: 'cascade' }),\n\
+                     name: text({ required: true }),\n\
+                     is_folder: bool({ required: true }),\n\
+                     file: file(),\n\
+                     owner: relation('users', { required: true, onDelete: 'cascade' }),\n\
+                 },\n\
+                 indexes: [{ fields: ['parent'] }],\n\
+                 rules: {\n\
+                     read: (item) => eq(item.owner, user.id),\n\
+                     create: (item) => eq(item.owner, user.id),\n\
+                     update: (item) => eq(item.owner, user.id),\n\
+                     delete: (item) => eq(item.owner, user.id),\n\
+                 },\n\
+             }),\n\
+         })\n",
+    ),
+    (
+        "migrations/0001_init.sql",
+        "-- ferrobase migration, format 1\n\
+         -- up\n\
+         CREATE TABLE \"locker_items\" (\n\
+         \x20   \"id\" TEXT PRIMARY KEY NOT NULL,\n\
+         \x20   \"file\" TEXT CONSTRAINT \"ck_locker_items_file\" CHECK (length(\"file\") = 26),\n\
+         \x20   \"is_folder\" INTEGER NOT NULL CONSTRAINT \"ck_locker_items_is_folder\" CHECK (\"is_folder\" IN (0, 1)),\n\
+         \x20   \"name\" TEXT NOT NULL,\n\
+         \x20   \"owner\" TEXT NOT NULL REFERENCES \"users\"(\"id\") ON DELETE CASCADE,\n\
+         \x20   \"parent\" TEXT REFERENCES \"locker_items\"(\"id\") ON DELETE CASCADE,\n\
+         \x20   \"_version\" INTEGER NOT NULL DEFAULT 1,\n\
+         \x20   \"_seq\" INTEGER NOT NULL DEFAULT 0\n\
+         ) STRICT;\n\
+         CREATE INDEX \"ix_locker_items:parent\" ON \"locker_items\" (\"parent\");\n\
+         CREATE INDEX \"ix_locker_items:_seq\" ON \"locker_items\" (\"_seq\");\n\
+         -- down\n\
+         -- This step loses the data of: locker_items\n\
+         -- This step frees the files of: locker/items.file\n\
+         DROP TABLE \"locker_items\";\n",
+    ),
+    (
+        "server/index.ts",
+        "import { registries } from 'ferrobase:server'\n\
+         registries.provide('dav.files', { name: 'locker', items: { collection: 'locker/items', parent: 'parent', name: 'name', \
+         folder: 'is_folder', file: 'file', owner: 'owner' } })\n",
+    ),
+];
+
+/// S12 (fix round 1, I1): a live install makes a new pool, which counts its generations from 0 again. The mapping of the
+/// new pool is read again: the entry that the installed package gives then serves. Before the install it is 404 (the
+/// twin), and the first request fills the cache with the mapping of the old pool.
+#[test]
+fn a_live_install_serves_its_entry() {
+    let dav = DavApp::start();
+    let path = format!("/dav/files/{}/locker/", dav.seeded.ann);
+    assert_eq!(propfind(&dav.client(ANN), &format!("/dav/files/{}/drive/", dav.seeded.ann)).status, 207);
+    let answer = propfind(&dav.client(ANN), &path);
+    assert_eq!(answer.status, 404, "no entry before the install: {}", shown(&answer));
+
+    let package = dav.app.path().join("operator/locker");
+    for (file, text) in LOCKER {
+        let target = package.join(file);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, text).unwrap();
+    }
+    let mut install = common::ferrobase(&["package", "install", package.to_str().unwrap()]);
+    install.arg("--app").arg(dav.app.path()).arg("--data").arg(dav.data.path()).arg("--json");
+    let output = common::guarded_output(&mut install);
+    let done: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    assert_eq!(done["state"], "done", "{done} {}", String::from_utf8_lossy(&output.stderr));
+
+    let answer = propfind(&dav.client(ANN), &path);
+    assert_eq!(answer.status, 207, "the entry of the new pool serves: {}", shown(&answer));
+    let answer = propfind(&dav.client(ANN), &format!("/dav/files/{}/drive/", dav.seeded.ann));
+    assert_eq!(answer.status, 207, "the drive entry still serves: {}", shown(&answer));
+}
+
 /// One request through `router` as a connection from `peer`: the status and the body as text.
 async fn send(router: axum::Router, mut request: Request<Body>, peer: &str) -> (u16, String) {
     request.extensions_mut().insert(ConnectInfo(format!("{peer}:50000").parse::<std::net::SocketAddr>().unwrap()));

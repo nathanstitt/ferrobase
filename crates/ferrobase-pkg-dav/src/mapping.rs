@@ -12,7 +12,7 @@ use ferrobase_data::{CollectionName, FieldType, PackageAccess, PackageName};
 use ferrobase_js::RegistryValue;
 use ferrobase_packages::package_data::PackageChanges;
 use ferrobase_packages::package_data::{DataError, PackageData};
-use ferrobase_packages::rust_package::PackagePool;
+use ferrobase_packages::rust_package::{PackagePool, PoolKey};
 use serde_json::Value;
 
 use crate::auth::server_error;
@@ -479,23 +479,48 @@ fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges
     (Mapping { files, calendars, books, aliases }, faults)
 }
 
-/// The mapping of the current pool generation (ruling 9). The key is `PackagePool::generation`.
+/// True when a cached mapping of the pool `held` at `held_generation` serves a request of `pool` at `generation`: the
+/// same pool, at that generation or a newer one. `same` compares two pool keys.
+fn serves<K>(held: &K, held_generation: u64, pool: &K, generation: u64, same: impl Fn(&K, &K) -> bool) -> bool {
+    same(held, pool) && held_generation >= generation
+}
+
+/// True when a mapping built for `pool` at `generation` takes the place of the cached one (`held`): the cache is empty,
+/// holds another pool, or holds an older generation of the same pool. An older build never replaces a newer one.
+fn replaces<K>(held: Option<(&K, u64)>, pool: &K, generation: u64, same: impl Fn(&K, &K) -> bool) -> bool {
+    match held {
+        Some((held, held_generation)) if same(held, pool) => generation > held_generation,
+        _ => true,
+    }
+}
+
+/// The mapping of the current pool generation (ruling 9, amended in Task 6 fix round 1). The key is the pool
+/// ([`PoolKey`]) and its generation: a live operation makes a new pool, which counts its generations from 0 again.
 #[derive(Default)]
 pub struct MappingCache {
-    cached: Mutex<Option<(u64, Arc<Mapping>)>>,
+    cached: Mutex<Option<(PoolKey, u64, Arc<Mapping>)>>,
+    /// One build at a time: the build and its `watch` run behind it, so the watches of the package are always those of
+    /// the cached mapping. An async lock may be held across the await of the build.
+    gate: tokio::sync::Mutex<()>,
 }
 
 impl MappingCache {
     /// The mapping of the current generation: parsed, checked and watched at the first request of the generation, which
-    /// also logs one `dav_mapping_invalid` line for each entry that it leaves out. Two requests that build it at one
-    /// time keep the first result, and only that one logs.
+    /// also logs one `dav_mapping_invalid` line for each entry that it leaves out. The builds run one at a time; a request
+    /// that waits for one gets its result.
     ///
     /// # Errors
     /// 503 when no pool runs; 500 when the binary gave no data parts.
     pub async fn current(&self, state: &DavState) -> Result<Arc<Mapping>, DavError> {
         let Some(pool) = state.cx.pool() else { return Err(DavError::Busy { retry_after: 1 }) };
-        let generation = pool.generation();
-        if let Some(mapping) = self.cached_for(generation) {
+        if let Some(mapping) = self.cached_for(&pool.pool_key(), pool.generation()) {
+            return Ok(mapping);
+        }
+        let _gate = self.gate.lock().await;
+        // The pool of the time of the build: a swap while this request waited at the gate gives the newer pool.
+        let Some(pool) = state.cx.pool() else { return Err(DavError::Busy { retry_after: 1 }) };
+        let (key, generation) = (pool.pool_key(), pool.generation());
+        if let Some(mapping) = self.cached_for(&key, generation) {
             return Ok(mapping);
         }
         let Some(data) = state.cx.system() else {
@@ -506,12 +531,13 @@ impl MappingCache {
         let retention = state.settings.sync_retention;
         let (mapping, faults) =
             tokio::task::spawn_blocking(move || build(&pool, &data, changes.as_ref(), retention)).await.map_err(|_| server_error())?;
+        let mapping = Arc::new(mapping);
         let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((held, mapping)) = cached.as_ref()
-            && *held == generation
-        {
-            return Ok(mapping.clone());
+        if !replaces(cached.as_ref().map(|(held, held_generation, _)| (held, *held_generation)), &key, generation, PoolKey::same) {
+            return Ok(cached.as_ref().map_or(mapping, |(_, _, held)| held.clone()));
         }
+        *cached = Some((key, generation, mapping.clone()));
+        drop(cached);
         for fault in &faults {
             tracing::error!(
                 event = "dav_mapping_invalid",
@@ -527,14 +553,15 @@ impl MappingCache {
                 fault.reason
             );
         }
-        let mapping = Arc::new(mapping);
-        *cached = Some((generation, mapping.clone()));
         Ok(mapping)
     }
 
-    fn cached_for(&self, generation: u64) -> Option<Arc<Mapping>> {
+    fn cached_for(&self, pool: &PoolKey, generation: u64) -> Option<Arc<Mapping>> {
         let cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-        cached.as_ref().filter(|(held, _)| *held == generation).map(|(_, mapping)| mapping.clone())
+        cached
+            .as_ref()
+            .filter(|(held, held_generation, _)| serves(held, *held_generation, pool, generation, PoolKey::same))
+            .map(|(_, _, mapping)| mapping.clone())
     }
 }
 
@@ -681,6 +708,23 @@ mod tests {
         assert_eq!(kept.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["b"]);
         assert_eq!(faults.len(), 2, "{faults:?}");
         assert!(faults.iter().all(|fault| fault.entry == "a" && fault.field == "name"), "{faults:?}");
+    }
+
+    /// The key rule of the cache (fix round 1): the same pool at the same or a newer generation serves; another pool never
+    /// serves, also at the same number; a newer generation of the same pool replaces, an older one never does; a build of
+    /// another pool replaces.
+    #[test]
+    fn the_cache_keys_on_the_pool_and_its_generation() {
+        let same = |a: &u8, b: &u8| a == b;
+        assert!(serves(&1, 3, &1, 3, same), "the same pool and generation");
+        assert!(serves(&1, 4, &1, 3, same), "a newer generation of the same pool");
+        assert!(!serves(&1, 3, &1, 4, same), "an older cache");
+        assert!(!serves(&1, 0, &2, 0, same), "another pool at the same number");
+        assert!(replaces(None, &1, 0, same), "an empty cache");
+        assert!(replaces(Some((&1, 3)), &1, 4, same), "a newer generation of the same pool");
+        assert!(!replaces(Some((&1, 4)), &1, 3, same), "an older build never replaces");
+        assert!(!replaces(Some((&1, 4)), &1, 4, same), "the same generation stays");
+        assert!(replaces(Some((&1, 4)), &2, 0, same), "another pool replaces");
     }
 
     #[test]

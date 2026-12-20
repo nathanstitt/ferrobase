@@ -84,9 +84,9 @@ fn failed(state: &DavState, package: &PackageName, event: HookEvent, cause: &str
     DavError::HookFailed { error_id }
 }
 
-/// The columns that the entry of `input` (its `kind` and `entry`) maps: a hook cannot set them. `None` when the mapping
-/// has no such entry.
-async fn mapped_columns(state: &DavState, input: &Value) -> Result<Option<BTreeSet<String>>, DavError> {
+/// The columns that the entry of `input` (its `kind` and `entry`) maps, which a hook cannot set, and the address of its
+/// object collection. `None` when the mapping has no such entry.
+async fn mapped_columns(state: &DavState, input: &Value) -> Result<Option<(BTreeSet<String>, String)>, DavError> {
     let mapping = state.mapping.current(state).await?;
     let name = input.get("entry").and_then(Value::as_str).unwrap_or_default();
     let strings_of = |raw: &Value| -> BTreeSet<String> {
@@ -106,12 +106,24 @@ async fn mapped_columns(state: &DavState, input: &Value) -> Result<Option<BTreeS
         out.insert("id".to_string());
         out
     };
+    let raw_of = |raw: &Value| {
+        let collection = raw.get("objects").and_then(|objects| objects.get("collection")).and_then(Value::as_str);
+        collection.map(|collection| (strings_of(raw), collection.to_string()))
+    };
     Ok(match input.get("kind").and_then(Value::as_str) {
-        Some("files") => mapping.file(name).map(crate::mapping::FileEntry::mapped_columns),
-        Some("calendars") => mapping.calendars.iter().find(|entry| entry.name == name).map(|entry| strings_of(&entry.raw)),
-        Some("addressbooks") => mapping.books.iter().find(|entry| entry.name == name).map(|entry| strings_of(&entry.raw)),
+        Some("files") => mapping.file(name).map(|entry| (entry.mapped_columns(), entry.items.clone())),
+        Some("calendars") => mapping.calendars.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
+        Some("addressbooks") => mapping.books.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
         _ => None,
     })
+}
+
+/// The fields of the collection `address`, read as the system (a schema read; no row is read).
+async fn columns_of(state: &DavState, address: &str) -> Option<BTreeSet<String>> {
+    let data = state.cx.system()?;
+    let address = address.to_string();
+    let def = tokio::task::spawn_blocking(move || data.collection_def(&address)).await.ok()?.ok()??;
+    Some(def.fields.into_keys().collect())
 }
 
 /// Calls the `dav.hooks` entry of `package` for `event`, as `caller`. No entry: an empty answer. `{ ok: true, … }`: the
@@ -147,10 +159,13 @@ pub async fn call_hook(
         Err(Unusable::Failed(cause)) => return Err(failed(state, package, event, &cause)),
     };
     if !answer.set.is_empty() {
-        let Some(mapped) = mapped_columns(state, &input).await? else {
+        let Some((mapped, collection)) = mapped_columns(state, &input).await? else {
             return Err(failed(state, package, event, "the input names no entry of the mapping"));
         };
-        if let Some(cause) = mapped_fault(&answer.set, &mapped) {
+        let Some(columns) = columns_of(state, &collection).await else {
+            return Err(failed(state, package, event, "the fields of the object collection cannot be read"));
+        };
+        if let Some(cause) = set_fault(&answer.set, &mapped, &columns) {
             return Err(failed(state, package, event, &cause));
         }
     }
@@ -184,8 +199,12 @@ fn read_answer(event: HookEvent, value: &Value) -> Result<HookAnswer, Unusable> 
     Ok(HookAnswer { set, index })
 }
 
-/// The cause of a failure when `set` names a column that the entry maps (spec 9.5).
-fn mapped_fault(set: &Map<String, Value>, mapped: &BTreeSet<String>) -> Option<String> {
+/// The cause of a failure when `set` names a key that is not a column of the object collection (`columns`), or a column
+/// that the entry maps (spec 9.5).
+fn set_fault(set: &Map<String, Value>, mapped: &BTreeSet<String>, columns: &BTreeSet<String>) -> Option<String> {
+    if let Some(key) = set.keys().find(|key| !columns.contains(key.as_str())) {
+        return Some(format!("the result sets {key}, which is not a column of the object collection"));
+    }
     set.keys().find(|key| mapped.contains(key.as_str())).map(|column| format!("the result sets the mapped column {column}"))
 }
 
@@ -220,9 +239,21 @@ mod tests {
     #[test]
     fn a_mapped_column_cannot_be_set() {
         let mapped: BTreeSet<String> = ["id", "parent", "name"].into_iter().map(String::from).collect();
+        let columns: BTreeSet<String> = ["id", "parent", "name", "tag"].into_iter().map(String::from).collect();
         let of = |value: Value| value.as_object().cloned().unwrap();
-        assert!(mapped_fault(&of(json!({ "name": "x" })), &mapped).is_some_and(|cause| cause.contains("name")));
-        assert!(mapped_fault(&of(json!({ "id": "x" })), &mapped).is_some());
-        assert_eq!(mapped_fault(&of(json!({ "tag": "x" })), &mapped), None);
+        assert!(set_fault(&of(json!({ "name": "x" })), &mapped, &columns).is_some_and(|cause| cause.contains("name")));
+        assert!(set_fault(&of(json!({ "id": "x" })), &mapped, &columns).is_some());
+        assert_eq!(set_fault(&of(json!({ "tag": "x" })), &mapped, &columns), None);
+    }
+
+    /// Spec 9.5 (fix round 1, M4): a `set` key must be a column of the object collection; the twin is a column.
+    #[test]
+    fn a_set_key_must_be_a_column() {
+        let mapped: BTreeSet<String> = ["id", "name"].into_iter().map(String::from).collect();
+        let columns: BTreeSet<String> = ["id", "name", "tag"].into_iter().map(String::from).collect();
+        let of = |value: Value| value.as_object().cloned().unwrap();
+        let fault = set_fault(&of(json!({ "tag": "x", "nope": 1 })), &mapped, &columns);
+        assert!(fault.is_some_and(|cause| cause.contains("nope") && cause.contains("not a column")));
+        assert_eq!(set_fault(&of(json!({ "tag": "x" })), &mapped, &columns), None);
     }
 }

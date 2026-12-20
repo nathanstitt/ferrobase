@@ -5,7 +5,7 @@ use std::future::Future;
 use std::net::TcpListener;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::seed::{SeedSource, seed_row_id};
@@ -95,7 +95,8 @@ impl PackagePool {
         self.pool.access()
     }
 
-    /// The number of the generation of the server code that the pool serves.
+    /// The number of the generation of the server code that the pool serves. Each new pool counts from 0 again: a cache of
+    /// a package keys on [`PackagePool::pool_key`] and this number together.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.pool.generation().0
@@ -107,6 +108,12 @@ impl PackagePool {
     #[must_use]
     pub fn handle<T: ?Sized + Send + Sync + 'static>(&self, package: &str) -> Option<Arc<T>> {
         self.handles.get::<T>(package)
+    }
+
+    /// The identity of this pool. A live operation makes a new pool, and two pools never have keys that are the same.
+    #[must_use]
+    pub fn pool_key(&self) -> PoolKey {
+        PoolKey(Arc::downgrade(&self.0))
     }
 
     /// The values that the packages provide to the data registry `name`.
@@ -142,6 +149,20 @@ impl PackagePool {
         caller: Option<&User>,
     ) -> Result<Vec<RegistryAnswer>, RegistryError> {
         self.pool.call_registry_of(name, package, input, caller).await
+    }
+}
+
+/// The identity of one pool ([`PackagePool::pool_key`]): an opaque value that holds a weak reference to the pool. The weak
+/// reference keeps the allocation, so a later pool can never have the address of a pool that a key names. It gives no
+/// access to the pool.
+#[derive(Clone)]
+pub struct PoolKey(Weak<Pool>);
+
+impl PoolKey {
+    /// True when both keys name the same pool.
+    #[must_use]
+    pub fn same(&self, other: &PoolKey) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
     }
 }
 

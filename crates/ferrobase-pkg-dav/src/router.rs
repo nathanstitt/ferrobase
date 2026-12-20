@@ -66,7 +66,7 @@ async fn answer(state: &DavState, request: Request) -> Result<Response, DavError
     let user = basic_user(state, request.headers(), peer.ip()).await?;
     let mapping = state.mapping.current(state).await?;
     let Some((root, dav_path)) = parse(&path, &mapping.roots()) else { return Err(not_found()) };
-    let resource = resolve(state, &user, &dav_path).await?;
+    let resource = resolve(state, &user, &mapping, &dav_path).await?;
     if matches!(resource, Resource::Missing { .. }) {
         return Err(not_found());
     }

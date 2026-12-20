@@ -33,9 +33,9 @@ fn unauthorized(state: &DavState) -> DavError {
 
 /// The refusal of the verify handle as a `DavError`: 401 with the challenge, 429 or 503 with `Retry-After`, 500 for a
 /// fault of the storage (its text names no credential, and the answer leaves it out).
-fn refusal(state: &DavState, refusal: BasicRefusal) -> DavError {
+fn refusal(realm: &str, refusal: BasicRefusal) -> DavError {
     match refusal {
-        BasicRefusal::Invalid => unauthorized(state),
+        BasicRefusal::Invalid => DavError::Unauthorized { realm: realm.to_string() },
         BasicRefusal::Throttled { retry_after } => DavError::Throttled { retry_after },
         BasicRefusal::Busy { retry_after } => DavError::Busy { retry_after },
         BasicRefusal::Storage(_) => {
@@ -62,7 +62,7 @@ pub async fn basic_user(state: &DavState, headers: &HeaderMap, peer: IpAddr) -> 
         tracing::error!(event = "dav_no_auth", "the context of the package has no auth");
         return Err(server_error());
     };
-    auth.verify_basic(&name, &password, BasicProtocol::Dav, peer).await.map_err(|error| refusal(state, error))
+    auth.verify_basic(&name, &password, BasicProtocol::Dav, peer).await.map_err(|error| refusal(&state.settings.realm, error))
 }
 
 #[cfg(test)]
@@ -91,5 +91,25 @@ mod tests {
         assert_eq!(parsed(&header_of(&format!("Bearer {}", BASE64.encode(b"a:b")))), None);
         assert_eq!(parsed(&header_of("Basic !!!")), None);
         assert_eq!(parsed(&basic("no colon")), None);
+    }
+
+    /// Each refusal of the verify handle has its status and its header: 401 with the challenge of the realm, 429 and 503
+    /// with `Retry-After`, 500 with neither and no text of the fault.
+    #[test]
+    fn each_refusal_has_its_status() {
+        let response = |refused: BasicRefusal| refusal("Home", refused).into_response();
+        let header = |response: &axum::response::Response, name| {
+            response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_string)
+        };
+        let invalid = response(BasicRefusal::Invalid);
+        assert_eq!(invalid.status(), 401);
+        assert_eq!(header(&invalid, header::WWW_AUTHENTICATE).as_deref(), Some(r#"Basic realm="Home", charset="UTF-8""#));
+        let throttled = response(BasicRefusal::Throttled { retry_after: 7 });
+        assert_eq!((throttled.status().as_u16(), header(&throttled, header::RETRY_AFTER).as_deref()), (429, Some("7")));
+        let busy = response(BasicRefusal::Busy { retry_after: 3 });
+        assert_eq!((busy.status().as_u16(), header(&busy, header::RETRY_AFTER).as_deref()), (503, Some("3")));
+        let storage = response(BasicRefusal::Storage("a fault of the disk".to_string()));
+        assert_eq!(storage.status(), 500);
+        assert_eq!((header(&storage, header::WWW_AUTHENTICATE), header(&storage, header::RETRY_AFTER)), (None, None));
     }
 }
