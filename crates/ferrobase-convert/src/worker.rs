@@ -254,8 +254,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
 #[allow(unsafe_code, reason = "approved by the owner 2026-12-19: the close of the inherited descriptors")]
 fn close_inherited(by_listing: bool) -> Result<(), String> {
     // SAFETY: unsafe approved by the owner 2026-12-19 (.superpowers/owner-unsafe-approval-2026-12-19.txt) for closing
-    // inherited descriptors. `run` is the first step of the process's main (ruling 7), and this close is its first step
-    // after the argument parse, so no other thread exists yet, and no Rust object owns a descriptor above 2 at this
+    // inherited descriptors. The approval covers both paths of this item: the raw `close_range` call (Linux), and the
+    // loop of `libc::close` over the listed descriptors (macOS, and the Linux fallback after ENOSYS or EPERM); the
+    // owner confirmed on 2026-12-20 that the approval of 2026-12-19 covers the listing loop. `run` is the first step of
+    // the process's main (ruling 7), and this close is its first step after the argument parse, so no other thread exists yet, and no Rust object owns a descriptor above 2 at this
     // point: the standard streams are 0, 1 and 2, the parse opens nothing, and the listing below is dropped before the
     // first close. So no `File` or `OwnedFd` can later use or close a number that this function closed. The calls take
     // integers only, no pointer.
