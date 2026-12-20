@@ -584,8 +584,9 @@ pub struct FollowRead {
 /// Why [`Database::follow_read`] gave no changes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FollowError {
-    /// `after` is below the horizon of the database: a tombstone after it can be gone. The follower reads its state again
-    /// from the rows and follows from the horizon or later.
+    /// `after` is below the horizon of the database: a tombstone after it can be gone. The follower keeps `horizon`, then
+    /// reads its state again from the rows, then follows from `horizon`. A follow from a number above `horizon` can lose
+    /// the changes between the two numbers.
     #[error("follow_below_horizon")]
     BelowHorizon {
         /// The horizon of the database.
@@ -5194,9 +5195,29 @@ fn follow_statement(condition: &Condition<'_>, after: u64, through: u64, limit: 
     Ok((text, values))
 }
 
-/// The columns of the table `?1` in the snapshot of the read (fix rounds 1 and 2, M3): an operation can drop the table or
-/// change its columns, and commit, before it installs its schema. No row means no table.
-const FOLLOW_COLUMNS: &str = "SELECT name FROM pragma_table_info(?1)";
+/// The columns of the table `?1` and their declared types in the snapshot of the read (fix rounds 1 and 2, M3; final
+/// wave, R32): an operation can drop the table or change its columns or their types, and commit, before it installs its
+/// schema. No row means no table. The limit that stays: a change that keeps the declared type (the values of an enum,
+/// the shape of a json field, a relation to another target) is not seen here. A read of the old schema then takes
+/// such a row as it is, and one batch can come late, until the next read after the install gives `CollectionsChanged`.
+const FOLLOW_COLUMNS: &str = "SELECT name, type FROM pragma_table_info(?1)";
+
+/// The type affinity of the declared column type `declared`, by the rules of SQLite (section 3.1 of its data types
+/// page), so that `INT` and `INTEGER` are one type.
+fn affinity(declared: &str) -> &'static str {
+    let upper = declared.to_ascii_uppercase();
+    if upper.contains("INT") {
+        "INTEGER"
+    } else if ["CHAR", "CLOB", "TEXT"].iter().any(|part| upper.contains(part)) {
+        "TEXT"
+    } else if upper.is_empty() || upper.contains("BLOB") {
+        "BLOB"
+    } else if ["REAL", "FLOA", "DOUB"].iter().any(|part| upper.contains(part)) {
+        "REAL"
+    } else {
+        "NUMERIC"
+    }
+}
 
 /// The end of a follow read on a reader's transaction.
 enum FollowOutcome {
@@ -5204,13 +5225,14 @@ enum FollowOutcome {
     Read(FollowRead),
     /// `after` is below this horizon.
     Below(u64),
-    /// A followed collection is not in the schema, or its table (or a column of a field) is not in the snapshot.
+    /// A followed collection is not in the schema, or its table (or a column of a field, with the declared type of the
+    /// field) is not in the snapshot.
     Changed,
 }
 
 /// The live rows and the tombstones of `collection` with `after < seq <= through`, at most `limit` of each, added to `out`.
 /// `false` (and nothing read) when the schema has no `collection`, or the snapshot has no table of it or no column of one
-/// of its fields.
+/// of its fields with the declared type of that field.
 fn follow_collection(
     conn: &Connection,
     schema: &Schema,
@@ -5225,12 +5247,16 @@ fn follow_collection(
     };
     let mut statement = conn.prepare(FOLLOW_COLUMNS).map_err(storage)?;
     let columns = statement
-        .query_map([collection.table()], |r| r.get::<_, String>(0))
+        .query_map([collection.table()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(storage)?
-        .collect::<Result<std::collections::BTreeSet<String>, _>>()
+        .collect::<Result<std::collections::BTreeMap<String, String>, _>>()
         .map_err(storage)?;
-    // No column: the snapshot has no table. A field with no column: the table is of another schema.
-    let fits = definition.fields.keys().map(String::as_str).chain(["_version", "_seq"]).all(|field| columns.contains(field));
+    // No column: the snapshot has no table. A field with no column, or with a column of another type: the table is of
+    // another schema.
+    let expected = definition.fields.iter().map(|(field, spec)| (field.as_str(), spec.field_type.column_type()));
+    let fits = expected
+        .chain([("_version", "INTEGER"), ("_seq", "INTEGER")])
+        .all(|(field, column_type)| columns.get(field).is_some_and(|declared| affinity(declared) == column_type));
     if !fits {
         return Ok(false);
     }

@@ -302,3 +302,62 @@ fn changed_columns_are_a_changed_set() {
     assert_eq!(fx.db.follow_read(&[items(), fbx], after), Err(FollowError::CollectionsChanged));
     assert!(fx.db.follow_read(&[items()], after).is_ok());
 }
+
+/// F11 (final wave of mail-1b, item R32): a table whose column of a field has another declared type (an operation
+/// changed the type of a field from text to int, and did not install its schema yet) is `CollectionsChanged`, not a
+/// storage error at the read of a row. The twin: the same table made again with the type of the schema passes.
+#[test]
+fn a_changed_column_type_is_a_changed_set() {
+    for (declared, changed) in [("INTEGER", true), ("TEXT", false)] {
+        let fx = open();
+        let make = match declared {
+            "INTEGER" => {
+                r#"DROP TABLE "fbx_items"; CREATE TABLE "fbx_items" ("id" TEXT PRIMARY KEY NOT NULL, "title" INTEGER,
+                "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;"#
+            }
+            _ => {
+                r#"DROP TABLE "fbx_items"; CREATE TABLE "fbx_items" ("id" TEXT PRIMARY KEY NOT NULL, "title" TEXT,
+                "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;"#
+            }
+        };
+        fx.db.with_writer(move |conn| conn.execute_batch(make)).unwrap().unwrap();
+        let after = fx.db.horizon().unwrap();
+        let fbx = CollectionName::parse("fbx/items").unwrap();
+        let read = fx.db.follow_read(&[items(), fbx], after);
+        assert_eq!(read == Err(FollowError::CollectionsChanged), changed, "the title column is {declared}: {read:?}");
+    }
+}
+
+/// F12 (final wave of mail-1b, item 8, ruling R37): the delete of a user or of a group removes its memberships by the
+/// foreign key (`ON DELETE CASCADE`), and a follow of `group_members` sees each membership go: the cascade writes a
+/// tombstone, as a direct delete does. Each path of a delete: a record write of a group, a record write of a user, and
+/// the system write of a user (the path of `ops::user_delete`). The twin: the other membership stays, with no change.
+#[test]
+fn a_cascade_delete_of_a_membership_is_followed() {
+    for path in ["group", "user", "system user"] {
+        let fx = open();
+        let users = CollectionName::parse("users").unwrap();
+        let (ann, bob, staff, dev) = (test_id("ann"), test_id("bob"), test_id("staff"), test_id("dev"));
+        let (gone, kept) = (test_id("m-gone"), test_id("m-kept"));
+        // `gone` is the membership of ann in staff; `kept` is the membership of bob in dev.
+        fx.write(vec![
+            Op::Insert { collection: users.clone(), row: row(&[("id", text(&ann))]) },
+            Op::Insert { collection: users.clone(), row: row(&[("id", text(&bob))]) },
+            Op::Insert { collection: groups(), row: row(&[("id", text(&staff)), ("name", text("staff"))]) },
+            Op::Insert { collection: groups(), row: row(&[("id", text(&dev)), ("name", text("dev"))]) },
+            Op::Insert { collection: members(), row: row(&[("id", text(&gone)), ("group_id", text(&staff)), ("user", text(&ann))]) },
+            Op::Insert { collection: members(), row: row(&[("id", text(&kept)), ("group_id", text(&dev)), ("user", text(&bob))]) },
+        ]);
+        let after = fx.db.seq().unwrap();
+        let deleted = match path {
+            "group" => fx.write(vec![Op::Delete { collection: groups(), id: staff.as_str().into() }]),
+            "user" => fx.write(vec![Op::Delete { collection: users.clone(), id: ann.as_str().into() }]),
+            _ => {
+                let op = Op::Delete { collection: users.clone(), id: ann.as_str().into() };
+                fx.db.system_write(vec![op], |_| Ok::<(), ferrobase_data::WriteError>(())).unwrap().0
+            }
+        };
+        let read = fx.db.follow_read(&[members()], after).unwrap();
+        assert_eq!(shape(&read.changes), vec![(members().to_string(), gone.clone(), deleted, true)], "the delete of a {path}");
+    }
+}

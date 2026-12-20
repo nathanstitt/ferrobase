@@ -261,6 +261,17 @@ impl FieldType {
             FieldType::File(_) => "file",
         }
     }
+
+    /// The declared type of the column of a field of this type: `TEXT`, `INTEGER` or `REAL`. The DDL of a migration and
+    /// the column check of a follow read use it.
+    #[must_use]
+    pub fn column_type(&self) -> &'static str {
+        match self {
+            FieldType::Text | FieldType::Enum(_) | FieldType::Json | FieldType::Relation { .. } | FieldType::File(_) => "TEXT",
+            FieldType::Int | FieldType::Bool | FieldType::Date => "INTEGER",
+            FieldType::Real => "REAL",
+        }
+    }
 }
 
 /// One field of a collection.

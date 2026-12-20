@@ -139,6 +139,58 @@ async fn a_package_follows_group_writes() {
     assert!(!changes.iter().any(|(_, id)| *id == test_id("team-a")), "the group was written before the follow: {changes:?}");
 }
 
+/// The (collection, id) of each change of each batch that is a delete.
+fn deletes(seen: &Value) -> Vec<(String, String)> {
+    let batches = seen["batches"].as_array().expect("batches");
+    batches
+        .iter()
+        .flat_map(|batch| batch["changes"].as_array().expect("changes").iter())
+        .filter(|change| change["deleted"] == true)
+        .map(|change| (change["collection"].as_str().expect("a collection").to_string(), change["id"].as_str().expect("an id").to_string()))
+        .collect()
+}
+
+/// F12 (final wave of mail-1b, item 8, ruling R37): with the core migrations of the binary, the delete of a user (the
+/// command `auth delete-user`) and the delete of a group (a sync write) remove their memberships by the foreign key, and
+/// the follow of fbtest sees each membership go. The twin: a membership of a user and a group that stay is not in a
+/// batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_follows_cascade_deletes_of_memberships() {
+    let (app, data) = (fbtest_app(), private_dir());
+    let server = start(app.path(), data.path());
+    create(data.path(), "admin", "admin");
+    let mut boss = socket(&server, data.path(), "admin").await;
+    for name in ["bob", "cara"] {
+        token_for(data.path(), name);
+    }
+    let made = json!([
+        {"op": "insert", "collection": "user_groups", "row": {"id": test_id("team-a"), "name": "team-a"}},
+        {"op": "insert", "collection": "user_groups", "row": {"id": test_id("team-b"), "name": "team-b"}},
+        {"op": "insert", "collection": "group_members", "row": {"id": test_id("m-bob"), "group_id": test_id("team-a"), "user": test_id("bob")}},
+        {"op": "insert", "collection": "group_members", "row": {"id": test_id("m-cara"), "group_id": test_id("team-b"), "user": test_id("cara")}},
+        {"op": "insert", "collection": "group_members", "row": {"id": test_id("m-kept"), "group_id": test_id("team-a"), "user": test_id("cara")}}
+    ]);
+    write(&mut boss, "w1", made).await;
+
+    follow_from_now(&server).await;
+    let deleted = auth_json(data.path(), &["delete-user", "--user", &test_id("bob")], "");
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    let group = json!([{"op": "delete", "collection": "user_groups", "id": test_id("team-b")}]);
+    let last = write(&mut boss, "w2", group).await;
+
+    let seen = seen(&server, 1, last).await;
+    let mut deletes = deletes(&seen);
+    deletes.sort();
+    let mut expected = vec![
+        ("group_members".to_string(), test_id("m-bob")),
+        ("group_members".to_string(), test_id("m-cara")),
+        ("user_groups".to_string(), test_id("team-b")),
+    ];
+    expected.sort();
+    assert_eq!(deletes, expected, "the deletes of the follow");
+    assert!(!changes(&seen).iter().any(|(_, id)| *id == test_id("m-kept")), "the twin: the kept membership is not in a batch");
+}
+
 /// F6 `follow_waits_for_a_commit`: with no new change, `next` does not return: the route sees the task in its first call
 /// of `next` with no batch. The test writes an item after it sees that; the first batch then holds the item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
