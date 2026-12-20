@@ -312,6 +312,7 @@ fn a_peer_reaches_a_rust_package() {
     let added: Vec<&str> = log.lines().filter(|line| line.contains("rust_package_added_as_peer")).collect();
     assert!(!added.iter().any(|line| line.contains("fbtest")), "a named package is not added as a peer: {log}");
     assert_eq!(added.len(), 1, "{log}");
+    assert!(added[0].contains("the package dav is installed because the package drive needs it"), "{log}");
 }
 
 /// P5: server code cannot read or write a private table; the collection table of a peer is open.

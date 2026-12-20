@@ -3136,11 +3136,14 @@ impl Connection {
     }
 
     /// The frames of one turn, with the queued channel messages before the first `callResult` (see
-    /// [`channel_frames_before_results`]). The queue may send under the guard of its own arm of the loop: no commit is
-    /// queued and none waits for a feed permit (plan 2d-2, rulings 9 and 10).
+    /// [`channel_frames_before_results`]).
     fn with_channel_frames_first(&self, outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
-        let may_send = self.queued.is_empty() && self.commit_wait.is_none();
-        channel_frames_before_results(outgoing, may_send, || self.channel_frames())
+        let gate = ChannelGate {
+            commits_queued: !self.queued.is_empty(),
+            commit_waits: self.commit_wait.is_some(),
+            closes: self.close_with.is_some(),
+        };
+        channel_frames_before_results(outgoing, gate, || self.channel_frames())
     }
 
     /// A `chunsub`: ends the channel subscription `id` (its drop removes it from the hub's table and cancels a run of its
@@ -5405,17 +5408,29 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
     drop(close_place);
 }
 
-/// `outgoing`, with the frames of `channel_frames` before its first `callResult` when `may_send` holds. Server code
+/// The state of a connection after a turn that decides whether its channel queue may send in that turn.
+#[derive(Clone, Copy, Debug, Default)]
+struct ChannelGate {
+    /// A commit is queued: the queue waits for it (plan 2d-2, ruling 9), as its own arm of the loop does.
+    commits_queued: bool,
+    /// A commit waits for a feed permit: a message after it waits for its recheck (plan 2d-2, ruling 10).
+    commit_waits: bool,
+    /// The connection closes after this turn (`close_with`, for example `session_ended`): the caller lost its session,
+    /// so no queued message goes to it.
+    closes: bool,
+}
+
+/// `outgoing`, with the frames of `channel_frames` before its first `callResult` when `gate` is open. Server code
 /// publishes before its function answers: the message is in the queue of the connection before the call ends. When the
 /// connection task wakes with both ready, the biased loop takes the call first, and without this the `callResult` would
 /// go out before the `chmsg` of its own publish. The queue is drained only for a turn that has a `callResult`, so a turn
 /// with no call leaves it to its own arm; the drain takes at most the bound of the queue.
 fn channel_frames_before_results(
     mut outgoing: Vec<ServerMessage>,
-    may_send: bool,
+    gate: ChannelGate,
     channel_frames: impl FnOnce() -> Vec<ServerMessage>,
 ) -> Vec<ServerMessage> {
-    if !may_send {
+    if gate.commits_queued || gate.commit_waits || gate.closes {
         return outgoing;
     }
     let Some(first) = outgoing.iter().position(|frame| matches!(frame, ServerMessage::CallResult { .. })) else {
@@ -5433,15 +5448,15 @@ mod tests {
 
     use std::sync::atomic::AtomicU64;
 
-    use super::{Hub, channel_frames_before_results, fallback_random, origin_allowed};
+    use super::{ChannelGate, Hub, channel_frames_before_results, fallback_random, origin_allowed};
     use crate::channels::{ChannelQueue, Published};
     use crate::limits::{HubConfig, Limits};
     use crate::protocol::ServerMessage;
 
     /// The CI failure of `a_swap_closes_a_changed_channel_and_keeps_the_same_one`: a call whose function published, and
     /// whose answer is ready at the same turn as the queued `chmsg` of that publish. The `chmsg` goes out first. The
-    /// twins: when the queue may not send (a commit waits), the turn is as it was and the message stays queued; a turn
-    /// with no `callResult` does not drain the queue.
+    /// twins: when the queue may not send (a commit is queued or waits, or the connection closes after the turn), the turn
+    /// is as it was and the message stays queued; a turn with no `callResult` does not drain the queue.
     #[test]
     fn a_queued_channel_message_goes_before_the_call_result_of_the_same_turn() {
         let queue = ChannelQueue::new(4);
@@ -5458,12 +5473,19 @@ mod tests {
         };
         queue.push("h1", 1, published());
 
-        let held = channel_frames_before_results(vec![result()], false, || queue.drain(|_, _| true));
-        assert_eq!(kinds(&held), ["callResult"], "a waiting commit holds the queue");
-        let no_call = channel_frames_before_results(Vec::new(), true, || queue.drain(|_, _| true));
+        let closed = [
+            ("a queued commit holds the queue", ChannelGate { commits_queued: true, ..ChannelGate::default() }),
+            ("a waiting commit holds the queue", ChannelGate { commit_waits: true, ..ChannelGate::default() }),
+            ("a connection that closes gets no queued message", ChannelGate { closes: true, ..ChannelGate::default() }),
+        ];
+        for (what, gate) in closed {
+            let held = channel_frames_before_results(vec![result()], gate, || queue.drain(|_, _| true));
+            assert_eq!(kinds(&held), ["callResult"], "{what}");
+        }
+        let no_call = channel_frames_before_results(Vec::new(), ChannelGate::default(), || queue.drain(|_, _| true));
         assert!(no_call.is_empty(), "a turn with no callResult leaves the queue to its arm");
 
-        let sent = channel_frames_before_results(vec![result()], true, || queue.drain(|_, _| true));
+        let sent = channel_frames_before_results(vec![result()], ChannelGate::default(), || queue.drain(|_, _| true));
         assert_eq!(kinds(&sent), ["chmsg", "callResult"]);
         assert!(queue.drain(|_, _| true).is_empty(), "the message went out one time");
     }

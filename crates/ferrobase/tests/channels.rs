@@ -328,7 +328,8 @@ async fn a_swap_closes_a_changed_channel_and_keeps_the_same_one() {
     alice.send(json!({ "t": "chpub", "id": "h3", "data": "after" })).await;
     assert_eq!(chsub_answer(&mut alice, "h3").await, "not_subscribed");
 
-    // The publish goes out before the function answers, so the `chmsg` comes before the `callResult`.
+    // The publish goes out before the function answers, and no commit of this connection is queued or waits, so the
+    // `chmsg` comes before the `callResult` (sync-2d design, section 9.3, "Order of a call").
     let (sent, before) = call_value(&mut alice, "c1", "notes.publish", &json!({ "channel": "notes.news:k", "data": { "n": 2 } })).await;
     assert_eq!(sent, json!({ "ok": true }));
     let message = before.iter().find(|frame| frame["t"] == "chmsg").unwrap_or_else(|| panic!("no chmsg in {before:?}"));
