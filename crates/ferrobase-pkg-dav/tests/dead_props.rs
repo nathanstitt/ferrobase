@@ -89,3 +89,34 @@ fn a_failed_request_writes_nothing() {
     assert!(DeadProps::check(&db, "ann", "drive:r1", &good).unwrap().iter().all(|(_, status)| *status == 200));
     assert!(DeadProps::get(&db, "ann", "drive:r1").unwrap().is_empty(), "check writes nothing");
 }
+
+/// Fix round 1, I1: `apply_saving` gives the rows before the write of each name that it touched, and `restore` puts
+/// them back: an overwritten value comes back, a new name goes, a removed name comes back. Another user's rows and the
+/// segment of the server stay as they are.
+#[test]
+fn a_restore_undoes_an_apply() {
+    let (db, _dir) = db();
+    DeadProps::apply(&db, "ann", "drive:r1", &[set("color", "blue"), set("size", "big")], 1).unwrap();
+    DeadProps::apply(&db, "bob", "drive:r1", &[set("color", "green")], 1).unwrap();
+    DeadProps::set_segment(&db, "ann", "drive:r1", "seg", 1).unwrap();
+    let before = DeadProps::get(&db, "ann", "drive:r1").unwrap();
+
+    let ops = [set("color", "red"), set("new", "v"), PatchOp::Remove(PropName::new("urn:x", "size"))];
+    let (statuses, prior) = DeadProps::apply_saving(&db, "ann", "drive:r1", &ops, 2).unwrap();
+    assert!(statuses.iter().all(|(_, status)| *status == 200), "{statuses:?}");
+    assert_eq!(names(&DeadProps::get(&db, "ann", "drive:r1").unwrap()), ["color", "new"]);
+    DeadProps::restore(&db, &prior).unwrap();
+    assert_eq!(DeadProps::get(&db, "ann", "drive:r1").unwrap(), before);
+    assert_eq!(DeadProps::get(&db, "bob", "drive:r1").unwrap()[0].1.xml, "green");
+    assert_eq!(DeadProps::segment_of(&db, "ann", "drive:r1").unwrap().as_deref(), Some("seg"));
+}
+
+/// Fix round 1, M6: a name of the server is left out by `get` also when its stored value has the form of a dead value
+/// (the segment of a client can be any text).
+#[test]
+fn a_server_name_with_a_dead_value_form_is_not_listed() {
+    let (db, _dir) = db();
+    DeadProps::set_segment(&db, "ann", "drive:r1", r#"{"xml":"x","lang":null}"#, 1).unwrap();
+    DeadProps::apply(&db, "ann", "drive:r1", &[set("color", "blue")], 1).unwrap();
+    assert_eq!(names(&DeadProps::get(&db, "ann", "drive:r1").unwrap()), ["color"]);
+}

@@ -10,7 +10,7 @@
 use axum::body::Body;
 use axum::response::Response;
 use ferrobase_data::{Row, Value};
-use ferrobase_packages::package_data::DataError;
+use ferrobase_packages::package_data::{DataError, PackageData};
 use serde_json::json;
 
 use crate::auth::server_error;
@@ -129,17 +129,34 @@ pub async fn proppatch(target: &Target<'_>, body: Body) -> Result<Response, DavE
     if !all_good(&outcomes) {
         return Ok(answer(root, path, resource, &ops, outcomes));
     }
-    if let Some(plan) = &rename
-        && let Err(refused) = write_rename(target, plan).await?
+    // The dead ops are written first, in `dav`'s own table, with the rows that they replace; a rename that is refused or
+    // fails after them puts those rows back. No rule or hook touches `_dav_props`, so no rule can refuse the undo.
+    let mut prior = None;
+    if let Some(key) = key
+        && !dead_ops.is_empty()
     {
-        outcomes[plan.index] = Some(refused);
-        return Ok(answer(root, path, resource, &ops, outcomes));
-    }
-    if let Some(key) = key {
         let now = state.clock.now_ms();
-        let statuses = blocking(move || DeadProps::apply(&db, &user_id, &key, &dead_ops, now)).await?;
+        let (db, user_id) = (db.clone(), user_id.clone());
+        let (statuses, saved) = blocking(move || DeadProps::apply_saving(&db, &user_id, &key, &dead_ops, now)).await?;
         for ((_, status), index) in statuses.into_iter().zip(&dead_index) {
             outcomes[*index] = Some(dead_outcome(status));
+        }
+        // A refused apply wrote nothing (another request of the user changed the names after the check).
+        if !all_good(&outcomes) {
+            return Ok(answer(root, path, resource, &ops, outcomes));
+        }
+        prior = Some(saved);
+    }
+    if let Some(plan) = &rename {
+        let renamed = write_rename(target, plan).await;
+        if !matches!(renamed, Ok(Ok(()))) {
+            if let Some(prior) = prior {
+                blocking(move || DeadProps::restore(&db, &prior)).await.inspect_err(|_| {
+                    tracing::error!(event = "dav_props_restore_failed", "the dead properties of a refused PROPPATCH were not put back");
+                })?;
+            }
+            outcomes[plan.index] = Some(renamed?.err().unwrap_or((500, None)));
+            return Ok(answer(root, path, resource, &ops, outcomes));
         }
     }
     Ok(answer(root, path, resource, &ops, outcomes))
@@ -226,7 +243,9 @@ async fn write_rename(target: &Target<'_>, plan: &Rename<'_>) -> Result<Result<(
     let answer = match call_hook(state, mapping, &entry.package, HookEvent::BeforeWrite, input, &user.user()).await {
         Ok(answer) => answer,
         Err(DavError::HookRefused { status: 403, .. }) => return Ok(Err(need_privileges())),
-        Err(DavError::HookRefused { status: status @ (409 | 507), .. }) => return Ok(Err((status, None))),
+        Err(DavError::HookRefused { status: 409, .. }) => return Ok(Err((409, None))),
+        // An app quota: the same element as the limits of the dead properties.
+        Err(DavError::HookRefused { status: 507, .. }) => return Ok(Err(dead_outcome(507))),
         Err(error) => return Err(error),
     };
     let mut set = Row::from([(entry.name_field.clone(), Value::Text(plan.name.clone()))]);
@@ -239,17 +258,60 @@ async fn write_rename(target: &Target<'_>, plan: &Rename<'_>) -> Result<Result<(
         tracing::error!(event = "dav_no_data", "the binary gave the package no data parts");
         return Err(server_error());
     };
-    let items = entry.items.clone();
-    blocking(move || match data.update(&items, &id, set, version) {
-        Ok(_) => Ok(Ok(())),
-        Err(DataError::Rule | DataError::Hook { .. }) => Ok(Err(need_privileges())),
-        // The row changed after the resolve read it, or another row holds a unique value.
-        Err(DataError::Stale | DataError::Conflict) => Ok(Err((409, None))),
-        Err(DataError::Validation { .. }) => Ok(Err((400, None))),
-        Err(DataError::NotFound) => Ok(Err((404, None))),
-        Err(error) => Err(read_error(&error)),
+    let (items, name_field, deleted_at) = (entry.items.clone(), entry.name_field.clone(), entry.deleted_at.clone());
+    blocking(move || {
+        let mut version = version;
+        for attempt in 0..2 {
+            match data.update(&items, &id, set.clone(), version) {
+                Ok(_) => return Ok(Ok(())),
+                // Spec 9.5 (plan Task 7 ruling M1): with no `If-Match` the write goes on. The row changed after the resolve
+                // read it: read it again, check the rule again, and write one more time; a second change is 409.
+                Err(DataError::Stale) if attempt == 0 => match again(&data, (&items, &id, &name_field), deleted_at.as_deref(), &set)? {
+                    Ok(next) => version = next,
+                    Err(refused) => return Ok(Err(refused)),
+                },
+                Err(error) => return refusal_of(error),
+            }
+        }
+        Ok(Err((409, None)))
     })
     .await
+}
+
+/// The outcome of a refused update of a rename; the error of the request for a fault.
+fn refusal_of(error: DataError) -> Result<Result<(), Outcome>, DavError> {
+    match error {
+        DataError::Rule | DataError::Hook { .. } => Ok(Err(need_privileges())),
+        // The row changed twice after the resolve read it, or another row holds a unique value.
+        DataError::Stale | DataError::Conflict => Ok(Err((409, None))),
+        DataError::Validation { .. } => Ok(Err((400, None))),
+        DataError::NotFound => Ok(Err((404, None))),
+        error => Err(read_error(&error)),
+    }
+}
+
+/// The new `_version` of the row `id` of `items`, read again as the user, after the update rule passed again for the new
+/// name in `set`. A row that is gone, hidden or soft-deleted is 404; a rule that now refuses is 403 `need-privileges`.
+fn again(
+    data: &PackageData,
+    (items, id, name_field): (&str, &str, &str),
+    deleted_at: Option<&str>,
+    set: &Row,
+) -> Result<Result<Option<i64>, Outcome>, DavError> {
+    let Some(row) = data.get(items, id).map_err(|error| read_error(&error))? else { return Ok(Err((404, None))) };
+    if deleted_at.is_some_and(|column| !matches!(row.get(column), None | Some(Value::Null))) {
+        return Ok(Err((404, None)));
+    }
+    let check = Row::from([(name_field.to_string(), set.get(name_field).cloned().unwrap_or(Value::Null))]);
+    match data.can_update(items, id, &check) {
+        Ok(true) => {}
+        Ok(false) | Err(DataError::NotFound) => return Ok(Err(need_privileges())),
+        Err(error) => return Err(read_error(&error)),
+    }
+    Ok(Ok(match row.get("_version") {
+        Some(Value::Int(version)) => Some(*version),
+        _ => None,
+    }))
 }
 
 #[cfg(test)]

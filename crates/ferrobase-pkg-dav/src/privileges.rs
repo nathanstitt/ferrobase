@@ -34,11 +34,13 @@ impl Privileges {
         Privileges { read: true, ..Privileges::default() }
     }
 
-    /// The local names of the privileges that hold, in the order of RFC 3744.
+    /// The local names of the privileges that hold, in the order of RFC 3744. `read-current-user-privilege-set` holds
+    /// with `read` (spec 12): a user who reads a resource reads this set.
     #[must_use]
     pub fn names(&self) -> Vec<&'static str> {
         [
             (self.read, "read"),
+            (self.read, "read-current-user-privilege-set"),
             (self.write_content, "write-content"),
             (self.bind, "bind"),
             (self.unbind, "unbind"),
@@ -135,8 +137,8 @@ mod tests {
     #[test]
     fn the_names_follow_rfc_3744_order() {
         let all = Privileges { read: true, write_content: true, bind: true, unbind: true, write_properties: true };
-        assert_eq!(all.names(), ["read", "write-content", "bind", "unbind", "write-properties"]);
-        assert_eq!(Privileges::read_only().names(), ["read"]);
+        assert_eq!(all.names(), ["read", "read-current-user-privilege-set", "write-content", "bind", "unbind", "write-properties"]);
+        assert_eq!(Privileges::read_only().names(), ["read", "read-current-user-privilege-set"]);
         assert!(Privileges::default().names().is_empty());
     }
 }

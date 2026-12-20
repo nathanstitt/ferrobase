@@ -242,10 +242,23 @@ fn dead_properties_are_per_user_and_bounded() {
         assert!(part.contains("HTTP/1.1 403"), "{ops}: {xml}");
         assert!(part.contains("<D:cannot-modify-protected-property/>"), "{ops}: {xml}");
     }
+
+    // Fix round 1, I2: the stored name `{urn:x}local` has at most 1024 bytes (7 + 1017); one byte more is 507.
+    let other = format!("/dav/files/{ann}/drive/Documents/Shared/c.pdf");
+    let named = |local: &str| set(&format!("<X:{local}>v</X:{local}>"));
+    let at_bound = "n".repeat(1017);
+    let answer = proppatch(&ann_client, &other, &named(&at_bound));
+    assert_eq!(status_of(&answer.xml(), &format!("<{at_bound} xmlns=\"urn:x\"")), Some(200), "a name of 1024 bytes: {}", shown(&answer));
+    let over = "n".repeat(1018);
+    let answer = proppatch(&ann_client, &other, &named(&over));
+    let xml = answer.xml();
+    assert_eq!(status_of(&xml, &format!("<{over} xmlns=\"urn:x\"")), Some(507), "a name of 1025 bytes: {}", shown(&answer));
+    assert!(propstat_of(&xml, &format!("<{over} ")).is_some_and(|part| part.contains("<D:insufficient-storage/>")), "{xml}");
 }
 
 /// P5 (spec 12): the privileges come from the rules as the signed-in user. Bob (a `reader` share of `Shared`) has `read`
-/// only on `Shared/a.txt` and on `Shared/`; Ann (the owner) has the five privileges on the file.
+/// (and `read-current-user-privilege-set`) only on `Shared/a.txt` and on `Shared/`; Ann (the owner) has each privilege
+/// on the file.
 #[test]
 fn privileges_follow_the_rules() {
     let dav = DavApp::start();
@@ -254,10 +267,11 @@ fn privileges_follow_the_rules() {
     for path in [format!("/dav/files/{bob}/drive/Shared/a.txt"), format!("/dav/files/{bob}/drive/Shared/")] {
         let answer = propfind(&dav.client(BOB), &path, Some("0"), &body);
         assert_eq!(answer.status, 207, "{path}: {}", shown(&answer));
-        assert_eq!(privileges(&answer.xml()), ["read"], "{path}: {}", shown(&answer));
+        assert_eq!(privileges(&answer.xml()), ["read", "read-current-user-privilege-set"], "{path}: {}", shown(&answer));
     }
     let answer = propfind(&dav.client(ANN), &format!("/dav/files/{ann}/drive/Documents/Shared/a.txt"), Some("0"), &body);
-    assert_eq!(privileges(&answer.xml()), ["read", "write-content", "bind", "unbind", "write-properties"], "{}", shown(&answer));
+    let all = ["read", "read-current-user-privilege-set", "write-content", "bind", "unbind", "write-properties"];
+    assert_eq!(privileges(&answer.xml()), all, "{}", shown(&answer));
     assert!(!answer.xml().contains("<D:acl/>"), "no DAV:acl: {}", shown(&answer));
 }
 
@@ -311,4 +325,82 @@ fn options_lists_the_classes() {
         assert_eq!(answer.header("DAV"), Some(classes), "{path}");
         assert_eq!(answer.header("Allow"), Some(allow.as_str()), "{path}");
     }
+}
+
+/// A `dav.hooks` entry of `drive` for the tests of fix round 1: a rename to `refused.txt` is refused with 409, to
+/// `full.txt` with 507, and a rename to `touched.txt` writes the row first (its `_version` goes up between the resolve
+/// and the write: a stale row, made at a fixed point).
+const HOOK: &str = "\nregistries.provide('dav.hooks', async (input, ctx) => {\n\
+    const name = input.set ? input.set.name : undefined\n\
+    if (name === 'refused.txt') return { refuse: { status: 409, reason: 'the name is taken' } }\n\
+    if (name === 'full.txt') return { refuse: { status: 507, reason: 'over quota' } }\n\
+    if (name === 'touched.txt' && typeof input.resource === 'string') await ctx.db.update('drive/items', input.resource, { updated: 1 })\n\
+    return { ok: true }\n\
+})\n";
+
+/// A seeded app whose `drive` package has [`HOOK`].
+fn hooked_app() -> DavApp {
+    DavApp::start_edited(
+        |app| {
+            let path = app.join("packages/drive/server/index.ts");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text + HOOK).unwrap();
+        },
+        &[],
+    )
+}
+
+/// The dead properties `X:color` and `X:new` of `path` for `client`, as their value or `None` for a 404.
+fn colors(client: &DavClient, path: &str) -> (Option<String>, Option<String>) {
+    let answer = propfind(client, path, Some("0"), &prop_body("<X:color xmlns:X=\"urn:x\"/><X:new xmlns:X=\"urn:x\"/>"));
+    let xml = answer.xml();
+    let value = |local: &str| {
+        let start = format!("<{local} xmlns=\"urn:x\">");
+        xml.split(&start).nth(1).and_then(|rest| rest.split(&format!("</{local}>")).next()).map(str::to_string)
+    };
+    (value("color"), value("new"))
+}
+
+/// Fix round 1, I1 (RFC 4918 section 9.2): a PROPPATCH with dead ops and a rename that the hook refuses after the dead
+/// write leaves the dead properties as they were: the overwritten one has its old value and the new one is gone. The
+/// answer has the refusal of the rename and 424 for the others. A 507 of the hook has `insufficient-storage` (M5). The
+/// twin: the same request with a name that the hook takes writes both.
+#[test]
+fn a_refused_rename_leaves_the_dead_properties() {
+    let dav = hooked_app();
+    let client = dav.client(ANN);
+    let file = format!("/dav/files/{}/drive/Documents/Shared/a.txt", dav.seeded.ann);
+    let answer = proppatch(&client, &file, &set("<X:color>blue</X:color>"));
+    assert_eq!(status_of(&answer.xml(), "<color xmlns=\"urn:x\""), Some(200), "{}", shown(&answer));
+
+    let ops = |name: &str| set(&format!("<X:color>red</X:color><X:new>v</X:new><D:displayname>{name}</D:displayname>"));
+    let answer = proppatch(&client, &file, &ops("refused.txt"));
+    let xml = answer.xml();
+    assert_eq!(status_of(&xml, "<D:displayname"), Some(409), "{xml}");
+    assert_eq!(status_of(&xml, "<color xmlns=\"urn:x\""), Some(424), "{xml}");
+    assert_eq!(status_of(&xml, "<new xmlns=\"urn:x\""), Some(424), "{xml}");
+    assert_eq!(colors(&client, &file), (Some("blue".to_string()), None), "the dead write is undone");
+
+    let answer = proppatch(&client, &file, &ops("full.txt"));
+    let xml = answer.xml();
+    assert_eq!(status_of(&xml, "<D:displayname"), Some(507), "{xml}");
+    assert!(propstat_of(&xml, "<D:displayname").is_some_and(|part| part.contains("<D:insufficient-storage/>")), "{xml}");
+    assert_eq!(colors(&client, &file), (Some("blue".to_string()), None), "the dead write is undone");
+
+    let answer = proppatch(&client, &file, &ops("e.txt"));
+    assert_eq!(status_of(&answer.xml(), "<D:displayname"), Some(200), "{}", shown(&answer));
+    let renamed = file.replace("a.txt", "e.txt");
+    assert_eq!(colors(&client, &renamed), (Some("red".to_string()), Some("v".to_string())), "both are written");
+}
+
+/// Fix round 1, M1 (spec 9.5): the row changes between the resolve and the write of a rename (the hook writes it): the
+/// rename reads the row again and writes it one more time, and passes.
+#[test]
+fn a_stale_rename_is_tried_again() {
+    let dav = hooked_app();
+    let client = dav.client(ANN);
+    let folder = format!("/dav/files/{}/drive/Documents/Shared", dav.seeded.ann);
+    let answer = proppatch(&client, &format!("{folder}/b.txt"), &set("<D:displayname>touched.txt</D:displayname>"));
+    assert_eq!(status_of(&answer.xml(), "<D:displayname"), Some(200), "{}", shown(&answer));
+    assert_eq!(propfind(&client, &format!("{folder}/touched.txt"), Some("0"), "").status, 207, "the row is renamed");
 }

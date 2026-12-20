@@ -22,6 +22,18 @@ pub const MAX_PROPS: usize = 64;
 /// The most bytes of the value of one dead property (spec 13.5).
 pub const MAX_VALUE_BYTES: usize = 4096;
 
+/// The most bytes of the stored name `{namespace}local` of one dead property (fix round 1, I2).
+pub const MAX_NAME_BYTES: usize = 1024;
+
+/// The rows of one user on one resource before an [`DeadProps::apply_saving`], for each name that it touched: the
+/// stored value and time, or `None` for a name that had no row. [`DeadProps::restore`] puts them back.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Prior {
+    user: String,
+    resource: String,
+    rows: Vec<(String, Option<(String, i64)>)>,
+}
+
 /// The name of the private segment of a collection that a client made at a name that is not a ULID (plan ruling 23).
 const SEGMENT: &str = "{urn:ferrobase:dav}segment";
 
@@ -85,7 +97,13 @@ fn judge(mut names: BTreeSet<String>, ops: &[PatchOp]) -> (Vec<(PropName, u16)>,
     for op in ops {
         let (name, status) = match op {
             PatchOp::Set(name, _) | PatchOp::Remove(name) if is_protected(name) => (name, 403),
-            PatchOp::Set(name, value) if value.xml.len() > MAX_VALUE_BYTES => (name, 507),
+            // The stored name and `xml:lang` are bounded too: else a long name would store up to `maxXmlBytes`.
+            PatchOp::Set(name, value)
+                if key_of(name).len() > MAX_NAME_BYTES
+                    || value.xml.len() + value.lang.as_ref().map_or(0, String::len) > MAX_VALUE_BYTES =>
+            {
+                (name, 507)
+            }
             PatchOp::Set(name, _) => {
                 let key = key_of(name);
                 if names.contains(&key) || names.len() < MAX_PROPS {
@@ -169,18 +187,53 @@ impl DeadProps {
     }
 
     /// Applies `ops` of `user` on `resource` in one transaction, all or nothing: each op in order; a name of the server is
-    /// 403; more than 64 properties, or a value over 4 KiB, is 507 for that property. When an op fails, nothing is written
+    /// 403; more than 64 properties, a value over 4 KiB (its `xml:lang` included), or a stored name over 1 KiB, is 507
+    /// for that property. When an op fails, nothing is written
     /// and each other op is 424. `now` is the `updated_at` of each written row.
     ///
     /// # Errors
     /// 503 when the writer is busy; 500 for a fault of the storage.
     pub fn apply(db: &PackageDb, user: &str, resource: &str, ops: &[PatchOp], now: i64) -> Result<Vec<(PropName, u16)>, DavError> {
+        DeadProps::apply_saving(db, user, resource, ops, now).map(|(statuses, _)| statuses)
+    }
+
+    /// [`DeadProps::apply`], and the rows before the write of each name that the ops touch (in the same transaction), so
+    /// that [`DeadProps::restore`] can undo the write: a PROPPATCH writes its dead ops before its rename and undoes them
+    /// when the rename is refused (RFC 4918 section 9.2). A refused apply writes nothing and gives an empty [`Prior`].
+    ///
+    /// # Errors
+    /// 503 when the writer is busy; 500 for a fault of the storage.
+    pub fn apply_saving(
+        db: &PackageDb,
+        user: &str,
+        resource: &str,
+        ops: &[PatchOp],
+        now: i64,
+    ) -> Result<(Vec<(PropName, u16)>, Prior), DavError> {
         let (user, resource, ops) = (user.to_string(), resource.to_string(), ops.to_vec());
         db.write(move |tx| {
             let names = client_names(tx, &user, &resource).map_err(|error| storage(&error))?;
             let (statuses, _) = judge(names, &ops);
+            let mut prior = Prior { user: user.clone(), resource: resource.clone(), rows: Vec::new() };
             if statuses.iter().any(|(_, status)| *status != 200) {
-                return Ok(statuses);
+                return Ok((statuses, prior));
+            }
+            let mut touched = BTreeSet::new();
+            for op in &ops {
+                let (PatchOp::Set(name, _) | PatchOp::Remove(name)) = op;
+                let key = key_of(name);
+                if !touched.insert(key.clone()) {
+                    continue;
+                }
+                let row = tx
+                    .query_row(
+                        "SELECT value, updated_at FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name = ?3",
+                        [&user, &resource, &key],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()
+                    .map_err(|error| storage(&error))?;
+                prior.rows.push((key, row));
             }
             for op in &ops {
                 match op {
@@ -196,7 +249,34 @@ impl DeadProps {
                 }
                 .map_err(|error| storage(&error))?;
             }
-            Ok(statuses)
+            Ok((statuses, prior))
+        })
+        .map_err(|error| write_error(&error))
+    }
+
+    /// Puts back the rows of `prior` in one transaction: a stored value and its time again, or no row for a name that had
+    /// none. Only the names that the apply touched change.
+    ///
+    /// # Errors
+    /// 503 when the writer is busy; 500 for a fault of the storage.
+    pub fn restore(db: &PackageDb, prior: &Prior) -> Result<(), DavError> {
+        let prior = prior.clone();
+        db.write(move |tx| {
+            for (key, row) in &prior.rows {
+                match row {
+                    Some((value, updated_at)) => tx.execute(
+                        "INSERT INTO _dav_props (user, resource, name, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT (user, resource, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        rusqlite::params![prior.user, prior.resource, key, value, updated_at],
+                    ),
+                    None => tx.execute(
+                        "DELETE FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name = ?3",
+                        rusqlite::params![prior.user, prior.resource, key],
+                    ),
+                }
+                .map_err(|error| storage(&error))?;
+            }
+            Ok(())
         })
         .map_err(|error| write_error(&error))
     }
@@ -309,6 +389,22 @@ mod tests {
         let ops = [PatchOp::Set(segment.clone(), XmlValue { xml: "x".to_string(), lang: None }), set("a", 1)];
         assert_eq!(statuses(BTreeSet::new(), &ops), [403, 424]);
         assert_eq!(statuses(BTreeSet::new(), &[PatchOp::Remove(segment)]), [403]);
+    }
+
+    /// Fix round 1, I2: the stored name has at most 1024 bytes, and `xml:lang` counts toward the 4 KiB of the value. Each
+    /// twin at the bound passes.
+    #[test]
+    fn the_name_and_the_language_are_bounded() {
+        // `{urn:x}` is 7 bytes.
+        assert_eq!(statuses(BTreeSet::new(), &[set(&"n".repeat(MAX_NAME_BYTES - 7), 1)]), [200]);
+        assert_eq!(statuses(BTreeSet::new(), &[set(&"n".repeat(MAX_NAME_BYTES - 6), 1), set("b", 1)]), [507, 424]);
+        let with_lang = |lang: usize| {
+            PatchOp::Set(PropName::new("urn:x", "a"), XmlValue { xml: "a".repeat(MAX_VALUE_BYTES - 10), lang: Some("e".repeat(lang)) })
+        };
+        assert_eq!(statuses(BTreeSet::new(), &[with_lang(10)]), [200]);
+        assert_eq!(statuses(BTreeSet::new(), &[with_lang(11)]), [507]);
+        let remove = PatchOp::Remove(PropName::new("urn:x", &"n".repeat(2 * MAX_NAME_BYTES)));
+        assert_eq!(statuses(BTreeSet::new(), &[remove]), [200], "a remove stores nothing");
     }
 
     #[test]
