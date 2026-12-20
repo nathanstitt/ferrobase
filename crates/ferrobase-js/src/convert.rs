@@ -163,8 +163,9 @@ pub const MAX_MODEL_DEPTH: usize = 512;
 /// True when the arrays and objects of the JSON text `text` nest at most `limit` deep: the scan of
 /// `ferrobase_convert::model_depth::depth_within` (this crate does not link the converter). It counts `[` and `{` against
 /// `]` and `}` outside strings, and skips the character after each `\` in a string. It allocates nothing and cannot
-/// panic; the parse after it checks the rest of the text.
-fn depth_within(text: &[u8], limit: usize) -> bool {
+/// panic; the parse after it checks the rest of the text. It is public so that the binary can test that the two scans
+/// agree.
+pub fn depth_within(text: &[u8], limit: usize) -> bool {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
@@ -483,7 +484,11 @@ mod tests {
         let bytes = |count: usize| Some(Bytes::from(vec![7_u8; count]));
         let file = r#"{"op":"convert.file","h":1,"from":"docx","to":"pdf"}"#;
         for kind in [SideKind::ConvertFile, SideKind::ConvertRead, SideKind::ConvertText] {
-            let text = if kind == SideKind::ConvertFile { file } else { r#"{"op":"convert.text","h":1,"format":"docx"}"# };
+            let text = match kind {
+                SideKind::ConvertFile => file,
+                SideKind::ConvertRead => r#"{"op":"convert.read","h":1,"format":"docx"}"#,
+                _ => r#"{"op":"convert.text","h":1,"format":"docx"}"#,
+            };
             let over = refused(read_call(kind, text, bytes(5), LIMIT));
             assert_eq!(over, ("convert_failed".to_string(), "the input is over the limit of 4 bytes".to_string()), "{kind:?}");
             assert!(read_call(kind, text, bytes(4), LIMIT).is_ok(), "{kind:?}: the twin at the limit passes");

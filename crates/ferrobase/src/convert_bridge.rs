@@ -2,12 +2,12 @@
 //! the dev session to each pool, as `ferrobase_js::convert::AppConvert`.
 //!
 //! A failure reaches server code as its code and a fixed message: `unsupported_format` always has
-//! [`UNSUPPORTED_MESSAGE`], and the text of a worker goes only to the log of the service.
+//! `ferrobase_convert::service::UNSUPPORTED_MESSAGE`, and the text of a worker goes only to the log of the service.
 use std::sync::Arc;
 
 use ferrobase_convert::frame::MAX_INPUT_BYTES;
 use ferrobase_convert::request::{Degradation, ModelFormat};
-use ferrobase_convert::service::{Convert, ConvertError, UNSUPPORTED_MESSAGE};
+use ferrobase_convert::service::{Convert, ConvertError};
 use ferrobase_js::convert::{AppConvert, ConvertCall, ConvertFuture, ConvertReply};
 
 // The JS half and the service refuse an input at the same size.
@@ -32,7 +32,7 @@ fn model_format(name: &str) -> Result<ModelFormat, ConvertError> {
     match name {
         "docx" => Ok(ModelFormat::Docx),
         "xlsx" => Ok(ModelFormat::Xlsx),
-        _ => Err(ConvertError::UnsupportedFormat(UNSUPPORTED_MESSAGE.to_string())),
+        _ => Err(ConvertError::UnsupportedFormat),
     }
 }
 
@@ -63,29 +63,71 @@ async fn run(convert: &Convert, call: ConvertCall) -> Result<ConvertReply, Conve
     }
 }
 
-/// The code and the fixed message of a failure, as server code sees them.
+/// The code and the fixed message of a failure, as server code sees them. Each message of `ConvertError` is fixed.
 fn refusal(error: &ConvertError) -> (&'static str, String) {
-    let message = match error {
-        ConvertError::UnsupportedFormat(_) => UNSUPPORTED_MESSAGE.to_string(),
-        ConvertError::Failed | ConvertError::Busy | ConvertError::TooLarge => error.to_string(),
-    };
-    (error.code(), message)
+    (error.code(), error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrobase_convert::service::UNSUPPORTED_MESSAGE;
 
     #[test]
     fn each_failure_has_its_code_and_a_fixed_message() {
         assert_eq!(ferrobase_js::convert::UNSUPPORTED_MESSAGE, UNSUPPORTED_MESSAGE);
-        let worker_text = ConvertError::UnsupportedFormat("worker text: secret".to_string());
-        assert_eq!(refusal(&worker_text), ("unsupported_format", UNSUPPORTED_MESSAGE.to_string()));
+        assert_eq!(refusal(&ConvertError::UnsupportedFormat), ("unsupported_format", UNSUPPORTED_MESSAGE.to_string()));
         assert_eq!(refusal(&ConvertError::Failed), ("convert_failed", "the conversion failed".to_string()));
         assert_eq!(refusal(&ConvertError::Busy), ("server_busy", "the server is busy".to_string()));
         assert_eq!(refusal(&ConvertError::TooLarge).0, "convert_failed");
-        assert!(matches!(model_format("pdf"), Err(ConvertError::UnsupportedFormat(_))));
+        assert!(matches!(model_format("pdf"), Err(ConvertError::UnsupportedFormat)));
         assert_eq!(model_format("docx").ok(), Some(ModelFormat::Docx));
         assert_eq!(model_format("xlsx").ok(), Some(ModelFormat::Xlsx));
+    }
+
+    /// `levels` nested arrays around one number.
+    fn arrays(levels: usize) -> String {
+        format!("{}1{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    // The two depth scanners (the service's and the JS half's) give the same answer for each case: strings, escapes,
+    // texts that are not JSON, and the edges of the limit.
+    #[test]
+    fn the_two_depth_scanners_agree() {
+        use ferrobase_convert::model_depth::MAX_MODEL_DEPTH;
+        let at_limit = arrays(MAX_MODEL_DEPTH);
+        let over_limit = arrays(MAX_MODEL_DEPTH + 1);
+        let cases: &[(&[u8], usize, bool)] = &[
+            (b"1", 0, true),
+            (b"[]", 0, false),
+            (b"[]", 1, true),
+            (br#"{"a":[1,{"b":[]}],"c":{}}"#, 4, true),
+            (br#"{"a":[1,{"b":[]}],"c":{}}"#, 3, false),
+            (b"[[1],[2],[[3]]]", 3, true),
+            (b"[[1],[2],[[3]]]", 2, false),
+            (br#"["[[[[{{{{"]"#, 1, true),
+            (br#"{"[[[":"{{{"}"#, 1, true),
+            (br#"["\"[[[[\"]"#, 1, true),
+            (br#"["\\",[[1]]]"#, 2, false),
+            (br#"["\\",[[1]]]"#, 3, true),
+            (br#"["\\\"[[[["]"#, 1, true),
+            (br#"["[[[["]"#, 1, true),
+            (b"]]][[[", 2, false),
+            (b"]]][[", 2, true),
+            (b"\"", 0, true),
+            (b"\"\\", 0, true),
+            (b"\"[", 0, true),
+            (b"", 0, true),
+            (b"\xff\xfe[", 0, false),
+            (b"\xff\xfe[", 1, true),
+            (at_limit.as_bytes(), MAX_MODEL_DEPTH, true),
+            (over_limit.as_bytes(), MAX_MODEL_DEPTH, false),
+        ];
+        assert!(!cases.is_empty());
+        for (text, limit, expected) in cases {
+            let shown = String::from_utf8_lossy(text);
+            assert_eq!(ferrobase_convert::model_depth::depth_within(text, *limit), *expected, "service: {shown:?} at {limit}");
+            assert_eq!(ferrobase_js::convert::depth_within(text, *limit), *expected, "JS half: {shown:?} at {limit}");
+        }
     }
 }

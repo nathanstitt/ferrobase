@@ -64,7 +64,9 @@ fn reply_of(call: &ConvertCall) -> ConvertReply {
     let warnings = vec![("omnidoc_xlsx".to_string(), "a merged cell is not kept".to_string())];
     match call {
         ConvertCall::File { .. } => ConvertReply { bytes: Some(b"%PDF-out".to_vec()), warnings, ..ConvertReply::default() },
-        ConvertCall::Read { .. } => ConvertReply { model: Some(r#"{"blocks":[1,"two"]}"#.to_string()), warnings, ..ConvertReply::default() },
+        ConvertCall::Read { .. } => {
+            ConvertReply { model: Some(r#"{"blocks":[1,"two"]}"#.to_string()), warnings, ..ConvertReply::default() }
+        }
         ConvertCall::Write { .. } => ConvertReply { bytes: Some(vec![0, 255, 7]), warnings: Vec::new(), ..ConvertReply::default() },
         ConvertCall::Text { .. } => ConvertReply { text: Some("Hello".to_string()), warnings: Vec::new(), ..ConvertReply::default() },
     }
@@ -255,7 +257,11 @@ async fn each_function_reaches_the_service() {
         vec![
             ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: input.clone() },
             ConvertCall::Read { format: "docx".to_string(), bytes: input.clone() },
-            ConvertCall::Write { format: "xlsx".to_string(), model: r#"{"blocks":[1,"two",null,{"deep":true}]}"#.to_string(), source: None },
+            ConvertCall::Write {
+                format: "xlsx".to_string(),
+                model: r#"{"blocks":[1,"two",null,{"deep":true}]}"#.to_string(),
+                source: None
+            },
             ConvertCall::Text { format: "html".to_string(), bytes: input },
         ]
     );

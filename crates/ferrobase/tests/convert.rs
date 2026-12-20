@@ -60,13 +60,16 @@ async fn file_and_text_through_the_service() {
     assert_eq!(convert.live_children(), 0);
 }
 
-/// A docx whose `word/document.xml` is 1 GiB of one fixed paragraph, deflated by the zip writer of omnidoc.
+/// A docx whose `word/document.xml` is 64 MiB of one fixed paragraph (about 1.8 million paragraphs), deflated by the
+/// zip writer of omnidoc. It is under the part limit of omnidoc (256 MiB), so only the memory limit of the worker stops
+/// its model.
+#[cfg(target_os = "linux")]
 fn zip_bomb() -> Vec<u8> {
     const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     const PARAGRAPH: &[u8] = b"<w:p><w:r><w:t>bomb</w:t></w:r></w:p>";
     let head = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W}"><w:body>"#);
     let tail = b"</w:body></w:document>";
-    let size = 1usize << 30;
+    let size = 64usize << 20;
     let mut document = Vec::with_capacity(size + tail.len() + PARAGRAPH.len());
     document.extend_from_slice(head.as_bytes());
     while document.len() < size {
@@ -84,16 +87,20 @@ fn zip_bomb() -> Vec<u8> {
     writer.finish().expect("the archive is written")
 }
 
-// K1
+// K1. Linux only: macOS does not enforce the address-space limit (ruling 6), so there the model of the bomb would be
+// made in full. The limit is that of L1 (512 MiB), which a 64 MiB allocation passes; the model of 1.8 million
+// paragraphs is far larger.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_zip_bomb_is_convert_failed() {
     let bomb = zip_bomb();
-    assert!(bomb.len() < 64 << 20, "the bomb is small: {} bytes", bomb.len());
-    let convert = service();
+    assert!(bomb.len() < 4 << 20, "the bomb is small: {} bytes", bomb.len());
+    let convert = Convert::new(ConvertSettings { memory_mb: 512, ..settings() }, worker());
     let result = convert.text(bomb, "docx").await;
     assert!(matches!(result, Err(ConvertError::Failed)), "result: {result:?}");
-    // The twin: the service is still good for a later call.
-    file_and_text(&convert).await;
+    // The twin: under the same limit, the same operation on a small document works, also after the bomb.
+    let text = convert.text(hello_docx(), "docx").await.expect("the text of the small docx");
+    assert!(text.text.contains("Hello"), "text: {:?}", text.text);
 }
 
 // K2. The two places are held by `test.gate` workers, which answer only when the test opens the gate (the choice of
@@ -227,10 +234,8 @@ async fn a_worker_text_does_not_reach_the_caller() {
     }
     // The twin: an unsupported format from omnidoc gets the fixed text, with its code.
     let error = convert.file(hello_docx(), "abc", "pdf").await.expect_err("the format is refused");
-    assert!(
-        matches!(&error, ConvertError::UnsupportedFormat(message) if message == ferrobase_convert::service::UNSUPPORTED_MESSAGE),
-        "error: {error:?}"
-    );
+    assert!(matches!(&error, ConvertError::UnsupportedFormat), "error: {error:?}");
+    assert_eq!(error.to_string(), ferrobase_convert::service::UNSUPPORTED_MESSAGE);
 }
 
 // K5
@@ -239,7 +244,7 @@ async fn unsupported_format_keeps_its_code() {
     let convert = service();
     for (from, to) in [("abc", "pdf"), ("docx", "abc")] {
         let error = convert.file(hello_docx(), from, to).await.expect_err("the format is refused");
-        assert!(matches!(error, ConvertError::UnsupportedFormat(_)), "{from} to {to}: {error:?}");
+        assert!(matches!(error, ConvertError::UnsupportedFormat), "{from} to {to}: {error:?}");
         assert_eq!(error.code(), "unsupported_format");
     }
     let error = convert.text(hello_docx(), "abc").await.expect_err("the format is refused");
@@ -345,7 +350,8 @@ async fn xlsx_read_write_round_trips() {
     let levels = depth(&first);
     assert!(levels > 3 && levels < MAX_JS_MODEL_DEPTH / 4, "the model is nested {levels} levels");
     let written = convert.write(&first, ModelFormat::Xlsx, None).await.expect("the model is written into a new workbook");
-    let second = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the written workbook is read").model().expect("the model parses");
+    let second =
+        convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the written workbook is read").model().expect("the model parses");
     assert_eq!(second, first);
 }
 
@@ -466,7 +472,8 @@ async fn the_patch_keeps_untouched_parts_byte_for_byte() {
     let mut want = names(&before);
     want.retain(|name| name != "xl/calcChain.xml");
     assert_eq!(names(&after), want);
-    let reread = convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the patched workbook is read").model().expect("the model parses");
+    let reread =
+        convert.read(written.bytes, ModelFormat::Xlsx).await.expect("the patched workbook is read").model().expect("the model parses");
     assert_eq!(reread["sheets"][0]["cells"][0][0]["value"], serde_json::json!({ "type": "number", "value": 7.0 }));
     assert_eq!(reread["sheets"][1], model["sheets"][1], "the second sheet does not change");
 }
@@ -543,7 +550,8 @@ async fn docx_read_write_round_trips() {
     let written = convert.write(&first, ModelFormat::Docx, None).await;
     assert!(written.is_ok(), "the write: {:?}", written.as_ref().map(|_| ()));
     let written = written.expect("checked above");
-    let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model().expect("the model parses");
+    let second =
+        convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model().expect("the model parses");
     assert_eq!(second, first);
 }
 
@@ -566,7 +574,8 @@ async fn a_docx_at_the_nesting_limit_of_omnidoc_round_trips() {
         let written = convert.write(&first, ModelFormat::Docx, source).await;
         assert!(written.is_ok(), "the write (source: {patch}): {:?}", written.as_ref().map(|_| ()));
         let written = written.expect("checked above");
-        let second = convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model().expect("the model parses");
+        let second =
+            convert.read(written.bytes, ModelFormat::Docx).await.expect("the written document is read").model().expect("the model parses");
         assert_eq!(second, first, "source: {patch}");
     }
     // The twin: one level more is over the limit of omnidoc, and the read fails.

@@ -247,6 +247,17 @@ fn a_bad_argument_is_exit_2() {
     assert!(run.ok(), "answer: {:?}", run.answer);
 }
 
+// The worker is a hidden command: `--help` does not list it.
+#[test]
+fn the_help_does_not_list_the_worker() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ferrobase")).arg("--help").output().expect("the binary runs");
+    assert!(output.status.success(), "status: {:?}", output.status);
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(!help.contains("convert-worker"), "{help}");
+    // The twin: the help lists the commands that are not hidden.
+    assert!(help.contains("serve") && help.contains("seed"), "{help}");
+}
+
 #[test]
 fn the_worker_has_three_descriptors_and_no_env() {
     let fds = run_op(Op::TestFds, None);

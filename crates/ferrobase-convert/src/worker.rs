@@ -8,8 +8,9 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 
 /// The first argument of the worker command.
@@ -29,7 +30,7 @@ const ENTRY_FRAMING: usize = 24;
 /// bytes), and the error text.
 const HEADER_REST: usize = 256 + MAX_TEXT_JSON;
 // The largest header that the worker writes fits the header frame that the service reads.
-const _: () = assert!(MAX_DEGRADATIONS * (2 * MAX_TEXT_JSON + ENTRY_FRAMING) + HEADER_REST <= MAX_HEADER_BYTES as usize);
+const _: () = assert!((MAX_DEGRADATIONS * (2 * MAX_TEXT_JSON + ENTRY_FRAMING) + HEADER_REST) as u64 <= MAX_HEADER_BYTES);
 
 /// `text`, cut to `MAX_ANSWER_TEXT` characters: a cut text keeps its first `MAX_ANSWER_TEXT - 3` and ends with `...`.
 fn cut(text: String) -> String {
@@ -92,7 +93,7 @@ pub fn run() -> ExitCode {
     }
     let collector = Collector::default();
     // The default subscriber of this process only: the worker is a process of its own, made for one conversion.
-    if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(collector.clone())).is_err() {
+    if tracing::subscriber::set_global_default(subscriber(collector.clone())).is_err() {
         eprintln!("error: the degradation collector did not start");
         return ExitCode::from(EXIT_COLLECTOR);
     }
@@ -511,6 +512,12 @@ mod test_ops {
     }
 }
 
+/// The subscriber of the worker: `collector` gets the WARN and ERROR events only. The level filter turns each more
+/// verbose event of omnidoc off at its callsite, so the worker does not record it.
+fn subscriber(collector: Collector) -> impl Subscriber + Send + Sync {
+    tracing_subscriber::registry().with(collector.with_filter(LevelFilter::WARN))
+}
+
 /// The WARN and ERROR events of the conversion, which are its degradations (ruling 11).
 #[derive(Clone, Default)]
 struct Collector(Arc<Mutex<Collected>>);
@@ -535,10 +542,7 @@ impl Collector {
 
 impl<S: Subscriber> Layer<S> for Collector {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        // A higher level is a more verbose one.
-        if *event.metadata().level() > Level::WARN {
-            return;
-        }
+        // The level filter of `subscriber` gives this layer the WARN and ERROR events only.
         let mut message = MessageVisitor::default();
         event.record(&mut message);
         let mut collected = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -625,13 +629,28 @@ mod tests {
     /// The degradations of `count` WARN events of `message`, collected as the worker collects them.
     fn collected(count: usize, message: &str) -> Vec<Degradation> {
         let collector = Collector::default();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(collector.clone()), || {
+        tracing::subscriber::with_default(subscriber(collector.clone()), || {
             for _ in 0..count {
                 tracing::warn!("{message}");
             }
             tracing::info!("not a degradation");
         });
         collector.take()
+    }
+
+    // The level filter: an event more verbose than WARN is off at its callsite, and WARN and ERROR are on.
+    #[test]
+    fn the_subscriber_takes_warn_and_error_only() {
+        let collector = Collector::default();
+        tracing::subscriber::with_default(subscriber(collector.clone()), || {
+            assert!(!tracing::enabled!(tracing::Level::INFO), "INFO is off");
+            assert!(!tracing::enabled!(tracing::Level::DEBUG), "DEBUG is off");
+            assert!(tracing::enabled!(tracing::Level::WARN) && tracing::enabled!(tracing::Level::ERROR), "the twin: WARN and ERROR are on");
+            tracing::info!("info");
+            tracing::error!("error");
+        });
+        let messages: Vec<String> = collector.take().into_iter().map(|item| item.message).collect();
+        assert_eq!(messages, ["error"]);
     }
 
     #[test]

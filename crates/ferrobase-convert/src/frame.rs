@@ -181,6 +181,10 @@ mod tests {
         let cut = &wire[..wire.len() - 1];
         let err = read_frame_async(&mut &cut[..], MAX_INPUT_BYTES).await.unwrap_err();
         assert!(matches!(err, FrameError::Closed));
+        // A cut inside the 8-byte length.
+        let cut_length = &wire[..5];
+        let err = read_frame_async(&mut &cut_length[..], MAX_INPUT_BYTES).await.unwrap_err();
+        assert!(matches!(err, FrameError::Closed), "{err:?}");
         let err = read_frame_async(&mut &[][..], MAX_INPUT_BYTES).await.unwrap_err();
         assert!(matches!(err, FrameError::Closed));
     }

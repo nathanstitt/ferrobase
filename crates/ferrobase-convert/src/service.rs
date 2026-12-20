@@ -45,13 +45,28 @@ pub struct WorkerCommand {
 }
 
 impl WorkerCommand {
-    /// The worker of the running binary: `current_exe() convert-worker`.
+    /// The worker of the running binary: `/proc/self/exe convert-worker` on Linux, `current_exe() convert-worker`
+    /// elsewhere.
     ///
     /// # Errors
-    /// When the path of the running binary is not known.
+    /// When the path of the running binary is not known (not on Linux).
     pub fn current_binary() -> std::io::Result<WorkerCommand> {
-        Ok(WorkerCommand { program: std::env::current_exe()?, args: vec![OsString::from(crate::worker::WORKER_ARG)] })
+        Ok(WorkerCommand { program: running_binary()?, args: vec![OsString::from(crate::worker::WORKER_ARG)] })
     }
+}
+
+/// The program of the running binary. On Linux it is `/proc/self/exe`, which the child opens at its exec: it is the
+/// binary that runs, also when a new binary has replaced the file on disk (an upgrade) or the file was deleted. A path
+/// from `current_exe()` would start the new binary, or no binary.
+#[cfg(target_os = "linux")]
+fn running_binary() -> std::io::Result<PathBuf> {
+    Ok(PathBuf::from("/proc/self/exe"))
+}
+
+/// The program of the running binary: the path of `current_exe()` (no system other than Linux has `/proc/self/exe`).
+#[cfg(not(target_os = "linux"))]
+fn running_binary() -> std::io::Result<PathBuf> {
+    std::env::current_exe()
 }
 
 /// The output of a conversion to a file format.
@@ -109,10 +124,10 @@ pub enum ConvertError {
     /// The conversion failed. The log has the cause.
     #[error("the conversion failed")]
     Failed,
-    /// The converter does not support the format or the pair of formats. The text is always
-    /// [`UNSUPPORTED_MESSAGE`]: the worker's own text goes only to the log.
-    #[error("unsupported format: {0}")]
-    UnsupportedFormat(String),
+    /// The converter does not support the format or the pair of formats. The text is [`UNSUPPORTED_MESSAGE`]: the
+    /// worker's own text goes only to the log.
+    #[error("{}", UNSUPPORTED_MESSAGE)]
+    UnsupportedFormat,
     /// No place was free within the wait.
     #[error("the server is busy")]
     Busy,
@@ -126,7 +141,7 @@ impl ConvertError {
     pub fn code(&self) -> &'static str {
         match self {
             ConvertError::Failed | ConvertError::TooLarge => "convert_failed",
-            ConvertError::UnsupportedFormat(_) => "unsupported_format",
+            ConvertError::UnsupportedFormat => "unsupported_format",
             ConvertError::Busy => "server_busy",
         }
     }
@@ -181,7 +196,7 @@ impl From<Cause> for ConvertError {
         match cause {
             Cause::Busy => ConvertError::Busy,
             Cause::TooLarge => ConvertError::TooLarge,
-            Cause::Unsupported(_) => ConvertError::UnsupportedFormat(UNSUPPORTED_MESSAGE.to_string()),
+            Cause::Unsupported(_) => ConvertError::UnsupportedFormat,
             _ => ConvertError::Failed,
         }
     }
@@ -241,7 +256,7 @@ impl Convert {
     /// # Errors
     /// See [`ConvertError`].
     pub async fn write(&self, model: &serde_json::Value, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
-        let model = model_text(model, input_room(source.as_ref())?)?;
+        let model = model_text(model, input_room(source.as_ref(), MAX_INPUT_BYTES)?)?;
         self.write_bytes(model, format, source).await
     }
 
@@ -252,7 +267,7 @@ impl Convert {
     /// # Errors
     /// See [`ConvertError`].
     pub async fn write_text(&self, model: String, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
-        let model = checked_model_text(model, input_room(source.as_ref())?)?;
+        let model = checked_model_text(model, input_room(source.as_ref(), MAX_INPUT_BYTES)?)?;
         self.write_bytes(model, format, source).await
     }
 
@@ -281,11 +296,7 @@ impl Convert {
     /// The one path of each call: the size check, the place, then the worker in a task of its own. The task holds the
     /// place until the worker has exited, also when the caller stops waiting.
     async fn run(&self, op: Op, data: Vec<Vec<u8>>) -> Result<Reply, Cause> {
-        // The limit holds for all the data frames of a request together (the model and the source of `write`).
-        let total = data.iter().try_fold(0u64, |total, frame| u64::try_from(frame.len()).ok().and_then(|length| total.checked_add(length)));
-        if total.is_none_or(|total| total > MAX_INPUT_BYTES) {
-            return Err(Cause::TooLarge);
-        }
+        check_input(&data, MAX_INPUT_BYTES)?;
         let gated = self.probes.is_gate(&op);
         let header = serde_json::to_vec(&Request { op }).map_err(|error| Cause::Start(std::io::Error::other(error)))?;
         // The semaphore is never closed; a closed one has no place either.
@@ -305,11 +316,27 @@ impl Convert {
     }
 }
 
-/// The bytes that the model of `write` can have: the input limit less the source.
-fn input_room(source: Option<&Vec<u8>>) -> Result<u64, ConvertError> {
+/// `TooLarge`, with a log line, when the data frames of a request hold more than `limit` bytes together
+/// (`MAX_INPUT_BYTES`; a unit test gives a small one). The limit holds for all the frames together: the model and the
+/// source of `write`. The log line has the sizes, no input byte.
+fn check_input(data: &[Vec<u8>], limit: u64) -> Result<(), Cause> {
+    let total = data.iter().try_fold(0u64, |total, frame| u64::try_from(frame.len()).ok().and_then(|length| total.checked_add(length)));
+    if total.is_none_or(|total| total > limit) {
+        tracing::warn!(frames = data.len(), bytes = ?total, limit, "the input of a conversion is over the limit");
+        return Err(Cause::TooLarge);
+    }
+    Ok(())
+}
+
+/// The bytes that the model of `write` can have: `limit` (`MAX_INPUT_BYTES`; a unit test gives a small one) less the
+/// source. A source over the limit is `TooLarge`, with a log line.
+fn input_room(source: Option<&Vec<u8>>, limit: u64) -> Result<u64, ConvertError> {
     let source_bytes = source.map_or(0, Vec::len);
     // The model and the source share the input limit, so the model is written into what the source leaves.
-    u64::try_from(source_bytes).ok().and_then(|bytes| MAX_INPUT_BYTES.checked_sub(bytes)).ok_or(ConvertError::TooLarge)
+    u64::try_from(source_bytes).ok().and_then(|bytes| limit.checked_sub(bytes)).ok_or_else(|| {
+        tracing::warn!(source_bytes, limit, "the source of a write is over the input limit");
+        ConvertError::TooLarge
+    })
 }
 
 /// The model text of a `read` answer, checked with no tree in memory. The worker has read a hostile file, so the depth
@@ -351,6 +378,7 @@ fn parse_value(text: &str) -> Result<serde_json::Value, Cause> {
 /// at most `MAX_MODEL_DEPTH` levels and one JSON value (else `Failed`, with a log line).
 fn checked_model_text(model: String, room: u64) -> Result<Vec<u8>, ConvertError> {
     if !u64::try_from(model.len()).is_ok_and(|length| length <= room) {
+        tracing::warn!(model_bytes = model.len(), room, "the model of a write is over the input limit");
         return Err(ConvertError::TooLarge);
     }
     if !depth_within(model.as_bytes(), MAX_MODEL_DEPTH) {
@@ -370,6 +398,7 @@ fn model_text(model: &serde_json::Value, room: u64) -> Result<Vec<u8>, ConvertEr
     let mut out = LimitedBytes { bytes: Vec::new(), room };
     if let Err(error) = serde_json::to_writer(&mut out, model) {
         if error.is_io() {
+            tracing::warn!(room, "the model of a write is over the input limit");
             return Err(ConvertError::TooLarge);
         }
         tracing::warn!(%error, "the model was not serialized");
@@ -572,7 +601,11 @@ fn finish(answer: Result<(Answer, Option<Vec<u8>>), Cause>, status: std::io::Res
     }
     match answer.error {
         None => Ok(Reply { data: data.unwrap_or_default(), warnings: answer.warnings }),
-        Some(WorkerError::UnsupportedFormat { message }) => Err(Cause::Unsupported(bounded(&message))),
+        Some(WorkerError::UnsupportedFormat { message }) => {
+            let message = bounded(&message);
+            tracing::warn!(%message, "the convert worker reported an unsupported format");
+            Err(Cause::Unsupported(message))
+        }
         Some(WorkerError::Failed { message }) => {
             let message = bounded(&message);
             tracing::warn!(%message, "the convert worker reported a failure");
@@ -743,10 +776,96 @@ mod tests {
     fn each_error_has_its_code() {
         assert_eq!(ConvertError::Failed.code(), "convert_failed");
         assert_eq!(ConvertError::TooLarge.code(), "convert_failed");
-        assert_eq!(ConvertError::UnsupportedFormat("x".into()).code(), "unsupported_format");
+        assert_eq!(ConvertError::UnsupportedFormat.code(), "unsupported_format");
+        assert_eq!(ConvertError::UnsupportedFormat.to_string(), UNSUPPORTED_MESSAGE);
         assert_eq!(ConvertError::Busy.code(), "server_busy");
         assert!(matches!(ConvertError::from(Cause::Timeout), ConvertError::Failed));
-        assert!(matches!(ConvertError::from(Cause::Unsupported("x".into())), ConvertError::UnsupportedFormat(_)));
+        assert!(matches!(ConvertError::from(Cause::Unsupported("x".into())), ConvertError::UnsupportedFormat));
+    }
+
+    /// The log lines of `run`, each as its message and its fields (`name=value`).
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use tracing_subscriber::layer::SubscriberExt;
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+                let mut fields = Fields(event.metadata().level().to_string());
+                event.record(&mut fields);
+                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(fields.0);
+            }
+        }
+        let lines = Lines::default();
+        let result = tracing::subscriber::with_default(tracing_subscriber::registry().with(lines.clone()), run);
+        let lines = lines.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        (result, lines)
+    }
+
+    /// True when exactly one line was logged, at WARN, with `text`, and no line holds `secret`.
+    fn one_warning(lines: &[String], text: &str, secret: &str) -> bool {
+        lines.len() == 1 && lines[0].starts_with("WARN") && lines[0].contains(text) && lines.iter().all(|line| !line.contains(secret))
+    }
+
+    // M2: each `TooLarge` refusal writes a log line with the sizes and no input byte.
+    #[test]
+    fn each_too_large_refusal_is_logged() {
+        let data = vec![b"SECRET".to_vec(), b"SECRET".to_vec()];
+        let (over, lines) = logged(|| check_input(&data, 11));
+        assert!(matches!(over, Err(Cause::TooLarge)));
+        assert!(one_warning(&lines, "the input of a conversion is over the limit", "SECRET"), "{lines:?}");
+        let (at, lines) = logged(|| check_input(&data, 12));
+        assert!(at.is_ok() && lines.is_empty(), "the twin at the limit passes with no line: {lines:?}");
+
+        let source = b"SECRET".to_vec();
+        let (over, lines) = logged(|| input_room(Some(&source), 5));
+        assert!(matches!(over, Err(ConvertError::TooLarge)));
+        assert!(one_warning(&lines, "the source of a write is over the input limit", "SECRET"), "{lines:?}");
+        let (at, lines) = logged(|| input_room(Some(&source), 6));
+        assert!(matches!(at, Ok(0)) && lines.is_empty(), "the twin: {lines:?}");
+
+        let (over, lines) = logged(|| checked_model_text(r#"["SECRET"]"#.to_string(), 9));
+        assert!(matches!(over, Err(ConvertError::TooLarge)));
+        assert!(one_warning(&lines, "the model of a write is over the input limit", "SECRET"), "{lines:?}");
+
+        let (over, lines) = logged(|| model_text(&serde_json::json!(["SECRET"]), 9));
+        assert!(matches!(over, Err(ConvertError::TooLarge)));
+        assert!(one_warning(&lines, "the model of a write is over the input limit", "SECRET"), "{lines:?}");
+        let (at, lines) = logged(|| model_text(&serde_json::json!(["SECRET"]), 10));
+        assert!(at.is_ok() && lines.is_empty(), "the twin at the room passes with no line: {lines:?}");
+    }
+
+    // M2: an unsupported format that the worker reports writes a log line, as a failure does.
+    #[cfg(unix)]
+    #[test]
+    fn an_unsupported_format_is_logged() {
+        use std::os::unix::process::ExitStatusExt;
+        let answer = |error| Answer { ok: false, warnings: Vec::new(), error: Some(error), has_data: false };
+        let unsupported = WorkerError::UnsupportedFormat { message: "no such format: abc".to_string() };
+        let (result, lines) = logged(|| finish(Ok((answer(unsupported), None)), Ok(std::process::ExitStatus::from_raw(0))));
+        assert!(matches!(result, Err(Cause::Unsupported(_))));
+        assert!(one_warning(&lines, "unsupported format", "\u{0}"), "{lines:?}");
+        // The twin: a good answer writes no line.
+        let good = Answer { ok: true, warnings: Vec::new(), error: None, has_data: true };
+        let (result, lines) = logged(|| finish(Ok((good, Some(b"x".to_vec()))), Ok(std::process::ExitStatus::from_raw(0))));
+        assert!(result.is_ok() && lines.is_empty(), "{lines:?}");
+    }
+
+    // M3: on Linux the worker is `/proc/self/exe`, the binary that runs, also when the file on disk was replaced.
+    #[test]
+    fn the_worker_is_the_running_binary() {
+        let command = WorkerCommand::current_binary().expect("the binary is known");
+        assert_eq!(command.args, [OsString::from(crate::worker::WORKER_ARG)]);
+        if cfg!(target_os = "linux") {
+            assert_eq!(command.program, PathBuf::from("/proc/self/exe"));
+        } else {
+            assert_eq!(command.program, std::env::current_exe().expect("the binary is known"));
+        }
     }
 
     #[test]
@@ -828,9 +947,7 @@ mod tests {
         let test_thread = std::thread::current().id();
         let (thread, parsed) = tokio::spawn(async move {
             let thread = std::thread::current().id();
-            let parsed = answer_model(data)
-                .and_then(|text| parse_value(&text))
-                .map(|model| model == nested(MAX_MODEL_DEPTH));
+            let parsed = answer_model(data).and_then(|text| parse_value(&text)).map(|model| model == nested(MAX_MODEL_DEPTH));
             (thread, parsed)
         })
         .await
