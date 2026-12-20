@@ -518,7 +518,8 @@ struct Job {
 
 impl Job {
     async fn run(self, header: Vec<u8>, data: Vec<Vec<u8>>) -> Result<Reply, Cause> {
-        let dir = private_dir().map_err(Cause::Start)?;
+        // A directory that only this user can open.
+        let dir = crate::private_temp::private_tempdir("ferrobase-convert-").map_err(Cause::Start)?;
         let mut command = tokio::process::Command::new(&self.command.program);
         command
             .args(&self.command.args)
@@ -584,18 +585,6 @@ async fn reap(child: &mut tokio::process::Child, live: &LiveChild) -> std::io::R
         live.reaped();
     }
     status
-}
-
-/// A new directory that only this user can open.
-#[cfg(unix)]
-fn private_dir() -> std::io::Result<tempfile::TempDir> {
-    use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new().prefix("ferrobase-convert-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir()
-}
-
-#[cfg(not(unix))]
-fn private_dir() -> std::io::Result<tempfile::TempDir> {
-    tempfile::Builder::new().prefix("ferrobase-convert-").tempdir()
 }
 
 /// Write the request and read the answer at the same time: a worker that refuses its input early answers before it
