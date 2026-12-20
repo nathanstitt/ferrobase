@@ -1903,6 +1903,7 @@ mod tests {
             by_name: Arc::new(BTreeMap::from([("claimer".to_string(), RustRoute::Active(echo_router()))])),
             top_level: Arc::new(Vec::new()),
             claimers: Arc::new(vec![("claimer".to_string(), Arc::new(DriveClaimer) as Arc<dyn RustPackage>)]),
+            peers: ferrobase_packages::peer_handles::HandleTable::default(),
         };
         assert_normalized_dispatch(&dispatch_of(routes, &pool)).await;
     }

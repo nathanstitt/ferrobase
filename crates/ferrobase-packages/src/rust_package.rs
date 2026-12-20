@@ -113,7 +113,7 @@ impl PackagePool {
     /// The identity of this pool. A live operation makes a new pool, and two pools never have keys that are the same.
     #[must_use]
     pub fn pool_key(&self) -> PoolKey {
-        PoolKey(Arc::downgrade(&self.0))
+        PoolKey(Arc::downgrade(&self.pool))
     }
 
     /// The values that the packages provide to the data registry `name`.

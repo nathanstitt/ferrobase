@@ -206,7 +206,11 @@ fn a_pool_key_names_one_pool() {
         ferrobase_js::Pool::start(ferrobase_js::Bundle::empty(), Arc::new(Schema::default()), settings).expect("the pool starts")
     };
     let (first, second) = (start(), start());
-    let (one, again, other) = (PackagePool::of(first.clone()), PackagePool::of(first), PackagePool::of(second));
+    let (one, again, other) = (
+        PackagePool::of(first.clone(), HandleTable::default()),
+        PackagePool::of(first, HandleTable::default()),
+        PackagePool::of(second, HandleTable::default()),
+    );
     assert!(one.pool_key().same(&again.pool_key()), "the same pool");
     assert_eq!(one.generation(), other.generation(), "both pools are at their first generation");
     assert!(!one.pool_key().same(&other.pool_key()), "another pool");

@@ -130,6 +130,7 @@ pub const DECL: PackageDecl = PackageDecl {
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,
+    wrapped_tables: &[],
 };
 
 /// The DAV package (spec 6.1).
