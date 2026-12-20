@@ -843,3 +843,43 @@ async fn microsoft_common_is_refused() {
     provider.set_issuer_claim(&provider.issuer());
     assert_eq!(put(&auth, &bearer, "ms", &body).await.status, 200, "the positive control");
 }
+
+/// Plan mail-1b, Task 4, fix round 3, item 2: a forced provider remove marks each user who lost the only method with
+/// `lost_method_at`, also a user with no `_credentials` row (a `users` row that server code wrote): the user stays
+/// accepted, so the last owner of the org is still guarded. The twin: an owner with a `_credentials` row.
+#[tokio::test]
+async fn a_forced_remove_keeps_an_owner_without_credentials_accepted() {
+    let tinycld = SettingsPatch::default().set("auth.roles", "owner,admin,member").set("auth.firstRole", "owner");
+    for with_row in [false, true] {
+        let (auth, _provider, bearer) = admin(tinycld.clone()).await;
+        let body = json!({"kind": "github", "name": "gh", "clientId": "c", "clientSecret": "s", "enabled": true});
+        assert_eq!(put(&auth, &bearer, "gh", &body).await.status, 200);
+        let owner = auth
+            .make_user_with(ferrobase_auth::test_support::NewTestUser { role: "owner".into(), password: None, ..Default::default() })
+            .await;
+        link(&auth, &[("https://github.com", "1", "gh", &owner.id)]);
+        if !with_row {
+            let id = owner.id.clone();
+            auth.database()
+                .system_write(Vec::new(), move |tx| {
+                    tx.execute("DELETE FROM _credentials WHERE user = ?1", [id])?;
+                    Ok::<(), ferrobase_data::WriteError>(())
+                })
+                .expect("the row goes");
+        }
+        let forced = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh", "force": true}})).await;
+        assert_eq!(forced["ok"], true, "{forced}");
+        let marked: Option<Option<i64>> = {
+            use rusqlite::OptionalExtension as _;
+            let id = owner.id.clone();
+            auth.database()
+                .auth_read(move |conn| {
+                    conn.query_row("SELECT lost_method_at FROM _credentials WHERE user = ?1", [id], |row| row.get(0)).optional()
+                })
+                .expect("the read")
+        };
+        assert!(marked.flatten().is_some(), "with a row {with_row}: the owner is marked");
+        let refused = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": owner.id}})).await;
+        assert_eq!(refused["error"]["code"], "last_owner", "with a row {with_row}: the owner is still accepted: {refused}");
+    }
+}

@@ -56,7 +56,13 @@ fn settings(roles: &str, owner: &str) -> SettingsPatch {
 async fn a_renamed_owner_role_is_logged() {
     log_lines();
     let auth = TestAuth::start(settings("owner,admin,member", "owner")).await;
-    let owner = auth.make_user("owner").await;
+    let (email, name) = ("ada.owner@example.test", "Ada Lovelace");
+    let created = auth
+        .control(&serde_json::json!({"v": 1, "op": "user.create", "args": {
+            "email": email, "role": "owner", "password": "a long password of the owner", "name": name
+        }}))
+        .await;
+    let owner_id = created["result"]["user"]["id"].as_str().unwrap_or_else(|| panic!("the owner: {created}")).to_string();
     auth.make_user("member").await;
     let auth = auth.restart().await;
     assert!(unheld("owner").is_empty(), "the twin: the owner role has an owner");
@@ -67,7 +73,9 @@ async fn a_renamed_owner_role_is_logged() {
     let line = &lines[0];
     assert!(line.contains("ERROR"), "an error event: {line}");
     assert!(line.contains("auth.firstRole"), "it names the setting: {line}");
-    assert!(!line.contains(&owner.id) && !line.contains(&owner.email), "it names no user: {line}");
+    for (what, value) in [("id", owner_id.as_str()), ("email", email), ("name", name), ("first name", "Ada")] {
+        assert!(!line.contains(value), "it names no user ({what}): {line}");
+    }
     let me = auth.http().get("/api/auth/me").await;
     assert_eq!(me.status, 401, "the server runs: {me:?}");
 }

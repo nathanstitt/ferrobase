@@ -361,7 +361,15 @@ fn lose_only_method(auth: &Auth, tx: &Transaction<'_>, id: &str, force: bool, no
     }
     let mut ended = Vec::new();
     for user in &users {
-        tx.execute("UPDATE _credentials SET lost_method_at = ?2 WHERE user = ?1", params![user, now])?;
+        // A user that server code wrote (raw SQL, a record write) has no `_credentials` row: the row is made here, so the
+        // mark is kept and the user stays accepted (`invite::active`). Else the last-owner triggers would see an owner
+        // whose only method was removed as a pending invite, and let it go (plan mail-1b, Task 4, fix round 3).
+        tx.execute(
+            "INSERT INTO _credentials (user, email, username, password, password_at, lost_method_at) \
+             SELECT id, email, username, NULL, 0, ?2 FROM users WHERE id = ?1 \
+             ON CONFLICT (user) DO UPDATE SET lost_method_at = excluded.lost_method_at",
+            params![user, now],
+        )?;
         // As in R14: the sign-in method is gone, so the push devices go with the sessions.
         tx.execute("DELETE FROM _push_devices WHERE user = ?1", [user])?;
         ended.extend(auth.end_all_in(tx, &UserId::from(user.clone()), "lost_method", now)?);

@@ -418,15 +418,14 @@ impl fmt::Debug for Auth {
 /// role in the settings can leave the org with no owner, and the last-owner rule then guards nobody. The start does not
 /// stop: an operator fixes the roles with the CLI. The event names the setting and the role, never a user.
 ///
-/// # Errors
-///
-/// `storage` when the users cannot be read.
-fn warn_unheld_owner_role(db: &Database, role: &str) -> AuthResult<()> {
+/// The check never stops the start (ruling R25): when its read fails, it writes one error event
+/// `owner_role_check_failed` (the setting and SQLite's text of this fixed statement, which holds no user value) and the
+/// start goes on.
+fn warn_unheld_owner_role(db: &Database, role: &str) {
     let role_value = role.to_string();
-    let unheld: bool = db
-        .auth_read(move |conn| {
-            conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM users AS u WHERE \
+    let read = db.auth_read(move |conn| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM users AS u WHERE \
                    EXISTS (SELECT 1 FROM _credentials AS c WHERE c.user = u.id \
                      AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL)) \
                    OR EXISTS (SELECT 1 FROM _oauth_identities AS i WHERE i.user = u.id)) \
@@ -434,11 +433,22 @@ fn warn_unheld_owner_role(db: &Database, role: &str) -> AuthResult<()> {
                    AND (EXISTS (SELECT 1 FROM _credentials AS c WHERE c.user = u.id \
                      AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL)) \
                    OR EXISTS (SELECT 1 FROM _oauth_identities AS i WHERE i.user = u.id)))",
-                [role_value],
-                |row| row.get(0),
-            )
-        })
-        .map_err(|error| AuthError::storage(format!("the owner role cannot be checked: {error}")))?;
+            [role_value],
+            |row| row.get::<_, bool>(0),
+        )
+    });
+    let unheld = match read {
+        Ok(unheld) => unheld,
+        Err(error) => {
+            tracing::error!(
+                event = "owner_role_check_failed",
+                setting = "auth.firstRole",
+                error = %error,
+                "owner_role_check_failed: the start could not check that a user has the owner role of auth.firstRole"
+            );
+            return;
+        }
+    };
     if unheld {
         tracing::error!(
             event = "owner_role_unheld",
@@ -448,7 +458,6 @@ fn warn_unheld_owner_role(db: &Database, role: &str) -> AuthResult<()> {
              with `ferrobase auth set-role`, or set auth.firstRole to the role of the owners"
         );
     }
-    Ok(())
 }
 
 impl Auth {
@@ -480,7 +489,7 @@ impl Auth {
         // The last-owner triggers read the owner role of these settings (plan mail-1b, rulings R19, R20).
         db.set_owner_role(settings.owner_role.clone());
         if let Some(role) = &settings.owner_role {
-            warn_unheld_owner_role(&db, role)?;
+            warn_unheld_owner_role(&db, role);
         }
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
@@ -1253,5 +1262,48 @@ impl Auth {
     /// back keeps an entry longer, never shorter (the ruling after Task 9; review 9, item 4).
     pub(crate) fn forget_after(&self, ended_at: i64, tokens_until: i64) -> i64 {
         tokens_until.max(ended_at.saturating_add(self.longest_life_s().saturating_mul(1000)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use ferrobase_data::{Database, Options, Schema};
+
+    use super::warn_unheld_owner_role;
+
+    /// The log lines of one test thread.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Fix round 3, item 1 (ruling R25): a read of the owner check that fails (a database with no `users` and no auth
+    /// tables) writes one error event `owner_role_check_failed` and does not stop the start. The twin of the event is
+    /// `owner_role_start.rs` (the read passes and writes `owner_role_unheld` or nothing).
+    #[test]
+    fn a_failed_owner_check_is_logged_and_the_start_goes_on() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = Database::open(&dir.path().join("db"), Schema::default(), Options::default()).expect("open");
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).without_time().finish();
+        // The check gives the start nothing to stop on: it returns no value and no error (ruling R25).
+        tracing::subscriber::with_default(subscriber, || warn_unheld_owner_role(&db, "owner"));
+        let text = String::from_utf8_lossy(&lines.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+        let failed: Vec<&str> = text.lines().filter(|line| line.contains("owner_role_check_failed")).collect();
+        assert_eq!(failed.len(), 1, "one event: {text}");
+        assert!(failed[0].contains("ERROR") && failed[0].contains("auth.firstRole"), "an error event that names the setting: {text}");
+        assert!(!text.contains("owner_role_unheld"), "no claim that the role is unheld: {text}");
     }
 }
