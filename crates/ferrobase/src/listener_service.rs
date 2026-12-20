@@ -6,7 +6,8 @@
 //! The rules that keep a peer inside its rights:
 //! - The caps (`listeners.maxConnections`, `listeners.maxConnectionsPerAddress`, for all JS names together) and throttle
 //!   class L are mail-1a's: a connection over them is closed with no byte before the framed handler or the pool sees it.
-//! - A connection holds the generation of its accept; a generation that does not define the listener gets no call.
+//! - A connection holds the generation of its accept; a generation that does not define the listener gets no call. At a
+//!   swap, each connection of the old generation closes: an idle one at once, a busy one when its call ends (spec 8.9).
 //! - The identity of a connection is in Rust (`ListenerSlot`), never in the state; each failed `ctx.authenticate`
 //!   counts one failure in throttle class T for the address of the peer, and an address over the limit of class T gets
 //!   no check of its token.
@@ -14,7 +15,7 @@
 //!   a call before it reads the next frame.
 //!
 //! No `static` holds any of it: the service is a value of one start of `serve`.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,8 +74,11 @@ impl Served {
 /// counts, and the stop.
 pub struct JsListeners {
     served: Arc<Served>,
-    /// The stop of the connections (`StopKind`); the swap of Task 7 sends on it too.
+    /// The stop watch of the listener (`FramedShared::stop`). Each connection of this service has the watch of its
+    /// generation ([`Generations`]), so this one is only a second path of the stop.
     kind: watch::Sender<StopKind>,
+    /// The task that watches the swaps ([`watch_swaps`]).
+    swaps: Option<tokio::task::JoinHandle<()>>,
     /// The stop watch of the listener; it is never sent: [`JsListeners::stop`] stops the listener itself.
     _stop: watch::Sender<bool>,
 }
@@ -147,8 +151,14 @@ impl JsListeners {
         settings: &ListenerSettings,
         clock: Arc<dyn Clock>,
     ) -> Result<JsListeners, ListenError> {
-        let calls =
-            Arc::new(LiveListenerCalls { live, auth, limit: settings.call_limit, wait: settings.wait, connects: AtomicU64::new(0) });
+        let calls = Arc::new(LiveListenerCalls {
+            generations: Arc::new(Generations::new(live.clone())),
+            live,
+            auth,
+            limit: settings.call_limit,
+            wait: settings.wait,
+            connects: AtomicU64::new(0),
+        });
         let budget = ByteBudget::new(settings.buffer_bytes());
         let ids: Arc<dyn IdSource> = Arc::new(UlidIds::new(clock.clone()));
         let (kind, kinds) = watch::channel(StopKind::Run);
@@ -194,8 +204,16 @@ impl JsListeners {
             let handler = Arc::new(ByName { handlers, ended: ended.clone() });
             Some(Listener::serve(all, TlsMode::Plain, None, limits, throttle, handler, stops)?)
         };
+        // The swaps (spec 8.9, fact B5): the task ends when the live value drops (its watch ends), or at the stop.
+        let swaps = calls.live.upgrade().map(|live| {
+            let replaced = live.replaced();
+            let defined = defined_names(&live);
+            drop(live);
+            let bound = framed.keys().cloned().collect();
+            tokio::spawn(watch_swaps(calls.live.clone(), replaced, calls.generations.clone(), bound, defined))
+        });
         let served = Arc::new(Served { listener: Mutex::new(listener), framed, ended, calls });
-        Ok(JsListeners { served, kind, _stop: stop })
+        Ok(JsListeners { served, kind, swaps, _stop: stop })
     }
 
     /// The counts of the listener `name` (see [`ListenerHandle::counts`]).
@@ -216,6 +234,10 @@ impl JsListeners {
     pub async fn stop(self) {
         let listener = self.served.listener().take();
         let count = listener.as_ref().map_or(0, |listener| listener.counts().open);
+        if let Some(swaps) = &self.swaps {
+            swaps.abort();
+        }
+        self.served.calls.generations.stop();
         self.kind.send_replace(StopKind::Stop);
         if let Some(listener) = listener {
             listener.stop(DEFAULT_GRACE).await;
@@ -224,9 +246,146 @@ impl JsListeners {
     }
 }
 
+/// The full names of the listeners that the current generation of `live` defines.
+fn defined_names(live: &Live) -> BTreeSet<String> {
+    live.current().pool.registrations().listeners.keys().cloned().collect()
+}
+
+/// The task of the swaps (spec 8.9, ruling 26, fact B5): after each replacement of the live generation, each connection
+/// of an old generation gets `StopKind::Swap` ([`Generations::sweep`]); a bound listener (`bound`) that the new
+/// generation drops gets one `warn` line `listener_not_defined`, and a listener that it adds and that has no socket one
+/// `warn` line `listener_not_bound`. `defined` is what the generation before defines. It ends when the live value drops.
+async fn watch_swaps(
+    live: Weak<Live>,
+    mut replaced: watch::Receiver<u64>,
+    generations: Arc<Generations>,
+    bound: BTreeSet<String>,
+    mut defined: BTreeSet<String>,
+) {
+    while replaced.changed().await.is_ok() {
+        generations.sweep();
+        let Some(now) = live.upgrade().map(|live| defined_names(&live)) else { return };
+        for name in bound.iter().filter(|name| defined.contains(*name) && !now.contains(*name)) {
+            tracing::warn!(
+                event = "listener_not_defined",
+                listener = %name,
+                "listener_not_defined: the new server code does not define the listener {name}; its socket stays open, and each new connection closes with no byte"
+            );
+        }
+        for name in now.iter().filter(|name| !defined.contains(*name) && !bound.contains(*name)) {
+            tracing::warn!(
+                event = "listener_not_bound",
+                listener = %name,
+                "listener_not_bound: the new server code defines the listener {name}; it is not bound until a restart of serve"
+            );
+        }
+        defined = now;
+    }
+}
+
+/// The stop watches of the generations of the server code that the connections hold (spec 8.9, ruling 25): one watch
+/// for each generation (a pool and the number of its code), for the connections of all names on it. A watch is `Run`
+/// while its generation is current, `Swap` from the swap that makes it old, and `Stop` at the stop. One watch for all
+/// generations does not do: its value stays `Swap` after a swap, so a connection of the new generation would read it and
+/// close.
+struct Generations {
+    live: Weak<Live>,
+    state: Mutex<GenerationState>,
+}
+
+#[derive(Default)]
+struct GenerationState {
+    watches: Vec<GenerationWatch>,
+    stopped: bool,
+}
+
+struct GenerationWatch {
+    pool: Weak<Pool>,
+    number: u64,
+    kind: watch::Sender<StopKind>,
+}
+
+impl GenerationWatch {
+    fn is(&self, pool: &Arc<Pool>, number: u64) -> bool {
+        std::ptr::eq(self.pool.as_ptr(), Arc::as_ptr(pool)) && self.number == number
+    }
+
+    fn is_current(&self, current: Option<&(Arc<Pool>, u64)>) -> bool {
+        current.is_some_and(|(pool, number)| self.is(pool, *number))
+    }
+}
+
+impl Generations {
+    fn new(live: Weak<Live>) -> Generations {
+        Generations { live, state: Mutex::new(GenerationState::default()) }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, GenerationState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The current pool and the number of its code; `None` when the server stops.
+    fn current(&self) -> Option<(Arc<Pool>, u64)> {
+        let pool = self.live.upgrade()?.current().pool.clone();
+        let number = pool.generation().0;
+        Some((pool, number))
+    }
+
+    /// The watch of the generation `number` of `pool`, for a connection that holds it. The current generation is read
+    /// under the lock, as [`Generations::sweep`] reads it: a swap that the sweep did not see yet makes the watch `Swap`
+    /// here, so no connection of an old generation keeps a watch that stays `Run`.
+    fn watch(&self, pool: &Arc<Pool>, number: u64) -> watch::Receiver<StopKind> {
+        let mut state = self.state();
+        let current = self.current();
+        state.watches.retain(|watch| watch.kind.receiver_count() > 0 || watch.is_current(current.as_ref()));
+        if let Some(found) = state.watches.iter().find(|watch| watch.is(pool, number)) {
+            return found.kind.subscribe();
+        }
+        let kind = if state.stopped {
+            StopKind::Stop
+        } else if current.as_ref().is_some_and(|(current, at)| Arc::ptr_eq(current, pool) && *at == number) {
+            StopKind::Run
+        } else {
+            StopKind::Swap
+        };
+        let (sender, receiver) = watch::channel(kind);
+        state.watches.push(GenerationWatch { pool: Arc::downgrade(pool), number, kind: sender });
+        receiver
+    }
+
+    /// After a replacement of the live generation: each watch of a generation that is not current now gets `Swap`.
+    fn sweep(&self) {
+        let mut state = self.state();
+        let current = self.current();
+        for watch in &state.watches {
+            if !watch.is_current(current.as_ref()) {
+                watch.kind.send_if_modified(|kind| {
+                    let run = *kind == StopKind::Run;
+                    if run {
+                        *kind = StopKind::Swap;
+                    }
+                    run
+                });
+            }
+        }
+        state.watches.retain(|watch| watch.kind.receiver_count() > 0 || watch.is_current(current.as_ref()));
+    }
+
+    /// The stop: each watch gets `Stop`, and so does each watch made later.
+    fn stop(&self) {
+        let mut state = self.state();
+        state.stopped = true;
+        for watch in &state.watches {
+            watch.kind.send_replace(StopKind::Stop);
+        }
+    }
+}
+
 /// The bridge from the framed handler to the pool of the live generation (ruling 13).
 pub struct LiveListenerCalls {
     live: Weak<Live>,
+    /// The stop watch of each generation that a connection holds.
+    generations: Arc<Generations>,
     auth: Arc<dyn ListenerAuth>,
     /// `listeners.callLimitMs`.
     limit: Duration,
@@ -240,10 +399,13 @@ impl ListenerCalls for LiveListenerCalls {
     fn connect(&self, info: &ConnInfo) -> Option<Box<dyn ListenerConnection>> {
         let pool = self.live.upgrade()?.current().pool.clone();
         let (hold, entry) = pool.hold_listener(&info.listener)?;
+        // After the hold: a swap after this point either is seen here or sends `Swap` on the watch.
+        let stop = self.generations.watch(&pool, hold.generation());
         self.connects.fetch_add(1, Ordering::SeqCst);
         Some(Box::new(LiveConnection {
             pool,
             hold,
+            stop,
             entry,
             // Spec 7 `peer.address`: the address of the peer, with no port (the key of its caps and of its throttle).
             peer: info.peer.ip().to_string(),
@@ -262,6 +424,8 @@ struct LiveConnection {
     pool: Arc<Pool>,
     /// The generation of the accept: each call of the connection runs on it (spec 8.9).
     hold: RouteHold,
+    /// The stop watch of the generation of `hold`.
+    stop: watch::Receiver<StopKind>,
     entry: ListenerEntry,
     peer: String,
     connection: String,
@@ -321,6 +485,10 @@ impl ListenerConnection for LiveConnection {
         // The buffer owns the frame: its bytes stay in the byte budget until the engine copied them into the call and
         // dropped the buffer, before the handler runs.
         Box::pin(self.call(Some(Bytes::from_owner(frame)), writer))
+    }
+
+    fn stop(&self) -> Option<watch::Receiver<StopKind>> {
+        Some(self.stop.clone())
     }
 }
 

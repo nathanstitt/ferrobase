@@ -1,7 +1,8 @@
 //! The JS listeners of `serve` (plan 3c-2, Task 6, a security task; spec 8.2-8.12): the checks of the binds of JS names,
 //! a session on the listener `notes.hello` of the fixture `tests/fixtures/listeners`, the class T count of a failed
 //! `ctx.authenticate`, the ready line, the log, the stop, the settings `listeners.*`, and the caps and throttle class L of
-//! mail-1a's layer in front of a JS listener.
+//! mail-1a's layer in front of a JS listener; and the swap (Task 7, spec 8.9, spec test 10): a `SIGHUP` reload of the code
+//! of `tests/fixtures/listeners/swapped`.
 //!
 //! The servers are `ferrobase serve` (a process: its log is the whole stderr at `debug`) or `serve_until` in this
 //! process with the probe of the listener service (`TestSeams::listeners`: the auth throttle and the counts).
@@ -618,4 +619,194 @@ async fn the_open_cap_is_one_for_all_js_listeners() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_address_cap_is_one_for_all_js_listeners() {
     one_cap_for_all_names(ListenerSettings { max_per_address: 1, ..ListenerSettings::default() }, (0, 1)).await;
+}
+
+/// A server process for the tests of the swap: its log is JSON on stderr, and a thread sends each line.
+struct Swapping {
+    server: Server,
+    ready: Value,
+    lines: std::sync::mpsc::Receiver<Value>,
+    /// Each line that the test read from `lines`.
+    seen: Vec<Value>,
+}
+
+impl Swapping {
+    /// `ferrobase serve` of `app` with the binds `binds`, and its ready line.
+    fn start(app: &Path, data: &Path, binds: &[&str]) -> Swapping {
+        let mut args = listen_args(binds);
+        args.extend(["--log-format".to_owned(), "json".to_owned()]);
+        let mut command = serve_command(app, data, "0", &as_strs(&args), "ferrobase=info");
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let (sent, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stderr.lines() {
+                let Ok(line) = line else { break };
+                if let Ok(value) = serde_json::from_str::<Value>(&line)
+                    && sent.send(value).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+            drop(child.kill());
+            panic!("no ready line: {line:?}");
+        };
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let url = ready["url"].as_str().unwrap().to_owned();
+        Swapping { server: Server { child, url }, ready, lines, seen: Vec::new() }
+    }
+
+    fn port(&self, name: &str) -> u16 {
+        port_in(&self.ready, name)
+    }
+
+    /// The next line whose `event` is one of `names`. `HANG_GUARD` is a failure path only.
+    fn next_event(&mut self, names: &[&str]) -> Value {
+        loop {
+            let line = self.lines.recv_timeout(HANG_GUARD).unwrap_or_else(|error| panic!("no event {names:?}: {error}"));
+            self.seen.push(line.clone());
+            if names.iter().any(|name| line["fields"]["event"] == *name) {
+                return line;
+            }
+        }
+    }
+
+    /// The swap: the code of `tests/fixtures/listeners/swapped` replaces the code of `notes` in `app`, then a `SIGHUP`;
+    /// the wait ends at the line `reloaded`. A swap is never refused because of listeners (ruling 26).
+    fn swap(&mut self, app: &Path) {
+        let swapped = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/swapped/index.ts");
+        std::fs::copy(swapped, app.join("packages/notes/server/index.ts")).unwrap();
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.server.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+        let event = self.next_event(&["reloaded", "reload_failed", "reload_operation", "base_set_refused", "peers_changed"]);
+        assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+    }
+
+    /// Stops the server in order (SIGTERM), and gives each line of its log.
+    fn stop(self) -> Vec<Value> {
+        let Swapping { server, lines, mut seen, .. } = self;
+        drop(server);
+        seen.extend(lines.iter());
+        assert!(!seen.is_empty(), "the log has lines");
+        seen
+    }
+}
+
+/// The lines of `log` with the event `event`.
+fn events<'a>(log: &'a [Value], event: &str) -> Vec<&'a Value> {
+    log.iter().filter(|line| line["fields"]["event"] == event).collect()
+}
+
+/// W1 (spec test 10, spec 8.9, ruling 25): at the swap, an idle connection of the old code gets the close reply and the
+/// end of the stream at once; a connection whose call the gate holds gets the rest of its call (`RELEASED`) when a
+/// connection of the new code opens the gate, and then the close reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swap_closes_idle_at_once_and_busy_after_its_call() {
+    let app = app();
+    let data = private_dir();
+    let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO]);
+    let port = server.port(HELLO);
+    let mut idle = Client::connect(port).await;
+    assert_eq!(idle.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    let mut busy = Client::connect(port).await;
+    assert_eq!(busy.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    busy.send("HOLD").await;
+    assert_eq!(busy.line().await.as_deref(), Some("HOLDING"), "the call runs and the gate holds it");
+
+    server.swap(app.path());
+    assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the idle connection gets the close reply at the swap");
+    assert_eq!(idle.rest().await, b"", "then the end of the stream");
+
+    // The busy connection is still open: its call gets the rest of its output after the gate opens, before the reply.
+    let mut opener = Client::connect(port).await;
+    assert_eq!(opener.line().await.as_deref(), Some("HELLO2 127.0.0.1"));
+    opener.send("OPEN").await;
+    assert_eq!(opener.line().await.as_deref(), Some("OPENED"));
+    assert_eq!(busy.line().await.as_deref(), Some("RELEASED"), "the swap did not cut the call");
+    assert_eq!(busy.line().await.as_deref(), Some("BYE closing"), "the busy connection closes when its call ends");
+    assert_eq!(busy.rest().await, b"");
+    opener.send("QUIT").await;
+    assert_eq!(opener.line().await.as_deref(), Some("BYE"));
+    let log = server.stop();
+    assert_eq!(events(&log, "reloaded").len(), 1);
+}
+
+/// W2 (spec test 10): a connection made after the swap runs the new code (its greeting is `HELLO2`, the twin before the
+/// swap reads `HELLO`), and the swap does not close it: `QUIT` gets the `BYE` of the code, not the close reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_connection_runs_the_new_code() {
+    let app = app();
+    let data = private_dir();
+    let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO]);
+    let port = server.port(HELLO);
+    let mut before = Client::connect(port).await;
+    assert_eq!(before.line().await.as_deref(), Some("HELLO 127.0.0.1"));
+    before.send("QUIT").await;
+    assert_eq!(before.line().await.as_deref(), Some("BYE"));
+
+    server.swap(app.path());
+    let mut after = Client::connect(port).await;
+    assert_eq!(after.line().await.as_deref(), Some("HELLO2 127.0.0.1"), "the new code greets");
+    after.send("PING").await;
+    assert_eq!(after.line().await.as_deref(), Some("OK"), "a frame of the new code");
+    after.send("QUIT").await;
+    assert_eq!(after.line().await.as_deref(), Some("BYE"), "the connection of the new code stays open after its calls");
+    assert_eq!(after.rest().await, b"");
+    server.stop();
+}
+
+/// W3 (spec test 10, ruling 26): a bound listener that the new code drops keeps its socket: an open connection closes
+/// at the swap, and each new connection reads the end of the stream with no byte. The log has one `warn` line
+/// `listener_not_defined` for it, at the swap, and none for each connection. The twin: before the swap, a connection
+/// gets `SECOND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_listener_closes_new_connections() {
+    let app = app();
+    let data = private_dir();
+    let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO, BIND_SECOND]);
+    let second = server.port("notes.second");
+    let mut open = Client::connect(second).await;
+    assert_eq!(open.line().await.as_deref(), Some("SECOND"), "the twin: the old code defines the listener");
+
+    server.swap(app.path());
+    assert_eq!(open.rest().await, b"", "the open connection of the old code closes at the swap");
+    for _ in 0..2 {
+        let mut client = Client::connect(second).await;
+        assert_eq!(client.rest().await, b"", "a new connection of a dropped listener gets no byte");
+    }
+    let mut hello = Client::connect(server.port(HELLO)).await;
+    assert_eq!(hello.line().await.as_deref(), Some("HELLO2 127.0.0.1"), "the other listener serves the new code");
+    let log = server.stop();
+    let lines = events(&log, "listener_not_defined");
+    assert_eq!(lines.len(), 1, "one line at the swap: {lines:?}");
+    assert_eq!((&lines[0]["level"], &lines[0]["fields"]["listener"]), (&json!("WARN"), &json!("notes.second")), "{}", lines[0]);
+}
+
+/// W4 (spec 8.9, ruling 26): a listener that the new code adds is not bound until a restart: the log has one `warn` line
+/// `listener_not_bound` for it at the swap, and a dropped listener that has no bind gives no `listener_not_defined`. The
+/// twin: a restart with a bind of the name serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_added_listener_is_not_bound() {
+    let app = app();
+    let data = private_dir();
+    let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO]);
+    assert!(server.ready["listeners"].get("notes.third").is_none(), "{}", server.ready);
+    server.swap(app.path());
+    let mut hello = Client::connect(server.port(HELLO)).await;
+    assert_eq!(hello.line().await.as_deref(), Some("HELLO2 127.0.0.1"));
+    let log = server.stop();
+    let lines = events(&log, "listener_not_bound");
+    assert_eq!(lines.len(), 1, "one line at the swap: {lines:?}");
+    assert_eq!((&lines[0]["level"], &lines[0]["fields"]["listener"]), (&json!("WARN"), &json!("notes.third")), "{}", lines[0]);
+    assert!(events(&log, "listener_not_defined").is_empty(), "notes.second has no bind: {log:?}");
+
+    let restarted = Swapping::start(app.path(), data.path(), &[BIND_HELLO, "notes.third=127.0.0.1:0/plain"]);
+    let mut third = Client::connect(restarted.port("notes.third")).await;
+    assert_eq!(third.line().await.as_deref(), Some("THIRD"), "the twin: after a restart the new listener is bound");
+    let log = restarted.stop();
+    assert!(events(&log, "listener_not_bound").is_empty());
 }

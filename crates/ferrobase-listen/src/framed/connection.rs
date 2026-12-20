@@ -44,7 +44,7 @@ pub async fn run_connection(
     let writer = Writer::new(output.clone());
     let mut session = Session {
         stopping: conn.stopping(),
-        stop: shared.stop.clone(),
+        stop: listener_conn.stop().unwrap_or_else(|| shared.stop.clone()),
         idle_from: shared.clock.now_ms(),
         frame_start: None,
         held: Reserved::none(&shared.budget),

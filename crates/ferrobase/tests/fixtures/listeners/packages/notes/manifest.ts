@@ -6,5 +6,6 @@ export default defineManifest({
     description: 'The package of the app of the tests of JS listeners',
     peerVersions: { ferrobase: '*' },
     server: 'server/index.ts',
-    capabilities: { listen: ['hello', 'second'] },
+    // `third` is defined only by the code after a swap (`tests/fixtures/listeners/swapped/index.ts`).
+    capabilities: { listen: ['hello', 'second', 'third'] },
 })

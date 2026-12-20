@@ -162,6 +162,9 @@ pub(crate) struct Live {
     current: RwLock<Arc<Generation>>,
     /// The random id of this start ([`start_id`]): the first part of the id of each pool of the start.
     start: u64,
+    /// The count of the replacements: the JS listeners watch it to close the connections of an old generation (spec 8.9,
+    /// fact B5 of plan 3c-2). Each swap of a pool is followed by a replacement (an operation, a reload, a grant change).
+    replaced: tokio::sync::watch::Sender<u64>,
     /// The pools that operations retired, by the number of their generation (feature `test-support`: the test route shows
     /// their counts).
     #[cfg(feature = "test-support")]
@@ -174,6 +177,7 @@ impl Live {
         Arc::new(Live {
             current: RwLock::new(Arc::new(first)),
             start,
+            replaced: tokio::sync::watch::Sender::new(0),
             #[cfg(feature = "test-support")]
             retired: std::sync::Mutex::new(Vec::new()),
         })
@@ -196,10 +200,17 @@ impl Live {
     }
 
     /// Replaces the generation (the `swap` of `Database::operation`: no I/O). The old one is dropped after the lock: its
-    /// drop, when it is the last, sends its pool to a blocking thread.
+    /// drop, when it is the last, sends its pool to a blocking thread. The watch of [`Live::replaced`] changes after the
+    /// lock, so a reader that the change wakes reads the new generation.
     pub(crate) fn replace(&self, next: Arc<Generation>) {
         let old = std::mem::replace(&mut *self.current.write().unwrap_or_else(PoisonError::into_inner), next);
+        self.replaced.send_modify(|count| *count += 1);
         drop(old);
+    }
+
+    /// A watch that changes after each [`Live::replace`]. It ends when the live value drops.
+    pub(crate) fn replaced(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.replaced.subscribe()
     }
 
     /// The next generation after a grant change (plan 4f, ruling 27): `bundle` (the server bundle that the pool now serves,

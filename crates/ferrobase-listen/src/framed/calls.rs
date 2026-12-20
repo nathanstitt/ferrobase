@@ -3,6 +3,9 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 
+use tokio::sync::watch;
+
+use super::StopKind;
 use super::budget::Reserved;
 pub use super::output::Writer;
 use crate::NextFrame;
@@ -108,6 +111,13 @@ pub trait ListenerConnection: Send {
     /// bytes into the call (the JS heap) and before the call body runs. A call that writes while it still holds its
     /// frame can wait for the budget that its own frame holds.
     fn on_frame(&mut self, frame: HeldFrame, writer: Writer) -> CallFuture<'_>;
+    /// The stop watch of this connection: the swap of the generation that it holds, and the stop. `None` (the default):
+    /// the watch of the listener ([`super::FramedShared::stop`]). A server code side with more than one generation gives
+    /// a watch of the generation of the connection: a value `Swap` of one watch for all would stay, and close each
+    /// connection of the new generation too.
+    fn stop(&self) -> Option<watch::Receiver<StopKind>> {
+        None
+    }
 }
 
 /// The bridge to the server code (ruling 13).

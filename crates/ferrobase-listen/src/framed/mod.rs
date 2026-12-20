@@ -103,7 +103,8 @@ pub struct FramedShared {
     pub counts: Arc<FramedCounts>,
     /// The longest time of one frame, from its first byte.
     pub frame_limit: Duration,
-    /// The stop of the listener or the swap of the generation.
+    /// The stop of the listener or the swap of the generation, for a connection that gives no watch of its own
+    /// ([`ListenerConnection::stop`]).
     pub stop: watch::Receiver<StopKind>,
     /// The ids of the connections.
     pub ids: Arc<dyn IdSource>,
