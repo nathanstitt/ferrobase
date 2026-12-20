@@ -65,10 +65,11 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
-    assert_eq!(keys.len(), 45 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5 + 4 + 5);
+    assert_eq!(keys.len(), 45 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11 + 7 + 10 + 1 + 3 + 5 + 4 + 6);
     // 2d-2: channels.maxSubscriptions, maxMessageBytes, publishPerSecond and queueMessages.
     assert_eq!(keys.iter().filter(|key| key.starts_with("channels.")).count(), 4);
-    assert_eq!(keys.iter().filter(|key| key.starts_with("convert.")).count(), 5);
+    // 2d-4: convert.workers, waitMs, memoryMb, cpuMs, timeoutMs and requireLandlock (Task 9b).
+    assert_eq!(keys.iter().filter(|key| key.starts_with("convert.")).count(), 6);
     // 4g: packages.npmRegistry, npmScopes, maxUnpackedMb, and the secrets npmToken and npmTokens.
     assert_eq!(keys.iter().filter(|key| key.starts_with("packages.")).count(), 5);
     // 4d: seed.clock, seed.env and seed.limitMs.
