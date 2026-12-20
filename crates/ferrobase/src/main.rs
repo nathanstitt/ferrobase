@@ -351,6 +351,35 @@ enum Command {
         #[command(flatten)]
         run: DevRunArgs,
     },
+    /// Serve many orgs in one process, for a supervisor (plan 9-1). The shard holds no list of orgs: the supervisor opens
+    /// each org over the config socket (HTTP/1.1 over a Unix socket: POST /shard/open, GET /shard/orgs, GET /shard/stats).
+    /// The directory of each socket must exist with the mode 0700 and belong to the user of the shard; each socket gets
+    /// the mode 0600. When the three sockets accept, stdout has one ready line,
+    /// `{"event":"ready","configSocket":…,"httpSocket":…,"listenSocket":…}`. The HTTP socket and the listener socket close
+    /// each connection with no byte in this version. SIGTERM and SIGINT close each org in order, then exit 0. Exit 70: the
+    /// stop of an org failed, or the kept runtimes of all orgs passed shard.maxKeptRuntimes. Exit 1: a failure at start.
+    Shard {
+        /// The path of the config socket.
+        #[arg(long, value_name = "PATH")]
+        config_socket: PathBuf,
+        /// The path of the HTTP socket.
+        #[arg(long, value_name = "PATH")]
+        http_socket: PathBuf,
+        /// The path of the listener socket.
+        #[arg(long, value_name = "PATH")]
+        listen_socket: PathBuf,
+        /// A setting of the shard: a key shard.* (shard.maxOrgs, shard.maxKeptRuntimes, shard.memoryMb, shard.org.*).
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// Each boot of an org logs `org_boot_held` and waits for a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_boot: bool,
+        /// After each open, the engine of the org counts this many kept runtimes.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true, default_value_t = 0)]
+        test_kept_at_open: usize,
+    },
     /// Write, check, list and reverse migrations.
     Migrate {
         #[command(subcommand)]
@@ -1332,6 +1361,8 @@ impl Command {
         match self {
             Command::Dev { command: Some(_), .. } => "warn",
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
+            // The shard has the subscriber of its log routes, with its own level (`ferrobase_log::LogRoutes`).
+            Command::Shard { .. } => "info",
             Command::Migrate { .. }
             | Command::Package { .. }
             | Command::Schema { .. }
@@ -1630,7 +1661,17 @@ fn main() -> ExitCode {
         eprintln!("error: {text}");
         return ExitCode::from(2);
     }
-    let delivery = init_tracing(cli.command.default_log_filter(), cli.command.log_format(), matches!(cli.command, Command::Serve { .. }));
+    // A shard has one subscriber, its log routes (plan 9-1, ruling 16): each line of an org goes to the delivery of the
+    // org, each other line to stderr. Each other command has the subscriber of `init_tracing`.
+    let routes = matches!(cli.command, Command::Shard { .. }).then(|| ferrobase_log::LogRoutes::new(true));
+    let delivery = match &routes {
+        Some(routes) => {
+            use tracing_subscriber::util::SubscriberInitExt as _;
+            routes.dispatch().clone().init();
+            None
+        }
+        None => init_tracing(cli.command.default_log_filter(), cli.command.log_format(), matches!(cli.command, Command::Serve { .. })),
+    };
     for warning in lan.iter().flat_map(ferrobase::dev::lan::Lan::warnings) {
         tracing::warn!("{warning}");
     }
@@ -1646,7 +1687,7 @@ fn main() -> ExitCode {
     // A panic of the command (the hook printed it already) must not unwind through the drop of the runtime: that drop
     // waits with no limit for each blocking task, and `serve` has one (the wait on the end of the writer) that only a
     // closed database ends. The runtime then ends as after a command, below.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command, lan, delivery))));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command, lan, delivery, routes))));
     // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it; this gives
     // it a short time and then ends the process.
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
@@ -1676,9 +1717,32 @@ async fn run(
     command: Command,
     lan: Option<ferrobase::dev::lan::Lan>,
     delivery: Option<ferrobase_log::layer::Delivery>,
+    routes: Option<ferrobase_log::LogRoutes>,
 ) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
+        Command::Shard {
+            config_socket,
+            http_socket,
+            listen_socket,
+            set,
+            #[cfg(feature = "test-support")]
+            test_hold_boot,
+            #[cfg(feature = "test-support")]
+            test_kept_at_open,
+        } => {
+            let Some(routes) = routes else { bail!("the shard started with no log routes") };
+            let args = ferrobase::shard::ShardArgs {
+                config_socket,
+                http_socket,
+                listen_socket,
+                set,
+                #[cfg(feature = "test-support")]
+                seams: ferrobase::shard::ShardSeams { hold_boots: test_hold_boot, kept_at_open: test_kept_at_open },
+            };
+            let code = ferrobase::shard::run(args, routes).await?;
+            Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
+        }
         Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
             let args = ferrobase::build_command::BuildArgs {
                 app,

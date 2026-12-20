@@ -70,6 +70,7 @@ pub mod seed_snapshot;
 pub mod serve_settings;
 mod server_code_settings;
 pub mod server_ops;
+pub mod shard;
 pub mod shard_settings;
 mod static_files;
 pub mod store_service;

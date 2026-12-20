@@ -91,6 +91,11 @@ required-features = ["test-support"]
 name = "shard_settings"
 required-features = ["test-support"]
 
+# It runs `ferrobase shard` with its hidden test flags (`--test-hold-boot`, `--test-kept-at-open`).
+[[test]]
+name = "shard_open"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).
