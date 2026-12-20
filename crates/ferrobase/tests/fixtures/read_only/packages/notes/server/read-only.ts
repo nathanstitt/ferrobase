@@ -49,11 +49,25 @@ jobs.define<NoteBody>(
     { attempts: 1 }
 )
 
+// A job with one attempt that throws an error with the code `read_only` itself while the mode is off: the code alone
+// must not make the run uncounted, so the job fails at its one attempt.
+jobs.define<NoteBody>(
+    'read-only-forged',
+    async () => {
+        const error = new Error('a forged refusal')
+        error.name = 'FerrobaseError'
+        Object.assign(error, { code: 'read_only' })
+        throw error
+    },
+    { attempts: 1 }
+)
+
 routes.post(
     '/ro/job',
     async (request) => {
-        const body: NoteBody & { once?: boolean } = await request.json()
-        const job = await jobs.enqueue(body.once ? 'read-only-once' : 'read-only-row', { id: body.id, owner: body.owner })
+        const body: NoteBody & { once?: boolean; forged?: boolean } = await request.json()
+        const name = body.forged ? 'read-only-forged' : body.once ? 'read-only-once' : 'read-only-row'
+        const job = await jobs.enqueue(name, { id: body.id, owner: body.owner })
         return Response.json({ ok: true, job })
     },
     { public: true }

@@ -438,7 +438,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
 const RETRY_AFTER_SECONDS: u64 = 1;
 
 /// How long a client waits before it sends again a request that got `read_only` (plan 9-1, ruling 14).
-pub const READ_ONLY_RETRY_AFTER_SECONDS: u64 = 2;
+pub const READ_ONLY_RETRY_AFTER_SECONDS: u64 = ferrobase_data::READ_ONLY_RETRY_AFTER_SECONDS;
 
 fn with_retry_after(status: u16, answer: RouteResponse) -> RouteResponse {
     with_wait(status, answer, RETRY_AFTER_SECONDS)

@@ -1,12 +1,19 @@
 //! The read-only mode at the writer (plan 9-1, Task 2, ruling 14): each write command is refused with `read_only` while the
 //! mode is on, a read still passes, nothing moves the sequence number, and each write passes again after `leave`. The
-//! tests of the binary (`crates/ferrobase/tests/read_only.rs`) cover the surfaces; this file covers each command of the
-//! writer, one by one, so that a mutation of one refusal fails here on its assertion.
+//! writes of an `on_enter` hook pass and are in the number that the enter gives. The tests of the binary
+//! (`crates/ferrobase/tests/read_only.rs`) cover the surfaces; this file covers each command of the writer, one by one, so
+//! that a mutation of one refusal fails here on its assertion.
 mod support;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
-use ferrobase_data::{Authority, CollectionName, Database, KvOp, Op, Options, PackageName, Row, Schema, Value, test_id};
+use ferrobase_data::departures::Watch;
+use ferrobase_data::{
+    Authority, CollectionName, Database, KvOp, NewJob, NextGeneration, Op, Options, Origin, PackageName, Row, Schema, Value, WriteError,
+    WriteKey, test_id, test_user,
+};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
@@ -36,34 +43,70 @@ fn kv_set(key: &str) -> KvOp {
     KvOp::Set { package: "demo".to_string(), key: key.to_string(), value: "1".to_string(), ttl_ms: None, if_absent: false }
 }
 
+fn origin() -> Origin {
+    Origin { request_id: "r1".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+}
+
 fn enter(db: &Database) -> u64 {
     tokio::runtime::Runtime::new().unwrap().block_on(db.enter_read_only()).unwrap()
 }
 
-/// The code of each write command of the writer for the row or key `tag`: a batch (`Write`), a system write (`System`), a
-/// write of a Rust package's kind with no op (`System`), a key-value write (`Kv`), a claim of a job (`Jobs`), a closure
-/// (`Run`) and a trim (`Trim`). `ok` when it passed.
+/// `ok`, or the code (the debug text for a writer error) of the refusal.
+fn code<T, E>(result: Result<T, E>, of: impl Fn(&E) -> String) -> String {
+    result.map_or_else(|error| of(&error), |_| "ok".to_string())
+}
+
+fn debug<E: std::fmt::Debug>(error: &E) -> String {
+    format!("{error:?}")
+}
+
+/// The outcome of each write command of the writer for the rows and keys of `tag`. A stored refusal answers with its own
+/// code (`rejected`) when it is stored.
 fn write_each(db: &Database, tag: &str) -> Vec<(&'static str, String)> {
-    let code = |result: Result<(), String>| result.map_or_else(|code| code, |()| "ok".to_string());
+    let write_code = |error: &WriteError| error.code().to_string();
+    let job = NewJob { package: "demo".to_string(), name: "j".to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
+    let retention = Duration::from_secs(86_400);
+    let watch = Watch { collection: CollectionName::parse("demo/notes").unwrap(), scope_column: "title".to_string(), retention };
+    let key = WriteKey::parse(&format!("key-of-{tag}-0123456789")).unwrap();
+    let rejected = WriteError::Rejected { reason: "no".to_string(), message: "no".to_string(), field: None };
+    let user = test_user(test_id("alice"), "member");
+    let demo = PackageName::parse("demo").unwrap();
     vec![
-        ("write", code(db.write_as(&Authority::Full, insert(&format!("{tag}-w"))).map(drop).map_err(|e| e.code().to_string()))),
-        ("system", code(db.system_write(insert(&format!("{tag}-s")), |_| Ok(())).map(drop).map_err(|e| e.code().to_string()))),
-        ("kv", code(db.kv(kv_set(tag), None).map(drop).map_err(|e| e.code.to_string()))),
-        ("jobs", code(db.claim_job().map(drop).map_err(|e| e.code().to_string()))),
-        ("run", code(db.with_writer(|_| ()).map_err(|e| format!("{e:?}")))),
-        ("trim", code(db.trim_now().map(drop).map_err(|e| format!("{e:?}")))),
+        ("write", code(db.write_as(&Authority::Full, insert(&format!("{tag}-w"))), write_code)),
+        ("system", code(db.system_write(insert(&format!("{tag}-s")), |_| Ok(())), write_code)),
+        ("kv", code(db.kv(kv_set(tag), None), |e| e.code.to_string())),
+        ("enqueue", code(db.enqueue_job(&origin(), job, None), |e| e.code.to_string())),
+        ("jobs", code(db.claim_job(), write_code)),
+        ("code", code(db.code_issue("demo", &format!("{tag}-code"), "p", "s", [7; 32], i64::MAX, None), |e| e.code.to_string())),
+        ("cron", code(db.cron_sync("demo", Vec::new()), |e| e.code.to_string())),
+        ("sql", code(db.sql(origin(), "UPDATE demo_notes SET title = 'raw'", &[]), |e| e.code.to_string())),
+        ("watch", code(db.watch(&demo, vec![watch], &|_| true), |e| e.code().to_string())),
+        ("store_refusal", code(db.store_refusal_for(&user, &key, &insert(tag), &rejected), write_code)),
+        ("run", code(db.with_writer(|_| ()), debug)),
+        ("trim", code(db.trim_now(), debug)),
+        ("operation", code(db.operation(|_| Ok(()), NextGeneration { schema: schema(), access: None }, || {}), debug)),
     ]
 }
 
 fn all_ok() -> Vec<(&'static str, String)> {
-    ["write", "system", "kv", "jobs", "run", "trim"].into_iter().map(|kind| (kind, "ok".to_string())).collect()
+    let mut ok: Vec<(&'static str, String)> = ["write", "system", "kv", "enqueue", "jobs", "code", "cron", "sql", "watch"]
+        .into_iter()
+        .map(|kind| (kind, "ok".to_string()))
+        .collect();
+    ok.push(("store_refusal", "rejected".to_string()));
+    ok.extend(["run", "trim", "operation"].into_iter().map(|kind| (kind, "ok".to_string())));
+    ok
 }
 
 fn all_refused() -> Vec<(&'static str, String)> {
     let mut refused: Vec<(&'static str, String)> =
-        ["write", "system", "kv", "jobs"].into_iter().map(|kind| (kind, "read_only".to_string())).collect();
+        ["write", "system", "kv", "enqueue", "jobs", "code", "cron", "sql", "watch", "store_refusal"]
+            .into_iter()
+            .map(|kind| (kind, "read_only".to_string()))
+            .collect();
     refused.push(("run", "ReadOnly".to_string()));
     refused.push(("trim", "ReadOnly".to_string()));
+    refused.push(("operation", "Writer(ReadOnly)".to_string()));
     refused
 }
 
@@ -87,24 +130,31 @@ fn each_write_command_is_refused_while_the_mode_is_on() {
     assert!(db.seq().unwrap() > seq);
 }
 
-/// Mutation: the writer refuses the command of the enter → the enter fails; it runs the hooks before the mode → a hook
-/// sees the mode off.
+/// F2 of the review: a hook writes a row while the enter runs. The row commits, the number that the enter gives includes
+/// it, and a write after the enter is refused. Mutation: the hooks run after the mode is on → the hook's write is
+/// refused.
 #[test]
-fn the_enter_runs_the_hooks_after_the_mode_is_on() {
+fn the_writes_of_a_hook_pass_and_are_in_the_number_of_the_enter() {
     let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path());
-    let read_only = db.read_only();
+    let db = Arc::new(open(dir.path()));
+    let before = db.seq().unwrap();
     let (seen, saw) = std::sync::mpsc::channel();
-    let watched = read_only.clone();
-    read_only.on_enter(Box::new(move || {
-        let (seen, watched) = (seen.clone(), watched.clone());
+    let hook_db = db.clone();
+    db.read_only().on_enter(Box::new(move || {
+        let (seen, db) = (seen.clone(), hook_db.clone());
         Box::pin(async move {
-            let _ = seen.send(watched.is_on());
+            let on = db.read_only().is_on();
+            let written = tokio::task::spawn_blocking(move || db.write_as(&Authority::Full, insert("from-hook"))).await.unwrap();
+            let _ = seen.send((on, written.map_err(|error| error.code().to_string())));
         })
     }));
-    enter(&db);
-    assert_eq!(saw.try_recv(), Ok(true), "the hook ran once, with the mode on");
-    assert!(saw.try_recv().is_err(), "the hook ran once");
-    enter(&db);
-    assert_eq!(saw.try_recv(), Ok(true), "a second enter runs the hook again");
+    let seq = enter(&db);
+    let (on, written) = saw.try_recv().expect("the hook ran");
+    assert!(!on, "the mode is not on while the hook runs");
+    let hook_seq = written.expect("the write of the hook passes");
+    assert!(hook_seq > before);
+    assert_eq!(seq, hook_seq, "the number of the enter includes the write of the hook");
+    assert!(db.read_only().is_on());
+    assert_eq!(db.write_as(&Authority::Full, insert("after-enter")).map_err(|error| error.code()), Err("read_only"));
+    assert_eq!(db.seq().unwrap(), seq);
 }

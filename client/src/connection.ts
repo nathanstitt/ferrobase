@@ -597,8 +597,10 @@ const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'hook_ti
 
 // The refusal of a write by a server in read-only mode (Ferrobase plan 9-1, ruling 14): the server did not run the write
 // and did not keep the refusal with the key. The write stays in the queue, with the later writes behind it, and goes out
-// again after the next `ready`; no timer sends it again. Its wait limit still holds.
+// again with its key after READ_ONLY_RETRY_MS (the `Retry-After: 2` of HTTP) or at the next `ready`, whichever comes
+// first. It is no error for the app, and it counts no attempt. Its wait limit still holds.
 const READ_ONLY = 'read_only'
+export const READ_ONLY_RETRY_MS = 2000
 
 // The client's copy of the server's message bucket, from `ready.limits`, with the margin of RATE_MARGIN.
 interface SendBucket {
@@ -1155,16 +1157,17 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 }
             })
         }
-        if (code === READ_ONLY) {
-            // No timed resend: the server takes no write until it is open again, and then the next ready sends the write
-            // again (`holdWritesOnClose`).
-            return
-        }
         const due = () => {
             if (write.heldBack) {
                 write.retryDue = true
                 resendRefusedWrites()
             }
+        }
+        if (code === READ_ONLY) {
+            // A fixed wait and no count: the mode ends when the server says so. A close before the wait ends the timer, and
+            // the next ready sends the write (`holdWritesOnClose`).
+            afterDelay(due, READ_ONLY_RETRY_MS)
+            return
         }
         if (write.entry === null) {
             // A code of RESENT_WRITE_CODES waits twice as long each time (`busyRetries` counts them).
@@ -2782,7 +2785,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                         settleWrites()
                     }
                 } else if (message.error.code === READ_ONLY) {
-                    // The server did not run the write: it stays in the queue until the next ready (see READ_ONLY).
+                    // The server did not run the write: it goes again after a wait or at the next ready (see READ_ONLY).
                     holdBack(write, READ_ONLY)
                 } else if (write.entry !== null && answerKind(message.error.code) === 'refusal') {
                     const { field, reason } = message.error

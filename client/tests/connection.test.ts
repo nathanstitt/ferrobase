@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
-import { type AggregateGroup, type Connection, connect, type ExpandedNode, type Expr, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
+import { type AggregateGroup, type Connection, connect, type ExpandedNode, type Expr, FerrobaseError, RATE_RETRY_MS, READ_ONLY_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready } from './fake-socket.ts'
 import { connectAs, note, testId, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -784,38 +784,91 @@ describe('reconnect by sequence number on a fake socket', () => {
         expect(seen.snapshots).toEqual([])
     })
 
-    // Ferrobase plan 9-1, R6 of Task 2: the server is read-only (a shard closes or moves the app). The write stays in the
-    // queue with no error for the app and no timed resend; the next ready sends it again with the same key.
-    it('a write that got read_only stays in the queue and goes again after the next ready', async () => {
-        const { connection, socket } = openFake()
-        const writes = (fake: FakeSocket) => fake.frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
-        let outcome = 'pending'
+    // Ferrobase plan 9-1, R6 of Task 2 (ruling I2): the server is read-only (a shard closes or moves the app). The write is
+    // no error for the app: it goes again with the same key after READ_ONLY_RETRY_MS, or at the next ready when that
+    // comes first.
+    const writeFrames = (fake: FakeSocket) => fake.frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
+
+    // A write of the note n1 and its outcome (`pending` until it settles).
+    function trackedWrite(connection: Connection) {
+        const state = { outcome: 'pending' }
         const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }]).then(
             () => {
-                outcome = 'resolved'
+                state.outcome = 'resolved'
             },
             (error: FerrobaseError) => {
-                outcome = `rejected ${error.code}`
+                state.outcome = `rejected ${error.code}`
             }
         )
-        const first = writes(socket(0))
-        expect(first).toHaveLength(1)
-        socket(0).receive({ t: 'writeResult', id: first[0]?.id, ok: false, error: { code: 'read_only', message: 'the app is read-only now' } })
-        await Promise.resolve()
-        // Longer than each timed resend of a refusal (RATE_RETRY_MS, doubled), shorter than the wait limit of a write.
-        vi.advanceTimersByTime(10_000)
-        await Promise.resolve()
-        expect(outcome).toBe('pending')
-        expect(writes(socket(0))).toHaveLength(1)
+        return { state, pending }
+    }
 
+    const READ_ONLY_ERROR = { code: 'read_only', message: 'the app is read-only now; send the write again later' }
+
+    it('a write that got read_only goes again with its key after READ_ONLY_RETRY_MS', async () => {
+        const { connection, socket } = openFake()
+        const { state, pending } = trackedWrite(connection)
+        const first = writeFrames(socket(0))
+        expect(first).toHaveLength(1)
+        socket(0).receive({ t: 'writeResult', id: first[0]?.id, ok: false, error: READ_ONLY_ERROR })
+        await Promise.resolve()
+        vi.advanceTimersByTime(READ_ONLY_RETRY_MS - 1)
+        expect(writeFrames(socket(0))).toHaveLength(1)
+        expect(state.outcome).toBe('pending')
+        vi.advanceTimersByTime(1)
+        const again = writeFrames(socket(0))
+        expect(again).toHaveLength(2)
+        expect(again[1]?.key).toBe(first[0]?.key)
+        // The mode lasts: each refusal waits again, with no count and no error for the app.
+        socket(0).receive({ t: 'writeResult', id: again[1]?.id, ok: false, error: READ_ONLY_ERROR })
+        await Promise.resolve()
+        vi.advanceTimersByTime(READ_ONLY_RETRY_MS)
+        const third = writeFrames(socket(0))
+        expect(third).toHaveLength(3)
+        expect(state.outcome).toBe('pending')
+        socket(0).receive({ t: 'writeResult', id: third[2]?.id, ok: true, seq: 1 })
+        socket(0).receive({ t: 'commit', seq: 1 })
+        await pending
+        expect(state.outcome).toBe('resolved')
+    })
+
+    it('a write that got read_only goes again at the next ready when it comes before READ_ONLY_RETRY_MS, and only once', async () => {
+        const { connection, socket } = openFake()
+        const { state, pending } = trackedWrite(connection)
+        const first = writeFrames(socket(0))
+        socket(0).receive({ t: 'writeResult', id: first[0]?.id, ok: false, error: READ_ONLY_ERROR })
+        await Promise.resolve()
+        // The reconnect takes 250 ms, less than the wait.
         const second = reconnect(socket, 0, true, 0)
-        const again = writes(second)
+        const again = writeFrames(second)
         expect(again).toHaveLength(1)
         expect(again[0]?.key).toBe(first[0]?.key)
+        vi.advanceTimersByTime(READ_ONLY_RETRY_MS)
+        expect(writeFrames(second)).toHaveLength(1)
+        expect(writeFrames(socket(0))).toHaveLength(1)
         second.receive({ t: 'writeResult', id: again[0]?.id, ok: true, seq: 1 })
         second.receive({ t: 'commit', seq: 1 })
         await pending
-        expect(outcome).toBe('resolved')
+        expect(state.outcome).toBe('resolved')
+    })
+
+    it('an error frame read_only of a write is held back as a writeResult read_only, and goes again after READ_ONLY_RETRY_MS', async () => {
+        const { connection, socket } = openFake()
+        const { state, pending } = trackedWrite(connection)
+        const first = writeFrames(socket(0))
+        socket(0).receive({ t: 'error', id: first[0]?.id, ...READ_ONLY_ERROR })
+        await Promise.resolve()
+        expect(state.outcome).toBe('pending')
+        vi.advanceTimersByTime(READ_ONLY_RETRY_MS - 1)
+        expect(writeFrames(socket(0))).toHaveLength(1)
+        vi.advanceTimersByTime(1)
+        const again = writeFrames(socket(0))
+        expect(again).toHaveLength(2)
+        expect(again[1]?.key).toBe(first[0]?.key)
+        socket(0).receive({ t: 'writeResult', id: again[1]?.id, ok: true, seq: 1 })
+        socket(0).receive({ t: 'commit', seq: 1 })
+        await pending
+        expect(state.outcome).toBe('resolved')
     })
 })
 

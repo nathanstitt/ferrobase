@@ -1,19 +1,36 @@
 //! The read-only mode of one app (plan 9-1, ruling 14). While the mode is on, the writer of the database refuses each
 //! write command with `read_only` (`WriteError::ReadOnly`): a write of a user, of server code, of a job and of a Rust
 //! package. The log database is another file, so it is still written. A batch that the writer began before the mode
-//! commits. The job runner and the scheduler start no new run while the mode is on.
+//! commits. The job runner and the scheduler start no new run from the start of an enter until the mode ends.
+//!
+//! An enter has two steps. First the mode is "entering": the hooks of [`ReadOnly::on_enter`] run, and their writes pass
+//! the writer (a hook flushes what it holds in memory, for example a document room). Then the writer turns the mode on
+//! after the command before it, and gives the sequence number of the last commit, which includes the writes of the
+//! hooks. A write of another caller during the hooks passes too, and is in that number: the window is the time of the
+//! hooks. After the enter answers, no write passes.
+//!
+//! The enter and the leave are not serialized here, and the hooks have no time limit: the caller (the shard) does one
+//! enter or leave at a time, and bounds the hooks. A leave during the hooks of an enter is undone by the end of that enter.
 //!
 //! The value belongs to one `Database`: two apps of one process have two values.
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::watch;
 
+/// The text of a write that the read-only mode refused (`WriteError::ReadOnly`). A crate that turns a write error into
+/// text of its own (the auth crate) finds the refusal by this text.
+pub const READ_ONLY_MESSAGE: &str = "the app is read-only now; send the write again later";
+
+/// How long a client waits before it sends again a write that got `read_only`, in seconds (`Retry-After: 2`).
+pub const READ_ONLY_RETRY_AFTER_SECONDS: u64 = 2;
+
 /// A future that can go to another thread, with the lifetime `'a`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A hook that [`crate::Database::enter_read_only`] runs after the mode is on, before it answers.
+/// A hook that [`crate::Database::enter_read_only`] runs before the mode is on, while the enter waits: its writes pass.
 pub type EnterHook = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// The read-only mode of one app. A clone shares the mode and the hooks.
@@ -23,8 +40,12 @@ pub struct ReadOnly {
 }
 
 struct Inner {
-    /// True while the mode is on.
+    /// True while the mode is on: the writer refuses each write.
     on: watch::Sender<bool>,
+    /// True from the start of an enter until the leave: no job run and no scheduled fire starts.
+    held: watch::Sender<bool>,
+    /// The count of the enters since the open.
+    entries: AtomicU64,
     /// The hooks of `on_enter`, in the order of their registration.
     hooks: Mutex<Vec<Arc<EnterHook>>>,
     /// The hold of the next write command of the writer (`Database::hold_next_write_for_tests`).
@@ -45,6 +66,8 @@ impl Default for ReadOnly {
         ReadOnly {
             inner: Arc::new(Inner {
                 on: watch::Sender::new(false),
+                held: watch::Sender::new(false),
+                entries: AtomicU64::new(0),
                 hooks: Mutex::new(Vec::new()),
                 #[cfg(any(test, feature = "test-support"))]
                 hold: Mutex::new(None),
@@ -55,40 +78,64 @@ impl Default for ReadOnly {
 
 impl std::fmt::Debug for ReadOnly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReadOnly").field("on", &self.is_on()).finish_non_exhaustive()
+        f.debug_struct("ReadOnly").field("on", &self.is_on()).field("held", &self.is_held()).finish_non_exhaustive()
     }
 }
 
 impl ReadOnly {
-    /// True while the mode is on.
+    /// True while the mode is on: the writer refuses each write.
     #[must_use]
     pub fn is_on(&self) -> bool {
         *self.inner.on.borrow()
     }
 
-    /// A receiver of the mode: it sees each change.
+    /// True from the start of an enter (its hooks run) until the leave.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        *self.inner.held.borrow()
+    }
+
+    /// The count of the enters since the open. A run that sees another count at its end met the mode.
+    #[must_use]
+    pub fn entries(&self) -> u64 {
+        self.inner.entries.load(Ordering::SeqCst)
+    }
+
+    /// A receiver of the mode (`is_on`): it sees each change.
     #[must_use]
     pub fn watch(&self) -> watch::Receiver<bool> {
         self.inner.on.subscribe()
     }
 
-    /// Adds a hook that each enter runs after the mode is on and before the enter answers (for example, the flush of
-    /// a document room). A write of the hook gets `read_only`.
+    /// Adds a hook that each enter runs before the mode is on and before the enter answers (for example, the flush of a
+    /// document room). The writes of the hook pass the writer, and the number that the enter gives includes them.
     pub fn on_enter(&self, hook: EnterHook) {
         self.inner.hooks.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::new(hook));
     }
 
-    /// Resolves when the mode is off: at once when it is off now.
+    /// Resolves when no enter holds the app and the mode is off: at once when it is so now.
     pub async fn off(&self) {
-        let mut on = self.watch();
+        let mut held = self.inner.held.subscribe();
         // The sender lives as long as `self`, so the wait cannot fail.
-        let _ = on.wait_for(|on| !*on).await;
+        let _ = held.wait_for(|held| !*held).await;
     }
 
-    /// Sets the mode. Only the writer turns it on (`WriterCommand::EnterReadOnly`), so that the batch in progress ends
+    /// The first step of an enter: no new run starts, and the count of the enters goes up.
+    pub(crate) fn hold(&self) {
+        self.inner.entries.fetch_add(1, Ordering::SeqCst);
+        self.inner.held.send_replace(true);
+    }
+
+    /// Turns the mode on. Only the writer calls it (`WriterCommand::EnterReadOnly`), so that the batch in progress ends
     /// first.
-    pub(crate) fn set(&self, on: bool) {
-        self.inner.on.send_replace(on);
+    pub(crate) fn turn_on(&self) {
+        self.inner.on.send_replace(true);
+    }
+
+    /// The leave: the mode is off, and the runs start again.
+    pub(crate) fn release(&self) {
+        self.inner.on.send_replace(false);
+        self.inner.held.send_replace(false);
     }
 
     /// Runs each hook of `on_enter`, one after the other.

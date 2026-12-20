@@ -362,6 +362,40 @@ async fn a_run_that_meets_the_mode_runs_again_and_does_not_count() {
     app.close().await;
 }
 
+/// F4 of the review, the twin of the test above: a job that throws an error with the code `read_only` itself while the
+/// mode is off is counted: it has one attempt, so it fails. Mutation: the code alone makes the run uncounted → the row
+/// goes back to `waiting` with no attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_read_only_of_a_job_counts_as_an_attempt() {
+    let app = open().await;
+    let jobs = app.instance.jobs_for_tests();
+    let body = json!({ "id": test_id("forged-row"), "owner": test_id(USER), "forged": true });
+    let enqueued = send(&app, json_request("POST", "/api/notes/ro/job", Some(&body))).await;
+    assert_eq!(outcome(&enqueued), "ok", "{}", enqueued.body);
+    let job = enqueued.body["job"].as_str().unwrap().to_string();
+    tokio::time::timeout(HANG_GUARD, jobs.ended_for_tests(1)).await.expect("the run ends");
+    let (state, attempts, error) = app.job(&job).expect("a failed job keeps its row");
+    assert_eq!((state.as_str(), attempts), ("failed", 1), "the forged refusal counts: {error:?}");
+    app.close().await;
+}
+
+/// F1 of the review: a write of auth (a sign-in makes a session) in the mode answers 503 `read_only` with
+/// `Retry-After: 2`, not 500 `storage`. The twins: the same sign-in passes before the mode and after the leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_auth_write_is_refused_with_503_read_only() {
+    let app = open().await;
+    let sign_in = json!({ "name": format!("{USER}@example.test"), "password": "a long password of a test user" });
+    let before = send(&app, json_request("POST", "/api/auth/sign-in", Some(&sign_in))).await;
+    assert_eq!(outcome(&before), "ok", "{}", before.body);
+    tokio::time::timeout(HANG_GUARD, app.instance.enter_read_only()).await.expect("the enter ends").unwrap();
+    let during = send(&app, json_request("POST", "/api/auth/sign-in", Some(&sign_in))).await;
+    assert_eq!(outcome(&during), REFUSED, "{}", during.body);
+    app.instance.leave_read_only();
+    let after = send(&app, json_request("POST", "/api/auth/sign-in", Some(&sign_in))).await;
+    assert_eq!(outcome(&after), "ok", "{}", after.body);
+    app.close().await;
+}
+
 /// R4: after `leave`, each write path passes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leave_restores_writes() {

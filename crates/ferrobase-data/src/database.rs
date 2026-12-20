@@ -925,7 +925,7 @@ pub enum WriteError {
     },
     /// The app is in read-only mode (plan 9-1, ruling 14): the writer did not run the write. It is not stored with the
     /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
-    #[error("the app is read-only now; send the write again later")]
+    #[error("{}", crate::read_only::READ_ONLY_MESSAGE)]
     ReadOnly,
 }
 
@@ -1128,6 +1128,9 @@ pub enum WriterError {
     /// The app is in read-only mode (plan 9-1, ruling 14): the writer did not run the closure.
     #[error("the app is read-only now; the writer did not run the closure")]
     ReadOnly,
+    /// The sequence number of the last commit cannot be read ([`Database::enter_read_only`]).
+    #[error("the sequence number cannot be read: {0}")]
+    Seq(#[source] QueryError),
 }
 
 /// What the database serves after an operation commits ([`Database::operation`]): the schema and the record layer of
@@ -4231,12 +4234,8 @@ fn writer_loop(
         match command {
             WriterCommand::EnterReadOnly { reply } => {
                 // Each command before this one has ended, so no batch is in progress: from here on each write is refused.
-                read_only.set(true);
-                let seq = conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get::<_, i64>(0));
-                let answer = match seq {
-                    Ok(seq) => u64::try_from(seq).map_err(|_| WriterError::Storage(rusqlite::Error::IntegralValueOutOfRange(0, seq))),
-                    Err(error) => Err(WriterError::Storage(error)),
-                };
+                read_only.turn_on();
+                let answer = read_seq(&conn).map_err(WriterError::Seq);
                 tracing::info!(seq = ?answer.as_ref().ok(), "the app is read-only now");
                 let _ = reply.send(answer);
             }
@@ -5971,28 +5970,30 @@ impl Database {
         self.read_only.clone()
     }
 
-    /// Turns the read-only mode on. The writer takes the command after the commands before it, so a batch that began
-    /// before the call commits; from then on the writer refuses each write with `read_only`. Then the hooks of
-    /// [`crate::ReadOnly::on_enter`] run, one after the other. A second call when the mode is on runs the same steps.
+    /// Turns the read-only mode on, in two steps (`crate::read_only`). First no job run or scheduled fire starts, and the
+    /// hooks of [`crate::ReadOnly::on_enter`] run, one after the other: their writes pass. Then the writer takes the
+    /// command of the enter after the commands before it, so a batch that began before it commits; from then on the
+    /// writer refuses each write with `read_only`. A second call when the mode is on runs the same steps.
     ///
-    /// Returns the sequence number of the last commit: it does not move while the mode is on.
+    /// Returns the sequence number of the last commit, which includes the writes of the hooks: it does not move while the
+    /// mode is on.
     ///
     /// # Errors
     ///
-    /// [`WriterError::Stopped`] when the writer has stopped, and [`WriterError::Storage`] when the sequence number cannot be
+    /// [`WriterError::Stopped`] when the writer has stopped, and [`WriterError::Seq`] when the sequence number cannot be
     /// read (the mode is on then).
     pub async fn enter_read_only(&self) -> Result<u64, WriterError> {
         self.not_on_writer()?;
+        self.read_only.hold();
+        self.read_only.run_hooks().await;
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.writer.send(WriterCommand::EnterReadOnly { reply }).map_err(|_| WriterError::Stopped)?;
-        let seq = answer.await.map_err(|_| WriterError::Stopped)??;
-        self.read_only.run_hooks().await;
-        Ok(seq)
+        answer.await.map_err(|_| WriterError::Stopped)?
     }
 
-    /// Turns the read-only mode off: the next write command runs again.
+    /// Turns the read-only mode off: the next write command runs again, and the job runner and the scheduler go on.
     pub fn leave_read_only(&self) {
-        self.read_only.set(false);
+        self.read_only.release();
         tracing::info!("the app takes writes again");
     }
 

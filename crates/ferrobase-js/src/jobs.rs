@@ -391,7 +391,7 @@ async fn run_loop(inner: Arc<Inner>) {
     loop {
         while runs.try_join_next().is_some() {}
         // No run starts in read-only mode (plan 9-1, ruling 14): the claim waits until the mode ends.
-        if read_only.is_on() {
+        if read_only.is_held() {
             inner.read_only_waits.fetch_add(1, Ordering::SeqCst);
             inner.bump_state();
             read_only.off().await;
@@ -710,6 +710,8 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         route: None,
         seq: None,
     };
+    // The count of the enters of the read-only mode before the run: the end compares it (`failed_attempt`).
+    let entries = inner.database.read_only().entries();
     let result = place.run(call).await;
     let outcome = Outcome::of_result(&result);
     match result {
@@ -719,16 +721,21 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
             tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
             (JobEnd::Failed { error: "unknown_job".to_string() }, outcome)
         }
-        Err(failure) => (failed_attempt(inner, &registrations, job, &failure), outcome),
+        Err(failure) => (failed_attempt(inner, &registrations, (job, entries), &failure), outcome),
     }
 }
 
 /// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the limit,
-/// `failed` and the `error` event `job_failed`.
-fn failed_attempt(inner: &Inner, registrations: &Registrations, job: &ClaimedJob, failure: &CallError) -> JobEnd {
+/// `failed` and the `error` event `job_failed`. `entries` is the count of the enters of the read-only mode at the start
+/// of the run.
+fn failed_attempt(inner: &Inner, registrations: &Registrations, (job, entries): (&ClaimedJob, u64), failure: &CallError) -> JobEnd {
     // The events have the stack (mapped, spec 12.3) in the field `stack`; the stored error has it after the message.
     let (text, stack) = (error_text(failure), stack_of(failure));
-    if matches!(failure, CallError::Thrown { code: Some(code), .. } if code == "read_only") {
+    let read_only = inner.database.read_only();
+    // The code alone is not enough: server code can throw `read_only` itself. The run met the mode only when the mode is
+    // on now or an enter came during the run (server state).
+    let met_the_mode = read_only.is_on() || read_only.entries() != entries;
+    if met_the_mode && matches!(failure, CallError::Thrown { code: Some(code), .. } if code == "read_only") {
         // A write of the run met the read-only mode (plan 9-1, ruling 14): no fault of the job, so the run does not count.
         tracing::info!(name = %job.name, job_id = %job.id, attempt = job.attempts, "job_read_only: a run of a job met the read-only mode; it runs again after the mode");
         return JobEnd::Again { run_at_ms: inner.clock.now_ms(), error: text };
