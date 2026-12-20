@@ -128,7 +128,10 @@ impl ConvertedModel {
     /// The model as a JSON value. The parse makes a tree in memory that is some times the size of the text.
     ///
     /// # Errors
-    /// `Failed` when the text does not parse. The service has checked it, so this does not occur.
+    /// `Failed` when the text does not parse into a value. The check of the service makes no tree (`IgnoredAny`), and
+    /// it accepts some text that this parse refuses, for example a lone surrogate in a string (`"\ud800"`). So this
+    /// error can occur for a model that the service accepted. (A number out of the range of `f64`, `1e999`, parses: the
+    /// workspace's `serde_json` has `arbitrary_precision`, which holds the number as text, not as an `f64`.)
     pub fn model(&self) -> Result<serde_json::Value, ConvertError> {
         parse_value(&self.text).map_err(|cause| failed_after_answer(&cause))
     }
@@ -993,6 +996,19 @@ mod tests {
         let model = ConvertedModel { text: String::from_utf8(good.to_vec()).expect("UTF-8"), warnings: Vec::new() };
         let parsed = model.model().expect("the text parses");
         assert_eq!(parsed["a"][1], serde_json::json!("é"));
+    }
+
+    // The doc of `ConvertedModel::model`: the check of the service accepts some text that the parse into a value
+    // refuses, so `model` can give `Failed` for an accepted model.
+    #[test]
+    fn an_accepted_model_can_fail_to_parse() {
+        let model = |text: &str| answer_model(text.as_bytes().to_vec()).map(|text| ConvertedModel { text, warnings: Vec::new() });
+        let surrogate = model(r#"["\ud800"]"#);
+        let result = surrogate.as_ref().map(ConvertedModel::model);
+        assert!(matches!(result, Ok(Err(ConvertError::Failed))), "{:?}", result.map(|parsed| parsed.map(|_| ())));
+        // The twin: a number out of the range of `f64` is accepted and parses (`arbitrary_precision`).
+        let large = model("[1e999]").expect("the check accepts the text").model().expect("the text parses");
+        assert!(large[0].is_number(), "{large}");
     }
 
     // The model text of `write_text`: within the room, one JSON value, and within the depth limit.

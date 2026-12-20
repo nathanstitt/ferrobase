@@ -92,8 +92,8 @@ fn zip_bomb() -> Vec<u8> {
 }
 
 // K1. Linux only: macOS does not enforce the address-space limit (ruling 6), so there the model of the bomb would be
-// made in full. The limit is that of L1 (512 MiB), which a 64 MiB allocation passes; the model of 1.8 million
-// paragraphs is far larger.
+// made in full. The memory limit is 512 MiB, the limit of L1. The worker and its small allocations fit under it (the
+// twin of L1 passes), but the model of the 1.8 million paragraphs of the bomb is far larger.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_zip_bomb_is_convert_failed() {
@@ -102,9 +102,8 @@ async fn a_zip_bomb_is_convert_failed() {
     let convert = Convert::new(ConvertSettings { memory_mb: 512, ..settings() }, worker());
     let result = convert.text(bomb, "docx").await;
     assert!(matches!(result, Err(ConvertError::Failed)), "result: {result:?}");
-    // The twin: under the same limit, the same operation on a small document works, also after the bomb.
-    let text = convert.text(hello_docx(), "docx").await.expect("the text of the small docx");
-    assert!(text.text.contains("Hello"), "text: {:?}", text.text);
+    // The twin: under the same settings, after the bomb, the calls of K0 (a docx to pdf, and its text) work.
+    file_and_text(&convert).await;
 }
 
 // K2. The two places are held by `test.gate` workers, which answer only when the test opens the gate (the choice of

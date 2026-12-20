@@ -266,6 +266,8 @@ fn write_parts(
         Some(_) => return Err(invalid("model is the JSON text of the model")),
     };
     if !within_limit(model.len(), limits.model) {
+        // The sizes only: no part of the model goes into the log.
+        tracing::warn!(model_bytes = model.len(), limit = limits.model, "the model of a write is over the limit of server code");
         return Err(too_large("the model", limits.model));
     }
     check_model(&model)?;
@@ -318,6 +320,8 @@ fn reply_answer(kind: SideKind, reply: ConvertReply, model_limit: u64) -> (Strin
         SideKind::ConvertRead => {
             let model = reply.model.unwrap_or_else(|| "null".to_string());
             if !within_limit(model.len(), model_limit) {
+                // The sizes only: no part of the model goes into the log.
+                tracing::warn!(model_bytes = model.len(), limit = model_limit, "the model of a read is over the limit of server code");
                 return (error_message("convert_failed", MODEL_TOO_LARGE), None);
             }
             // The service checked the text; it is checked again, as it is put into the answer with no parse.
@@ -519,5 +523,37 @@ mod tests {
         };
         let text = format!("{reply:?}");
         assert!(!text.contains("hidden") && !text.contains("words") && !text.contains("secret"), "{text}");
+    }
+
+    // The two refusals of a model over the limit of server code (a written model, and the model of a read answer) each
+    // write a WARN line with the sizes, and no part of the model.
+    #[test]
+    fn a_model_over_the_limit_of_server_code_is_logged_with_no_input() {
+        const LIMIT: Limits = Limits { input: 64, model: 16 };
+        let model = r#"["secret words"]"#.repeat(2);
+        let model = format!("[{}]", model.replace("][", "],["));
+        let request = json!({ "op": "convert.write", "h": 1, "format": "docx", "model": model, "source": false }).to_string();
+        let (written, refused) = ferrobase_testlog::capture(|| read_call(SideKind::ConvertWrite, &request, None, LIMIT));
+        assert!(refused.is_err(), "the model is over the limit");
+        let reply = ConvertReply { model: Some(model.clone()), ..ConvertReply::default() };
+        let (read, (answer, _)) = ferrobase_testlog::capture(|| reply_answer(SideKind::ConvertRead, reply, LIMIT.model));
+        assert!(answer.contains(MODEL_TOO_LARGE), "{answer}");
+        let length = model.len().to_string();
+        for (logs, message) in [
+            (written, "the model of a write is over the limit of server code"),
+            (read, "the model of a read is over the limit of server code"),
+        ] {
+            let events = logs.events_named(message);
+            assert_eq!(events.len(), 1, "{message}: {:?}", logs.events);
+            assert_eq!(events[0].level, tracing::Level::WARN);
+            assert_eq!(events[0].field("model_bytes"), Some(length.as_str()), "{message}");
+            assert_eq!(events[0].field("limit"), Some("16"), "{message}");
+            assert!(!format!("{:?}", logs.events).contains("secret"), "{message}: the log holds the model");
+        }
+        // The twin: a model at the limit writes no such line.
+        let at = r#"["secret words"]"#;
+        let reply = ConvertReply { model: Some(at.to_string()), ..ConvertReply::default() };
+        let (logs, _) = ferrobase_testlog::capture(|| reply_answer(SideKind::ConvertRead, reply, LIMIT.model));
+        assert!(logs.events.is_empty(), "{:?}", logs.events);
     }
 }
