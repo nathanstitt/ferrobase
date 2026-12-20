@@ -115,6 +115,9 @@ function recordingConnection() {
     const handlers: SubscriptionHandlers[] = []
     const connection: Connection = {
         call: () => Promise.reject(new Error('this connection takes no call')),
+        channel: () => {
+            throw new Error('this connection takes no channel')
+        },
         subscribe: (_collection, _query, subscription) => {
             handlers.push(subscription)
             return () => {}

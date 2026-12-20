@@ -295,7 +295,7 @@ channels.define('crm.announcements', {
     subscribe: 'signedIn',
 })
 
-// in a hook, a job, a route or a function
+// in an after hook, a job, a route, a function or a channel rule
 await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 ```
 
@@ -311,7 +311,7 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 
 - `maxBytes` (default `channels.maxMessageBytes`, 16 KiB; at most 64 KiB) bounds the JSON text of one `data`.
 - `publishPerSecond` (default `channels.publishPerSecond`, 10; at most 50) and a burst of two times it bound the client publishes of one subscription.
-- `channels.publish(channel, data)`: server code of the package publishes to a channel of its own package (`channel_name_package` else). It returns when the message is in the queues of the connections. Inside `db.transaction`, the message waits for the commit and is dropped on a rollback.
+- `channels.publish(channel, data)`: server code of the package publishes to a channel of its own package (`channel_name_package` else). It returns when the message is in the queues of the connections. Inside `db.transaction`, the message waits for the commit and is dropped on a rollback. This holds for a publish that the transaction callback awaits; a publish that runs after the callback ended goes out at once. A guard, a `before` or `beforeCommit` hook, a data step and a seed refuse it with `unavailable_here` (plan 2d-2, rulings U and W).
 
 ### 9.2 The flow
 
@@ -319,7 +319,7 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 2. Messages: each `chmsg` carries the `id` of the subscription. A message goes to each subscription of the channel and key on each connection, except the subscription that published it. Other connections of the same user get it.
 3. `chpub`: the server checks that the id is a live channel subscription (`not_subscribed`), the size (`message_too_large`), the rate of the subscription (`rate_limited`) and the `publish` rule (`not_allowed`). It stamps `from` (the user id) and `at`. A share connection cannot subscribe or publish (`not_allowed`).
 4. `chunsub` ends the subscription. It has no answer, like `unsub`, and it is free of the message rate.
-5. A `row` rule that no longer passes ends the subscription with `chclosed` (`not_allowed`). A deleted row ends it with `chclosed` (`not_found`).
+5. A `row` rule that no longer passes ends the subscription with `chclosed` (`not_allowed`). A deleted row ends it with `chclosed` (`not_found`). A fault of the recheck ends it with `chclosed` and the code of the fault (`server_busy`, `storage`): the client must send `chsub` again (plan 2d-2, ruling P). The recheck runs after each commit that changes the rule's collection or a collection that its read rule reads; for `can: 'update'`, also a collection that the update rule reads (plan 2d-2, ruling O).
 
 ### 9.3 Delivery
 
@@ -848,9 +848,11 @@ const { merged } = await connection.call('crm.mergeContacts', { keep, drop })
 const cursors = connection.channel('boards.cursors', boardId, {
     onMessage: ({ data, from, at }) => showCursor(from, data),
     onGap: (dropped) => {},
+    onReady: () => {},
+    onPublishError: (error) => {},   // a server refusal of a publish: rate_limited, message_too_large, not_allowed, insufficient_scope
     onClose: (error) => {},
 })
-cursors.publish({ x, y })   // rejects with rate_limited or message_too_large
+cursors.publish({ x, y })   // resolves when the frame goes out; rejects at once only on a fault of the client (plan 2d-2, ruling AC)
 cursors.close()
 
 // Yjs
@@ -898,6 +900,19 @@ Built (plan `docs/plans/2026-12-17-sync-2d-1-rpc.md`). The plan rulings 2-18 and
 - `ferrobase-js`: `channels.define`, `channels.publish` (after commit in a transaction).
 - Client: `channel(...)`, resubscribe at reconnect.
 - Tests: rules of the three kinds, no echo, size and rate, gap, `chclosed` after a rule change and after a delete, 64 bound.
+
+Built (plan `docs/plans/2026-12-17-sync-2d-2-channels.md`). The plan rulings 3-20 and the rulings of the build, in short:
+
+- `ready.limits` has only the channel keys `maxChannels` and `maxChannelBytes` (ruling 3). `maxChannelBytes` is `channels.maxMessageBytes`, the bound of a channel with no `maxBytes`.
+- The hub and the pool meet through two traits (ruling 4): `ferrobase_sync::channels::ChannelService` (the binary's `LiveChannels`, over the live pool and the table of Rust channels) and `ferrobase_js::channels::AppChannels` (the binary's `HubChannels`, over a `Weak<Hub>`). `channels.publish` is a primitive request of the call (`Request::Publish`, ruling 5). A publish inside `db.transaction` is held in the call's scope and handed on after `TxReply::Committed`; a rollback drops it (ruling 6). It waits only when the callback awaits it.
+- `maxBytes` bounds server publishes too (ruling 7). One queue of `channels.queueMessages` for each connection; a full queue drops its oldest message and counts it for that subscription's `chgap` (ruling 8). The queue has its own arm of `serve`, after the commits arm, and a message waits behind the commits already queued for the connection (rulings 9, O).
+- A row rule's key is a row id; the check is `Database::check` with `Read` or `Update` (ruling 10). The recheck runs for a commit that touches the rule's collection, a collection that its read rule reads, or (for `update`) a collection that the update rule reads (ruling O). A missing row is `chclosed` `not_found`, a failed check `not_allowed`, a fault of the check `chclosed` with `server_busy` or `storage` (ruling P). A row collection that does not exist, a bad option and an unknown option key are the load error `registration` (ruling 11, fact B4).
+- A function rule runs as a top-level call of the class `Route` on the route places, with `ctx = { user, key, db }` and no admin view (rulings 12, S, T). A throw, a non-boolean, a timeout or a caller that is gone (ruling Y) refuses with a log line. A `publish` function rule runs at the first `chpub`; the later ones wait in order behind it, at most two times the rate, then `rate_limited` (rulings 13, N).
+- A share connection is 2d-3's (ruling 14): 2d-2 refuses `chsub` and `chpub` before `hello` with `not_ready`. `chpub` takes a token of the message bucket; `chunsub` is free (ruling 15). The table holds `Weak` links; a publish removes a dead link (ruling 16).
+- API-token scopes apply: `chsub` needs `read`, `chpub` needs `write`, else `insufficient_scope` (ruling K). Pending rule runs count toward `channels.maxSubscriptions` (ruling J). The hub has a clock that `TestClock` drives, for `at` and the publish buckets (ruling I).
+- `channels.publish` works in an after hook, a job, a route, a function and a rule (ruling U: "in a hook" of 9.1 is the after hook). A guard, a `before` or `beforeCommit` hook, a data step (ruling U) and a seed (ruling W) refuse it with `unavailable_here`.
+- Rust packages define and publish channels with the same rules (rulings 17-20): `RustPackage::channels`, `RustChannel`, `RustChannelRule::{SignedIn, Row, Function}`, `PackageContext::channels()` with `PackageChannels::publish(channel, key, data)`. A Rust publish goes out at once; a package publishes after `PackageDb::write` returns (ruling 18, fact B6). A Rust function rule is a tokio task under the call limit (ruling 19) and gets only `user`, `key`, `db` (a `CallerDb`) and `setting` (ruling Z). The start checks are those of JS (ruling 20); a publish to another package's name is `channel_name_package` (ruling AA).
+- Client: `connection.channel(name, key, handlers)` with `onMessage`, `onGap`, `onReady`, `onPublishError` and `onClose`, and a new `chsub` with a new id at each `ready`. `publish` resolves when the frame goes out: the server answers no `chpub` that passes, so a server refusal goes to `onPublishError` and does not end the handle. `publish` rejects at once only on a fault of the client: `not_subscribed`, `offline`, `message_too_large` (over 65,536 bytes, the bound of every channel), `frame_too_large`, `invalid_message` (ruling AC).
 
 ### 22.3 2d-3 Yjs
 

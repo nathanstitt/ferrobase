@@ -6,14 +6,14 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 
 | Import | What it holds |
 |---|---|
-| `@ferrobase/client` | `connect`, `ferrobaseCollection`, `createFerrobaseCollection`, `ferrobaseAggregate`, `newId`, `FerrobaseError`: the connection and the collections of TanStack DB |
+| `@ferrobase/client` | `connect`, `ferrobaseCollection`, `createFerrobaseCollection`, `ferrobaseAggregate`, `newId`, `FerrobaseError`: the connection and the collections of TanStack DB. Also the types of channels (`ChannelHandle`, `ChannelHandlers`, `ChannelMessage`) and `MAX_CHANNEL_MESSAGE_BYTES` (see "Channels: `channel()`" below) |
 | `@ferrobase/client/schema` | `defineSchema`, `collection`, the field types and the rule builders: the `schema.ts` of a package |
 | `@ferrobase/client/filter` | The builder functions of a filter (`and`, `or`, `not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `isNull`, `inList`) and the field references. Server code uses them for `where` of `db.find` |
 | `@ferrobase/client/testing` | `startServer`: starts `ferrobase test-server` for the tests of an app (see "Tests" below) |
 | `@ferrobase/client/manifest` | `defineManifest` and the types of a manifest: the `manifest.ts` of a package (see "The manifest" below) |
 | `@ferrobase/client/packages` | Pure helpers over the list of the module `ferrobase:packages` (the packages with client code): `navigation`, `helpTopics`, `findHelpTopic`, `findSettingsScreen`, `searchHelpTopics`, `helpLinkTarget`, `fetchHelpValues`, `helpValuesLoader`, `substituteHelpTokens`, `visibleHelpTopics`, `resolveHelpImage`, `translateShortcutGlyphs`, `isApplePlatform`. It also declares the module `ferrobase:packages` and its augmentation point `ClientTypes`. No React and no React Native |
 | `@ferrobase/client/react` | `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase`, `useFerrobaseCollection`, `usePackage`: the connection of the shell for the code of packages. React is an optional peer; this path needs it |
-| `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `rpc`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
+| `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `rpc`, `channels`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
 | `@ferrobase/client/rpc` | The types of server functions: `RpcFunction` (what `rpc.define` returns), `RpcMap` (the map of the functions of a module, which the generated `ferrobase-rpc.ts` uses) and `UnknownRpc` |
 
 ## The manifest
@@ -75,6 +75,38 @@ const { id } = await connection.call('notes.add', { title: 'Milk' })
 - **At most once.** A call has no key and the server does not store it, unlike a `write`. A call runs at most one time.
 - **The wait.** A call waits in the send queue for the rate of the server, as a `write` does. Its wait, from the call to the answer, is at most `CALL_WAIT_MS`: the `ready.limits.callLimitMs` of the server plus 5 s. The client exports `callWaitMs(limits)` and the margin `CALL_WAIT_MS_MARGIN` (5 000), because the wait depends on the limits of the last `ready`.
 - **Order.** When `call()` resolves with a write, the live queries of the connection already have the changes of that write.
+
+## Channels: `channel()`
+
+`connection.channel(name, key, handlers)` subscribes to a channel that a package defines with `channels.define` (or a channel of a Rust package). A channel sends messages between its subscribers. The server does not store them. The main README has the server side ("Channels").
+
+```ts
+const cursors = connection.channel('boards.cursors', boardId, {
+    onMessage: ({ data, from, at }) => showCursor(from, data),
+    onReady: () => {},
+    onGap: (dropped) => {},
+    onPublishError: (error) => {},
+    onClose: (error) => {},
+})
+await cursors.publish({ x, y })
+cursors.close()
+```
+
+- **The name and the key.** `name` is `<package>.<name>`. With a `key`, the client subscribes to `<name>:<key>`. With `null`, it subscribes to the name alone. A channel with a row rule needs a row id as the key.
+- **`onReady`.** The server took the subscription. It runs again after each reconnect, when the server took the new subscription. `publish` works only when the subscription is live.
+- **`onMessage`** gets `{ data, from, at }`. `from` is the user id of the sender, or `null` for server code. `at` is the clock of the server, in ms. A client does not get its own publish back. The other connections of the same user get it.
+- **`onGap`** gets the number of messages that the server dropped because the queue of the connection was full. It comes before the next message.
+- **`onClose`** runs one time, and then the handle is closed. The server refused the subscription (`unknown_channel`, `invalid_channel_key`, `too_many_channels`, `not_allowed`, `insufficient_scope`, `id_in_use`), or the server ended it with `chclosed`: `not_allowed` (the row rule no longer passes), `not_found` (the row was deleted), `server_busy` or `storage` (the server could not check the rule again after a commit). To subscribe again, call `channel()` again. A `close()` of the connection gives `closed`. A `channel()` on a connection that is closed gives `offline`.
+- **Reconnect.** A reconnect does not replay messages. At each `ready`, the client sends a new `chsub`, with a new id, for each handle that is not closed. The messages that the server sent while the socket was down are lost.
+- **The rate.** The `chsub` and each `chpub` wait in the send queue for the rate of the server, as a `sub` does. A `chsub` that the server refuses with `rate_limited` goes again after 1 s. `close()` sends `chunsub` at once: it takes no token of the rate.
+- **`publish(data)`** resolves when the frame goes out. The server sends no answer to a publish that it accepts, so a promise cannot wait for the server. It rejects at once, with no frame, for these faults of the client:
+  - `not_subscribed`: the handle is closed.
+  - `offline`: the subscription is not live on a ready socket (before `onReady`, or while the socket is down). A socket that closes before the frame goes out also gives `offline`.
+  - `message_too_large`: the JSON text of `data` has more than `MAX_CHANNEL_MESSAGE_BYTES` (65 536) bytes, the bound of each channel.
+  - `frame_too_large`: the frame is larger than the server takes.
+  - `invalid_message`: `data` is not JSON (a `BigInt`, a cycle).
+- **`onPublishError`.** The server refuses a publish with an `error` frame that has the id of the subscription and no tie to one `publish` call. These codes go to `onPublishError`, and the subscription stays live: `rate_limited` (the publish rate of the subscription, or the message rate of the connection), `message_too_large` (a channel with a smaller `maxBytes`), `not_allowed` (the `publish` rule refused) and `insufficient_scope` (an API token with no `write` scope). Any other code with that id ends the subscription (`onClose`).
+- **`close()`** sends `chunsub` and ends the handle. No handler runs after it, and a publish that still waits in the send queue rejects with `not_subscribed`.
 
 ## A stale client: `onStale`
 
