@@ -63,7 +63,7 @@ pub async fn propfind(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
         let propstats = prop_values(state, user, root, path, resource, &request, &mut walker).await?;
         responses.push(MsResponse::Props { href: href_of(root, path, resource), propstats });
     }
-    walker.report("PROPFIND");
+    walker.report("PROPFIND", &crate::locks::lock_path(path));
     Ok(Multistatus { responses, sync_token: None }.to_response())
 }
 

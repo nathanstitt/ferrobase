@@ -619,3 +619,44 @@ fn an_overwrite_of_a_folder_with_no_cascade() {
     assert_eq!(rows["Old"]["is_folder"], false, "the name is the copy now");
     assert_eq!(get(&client, &format!("{}/Old", docs(&dav))).body, get(&client, &format!("{}/Shared/a.txt", docs(&dav))).body);
 }
+
+/// A copy whose `drive` package refuses each write that would start a `drive-mark` job from the DAV staging mark (1):
+/// such a job would clear the rows of a COPY beside its last pass, with no row version (Task 10 fix round 2).
+fn no_job_from_the_staging_mark(app: &Path) {
+    replace_in(
+        app,
+        "packages/drive/server/index.ts",
+        "await jobs.enqueue('drive-mark', { folder: record.id, from, after: null })",
+        "if (from === 1) throw reject('staging_job', 'no job from the staging mark')\n        \
+         await jobs.enqueue('drive-mark', { folder: record.id, from, after: null })",
+    );
+}
+
+/// Task 10 fix round 3 (the drive example): the last pass of a COPY clears the staging mark of each folder, and no
+/// folder that loses the mark starts a `drive-mark` job. On a copy that refuses such a job, the COPY of a folder with a
+/// folder and a file in it is 201 and each copied row has no mark.
+#[test]
+fn a_copy_starts_no_job_from_the_staging_mark() {
+    let dav = DavApp::start_edited(no_job_from_the_staging_mark, &[]);
+    let ann = dav.seeded.ann.clone();
+    let (top, sub) = (test_id("stagetop"), test_id("stagesub"));
+    insert_rows(
+        &dav,
+        &ann,
+        vec![
+            row_of(&ann, "stagetop", None, true),
+            row_of(&ann, "stagesub", Some(&top), true),
+            row_of(&ann, "staged.txt", Some(&sub), false),
+        ],
+    );
+    let answer =
+        send_to(&dav.client(ANN), "COPY", &format!("/dav/files/{ann}/drive/stagetop/"), &format!("/dav/files/{ann}/drive/stagecopy/"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let rows = rows_by_id(&dav, &ann);
+    let root = rows.values().find(|row| row["name"] == "stagecopy").and_then(|row| row["id"].as_str()).unwrap().to_string();
+    let copied = tree_of(&rows, &root);
+    assert_eq!(copied.len(), 3, "the copy root, the folder and the file");
+    for id in &copied {
+        assert!(rows[id]["trashed_at"].is_null(), "no mark on {}: {}", rows[id]["name"], rows[id]);
+    }
+}

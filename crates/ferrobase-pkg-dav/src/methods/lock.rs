@@ -18,7 +18,7 @@ use std::time::Duration;
 use crate::error::DavError;
 use crate::files::{etag_of, need_privileges, props_key, refusal};
 use crate::if_header::{IfHeader, parse_if};
-use crate::locks::{Lock, LockDepth, LockRequest, LockScope, LockTarget, WriteCheck, check_write, lies_below, lock_path};
+use crate::locks::{Lock, LockDepth, LockRequest, LockScope, LockTarget, WriteCheck, check_write, lock_path};
 use crate::mapping::FileEntry;
 use crate::methods::put_file::put_file;
 use crate::methods::{Target, xml_body};
@@ -50,6 +50,8 @@ pub(crate) struct Written {
     /// The owner of the root folder above the resource when no folder row is above it: the owner of a root row, or the
     /// user of the path of a new name in the root folder. `None` for the root folder itself.
     root_owner: Option<String>,
+    /// True when the check reads the chain also with no lock of depth infinity ([`Written::chained`]).
+    always: bool,
 }
 
 /// The lock key of the root folder of `entry` of the user `owner`: `<entry>:@<owner>` (a row id never holds `@`).
@@ -72,6 +74,12 @@ impl Written {
         Written { target: self.target.deep(), ..self }
     }
 
+    /// The same resource whose chain is always read: the target of a new lock (the lock keeps the chain) and the target
+    /// of a MOVE (the locks below the moved row get its chain).
+    pub(crate) fn chained(self) -> Written {
+        Written { always: true, ..self }
+    }
+
     /// The resource at `path` in `entry` with the row id `row` (none for a new name), whose first folder above it is
     /// `above` (none for a root row), and `root_owner`, the owner of the root folder when no folder is above it.
     pub(crate) fn at(path: &DavPath, entry: &FileEntry, row: Option<&str>, above: Option<String>, root_owner: Option<String>) -> Written {
@@ -80,7 +88,7 @@ impl Written {
             Some(id) => target.with_row(&props_key(entry, id)),
             None => target,
         };
-        Written { target, entry: Some(entry.clone()), from: above, skip: 0, root_owner }
+        Written { target, entry: Some(entry.clone()), from: above, skip: 0, root_owner, always: false }
     }
 
     /// The folder `folder` (none: the root folder of the entry of the user of `path`) at `path` in `entry`: a write
@@ -94,6 +102,7 @@ impl Written {
                 from: Some(id.to_string()),
                 skip: 1,
                 root_owner: None,
+                always: false,
             },
             None => Written {
                 target: target.with_row(&root_key(entry, path_user(path))),
@@ -101,6 +110,7 @@ impl Written {
                 from: None,
                 skip: 0,
                 root_owner: None,
+                always: false,
             },
         }
     }
@@ -109,7 +119,7 @@ impl Written {
 /// The resource `resource` at `path`: its lock path and the row key of a folder or a file row (the root key for the
 /// root folder of an entry).
 pub(crate) fn written(path: &DavPath, resource: &Resource) -> Written {
-    let none = || Written { target: LockTarget::at(&lock_path(path)), entry: None, from: None, skip: 0, root_owner: None };
+    let none = || Written { target: LockTarget::at(&lock_path(path)), entry: None, from: None, skip: 0, root_owner: None, always: false };
     match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => Written::at(
             path,
@@ -140,7 +150,7 @@ pub(crate) fn written_parent(path: &DavPath, resource: &Resource) -> Option<Writ
             None => {
                 let owner = text_of(row, &entry.owner).unwrap_or(path_user(path));
                 let target = LockTarget::at(&lock_path(&parent_path)).with_row(&root_key(entry, owner));
-                Some(Written { target, entry: Some(entry.clone()), from: None, skip: 0, root_owner: None })
+                Some(Written { target, entry: Some(entry.clone()), from: None, skip: 0, root_owner: None, always: false })
             }
         },
         Resource::Missing { parent: Some(parent) } => match parent.as_ref() {
@@ -244,57 +254,30 @@ impl Walker {
     }
 
     /// The line of the test seams with the reads of one request (`info` in a binary with the test seams, else `debug`).
-    pub(crate) fn report(&self, method: &'static str) {
+    pub(crate) fn report(&self, method: &'static str, target: &str) {
         #[cfg(feature = "test-support")]
-        tracing::info!(event = "dav_lock_walk", method, reads = self.reads, "dav_lock_walk: the folder rows of the lock checks");
+        tracing::info!(event = "dav_lock_walk", method, target, reads = self.reads, "dav_lock_walk: the folder rows of the lock checks");
         #[cfg(not(feature = "test-support"))]
-        tracing::debug!(event = "dav_lock_walk", method, reads = self.reads, "dav_lock_walk: the folder rows of the lock checks");
+        tracing::debug!(event = "dav_lock_walk", method, target, reads = self.reads, "dav_lock_walk: the folder rows of the lock checks");
     }
 }
 
 /// The lock target of `written` with its ancestry read now through `walker` (fix round 1, I1; fix round 2, N1, N2):
 /// the row keys of the folders above it and the root key of the owner of the top row, when a live lock of depth
-/// infinity holds a row; and, for a deep target with a row, the row keys of the locked rows below it (each live lock of
-/// a row of the entry whose chain passes through the target row, or, for a root folder, ends at a row of its owner). A
-/// lock whose path the path test already matches is not walked. A lock at another user's path then binds the same
-/// resource. With no lock of a row the check reads nothing.
+/// infinity holds a row, or always for a [`Written::chained`] target. Only the target's own chain is read: a deep target
+/// finds the locks below it in their stored chains (fix round 3, N4), so the locks of other users cost it no read.
 ///
 /// # Errors
 /// 503 `dav_lock_walk_too_large` past `maxTreeItems` reads of the request; 503 and 500 for the reads.
 pub(crate) async fn filled(state: &DavState, written: Written, walker: &mut Walker) -> Result<LockTarget, DavError> {
-    let Written { mut target, entry, from, skip, root_owner } = written;
+    let Written { mut target, entry, from, skip, root_owner, always } = written;
     let Some(entry) = entry else { return Ok(target) };
-    let row_locks = state.locks.row_locks(state.clock.now_ms());
-    if row_locks.iter().any(|lock| lock.depth == LockDepth::Infinity) {
+    if always || state.locks.row_locks(state.clock.now_ms()).iter().any(|lock| lock.depth == LockDepth::Infinity) {
         let (ids, top_owner) = walker.chain(state, &entry, from).await?;
         let owner = if ids.is_empty() { root_owner } else { top_owner };
         let mut ancestors: Vec<String> = ids.iter().skip(skip).map(|id| props_key(&entry, id)).collect();
         ancestors.extend(owner.map(|owner| root_key(&entry, &owner)));
         target.ancestors = ancestors;
-    }
-    let prefix = format!("{}:", entry.name);
-    if target.deep
-        && let Some(row) = target.row.clone()
-    {
-        let own_id = row.strip_prefix(&prefix).unwrap_or_default().to_string();
-        // A target that is a root folder: the owner of its root rows.
-        let root_of = own_id.strip_prefix('@').map(str::to_string);
-        for lock in &row_locks {
-            let Some(lock_row) = lock.row.as_ref().filter(|lock_row| **lock_row != row) else { continue };
-            let Some(lock_id) = lock_row.strip_prefix(&prefix) else { continue };
-            let by_path = lock.path == target.path || lies_below(&lock.path, &target.path);
-            if by_path || lock_id.starts_with('@') || target.below.contains(lock_row) {
-                continue;
-            }
-            let (ids, top_owner) = walker.chain(state, &entry, Some(lock_id.to_string())).await?;
-            let is_below = match &root_of {
-                Some(owner) => top_owner.as_deref() == Some(owner.as_str()),
-                None => ids.contains(&own_id),
-            };
-            if is_below {
-                target.below.push(lock_row.clone());
-            }
-        }
     }
     Ok(target)
 }
@@ -368,7 +351,7 @@ pub(crate) async fn check(
     for write in writes {
         targets.push(filled(target.state, write, &mut walker).await?);
     }
-    walker.report("write");
+    walker.report("write", &request.path);
     let tag = |tag: &str| tag_path(tag, headers, &roots);
     let etag = |path: &str| etags.iter().find(|(known, _)| known == path).map(|(_, etag)| etag.clone());
     let check = WriteCheck {
@@ -448,7 +431,7 @@ pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Resul
     let (exclusive, owner) = match xml_body(state, body).await? {
         None => {
             let here = filled(state, written(path, resource), &mut walker).await?;
-            walker.report("LOCK");
+            walker.report("LOCK", &here.path);
             return refresh(target, headers, &here, timeout);
         }
         Some(RequestBody::LockInfo { exclusive, owner }) => (exclusive, owner),
@@ -467,7 +450,8 @@ pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Resul
             }
         }
     }
-    let named = written(path, resource);
+    // The lock keeps the chain of its root (fix round 3, N4): past `maxTreeItems` reads this LOCK alone is 503.
+    let named = written(path, resource).chained();
     let here = filled(state, if depth == LockDepth::Infinity { named.deep() } else { named }, &mut walker).await?;
     let request = LockRequest {
         target: here,
@@ -491,13 +475,13 @@ pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Resul
             }
             put_file(target, &put_headers, Body::empty()).await?;
             let made = resolve(state, user, mapping, path).await?;
-            let made = filled(state, written(path, &made), &mut walker).await?;
-            walker.report("LOCK");
+            let made = filled(state, written(path, &made).chained(), &mut walker).await?;
+            walker.report("LOCK", &made.path);
             let lock = state.locks.lock(state.clock.now_ms(), LockRequest { target: made, depth: LockDepth::Zero, ..request })?;
             Ok(answer(target, &lock, StatusCode::CREATED, true))
         }
         _ => {
-            walker.report("LOCK");
+            walker.report("LOCK", &request.target.path);
             let lock = state.locks.lock(state.clock.now_ms(), request)?;
             Ok(answer(target, &lock, StatusCode::OK, true))
         }
@@ -534,7 +518,7 @@ pub async fn unlock(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
     let state = target.state;
     let mut walker = Walker::default();
     let here = filled(state, written(target.path, target.resource), &mut walker).await?;
-    walker.report("UNLOCK");
+    walker.report("UNLOCK", &here.path);
     state.locks.unlock(state.clock.now_ms(), &here, target.user.id.as_str(), token)?;
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;

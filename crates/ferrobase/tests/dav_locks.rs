@@ -11,7 +11,7 @@ mod common;
 #[allow(dead_code, reason = "the harness of all the DAV tests; this file uses a part of it")]
 mod dav_support;
 
-use dav_support::{DavAnswer, DavApp, DavClient};
+use dav_support::{DavAnswer, DavApp, DavClient, Seeded};
 use ferrobase_sync::test_support::test_id;
 use serde_json::json;
 
@@ -422,4 +422,87 @@ fn an_entry_root_lock_binds_a_share_root() {
     assert_eq!(answer.status, 423, "{}", shown(&answer));
     let answer = put(&carl, &format!("/dav/files/{}/drive/own.txt", dav.seeded.carl), &[], b"carl");
     assert_eq!(answer.status, 201, "Carl's own root: {}", shown(&answer));
+}
+
+/// Carl's path to the folder `Documents/Shared/<name>` (his share root), with a `/` at the end for a folder.
+fn carl_shared(dav: &DavApp, name: &str) -> String {
+    format!("/dav/files/{}/drive/Shared/{name}", dav.seeded.carl)
+}
+
+/// Carl makes `Shared/<folder>/` with `f.txt` in it, and locks `f.txt`: the token.
+fn carl_locks_a_file(dav: &DavApp, folder: &str) -> String {
+    let carl = dav.client(CARL);
+    assert_eq!(carl.send("MKCOL", &carl_shared(dav, &format!("{folder}/")), &[], b"").status, 201);
+    let file = carl_shared(dav, &format!("{folder}/f.txt"));
+    assert_eq!(put(&carl, &file, &[], b"carl").status, 201);
+    let answer = lock(&carl, &file, "exclusive", &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    token_of(&answer)
+}
+
+/// L17 (fix round 3, N4): with `maxTreeItems=5`, Carl holds locks on `f.txt` in three folders below `Shared`. Each lock
+/// stores its chain at LOCK time (3 rows, below the bound). Ann's DELETE of an unrelated folder `Documents/Other/` reads
+/// no row for Carl's locks and is 204, not 503. Her DELETE of `Documents/` sees Carl's locks through their chains: 423.
+#[test]
+fn the_locks_of_another_user_cost_a_deep_write_no_read() {
+    let dav = DavApp::start_with(&["pkg.dav.maxTreeItems=5"]);
+    carl_writes(&dav);
+    for folder in ["x1", "x2", "x3"] {
+        carl_locks_a_file(&dav, folder);
+    }
+    let ann = dav.client(ANN);
+    let other = format!("{}/Other/", docs(&dav));
+    assert_eq!(ann.send("MKCOL", &other, &[], b"").status, 201);
+    let answer = ann.send("DELETE", &other, &[], b"");
+    assert_eq!(answer.status, 204, "an unrelated folder: {}", shown(&answer));
+    assert_locked(&ann.send("DELETE", &format!("{}/", docs(&dav)), &[], b""), "Ann's DELETE above Carl's locks");
+}
+
+/// L18 (fix round 3, N4): with Carl's lock of depth infinity on `Shared/x1/`, the lock check of Ann's MKCOL and DELETE of
+/// `Documents/Other/` reads one row each (the chain above `Other`: `Documents`), and no row for Carl's lock.
+#[test]
+fn a_deep_write_reads_only_its_own_chain() {
+    let (dav, log) = DavApp::start_logged(|_| {});
+    carl_writes(&dav);
+    let carl = dav.client(CARL);
+    assert_eq!(carl.send("MKCOL", &carl_shared(&dav, "x1/"), &[], b"").status, 201);
+    let answer = lock(&carl, &carl_shared(&dav, "x1/"), "exclusive", &[("Depth", "infinity")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let ann = dav.client(ANN);
+    let other = format!("{}/Other/", docs(&dav));
+    assert_eq!(ann.send("MKCOL", &other, &[], b"").status, 201);
+    assert_eq!(ann.send("DELETE", &other, &[], b"").status, 204);
+    let lines = log.stop(dav);
+    let target = format!("/files/{}/drive/Documents/Other", Seeded::ids().ann);
+    let reads: Vec<u64> = lines
+        .iter()
+        .filter(|line| line["fields"]["event"] == "dav_lock_walk" && line["fields"]["target"] == target.as_str())
+        .map(|line| line["fields"]["reads"].as_u64().unwrap_or(u64::MAX))
+        .collect();
+    assert_eq!(reads, vec![1, 1], "the MKCOL and the DELETE read only the chain above Other");
+}
+
+/// L19 (fix round 3, N4): Ann locks `Shared/A/f.txt` and moves `Shared/A/` into `Shared/Dest/` with her token. The lock
+/// stays on the file at its new path (Ann's PUT there is 423 with no token and 204 with it), and its stored chain now
+/// holds `Dest`: Carl's DELETE of `Dest/` at his share-root path (not a path below the lock's) is 423.
+#[test]
+fn a_move_keeps_the_chain_of_a_lock_below_it() {
+    let dav = DavApp::start();
+    carl_writes(&dav);
+    let ann = dav.client(ANN);
+    let shared = format!("{}/Shared", docs(&dav));
+    assert_eq!(ann.send("MKCOL", &format!("{shared}/A/"), &[], b"").status, 201);
+    assert_eq!(put(&ann, &format!("{shared}/A/f.txt"), &[], b"ann").status, 201);
+    let token = token_of(&lock(&ann, &format!("{shared}/A/f.txt"), "exclusive", &[]));
+    assert_eq!(ann.send("MKCOL", &format!("{shared}/Dest/"), &[], b"").status, 201);
+    // The token of the lock below the moved folder goes in a list tagged with the file (RFC 4918 section 10.4).
+    let tagged = format!("<{shared}/A/f.txt> {}", if_token(&token));
+    let answer = ann.send("MOVE", &format!("{shared}/A/"), &[("Destination", &format!("{shared}/Dest/A/")), ("If", &tagged)], b"");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let moved = format!("{shared}/Dest/A/f.txt");
+    assert_locked(&put(&ann, &moved, &[], b"x"), "Ann's PUT with no token");
+    let answer = put(&ann, &moved, &[("If", &if_token(&token))], b"x");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let carl = dav.client(CARL);
+    assert_locked(&carl.send("DELETE", &carl_shared(&dav, "Dest/"), &[], b""), "Carl's DELETE of the new parent");
 }

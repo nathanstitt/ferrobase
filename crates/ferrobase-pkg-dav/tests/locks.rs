@@ -175,6 +175,31 @@ fn a_move_drops_the_locks_of_the_source() {
     assert_ne!(source.token, target.token);
 }
 
+/// Fix round 3, N4: a MOVE of the folder M (chain [A, root]) to below N keeps the lock of the row X below M and changes
+/// its path and its stored chain: [M, A, root] becomes [M, N, root]. A deep write of N then sees the lock, and one of A
+/// does not.
+#[test]
+fn a_move_changes_the_chains_below_it() {
+    let table = table();
+    let below = LockTarget::at("/files/carl/drive/M/x.txt").with_row("drive:X").with_ancestors(vec![
+        "drive:M".to_string(),
+        "drive:A".to_string(),
+        "drive:@ann".to_string(),
+    ]);
+    let lock = table.lock(0, LockRequest { target: below, ..request("", "carl", LockScope::Exclusive, LockDepth::Zero) }).unwrap();
+    let from = LockTarget::at("/files/carl/drive/M").with_row("drive:M").deep();
+    let to =
+        LockTarget::at("/files/carl/drive/N/M").with_row("drive:M").with_ancestors(vec!["drive:N".to_string(), "drive:@ann".to_string()]);
+    table.moved(&from, Some(&to));
+    let moved = table.locks_on(0, &at("/files/carl/drive/N/M/x.txt"));
+    assert_eq!(tokens(&moved), vec![lock.token.clone()], "the lock goes with the path below the moved folder");
+    assert_eq!(moved[0].chain, vec!["drive:M".to_string(), "drive:N".to_string(), "drive:@ann".to_string()]);
+    let at_n = LockTarget::at("/files/ann/drive/N").with_row("drive:N").deep();
+    assert_eq!(refusal(&check_one(&table, ANN, &at_n, None).unwrap_err()).0, 423, "a deep write of the new parent");
+    let at_a = LockTarget::at("/files/ann/drive/A").with_row("drive:A").deep();
+    assert_eq!(check_one(&table, ANN, &at_a, None), Ok(()), "the old parent no longer holds it");
+}
+
 /// The examples of RFC 4918 section 10.4 (10.4.6 to 10.4.12) parse; a bad header is 400.
 #[test]
 fn if_header_forms() {
@@ -396,8 +421,9 @@ fn check_one(table: &LockTable, user: &str, target: &LockTarget, header: Option<
 /// Fix round 1, I1 (RFC 4918 sections 6 and 7: a lock is on the resource at each URL): Ann's lock of depth infinity on
 /// `Documents` (row DOC) binds Carl's path to `a.txt` below his share root (ancestors SH, DOC). His write is 423 with
 /// his own href, and his exclusive LOCK there is 423. A depth-0 lock on DOC does not bind the row below it. Carl's lock
-/// on `b.txt` at his path binds Ann's deep write of `Documents` (the caller names the locked rows below it), conflicts
-/// with her LOCK of depth infinity there, and goes with her DELETE.
+/// on `b.txt` at his path stores the chain of the rows above it (fix round 3, N4), so it binds Ann's deep write of
+/// `Documents` with no read, conflicts with her LOCK of depth infinity there, and goes with her DELETE. A deep write of
+/// another folder does not see it.
 #[test]
 fn a_lock_binds_the_rows_below_it_at_each_path() {
     let table = table();
@@ -421,12 +447,20 @@ fn a_lock_binds_the_rows_below_it_at_each_path() {
     assert!(table.locks_on(0, &carl_a).is_empty(), "a depth-0 lock does not cover the row below");
     table.unlock(0, &documents, ANN, &flat.token).unwrap();
 
-    let carl_b = LockTarget::at("/files/carl/drive/Shared/b.txt").with_row("drive:B");
+    let carl_b = LockTarget::at("/files/carl/drive/Shared/b.txt").with_row("drive:B").with_ancestors(vec![
+        "drive:SH".to_string(),
+        "drive:DOC".to_string(),
+        "drive:@ann".to_string(),
+    ]);
     let carl_b = LockRequest { target: carl_b, ..request("", "carl", LockScope::Exclusive, LockDepth::Zero) };
     let carl_b = table.lock(0, carl_b).unwrap();
-    let deep = documents.clone().deep().with_below(vec!["drive:B".to_string()]);
+    assert_eq!(carl_b.chain, vec!["drive:SH".to_string(), "drive:DOC".to_string(), "drive:@ann".to_string()]);
+    let deep = documents.clone().deep();
     assert_eq!(refusal(&check_one(&table, ANN, &deep, None).unwrap_err()), (423, "lock-token-submitted".to_string()));
-    assert_eq!(check_one(&table, ANN, &documents.clone().deep(), None), Ok(()), "a row below that no lock holds");
+    let other = LockTarget::at("/files/ann/drive/Other").with_row("drive:OTHER").deep();
+    assert_eq!(check_one(&table, ANN, &other, None), Ok(()), "a folder that the lock's chain does not hold");
+    let root = LockTarget::at("/files/ann/drive").with_row("drive:@ann").deep();
+    assert_eq!(refusal(&check_one(&table, ANN, &root, None).unwrap_err()).0, 423, "the root of Ann holds the chain");
     let over = LockRequest { target: deep.clone(), ..request("", ANN, LockScope::Shared, LockDepth::Infinity) };
     assert_eq!(refusal(&table.lock(0, over).unwrap_err()), (423, "no-conflicting-lock".to_string()));
     table.moved(&deep, None);

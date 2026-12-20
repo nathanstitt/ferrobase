@@ -102,8 +102,9 @@ hooks.beforeCommit('drive/items', async ({ changes }) => {
         const from = change.old.trashed_at ?? null
         if (from === (record.trashed_at ?? null)) continue
         // The rows below a folder of a DAV COPY have the staging mark, and the last pass of the COPY clears it on each of
-        // them with the version that it read. A job from the staging mark would race that pass, and its write would
-        // undo a trash that a user makes in that window (plan dav-2, Task 9 fix round 1, M2).
+        // them with the version that it read. A job from the staging mark would do the same work beside that pass with
+        // no version check: a hook that writes a row inside the job's batch would have its write undone by the next op of
+        // the batch (plan dav-2, Task 10 fix round 2). A user cannot change a row with the staging mark (the guard above).
         if (from === DAV_STAGING_MARK) continue
         await jobs.enqueue('drive-mark', { folder: record.id, from, after: null })
     }

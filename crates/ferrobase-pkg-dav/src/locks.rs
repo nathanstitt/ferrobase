@@ -5,8 +5,11 @@
 //! at the end (`/files/<user>/<entry>/<name>/…`, [`lock_path`]); so each alias of the tree finds the same locks. A lock of
 //! a row also holds the `<entry>:<row id>` key of the row: the paths of one row differ for each user (a shared root is
 //! a root of the user that it is shared with), and the key makes a lock bind the row at each of its paths. The caller
-//! of a check also gives the row keys of the folders above a target and of the locked rows below a deep target, read at
-//! the time of the check (fix round 1, I1), so that a lock of depth infinity binds each row below it at each path.
+//! of a check gives the row keys of the folders above a target, read at the time of the check (fix round 1, I1), so a
+//! lock of depth infinity binds each row below it at each path. Each lock keeps the chain of the row keys above its own
+//! root, read at LOCK time (fix round 3, N4), so a deep target finds the locks below it with no read; the MOVEs and
+//! DELETEs of `dav` keep the chains in step ([`LockTable::moved`]). A web write does not see locks (spec 13.4), so a web
+//! MOVE of a folder above a lock is not in its chain until the lock ends.
 //!
 //! The table is a field of the package instance (spec 7.4), behind one `std` mutex that no call holds across an await.
 //! A restart loses each lock (owner decision 3). The times are milliseconds of the clock of the state (plan ruling 14);
@@ -51,32 +54,23 @@ pub struct LockTarget {
     pub row: Option<String>,
     /// True when the write also changes each resource below the path.
     pub deep: bool,
-    /// The row keys of each folder above the resource, the nearest first, up to the root folder of the entry, read at
-    /// the time of the check (they are not stored on a lock: a write of the web app, which does not see locks, can move
-    /// a row). A lock of depth infinity on one of them covers the resource at each of its paths.
+    /// The row keys of each folder above the resource, the nearest first, up to the root key of the entry, read at the
+    /// time of the check. A lock of depth infinity on one of them covers the resource at each of its paths. A new lock
+    /// keeps them as its chain.
     pub ancestors: Vec<String>,
-    /// For a deep target: the row keys of the locked rows below it, whose paths do not lie below its path (a lock at a
-    /// path of another user). The caller reads them at the time of the check.
-    pub below: Vec<String>,
 }
 
 impl LockTarget {
     /// The resource at the lock path `path`, with no row.
     #[must_use]
     pub fn at(path: &str) -> LockTarget {
-        LockTarget { path: path.to_string(), row: None, deep: false, ancestors: Vec::new(), below: Vec::new() }
+        LockTarget { path: path.to_string(), row: None, deep: false, ancestors: Vec::new() }
     }
 
     /// The same resource with the row keys of the folders above it.
     #[must_use]
     pub fn with_ancestors(self, ancestors: Vec<String>) -> LockTarget {
         LockTarget { ancestors, ..self }
-    }
-
-    /// The same resource with the row keys of the locked rows below it.
-    #[must_use]
-    pub fn with_below(self, below: Vec<String>) -> LockTarget {
-        LockTarget { below, ..self }
     }
 
     /// The same resource with the row key `row`.
@@ -118,6 +112,10 @@ pub struct Lock {
     pub owner: Option<String>,
     /// The time in milliseconds when the lock ends.
     pub expires_at: i64,
+    /// The row keys of the folders above the lock root, the nearest first, up to the root key (fix round 3, N4): read
+    /// at LOCK time and kept in step by the MOVEs and DELETEs of `dav`. A deep target finds the locks below it here,
+    /// with no read.
+    pub chain: Vec<String>,
 }
 
 /// A request of a new lock.
@@ -142,14 +140,9 @@ fn below(child: &str, parent: &str) -> bool {
     child.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// True when the lock path `child` lies below the lock path `parent` (a path test of the lock check).
-#[must_use]
-pub fn lies_below(child: &str, parent: &str) -> bool {
-    below(child, parent)
-}
-
 /// True when `lock` covers `target`: the lock is on the path, or on a folder above it with depth infinity, or (for a deep
-/// target) on a path below it, or on the row of the target at another path.
+/// target) on a path below it, or on the row of the target at another path; or a lock of depth infinity on a row above
+/// the target; or (for a deep target) a lock whose chain holds the target row.
 fn covers(lock: &Lock, target: &LockTarget) -> bool {
     let row_in = |rows: &[String]| lock.row.as_ref().is_some_and(|row| rows.contains(row));
     lock.path == target.path
@@ -157,13 +150,13 @@ fn covers(lock: &Lock, target: &LockTarget) -> bool {
         || (target.deep && below(&lock.path, &target.path))
         || (lock.row.is_some() && lock.row == target.row)
         || (lock.depth == LockDepth::Infinity && row_in(&target.ancestors))
-        || (target.deep && row_in(&target.below))
+        || (target.deep && target.row.as_ref().is_some_and(|row| lock.chain.contains(row)))
 }
 
-/// True when `lock` covers `target` itself (its `deep` and `below` not read): the locks that a condition of the `If`
-/// header about the resource can name (RFC 4918 section 10.4).
+/// True when `lock` covers `target` itself (its `deep` not read): the locks that a condition of the `If` header about
+/// the resource can name (RFC 4918 section 10.4).
 fn covers_itself(lock: &Lock, target: &LockTarget) -> bool {
-    covers(lock, &LockTarget { deep: false, below: Vec::new(), ..target.clone() })
+    covers(lock, &LockTarget { deep: false, ..target.clone() })
 }
 
 /// A new lock token from 16 random bytes of the system (a UUID of version 4, RFC 9562).
@@ -312,6 +305,7 @@ impl LockTable {
                 depth: request.depth,
                 owner: request.owner,
                 expires_at,
+                chain: request.target.ancestors,
             };
             locks.insert(token, lock.clone());
             Ok(lock)
@@ -364,18 +358,33 @@ impl LockTable {
         self.with_live(now, |locks| locks.values().cloned().collect())
     }
 
-    /// After a MOVE (with its target `to`) or a DELETE (`to` is `None`) of `from`: each lock at `from`, below it, or on
-    /// its row is dropped (RFC 4918 section 9.9.4: a lock does not move with its resource). Each lock at the path of `to`
-    /// stays, and from now on binds the row of `to` (the moved row joins the lock of the target).
+    /// After a MOVE (with its target `to`) or a DELETE (`to` is `None`) of `from`, for each lock of the table (at most
+    /// `maxLocks`):
+    /// - A lock at `from` or on its row is dropped (RFC 4918 section 9.9.4: a lock does not move with its resource).
+    /// - DELETE: each lock below `from` (by path, or by a chain that holds the row of `from`) is dropped too.
+    /// - MOVE (fix round 3, N4): each lock below `from` stays with its row. A path below `from` gets the path of `to` in
+    ///   its place, and a chain that holds the row of `from` gets the rows above `to` after it. Each lock at the path of
+    ///   `to` stays, and from now on binds the row of `to` (the moved row joins the lock of the target).
     pub fn moved(&self, from: &LockTarget, to: Option<&LockTarget>) {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        let holds_from = |lock: &Lock| from.row.as_ref().is_some_and(|row| lock.chain.contains(row));
         locks.retain(|_, lock| {
-            let below_row = lock.row.as_ref().is_some_and(|row| from.below.contains(row));
-            !(lock.path == from.path || below(&lock.path, &from.path) || (from.row.is_some() && lock.row == from.row) || below_row)
+            let at = lock.path == from.path || (from.row.is_some() && lock.row == from.row);
+            let under = below(&lock.path, &from.path) || holds_from(lock);
+            !(at || (to.is_none() && under))
         });
-        if let Some(to) = to {
-            for lock in locks.values_mut().filter(|lock| lock.path == to.path) {
+        let Some(to) = to else { return };
+        for lock in locks.values_mut() {
+            if lock.path == to.path {
                 lock.row.clone_from(&to.row);
+            }
+            if let Some(rest) = lock.path.strip_prefix(&from.path).filter(|rest| rest.starts_with('/')) {
+                lock.path = format!("{}{rest}", to.path);
+            }
+            let at_from = from.row.as_ref().and_then(|row| lock.chain.iter().position(|key| key == row));
+            if let Some(index) = at_from {
+                lock.chain.truncate(index + 1);
+                lock.chain.extend(to.ancestors.iter().cloned());
             }
         }
     }

@@ -228,9 +228,10 @@ impl Request<'_> {
         if !written {
             return Ok(None);
         }
-        if let Some(source_lock) = source_lock {
-            // A lock does not move with its resource; a lock at the target binds the moved row (RFC 4918 section 9.9.4).
-            let moved = LockTarget::at(&lock_path(&self.path)).with_row(&props_key(&entry, &id));
+        if let Some((source_lock, at_target)) = source_lock {
+            // A lock does not move with its resource; a lock at the target binds the moved row (RFC 4918 section 9.9.4);
+            // a lock below the moved row stays, with the path and the chain of its new place (fix round 3, N4).
+            let moved = LockTarget::at(&lock_path(&self.path)).with_row(&props_key(&entry, &id)).with_ancestors(at_target.ancestors);
             self.target.state.locks.moved(&source_lock, Some(&moved));
         }
         let mut response = Response::new(Body::empty());
@@ -267,21 +268,32 @@ impl Request<'_> {
 
     /// The lock check of the write (spec 13.4): for a MOVE the source (with each resource below a folder) and the folder
     /// that loses it (an unbind); the target (with each resource below a folder that `Overwrite` removes) and the folder
-    /// that gets it (a bind). A COPY does not write its source. The lock target of the source comes back for the drop of
-    /// its locks after a MOVE.
-    async fn check_locks(&self, entry: &FileEntry, source: &Resource, folder: bool, place: &Place) -> Result<Option<LockTarget>, DavError> {
+    /// that gets it (a bind). A COPY does not write its source. For a MOVE the lock targets of the source and of the
+    /// target come back, for the change of the locks after it ([`crate::locks::LockTable::moved`]); the target's chain
+    /// is always read, because the locks below the moved row get it.
+    async fn check_locks(
+        &self,
+        entry: &FileEntry,
+        source: &Resource,
+        folder: bool,
+        place: &Place,
+    ) -> Result<Option<(LockTarget, LockTarget)>, DavError> {
         let mut writes = Vec::new();
         if self.method == Method::Move {
             let source_lock = lock::written(self.target.path, source);
             writes.push(if folder { source_lock.deep() } else { source_lock });
-            writes.extend(lock::written_parent(self.target.path, source));
         }
+        let at_index = writes.len();
         let existing = place.existing.as_ref().map(|(row, _)| id_of(row)).transpose()?;
         // The target is in the user's own tree (`destination`): a name in the root folder is below the user's root.
         let root_owner = Some(self.target.user.id.as_str().to_string());
         let at_target = Written::at(&self.path, entry, existing.as_deref(), place.parent.clone(), root_owner);
+        let at_target = if self.method == Method::Move { at_target.chained() } else { at_target };
         let overwrites_folder = place.existing.as_ref().is_some_and(|(_, folder)| *folder);
         writes.push(if overwrites_folder { at_target.deep() } else { at_target });
+        if self.method == Method::Move {
+            writes.extend(lock::written_parent(self.target.path, source));
+        }
         if let Some(parent) = lock::parent_path(&self.path) {
             writes.push(Written::folder(&parent, entry, place.parent.as_deref()));
         }
@@ -289,7 +301,11 @@ impl Request<'_> {
         // Fix round 1, M3: a tagged entity tag of the target is judged on the file that is there.
         etags.extend(place.etag.clone().map(|etag| (lock_path(&self.path), etag)));
         let checked = lock::check(self.target, self.headers, writes, &etags).await?;
-        Ok(if self.method == Method::Move { checked.into_iter().next() } else { None })
+        if self.method != Method::Move {
+            return Ok(None);
+        }
+        let (Some(source_lock), Some(at)) = (checked.first(), checked.get(at_index)) else { return Err(crate::auth::server_error()) };
+        Ok(Some((source_lock.clone(), at.clone())))
     }
 
     /// The row of a COPY at `place` (no file yet, no staging mark): the user's own.
