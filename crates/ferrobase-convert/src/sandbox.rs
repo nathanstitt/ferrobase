@@ -3,9 +3,24 @@
 //! not exist and [`deny_network`] does nothing (ruling 6): the deployment target is Linux.
 use thiserror::Error;
 
-/// The system calls that the filter refuses with `EPERM`.
-pub const DENIED_SYSCALLS: &[&str] =
-    &["socket", "socketpair", "connect", "bind", "listen", "accept", "accept4", "sendto", "sendmsg", "sendmmsg"];
+/// The system calls that the filter refuses with `EPERM`. The three io_uring calls are on the list because an io_uring
+/// ring has its own socket and connect operations (`IORING_OP_SOCKET`, `IORING_OP_CONNECT`), which do not go through
+/// the `socket` and `connect` calls.
+pub const DENIED_SYSCALLS: &[&str] = &[
+    "socket",
+    "socketpair",
+    "connect",
+    "bind",
+    "listen",
+    "accept",
+    "accept4",
+    "sendto",
+    "sendmsg",
+    "sendmmsg",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+];
 
 /// Why the filter was not installed.
 #[derive(Debug, Error)]
@@ -64,6 +79,9 @@ mod linux {
             "sendto" => libc::SYS_sendto,
             "sendmsg" => libc::SYS_sendmsg,
             "sendmmsg" => libc::SYS_sendmmsg,
+            "io_uring_setup" => libc::SYS_io_uring_setup,
+            "io_uring_enter" => libc::SYS_io_uring_enter,
+            "io_uring_register" => libc::SYS_io_uring_register,
             _ => return None,
         })
     }
@@ -138,7 +156,7 @@ mod linux {
         #[test]
         fn each_denied_syscall_is_in_the_filter() {
             // Written again here, so that a name that leaves `DENIED_SYSCALLS` fails this test.
-            let expected: [(&str, i64); 10] = [
+            let expected: [(&str, i64); 13] = [
                 ("socket", libc::SYS_socket),
                 ("socketpair", libc::SYS_socketpair),
                 ("connect", libc::SYS_connect),
@@ -149,6 +167,10 @@ mod linux {
                 ("sendto", libc::SYS_sendto),
                 ("sendmsg", libc::SYS_sendmsg),
                 ("sendmmsg", libc::SYS_sendmmsg),
+                // io_uring has its own socket and connect operations, which go around the calls above.
+                ("io_uring_setup", libc::SYS_io_uring_setup),
+                ("io_uring_enter", libc::SYS_io_uring_enter),
+                ("io_uring_register", libc::SYS_io_uring_register),
             ];
             assert_eq!(DENIED_SYSCALLS.len(), expected.len());
             let rules = rules().expect("the rules are built");
@@ -216,6 +238,9 @@ mod linux {
             let refused = libc::SECCOMP_RET_ERRNO | 1;
             let numbers: Vec<u32> = DENIED_SYSCALLS.iter().map(|name| number(syscall_number(name).expect("a known name"))).collect();
             assert!(!numbers.is_empty());
+            for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
+                assert!(numbers.contains(&number(nr)), "io_uring number {nr} is not refused");
+            }
             for nr in &numbers {
                 assert_eq!(verdict(&program, *nr, arch), refused, "number {nr}");
             }
