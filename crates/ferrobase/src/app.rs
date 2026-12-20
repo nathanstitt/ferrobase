@@ -872,6 +872,13 @@ impl App {
         )
     }
 
+    /// True when a JS package of this app has a `listen` grant: its bundle can define a JS listener, so the pool starts with
+    /// the idle runtime that a listener frame needs (see `ServerCodeSettings::pool_for`).
+    #[must_use]
+    pub fn can_define_listeners(&self) -> bool {
+        self.packages.iter().any(|package| package.rust().is_none() && !package.grants.listen.is_empty())
+    }
+
     /// Sets the stored grants of the operator JS packages named in `stored`: each becomes `Grants::effective(stored,
     /// asked)`. A name that is not an operator JS package of the set is left alone.
     pub fn set_grants(&mut self, stored: &BTreeMap<String, Grants>) {

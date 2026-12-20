@@ -1789,7 +1789,8 @@ async fn start(
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
-    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config, &counts)?;
+    let pool_settings =
+        inputs.app.pool_settings(settings.server_code.pool_for(inputs.app.can_define_listeners()), package_config, &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;

@@ -98,6 +98,7 @@ fn the_defaults_are_those_of_the_spec() {
         shared_thread_memory_mb,
         shared_turn_limit,
         shared_idle_runtimes,
+        shared_idle_runtimes_given,
         server_sessions,
         after_hook_concurrency,
         runtime_load_limit,
@@ -136,6 +137,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(shared_thread_memory_mb, 2048);
     assert_eq!(shared_turn_limit, ms(1000));
     assert_eq!(shared_idle_runtimes, 0);
+    assert!(!shared_idle_runtimes_given);
     assert_eq!(server_sessions, (write_runtimes / 2).max(1));
     assert_eq!(after_hook_concurrency, (shared_threads * 128 / 2).max(1));
     assert_eq!(runtime_load_limit, ms(5000));
@@ -369,6 +371,7 @@ fn each_flag_sets_its_field() {
         shared_thread_memory_mb: 99,
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 2,
+        shared_idle_runtimes_given: true,
         server_sessions: 13,
         after_hook_concurrency: 15,
         runtime_load_limit: ms(17),
