@@ -4,8 +4,8 @@
 //! The order of the checks: the source (a file or a folder row; else 403), `Depth` and `Overwrite` (400 for a bad value),
 //! the `Destination` ([`destination`]), a target that is the source or lies below it (403), the place at the target (a
 //! missing parent is 409, a shown name is 409, a row there with `Overwrite: F` is 412), the lock check of the write
-//! (Task 10), the rule of the write as the user (403 `need-privileges`), the `beforeWrite` hook of the target, and with
-//! `Overwrite: T` the checks of a DELETE of the row that is there ([`crate::methods::delete::removal`]). The removal
+//! (spec 13.4: 412 or 423; a MOVE drops the locks of its source), the rule of the write as the user (403
+//! `need-privileges`), the `beforeWrite` hook of the target, and with `Overwrite: T` the checks of a DELETE of the row that is there ([`crate::methods::delete::removal`]). The removal
 //! goes into the transaction of the write; a removed folder gets the durable walk of a DELETE.
 //!
 //! - COPY of a file: a new row with a `duplicate` of the stored file (one blob, two `_files` rows). COPY of a folder
@@ -28,9 +28,10 @@ use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, name_shown, need_privileges, new_row_id, props_key, refusal, user_data, version_of, write_refusal};
 use crate::hooks::{HookEvent, call_hook};
+use crate::locks::{LockTarget, lock_path};
 use crate::mapping::FileEntry;
-use crate::methods::Target;
 use crate::methods::delete::{Removal, record_walk, removal};
+use crate::methods::{Target, lock};
 use crate::path::{DavPath, has_root, is_valid_name, parse};
 use crate::resolve::{Resource, blocking, resolve, text_of};
 use crate::tree;
@@ -209,7 +210,7 @@ impl Request<'_> {
         if !is_valid_name(&place.name) {
             return Err(refusal(400, "dav_bad_name"));
         }
-        self.check_locks(&entry, &id, &place)?;
+        let source_lock = self.check_locks(&entry, source, folder, &place)?;
         self.check_rule(&entry, &row, folder, &place).await?;
         let hooked = self.hook(&entry, &row, folder, &place).await?;
         let replaced = place.existing.is_some();
@@ -224,6 +225,11 @@ impl Request<'_> {
         };
         if !written {
             return Ok(None);
+        }
+        if self.method == Method::Move {
+            // A lock does not move with its resource; a lock at the target binds the moved row (RFC 4918 section 9.9.4).
+            let moved = LockTarget::at(&lock_path(&self.path)).with_row(&props_key(&entry, &id));
+            self.target.state.locks.moved(&source_lock, Some(&moved));
         }
         let mut response = Response::new(Body::empty());
         *response.status_mut() = if replaced { StatusCode::NO_CONTENT } else { StatusCode::CREATED };
@@ -255,18 +261,36 @@ impl Request<'_> {
         }
     }
 
-    /// The lock check of the write (spec 13.4; Task 10 fills it): the source of a MOVE, the row at the target and the
-    /// folder of the target.
-    fn check_locks(&self, entry: &FileEntry, id: &str, place: &Place) -> Result<(), DavError> {
-        let mut resources = Vec::new();
+    /// The lock check of the write (spec 13.4): for a MOVE the source (with each resource below a folder) and the folder
+    /// that loses it (an unbind); the target (with each resource below a folder that `Overwrite` removes) and the folder
+    /// that gets it (a bind). A COPY does not write its source. The lock target of the source comes back for the drop of
+    /// its locks after a MOVE.
+    fn check_locks(&self, entry: &FileEntry, source: &Resource, folder: bool, place: &Place) -> Result<LockTarget, DavError> {
+        let source_lock = lock::target_of(self.target.path, source);
+        let source_lock = if folder { source_lock.deep() } else { source_lock };
+        let mut writes = Vec::new();
         if self.method == Method::Move {
-            resources.push(props_key(entry, id));
+            writes.push(source_lock.clone());
+            writes.extend(lock::parent_target(self.target.path, source));
         }
-        if let Some((existing, _)) = &place.existing {
-            resources.push(props_key(entry, &id_of(existing)?));
+        let mut at_target = LockTarget::at(&lock_path(&self.path));
+        if let Some((existing, existing_folder)) = &place.existing {
+            at_target = at_target.with_row(&props_key(entry, &id_of(existing)?));
+            if *existing_folder {
+                at_target = at_target.deep();
+            }
         }
-        resources.extend(place.parent.as_deref().map(|parent| props_key(entry, parent)));
-        self.target.state.locks.check_write(self.headers, &resources)
+        writes.push(at_target);
+        if let Some(parent) = lock::parent_path(&self.path) {
+            let parent_lock = LockTarget::at(&lock_path(&parent));
+            writes.push(match &place.parent {
+                Some(id) => parent_lock.with_row(&props_key(entry, id)),
+                None => parent_lock,
+            });
+        }
+        let etags: Vec<(String, String)> = lock::etag_pair(self.target.path, source).into_iter().collect();
+        lock::check(self.target, self.headers, &writes, &etags)?;
+        Ok(source_lock)
     }
 
     /// The row of a COPY at `place` (no file yet, no staging mark): the user's own.

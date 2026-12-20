@@ -1,0 +1,267 @@
+//! LOCK, UNLOCK and the `If` header on each write (plan dav-2, Task 10, L5-L10; DAV spec section 13.4; RFC 4918 sections
+//! 7, 9.10, 9.11 and 10.4; plan ruling 14: a binary test checks the `Timeout` header and the refusal of a write with a
+//! live lock, never an expiry).
+//!
+//! Test rules: no sleep, no poll, no time bound. Each wait is on a ready line or an answer. No password and no
+//! `Authorization` header goes into a failure message: each assert names a status, a header of the answer or a body of
+//! the answer.
+#![cfg(unix)]
+#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
+mod common;
+#[allow(dead_code, reason = "the harness of all the DAV tests; this file uses a part of it")]
+mod dav_support;
+
+use dav_support::{DavAnswer, DavApp, DavClient};
+use ferrobase_sync::test_support::test_id;
+use serde_json::json;
+
+const ANN: &str = "ann@example.test";
+const BOB: &str = "bob@example.test";
+const CARL: &str = "carl@example.test";
+
+/// The status and the body of an answer, for a failure message.
+fn shown(answer: &DavAnswer) -> String {
+    format!("{} {}", answer.status, answer.xml())
+}
+
+/// The path of Ann's `Documents` folder (no end slash).
+fn docs(dav: &DavApp) -> String {
+    format!("/dav/files/{}/drive/Documents", dav.seeded.ann)
+}
+
+/// The body of a LOCK of `scope` (`exclusive` or `shared`) with an owner.
+fn lockinfo(scope: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:{scope}/></D:lockscope>\
+         <D:locktype><D:write/></D:locktype><D:owner><D:href>mailto:ann@example.test</D:href></D:owner></D:lockinfo>"
+    )
+}
+
+/// A `LOCK` of `path` with `scope` and the extra headers `headers`.
+fn lock(client: &DavClient, path: &str, scope: &str, headers: &[(&str, &str)]) -> DavAnswer {
+    let mut all = vec![("Content-Type", "application/xml; charset=utf-8")];
+    all.extend_from_slice(headers);
+    client.send("LOCK", path, &all, lockinfo(scope).as_bytes())
+}
+
+/// The token of the `Lock-Token` header of a LOCK answer, with no angle brackets.
+fn token_of(answer: &DavAnswer) -> String {
+    let header = answer.header("Lock-Token").unwrap_or_else(|| panic!("no Lock-Token: {}", shown(answer)));
+    let token = header.trim().strip_prefix('<').and_then(|rest| rest.strip_suffix('>')).unwrap_or_else(|| panic!("{header}"));
+    assert!(token.starts_with("urn:uuid:"), "{token}");
+    token.to_string()
+}
+
+/// A `PUT` of `body` to `path` with the extra headers `headers`.
+fn put(client: &DavClient, path: &str, headers: &[(&str, &str)], body: &[u8]) -> DavAnswer {
+    client.send("PUT", path, headers, body)
+}
+
+/// The `If` header value of one untagged list with `token`.
+fn if_token(token: &str) -> String {
+    format!("(<{token}>)")
+}
+
+/// Asserts a 423 with `DAV:lock-token-submitted`.
+fn assert_locked(answer: &DavAnswer, what: &str) {
+    assert_eq!(answer.status, 423, "{what}: {}", shown(answer));
+    assert!(answer.xml().contains("lock-token-submitted"), "{what}: {}", shown(answer));
+}
+
+/// L5 (spec 13.4; RFC 4918 section 7.3): a LOCK of the new name `Documents/new.doc` is 201 with a `Lock-Token` and
+/// makes an empty file row. A PUT with no `If` is 423 `lock-token-submitted`; with `If: (<token>)` it is 204. An UNLOCK
+/// is 204, and a PUT with no `If` is then 204.
+#[test]
+fn lock_null_makes_an_empty_file() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let path = format!("{}/new.doc", docs(&dav));
+    let answer = lock(&client, &path, "exclusive", &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let token = token_of(&answer);
+    assert!(answer.xml().contains(&token), "{}", shown(&answer));
+    let file = client.send("GET", &path, &[], b"");
+    assert_eq!(file.status, 200, "{}", shown(&file));
+    assert!(file.body.is_empty(), "the row is an empty file");
+    let rows = dav.sync_rows(&dav.seeded.ann, "drive/items");
+    let row = rows.iter().find(|row| row["name"] == "new.doc").unwrap_or_else(|| panic!("no row new.doc: {rows:?}"));
+    assert_eq!(row["parent"], dav.seeded.ann_root.as_str(), "{row}");
+    assert_eq!(row["is_folder"], false, "{row}");
+
+    assert_locked(&put(&client, &path, &[], b"no token"), "a PUT with no If");
+    let answer = put(&client, &path, &[("If", &if_token(&token))], b"with the token");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let wrong = put(&client, &path, &[("If", "(<urn:uuid:00000000-0000-4000-8000-000000000000>)")], b"x");
+    assert_eq!(wrong.status, 412, "a token of no lock: {}", shown(&wrong));
+
+    let bad = client.send("UNLOCK", &path, &[], b"");
+    assert_eq!(bad.status, 400, "an UNLOCK with no Lock-Token: {}", shown(&bad));
+    let answer = client.send("UNLOCK", &path, &[("Lock-Token", &format!("<{token}>"))], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let answer = put(&client, &path, &[], b"after the unlock");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    assert_eq!(client.send("GET", &path, &[], b"").body, b"after the unlock");
+}
+
+/// L6 (RFC 4918 sections 15.8 and 15.10): a PROPFIND of a locked file gives `lockdiscovery` with the scope, the depth,
+/// the owner, the timeout, the token and the lock root, and `supportedlock` with both scopes. An unlocked file has an
+/// empty `lockdiscovery`.
+#[test]
+fn lockdiscovery_shows_the_lock() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let path = format!("{}/Shared/a.txt", docs(&dav));
+    let answer = lock(&client, &path, "shared", &[("Depth", "0"), ("Timeout", "Second-120")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let token = token_of(&answer);
+    let body = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop><D:lockdiscovery/><D:supportedlock/></D:prop></D:propfind>";
+    let found = client.send("PROPFIND", &path, &[("Depth", "0")], body.as_bytes());
+    assert_eq!(found.status, 207, "{}", shown(&found));
+    let xml = found.xml();
+    for part in [
+        "<D:activelock>".to_string(),
+        "<D:locktype><D:write/></D:locktype>".to_string(),
+        "<D:lockscope><D:shared/></D:lockscope>".to_string(),
+        "<D:depth>0</D:depth>".to_string(),
+        "mailto:ann@example.test".to_string(),
+        "<D:timeout>Second-120</D:timeout>".to_string(),
+        format!("<D:locktoken><D:href>{token}</D:href></D:locktoken>"),
+        format!("<D:lockroot><D:href>{path}</D:href></D:lockroot>"),
+        "<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype>".to_string(),
+        "<D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype>".to_string(),
+    ] {
+        assert!(xml.contains(&part), "{part} in {xml}");
+    }
+    let other = client.send("PROPFIND", &format!("{}/Shared/b.txt", docs(&dav)), &[("Depth", "0")], body.as_bytes());
+    assert!(other.xml().contains("<D:lockdiscovery/>"), "{}", shown(&other));
+
+    // The table holds the owner text of each lock: an owner over 4 KiB is 400.
+    let long = format!(
+        "<?xml version=\"1.0\"?><D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype>\
+         <D:owner>{}</D:owner></D:lockinfo>",
+        "x".repeat(4097)
+    );
+    let answer = client.send("LOCK", &format!("{}/Shared/b.txt", docs(&dav)), &[], long.as_bytes());
+    assert_eq!(answer.status, 400, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_lock_owner_too_large"), "{}", shown(&answer));
+}
+
+/// L7 (RFC 4918 section 7.4): a lock of depth infinity on `Documents/` makes a PUT of a new child, a MKCOL below it and a
+/// DELETE of a file below it 423 without the token; with the token each passes. A LOCK of a child of another scope is
+/// 423 `no-conflicting-lock`.
+#[test]
+fn a_folder_lock_binds_its_children() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let answer = lock(&client, &format!("{}/", docs(&dav)), "exclusive", &[("Depth", "infinity")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let token = token_of(&answer);
+    let with = if_token(&token);
+    let new = format!("{}/new.txt", docs(&dav));
+    assert_locked(&put(&client, &new, &[], b"x"), "a PUT of a new child");
+    assert_locked(&client.send("MKCOL", &format!("{}/Shared/New/", docs(&dav)), &[], b""), "a MKCOL below");
+    assert_locked(&client.send("DELETE", &format!("{}/Shared/c.pdf", docs(&dav)), &[], b""), "a DELETE below");
+    let child = lock(&client, &format!("{}/Shared/b.txt", docs(&dav)), "shared", &[]);
+    assert_eq!(child.status, 423, "{}", shown(&child));
+    assert!(child.xml().contains("no-conflicting-lock"), "{}", shown(&child));
+
+    assert_eq!(put(&client, &new, &[("If", &with)], b"x").status, 201);
+    assert_eq!(client.send("MKCOL", &format!("{}/Shared/New/", docs(&dav)), &[("If", &with)], b"").status, 201);
+    assert_eq!(client.send("DELETE", &format!("{}/Shared/c.pdf", docs(&dav)), &[("If", &with)], b"").status, 204);
+}
+
+/// L8 (spec 13.4): `Timeout: Infinite` gives `Timeout: Second-600` (`lockMaxDuration`) in the answer and in the body; a
+/// shorter time keeps its value. A LOCK with no body and the token in `If` refreshes the lock: 200 with the maximum. A
+/// refresh with a token of no lock is 412.
+#[test]
+fn the_timeout_header() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let path = format!("{}/Shared/a.txt", docs(&dav));
+    let answer = lock(&client, &path, "exclusive", &[("Timeout", "Infinite, Second-4100000000")]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    assert_eq!(answer.header("Timeout"), Some("Second-600"), "{}", shown(&answer));
+    assert!(answer.xml().contains("<D:timeout>Second-600</D:timeout>"), "{}", shown(&answer));
+    let token = token_of(&answer);
+
+    let short = lock(&client, &format!("{}/Shared/b.txt", docs(&dav)), "exclusive", &[("Timeout", "Second-30")]);
+    assert_eq!(short.header("Timeout"), Some("Second-30"), "{}", shown(&short));
+
+    let refresh = client.send("LOCK", &path, &[("If", &if_token(&token)), ("Timeout", "Infinite")], b"");
+    assert_eq!(refresh.status, 200, "{}", shown(&refresh));
+    assert_eq!(refresh.header("Timeout"), Some("Second-600"), "{}", shown(&refresh));
+    assert!(refresh.xml().contains(&token), "{}", shown(&refresh));
+    let wrong = client.send("LOCK", &path, &[("If", "(<urn:uuid:00000000-0000-4000-8000-000000000000>)")], b"");
+    assert_eq!(wrong.status, 412, "{}", shown(&wrong));
+}
+
+/// L9 (RFC 4918 section 6.4: a lock token is bound to its user): Ann locks `Shared/a.txt`. Carl, a writer of `Shared`,
+/// reaches the same row at his own path: his PUT is 423, also with Ann's token in `If`, and his LOCK is 423. Bob, a
+/// reader, cannot LOCK (403). Ann's PUT with her token is 204.
+#[test]
+fn a_lock_binds_the_row_for_each_user() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let share = json!({ "id": test_id("carl-writes"), "item": seeded.shared_folder, "user": seeded.carl, "role": "writer" });
+    let answer = dav.sync_write(&seeded.ann, json!([{ "op": "insert", "collection": "drive/shares", "row": share }]));
+    assert!(answer["error"].is_null(), "{answer}");
+    let ann = dav.client(ANN);
+    let answer = lock(&ann, &format!("{}/Shared/a.txt", docs(&dav)), "exclusive", &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let token = token_of(&answer);
+
+    let carl = dav.client(CARL);
+    let carl_file = format!("/dav/files/{}/drive/Shared/a.txt", seeded.carl);
+    assert_locked(&put(&carl, &carl_file, &[], b"carl"), "Carl's PUT");
+    let answer = put(&carl, &carl_file, &[("If", &if_token(&token))], b"carl");
+    assert_locked(&answer, "Carl's PUT with Ann's token");
+    assert!(!answer.xml().contains(&seeded.ann), "the refusal names no path of Ann: {}", shown(&answer));
+    let answer = lock(&carl, &carl_file, "exclusive", &[]);
+    assert_eq!(answer.status, 423, "{}", shown(&answer));
+    let answer = carl.send("UNLOCK", &carl_file, &[("Lock-Token", &format!("<{token}>"))], b"");
+    assert_eq!(answer.status, 403, "Carl cannot unlock Ann's lock: {}", shown(&answer));
+
+    let bob = dav.client(BOB);
+    let answer = lock(&bob, &format!("/dav/files/{}/drive/Shared/b.txt", seeded.bob), "exclusive", &[]);
+    assert_eq!(answer.status, 403, "a reader cannot lock: {}", shown(&answer));
+
+    let answer = put(&ann, &format!("{}/Shared/a.txt", docs(&dav)), &[("If", &if_token(&token))], b"ann");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+}
+
+/// L10 (RFC 4918 sections 7.5, 9.8.4 and 9.9.4): a lock on `Shared/b.txt` makes a PROPPATCH, a DELETE, a MOVE of it, and
+/// a COPY onto it 423 without the token; a COPY of it to a new name passes (the source is not written). A MOVE with the
+/// token passes and drops the lock: a PUT at the old name with no `If` is then 201. A DELETE with the token drops the
+/// lock of `a.txt` in the same way.
+#[test]
+fn each_write_method_checks_the_lock() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let b = format!("{}/Shared/b.txt", docs(&dav));
+    let token = token_of(&lock(&client, &b, "exclusive", &[]));
+    let destination = |name: &str| format!("{}/Shared/{name}", docs(&dav));
+    let patch = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><x:color xmlns:x=\"urn:x\">red</x:color>\
+                 </D:prop></D:set></D:propertyupdate>";
+    assert_locked(&client.send("PROPPATCH", &b, &[], patch.as_bytes()), "a PROPPATCH");
+    assert_locked(&client.send("DELETE", &b, &[], b""), "a DELETE");
+    assert_locked(&client.send("MOVE", &b, &[("Destination", &destination("moved.txt"))], b""), "a MOVE");
+    let a = format!("{}/Shared/a.txt", docs(&dav));
+    assert_locked(&client.send("COPY", &a, &[("Destination", &b)], b""), "a COPY onto the locked file");
+    let answer = client.send("COPY", &b, &[("Destination", &destination("copy.txt"))], b"");
+    assert_eq!(answer.status, 201, "a COPY of the locked file: {}", shown(&answer));
+
+    let answer = client.send("PROPPATCH", &b, &[("If", &if_token(&token))], patch.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let answer = client.send("MOVE", &b, &[("Destination", &destination("moved.txt")), ("If", &if_token(&token))], b"");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let answer = put(&client, &b, &[], b"new b");
+    assert_eq!(answer.status, 201, "the lock did not move with the file: {}", shown(&answer));
+    let answer = put(&client, &destination("moved.txt"), &[], b"moved");
+    assert_eq!(answer.status, 204, "the moved file has no lock: {}", shown(&answer));
+
+    let a_token = token_of(&lock(&client, &a, "exclusive", &[]));
+    let answer = client.send("DELETE", &a, &[("If", &if_token(&a_token))], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let answer = put(&client, &a, &[], b"new a");
+    assert_eq!(answer.status, 201, "a DELETE drops the lock: {}", shown(&answer));
+}

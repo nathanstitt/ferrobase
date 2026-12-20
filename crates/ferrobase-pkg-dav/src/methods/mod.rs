@@ -4,6 +4,7 @@
 pub mod copymove;
 pub mod delete;
 pub mod get;
+pub mod lock;
 pub mod mkcol;
 pub mod options;
 pub mod propfind;

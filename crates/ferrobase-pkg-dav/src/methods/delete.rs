@@ -1,7 +1,8 @@
-//! `DELETE` of a file or a folder row (spec 9.5, 13.2; plan ruling 13; the coordinator rulings of Task 8). The rule of
-//! the write as the user (403 `need-privileges`), the `beforeDelete` hook, then one transaction as the user with the row
-//! version: the write of the row and the delete of its `_dav_props` rows, and, for a folder, the record of the durable
-//! walk below it ([`crate::tree`]). A DELETE never refuses a large folder.
+//! `DELETE` of a file or a folder row (spec 9.5, 13.2; plan ruling 13; the coordinator rulings of Task 8). The lock check
+//! of the row, of each resource below it and of its folder (spec 13.4; a DELETE drops the locks at the row and below
+//! it), the rule of the write as the user (403 `need-privileges`), the `beforeDelete` hook, then one transaction as the
+//! user with the row version: the write of the row and the delete of its `_dav_props` rows, and, for a folder, the record
+//! of the durable walk below it ([`crate::tree`]). A DELETE never refuses a large folder.
 //!
 //! - With `deletedAt`: the row gets the mark (the time now); the walk gives it to the rows below.
 //! - With no `deletedAt`: the row is deleted. With `onDelete: 'cascade'` on `parent` the schema deletes the rows below in
@@ -13,7 +14,7 @@
 //! ([`removal`]), in the transaction of its own write (RFC 4918 sections 9.8.4 and 9.9.3).
 
 use axum::body::Body;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use ferrobase_data::{Row, Value, WriteError};
 use ferrobase_packages::package_data::{DataError, DataOp};
@@ -24,7 +25,7 @@ use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, props_key, refusal, user_data, version_of, write_refusal};
 use crate::hooks::{HookEvent, call_hook};
 use crate::mapping::FileEntry;
-use crate::methods::Target;
+use crate::methods::{Target, lock};
 use crate::resolve::{Resource, blocking, read_error};
 use crate::tree::{self, WalkRow};
 
@@ -81,12 +82,18 @@ impl Removal {
 /// # Errors
 /// 403 for a resource that is no row or a refusal of a rule; the status of a refusing hook; 500 for a failed hook; 409
 /// for a second stale row; 503 and 500 for the reads and the writes.
-pub async fn delete(target: &Target<'_>) -> Result<Response, DavError> {
+pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response, DavError> {
     let (entry, row, folder) = match target.resource {
         Resource::File(entry, row, _) => (entry, row.clone(), false),
         Resource::Folder(entry, row) => (entry, row.clone(), true),
         _ => return Err(DavError::Status { status: 403, precondition: None, code: "dav_not_deletable" }),
     };
+    // The lock check (spec 13.4): the row and each resource below a folder, and the folder that loses a member.
+    let removed = lock::target_of(target.path, target.resource);
+    let removed = if folder { removed.deep() } else { removed };
+    let mut writes = vec![removed.clone()];
+    writes.extend(lock::parent_target(target.path, target.resource));
+    lock::check(target, headers, &writes, &lock::etag_pair(target.path, target.resource).into_iter().collect::<Vec<_>>())?;
     let kind = kind_of(target, entry, folder);
     let mut row = row;
     for attempt in 0..2 {
@@ -103,6 +110,7 @@ pub async fn delete(target: &Target<'_>) -> Result<Response, DavError> {
         if let Some(walk) = removal.walk {
             tree::spawn(target.state, entry.clone(), walk);
         }
+        target.state.locks.moved(&removed, None);
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::NO_CONTENT;
         return Ok(response);

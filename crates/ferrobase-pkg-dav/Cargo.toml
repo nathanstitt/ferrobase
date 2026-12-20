@@ -48,6 +48,8 @@ zeroize.workspace = true
 sha2.workspace = true
 # A context of the package on a real database (tests/decl.rs).
 tempfile.workspace = true
+# The `TestClock` of the lock tests (tests/locks.rs; plan ruling 14).
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 
 [lints]
 workspace = true

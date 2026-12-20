@@ -57,7 +57,7 @@ pub async fn propfind(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
     }
     let mut responses = Vec::with_capacity(targets.len());
     for (path, resource) in &targets {
-        let propstats = prop_values(state, user, root, resource, &request).await?;
+        let propstats = prop_values(state, user, root, path, resource, &request).await?;
         responses.push(MsResponse::Props { href: href_of(root, path, resource), propstats });
     }
     Ok(Multistatus { responses, sync_token: None }.to_response())

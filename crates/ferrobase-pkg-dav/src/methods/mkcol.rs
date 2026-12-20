@@ -1,10 +1,11 @@
 //! `MKCOL` of a folder (RFC 4918 section 9.3, RFC 5689; spec 13.2, 13.3; plan ruling 15). An empty body makes a folder
 //! row; an extended MKCOL whose resource type is only `collection` makes one too, with its other properties as dead
 //! properties of the user in the same transaction. A calendar or an address book below `/dav/files/` is 403; each other
-//! body is 415. A name that exists is 405; a shown name is 409; a missing parent is 409.
+//! body is 415. A name that exists is 405; a shown name is 409; a missing parent is 409. A lock on the folder that gets
+//! the member, or of depth infinity above it, needs its token in `If` (423, spec 13.4).
 
 use axum::body::Body;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use ferrobase_data::{Row, Value};
 use serde_json::json;
@@ -13,7 +14,7 @@ use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
 use crate::files::{allowed, id_of, name_shown, need_privileges, new_row_id, props_key, refusal, user_data, write_refusal};
 use crate::hooks::{HookEvent, call_hook};
-use crate::methods::Target;
+use crate::methods::{Target, lock};
 use crate::path::{DavPath, is_valid_name};
 use crate::resolve::{Resource, blocking, text_of};
 use crate::xml::names::{NS_DAV, PropName};
@@ -43,7 +44,7 @@ fn properties_of(state: &crate::state::DavState, bytes: &[u8]) -> Result<Vec<Pat
 /// # Errors
 /// As the module says; 403 `need-privileges` for a refusal of a rule; the status of a refusing hook; 500 for a failed
 /// hook.
-pub async fn mkcol(target: &Target<'_>, body: Body) -> Result<Response, DavError> {
+pub async fn mkcol(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, mapping, path, resource, .. } = *target;
     let DavPath::Files { names, .. } = path else { return Err(DavError::NotImplemented) };
     let Some(name) = names.last().cloned() else { return Err(refusal(405, "dav_exists")) };
@@ -66,6 +67,10 @@ pub async fn mkcol(target: &Target<'_>, body: Body) -> Result<Response, DavError
     if !is_valid_name(&name) {
         return Err(refusal(400, "dav_bad_name"));
     }
+    // The lock check (spec 13.4): the new name, and the folder that gets a member.
+    let mut writes = vec![lock::target_of(path, resource)];
+    writes.extend(lock::parent_target(path, resource));
+    lock::check(target, headers, &writes, &[])?;
     let id = new_row_id(state)?;
     let parent_value = parent.clone().map_or(Value::Null, Value::Text);
     let mut row = Row::from([

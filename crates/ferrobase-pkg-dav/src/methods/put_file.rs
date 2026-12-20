@@ -1,5 +1,6 @@
 //! `PUT` of a file (spec 9.5, 13.2, 13.3, 16.4, 20.1; plan ruling 15). The order of the checks: the name, the shown name
-//! (409), `If-Match` and `If-None-Match` against the current ETag (412), the rule of the write as the user (403), the
+//! (409), `If-Match` and `If-None-Match` against the current ETag (412), the lock check of the file and of the folder of
+//! a new name (`If`: 412 or 423, spec 13.4), the rule of the write as the user (403), the
 //! `beforeWrite` hook, then the body streamed to the files service with the limit of the file field, then the row write
 //! as the user with the row version read at the start. A stale row is 412 with `If-Match`; else it is read and checked
 //! again one time, with the hook, then 409.
@@ -25,6 +26,7 @@ use crate::files::{allowed, etag_of, id_of, name_shown, need_privileges, new_row
 use crate::hooks::{HookEvent, call_hook};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
+use crate::methods::lock::{self, etag_pair, parent_target, target_of};
 use crate::path::{DavPath, is_valid_name};
 use crate::resolve::{Resource, blocking, read_error, text_of};
 
@@ -70,6 +72,12 @@ pub async fn put_file(target: &Target<'_>, headers: &HeaderMap, body: Body) -> R
     }
     let exists = matches!(place, Place::Existing { .. });
     check_conditions(headers, exists, record.as_ref())?;
+    // The lock check (spec 13.4): the file, and for a new name the folder that gets a member.
+    let mut writes = vec![target_of(path, resource)];
+    if !exists {
+        writes.extend(parent_target(path, resource));
+    }
+    lock::check(target, headers, &writes, &etag_pair(path, resource).into_iter().collect::<Vec<_>>())?;
     let put = Put { target, entry, name, headers };
     put.check_rule(&place).await?;
     let hooked = put.hook(&place).await?;

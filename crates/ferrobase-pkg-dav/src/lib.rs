@@ -1,8 +1,9 @@
 //! The WebDAV package of Ferrobase: the DAV server that serves the files, the calendars and the address books of an
 //! app. This crate holds the declaration of the package, its four registries and its settings, the XML layer, the Basic
 //! sign-in, the paths, the checked mapping, the resolver, the hook call, the router, the properties, the privileges and
-//! the methods `OPTIONS`, `PROPFIND`, `PROPPATCH`, `GET`, `HEAD`, `PUT`, `DELETE`, `MKCOL`, `COPY` and `MOVE` of files, the
-//! durable walk below a deleted folder and the staged tree COPY; the other methods are added by the tasks that follow.
+//! the methods `OPTIONS`, `PROPFIND`, `PROPPATCH`, `GET`, `HEAD`, `PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and
+//! `UNLOCK` of files, the lock table and the `If` header, the durable walk below a deleted folder and the staged tree
+//! COPY; the other methods are added by the tasks that follow.
 
 pub mod auth;
 pub mod copy;
@@ -10,6 +11,7 @@ pub mod dead_props;
 pub mod error;
 pub mod files;
 pub mod hooks;
+pub mod if_header;
 pub mod locks;
 pub mod mapping;
 pub mod methods;

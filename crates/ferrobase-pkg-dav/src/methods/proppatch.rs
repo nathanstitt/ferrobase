@@ -1,13 +1,14 @@
 //! `PROPPATCH` (spec 13.2, 13.5): `displayname` of a folder or a file renames its row in the same folder (the name check,
 //! the `beforeWrite` hook, the rules and the row version); each other property that is not live is a dead property of the
 //! signed-in user. All the ops of one request apply or none (RFC 4918 section 9.2): a refusal of one gives 424 to the
-//! others.
+//! others. A lock that covers the resource needs its token in `If` (423, spec 13.4).
 //!
 //! A dead property is private to the user who set it (spec ruling 13): it changes no shared data, so it needs only the
 //! read of the resource, which the resolve as the user already proved. A rename changes the row, so it needs the update
 //! rule.
 
 use axum::body::Body;
+use axum::http::HeaderMap;
 use axum::response::Response;
 use ferrobase_data::{Row, Value};
 use ferrobase_packages::package_data::{DataError, DataOp};
@@ -18,7 +19,7 @@ use crate::dead_props::{DeadProps, Statuses};
 use crate::error::{DavError, Precondition};
 use crate::hooks::{HookEvent, call_hook};
 use crate::mapping::FileEntry;
-use crate::methods::{Target, xml_body};
+use crate::methods::{Target, lock, xml_body};
 use crate::path::{DavPath, Href, is_valid_name};
 use crate::props::{is_live_name, resource_key};
 use crate::resolve::{Resource, blocking, read_error, row_named, text_of};
@@ -76,11 +77,13 @@ struct Rename<'a> {
 ///
 /// # Errors
 /// 400 for a bad body; a hook that failed (500); the refusals of the reads and of the writes.
-pub async fn proppatch(target: &Target<'_>, body: Body) -> Result<Response, DavError> {
+pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, root, path, resource, .. } = *target;
     let Some(RequestBody::Proppatch(ops)) = xml_body(state, body).await? else {
         return Err(DavError::Status { status: 400, precondition: None, code: "dav_xml_invalid" });
     };
+    // The lock check of the resource (spec 13.4; RFC 4918 section 7.1: a write lock also guards the properties).
+    lock::check(target, headers, &[lock::target_of(path, resource)], &lock::etag_pair(path, resource).into_iter().collect::<Vec<_>>())?;
     let key = resource_key(resource);
     let row_of = match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => Some((entry, row)),

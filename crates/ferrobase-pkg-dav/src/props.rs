@@ -9,12 +9,14 @@ use jiff::fmt::rfc2822::DateTimePrinter;
 
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
+use crate::locks::{Lock, LockDepth, LockScope};
 use crate::path::{DavPath, Href, Root};
 use crate::privileges::{Privileges, privileges_of};
 use crate::resolve::{Resource, UserView, blocking, text_of, user_view};
 use crate::state::DavState;
 use crate::xml::names::{NS_CALDAV, NS_CARDDAV, PropName};
 use crate::xml::read::PropRequest;
+use crate::xml::text::esc;
 use crate::xml::write::{PropStat, PropValue};
 
 /// The live properties of a resource kind (spec 13.2).
@@ -143,6 +145,54 @@ fn privilege_xml(privileges: &Privileges) -> String {
     privileges.names().iter().map(|name| format!("<D:privilege><D:{name}/></D:privilege>")).collect()
 }
 
+/// The inner XML of the `lockdiscovery` of `resource` at `path` for `user`: one `activelock` for each live lock that
+/// covers it; empty outside the file tree.
+fn lock_xml(state: &DavState, user: &str, root: &Root, path: &DavPath, resource: &Resource) -> String {
+    if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..)) {
+        return String::new();
+    }
+    let now = state.clock.now_ms();
+    let href = if resource.is_collection() { Href::collection(root, path) } else { Href::of(root, path) };
+    let target = crate::methods::lock::target_of(path, resource);
+    state.locks.locks_on(now, &target).iter().map(|lock| active_lock(lock, now, root, user, &href)).collect()
+}
+
+/// The whole seconds that `lock` has left at `now`, at least 1 (the value of a `Timeout`, RFC 4918 section 10.7).
+#[must_use]
+pub fn seconds_left(lock: &Lock, now: i64) -> i64 {
+    (lock.expires_at.saturating_sub(now).saturating_add(999) / 1000).max(1)
+}
+
+/// The `DAV:activelock` element of `lock` at `now` (RFC 4918 section 14.1), for `user`, of the resource whose href is
+/// `href`. A lock of the user shows its owner, its token and its lock root. A lock of another user (on the same row at
+/// another path) shows only its scope, its depth and its timeout, with `href` as its lock root: the answer names no
+/// path and no owner text of another user.
+#[must_use]
+pub fn active_lock(lock: &Lock, now: i64, root: &Root, user: &str, href: &str) -> String {
+    let scope = match lock.scope {
+        LockScope::Exclusive => "exclusive",
+        LockScope::Shared => "shared",
+    };
+    let depth = match lock.depth {
+        LockDepth::Zero => "0",
+        LockDepth::Infinity => "infinity",
+    };
+    let mut out =
+        format!("<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:{scope}/></D:lockscope><D:depth>{depth}</D:depth>");
+    let own = lock.user == user;
+    if own && let Some(owner) = &lock.owner {
+        // The reader wrote the owner XML back with each namespace declared and each text escaped.
+        out.push_str(&format!("<D:owner>{owner}</D:owner>"));
+    }
+    out.push_str(&format!("<D:timeout>Second-{}</D:timeout>", seconds_left(lock, now)));
+    let lock_root = if own { format!("{}{}", root.0, lock.path) } else { href.to_string() };
+    if own {
+        out.push_str(&format!("<D:locktoken><D:href>{}</D:href></D:locktoken>", esc(&lock.token)));
+    }
+    out.push_str(&format!("<D:lockroot><D:href>{}</D:href></D:lockroot></D:activelock>", esc(&lock_root)));
+    out
+}
+
 /// The live properties of one resource, with what its values need.
 pub struct Live<'a> {
     root: &'a Root,
@@ -150,6 +200,8 @@ pub struct Live<'a> {
     user: &'a str,
     view: Option<UserView>,
     privileges: Option<Privileges>,
+    /// The inner XML of `lockdiscovery`: empty for no lock.
+    locks: String,
 }
 
 impl Live<'_> {
@@ -242,8 +294,10 @@ impl LiveProps for Live<'_> {
             "current-user-principal" => return Some(PropValue::Href(self.principal_href(self.user))),
             "current-user-privilege-set" => return self.privileges.as_ref().map(|privileges| PropValue::Xml(privilege_xml(privileges))),
             "supportedlock" => return Some(PropValue::Xml(SUPPORTED_LOCK.to_string())),
-            // Task 10 fills the locks, and Task 11 the reports.
-            "lockdiscovery" | "supported-report-set" => return Some(PropValue::Empty),
+            "lockdiscovery" if self.locks.is_empty() => return Some(PropValue::Empty),
+            "lockdiscovery" => return Some(PropValue::Xml(self.locks.clone())),
+            // Task 11 fills the reports.
+            "supported-report-set" => return Some(PropValue::Empty),
             _ => {}
         }
         match self.resource {
@@ -280,12 +334,15 @@ fn named(request: &PropRequest) -> &[PropName] {
 /// user, 200 for each that the resource has and 404 for each other named one. The privileges are checked only when the
 /// request names `current-user-privilege-set`; the dead properties are read only when the request can need them.
 ///
+/// `lockdiscovery` holds each live lock that covers `resource` at `path` (spec 13.4).
+///
 /// # Errors
 /// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
 pub async fn prop_values(
     state: &DavState,
     user: &VerifiedUser,
     root: &Root,
+    path: &DavPath,
     resource: &Resource,
     request: &PropRequest,
 ) -> Result<Vec<PropStat>, DavError> {
@@ -296,7 +353,8 @@ pub async fn prop_values(
     };
     let privilege_name = PropName::dav("current-user-privilege-set");
     let privileges = if named(request).contains(&privilege_name) { Some(privileges_of(state, user, resource).await?) } else { None };
-    let live = Live { root, resource, user: user.id.as_str(), view, privileges };
+    let locks = lock_xml(state, user.id.as_str(), root, path, resource);
+    let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks };
     let live_names = live.names();
     let needs_dead = !matches!(request, PropRequest::Prop(names) if names.iter().all(|name| live_names.contains(name)));
     let dead = match resource_key(resource) {
