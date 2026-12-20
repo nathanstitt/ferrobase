@@ -25,14 +25,8 @@ pub const MAX_VALUE_BYTES: usize = 4096;
 /// The most bytes of the stored name `{namespace}local` of one dead property (fix round 1, I2).
 pub const MAX_NAME_BYTES: usize = 1024;
 
-/// The rows of one user on one resource before an [`DeadProps::apply_saving`], for each name that it touched: the
-/// stored value and time, or `None` for a name that had no row. [`DeadProps::restore`] puts them back.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Prior {
-    user: String,
-    resource: String,
-    rows: Vec<(String, Option<(String, i64)>)>,
-}
+/// The status of each op of a request, in op order.
+pub type Statuses = Vec<(PropName, u16)>;
 
 /// The name of the private segment of a collection that a client made at a name that is not a ULID (plan ruling 23).
 const SEGMENT: &str = "{urn:ferrobase:dav}segment";
@@ -194,91 +188,46 @@ impl DeadProps {
     /// # Errors
     /// 503 when the writer is busy; 500 for a fault of the storage.
     pub fn apply(db: &PackageDb, user: &str, resource: &str, ops: &[PatchOp], now: i64) -> Result<Vec<(PropName, u16)>, DavError> {
-        DeadProps::apply_saving(db, user, resource, ops, now).map(|(statuses, _)| statuses)
+        let (user, resource, ops) = (user.to_string(), resource.to_string(), ops.to_vec());
+        db.write(move |tx| DeadProps::write_in(tx, &user, &resource, &ops, now))
+            .map(|statuses| statuses.unwrap_or_else(|refused| refused))
+            .map_err(|error| write_error(&error))
     }
 
-    /// [`DeadProps::apply`], and the rows before the write of each name that the ops touch (in the same transaction), so
-    /// that [`DeadProps::restore`] can undo the write: a PROPPATCH writes its dead ops before its rename and undoes them
-    /// when the rename is refused (RFC 4918 section 9.2). A refused apply writes nothing and gives an empty [`Prior`].
+    /// The step of [`DeadProps::apply`] on an open transaction, which the caller runs in the scope of the package: the
+    /// count and the bounds are judged in `tx`, so no other write can come between the judgement and the write. `Ok` holds
+    /// the statuses (each 200) of a write; `Err` the statuses of a refusal, which wrote nothing. A PROPPATCH with a rename
+    /// runs it in the transaction of the rename (`PackageData::batch_also`), so that both commit or neither does.
     ///
     /// # Errors
-    /// 503 when the writer is busy; 500 for a fault of the storage.
-    pub fn apply_saving(
-        db: &PackageDb,
+    /// A storage error of a statement.
+    pub fn write_in(
+        tx: &rusqlite::Transaction<'_>,
         user: &str,
         resource: &str,
         ops: &[PatchOp],
         now: i64,
-    ) -> Result<(Vec<(PropName, u16)>, Prior), DavError> {
-        let (user, resource, ops) = (user.to_string(), resource.to_string(), ops.to_vec());
-        db.write(move |tx| {
-            let names = client_names(tx, &user, &resource).map_err(|error| storage(&error))?;
-            let (statuses, _) = judge(names, &ops);
-            let mut prior = Prior { user: user.clone(), resource: resource.clone(), rows: Vec::new() };
-            if statuses.iter().any(|(_, status)| *status != 200) {
-                return Ok((statuses, prior));
+    ) -> Result<Result<Statuses, Statuses>, WriteError> {
+        let names = client_names(tx, user, resource).map_err(|error| storage(&error))?;
+        let (statuses, _) = judge(names, ops);
+        if statuses.iter().any(|(_, status)| *status != 200) {
+            return Ok(Err(statuses));
+        }
+        for op in ops {
+            match op {
+                PatchOp::Set(name, value) => tx.execute(
+                    "INSERT INTO _dav_props (user, resource, name, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT (user, resource, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    rusqlite::params![user, resource, key_of(name), encode(value), now],
+                ),
+                PatchOp::Remove(name) => tx.execute(
+                    "DELETE FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name = ?3",
+                    rusqlite::params![user, resource, key_of(name)],
+                ),
             }
-            let mut touched = BTreeSet::new();
-            for op in &ops {
-                let (PatchOp::Set(name, _) | PatchOp::Remove(name)) = op;
-                let key = key_of(name);
-                if !touched.insert(key.clone()) {
-                    continue;
-                }
-                let row = tx
-                    .query_row(
-                        "SELECT value, updated_at FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name = ?3",
-                        [&user, &resource, &key],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                    )
-                    .optional()
-                    .map_err(|error| storage(&error))?;
-                prior.rows.push((key, row));
-            }
-            for op in &ops {
-                match op {
-                    PatchOp::Set(name, value) => tx.execute(
-                        "INSERT INTO _dav_props (user, resource, name, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
-                         ON CONFLICT (user, resource, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        rusqlite::params![user, resource, key_of(name), encode(value), now],
-                    ),
-                    PatchOp::Remove(name) => tx.execute(
-                        "DELETE FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name = ?3",
-                        rusqlite::params![user, resource, key_of(name)],
-                    ),
-                }
-                .map_err(|error| storage(&error))?;
-            }
-            Ok((statuses, prior))
-        })
-        .map_err(|error| write_error(&error))
-    }
-
-    /// Puts back the rows of `prior` in one transaction: a stored value and its time again, or no row for a name that had
-    /// none. Only the names that the apply touched change.
-    ///
-    /// # Errors
-    /// 503 when the writer is busy; 500 for a fault of the storage.
-    pub fn restore(db: &PackageDb, prior: &Prior) -> Result<(), DavError> {
-        let prior = prior.clone();
-        db.write(move |tx| {
-            for (key, row) in &prior.rows {
-                match row {
-                    Some((value, updated_at)) => tx.execute(
-                        "INSERT INTO _dav_props (user, resource, name, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
-                         ON CONFLICT (user, resource, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        rusqlite::params![prior.user, prior.resource, key, value, updated_at],
-                    ),
-                    None => tx.execute(
-                        "DELETE FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name = ?3",
-                        rusqlite::params![prior.user, prior.resource, key],
-                    ),
-                }
-                .map_err(|error| storage(&error))?;
-            }
-            Ok(())
-        })
-        .map_err(|error| write_error(&error))
+            .map_err(|error| storage(&error))?;
+        }
+        Ok(Ok(statuses))
     }
 
     /// Deletes the properties of each user on `resource`: `dav` deleted the row (spec 13.5).

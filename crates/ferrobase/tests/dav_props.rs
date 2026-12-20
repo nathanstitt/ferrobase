@@ -328,13 +328,31 @@ fn options_lists_the_classes() {
 }
 
 /// A `dav.hooks` entry of `drive` for the tests of fix round 1: a rename to `refused.txt` is refused with 409, to
-/// `full.txt` with 507, and a rename to `touched.txt` writes the row first (its `_version` goes up between the resolve
-/// and the write: a stale row, made at a fixed point).
-const HOOK: &str = "\nregistries.provide('dav.hooks', async (input, ctx) => {\n\
+/// `full.txt` with 507. At its first call for `touched.txt` the hook writes the row (its `_version` goes up between the
+/// resolve and the write: a stale row, made at a fixed point); for `always.txt` it writes the row at each call (a second
+/// stale row). Fix round 2 (N4): at its first call for `clash.txt` the hook makes a row `clash.txt` beside the row and
+/// writes the row (the retry must find the new name), and for `twice.txt` it makes a marker row and writes the row, then
+/// refuses at its second call (the retry must call the hook again). The first call of a name is marked by a row.
+const HOOK: &str = "\nimport { newId } from 'ferrobase:server'\n\
+registries.provide('dav.hooks', async (input, ctx) => {\n\
     const name = input.set ? input.set.name : undefined\n\
+    const id = typeof input.resource === 'string' ? input.resource : null\n\
     if (name === 'refused.txt') return { refuse: { status: 409, reason: 'the name is taken' } }\n\
     if (name === 'full.txt') return { refuse: { status: 507, reason: 'over quota' } }\n\
-    if (name === 'touched.txt' && typeof input.resource === 'string') await ctx.db.update('drive/items', input.resource, { updated: 1 })\n\
+    if (name === 'always.txt' && id !== null) await ctx.db.update('drive/items', id, { updated: 1 })\n\
+    const touch = async (marker: string): Promise<boolean> => {\n\
+        if (id === null) return false\n\
+        const row = await ctx.db.get('drive/items', id)\n\
+        if (row === null) return false\n\
+        const found = await ctx.db.find('drive/items', { where: eq(item.name, marker) })\n\
+        if (found.length > 0) return true\n\
+        await ctx.db.create('drive/items', { id: newId(), name: marker, is_folder: false, owner: row.owner, parent: row.parent })\n\
+        await ctx.db.update('drive/items', id, { updated: 1 })\n\
+        return false\n\
+    }\n\
+    if (name === 'touched.txt') await touch('touched-marker')\n\
+    if (name === 'clash.txt') await touch('clash.txt')\n\
+    if (name === 'twice.txt' && (await touch('twice-marker'))) return { refuse: { status: 403, reason: 'the second call' } }\n\
     return { ok: true }\n\
 })\n";
 
@@ -394,7 +412,8 @@ fn a_refused_rename_leaves_the_dead_properties() {
 }
 
 /// Fix round 1, M1 (spec 9.5): the row changes between the resolve and the write of a rename (the hook writes it): the
-/// rename reads the row again and writes it one more time, and passes.
+/// rename reads the row again and writes it one more time, and passes. A row that changes again before the second write
+/// is 409, and nothing of the request is written.
 #[test]
 fn a_stale_rename_is_tried_again() {
     let dav = hooked_app();
@@ -403,4 +422,29 @@ fn a_stale_rename_is_tried_again() {
     let answer = proppatch(&client, &format!("{folder}/b.txt"), &set("<D:displayname>touched.txt</D:displayname>"));
     assert_eq!(status_of(&answer.xml(), "<D:displayname"), Some(200), "{}", shown(&answer));
     assert_eq!(propfind(&client, &format!("{folder}/touched.txt"), Some("0"), "").status, 207, "the row is renamed");
+
+    let answer = proppatch(&client, &format!("{folder}/c.pdf"), &set("<X:color>red</X:color><D:displayname>always.txt</D:displayname>"));
+    let xml = answer.xml();
+    assert_eq!(status_of(&xml, "<D:displayname"), Some(409), "a second change: {xml}");
+    assert_eq!(status_of(&xml, "<color xmlns=\"urn:x\""), Some(424), "{xml}");
+    assert_eq!(colors(&client, &format!("{folder}/c.pdf")), (None, None), "nothing of the request is written");
+}
+
+/// Fix round 2, N4: the retry of a stale rename runs the sibling-name check and the hook again. The hook makes a row of
+/// the new name beside the row (and writes the row): the retry finds it, and the rename is 409. For `twice.txt` the hook
+/// refuses at its second call: the rename is 403 `need-privileges`, and the dead property of the request is not written.
+#[test]
+fn a_stale_rename_checks_again() {
+    let dav = hooked_app();
+    let client = dav.client(ANN);
+    let folder = format!("/dav/files/{}/drive/Documents/Shared", dav.seeded.ann);
+    let answer = proppatch(&client, &format!("{folder}/b.txt"), &set("<D:displayname>clash.txt</D:displayname>"));
+    assert_eq!(status_of(&answer.xml(), "<D:displayname"), Some(409), "the new sibling holds the name: {}", shown(&answer));
+    assert_eq!(propfind(&client, &format!("{folder}/b.txt"), Some("0"), "").status, 207, "the row keeps its name");
+
+    let answer = proppatch(&client, &format!("{folder}/c.pdf"), &set("<X:color>red</X:color><D:displayname>twice.txt</D:displayname>"));
+    let xml = answer.xml();
+    assert_eq!(status_of(&xml, "<D:displayname"), Some(403), "the hook refuses at its second call: {xml}");
+    assert_eq!(status_of(&xml, "<color xmlns=\"urn:x\""), Some(424), "{xml}");
+    assert_eq!(colors(&client, &format!("{folder}/c.pdf")), (None, None), "nothing of the request is written");
 }

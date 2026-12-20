@@ -708,7 +708,7 @@ impl PackageContext {
     #[must_use]
     pub fn as_user(&self, user: User) -> Option<PackageData> {
         let parts = self.data.clone()?;
-        Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::User(user)))
+        Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::User(user), self.db.clone()))
     }
 
     /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the
@@ -717,7 +717,7 @@ impl PackageContext {
     #[must_use]
     pub fn system(&self) -> Option<PackageData> {
         let parts = self.data.clone()?;
-        Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::Full))
+        Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::Full, self.db.clone()))
     }
 
     /// The files service (spec 8.3); `None` also when the binary has no files service.

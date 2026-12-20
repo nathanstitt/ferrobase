@@ -18,7 +18,7 @@ use ferrobase_data::{
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
 use ferrobase_packages::package_data::{
-    CodeSource, DataError, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, PackageData, decl_values,
+    CodeSource, DataError, DataOp, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, PackageData, decl_values,
 };
 use ferrobase_packages::rust_package::PackageContext;
 use serde_json::json;
@@ -585,6 +585,122 @@ fn p8_a_context_with_no_parts_gives_none() {
     let cx = crm_context(&fx);
     assert!(cx.as_user(alice()).is_some() && cx.system().is_some() && cx.changes().is_some());
     assert!(cx.files().is_none());
+}
+
+/// A context of `crm` whose scope has the private table `_crm_notes`, on a database that has it, and the table
+/// `_other_notes` of the package `other`.
+fn notes_context(fx: &Fx) -> PackageContext {
+    fx.db
+        .with_writer(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE _crm_notes (id TEXT PRIMARY KEY NOT NULL, note TEXT NOT NULL) STRICT;\n\
+                 CREATE TABLE _other_notes (id TEXT PRIMARY KEY NOT NULL, note TEXT NOT NULL) STRICT;",
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let scope = PackageScope { package: package("crm"), private_tables: BTreeSet::from(["_crm_notes".to_string()]), access: access() };
+    PackageContext::new(
+        package("crm"),
+        PackageDb::new(fx.db.clone(), scope),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(NoSecrets),
+        BTreeMap::new(),
+    )
+    .with_data(DataParts { database: fx.db.clone(), access: access(), code: no_server_code(), entries: no_entries(), files: None })
+}
+
+/// The notes of `_crm_notes`, in id order.
+fn notes(fx: &Fx) -> Vec<String> {
+    fx.db
+        .with_writer(|conn| {
+            let mut statement = conn.prepare("SELECT note FROM _crm_notes ORDER BY id")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap()
+        .unwrap()
+}
+
+/// The title of the deal `name`, read with full authority.
+fn deal_title(fx: &Fx, name: &str) -> Option<Value> {
+    let deals = CollectionName::parse("crm/deals").unwrap();
+    fx.db.get_record(&Authority::Full, &deals, &test_id(name).into()).unwrap().and_then(|row| row.get("title").cloned())
+}
+
+/// An update of the title of the deal `id`.
+fn retitle(id: &str, title: &str) -> DataOp {
+    DataOp::Update { collection: "crm/deals".into(), id: test_id(id), set: row(&[("title", text(title))]), version: None }
+}
+
+/// An insert of `note` into `_crm_notes` (static text, bound values).
+fn add_note(note: &'static str) -> impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Result<usize, String>, WriteError> + Send + 'static {
+    move |tx| {
+        tx.execute("INSERT INTO _crm_notes (id, note) VALUES (?1, ?1)", [note])
+            .map(Ok)
+            .map_err(|error| WriteError::Storage(error.to_string()))
+    }
+}
+
+/// Fix round 2 of Task 7 of plan dav-2: `batch_also` writes the ops as the user and the statements of the package's own
+/// private tables in one transaction. The twin of each refusal below: both parts commit together.
+#[test]
+fn p11_a_user_write_and_private_statements_commit_together() {
+    let fx = open();
+    let cx = notes_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    let (rows, count) = data.batch_also(vec![retitle("d-alice", "renamed")], add_note("one")).unwrap().unwrap();
+    assert_eq!((titles(&rows), count), (vec!["renamed".to_string()], 1));
+    assert_eq!(notes(&fx), ["one"]);
+
+    // A refusal of the row write by a rule: the private statement does not stay.
+    let refused = data.batch_also(vec![DataOp::Insert { collection: "crm/deals".into(), row: deal("d-x", &bob()) }], add_note("two"));
+    assert_eq!(refused.err(), Some(DataError::Rule));
+    assert_eq!(notes(&fx), ["one"], "nothing of a refused write stays");
+
+    // A failing private statement: the row write does not stay.
+    let failing = |tx: &rusqlite::Transaction<'_>| -> Result<Result<(), String>, WriteError> {
+        tx.execute("INSERT INTO _crm_notes (id, note) VALUES (?1, NULL)", ["three"])
+            .map(|_| Ok(()))
+            .map_err(|error| WriteError::Storage(error.to_string()))
+    };
+    assert!(matches!(data.batch_also(vec![retitle("d-alice", "again")], failing), Err(DataError::Storage(_))));
+    assert_eq!(deal_title(&fx, "d-alice"), Some(text("renamed")), "the row write rolled back");
+
+    // The job refuses with its own reason: the whole write rolls back, and the reason comes back.
+    let refusing = |tx: &rusqlite::Transaction<'_>| -> Result<Result<(), String>, WriteError> {
+        tx.execute("INSERT INTO _crm_notes (id, note) VALUES (?1, ?1)", ["four"])
+            .map_err(|error| WriteError::Storage(error.to_string()))?;
+        Ok(Err("over the limit".to_string()))
+    };
+    assert_eq!(data.batch_also(vec![retitle("d-alice", "again")], refusing), Ok(Err("over the limit".to_string())));
+    assert_eq!(deal_title(&fx, "d-alice"), Some(text("renamed")));
+    assert_eq!(notes(&fx), ["one"]);
+}
+
+/// A job of `batch_also` that runs one statement of fixed text.
+fn statement(sql: &'static str) -> impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Result<(), String>, WriteError> + Send + 'static {
+    move |tx| tx.execute(sql, []).map(|_| Ok(())).map_err(|error| WriteError::Storage(error.to_string()))
+}
+
+/// Fix round 2: the statements of `batch_also` are in the scope of the package: a private table of another package, a
+/// table of the core and a collection of a package that `crm` may not address are refused, and the row write rolls back.
+#[test]
+fn p12_the_private_statements_are_in_the_scope_of_the_package() {
+    let fx = open();
+    let cx = notes_context(&fx);
+    let data = cx.as_user(alice()).unwrap();
+    let cases = [
+        ("another package's private table", statement("INSERT INTO _other_notes (id, note) VALUES ('x', 'x')")),
+        ("a core table", statement("DELETE FROM _meta WHERE key = 'none'")),
+        ("a collection of another package", statement("DELETE FROM other_things WHERE id = 'none'")),
+    ];
+    for (case, job) in cases {
+        let refused = data.batch_also(vec![retitle("d-alice", case)], job);
+        assert!(matches!(&refused, Err(DataError::Storage(message)) if message.contains("package_scope")), "{case}: {refused:?}");
+        assert_eq!(deal_title(&fx, "d-alice"), Some(text("d-alice")), "{case}: the row write rolled back");
+    }
 }
 
 #[test]

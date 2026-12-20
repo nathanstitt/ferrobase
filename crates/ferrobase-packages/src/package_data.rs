@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
 use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
+use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
     Authority, CheckOperation, CollectionName, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row,
     RowId, Schema, ServerCode, UserId, Value, WriteError,
@@ -351,6 +352,15 @@ fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
         .collect()
 }
 
+/// A client write after its checks and its guards: what the writer gets.
+struct Ready {
+    ops: Vec<Op>,
+    expect: Vec<Option<i64>>,
+    session: Option<Box<dyn ferrobase_data::HookSession>>,
+    decided: Option<u64>,
+    origin: Origin,
+}
+
 /// The act-as-user handle (spec 8.2; ruling 2): [`crate::rust_package::PackageContext::as_user`] gives one with the rules
 /// of a user, [`crate::rust_package::PackageContext::system`] one with full authority. Its calls block: run them in
 /// `spawn_blocking`.
@@ -364,11 +374,56 @@ fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
 pub struct PackageData {
     reach: Reach,
     authority: Authority,
+    /// The database as the package sees it: the scope of the private statements of [`PackageData::batch_also`].
+    db: PackageDb,
 }
 
 impl PackageData {
-    pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority) -> PackageData {
-        PackageData { reach: Reach { package, parts, cache }, authority }
+    pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority, db: PackageDb) -> PackageData {
+        PackageData { reach: Reach { package, parts, cache }, authority, db }
+    }
+
+    /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2
+    /// of Task 7 of plan dav-2): the ops run as the handle's authority (the rules, the guards and the hooks of a client
+    /// write), then `also` runs in the scope of the package (its private tables, its own collections and those of its
+    /// peers, static SQL with bound values), then the commit. All of it commits or none of it.
+    ///
+    /// `also` answers `Ok(value)` to commit, or `Err(reason)` to refuse: the whole write then rolls back, and the reason
+    /// comes back as `Ok(Err(reason))`. A statement that fails or that the scope refuses rolls the write back too, and is
+    /// the error of the call (`Storage`; a refusal of the scope names `package_scope`).
+    ///
+    /// # Errors
+    /// Each refusal of ruling 7 (as [`PackageData::batch`]); `Storage` for a failure or a refusal of `also`.
+    pub fn batch_also<T: Send + 'static, R: Send + 'static>(
+        &self,
+        ops: Vec<DataOp>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Result<T, R>, WriteError> + Send + 'static,
+    ) -> Result<Result<(Vec<Row>, T), R>, DataError> {
+        let ready = self.ready(ops)?;
+        // A refusal of `also` must roll the ops back, so it is an error on the writer; the reason comes out on this
+        // channel, which only that path writes.
+        let (refused_tx, refused_rx) = std::sync::mpsc::channel();
+        let job = self.db.scoped(move |tx| match also(tx)? {
+            Ok(value) => Ok(value),
+            Err(reason) => {
+                let _ = refused_tx.send(reason);
+                Err(WriteError::ServerError("the also step of the write refused it".into()))
+            }
+        });
+        let answer = self.database().write_checked_also(
+            &self.authority,
+            ready.origin,
+            (ready.ops, ready.expect),
+            (ready.session, ready.decided),
+            job,
+        );
+        match answer {
+            Ok((written, value)) => Ok(Ok((written.records, value))),
+            Err(error) => match refused_rx.try_recv() {
+                Ok(reason) => Ok(Err(reason)),
+                Err(_) => Err(write_error(error)),
+            },
+        }
     }
 
     fn database(&self) -> &Database {
@@ -443,6 +498,17 @@ impl PackageData {
 
     /// The path of a client write (ruling 4).
     fn write(&self, data_ops: Vec<DataOp>) -> Result<Vec<Row>, DataError> {
+        let ready = self.ready(data_ops)?;
+        let written = self
+            .database()
+            .write_checked(&self.authority, ready.origin, ready.ops, ready.expect, ready.session, ready.decided)
+            .map_err(write_error)?;
+        Ok(written.records)
+    }
+
+    /// The parts of a client write before the writer gets it: the address check of each op, the session of the current
+    /// pool, and the guards of a user's write, which run before the transaction (ruling 4).
+    fn ready(&self, data_ops: Vec<DataOp>) -> Result<Ready, DataError> {
         let mut ops = Vec::with_capacity(data_ops.len());
         let mut expect = Vec::with_capacity(data_ops.len());
         for op in data_ops {
@@ -479,8 +545,7 @@ impl PackageData {
             code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
         }
         let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: None };
-        let written = self.database().write_checked(&self.authority, origin, ops, expect, session, decided).map_err(write_error)?;
-        Ok(written.records)
+        Ok(Ready { ops, expect, session, decided, origin })
     }
 
     /// The check of `operation` for the handle's user (ruling 8): the rules run on a reader and nothing is written. A

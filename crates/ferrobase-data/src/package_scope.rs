@@ -191,6 +191,19 @@ impl PackageDb {
     pub fn clock(&self) -> Arc<dyn Clock> {
         self.database.clock()
     }
+
+    /// `work` in the scope of the package, for the `also` step of a record write on the writer
+    /// ([`Database::write_checked_also`]): its statements may name the package's private tables, its own collections and
+    /// those of its peers, as in [`PackageDb::write`]; a refused statement gives `package_scope`, also when `work` ignored
+    /// its error.
+    pub fn scoped<T>(
+        &self,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static {
+        let scope = self.scope.clone();
+        move |tx| scope.write_in(tx, work)
+    }
+
     /// [`PackageDb::write`] for the call of a function (spec 8.9): it gives the sequence of the commit (`None` when the
     /// writer gave none), and no write commits after its call ended. The write takes `claim` when its work begins, and again
     /// at the last step of the work. A call that gave the claim up before (its limit ended it, or the connection went away)
