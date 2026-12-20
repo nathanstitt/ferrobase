@@ -1854,7 +1854,7 @@ peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
 | `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
 | `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
 
-**Sign-in.** Each request needs HTTP Basic. The user name is the sign-in name (an email or a username). The password is an app password with the scope `dav`, or the account password of a user with no second factor while `requireMfa` is off (see "App passwords").
+**Sign-in.** Each request needs HTTP Basic. The user name is the sign-in name (an email or a username). The password is an app password with the scope `dav` (see "App passwords"). A user with no second factor can also use the account password while `requireMfa` is off.
 
 - No `Authorization` header, another scheme (such as `Bearer`) or a refused sign-in: 401 with `WWW-Authenticate: Basic realm="<pkg.dav.realm>", charset="UTF-8"`. `OPTIONS` needs a sign-in too.
 - The sign-in throttle gives 429 with `Retry-After`. A full hash queue gives 503 with `Retry-After`.
@@ -1889,8 +1889,8 @@ registries.provide('dav.files', {
 - `deletedAt` and `modified` are optional `date` fields. With `deletedAt`, a DELETE sets the time there, in place of a delete, and a row with a value there is missing for DAV. `modified` gives `getlastmodified`.
 - At the first request of each generation of the server code, `dav` checks each entry against the schema. An entry that fails is left out, with one `error` line `dav_mapping_invalid` (the entry, the key and the reason). Its paths answer 404. The other entries serve.
 - The rules of the app decide each read and each write. `dav` reads and writes through `as_user`: the read rules, the write rules, the guards and the hooks of the collection all run. A row that the user cannot read answers 404. A write that a rule refuses answers 403 with `DAV:need-privileges`. `current-user-privilege-set` comes from the `can_*` checks.
-- **A soft delete hides the tree.** The rule language has no recursion, so a read rule cannot see that a folder above a row is in the trash. A DELETE of a folder marks the folder row and answers 204. A durable walk then marks each row below it, as the deleting user. The walk resumes after a restart. An app marks its own web trash the same way (the `drive` example does it with a job). A DELETE, a COPY and a MOVE have no size limit.
-- **The staging mark.** A COPY of a folder writes its rows with `deletedAt` = 1 ms after the epoch, and clears it when the copy is complete. An app must not show such a row in its trash, and must not let a user clear the mark. The `drive` example does both.
+- **A soft delete hides the tree.** The rule language has no recursion. So a read rule cannot see that a folder above a row is in the trash. A DELETE of a folder marks the folder row and answers 204. A durable walk then marks each row below it, as the deleting user. The walk resumes after a restart. An app marks its own web trash the same way (the `drive` example does it with a job). A DELETE, a COPY and a MOVE have no size limit.
+- **The staging mark.** A COPY of a folder writes its rows with `deletedAt` = 1 ms after the epoch. It clears the mark when the copy is complete. An app must not show such a row in its trash. It must not let a user set or clear the mark. The `drive` example does this.
 - **Two rows of one name.** The web app can make two rows of one name in one folder. DAV shows the second and later rows (in id order) as `<stem> (<last 6 characters of the id>).<ext>`. A PUT, MKCOL, COPY or MOVE to such a name is 409 `dav_name_shown`.
 
 **Aliases.** An entry can have at most 4 aliases. An alias is `/` and one segment of 2 to 32 characters of `a-z`, `0-9` and `-`. It is another root of the whole DAV tree: `/drive/files/<user id>/…` is `/dav/files/<user id>/…`, and each href of the answer uses the root that the client used. An alias is a shared path (see "Shared paths"), so it is also the mount of the web routes of the package. A request goes to `dav` when its method is not `GET` or `HEAD`, or when it has `Authorization: Basic`. Each other request (a browser that opens the page) goes to the web shell. An alias cannot be `/dav`, a core path, a declared path or another claim (`path_claim_refused`).
@@ -1899,10 +1899,11 @@ registries.provide('dav.files', {
 
 | `event` | When | Result |
 |---|---|---|
-| `beforeWrite` | Before a PUT, MKCOL, MOVE or COPY | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeWrite` | Before a PUT, MKCOL, MOVE, COPY, or a PROPPATCH of `displayname` | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
 | `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
 
-- The input has `event`, `kind` (`files`), `entry`, `user`, `resource` (the parent id for a new row, else the row id), and for `beforeWrite` also `create`, `index` and `set` (the columns that `dav` writes; no file bytes).
+- The input has `event`, `kind`, `entry`, `user` and `resource` (the parent id for a new row, else the row id). `kind` is the registry of the entry with no `dav.`: `calendars`, `addressbooks` or `files`.
+- For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes).
 - A `set` key must be a column of the collection that the entry does not map. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
 - A hook that throws, times out or gives a wrong result: 500 with an `F:error-id` in the body, and an `error` line `dav_hook_failed` with the same id, the package and the event. Nothing is written.
 - The hook runs before the write, not in its transaction. The write checks the row version, so a change between the hook and the write gives 412 to a client that sent `If-Match`.
@@ -1919,7 +1920,7 @@ registries.provide('dav.hooks', async (input) => {
 })
 ```
 
-**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), a streamed `PUT`, `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK` and `REPORT sync-collection` on each folder below the root folder of an entry.
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry.
 
 - A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
@@ -1956,7 +1957,7 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 | `dav_mapping_invalid` | `error` line | An entry that the schema check left out |
 | `dav_locks_full` | 503 | The lock table has `maxLocks` locks |
 | `dav_user_locks_full` | 503 | The user has `maxLocksPerUser` locks |
-| `dav_lock_walk_too_large` | 503 | A LOCK of a row with more than `maxTreeItems` folders above it |
+| `dav_lock_walk_too_large` | 503 | A LOCK, or the lock check of a write, that reads more than `maxTreeItems` folders above its rows |
 | `dav_sync_too_large` | 507 | A first sync of a folder with more than `maxTreeItems` members. The client can list the folder with PROPFIND |
 | `dav_name_shown` | 409 | A write to a name that the server made for a duplicate |
 | `dav_cross_entry`, `dav_cross_host` | 502 | A COPY or MOVE to another entry or another host |

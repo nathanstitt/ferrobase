@@ -1,7 +1,7 @@
 //! The spike of dav-2 task 1 (spec 13.1). It serves `dav-server` over an in-memory map and answers the four tests (a)-(d).
 //!
 //! - `/files/...` goes to `dav-server` (`GuardedFileSystem<String>`, the credentials are the user name, `FakeLs`).
-//! - `/cal/...` goes to `cal::propfind`, code outside `dav-server` (test c).
+//! - `/cal/...` goes to `cal::answer`, code outside `dav-server` (test c).
 //! - `/_stats` prints the counters of tests (b) and (d).
 
 mod cal;

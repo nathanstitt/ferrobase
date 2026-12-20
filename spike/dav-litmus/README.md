@@ -49,6 +49,7 @@ spawned `put` task.
   `is_addressbook` exist only under the features `caldav` and `carddav`, which bring `icalendar` and `calcard` code that
   has its own property and precondition code. So the two layers have two property modules (`xmltree` in `dav-server`,
   `quick-xml` in `dav`), and a PROPFIND of `/files/` with Depth 1 cannot list a child that the other layer owns.
+- The Depth 1 claim comes from code reading, not from a run.
 - `REPORT` `sync-collection` (RFC 6578) for the folders answers 501 (`dav-server` has `REPORT` only for CalDAV and
   CardDAV queries). The sync token of the files layer needs the own layer in any case.
 
