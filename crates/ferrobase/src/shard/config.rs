@@ -96,13 +96,14 @@ async fn snapshot(State(shard): State<Arc<Shard>>, headers: HeaderMap, body: axu
     }
 }
 
-/// The org of a request of `/org/*`: its one [`ORG_HEADER`] (a header name has no case).
+/// The org of a request of `/org/*`, or of a request of the HTTP socket: its one [`ORG_HEADER`] (a header name has no
+/// case).
 ///
 /// # Errors
 ///
 /// `invalid_request` for no header, more than one, or a value that is not text; `invalid_org` for a value that is not
 /// the name of an org.
-fn org_of(headers: &HeaderMap) -> Result<OrgName, ShardError> {
+pub(super) fn org_of(headers: &HeaderMap) -> Result<OrgName, ShardError> {
     let mut values = headers.get_all(ORG_HEADER).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         let count = headers.get_all(ORG_HEADER).iter().count();

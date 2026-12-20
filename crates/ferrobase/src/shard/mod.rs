@@ -1,7 +1,7 @@
 //! A shard: one process that serves many orgs (plan 9-1, Task 5). The shard is passive: it holds no list of orgs, routes
 //! no host name, holds no TLS key and has no idle timer. A supervisor opens each org over the private config socket
-//! ([`config`]), gives the HTTP requests of the orgs on the HTTP socket (Task 7) and their listener connections on the
-//! listener socket (Task 8).
+//! ([`config`]), gives the HTTP requests of the orgs on the HTTP socket ([`serve_http`], Task 7) and their listener
+//! connections on the listener socket (Task 8).
 //!
 //! [`run`] is the command `ferrobase shard`: it checks the directory of each socket (ruling 5), binds the three
 //! sockets, prints the ready line (ruling 6), and serves until SIGTERM or SIGINT (ruling 23), until the kept runtimes
@@ -9,16 +9,20 @@
 //! org dies (ruling 10, exit 70). [`Shard`] is the table of the orgs: the lib API that the command and the tests in the
 //! process use. The close of one org, its read-only mode and its snapshot are in `shard/close.rs` (Task 6).
 //!
-//! Until Task 7 and Task 8, the HTTP socket and the listener socket are bound and in the ready line, but each connection
-//! that they accept is closed with no byte.
+//! Until Task 8, the listener socket is bound and in the ready line, but each connection that it accepts is closed with
+//! no byte.
 
 mod close;
 mod config;
+mod http;
 pub mod protocol;
 mod slot;
 
+#[cfg(feature = "test-support")]
+pub use crate::instance::HEADERS_PATH_FOR_TESTS;
 pub use close::READ_ONLY_HOOKS_LIMIT;
 pub use config::router as config_router;
+pub use http::{PEER as HTTP_PEER, TRUSTED_PROXY, serve as serve_http};
 #[cfg(feature = "test-support")]
 pub use slot::HOLD_PATH_FOR_TESTS;
 
@@ -197,6 +201,8 @@ pub enum ShardCode {
     SnapshotFailed,
     /// The close of the org started: a request of the org, or a snapshot that the close cancelled.
     Closing,
+    /// A request of the HTTP socket that does not name one open org in one `Ferrobase-Org` header (ruling 18).
+    Misdirected,
 }
 
 impl ShardCode {
@@ -223,6 +229,7 @@ impl ShardCode {
             ShardCode::ReadOnlyFailed => "read_only_failed",
             ShardCode::SnapshotFailed => "snapshot_failed",
             ShardCode::Closing => "closing",
+            ShardCode::Misdirected => "misdirected",
         }
     }
 
@@ -239,7 +246,7 @@ impl ShardCode {
         }
     }
 
-    /// The HTTP status of the code on the config socket.
+    /// The HTTP status of the code on the config socket; `misdirected` is of the HTTP socket (421).
     #[must_use]
     pub fn status(self) -> u16 {
         match self {
@@ -252,6 +259,7 @@ impl ShardCode {
             | ShardCode::InvalidConfig => 400,
             ShardCode::AlreadyOpen | ShardCode::DataDirLocked | ShardCode::NotReadOnly => 409,
             ShardCode::NotOpen => 404,
+            ShardCode::Misdirected => 421,
             ShardCode::ShardFull | ShardCode::MemoryFull | ShardCode::Stopping | ShardCode::Closing => 503,
             ShardCode::OpenFailed | ShardCode::StopFailed | ShardCode::ReadOnlyFailed | ShardCode::SnapshotFailed => 500,
         }
@@ -794,9 +802,12 @@ impl Inner {
 
     /// Opens the `Instance` of `request` with `Supervised` on `data`, the canonical data directory that the checks of the
     /// open used (a link made after the checks cannot send the boot to another directory): the `set` of the request with
-    /// the sizes of the shard above it, and the log routes of the shard.
+    /// the sizes of the shard above it, and the log routes of the shard. The one trusted proxy of the org is
+    /// [`TRUSTED_PROXY`], in the place of a value of `set` (ruling 18): each request of the HTTP socket comes from
+    /// [`HTTP_PEER`], so the auth layer reads the client address from `X-Forwarded-For`.
     async fn open_instance(&self, request: &OpenRequest, data: &Path, counts: Arc<EngineCounts>) -> anyhow::Result<Opened> {
-        let layers = OrgLayers::new(request.set.clone(), request.env_file.clone()).with_sizes(&self.settings.org);
+        let mut layers = OrgLayers::new(request.set.clone(), request.env_file.clone()).with_sizes(&self.settings.org);
+        layers.set.insert(http::TRUSTED_PROXY_KEY.to_string(), TRUSTED_PROXY.to_string());
         let spec = InstanceSpec {
             app_dir: &request.app_dir,
             data,
@@ -975,8 +986,8 @@ pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyho
     }
     // Workers of the whole process: detached, with no span of an org.
     let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config::router(shard.clone())).into_future());
-    let http = ferrobase_log::spawn_detached(close_each("http", http_listener));
-    let listen = ferrobase_log::spawn_detached(close_each("listen", listen_listener));
+    let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard)));
+    let listen = ferrobase_log::spawn_detached(accept_each("listen", listen_listener, drop));
     let ready = protocol::Ready {
         event: protocol::READY_EVENT.to_string(),
         config_socket: args.config_socket.clone(),
@@ -1003,7 +1014,9 @@ pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyho
         () = shard.failed() => tracing::error!(event = "shard_stop", "the stop of an org failed or its writer died; the shard stops (ruling 10)"),
     }
     // The shard stops accepting on its three sockets, and their files go. A connection of the config socket that is
-    // open already is not cut (axum serves each connection on its own task): an open on it gets `stopping`.
+    // open already is not cut (axum serves each connection on its own task): an open on it gets `stopping`. A connection
+    // of the HTTP socket that is open already is not cut either (each one has its own task): its requests in flight end
+    // in the drain of the stop, and a new request gets 503 `closing`, then 421 when its org has closed.
     for task in [config.abort_handle(), http.abort_handle(), listen.abort_handle()] {
         task.abort();
     }
@@ -1111,12 +1124,12 @@ fn bind_socket(path: &Path, dir: &SocketDir, bound: &mut BoundSockets) -> anyhow
     Ok(listener)
 }
 
-/// The accept loop of a socket whose service comes later (the HTTP socket in Task 7, the listener socket in Task 8):
-/// each connection is closed with no byte.
-async fn close_each(socket: &'static str, listener: tokio::net::UnixListener) {
+/// The accept loop of the socket `socket`: `serve` takes each connection. The listener socket gives `drop` until Task 8:
+/// each connection is then closed with no byte.
+async fn accept_each(socket: &'static str, listener: tokio::net::UnixListener, mut serve: impl FnMut(tokio::net::UnixStream)) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => drop(stream),
+            Ok((stream, _)) => serve(stream),
             Err(error) => {
                 tracing::warn!(socket, %error, "an accept of the shard failed");
                 // A failure such as too many open files repeats at once: a short pause keeps the loop from a busy spin.

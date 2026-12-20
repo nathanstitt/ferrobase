@@ -47,15 +47,14 @@ impl OrgSlot {
     }
 }
 
-/// The counters of one org (ruling 21). The HTTP socket (Task 7) and the listener socket (Task 8) add to them.
+/// The counters of one org (ruling 21). The HTTP socket (Task 7) and the listener socket (Task 8) add to them. The open
+/// sync sockets are not a counter here: the report reads them from the hub of the org.
 #[derive(Debug, Default)]
 pub struct OrgCounters {
-    /// The HTTP requests that ended (not the sockets and the streams).
+    /// The HTTP requests that ended: each answer of the org on the HTTP socket that is not the upgrade of a WebSocket.
     pub requests: AtomicU64,
-    /// The time of those requests, in nanoseconds.
+    /// The time of those requests, in nanoseconds, up to the head of each answer: the body of a stream does not count.
     pub request_nanos: AtomicU64,
-    /// The open sync sockets.
-    pub sockets: AtomicU64,
     /// The open listener connections.
     pub listener_conns: AtomicU64,
     /// The clock time of the last request, frame or listener byte, in ms since the Unix epoch.
@@ -252,6 +251,34 @@ impl OrgApp {
         &self.counters
     }
 
+    /// The open sync sockets of the org (ruling 21), from its hub; 0 after the close.
+    #[must_use]
+    pub fn open_sockets(&self) -> u64 {
+        let instance = self.instance.lock().unwrap_or_else(PoisonError::into_inner);
+        instance.as_ref().map_or(0, |instance| u64::try_from(instance.open_sockets()).unwrap_or(u64::MAX))
+    }
+
+    /// Sets `lastActivityMs` to the clock time now: a request, or a frame of a sync socket of the org (ruling 21). The
+    /// value never goes back.
+    pub(super) fn note_activity(&self) {
+        self.counters.last_activity_ms.fetch_max(super::now_ms(), Ordering::SeqCst);
+    }
+
+    /// Counts one HTTP request of the org that ended, which took `elapsed` up to the head of its answer (ruling 21).
+    pub(super) fn note_request(&self, elapsed: Duration) {
+        self.counters.requests.fetch_add(1, Ordering::SeqCst);
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        // Not `fetch_add`, which wraps: the total stops at `u64::MAX`.
+        let _ = self.counters.request_nanos.try_update(Ordering::SeqCst, Ordering::SeqCst, |total| Some(total.saturating_add(nanos)));
+    }
+
+    /// The throttle of the auth service of the org (`Instance::throttle_for_tests`); `None` after the close.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn throttle_for_tests(&self) -> Option<Arc<ferrobase_auth::throttle::Throttle>> {
+        self.instance.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(Instance::throttle_for_tests)
+    }
+
     /// The runtimes that the engine of the org kept aside.
     #[must_use]
     pub fn kept(&self) -> usize {
@@ -300,7 +327,7 @@ impl OrgApp {
             state,
             requests: self.counters.requests.load(Ordering::SeqCst),
             request_nanos: self.counters.request_nanos.load(Ordering::SeqCst),
-            sockets: self.counters.sockets.load(Ordering::SeqCst),
+            sockets: self.open_sockets(),
             listener_conns: self.counters.listener_conns.load(Ordering::SeqCst),
             last_activity_ms: self.counters.last_activity_ms.load(Ordering::SeqCst),
             kept_runtimes: self.kept(),

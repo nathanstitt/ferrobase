@@ -198,6 +198,9 @@ nix = { version = "=0.30.1", default-features = false, features = ["resource", "
 rquickjs.workspace = true
 # The tests of the dev socket connect as a page does.
 tokio-tungstenite.workspace = true
+# `tests/shard_http.rs`: an HTTP/1.1 client on one Unix stream, so that one connection carries the requests of two orgs.
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
 futures-util.workspace = true
 # A request to the router of the dev session with no listener (a request with no peer, a body read part by part).
 tower.workspace = true

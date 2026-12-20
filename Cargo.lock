@@ -1700,6 +1700,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "hyper",
+ "hyper-util",
  "image",
  "ipnet",
  "nix 0.30.1",

@@ -507,6 +507,19 @@ impl Instance {
         self.router.clone()
     }
 
+    /// The sync sockets of the hub that are open now (`Hub::open_sockets`).
+    #[must_use]
+    pub fn open_sockets(&self) -> usize {
+        self.hub.open_sockets()
+    }
+
+    /// The throttle of the auth service, so that a test can spend the budget of one key (plan 9-1, Task 7).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn throttle_for_tests(&self) -> Arc<ferrobase_auth::throttle::Throttle> {
+        self.mail.throttle().clone()
+    }
+
     /// Resolves when a pool's kept-runtime bound (9-0 `EngineCounts`) is full.
     pub fn kept_full(&self) -> impl Future<Output = ()> + Send + 'static {
         self.engine_counts.clone().full()
@@ -832,4 +845,23 @@ fn log_test_router() -> axum::Router {
                 axum::body::Body::from_stream(chunks)
             }),
         )
+        .route(HEADERS_PATH_FOR_TESTS, axum::routing::get(echo_headers))
+}
+
+/// The path of the test route that echoes the headers and the peer of its request, as the router of the app sees them
+/// (`tests/shard_http.rs`, plan 9-1, Task 7; feature `test-support`).
+#[cfg(feature = "test-support")]
+pub const HEADERS_PATH_FOR_TESTS: &str = "/_test/shard/headers";
+
+/// `GET` [`HEADERS_PATH_FOR_TESTS`]: `{headers: {<name>: [<value>, …]}, peer}`. A value that is not text is empty.
+#[cfg(feature = "test-support")]
+async fn echo_headers(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: axum::http::HeaderMap,
+) -> axum::Json<serde_json::Value> {
+    let mut echoed: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for (name, value) in &headers {
+        echoed.entry(name.as_str().to_string()).or_default().push(value.to_str().unwrap_or_default().to_string());
+    }
+    axum::Json(serde_json::json!({ "headers": echoed, "peer": peer.to_string() }))
 }
