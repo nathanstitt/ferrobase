@@ -360,6 +360,18 @@ fn entries(bytes: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
     entries
 }
 
+/// The entries of the archive `bytes`, by name, each with its stored (packed) bytes.
+fn raw_entries(bytes: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let archive = omnidoc_zip::Archive::new(bytes).expect("the archive opens");
+    let entries: std::collections::BTreeMap<_, _> = archive
+        .files
+        .iter()
+        .map(|file| (String::from_utf8_lossy(&file.name).into_owned(), archive.raw(file).expect("the entry is raw").to_vec()))
+        .collect();
+    assert!(!entries.is_empty(), "the archive has entries");
+    entries
+}
+
 /// The fixture `WithConditionalFormatting.xlsx` (three sheets, a theme, shared strings and a calcChain) with a chart on
 /// its second sheet. The editor of omnidoc has no call that adds a chart, so the zip writer of omnidoc copies each entry
 /// with its stored bytes and adds the drawing and the chart parts, from fixed text.
@@ -415,6 +427,7 @@ fn source_with_chart() -> Vec<u8> {
 async fn the_patch_keeps_untouched_parts_byte_for_byte() {
     let source = source_with_chart();
     let before = entries(&source);
+    let raw_before = raw_entries(&source);
     for part in ["xl/theme/theme1.xml", "xl/charts/chart1.xml", "xl/worksheets/sheet2.xml", "xl/calcChain.xml"] {
         assert!(before.contains_key(part), "the source has {part}");
     }
@@ -442,8 +455,11 @@ async fn the_patch_keeps_untouched_parts_byte_for_byte() {
     }
     let kept: Vec<&String> = before.keys().filter(|name| !changed.contains(&name.as_str()) && *name != "xl/calcChain.xml").collect();
     assert!(kept.len() >= 12, "the kept parts: {kept:?}");
+    let raw_after = raw_entries(&written.bytes);
     for name in kept {
         assert!(after.get(name) == Some(&before[name]), "{name} is not kept byte for byte");
+        // The stored bytes too: an untouched part is copied, not packed again.
+        assert!(raw_after.get(name) == Some(&raw_before[name]), "the stored bytes of {name} are not kept");
     }
     let names = |entries: &std::collections::BTreeMap<String, Vec<u8>>| entries.keys().cloned().collect::<Vec<_>>();
     let mut want = names(&before);

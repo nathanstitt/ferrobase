@@ -16,6 +16,7 @@ omnidoc-docx.workspace = true
 omnidoc-xlsx = { workspace = true, features = ["serde"] }
 serde.workspace = true
 # `float_roundtrip`: omnidoc-xlsx needs a correctly rounded float parser, or a number of a model can change by 1 ULP.
+# Cargo unifies features, so each binary that links this crate gets `float_roundtrip` for its one serde_json.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 # The path of the field of a model that does not deserialize, for the log line of the failure.
 serde_path_to_error.workspace = true

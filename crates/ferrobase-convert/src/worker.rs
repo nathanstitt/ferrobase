@@ -62,7 +62,7 @@ pub fn run() -> ExitCode {
         return ExitCode::from(EXIT_COLLECTOR);
     }
     // A statement of its own: the lock of stdin ends here, so that an operation can read stdin again (`test.gate`).
-    let request = read_request(&mut std::io::stdin().lock());
+    let request = read_request(&mut std::io::stdin().lock(), MAX_INPUT_BYTES);
     let reply = match request {
         Ok((request, data)) => handle(request.op, data),
         Err(error) => Err(error),
@@ -133,12 +133,13 @@ fn failed(message: &str) -> WorkerError {
 }
 
 /// The header frame, then the data frames of the operation: one input file, or the model of `write` and then its
-/// source. The data frames of one request hold at most `MAX_INPUT_BYTES` together.
-fn read_request(input: &mut impl Read) -> Result<(Request, Vec<Vec<u8>>), WorkerError> {
+/// source. The data frames of one request hold at most `limit` bytes together (`MAX_INPUT_BYTES`; a unit test gives a
+/// small one).
+fn read_request(input: &mut impl Read, limit: u64) -> Result<(Request, Vec<Vec<u8>>), WorkerError> {
     let header = read_frame(input, MAX_HEADER_BYTES).map_err(|error| frame_failure("the request header", &error))?;
     let request: Request = serde_json::from_slice(&header).map_err(|_| failed("the request header is not valid"))?;
     let mut data = Vec::new();
-    let mut room = MAX_INPUT_BYTES;
+    let mut room = limit;
     for _ in 0..data_frames(&request.op) {
         let frame = read_frame(input, room).map_err(|error| frame_failure("the request data", &error))?;
         room = room.saturating_sub(u64::try_from(frame.len()).unwrap_or(u64::MAX));
@@ -197,7 +198,10 @@ fn read_model(format: ModelFormat, input: &[u8]) -> Result<Vec<u8>, WorkerError>
         ModelFormat::Xlsx => {
             let workbook = omnidoc_xlsx::Workbook::open_bytes(input).map_err(|error| failed(&error.to_string()))?;
             let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
-            serde_json::to_writer(&mut out, &workbook).map_err(|_| failed("the model is over the output limit"))?;
+            serde_json::to_writer(&mut out, &workbook).map_err(|error| {
+                // `BoundedOutput` is the only source of an I/O error here.
+                if error.is_io() { failed("the model is over the output limit") } else { failed("the model was not serialized") }
+            })?;
             Ok(out.bytes)
         }
         // Task 8 fills the model of docx.
@@ -217,14 +221,15 @@ fn write_model(format: ModelFormat, model: &[u8], source: Option<Vec<u8>>) -> Re
             };
             file.apply_workbook(&workbook).map_err(|error| failed(&error.to_string()))?;
             let bytes = file.save().map_err(|error| failed(&error.to_string()))?;
-            if u64::try_from(bytes.len()).is_ok_and(|length| length <= MAX_OUTPUT_BYTES) {
-                Ok(bytes)
-            } else {
-                Err(failed("the output is over the limit"))
-            }
+            within_output(bytes, MAX_OUTPUT_BYTES)
         }
         ModelFormat::Docx => Err(unsupported("the model of docx is not available yet")),
     }
+}
+
+/// `bytes` when they hold at most `limit` bytes (`MAX_OUTPUT_BYTES`; a unit test gives a small one), else `Failed`.
+fn within_output(bytes: Vec<u8>, limit: u64) -> Result<Vec<u8>, WorkerError> {
+    if u64::try_from(bytes.len()).is_ok_and(|length| length <= limit) { Ok(bytes) } else { Err(failed("the output is over the limit")) }
 }
 
 /// The value of the JSON `model`. A model that does not deserialize is `Failed` with the path of the field, the kind of
@@ -496,5 +501,50 @@ impl Visit for MessageVisitor {
         if field.name() == "message" {
             self.0 = value.to_string();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `write` request with a source: the header frame, then a model frame of `model` bytes and a source frame of
+    /// `source` bytes.
+    fn write_request(model: usize, source: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, br#"{"op":{"write":{"format":"xlsx","hasSource":true}}}"#).unwrap();
+        write_frame(&mut bytes, &vec![b'm'; model]).unwrap();
+        write_frame(&mut bytes, &vec![b's'; source]).unwrap();
+        bytes
+    }
+
+    // Each frame is under the limit, but the two together are over it.
+    #[test]
+    fn the_data_frames_share_one_input_limit() {
+        let over = read_request(&mut std::io::Cursor::new(write_request(6, 6)), 10);
+        assert!(matches!(over, Err(WorkerError::Failed { .. })), "result: {over:?}");
+        // The twin: frames that fill the limit together pass.
+        let (request, data) = read_request(&mut std::io::Cursor::new(write_request(5, 5)), 10).expect("the request is read");
+        assert_eq!(request.op, Op::Write { format: ModelFormat::Xlsx, has_source: true });
+        assert_eq!(data, [vec![b'm'; 5], vec![b's'; 5]]);
+    }
+
+    #[test]
+    fn a_written_file_over_the_output_limit_is_refused() {
+        let over = within_output(vec![0; 11], 10);
+        assert!(matches!(over, Err(WorkerError::Failed { .. })), "result: {over:?}");
+        // The twin: a file at the limit passes.
+        assert_eq!(within_output(vec![0; 10], 10).expect("the file is at the limit").len(), 10);
+    }
+
+    #[test]
+    fn the_bounded_output_refuses_bytes_past_its_limit() {
+        let mut out = BoundedOutput { bytes: Vec::new(), limit: 10 };
+        out.write_all(&[1; 6]).expect("the first part fits");
+        assert!(out.write_all(&[2; 5]).is_err(), "one byte over the limit is refused");
+        assert_eq!(out.bytes, [1; 6]);
+        // The twin: the bytes that fill the limit exactly pass.
+        out.write_all(&[3; 4]).expect("the output is at the limit");
+        assert_eq!(out.bytes.len(), 10);
     }
 }
