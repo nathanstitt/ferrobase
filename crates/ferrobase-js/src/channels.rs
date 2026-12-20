@@ -283,6 +283,15 @@ impl Pool {
         self.hold_current().registrations().channels.get(name).cloned()
     }
 
+    /// [`Pool::find_channel`], with the build id of the generation whose table holds the channel: the identity of the code
+    /// of its function rules (ruling AI of plan 2d-2). Both come from one generation.
+    #[must_use]
+    pub fn find_channel_of_build(&self, name: &str) -> Option<(ChannelEntry, String)> {
+        let current = self.hold_current();
+        let entry = current.registrations().channels.get(name).cloned()?;
+        Some((entry, current.build_id().to_string()))
+    }
+
     /// Runs the function rule of `rule` of the channel `name` on a place of the class `Route` (ruling 12) with `ctx = {
     /// user, key, db }`, where `ctx.db` acts for `identity`. It waits at most `limits.wait` for a place, then runs with
     /// the limit `limits.call` on the generation whose table gave the rule. The drop of this future cuts the run.

@@ -89,7 +89,8 @@ fn rust_rule_of(rule: &RustChannelRule) -> Option<ChannelRule> {
         RustChannelRule::Row { collection, can } => {
             Some(ChannelRule::Row { collection: CollectionName::parse(collection).ok()?, operation: row_can_of(*can) })
         }
-        RustChannelRule::Function(_) => Some(ChannelRule::Function),
+        // No build: the stop of the package ends the subscriptions of its rules (`RustChannels::remove`).
+        RustChannelRule::Function(_) => Some(ChannelRule::Function { build: String::new() }),
     }
 }
 
@@ -212,20 +213,23 @@ fn row_can_of(can: JsRowCan) -> RowCan {
     }
 }
 
-fn rule_of(spec: &ChannelRuleSpec) -> ChannelRule {
+/// The rule that the hub keeps for `spec` of the generation of the build `build`: a function rule carries the build, so a
+/// code swap that changes the build changes the definition (ruling AI).
+fn rule_of(spec: &ChannelRuleSpec, build: &str) -> ChannelRule {
     match spec {
         ChannelRuleSpec::SignedIn => ChannelRule::SignedIn,
         ChannelRuleSpec::Row { collection, can } => ChannelRule::Row { collection: collection.clone(), operation: row_can_of(*can) },
-        ChannelRuleSpec::Function { .. } => ChannelRule::Function,
+        ChannelRuleSpec::Function { .. } => ChannelRule::Function { build: build.to_string() },
     }
 }
 
-/// The definition that the hub keeps for a subscription, from the entry of the table of a generation.
-fn def_of(entry: &ChannelEntry) -> ChannelDef {
+/// The definition that the hub keeps for a subscription, from the entry of the table of the generation of the build
+/// `build`.
+fn def_of(entry: &ChannelEntry, build: &str) -> ChannelDef {
     ChannelDef {
         name: entry.full_name(),
-        subscribe: rule_of(&entry.subscribe),
-        publish: entry.publish.as_ref().map(rule_of),
+        subscribe: rule_of(&entry.subscribe, build),
+        publish: entry.publish.as_ref().map(|spec| rule_of(spec, build)),
         max_bytes: entry.max_bytes,
         publish_per_second: entry.publish_per_second,
     }
@@ -253,7 +257,7 @@ impl ChannelService for LiveChannels {
         // The JS table first, then the table of the Rust packages (a name belongs to one package, and a package is one kind).
         // A pool that is gone is a server that stops: no JS channel exists then, and the stop of the Rust packages empties
         // their table.
-        let js = (self.pool)().and_then(|pool| pool.find_channel(name)).map(|entry| def_of(&entry));
+        let js = (self.pool)().and_then(|pool| pool.find_channel_of_build(name)).map(|(entry, build)| def_of(&entry, &build));
         js.or_else(|| self.rust.find(name).map(|entry| entry.def))
     }
 

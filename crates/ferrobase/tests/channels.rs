@@ -26,6 +26,7 @@ use ferrobase::channel_service::{HubChannels, LiveChannels};
 use ferrobase::routes_http::RouteSettings;
 use ferrobase_js::{JobSettings, PoolSettings};
 use ferrobase_sync::auth::SessionKind;
+use ferrobase_sync::channels::ChannelService;
 use ferrobase_sync::test_support::{Client, HANG_GUARD, TestAuthenticator, test_id};
 use serde_json::{Value, json};
 
@@ -197,6 +198,8 @@ fn pool_settings(route_calls: usize) -> PoolSettings {
 /// the binary; the pool delivers its publishes to the hub.
 struct Scene {
     built: server_code::Built,
+    /// The channel service of the hub.
+    service: Arc<LiveChannels>,
 }
 
 impl Scene {
@@ -211,11 +214,12 @@ impl Scene {
         let source: PoolSource = Arc::new(move || Some(current.clone()));
         let authenticator = built.server.authenticator.clone();
         let hub = &built.server.hub;
-        hub.attach_channels(Arc::new(LiveChannels::new(source.clone(), authenticator.clone(), &settings)));
+        let service = Arc::new(LiveChannels::new(source.clone(), authenticator.clone(), &settings));
+        hub.attach_channels(service.clone());
         hub.attach_calls(Arc::new(LiveCalls::new(source, authenticator, &settings)));
         let delivery = HubChannels::new(hub, ferrobase_sync::limits::CHANNEL_MESSAGE_BYTES, ferrobase_sync::limits::CHANNEL_QUEUE);
         built.pool.attach_channels(Arc::new(delivery));
-        Scene { built }
+        Scene { built, service }
     }
 
     async fn usual() -> Scene {
@@ -245,7 +249,23 @@ impl Scene {
     /// The generation of the pool changes to one whose `server/channels.ts` is `text`.
     async fn swap_channels_to(&self, text: &str) {
         server_code::package_server::write_server(self.built.app.path(), "notes", "channels.ts", text);
-        let bundle = server_code::built_bundle(self.built.app.path()).await;
+        let mut bundle = server_code::built_bundle(self.built.app.path()).await;
+        // The build of the tests has one fixed id; a build of `serve` has an id of its content. Each text gets its own id
+        // here, as a new build of the code does.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(text, &mut hasher);
+        bundle.build_id = format!("channels-{:016x}", std::hash::Hasher::finish(&hasher));
+        self.swap_to(bundle).await;
+    }
+
+    /// The text of `server/channels.ts` of the app now.
+    fn channels_text(&self) -> String {
+        let file = self.built.app.path().join("packages/notes/server/channels.ts");
+        std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("cannot read {}: {error}", file.display()))
+    }
+
+    /// The generation of the pool changes to `bundle`.
+    async fn swap_to(&self, bundle: ferrobase_js::Bundle) {
         let pool = self.built.pool.clone();
         let swapped = guard("the swap", tokio::task::spawn_blocking(move || pool.swap(bundle))).await;
         swapped.unwrap_or_else(|error| panic!("the swap task failed: {error}")).unwrap_or_else(|error| panic!("the swap failed: {error}"));
@@ -318,6 +338,30 @@ async fn a_swap_closes_a_changed_channel_and_keeps_the_same_one() {
     assert_eq!(subscribe(&mut alice, "h5", "notes.open:k").await, "chready");
     alice.send(json!({ "t": "chpub", "id": "h5", "data": "no" })).await;
     assert_eq!(chsub_answer(&mut alice, "h5").await, "not_allowed");
+}
+
+/// E5 (ruling AI): a function rule carries the build id of the generation that defines it. A swap to the bundle that
+/// serves (the same build, as a grant change does) gives the same definition. A swap that changes only the code of the
+/// function rule of `notes.mine` gives another definition, and ends alice's subscription with `channel_changed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_build_of_a_function_rule_closes_its_subscription() {
+    let scene = Scene::usual().await;
+    let mut alice = scene.alice().await;
+    let channel = format!("notes.mine:{}", alice_id());
+    assert_eq!(subscribe(&mut alice, "h1", &channel).await, "chready");
+    let first = scene.service.channel("notes.mine");
+    assert!(first.is_some(), "the fixture has notes.mine");
+    scene.swap_to(scene.built.pool.current_bundle()).await;
+    assert_eq!(scene.service.channel("notes.mine"), first, "the same build gives the same definition");
+
+    let text = scene.channels_text();
+    let old_rule = "key === user.id })";
+    assert!(text.contains(old_rule), "{text}");
+    scene.swap_channels_to(&text.replace(old_rule, "key === user.id && key !== '' })")).await;
+    assert_ne!(scene.service.channel("notes.mine"), first, "a new build of the rule's code is another definition");
+    scene.built.server.hub.close_stale();
+    let closed = alice.next().await;
+    assert_eq!(chclosed_code(&closed, "h1"), "channel_changed");
 }
 
 /// A function rule that cannot run (no place of the route class in the wait: `server_busy`) refuses: `not_allowed`, never

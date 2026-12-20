@@ -2885,7 +2885,7 @@ impl Connection {
                     Err(failure) => Connection::rule_failure(id, failure, "chsub"),
                 }
             }
-            ChannelRule::Function => {
+            ChannelRule::Function { .. } => {
                 let Some((run, abort)) = self.start_rule(&id, &def.name, key.clone(), RuleUse::Subscribe) else {
                     return Connection::channel_refusal(id, "not_allowed", "the user may not subscribe to this channel");
                 };
@@ -3099,7 +3099,7 @@ impl Connection {
                     Err(failure) => Connection::rule_failure(id, failure, "chpub"),
                 }
             }
-            Some(ChannelRule::Function) => match &mut subscription.publish {
+            Some(ChannelRule::Function { .. }) => match &mut subscription.publish {
                 PublishState::Allowed => {
                     self.publish_now(&id, data);
                     Vec::new()

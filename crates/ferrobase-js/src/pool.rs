@@ -336,6 +336,11 @@ impl RouteHold {
     pub(crate) fn registrations(&self) -> Arc<Registrations> {
         self.generation.registrations.clone()
     }
+
+    /// The build id of the bundle of the held generation.
+    pub(crate) fn build_id(&self) -> &str {
+        self.generation.build_id()
+    }
 }
 
 impl std::fmt::Debug for RouteHold {

@@ -59,6 +59,11 @@ fn channel(name: &str, subscribe: ChannelRule) -> ChannelDef {
     ChannelDef { name: name.to_string(), subscribe, publish: None, max_bytes: None, publish_per_second: None }
 }
 
+/// A function rule of the fake's code (the build `b1`).
+fn function_rule() -> ChannelRule {
+    ChannelRule::Function { build: "b1".to_string() }
+}
+
 fn row_rule(operation: RowCan) -> ChannelRule {
     ChannelRule::Row { collection: CollectionName::parse("notes/notes").unwrap(), operation }
 }
@@ -225,7 +230,7 @@ async fn a_chsub_id_meets_a_sub_id() {
 async fn a_function_rule_decides() {
     let channels = channels();
     for name in ["notes.yes", "notes.no", "notes.fails"] {
-        channels.define(channel(name, ChannelRule::Function));
+        channels.define(channel(name, function_rule()));
     }
     channels.answer("notes.yes", Ok(true));
     channels.answer("notes.no", Ok(false));
@@ -250,8 +255,8 @@ async fn a_function_rule_decides() {
 #[tokio::test]
 async fn chunsub_before_a_decision_ends_it() {
     let channels = channels();
-    channels.define(channel("notes.slow", ChannelRule::Function));
-    channels.define(channel("notes.quick", ChannelRule::Function));
+    channels.define(channel("notes.slow", function_rule()));
+    channels.define(channel("notes.quick", function_rule()));
     channels.answer("notes.slow", Ok(true));
     channels.answer("notes.quick", Ok(true));
     let gate = channels.gate("notes.slow");
@@ -351,7 +356,7 @@ async fn the_scopes_of_an_api_token_apply_to_channels() {
 async fn a_rule_that_panics_refuses() {
     let channels = channels();
     for name in ["notes.boom", "notes.later", "notes.quick"] {
-        channels.define(channel(name, ChannelRule::Function));
+        channels.define(channel(name, function_rule()));
     }
     channels.panic("notes.boom", FakePanic::AtCall);
     channels.panic("notes.later", FakePanic::InRun);
@@ -380,7 +385,7 @@ async fn a_rule_that_panics_refuses() {
 #[tokio::test]
 async fn pending_rules_count_toward_the_bound() {
     let channels = channels();
-    channels.define(channel("notes.slow", ChannelRule::Function));
+    channels.define(channel("notes.slow", function_rule()));
     channels.answer("notes.slow", Ok(true));
     let gate = channels.gate("notes.slow");
     let server = serve(&channels).await;
@@ -630,7 +635,7 @@ async fn from_is_stamped() {
 async fn not_subscribed() {
     let channels = channels();
     channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
-    channels.define(ChannelDef { publish: Some(ChannelRule::SignedIn), ..channel("notes.slow", ChannelRule::Function) });
+    channels.define(ChannelDef { publish: Some(ChannelRule::SignedIn), ..channel("notes.slow", function_rule()) });
     channels.answer("notes.slow", Ok(true));
     let gate = channels.gate("notes.slow");
     let server = serve_at(&channels, &TestClock::at(AT)).await;
@@ -663,7 +668,7 @@ async fn not_subscribed() {
 #[tokio::test]
 async fn a_publish_function_rule_keeps_order() {
     let channels = channels();
-    channels.define(talk("notes.ask", Some(ChannelRule::Function)));
+    channels.define(talk("notes.ask", Some(function_rule())));
     channels.answer("notes.ask", Ok(true));
     let gate = channels.gate("notes.ask");
     let server = serve_at(&channels, &TestClock::at(AT)).await;
@@ -691,7 +696,7 @@ async fn a_publish_function_rule_keeps_order() {
 #[tokio::test]
 async fn the_wait_list_of_a_publish_rule_is_bounded() {
     let channels = channels();
-    channels.define(ChannelDef { publish_per_second: Some(2), ..talk("notes.ask", Some(ChannelRule::Function)) });
+    channels.define(ChannelDef { publish_per_second: Some(2), ..talk("notes.ask", Some(function_rule())) });
     channels.answer("notes.ask", Ok(true));
     let gate = channels.gate("notes.ask");
     let clock = TestClock::at(AT);
@@ -722,8 +727,8 @@ async fn the_wait_list_of_a_publish_rule_is_bounded() {
 #[tokio::test]
 async fn a_refused_publish_rule_holds() {
     let channels = channels();
-    channels.define(talk("notes.no", Some(ChannelRule::Function)));
-    channels.define(talk("notes.fails", Some(ChannelRule::Function)));
+    channels.define(talk("notes.no", Some(function_rule())));
+    channels.define(talk("notes.fails", Some(function_rule())));
     channels.answer("notes.no", Ok(false));
     channels.answer("notes.fails", Err(ErrorBody::new("rejected", "the rule threw".into())));
     let gate = channels.gate("notes.no");
@@ -1196,7 +1201,7 @@ async fn a_changed_channel_closes_its_subscriptions() {
     let channels = channels();
     channels.define(talk("notes.talk", Some(ChannelRule::SignedIn)));
     channels.define(channel("notes.old", ChannelRule::SignedIn));
-    channels.define(channel("notes.slow", ChannelRule::Function));
+    channels.define(channel("notes.slow", function_rule()));
     channels.answer("notes.slow", Ok(true));
     let gate = channels.gate("notes.slow");
     let server = serve_at(&channels, &TestClock::at(AT)).await;
@@ -1223,4 +1228,24 @@ async fn a_changed_channel_closes_its_subscriptions() {
     assert_eq!(subscribe(&mut alice, "h5", "notes.talk").await, ready("h5"));
     alice.send(chpub("h5", json!("no"))).await;
     assert_eq!(refusal(&answer_before_pong(&mut alice).await, "h5"), "not_allowed");
+}
+
+/// R2 (plan 2d-2, ruling AI): a function rule carries the build of its code. A swap that keeps the build keeps the
+/// subscription (nothing comes before the `pong`; the recheck comes before the socket in `serve`); a swap to another build
+/// ends it with `channel_changed`, also when the kind of the rule is the same.
+#[tokio::test]
+async fn a_new_build_closes_a_function_rule_subscription() {
+    let channels = channels();
+    channels.define(channel("notes.ask", function_rule()));
+    channels.answer("notes.ask", Ok(true));
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(subscribe(&mut alice, "h1", "notes.ask").await, ready("h1"));
+    server.hub.close_stale();
+    alice.expect_nothing_before_pong().await;
+    channels.define(channel("notes.ask", ChannelRule::Function { build: "b2".to_string() }));
+    server.hub.close_stale();
+    alice.send(json!({"t": "ping"})).await;
+    assert_eq!(closed(&alice.next().await, "h1"), "channel_changed");
+    assert_eq!(alice.next().await, json!({"t": "pong"}));
 }

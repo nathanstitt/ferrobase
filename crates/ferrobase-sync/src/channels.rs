@@ -39,7 +39,12 @@ pub enum ChannelRule {
         operation: RowCan,
     },
     /// Server code decides ([`ChannelService::decide`]).
-    Function,
+    Function {
+        /// The identity of the code of the rule: the build id of the JS generation that defines it (plan 2d-2, ruling AI).
+        /// A code swap that changes the build changes the definition, so `Hub::recheck_channel_defs` ends the
+        /// subscriptions of the old code. Empty for a Rust rule: the stop of its package ends its subscriptions.
+        build: String,
+    },
 }
 
 /// The operation of a row rule (spec 9.1 `can`). Only these two: the check of a create or a delete rule on a row that has
