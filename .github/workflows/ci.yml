@@ -566,6 +566,37 @@ jobs:
                       client/.vitest/*.xml
                   if-no-files-found: ignore
                   include-hidden-files: true
+    # The litmus suite (WebDAV) against the DAV package of the release binary (DAV spec 23.3; plan dav-2 ruling 18). Each
+    # of the groups basic, copymove, props, locks and http must pass with no failure and no warning. The script seeds a
+    # copy of the example app, so the example's node modules are installed first.
+    dav:
+        needs: release
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-ubuntu-24.04
+                  path: target/release
+            - name: Check the downloaded binary
+              working-directory: target/release
+              run: |
+                  ls -l
+                  shasum -a 256 -c ferrobase.sha256
+                  chmod +x ferrobase
+                  ./ferrobase --version
+            - run: sudo apt-get update && sudo apt-get install -y litmus
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            # Node 26 or later, as in the job client.
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 26
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            - run: tools/dav-conformance/litmus.sh ./target/release/ferrobase
     e2e:
         needs: release
         strategy:

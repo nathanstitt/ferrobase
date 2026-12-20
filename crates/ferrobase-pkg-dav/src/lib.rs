@@ -26,6 +26,7 @@ mod settings;
 pub mod state;
 pub mod sync;
 pub mod tree;
+pub mod trim;
 pub mod xml;
 
 use std::collections::BTreeSet;
@@ -174,8 +175,8 @@ impl RustPackage for Dav {
 
     /// Ends each tree COPY that a stop of the server left in the middle ([`copy::resume`]: its staged rows go, or its
     /// last pass ends), then resumes each walk below a deleted folder ([`tree::resume`]). The stop of the package ends the
-    /// resume and each walk and COPY of the start, also those that requests started. The trim of the stores is made by a
-    /// later task.
+    /// resume and each walk and COPY of the start, also those that requests started. It also starts the daily trim of
+    /// `_dav_props` and `_dav_sync_names` ([`trim::daily`]), which the stop of the package ends too.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         let state = self.state_for(&cx);
         Box::pin(async move {
@@ -185,7 +186,8 @@ impl RustPackage for Dav {
                 copy::resume(&resumed).await;
                 tree::resume(resumed).await;
             };
-            state.walks.start("resume", tracing::Instrument::instrument(resume, span));
+            state.walks.start("resume", tracing::Instrument::instrument(resume, span.clone()));
+            state.walks.start("trim", tracing::Instrument::instrument(trim::daily(state.clone()), span));
             Ok(PackageHandle::new(move || Box::pin(async move { state.walks.stop().await })))
         })
     }

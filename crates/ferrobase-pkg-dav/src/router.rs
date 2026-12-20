@@ -33,7 +33,12 @@ const WELL_KNOWN: [&str; 2] = ["/.well-known/caldav", "/.well-known/carddav"];
 
 /// The routes of `/dav`, of the two well-known paths, and a fallback for the aliases.
 pub fn router(state: Arc<DavState>) -> Router {
-    Router::new()
+    let router = Router::new();
+    // The test seam of the trim (feature `test-support`, which `ferrobase/test-support` turns on): a release build has no
+    // such route, and `/dav/_test/trim` is then a DAV path as any other.
+    #[cfg(feature = "test-support")]
+    let router = router.route("/dav/_test/trim", axum::routing::post(test_trim));
+    router
         .route(WELL_KNOWN[0], any(well_known))
         .route(WELL_KNOWN[1], any(well_known))
         .route("/dav", any(serve))
@@ -51,6 +56,18 @@ fn below(path: &str, own: &str) -> bool {
 /// Each method on a well-known path: 301 to `/dav/`, with no credential check (spec ruling 11).
 async fn well_known() -> Response {
     (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, HeaderValue::from_static("/dav/"))]).into_response()
+}
+
+/// One trim now (the test seam): `{"removed": <rows of _dav_props>, "names": <rows of _dav_sync_names>}`.
+#[cfg(feature = "test-support")]
+async fn test_trim(State(state): State<Arc<DavState>>) -> Response {
+    match crate::trim::run(&state).await {
+        Ok(trimmed) => {
+            let body = serde_json::json!({ "removed": trimmed.props, "names": trimmed.names }).to_string();
+            ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn serve(State(state): State<Arc<DavState>>, request: Request) -> Response {

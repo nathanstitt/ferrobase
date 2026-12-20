@@ -449,3 +449,90 @@ fn a_stale_rename_checks_again() {
     assert_eq!(status_of(&xml, "<color xmlns=\"urn:x\""), Some(424), "{xml}");
     assert_eq!(colors(&client, &format!("{folder}/c.pdf")), (None, None), "nothing of the request is written");
 }
+
+/// The answer of the trim of the test seam (`POST /dav/_test/trim`, feature `test-support`): the count of the removed
+/// rows of `_dav_props` and of `_dav_sync_names`.
+fn trim(dav: &DavApp) -> serde_json::Value {
+    let answer = dav.client(ANN).anonymous().send("POST", "/dav/_test/trim", &[], b"");
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    serde_json::from_slice(&answer.body).unwrap_or_else(|_| panic!("no JSON answer: {}", shown(&answer)))
+}
+
+/// A web delete of the row `id` of `drive/items` by Ann, which must pass.
+fn web_delete(dav: &DavApp, id: &str) {
+    let answer = dav.sync_write(&dav.seeded.ann, serde_json::json!([{ "op": "delete", "collection": "drive/items", "id": id }]));
+    assert!(answer["error"].is_null(), "the web delete failed: {answer}");
+}
+
+/// A `sync-collection` REPORT of `path` with `token` (none: a first sync) that must answer 207: its body.
+fn sync_report(client: &DavClient, path: &str, token: Option<&str>) -> String {
+    let token = token.map_or_else(|| "<D:sync-token/>".to_string(), |token| format!("<D:sync-token>{token}</D:sync-token>"));
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection xmlns:D="DAV:">{token}<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>"#
+    );
+    let answer = client.send("REPORT", path, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    answer.xml()
+}
+
+/// The `sync-token` of a multistatus.
+fn token_of(xml: &str) -> String {
+    let token = xml.split("<D:sync-token>").nth(1).and_then(|rest| rest.split("</D:sync-token>").next());
+    token.unwrap_or_else(|| panic!("no sync-token in {xml}")).to_string()
+}
+
+/// T1 (spec 13.5): a web delete of `a.txt` leaves Ann's property in `_dav_props`; the trim removes it. The twin: Ann's
+/// property of the live row `b.txt` stays.
+#[test]
+fn the_trim_removes_props_of_gone_rows() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let folder = format!("/dav/files/{}/drive/Documents/Shared", dav.seeded.ann);
+    for name in ["a.txt", "b.txt"] {
+        let answer = proppatch(&client, &format!("{folder}/{name}"), &set("<X:color>blue</X:color>"));
+        assert_eq!(status_of(&answer.xml(), "<color xmlns=\"urn:x\""), Some(200), "{name}: {}", shown(&answer));
+    }
+    web_delete(&dav, &dav.seeded.file_a);
+    assert_eq!(trim(&dav), serde_json::json!({ "removed": 1, "names": 0 }));
+    assert_eq!(colors(&client, &format!("{folder}/b.txt")).0.as_deref(), Some("blue"), "the property of a live row stays");
+    assert_eq!(trim(&dav), serde_json::json!({ "removed": 0, "names": 0 }), "a second trim finds nothing");
+}
+
+/// T2 (Task 11 I3): the trim keeps the name of a gone member while a valid token can need its 404, and removes the names
+/// of a gone folder. Ann's first sync of `Shared/` keeps the names of `a.txt`, `b.txt` and `c.pdf`. After a web delete of
+/// `a.txt` the trim removes no name (its departure is above the horizon), and a sync with the token still gives 404 for
+/// it. After a web delete of `Shared/` (the schema deletes the rows below) the trim removes the three names of the folder.
+#[test]
+fn the_trim_keeps_the_names_that_a_token_needs() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let shared = format!("/dav/files/{}/drive/Documents/Shared/", dav.seeded.ann);
+    let token = token_of(&sync_report(&client, &shared, None));
+    web_delete(&dav, &dav.seeded.file_a);
+    assert_eq!(trim(&dav), serde_json::json!({ "removed": 0, "names": 0 }), "a valid token needs the name of a.txt");
+    let xml = sync_report(&client, &shared, Some(&token));
+    let gone = xml.split("<D:response>").find(|part| part.contains(&format!("<D:href>{shared}a.txt</D:href>")));
+    assert!(gone.is_some_and(|part| part.contains("HTTP/1.1 404")), "the trim kept the name of a.txt: {xml}");
+
+    web_delete(&dav, &dav.seeded.shared_folder);
+    assert_eq!(trim(&dav), serde_json::json!({ "removed": 0, "names": 3 }), "the folder is gone, so no sync of it can come");
+}
+
+/// T3 (Task 11 I3): a deleted user leaves rows in `_dav_props` and `_dav_sync_names`; the trim removes them. The twin:
+/// Ann's property of the same file stays.
+#[test]
+fn the_trim_removes_the_rows_of_a_gone_user() {
+    let dav = DavApp::start();
+    let (ann, bob) = (dav.client(ANN), dav.client(BOB));
+    let anns_file = format!("/dav/files/{}/drive/Documents/Shared/a.txt", dav.seeded.ann);
+    let bobs_shared = format!("/dav/files/{}/drive/Shared/", dav.seeded.bob);
+    for (client, path) in [(&ann, anns_file.clone()), (&bob, format!("{bobs_shared}a.txt"))] {
+        let answer = proppatch(client, &path, &set("<X:color>blue</X:color>"));
+        assert_eq!(status_of(&answer.xml(), "<color xmlns=\"urn:x\""), Some(200), "{}", shown(&answer));
+    }
+    sync_report(&bob, &bobs_shared, None);
+    let deleted = common::auth_json(dav.data.path(), &["delete-user", "--user", &dav.seeded.bob], "");
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(trim(&dav), serde_json::json!({ "removed": 1, "names": 3 }));
+    assert_eq!(colors(&ann, &anns_file).0.as_deref(), Some("blue"), "Ann's property stays");
+}
