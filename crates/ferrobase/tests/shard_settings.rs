@@ -296,6 +296,18 @@ async fn a_private_target_in_org_files_refuses_the_open() {
         ("files.s3.endpoint", "[files.s3]\nendpoint = \"http://[fe80::9137]:80\"\n"),
         ("files.s3.endpoint", "[files.s3]\nendpoint = \"http://[fd00::9137]:80\"\n"),
         ("files.s3.endpoint", "[files.s3]\nendpoint = \"http://[::ffff:127.0.0.1]:80\"\n"),
+        // The shorthand forms of IPv4 that the resolver of the system reads as addresses, and IPv6 forms that hold an
+        // IPv4 address (fix round 2).
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"127.1\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"2130706433\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"0x7f.1\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"0\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"10.1\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"0.9.1.37\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"::7f00:1\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"[::ffff:10.0.0.1]\"\n"),
+        ("mail.smtp.host", "[mail.smtp]\nhost = \"64:ff9b::a00:1\"\n"),
+        ("files.s3.endpoint", "[files.s3]\nendpoint = \"http://2130706433:80\"\n"),
     ];
     for (key, toml) in cases {
         let org = Org::unbuilt(example_copy());
@@ -328,6 +340,15 @@ async fn a_private_target_of_the_supervisor_and_a_public_one_pass() {
     layers.set.insert("mail.smtp.host".to_string(), "localhost".to_string());
     let instance = open(org.spec(layers)).await.unwrap().instance;
     close(instance).await;
+
+    // Public addresses from an org file pass: a literal, the same address in a shorthand form, and IPv6 (fix round 2).
+    for host in ["8.8.8.8", "134744072", "2001:4860:4860::8888"] {
+        let org = Org::built(example_copy());
+        private_file(&org.data.path().join("ferrobase.toml"), &format!("[mail.smtp]\nhost = \"{host}\"\n"));
+        let opened = open(org.spec(org.layers(""))).await;
+        let instance = opened.unwrap_or_else(|error| panic!("the public host {host} passes: {error:#}")).instance;
+        close(instance).await;
+    }
 }
 
 /// S3: an admin write (the control socket) of a key of the shard, of a key of `set`, or of a secret of the env file of

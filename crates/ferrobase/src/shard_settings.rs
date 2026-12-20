@@ -416,31 +416,46 @@ fn target_host(key: &str, text: &str) -> String {
 }
 
 /// True for `localhost` (and a name below it), and for a literal address that is loopback, private, link-local, shared
-/// (100.64.0.0/10) or unspecified, in IPv4 or IPv6 (also an IPv4 address mapped into IPv6).
+/// (100.64.0.0/10) or in 0.0.0.0/8, in IPv4 or IPv6. An IPv4 address is parsed with the WHATWG rules (`url::Host`), as
+/// the resolver of the system reads it too: the shorthand forms `127.1`, `2130706433`, `0x7f.1` and `0` are addresses.
+/// An IPv6 address that holds an IPv4 address (mapped `::ffff:a.b.c.d`, compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`)
+/// is judged by its IPv4 address.
 fn is_private_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(address)) => is_private_v4(address),
-        Ok(std::net::IpAddr::V6(address)) => match address.to_ipv4_mapped() {
-            Some(mapped) => is_private_v4(mapped),
-            None => {
-                let first = address.segments()[0];
-                address.is_loopback() || address.is_unspecified() || (first & 0xffc0) == 0xfe80 || (first & 0xfe00) == 0xfc00
-            }
-        },
-        Err(_) => false,
+    if let Ok(address) = host.parse::<std::net::Ipv6Addr>() {
+        return is_private_v6(address);
+    }
+    match url::Host::parse(&host) {
+        Ok(url::Host::Ipv4(address)) => is_private_v4(address),
+        Ok(url::Host::Ipv6(address)) => is_private_v6(address),
+        Ok(url::Host::Domain(_)) | Err(_) => false,
     }
 }
 
-/// True for an IPv4 address that is loopback, private, link-local, shared (100.64.0.0/10) or unspecified.
+/// True for an IPv6 address that is loopback, unspecified, link-local (fe80::/10) or unique local (fc00::/7), or that
+/// holds a private IPv4 address (mapped, compatible or NAT64).
+fn is_private_v6(address: std::net::Ipv6Addr) -> bool {
+    if address.is_loopback() || address.is_unspecified() {
+        return true;
+    }
+    let segments = address.segments();
+    let [.., a, b, c, d] = address.octets();
+    let embedded = std::net::Ipv4Addr::new(a, b, c, d);
+    let mapped = segments[..5] == [0; 5] && segments[5] == 0xffff;
+    let compatible = segments[..6] == [0; 6];
+    let nat64 = segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if mapped || compatible || nat64 {
+        return is_private_v4(embedded);
+    }
+    let first = segments[0];
+    (first & 0xffc0) == 0xfe80 || (first & 0xfe00) == 0xfc00
+}
+
+/// True for an IPv4 address that is loopback, private, link-local, shared (100.64.0.0/10) or in 0.0.0.0/8.
 fn is_private_v4(address: std::net::Ipv4Addr) -> bool {
     let [first, second, ..] = address.octets();
-    address.is_loopback()
-        || address.is_private()
-        || address.is_link_local()
-        || address.is_unspecified()
-        || (first == 100 && (64..128).contains(&second))
+    address.is_loopback() || address.is_private() || address.is_link_local() || first == 0 || (first == 100 && (64..128).contains(&second))
 }
