@@ -5,10 +5,9 @@
 //! and the control routes below `/_test/`. The control router is merged only when `Settings::harness` is set, and only
 //! [`run`] sets it: `serve` and `dev` have none of the routes.
 use std::{
-    fs::Permissions,
     future::Future,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Weak},
@@ -100,11 +99,7 @@ pub struct TestServerArgs {
 ///
 /// As `serve`, and a temporary directory that cannot be made or removed.
 pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
-    let data = tempfile::Builder::new()
-        .prefix("ferrobase-test-server-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
-        .context("cannot make the temporary data directory of the test server")?;
+    let data = data_dir()?;
     private_database_files(data.path()).context("cannot make the database files of the test server private")?;
     let signals = crate::stop_signal().context("cannot catch SIGTERM and SIGINT")?;
     let stop = async move {
@@ -168,6 +163,11 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         }
         (Ok(()), removed) => removed,
     }
+}
+
+/// The temporary data directory of the test server (mode 0700).
+fn data_dir() -> anyhow::Result<tempfile::TempDir> {
+    crate::private_temp::private_tempdir("ferrobase-test-server-").context("cannot make the temporary data directory of the test server")
 }
 
 /// Makes `<data>/db` (0700) and its database file `data.sqlite` (empty, 0600) before the database opens: SQLite gives the
@@ -461,7 +461,13 @@ mod tests {
 
     use std::{cell::Cell, future::Future, pin::Pin};
 
-    use super::{control_guard, until_quiet};
+    use super::{control_guard, data_dir, until_quiet};
+
+    #[test]
+    fn the_temporary_data_directory_is_private() {
+        let data = data_dir().unwrap();
+        assert_eq!(crate::private_temp::mode_of(data.path()), 0o700);
+    }
 
     const PORT: u16 = 4321;
 

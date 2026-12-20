@@ -371,14 +371,7 @@ fn open_reading(
                 ));
             }
             let work = match work_place {
-                WorkPlace::Temp => Work::Temp(
-                    tempfile::Builder::new()
-                        .prefix("ferrobase-backup-")
-                        // A tempdir has the mode of the umask (0775 under 002), and the work rule refuses that.
-                        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                        .tempdir()
-                        .map_err(|error| failure("storage", &format!("cannot make a private work directory: {:?}", error.kind())))?,
-                ),
+                WorkPlace::Temp => Work::Temp(temp_work()?),
                 WorkPlace::Data => Work::InData(data.join("restore").join("work")),
             };
             let work_path = match &work {
@@ -390,6 +383,13 @@ fn open_reading(
             Ok(Reading { target: Box::new(target), key: Some(key), _work: Some(work) })
         }
     }
+}
+
+/// The temporary work directory of a list (mode 0700: the work rule of the S3 target refuses a directory that others can
+/// open).
+fn temp_work() -> Result<tempfile::TempDir, Failed> {
+    crate::private_temp::private_tempdir("ferrobase-backup-")
+        .map_err(|error| failure("storage", &format!("cannot make a private work directory: {:?}", error.kind())))
 }
 
 /// The backup owner id of the database of `data`, read with a connection that changes nothing and makes no file: `None`
@@ -640,5 +640,14 @@ fn new_key() -> Outcome {
             stderr: "keep this key apart from the backups: a lost key loses each S3 set\n".to_string(),
         },
         Err(error) => Outcome { code: 1, stdout: String::new(), stderr: format!("error: {}: {error}\n", error.code()) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_work_directory_of_a_list_is_private() {
+        let Ok(work) = super::temp_work() else { panic!("no work directory") };
+        assert_eq!(crate::private_temp::mode_of(work.path()), 0o700);
     }
 }

@@ -468,6 +468,8 @@ pub struct BackendHooks {
     checks: tokio::sync::watch::Sender<u64>,
     /// The number of stops of a running backend for a restart (step 4) that started.
     stops: tokio::sync::watch::Sender<u64>,
+    /// The hub of `/ws`, for the count of the upgrades that waited for a restart.
+    hub: Arc<HubSlot>,
 }
 
 /// What a start of a backend does under the test hooks.
@@ -547,7 +549,7 @@ enum StopLimit {
 
 #[cfg(feature = "test-support")]
 impl BackendHooks {
-    fn new(layout: Layout, threads: BackendThreads, limit: &Limit) -> BackendHooks {
+    fn new(layout: Layout, threads: BackendThreads, limit: &Limit, hub: Arc<HubSlot>) -> BackendHooks {
         BackendHooks {
             database: Arc::default(),
             auth: Arc::default(),
@@ -556,7 +558,14 @@ impl BackendHooks {
             threads,
             checks: tokio::sync::watch::Sender::new(0),
             stops: tokio::sync::watch::Sender::new(0),
+            hub,
         }
+    }
+
+    /// Ends when an upgrade of `/ws` has waited for the hub of a restart.
+    pub async fn until_upgrade_waits(&self) {
+        // The sender lives as long as the hooks.
+        let _ = self.hub.waited.subscribe().wait_for(|waited| *waited > 0).await;
     }
 
     /// Ends when each mail that the auth service of the running backend queued so far has been sent (or has failed). It
@@ -755,8 +764,8 @@ struct Shared {
     secret: Arc<SessionSecret>,
     clients: Arc<Clients>,
     site: Arc<RwLock<DevSite>>,
-    /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
-    hub: Arc<tokio::sync::RwLock<Option<Arc<Hub>>>>,
+    /// The hub of the backend that runs (`/ws`).
+    hub: Arc<HubSlot>,
     /// The pool of the backend that runs, for the routes of the app; `None` while no backend runs (no route is found). It
     /// changes with the hub, at the same places.
     pool: Arc<RwLock<Option<Arc<Pool>>>>,
@@ -1532,7 +1541,7 @@ impl DevSession {
             secret,
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
-            hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
+            hub: Arc::new(HubSlot::new(HubState::Running(backend.hub.clone()), stop_limit.clone())),
             pool,
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
             rust,
@@ -1553,7 +1562,7 @@ impl DevSession {
             source,
             lock,
             #[cfg(feature = "test-support")]
-            hooks: BackendHooks::new(Layout::default(), threads.clone(), &stop_limit),
+            hooks: BackendHooks::new(Layout::default(), threads.clone(), &stop_limit, shared.hub.clone()),
             threads,
             counts,
             stop_limit,
@@ -2104,8 +2113,8 @@ impl DevSession {
             tracing::warn!(error = %error, "the web engine did not close cleanly");
         }
         self.close_native().await;
-        // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
-        *self.shared.hub.write().await = None;
+        // No upgrade reaches the old hub after this, and an upgrade that waits for a restart gets 503.
+        self.shared.hub.set(HubState::Down);
         self.shared.set_pool(None);
         self.shared.set_files(None);
         self.shared.set_rust(RustRoutes::default());
@@ -2639,6 +2648,14 @@ impl DevSession {
     /// Steps 4 to 7: stop the running backend, start one with `new`. `true` when it started with another schema
     /// version.
     async fn restart(&mut self, new: Arc<BackendInputs>) -> bool {
+        let changed = self.restart_steps(new).await;
+        // An upgrade that waits for a restart whose new backend did not start gets 503 now, not at its bound.
+        self.shared.hub.settle();
+        changed
+    }
+
+    /// [`Self::restart`] up to the end of the restart.
+    async fn restart_steps(&mut self, new: Arc<BackendInputs>) -> bool {
         // A seed run of the control op uses the pool and the database of this backend: the restart waits for its end, and
         // goes on with the lock held, so that the next run is the one of the new backend (plan 4d, ruling 43).
         let gate = self.control.as_ref().and_then(Control::seed_gate);
@@ -2647,9 +2664,11 @@ impl DevSession {
             None => None,
         };
         if let Some(running) = self.backend.take() {
-            // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
-            // end of the statement, so the stop does not wait with the lock held.
-            *self.shared.hub.write().await = None;
+            // No new upgrade reaches the old hub from now on (review of Task 20). A new upgrade waits for the hub of the
+            // new backend, at most for the limit of a stop, and gets 503 after that bound or when no new backend starts:
+            // a page that reconnects in the gap of a restart gets a socket, not a failed handshake (ruling of lane
+            // tempdir-0700, 2026-12-19).
+            self.shared.hub.set(HubState::Restarting);
             self.shared.set_pool(None);
             self.shared.set_files(None);
             self.shared.set_rust(RustRoutes::default());
@@ -2756,7 +2775,7 @@ impl DevSession {
             }
             return Err(message);
         }
-        *self.shared.hub.write().await = Some(backend.hub.clone());
+        self.shared.hub.set(HubState::Running(backend.hub.clone()));
         self.shared.set_pool(Some(backend.pool.clone()));
         self.shared.set_files(Some(backend.files.clone()));
         self.shared.set_rust(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default());
@@ -3229,12 +3248,83 @@ fn blocked_by_another_route(id: &str, lazy_ids: &[String], mut errors: Vec<Diagn
     errors
 }
 
+/// The state of the hub of `/ws`.
+#[derive(Clone)]
+enum HubState {
+    /// The hub of the backend that runs.
+    Running(Arc<Hub>),
+    /// A restart runs: its old backend stopped or stops, and its new one did not start yet.
+    Restarting,
+    /// No backend runs, and none starts (a failed start or the final stop).
+    Down,
+}
+
+/// The slot of the hub of `/ws`, which the backend procedure changes.
+struct HubSlot {
+    state: tokio::sync::watch::Sender<HubState>,
+    /// The bound of the wait of an upgrade during a restart.
+    limit: Limit,
+    /// The number of upgrades that waited for a restart (a test hook).
+    #[cfg(feature = "test-support")]
+    waited: tokio::sync::watch::Sender<u64>,
+}
+
+impl HubSlot {
+    fn new(state: HubState, limit: Limit) -> HubSlot {
+        HubSlot {
+            state: tokio::sync::watch::Sender::new(state),
+            limit,
+            #[cfg(feature = "test-support")]
+            waited: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    fn set(&self, state: HubState) {
+        self.state.send_replace(state);
+    }
+
+    /// The end of a restart: a slot that no new backend filled is `Down`.
+    fn settle(&self) {
+        self.state.send_if_modified(|state| {
+            let restarting = matches!(state, HubState::Restarting);
+            if restarting {
+                *state = HubState::Down;
+            }
+            restarting
+        });
+    }
+
+    /// The hub for an upgrade: the running one; during a restart the one that the restart starts, waited for at most
+    /// for the limit of a stop. `None`: no backend runs, the restart started none, or the bound ended the wait.
+    async fn hub(&self) -> Option<Arc<Hub>> {
+        let mut state = self.state.subscribe();
+        let current = state.borrow_and_update().clone();
+        match current {
+            HubState::Running(hub) => return Some(hub),
+            HubState::Down => return None,
+            HubState::Restarting => {}
+        }
+        let bound = self.limit.start();
+        #[cfg(feature = "test-support")]
+        self.waited.send_modify(|waited| *waited += 1);
+        let settled = async move {
+            // The sender lives as long as the slot, which this request holds.
+            let settled = state.wait_for(|state| !matches!(state, HubState::Restarting)).await.ok()?.clone();
+            match settled {
+                HubState::Running(hub) => Some(hub),
+                HubState::Restarting | HubState::Down => None,
+            }
+        };
+        tokio::select! {
+            hub = settled => hub,
+            () = bound => None,
+        }
+    }
+}
+
 /// `/ws`: the sync socket of the backend that runs; 503 while none runs.
-async fn sync_socket(hub: &tokio::sync::RwLock<Option<Arc<Hub>>>, request: Request) -> Response {
-    // The guard of the read lock is dropped before the upgrade: the backend procedure takes the write lock to change
-    // the hub.
-    let current = hub.read().await.clone();
-    match current {
+async fn sync_socket(hub: &HubSlot, request: Request) -> Response {
+    match hub.hub().await {
         Some(hub) => upgrade_on(hub, request).await,
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }

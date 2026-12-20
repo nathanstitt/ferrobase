@@ -542,11 +542,14 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
     let held = h.hooks.hold_write();
     // A new migration file: the procedure goes to the stop (step 3, a read on the writer, is for no new file).
     h.send_one(h.write("packages/notes/migrations/0006_x.sql", "SELECT 1;\n"));
-    // The stop closed the sync socket and waits for the held write. No lock of the hub slot is held while it waits:
-    // an upgrade gets 503 at once.
+    // The stop closed the sync socket and waits for the held write. An upgrade waits for the new backend (the gap of a
+    // restart), at most to the limit of the stop: when the test fires the limit, it gets 503.
     assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
-    assert_eq!(ws_refusal(&h).await, Some(503));
+    let upgrade = tokio::spawn(Client::try_connect_raw(h.port, None));
+    tokio::time::timeout(HANG_GUARD, h.hooks.until_upgrade_waits()).await.expect("the upgrade did not reach the gap");
     h.hooks.fire_stop_limit();
+    let answer = tokio::time::timeout(HANG_GUARD, upgrade).await.expect("hang guard: the upgrade of /ws got no answer").unwrap();
+    assert_eq!(answer.err(), Some(503));
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Failed);
     let message = message.unwrap();
@@ -677,6 +680,47 @@ async fn a_signal_during_a_restart_waits_for_the_start_with_the_lock_held() {
         ferrobase_data::connection::open_with_flags(h.data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let applied: i64 = db.query_row("SELECT count(*) FROM _migrations WHERE name LIKE '0006_probe%'", [], |row| row.get(0)).unwrap();
     assert_eq!(applied, 1, "the migration of the cancelled start is committed");
+}
+
+/// An upgrade of `/ws` in the gap of a restart (the old backend stopped, the new one is held before its start) waits
+/// for the new backend and gets a working socket, not 503: a page that reconnects in the gap writes no console error.
+#[tokio::test]
+async fn an_upgrade_in_the_gap_of_a_restart_gets_the_socket_of_the_new_backend() {
+    let mut h = start().await;
+    let token = token(&h, "alice").await;
+    let (entered, release) = h.hooks.hold_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
+    let upgrade = tokio::spawn(Client::try_connect_raw(h.port, None));
+    tokio::time::timeout(HANG_GUARD, h.hooks.until_upgrade_waits()).await.expect("the upgrade did not reach the gap");
+    drop(release);
+    let answer = tokio::time::timeout(HANG_GUARD, upgrade).await.expect("hang guard: the upgrade of /ws got no answer").unwrap();
+    let mut client = match answer {
+        Ok(client) => client,
+        Err(status) => panic!("the upgrade in the gap was refused with {status}"),
+    };
+    client.send(json!({"t": "hello", "protocol": ferrobase_sync::protocol::PROTOCOL_VERSION, "token": token})).await;
+    let ready = client.next().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+}
+
+/// The twin: an upgrade in the gap of a restart whose new backend does not come gets 503 at the bound (the limit of a
+/// stop, which the test fires).
+#[tokio::test]
+async fn an_upgrade_in_the_gap_of_a_restart_gets_503_at_the_bound() {
+    let mut h = start().await;
+    h.hooks.take_stop_limit();
+    let (entered, release) = h.hooks.hold_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
+    let upgrade = tokio::spawn(Client::try_connect_raw(h.port, None));
+    tokio::time::timeout(HANG_GUARD, h.hooks.until_upgrade_waits()).await.expect("the upgrade did not reach the gap");
+    h.hooks.fire_stop_limit();
+    let answer = tokio::time::timeout(HANG_GUARD, upgrade).await.expect("hang guard: the upgrade of /ws got no answer").unwrap();
+    assert_eq!(answer.err(), Some(503));
+    drop(release);
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
 }
 
 /// The lock of the data directory of `data`, and whether another holder has it.

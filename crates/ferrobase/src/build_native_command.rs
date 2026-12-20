@@ -70,7 +70,7 @@ pub async fn run(args: &BuildNativeArgs) -> Outcome {
     if let Some(path) = &args.hermesc {
         return run_with(args, Some(HermesCompiler { path: path.clone() }), interrupt).await;
     }
-    let dir = match tempfile::tempdir() {
+    let dir = match hermesc_dir() {
         Ok(dir) => dir,
         Err(error) => return install_failure(args.json, &anyhow::Error::from(error)),
     };
@@ -78,6 +78,12 @@ pub async fn run(args: &BuildNativeArgs) -> Outcome {
         Ok(compiler) => run_with(args, compiler, interrupt).await,
         Err(error) => install_failure(args.json, &error),
     }
+}
+
+/// The temporary directory that the embedded compiler is installed into for one build (mode 0700: the build runs the
+/// file, so no other user may replace it).
+fn hermesc_dir() -> std::io::Result<tempfile::TempDir> {
+    crate::private_temp::private_tempdir("ferrobase-hermesc-")
 }
 
 fn install_failure(json: bool, error: &anyhow::Error) -> Outcome {
@@ -182,6 +188,12 @@ mod tests {
             react_compiler: true,
             cache: None,
         }
+    }
+
+    #[test]
+    fn the_directory_of_the_installed_compiler_is_private() {
+        let dir = hermesc_dir().unwrap();
+        assert_eq!(crate::private_temp::mode_of(dir.path()), 0o700);
     }
 
     #[tokio::test]
