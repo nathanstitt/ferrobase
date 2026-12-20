@@ -76,7 +76,7 @@ pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{
-    Pool, PoolCounts, PoolError, PoolKey, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions,
+    Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions,
 };
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
@@ -89,10 +89,7 @@ pub use route_call::{
     RouteResponseBody, RouteScopes, answer_of,
 };
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
-pub use runtime::{
-    LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,
-    kept_runtimes, kept_runtimes_full,
-};
+pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};
 #[cfg(feature = "test-support")]
 pub use shared::SharedTestCounts;
 pub use shared::{CallError, Class, Place, TopCall, TopTarget};

@@ -913,6 +913,9 @@ pub struct DevSession {
     lock: Arc<std::fs::File>,
     /// The starts and the stops of a backend that a stop cancelled (review 27, rulings after Task 29).
     threads: BackendThreads,
+    /// The engine counts of the session: the pool and the seed pools of each backend start get them (ruling 6 of plan
+    /// 9-0), as the pools of one start of `serve` share one value.
+    counts: Arc<ferrobase_js::EngineCounts>,
     /// The limit of each stop of a backend.
     stop_limit: Limit,
     /// The database of the backend that runs, for a last close at a second signal.
@@ -1196,8 +1199,10 @@ fn seed_setup(
     inputs: &Arc<BackendInputs>,
     layers: &ferrobase_config::Layers,
     server_code: &crate::ServerCodeSettings,
+    counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> anyhow::Result<crate::server_ops::SeedSetup> {
-    Ok(crate::server_ops::SeedSetup::new(inputs.clone(), layers.clone(), crate::serve_settings::dev_registry()?, server_code.clone()))
+    let registry = crate::serve_settings::dev_registry()?;
+    Ok(crate::server_ops::SeedSetup::new(inputs.clone(), layers.clone(), registry, server_code.clone(), counts.clone()))
 }
 
 /// A random session id: 16 bytes as hex.
@@ -1217,10 +1222,11 @@ fn spawn_start(
     settings: &Settings,
     threads: &BackendThreads,
     lock: &Arc<std::fs::File>,
+    counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]
     let hook = threads.next_start();
-    let (data, auth, settings) = (data.to_path_buf(), auth.clone(), settings.clone());
+    let (data, auth, settings, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), counts.clone());
     let starting = threads.starting.clone();
     let started = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
@@ -1228,7 +1234,7 @@ fn spawn_start(
             Ok(()) => None,
             Err(hook) => hook.run()?,
         };
-        start_backend_with(&inputs, &data, &auth, &settings, |database| {
+        start_backend_with(&inputs, &data, &auth, &settings, &counts, |database| {
             let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
             starting.retain(|known| known.strong_count() > 0);
             starting.push(Arc::downgrade(database));
@@ -1427,11 +1433,13 @@ impl DevSession {
         // Task 29): the thread keeps the lock.
         // `--seed`: an empty database gets the snapshot now; a database with data gets an in-place run after the packages
         // start (plan 4d, ruling 21).
+        let counts = ferrobase_js::EngineCounts::new();
         let in_place_env = match &seed_on {
-            Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code).await?,
+            Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts).await?,
             None => None,
         };
-        let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
+        let mut backend =
+            spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock, &counts).await.map_err(StartFailure::into_error)?;
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
         // logger.
         if let Ok(Some(line)) = backend.auth.setup_token_line() {
@@ -1453,13 +1461,14 @@ impl DevSession {
                 start_ms: on.start_ms,
                 limit: on.limit,
                 server_code: settings.server_code.clone(),
+                counts: counts.clone(),
             };
             if let Err(error) = crate::seed_run::run_seeds(run).await {
                 let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
                 return Err(error);
             }
         }
-        let setup = seed_setup(&inputs, &package_layers, &settings.server_code)?;
+        let setup = seed_setup(&inputs, &package_layers, &settings.server_code, &counts)?;
         let control = match start_backend_control(&backend, &data, setup).await {
             Ok(control) => control,
             Err(error) => {
@@ -1543,6 +1552,7 @@ impl DevSession {
             #[cfg(feature = "test-support")]
             hooks: BackendHooks::new(Layout::default(), threads.clone(), &stop_limit),
             threads,
+            counts,
             stop_limit,
             running_database: RunningDatabase::default(),
             events,
@@ -1781,6 +1791,7 @@ impl DevSession {
             clock: Arc::new(ferrobase_data::SystemClock),
             apns_topic: None,
             plain_http: shared.plain_http.clone(),
+            next_request: std::sync::atomic::AtomicU64::new(1),
         }));
         // The help values: signed-in users only, with the rule of plain HTTP of the other core routes.
         let help_routes = crate::help_values::router(Arc::new(crate::help_values::HelpRoutes {
@@ -2724,7 +2735,7 @@ impl DevSession {
     /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
-        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.threads, &self.lock)
+        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.threads, &self.lock, &self.counts)
     }
 
     /// Puts `backend` (started with `inputs`) into the slot of the router, with its `/api/` routes and its control socket
@@ -2751,7 +2762,7 @@ impl DevSession {
         self.trim = Some(begin_trim(&self.threads, &backend.files));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         self.shared.callers.set(Some(&backend.auth));
-        let control = match seed_setup(&inputs, &self.package_layers, &self.settings.server_code) {
+        let control = match seed_setup(&inputs, &self.package_layers, &self.settings.server_code, &self.counts) {
             Ok(setup) => start_backend_control(&backend, &self.data, setup).await,
             Err(error) => Err(error),
         };

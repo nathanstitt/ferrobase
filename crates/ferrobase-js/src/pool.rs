@@ -25,13 +25,14 @@ use crate::package_config::{PackageConfig, PackageSecrets};
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
+use crate::runtime::PoolShares;
 use crate::seed::{SeedRunInfo, SeedServices};
 #[cfg(feature = "test-support")]
 use crate::shared::SharedTestCounts;
 use crate::shared::{self, CallError, ThreadStart, Threads, TopCall};
 use crate::tokens::TokenKey;
 use crate::watchdog;
-use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
+use crate::{Bundle, EngineCounts, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place, RouteLookup};
 
 /// One MiB.
@@ -104,6 +105,10 @@ pub struct PoolSettings {
     /// (the timers of an `after` run or a job of the seed pool end at their time and not at once). `None` by default:
     /// the calls use the clock of the database, which is the seed clock in a fresh run.
     pub seed_timers: Option<SeedTimers>,
+    /// The counts of the start of the server that the pool belongs to (ruling 6 of plan 9-0): the threads that the host
+    /// abandoned and the runtimes that it kept aside. Each pool of one start gets the same value. A new value by
+    /// default.
+    pub counts: Arc<EngineCounts>,
 }
 
 /// The inner clock of [`PoolSettings::seed_timers`].
@@ -146,6 +151,7 @@ impl Default for PoolSettings {
             serial: false,
             seed_turn_limit: None,
             seed_timers: None,
+            counts: EngineCounts::new(),
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -395,6 +401,8 @@ pub(crate) struct Shared {
     pub(crate) package_config: Arc<PackageConfig>,
     /// The seed source of the pool: each runtime that restarts gets it.
     pub(crate) seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
+    /// The counts of the start of the server: each runtime that restarts gets them.
+    pub(crate) counts: Arc<EngineCounts>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
@@ -492,7 +500,7 @@ impl Shared {
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
-                (self.package_config.clone(), self.seed.clone()),
+                self.shares(),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -500,6 +508,11 @@ impl Shared {
         }
         thread.on_turn(self.watch.clone());
         Ok(thread)
+    }
+
+    /// What each thread of the pool gets at its start: a restarted thread gets the same as the first one.
+    pub(crate) fn shares(&self) -> PoolShares {
+        PoolShares { package_config: self.package_config.clone(), seed: self.seed.clone(), counts: self.counts.clone() }
     }
 }
 
@@ -547,10 +560,14 @@ fn load(
             .iter()
             .map(|(runtime, kind)| {
                 let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
-                let (config, seed) = (settings.package_config.clone(), settings.seed.clone());
+                let shares = PoolShares {
+                    package_config: settings.package_config.clone(),
+                    seed: settings.seed.clone(),
+                    counts: settings.counts.clone(),
+                };
                 scope.spawn(move || {
                     tracing::dispatcher::with_default(dispatch, || {
-                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, (config, seed))
+                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, shares)
                     })
                 })
             })
@@ -607,13 +624,41 @@ fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> O
 /// The build id of the bundle of a stored step module (`Pool::run_stored_step`).
 const STORED_STEP_BUILD: &str = "stored-step";
 
+/// The id of a pool ([`Pool::set_id`]): the random id of the start of the server that made the pool, and the index of the
+/// pool in that start (`serve` gives the number of the generation that the pool serves). Two starts in one process have
+/// two random start ids, so their pools do not share an id (plan 9-0, Task 4); the pools of one start keep their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolId {
+    /// The random id of the start.
+    pub start: u64,
+    /// The index of the pool in its start.
+    pub index: u64,
+}
+
+impl std::fmt::Display for PoolId {
+    /// The two parts: the start id as 16 hex digits, a dash, and the index (`00c0ffee00c0ffee-2`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}-{}", self.start, self.index)
+    }
+}
+
 /// The key of a pool ([`Pool::key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolKey {
     /// The id that its owner gave it.
-    Id(u64),
+    Id(PoolId),
     /// The address of a pool with no id.
     Address(usize),
+}
+
+impl std::fmt::Display for PoolKey {
+    /// The id of the pool ([`PoolId`]'s form), or `address:` and the address in hex.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PoolKey::Id(id) => id.fmt(f),
+            PoolKey::Address(address) => write!(f, "address:{address:x}"),
+        }
+    }
 }
 
 /// The server code of an app: its registration table and its runtimes.
@@ -649,9 +694,10 @@ pub struct Pool {
     /// The limits of registries that a test set (`set_registry_limit_for_tests`).
     #[cfg(feature = "test-support")]
     registry_limits: Mutex<std::collections::BTreeMap<String, Duration>>,
-    /// The id that its owner gave the pool (`Pool::set_id`): `serve` gives the number of the live generation that made
-    /// it, so two pools of one process never share one (M6 of the review of Task 12 of plan 4c).
-    id: OnceLock<u64>,
+    /// The id that its owner gave the pool (`Pool::set_id`): `serve` gives the random id of its start and the number of
+    /// the live generation that the pool serves, so two pools of one process do not share one (M6 of the review of Task
+    /// 12 of plan 4c; plan 9-0, Task 4).
+    id: OnceLock<PoolId>,
 }
 
 impl Pool {
@@ -707,6 +753,7 @@ impl Pool {
             runtime: settings.runtime,
             package_config: settings.package_config.clone(),
             seed: settings.seed.clone(),
+            counts: settings.counts.clone(),
             seed_turn_limit: settings.seed_turn_limit,
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
@@ -1767,7 +1814,7 @@ impl Pool {
 
     /// Gives the pool the id `id` (the first call wins; a later one changes nothing). The job runner and the scheduler key
     /// the pool by it ([`Pool::key`]).
-    pub fn set_id(&self, id: u64) {
+    pub fn set_id(&self, id: PoolId) {
         let _ = self.id.set(id);
     }
 

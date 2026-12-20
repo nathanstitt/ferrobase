@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,8 @@ pub const LOG_BUDGET_BYTES: usize = 1024 * 1024;
 /// limit, and for the end of the thread after a stop. A thread that does not answer in this time is abandoned.
 pub const THREAD_GRACE: Duration = Duration::from_secs(2);
 
-/// The most runtimes that one process keeps aside at their drop (spec 7.4).
+/// The most runtimes that one start of the server keeps aside at their drop (spec 7.4): the bound of one
+/// [`EngineCounts`].
 pub const MAX_KEPT_RUNTIMES: usize = 8;
 
 /// The stack that QuickJS lets JS use: 1 MiB. A deeper recursion throws `RangeError`.
@@ -55,71 +56,103 @@ pub(crate) const JS_STACK_BYTES: usize = 1024 * 1024;
 /// native functions above the limit of JS fit.
 const THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// The runtime threads that the host abandoned in this process (see [`abandoned_threads`]).
-static ABANDONED: AtomicUsize = AtomicUsize::new(0);
-
-/// The runtimes that this process kept aside (see [`kept_runtimes`]).
-static KEPT: AtomicUsize = AtomicUsize::new(0);
-
-/// True when the event `kept_runtimes_full` was logged.
-static FULL_LOGGED: AtomicBool = AtomicBool::new(false);
-
-/// Wakes the futures of [`kept_runtimes_full`].
-fn full_wakers() -> &'static tokio::sync::Notify {
-    static FULL: OnceLock<tokio::sync::Notify> = OnceLock::new();
-    FULL.get_or_init(tokio::sync::Notify::new)
+/// The counts of the runtime threads of one start of the server: the threads that the host abandoned and the runtimes
+/// that it kept aside. Each pool of the start shares one value (ruling 6 of plan 9-0), so a defect of the engine in one
+/// start does not stop another start in the same process.
+#[derive(Debug)]
+pub struct EngineCounts {
+    /// The runtime threads that the host abandoned (see [`EngineCounts::abandoned`]).
+    abandoned: AtomicUsize,
+    /// The runtimes kept aside (see [`EngineCounts::kept`]).
+    kept: AtomicUsize,
+    /// True when the event `kept_runtimes_full` was logged.
+    full_logged: AtomicBool,
+    /// Wakes the futures of [`EngineCounts::full`].
+    full: tokio::sync::Notify,
 }
 
-/// The number of runtime threads that this process ever abandoned: a load or a stop that did not answer in its limit
-/// plus [`THREAD_GRACE`]. The count never goes down: a thread in a bounded native call that ends later by itself (and
-/// frees its runtimes) stays counted, and a thread in an endless native loop keeps one core busy until the process
-/// ends (see [`RuntimeThread`]). It does not say how many abandoned threads still run.
-#[must_use]
-pub fn abandoned_threads() -> usize {
-    ABANDONED.load(Ordering::SeqCst)
-}
+impl EngineCounts {
+    /// A new value with all counts at zero.
+    #[must_use]
+    pub fn new() -> Arc<EngineCounts> {
+        Arc::new(EngineCounts {
+            abandoned: AtomicUsize::new(0),
+            kept: AtomicUsize::new(0),
+            full_logged: AtomicBool::new(false),
+            full: tokio::sync::Notify::new(),
+        })
+    }
 
-/// The runtimes that this process kept aside at their drop: a runtime with a JS value left is never dropped.
-#[must_use]
-pub fn kept_runtimes() -> usize {
-    KEPT.load(Ordering::SeqCst)
-}
+    /// The runtime threads that the host abandoned: a load or a stop that did not answer in its limit plus
+    /// [`THREAD_GRACE`]. It never goes down: a thread in a bounded native call that ends later by itself (and frees its
+    /// runtimes) stays counted, and a thread in an endless native loop keeps one core busy until the process ends (see
+    /// [`RuntimeThread`]). It does not say how many abandoned threads still run.
+    #[must_use]
+    pub fn abandoned(&self) -> usize {
+        self.abandoned.load(Ordering::SeqCst)
+    }
 
-/// Resolves when a runtime was kept beyond `MAX_KEPT_RUNTIMES`; at once when that is so already. `serve` then makes
-/// an orderly stop with a failure status (Task 14).
-pub async fn kept_runtimes_full() {
-    loop {
-        let notified = full_wakers().notified();
-        let mut notified = std::pin::pin!(notified);
-        notified.as_mut().enable();
-        if kept_runtimes() > MAX_KEPT_RUNTIMES {
-            return;
+    /// The runtimes kept aside at their drop: a runtime with a JS value left is never dropped.
+    #[must_use]
+    pub fn kept(&self) -> usize {
+        self.kept.load(Ordering::SeqCst)
+    }
+
+    /// Resolves when more than `MAX_KEPT_RUNTIMES` runtimes were kept; at once when that is so already. `serve` then
+    /// makes an orderly stop with a failure status.
+    pub async fn full(self: Arc<Self>) {
+        loop {
+            let notified = self.full.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.kept() > MAX_KEPT_RUNTIMES {
+                return;
+            }
+            notified.await;
         }
-        notified.await;
+    }
+
+    /// Counts one runtime kept aside, as the engine counts one (feature `test-support`): a test of `serve` takes the
+    /// counts past the bound with no defect of the engine.
+    #[cfg(feature = "test-support")]
+    pub fn note_kept_for_tests(&self) {
+        self.note_kept("test", 0, 0);
+    }
+
+    /// Counts a runtime kept aside, logs it, and wakes [`EngineCounts::full`] past the bound. `of_thread` is the count of
+    /// the thread that kept it.
+    fn note_kept(&self, kind: &'static str, obj_count: i64, of_thread: usize) {
+        let kept = self.kept.fetch_add(1, Ordering::SeqCst) + 1;
+        tracing::error!(
+            kind,
+            obj_count,
+            kept,
+            of_thread,
+            "runtime_kept: a runtime had a JS value left at its drop; it is kept aside and never dropped (a defect of the engine)"
+        );
+        if kept > MAX_KEPT_RUNTIMES {
+            if !self.full_logged.swap(true, Ordering::SeqCst) {
+                tracing::error!(
+                    kept,
+                    bound = MAX_KEPT_RUNTIMES,
+                    "kept_runtimes_full: the server kept more runtimes aside than its bound; the server must stop"
+                );
+            }
+            self.full.notify_waiters();
+        }
+    }
+
+    /// Counts a thread that the host abandoned, and gives the new count.
+    fn note_abandoned(&self) -> usize {
+        self.abandoned.fetch_add(1, Ordering::SeqCst) + 1
     }
 }
 
-/// Counts a runtime that `control`'s thread kept aside, logs it, and wakes [`kept_runtimes_full`] past the bound.
+/// Counts a runtime that `control`'s thread kept aside in the counts of its start, logs it, and wakes
+/// [`EngineCounts::full`] past the bound.
 pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64) {
-    let kept = KEPT.fetch_add(1, Ordering::SeqCst) + 1;
     let of_thread = control.kept.fetch_add(1, Ordering::SeqCst) + 1;
-    tracing::error!(
-        kind,
-        obj_count,
-        kept,
-        of_thread,
-        "runtime_kept: a runtime had a JS value left at its drop; it is kept aside and never dropped (a defect of the engine)"
-    );
-    if kept > MAX_KEPT_RUNTIMES {
-        if !FULL_LOGGED.swap(true, Ordering::SeqCst) {
-            tracing::error!(
-                kept,
-                bound = MAX_KEPT_RUNTIMES,
-                "kept_runtimes_full: the process kept more runtimes aside than its bound; the server must stop"
-            );
-        }
-        full_wakers().notify_waiters();
-    }
+    control.counts.note_kept(kind, obj_count, of_thread);
 }
 
 /// The limits of one runtime (spec section 13).
@@ -158,6 +191,17 @@ pub(crate) enum Message {
     CallMemory { call: u64, reply: std::sync::mpsc::Sender<Option<i64>> },
 }
 
+/// What each runtime thread of one pool gets from the pool at its start.
+#[derive(Clone)]
+pub(crate) struct PoolShares {
+    /// The settings of the packages, for `config.get`.
+    pub(crate) package_config: Arc<PackageConfig>,
+    /// The seed source of the pool, for the natives of `Date`, `newId`, `Math.random` and `crypto`.
+    pub(crate) seed: Option<Arc<SeedSource>>,
+    /// The engine counts of the start of the server that the pool belongs to.
+    pub(crate) counts: Arc<EngineCounts>,
+}
+
 /// What a runtime thread does at its start.
 #[derive(Clone)]
 pub(crate) struct Start {
@@ -172,6 +216,8 @@ pub(crate) struct Start {
     pub(crate) package_config: Arc<PackageConfig>,
     /// The seed source of the pool, for the natives of `Date`, `newId`, `Math.random` and `crypto`.
     pub(crate) seed: Option<Arc<SeedSource>>,
+    /// The counts of the start of the server that the thread belongs to.
+    pub(crate) counts: Arc<EngineCounts>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -182,6 +228,8 @@ pub(crate) struct Control {
     pub(crate) recreations: AtomicU64,
     /// The runtimes that the thread kept aside.
     pub(crate) kept: AtomicUsize,
+    /// The counts of the start of the server: a kept runtime and an abandoned thread count there too.
+    counts: Arc<EngineCounts>,
     /// The loads of the bundle on the thread.
     pub(crate) loads: AtomicU64,
     /// The memory limit of one call: the bytes that Rust may hold for a call, the answers that wait in the mailbox (the
@@ -275,11 +323,12 @@ impl ControlState {
 }
 
 impl Control {
-    fn new(answer_limit: usize) -> Control {
+    fn new(answer_limit: usize, counts: Arc<EngineCounts>) -> Control {
         Control {
             stop: AtomicBool::new(false),
             recreations: AtomicU64::new(0),
             kept: AtomicUsize::new(0),
+            counts,
             loads: AtomicU64::new(0),
             answer_limit,
             pending: tokio::sync::watch::Sender::new(0),
@@ -493,7 +542,7 @@ impl Control {
 /// the pool) sees them at its load. A test uses a name of its own.
 #[cfg(feature = "test-support")]
 fn process_flags() -> &'static Mutex<HashSet<String>> {
-    static FLAGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    static FLAGS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
     FLAGS.get_or_init(Mutex::default)
 }
 
@@ -535,7 +584,7 @@ thread_local! {
 /// native loops (`tests/native_loops.rs` lists the known ones: `join`, `sort`, a spread and others on a sparse array or
 /// an array-like with a length of 2^32 or more). When a load does not answer in its limit plus [`THREAD_GRACE`], or
 /// the thread does not end in [`THREAD_GRACE`] after a stop, the host abandons the thread: it does not join it, it logs
-/// the `error` event `runtime_thread_abandoned`, and [`abandoned_threads`] counts it. The load ends with
+/// the `error` event `runtime_thread_abandoned`, and [`EngineCounts::abandoned`] counts it. The load ends with
 /// `LoadError::Timeout`; the events channel of each call of the thread disconnects.
 ///
 /// - A bounded native call that runs longer than the limit plus the grace is abandoned though it would end. Such a
@@ -603,20 +652,40 @@ impl RuntimeThread {
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, (Arc::default(), None))
+        RuntimeThread::start_counted(bundle, settings, kind, timer, EngineCounts::new())
     }
 
-    /// As `start_kind`, with the source map that the pool read one time for its generation.
+    /// As `start_kind`, with the counts of the start that the thread belongs to: a runtime that it keeps aside and an
+    /// abandon of the thread count in `counts`. `start`, `start_with_timer` and `start_kind` give a new value each.
+    ///
+    /// # Errors
+    ///
+    /// As for `start_kind`.
+    pub fn start_counted(
+        bundle: &Bundle,
+        settings: &RuntimeSettings,
+        kind: RuntimeKind,
+        timer: Arc<dyn HookTimer>,
+        counts: Arc<EngineCounts>,
+    ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
+        let shares = PoolShares { package_config: Arc::default(), seed: None, counts };
+        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, shares)
+    }
+
+    /// As `start_counted`, with the source map that the pool read one time for its generation, and what the threads of
+    /// the pool share.
     pub(crate) fn start_mapped(
         bundle: &Bundle,
         settings: &RuntimeSettings,
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
-        (package_config, seed): (Arc<PackageConfig>, Option<Arc<SeedSource>>),
+        shares: PoolShares,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { bundle: Arc::new(bundle.clone()), settings: *settings, kind, timer, stacks, package_config, seed })
+        let PoolShares { package_config, seed, counts } = shares;
+        let bundle = Arc::new(bundle.clone());
+        RuntimeThread::spawn(Start { bundle, settings: *settings, kind, timer, stacks, package_config, seed, counts })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -630,7 +699,7 @@ impl RuntimeThread {
             RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
             RuntimeKind::Write => settings.memory_bytes,
         };
-        let control = Arc::new(Control::new(answer_limit));
+        let control = Arc::new(Control::new(answer_limit, start.counts.clone()));
         let thread_control = control.clone();
         // The events of server code go to the subscriber of the thread that starts the runtime.
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -812,7 +881,7 @@ impl RuntimeThread {
     fn abandon(&mut self, during: &'static str) {
         // The count and the event come before the disconnect: a caller that sees its call end by the disconnect then
         // also sees both. After the disconnect, this thread can be preempted before it logs, while the caller goes on.
-        let abandoned = ABANDONED.fetch_add(1, Ordering::SeqCst) + 1;
+        let abandoned = self.control.counts.note_abandoned();
         tracing::error!(
             during,
             abandoned,

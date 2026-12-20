@@ -11,8 +11,8 @@ use ferrobase_data::{
     Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
 };
 use ferrobase_js::{
-    Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, Pool, PoolCounts, PoolSettings, RuntimeKind, RuntimeSettings,
-    RuntimeThread, SharedTestCounts, TopCall, TopTarget,
+    Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, EngineCounts, Pool, PoolCounts, PoolSettings, RuntimeKind,
+    RuntimeSettings, RuntimeThread, SharedTestCounts, TopCall, TopTarget,
 };
 
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
@@ -68,6 +68,14 @@ pub fn shared() -> RuntimeKind {
 /// Starts a runtime thread of `kind` for `code`, with the limits of a runtime and `timer`.
 pub fn start(code: &str, kind: RuntimeKind, timer: Arc<dyn HookTimer>) -> RuntimeThread {
     match RuntimeThread::start_kind(&bundle(code), &RuntimeSettings::default(), kind, timer) {
+        Ok((thread, _)) => thread,
+        Err(error) => panic!("the runtime thread did not start: {error}"),
+    }
+}
+
+/// As `start`, with the counts `counts` of the thread.
+pub fn start_counted(code: &str, kind: RuntimeKind, timer: Arc<dyn HookTimer>, counts: Arc<EngineCounts>) -> RuntimeThread {
+    match RuntimeThread::start_counted(&bundle(code), &RuntimeSettings::default(), kind, timer, counts) {
         Ok((thread, _)) => thread,
         Err(error) => panic!("the runtime thread did not start: {error}"),
     }

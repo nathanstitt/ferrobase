@@ -612,8 +612,9 @@ async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<fe
     let mut read = BTreeSet::new();
     let bundle = crate::backend::build_server(&app, &mut read).await?;
     let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
-    // The catalogue only: a data step loads against it; the settings of the packages are not needed.
-    let settings = app.pool_settings(settings, Default::default())?;
+    // The catalogue only: a data step loads against it; the settings of the packages are not needed. `migrate down` runs
+    // with no server, so its pool has counts of its own.
+    let settings = app.pool_settings(settings, Default::default(), &ferrobase_js::EngineCounts::new())?;
     crate::backend::start_pool(bundle, app.schema.clone(), settings, std::sync::Arc::new(ferrobase_data::SystemTimer)).await
 }
 

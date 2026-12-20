@@ -198,6 +198,9 @@ impl HoldPlan {
 /// The settings of a data directory as `serve` resolves them (with no database open, or the values of the start).
 pub(crate) struct DirSettings {
     pub(crate) server_code: crate::ServerCodeSettings,
+    /// The engine counts that the pool of the operation gets: those of the start of `serve`, or a new value for an
+    /// operation with no server (ruling 6 of plan 9-0).
+    pub(crate) counts: Arc<ferrobase_js::EngineCounts>,
     pub(crate) files: FileSettings,
     /// The timer of the limits of the pool and of the writer.
     pub(crate) timer: Arc<dyn ferrobase_data::HookTimer>,
@@ -234,7 +237,19 @@ fn dir_settings_with(app_dir: &Path, data: &Path, mut flags: Vec<(String, String
     };
     let (auth, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     let timer = crate::hook_timer(&settings);
-    Ok(DirSettings { server_code: settings.server_code, files: settings.files, timer, layers, registry, auth, env_values, stop: None })
+    // An operation with no server is a start of its own: its pool gets counts of its own.
+    let counts = ferrobase_js::EngineCounts::new();
+    Ok(DirSettings {
+        server_code: settings.server_code,
+        counts,
+        files: settings.files,
+        timer,
+        layers,
+        registry,
+        auth,
+        env_values,
+        stop: None,
+    })
 }
 
 /// The Rust packages of the binary. With the feature `test-support`, `FERROBASE_TEST_WITHOUT_RUST_PACKAGE` (read at each
@@ -813,7 +828,8 @@ async fn plan_inner(
         }
 
         // The memory of a loaded idle pool of the new set (ruling 23), once for each operation.
-        let pool_settings = new_app.pool_settings(dir.server_code.pool(), package_settings.config.clone()).map_err(internal)?;
+        let pool_settings =
+            new_app.pool_settings(dir.server_code.pool(), package_settings.config.clone(), &dir.counts).map_err(internal)?;
         let need = crate::memory::pool_need_bytes(&pool_settings);
         let free = free_memory();
         plan.memory = Some(json!({ "need": need, "free": free }));
@@ -1155,7 +1171,7 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
     }
     let app = &planned.new_app;
     let pool = async {
-        let settings = app.pool_settings(dir.server_code.pool(), planned.package_config.clone())?;
+        let settings = app.pool_settings(dir.server_code.pool(), planned.package_config.clone(), &dir.counts)?;
         backend::start_pool(bundle, app.schema.clone(), settings, dir.timer.clone()).await
     };
     let pool = match pool.await {

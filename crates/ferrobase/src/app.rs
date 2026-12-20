@@ -896,14 +896,21 @@ impl App {
             .map(|package| Grants::effective(stored, &asked_of(&package.manifest)))
     }
 
-    /// `base` with the catalogue and the package settings of this app (ruling 20).
+    /// `base` with the catalogue and the package settings of this app (ruling 20), and the engine counts `counts` of the
+    /// start that the pool belongs to (ruling 6 of plan 9-0): each pool of one start gets the same value.
     ///
     /// # Errors
     /// The catalogue does not build (see [`App::catalogue`]).
-    pub fn pool_settings(&self, base: PoolSettings, config: Arc<ferrobase_js::PackageConfig>) -> anyhow::Result<PoolSettings> {
+    pub fn pool_settings(
+        &self,
+        base: PoolSettings,
+        config: Arc<ferrobase_js::PackageConfig>,
+        counts: &Arc<ferrobase_js::EngineCounts>,
+    ) -> anyhow::Result<PoolSettings> {
         Ok(PoolSettings {
             registries: self.catalogue().context("the registries of the Rust packages are not valid")?,
             package_config: config,
+            counts: counts.clone(),
             ..base
         })
     }

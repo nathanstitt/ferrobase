@@ -622,6 +622,7 @@ impl Operations {
         let dir = &self.parts.dir;
         DirSettings {
             server_code: dir.server_code.clone(),
+            counts: dir.counts.clone(),
             files: dir.files.clone(),
             timer: dir.timer.clone(),
             layers: dir.layers.clone(),
@@ -782,7 +783,7 @@ impl Operations {
         let settings = crate::package_settings::resolve_package_settings(&app, &dir.layers, &mut dir.registry)
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
         let pool_settings = app
-            .pool_settings(dir.server_code.pool(), settings.config.clone())
+            .pool_settings(dir.server_code.pool(), settings.config.clone(), &dir.counts)
             .map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
         let memory_need = crate::memory::pool_need_bytes(&pool_settings);
         let mut secret_keys: Vec<String> = dir.registry.secret_keys().map(String::from).collect();
@@ -1084,14 +1085,15 @@ impl Operations {
             }
             let app = &planned.new_app;
             let settings = app
-                .pool_settings(dir.server_code.pool(), planned.package_config.clone())
+                .pool_settings(dir.server_code.pool(), planned.package_config.clone(), &dir.counts)
                 .map_err(|error| failed("load_failed", "load", format!("{error:#}")))?;
             let pool = backend::start_pool(loaded.server.clone(), app.schema.clone(), settings, dir.timer.clone())
                 .await
                 .map_err(|error| failed("load_failed", "load", format!("{error:#}")))?;
-            // The id of the pool is the number of the generation that it will serve: no other pool of the process has it
-            // (M6 of the review of Task 12).
-            pool.set_id(context.live.current().number + 1);
+            // The id of the pool is the random id of this start and the number of the generation that it will serve: no
+            // other pool of this start has the number (M6 of the review of Task 12), and a pool of another start in the
+            // process has another start id (plan 9-0, Task 4).
+            pool.set_id(context.live.pool_id(context.live.current().number + 1));
             let services = Services {
                 database: context.database.clone(),
                 auth: context.auth.clone(),

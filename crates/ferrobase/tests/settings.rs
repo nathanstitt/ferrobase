@@ -505,7 +505,10 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         serial,
         seed_turn_limit,
         seed_timers,
+        counts,
     } = pool;
+    // `App::pool_settings` gives the counts of the start; the settings alone give a new value.
+    assert_eq!((counts.abandoned(), counts.kept()), (0, 0));
     assert!(seed.is_none());
     assert!(seed_timers.is_none());
     // The `serve` pool is not a seed run's: it runs many calls at once and gives no seed call a limit of its own.
@@ -865,13 +868,13 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
             prebuilt: None,
             settings,
             auth: ferrobase::AuthServe::product(),
+            engine_counts: ferrobase_js::EngineCounts::new(),
         };
         let ends = ferrobase::Ends {
             stop: async move {
                 let _ = stopped.await;
                 "SIGTERM"
             },
-            kept: std::future::pending::<()>(),
             ready: Box::new(move |line: &serde_json::Value| {
                 let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
                 Ok(())

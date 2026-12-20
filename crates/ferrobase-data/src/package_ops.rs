@@ -198,10 +198,13 @@ pub fn interrupt_ops_on(conn: &Connection, now_ms: i64) -> Result<Vec<String>, W
     Ok(ids)
 }
 
-/// The id of a new operation: a ULID of `now_ms` and 10 random bytes.
+/// The id of a new operation: a ULID of `now_ms` and 10 random bytes. The callers have no database (they work on a
+/// connection of the data directory), so the count for a system with no random bytes starts at 1 for each call: an
+/// operation record has a primary key, so two ids that are equal make the second begin fail and never join two records,
+/// and the rule `operation_running` allows one operation at a time.
 #[must_use]
 pub fn new_op_id(now_ms: i64) -> String {
-    crate::jobs::new_job_id(now_ms, None)
+    crate::jobs::new_job_id(now_ms, None, &std::sync::atomic::AtomicU64::new(1))
 }
 
 /// One operation on a connection (a read-only one included), or `None` for an unknown id.
@@ -261,7 +264,8 @@ impl Database {
     /// `operation_running` when another operation is `planned` or `running`.
     pub fn op_begin(&self, kind: &str, plan: &serde_json::Value, actor: &str) -> Result<String, WriteError> {
         let now_ms = self.now_ms();
-        let (id, kind, plan, actor) = (crate::jobs::new_job_id(now_ms, None), kind.to_string(), plan.clone(), actor.to_string());
+        let (id, kind, plan, actor) =
+            (crate::jobs::new_job_id(now_ms, None, &self.next_job), kind.to_string(), plan.clone(), actor.to_string());
         let (_, id) = self.system_write(Vec::new(), move |tx| op_begin_on(tx, &id, &kind, &plan, &actor, now_ms).map(|()| id))?;
         Ok(id)
     }

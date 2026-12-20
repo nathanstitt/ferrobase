@@ -5,6 +5,8 @@
 //! of one package and holds the time of its next run (`next_at`). A fire is one small write transaction that enqueues
 //! the job and moves `next_at`, so a run is never enqueued twice for one due time. The statements are constants with
 //! bound values.
+use std::sync::atomic::AtomicU64;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::jobs::NewJob;
@@ -54,20 +56,28 @@ pub(crate) enum CronAnswer {
     Fired(bool),
 }
 
-pub(crate) fn apply_on(conn: &Connection, op: &CronOp, now_ms: i64, seed: Option<&SeedSource>) -> Result<CronAnswer, DbError> {
+pub(crate) fn apply_on(
+    conn: &Connection,
+    op: &CronOp,
+    now_ms: i64,
+    seed: Option<&SeedSource>,
+    next_job: &AtomicU64,
+) -> Result<CronAnswer, DbError> {
     match op {
         CronOp::Sync { package, schedules } => sync_on(conn, package, schedules, now_ms).map(CronAnswer::Rows),
         CronOp::Fire { package, name, due, next, origin } => {
-            fire_on(conn, package, name, *due, *next, origin, Stamp { now_ms, seed }).map(CronAnswer::Fired)
+            fire_on(conn, package, name, *due, *next, origin, Stamp { now_ms, seed, next_job }).map(CronAnswer::Fired)
         }
     }
 }
 
-/// What a fire reads from the writer: the time of its clock and the seed source of a seed run.
+/// What a fire reads from the writer: the time of its clock, the seed source of a seed run and the fallback count of
+/// the job ids of the database.
 #[derive(Clone, Copy)]
 pub(crate) struct Stamp<'a> {
     pub(crate) now_ms: i64,
     pub(crate) seed: Option<&'a SeedSource>,
+    pub(crate) next_job: &'a AtomicU64,
 }
 
 fn storage(error: &rusqlite::Error) -> DbError {
@@ -134,7 +144,7 @@ pub(crate) fn fire_on(
     origin: &Origin,
     stamp: Stamp<'_>,
 ) -> Result<bool, DbError> {
-    let Stamp { now_ms, seed } = stamp;
+    let Stamp { now_ms, seed, next_job } = stamp;
     let moved = conn
         .execute(
             "UPDATE _cron SET next_at = ?1, updated_at = ?2 WHERE package = ?3 AND name = ?4 AND next_at = ?5",
@@ -157,7 +167,7 @@ pub(crate) fn fire_on(
             reason: None,
         })?;
     let new = NewJob { package: package.to_string(), name: job, payload, key: Some(format!("cron:{name}:{due}")), delay_ms: 0 };
-    let enqueued = crate::jobs::enqueue_on(conn, &new, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed))?;
+    let enqueued = crate::jobs::enqueue_on(conn, &new, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed, next_job))?;
     if !enqueued.added {
         // The row moved, so this due time passes with no job of its own: a waiting job already has the key (app code can
         // enqueue `cron:<name>:<due>` itself).

@@ -1,0 +1,63 @@
+//! A `serve` in the test process (`ferrobase::serve_until`), for the tests that run more than one app in one process or
+//! that give a start its engine counts (plan 9-0).
+use std::{path::Path, sync::Arc};
+
+use super::PUBLIC_URL;
+
+/// The backup settings with the default directory of `data` (`Settings::default` has no data directory to resolve).
+pub fn backup_in(data: &Path) -> ferrobase::backup_settings::BackupSettings {
+    ferrobase::backup_settings::BackupSettings {
+        target: ferrobase::backup_settings::BackupTargetChoice::Local {
+            dir: ferrobase::backup_settings::BackupSettings::default_dir(data),
+        },
+        ..Default::default()
+    }
+}
+
+/// A `serve_until` in this process with the engine counts `counts`: the pools of the start count there, and their
+/// `full()` stops the server. It gives the task of the server, the receiver of the URL of its ready line, and the sender
+/// of its stop.
+pub fn serve_counted(
+    app: &Path,
+    data: &Path,
+    counts: &Arc<ferrobase_js::EngineCounts>,
+) -> (tokio::task::JoinHandle<anyhow::Result<()>>, tokio::sync::oneshot::Receiver<String>, tokio::sync::oneshot::Sender<()>) {
+    let (sent, url) = tokio::sync::oneshot::channel::<String>();
+    let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (app_dir, data_dir, counts) = (app.to_path_buf(), data.to_path_buf(), counts.clone());
+    let server = tokio::spawn(async move {
+        let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
+        let settings = ferrobase::Settings {
+            auth: ferrobase::AuthStart { flags, ..Default::default() },
+            backup: backup_in(&data_dir),
+            ..ferrobase::Settings::default()
+        };
+        let serve = ferrobase::Serve {
+            app_dir: &app_dir,
+            data: &data_dir,
+            port: 0,
+            source_maps: false,
+            prebuilt: None,
+            settings,
+            auth: ferrobase::AuthServe::product(),
+            engine_counts: counts,
+        };
+        let ends = ferrobase::Ends {
+            stop: async move {
+                let _ = stop_receiver.await;
+                "SIGTERM"
+            },
+            ready: Box::new(move |line: &serde_json::Value| {
+                let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
+                Ok(())
+            }),
+        };
+        ferrobase::serve_until(serve, ends).await
+    });
+    (server, url, stop_sender)
+}
+
+/// The port of the URL of a ready line.
+pub fn port_of(url: &str) -> u16 {
+    url.rsplit(':').next().unwrap().parse().unwrap()
+}

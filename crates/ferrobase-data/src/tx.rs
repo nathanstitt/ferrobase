@@ -240,7 +240,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     /// payload) leaves the transaction usable; a failure of SQLite is fatal.
     fn enqueue(&mut self, job: &crate::jobs::NewJob) -> TxReply {
         let now = self.w.clock.now_ms();
-        let id = crate::jobs::new_job_id(now, self.w.seed);
+        let id = crate::jobs::new_job_id(now, self.w.seed, self.w.next_job);
         match crate::jobs::enqueue_on(self.w.conn, job, &self.origin, now, &id) {
             Ok(enqueued) => {
                 if enqueued.added {

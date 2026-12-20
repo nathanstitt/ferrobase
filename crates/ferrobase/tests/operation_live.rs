@@ -1087,8 +1087,9 @@ jobs.define('b', async () => { await db.create('notes/results', { name: 'b-old' 
             "old",
         );
         old.attach(db.clone());
-        // The ids of the pools, as `serve` gives them: the number of the generation of each.
-        old.set_id(1);
+        // The ids of the pools, as `serve` gives them: one start id, and the number of the generation of each.
+        let start = 0x5eed;
+        old.set_id(ferrobase_js::PoolId { start, index: 1 });
         let current = Arc::new(RwLock::new(old.clone()));
         let source: Arc<dyn Fn() -> Arc<Pool> + Send + Sync> = {
             let current = current.clone();
@@ -1107,7 +1108,7 @@ jobs.define('b', async () => { await db.create('notes/results', { name: 'b-new' 
             "new",
         );
         new.attach(db.clone());
-        new.set_id(2);
+        new.set_id(ferrobase_js::PoolId { start, index: 2 });
         *current.write().unwrap() = new.clone();
         enqueue(&db, "b");
         let ended = jobs.ended_for_tests(1);

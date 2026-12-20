@@ -62,13 +62,6 @@ const DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// The name of a file whose upload has no `X-File-Name`.
 const DEFAULT_NAME: &str = "file";
 
-/// The count of the request ids that a 500 of a file route gives and logs.
-static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn request_id(route: &str) -> String {
-    format!("{route}-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
-}
-
 /// The counts of the uploads that run for each user. The count in all is a slot of the files service (`Files::upload_slot`),
 /// which `files.put` of server code takes too.
 struct Slots {
@@ -132,9 +125,16 @@ pub struct FileService {
     pub(crate) redirect: bool,
     /// The decode permits and the work in flight of the thumbnail route.
     thumbs: Arc<ThumbWork>,
+    /// The count of the request ids that a 500 of a file route gives and logs.
+    next_request: AtomicU64,
 }
 
 impl FileService {
+    /// The id of a request of this service for the route `route`, as `upload-1`: the answer of a 500 and its log line have it.
+    pub(crate) fn request_id(&self, route: &str) -> String {
+        format!("{route}-{}", self.next_request.fetch_add(1, Ordering::Relaxed))
+    }
+
     /// A service. `files` gives the files service of now; `clock` times the idle limit of an upload.
     #[must_use]
     pub fn new(
@@ -153,6 +153,7 @@ impl FileService {
             plain_http: PlainHttpPeers::loopback_only(),
             redirect: false,
             thumbs: Arc::new(ThumbWork::new()),
+            next_request: AtomicU64::new(1),
         }
     }
 
@@ -345,7 +346,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Err(PutError::Invalid(message)) => refuse(400, "invalid_request", &message),
         Err(PutError::NoSpace) => refuse(507, "no_space", "the file store has no space left"),
         Err(PutError::Storage(detail)) => {
-            let request = request_id("upload");
+            let request = service.request_id("upload");
             tracing::error!(%request, %detail, "an upload could not be stored");
             let error = json!({ "code": "server_error", "message": "the server could not store the file", "requestId": request });
             error_answer(500, &error, None)
@@ -428,20 +429,20 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
             response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             response
         }
-        Ok(Err(cause)) => sign_fault(&cause),
-        Err(_) => sign_fault("the task panicked or was cancelled"),
+        Ok(Err(cause)) => sign_fault(service, &cause),
+        Err(_) => sign_fault(service, "the task panicked or was cancelled"),
     }
 }
 
 /// `500 server_error` for a sign request, with the request id in the answer and in the one log line.
-fn sign_fault(cause: &str) -> Response {
-    route_fault("sign", "a sign request failed", "the server could not sign the files", cause)
+fn sign_fault(service: &FileService, cause: &str) -> Response {
+    route_fault(service.request_id("sign"), "sign", "a sign request failed", "the server could not sign the files", cause)
 }
 
-/// `500 server_error` for the route `route`: the answer has `message` and a request id, and the one log line has the text
-/// `log`, the same id and `cause` (an id, a code: no value of the request). The push routes use it too.
-pub(crate) fn route_fault(route: &str, log: &str, message: &str, cause: &str) -> Response {
-    let request = request_id(route);
+/// `500 server_error` for the route `route`: the answer has `message` and the request id `request` (a count of the
+/// service of the route), and the one log line has the text `log`, the same id and `cause` (an id, a code: no value of
+/// the request). The push routes use it too.
+pub(crate) fn route_fault(request: String, route: &str, log: &str, message: &str, cause: &str) -> Response {
     tracing::error!(%request, %route, %cause, "{log}");
     let error = json!({ "code": "server_error", "message": message, "requestId": request });
     error_answer(500, &error, None)
@@ -525,8 +526,8 @@ pub(crate) fn not_found() -> Response {
 
 /// `500 server_error` for a download. The one log line has the request id that the answer gives, the file and the cause
 /// (an id, a hash, a code: no byte of a file).
-pub(crate) fn server_error(file: &str, cause: &str) -> Response {
-    let request = request_id("download");
+pub(crate) fn server_error(service: &FileService, file: &str, cause: &str) -> Response {
+    let request = service.request_id("download");
     tracing::error!(%request, %file, %cause, "a download failed");
     let error = json!({ "code": "server_error", "message": "the server could not read the file", "requestId": request });
     error_answer(500, &error, None)
@@ -643,7 +644,7 @@ async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, p
         disposition,
         public: record.is_public_and_held(),
     };
-    send_served(&files, &served, access, headers, head, service.redirect).await
+    send_served(&files, &served, access, headers, head, service).await
 }
 
 /// The access of a download: the record and how the caller got to it, or the refusal (a bad or ended signature is a 403;
@@ -668,7 +669,7 @@ pub(crate) async fn access_of(
         Err(UrlRefusal::Expired) => return Err(Box::new(refuse(403, "url_expired", "the signed URL has ended"))),
         Err(UrlRefusal::Invalid) => return Err(Box::new(refuse(403, "invalid_signature", "the signed URL is not valid"))),
     };
-    match row_of(files, id).await? {
+    match row_of(service, files, id).await? {
         Some(record) => Ok((record, Access::Signed(end))),
         None => Err(Box::new(not_found())),
     }
@@ -684,29 +685,29 @@ async fn bearer_read(
 ) -> Result<(FileRecord, Access), Box<Response>> {
     let headers = &parts.headers;
     let Some(token) = bearer(headers)? else {
-        let record = row_of(files, id).await?.ok_or_else(|| Box::new(not_found()))?;
+        let record = row_of(service, files, id).await?.ok_or_else(|| Box::new(not_found()))?;
         // No bearer and no signature: only a file that a public field holds.
         return if record.is_public_and_held() { Ok((record, Access::Anonymous)) } else { Err(Box::new(not_found())) };
     };
     let identity = caller_with(service.caller.as_ref(), &token, &parts.method).await?;
-    let record = row_of(files, id).await?.ok_or_else(|| Box::new(not_found()))?;
+    let record = row_of(service, files, id).await?.ok_or_else(|| Box::new(not_found()))?;
     if record.is_public_and_held() {
         return Ok((record, Access::Bearer));
     }
     match can_read(files.database(), &identity.user, &record).await {
         Ok(true) => Ok((record, Access::Bearer)),
         Ok(false) => Err(Box::new(not_found())),
-        Err(fault) => Err(Box::new(server_error(id, &format!("the record that holds the file could not be read: {fault}")))),
+        Err(fault) => Err(Box::new(server_error(service, id, &format!("the record that holds the file could not be read: {fault}")))),
     }
 }
 
 /// The row of a file, read on a blocking thread.
-async fn row_of(files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<Response>> {
+async fn row_of(service: &FileService, files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<Response>> {
     let (files, file) = (files.clone(), id.to_string());
     match tokio::task::spawn_blocking(move || files.get(&file)).await {
         Ok(Ok(record)) => Ok(record),
-        Ok(Err(error)) => Err(Box::new(server_error(id, &format!("the row of the file could not be read: {}", error.code)))),
-        Err(_) => Err(Box::new(server_error(id, "the task that reads the row of the file panicked or was cancelled"))),
+        Ok(Err(error)) => Err(Box::new(server_error(service, id, &format!("the row of the file could not be read: {}", error.code)))),
+        Err(_) => Err(Box::new(server_error(service, id, "the task that reads the row of the file panicked or was cancelled"))),
     }
 }
 
@@ -801,9 +802,9 @@ fn header_value(text: &str, fallback: &'static str) -> HeaderValue {
 
 /// The answer for a blob that cannot be opened. A blob that is gone while its row is gone too (a delete that raced the
 /// download) is a 404; a blob that is gone under a row is a fault of the store.
-pub(crate) async fn blob_fault(files: &Arc<Files>, served: &Served<'_>, error: &std::io::Error) -> Response {
+pub(crate) async fn blob_fault(service: &FileService, files: &Arc<Files>, served: &Served<'_>, error: &std::io::Error) -> Response {
     match error.kind() {
-        std::io::ErrorKind::NotFound => match row_of(files, served.file).await {
+        std::io::ErrorKind::NotFound => match row_of(service, files, served.file).await {
             Ok(None) => return not_found(),
             Ok(Some(_)) => {}
             Err(response) => return *response,
@@ -812,7 +813,7 @@ pub(crate) async fn blob_fault(files: &Arc<Files>, served: &Served<'_>, error: &
         std::io::ErrorKind::WouldBlock => return busy(),
         _ => {}
     }
-    server_error(served.file, &format!("the blob {} of the file row cannot be opened: {:?}", served.hash, error.kind()))
+    server_error(service, served.file, &format!("the blob {} of the file row cannot be opened: {:?}", served.hash, error.kind()))
 }
 
 /// What a download answers with: a file or a thumbnail.
@@ -851,7 +852,7 @@ fn presign_life(access: &Access, now_ms: i64) -> Duration {
 /// An S3 answer cannot carry `Content-Security-Policy: sandbox`, so the browser would run an HTML file of the bucket on
 /// the bucket's origin. That is why the start refuses a bucket origin that is the origin of the app, and why the URL
 /// forces the stored type and the disposition of the local answer (`attachment` for each type that is not inline).
-async fn redirect_answer(files: &Arc<Files>, served: &Served<'_>, access: &Access) -> Option<Response> {
+async fn redirect_answer(service: &FileService, files: &Arc<Files>, served: &Served<'_>, access: &Access) -> Option<Response> {
     let life = presign_life(access, files.now_ms());
     let cache = format!("private, max-age={}", life.as_secs());
     // The S3 answer cannot carry `nosniff`, and the stored type of a text that `infer` did not detect is the client's
@@ -866,10 +867,10 @@ async fn redirect_answer(files: &Arc<Files>, served: &Served<'_>, access: &Acces
     let url = match files.store().presign_get(served.hash, get).await {
         Ok(Some(url)) => url,
         Ok(None) => return None,
-        Err(error) => return Some(server_error(served.file, &format!("the presigned URL could not be made: {error}"))),
+        Err(error) => return Some(server_error(service, served.file, &format!("the presigned URL could not be made: {error}"))),
     };
     let Ok(location) = HeaderValue::from_str(&url) else {
-        return Some(server_error(served.file, "the presigned URL is not a header value"));
+        return Some(server_error(service, served.file, "the presigned URL is not a header value"));
     };
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::FOUND;
@@ -889,7 +890,7 @@ pub(crate) async fn send_served(
     access: Access,
     headers: &HeaderMap,
     head: bool,
-    redirect: bool,
+    service: &FileService,
 ) -> Response {
     let etag = format!("\"{}\"", served.hash);
     let cache = cache_control(served.public, &access, files.now_ms());
@@ -905,9 +906,9 @@ pub(crate) async fn send_served(
     // The redirect comes after the 304 and before the range: a ranged GET is redirected too, and the client sends the
     // `Range` again to the bucket. A HEAD is not: the presigned URL is signed for a GET, so a HEAD that follows it gets
     // 403. This function runs only after the access check of `serve`.
-    if redirect
+    if service.redirect
         && !head
-        && let Some(answer) = redirect_answer(files, served, &access).await
+        && let Some(answer) = redirect_answer(service, files, served, &access).await
     {
         return answer;
     }
@@ -940,7 +941,7 @@ pub(crate) async fn send_served(
     let byte_range = (status == StatusCode::PARTIAL_CONTENT).then_some(ByteRange { start: first, len: length });
     let mut stream = match files.store().open(served.hash, byte_range).await {
         Ok(stream) => stream,
-        Err(error) => return blob_fault(files, served, &error).await,
+        Err(error) => return blob_fault(service, files, served, &error).await,
     };
     let (sender, chunks) = mpsc::channel(DOWNLOAD_CHUNKS);
     tokio::spawn(async move {
@@ -1051,5 +1052,24 @@ impl MasterFileKey {
 impl FileUrlKey for MasterFileKey {
     fn file_url_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
         master_mac(&self.0, MacLabel::FileUrl, parts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes_http::NoCallers;
+
+    fn service() -> FileService {
+        FileService::new(Box::new(|| None), Arc::new(NoCallers), &FileSettings::default(), Arc::new(ferrobase_data::SystemClock))
+    }
+
+    /// Two services of one process each count their own ids: the first id of each is `upload-1`.
+    #[test]
+    fn each_service_counts_its_own_request_ids() {
+        let (first, second) = (service(), service());
+        assert_eq!(first.request_id("upload"), "upload-1");
+        assert_eq!(second.request_id("upload"), "upload-1");
+        assert_eq!(first.request_id("upload"), "upload-2");
     }
 }

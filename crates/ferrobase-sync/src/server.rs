@@ -524,6 +524,8 @@ pub struct Hub {
     local_origins: bool,
     write_key_retention: std::time::Duration,
     next_id: AtomicU64,
+    /// The count that takes the place of the random bytes of a request id (`Hub::request_id`).
+    next_request: AtomicU64,
     pub(crate) database: OnceLock<Arc<Database>>,
     /// The generation that a client must have (`set_generation`); first set by `attach`. Held for a read or a swap of
     /// the value only, never across a wait, because `set_generation` runs on the writer thread (ruling 17).
@@ -752,6 +754,7 @@ impl Hub {
             local_origins,
             write_key_retention,
             next_id: AtomicU64::new(1),
+            next_request: AtomicU64::new(1),
             database: OnceLock::new(),
             generation: RwLock::new(Generation { schema_version: None, web_build: String::new() }),
             generation_checks,
@@ -1231,6 +1234,19 @@ impl Hub {
 
     fn next_connection_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A new request id for the log: a ULID of the time now and 80 random bits. When the system gives no random bytes, a
+    /// count of this hub takes their place: the id is for the log, not a secret.
+    fn request_id(&self) -> String {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+        let mut random = [0u8; 10];
+        if getrandom::fill(&mut random).is_err() {
+            random = fallback_random(&self.next_request);
+        }
+        new_ulid(now_ms, random)
     }
 
     /// Puts the connection into the index, and returns the count of revokes at that moment; or gives the close code and
@@ -2162,18 +2178,11 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
     tokio::task::spawn_blocking(move || context.run(work)).await
 }
 
-/// A new request id for the log: a ULID of the time now and 80 random bits. When the system gives no random bytes, a
-/// count of the process takes their place: the id is for the log, not a secret.
-fn request_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+/// The random part of a request id when the system gives no random bytes: the count of `fallback` in the last 8 bytes.
+fn fallback_random(fallback: &AtomicU64) -> [u8; 10] {
     let mut random = [0u8; 10];
-    if getrandom::fill(&mut random).is_err() {
-        random[2..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
-    }
-    new_ulid(now_ms, random)
+    random[2..].copy_from_slice(&fallback.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    random
 }
 
 /// The `(collection, id)` of each op of a batch, for the read of the `old` records of its guards. An insert gives the
@@ -2702,7 +2711,7 @@ impl Connection {
         if self.call_ids.len() >= self.hub.limits.max_calls_in_flight {
             return Connection::call_refusal(id, "too_many_calls", "too many calls are running: wait for an answer");
         }
-        let request_id = request_id();
+        let request_id = self.hub.request_id();
         Span::current().record("request_id", request_id.as_str());
         let request = CallRequest {
             name,
@@ -3742,7 +3751,7 @@ impl Connection {
                 }];
             }
         };
-        let request_id = request_id();
+        let request_id = self.hub.request_id();
         Span::current().record("request_id", request_id.as_str());
         let code = self.hub.server_code();
         let logged_id = request_id.clone();
@@ -4713,8 +4722,20 @@ mod tests {
 
     use ferrobase_data::{UserId, test_id};
 
-    use super::{Hub, origin_allowed};
+    use std::sync::atomic::AtomicU64;
+
+    use super::{Hub, fallback_random, origin_allowed};
     use crate::limits::{HubConfig, Limits};
+
+    /// Two hubs each count their own request ids: the first id of each has the count 1.
+    #[test]
+    fn the_fallback_count_belongs_to_its_counter() {
+        let (first, second) = (AtomicU64::new(1), AtomicU64::new(1));
+        let (a, b) = (fallback_random(&first), fallback_random(&second));
+        assert_eq!(a[2..], 1_u64.to_be_bytes());
+        assert_eq!(b[2..], 1_u64.to_be_bytes());
+        assert_eq!(fallback_random(&first)[2..], 2_u64.to_be_bytes());
+    }
 
     /// A place of the total limit and one of the user's limit come back on every way out of the task that
     /// holds them: a return, and a panic.

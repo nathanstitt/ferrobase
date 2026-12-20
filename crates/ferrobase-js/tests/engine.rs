@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::HookKind;
-use ferrobase_js::{CallEnd, CallEvent, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf, abandoned_threads};
+use ferrobase_js::{CallEnd, CallEvent, CallTarget, EngineCounts, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 use support::{
     Driver, Gate, HANG_GUARD, NO_INPUT, Seen, TestFlags, TestTimer, collect_events, done, in_child, job, run_child, shared, start,
+    start_counted,
 };
 
 /// The import of the bundles of these tests.
@@ -544,10 +545,10 @@ fn an_out_of_memory_error_in_a_promise_reaction_ends_the_call() {
 
 #[test]
 fn a_drop_stops_a_running_call_before_the_join() {
-    let before = abandoned_threads();
+    let counts = EngineCounts::new();
     let body = code("jobs.define('spin', () => { __test.mark('spin'); for (;;) {} })\n");
     let timer = TestTimer::new();
-    let thread = start(&body, RuntimeKind::Write, timer.clone());
+    let thread = start_counted(&body, RuntimeKind::Write, timer.clone(), counts.clone());
     let mut driver = Driver::new(timer);
     driver.begin(&thread, 1, job(0));
     driver.started(1);
@@ -556,7 +557,7 @@ fn a_drop_stops_a_running_call_before_the_join() {
     drop(thread);
     assert_eq!(ended.recv_timeout(HANG_GUARD), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     driver.gone(1);
-    assert_eq!(abandoned_threads(), before);
+    assert_eq!(counts.abandoned(), 0);
 }
 
 #[test]
@@ -700,14 +701,14 @@ fn a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread() {
         ));
         // The turn limit does not come on the held timer: the drop of the thread while B runs is what abandons it.
         let timer = TestTimer::held();
-        let thread = start(&body, shared_with_turn(Duration::from_millis(30)), timer.clone());
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, shared_with_turn(Duration::from_millis(30)), timer.clone(), counts.clone());
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         driver.started(1);
         driver.request(1);
         let turns = Arc::new(tokio::sync::Notify::new());
         thread.on_turn(turns.clone());
-        let before = abandoned_threads();
         driver.begin(&thread, 2, job(1));
         driver.started(2);
         assert_eq!(driver.request(2).1, "mark:loop");
@@ -718,7 +719,7 @@ fn a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread() {
         }
         println!("running B");
         drop(thread);
-        println!("abandoned {}", abandoned_threads() - before);
+        println!("abandoned {}", counts.abandoned());
         if driver.next(1).is_none() {
             println!("A gone");
         }
@@ -732,6 +733,55 @@ fn a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread() {
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in ["running B", "abandoned 1", "A gone", "B gone"] {
+        assert!(child.printed(line), "no line {line:?}: {report}");
+    }
+}
+
+/// K1 of plan 9-0 (ruling 6): the counts of one start never meet the counts of another. A thread that the host abandons
+/// under the counts A adds 1 to A; the counts B of a thread that ran and ended in the same process stay at 0. The case
+/// runs in a child process: the abandoned thread keeps one core busy until its process ends.
+#[test]
+fn two_counts_do_not_meet() {
+    const NAME: &str = "two_counts_do_not_meet";
+    let row = native_rows::NOT_QUICK.iter().find(|(_, class)| *class == "abandoned").map(|(row, _)| *row);
+    let Some(row) = row else { panic!("the table of native loops has no abandoned row") };
+    if in_child(NAME) {
+        let Some(loop_code) = native_rows::code_of(row) else { panic!("no code for the row {row}") };
+        let (a, b) = (EngineCounts::new(), EngineCounts::new());
+        // B: a thread that runs a call and ends in order.
+        let body_b = code("jobs.define('b', () => 'b')\n");
+        let timer_b = TestTimer::new();
+        let thread_b = start_counted(&body_b, RuntimeKind::Write, timer_b.clone(), b.clone());
+        let mut driver_b = Driver::new(timer_b);
+        driver_b.begin(&thread_b, 1, job(0));
+        if driver_b.run(1) == done("\"b\"") {
+            println!("B done");
+        }
+        drop(thread_b);
+        // A: a thread in a native loop at its drop, which the host abandons.
+        let body_a = code(&format!("jobs.define('a', () => {{ __test.mark('loop')\n{loop_code}}})\n"));
+        let timer_a = TestTimer::held();
+        let thread_a = start_counted(&body_a, shared_with_turn(Duration::from_millis(30)), timer_a.clone(), a.clone());
+        let turns = Arc::new(tokio::sync::Notify::new());
+        thread_a.on_turn(turns.clone());
+        let mut driver_a = Driver::new(timer_a);
+        driver_a.begin(&thread_a, 1, job(0));
+        driver_a.started(1);
+        assert_eq!(driver_a.request(1).1, "mark:loop");
+        let waiter = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        while thread_a.running().map(|(call, _)| call) != Some(1) {
+            let woken = waiter.block_on(async { tokio::time::timeout(HANG_GUARD, turns.notified()).await });
+            assert!(woken.is_ok(), "no turn started");
+        }
+        drop(thread_a);
+        println!("A {}", a.abandoned());
+        println!("B {}", b.abandoned());
+        return;
+    }
+    let child = run_child(support::CHILD_CASE, NAME);
+    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
+    assert!(child.status.success(), "{report}");
+    for line in ["B done", "A 1", "B 0"] {
         assert!(child.printed(line), "no line {line:?}: {report}");
     }
 }

@@ -115,6 +115,7 @@ impl Scene {
             clock: Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in }),
             apns_topic: apns_topic.map(str::to_owned),
             plain_http,
+            next_request: std::sync::atomic::AtomicU64::new(1),
         };
         let router = router(Arc::new(routes));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
