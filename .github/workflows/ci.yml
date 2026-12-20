@@ -586,6 +586,8 @@ jobs:
                   shasum -a 256 -c ferrobase.sha256
                   chmod +x ferrobase
                   ./ferrobase --version
+            # The test of the check of the litmus output, on the fixtures (it needs no litmus and no server).
+            - run: tools/dav-conformance/litmus-check-test.sh
             - run: sudo apt-get update && sudo apt-get install -y litmus
             - uses: pnpm/action-setup@v4
               with:

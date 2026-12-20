@@ -1966,7 +1966,7 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 
 The specification has the full list (`docs/specs/2026-12-17-dav-package-design.md`, section 20.3).
 
-**litmus in CI.** The CI job `dav` runs the litmus suite (groups `basic`, `copymove`, `props`, `locks` and `http`) on the release binary, with `tools/dav-conformance/litmus.sh <binary>`. The script seeds a copy of the example, starts `serve` on port 0, and runs litmus on Ann's folder `drive`. It fails on each failure and each warning. Set `LITMUS` to run another litmus program. One warning of `basic` is open (`delete_fragment`): the HTTP layer cuts the request target at `#` before `dav` sees it. So the CI job `dav` fails now, until the owner rules on it.
+**litmus in CI.** The CI job `dav` runs the litmus suite (groups `basic`, `copymove`, `props`, `locks` and `http`) on the release binary, with `tools/dav-conformance/litmus.sh <binary>`. The script seeds a copy of the example, starts `serve` on port 0, and runs litmus on Ann's folder `drive`. It fails on each failure and on each warning, with one exception: the warning `delete_fragment` of `basic` (owner decision, 2026-12-20). litmus sends `DELETE <folder>/#ment`. hyper builds the request URI with `http::PathAndQuery::from_shared`, which cuts the request target at `#` before a handler sees it. So `dav` gets a DELETE of the folder. RFC 9112 does not allow `#` in a request target. A second warning, or any other warning, fails the job. The check of the litmus output is `tools/dav-conformance/litmus-check.sh`. The CI job runs its test, `tools/dav-conformance/litmus-check-test.sh`, before litmus. Set `LITMUS` to run another litmus program.
 
 ## Packages: client code
 

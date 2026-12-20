@@ -760,7 +760,7 @@ A test server with the example packages and their seed. For each method and each
 
 ### 23.3 Conformance suites
 
-- **litmus** (WebDAV) runs in CI against a test server, on `/dav/files/<user>/drive/`. Each group passes. In dav-2 the CI job `dav` runs `tools/dav-conformance/litmus.sh`, which fails on a failure or a warning. One warning of `basic` (`delete_fragment`) is open (section 29, dav-2). So the CI job `dav` fails now, until the owner rules on it.
+- **litmus** (WebDAV) runs in CI against a test server, on `/dav/files/<user>/drive/`. Each group passes. In dav-2 the CI job `dav` runs `tools/dav-conformance/litmus.sh`, which fails on a failure or a warning, with one exception: the warning `delete_fragment` of `basic` (owner decision, 2026-12-20). hyper builds the request URI with `http::PathAndQuery::from_shared`, which cuts the request target at `#` before a handler sees it, and RFC 9112 does not allow `#` in a request target. A second warning, or any other warning, fails the job. `tools/dav-conformance/litmus-check.sh` is the check of the litmus output; `tools/dav-conformance/litmus-check-test.sh` tests it on fixtures, in the CI job `dav` before litmus.
 - **CalDAVTester** (Apple CalendarServer) runs in CI where practical: the suites for CalDAV reports, recurrence, sync and CardDAV. Its Python runtime is pinned in a CI image. The plan of dav-6 lists the suites that run and the tests that are skipped, with a reason for each. A skip needs the owner's approval.
 
 ### 23.4 Recorded client flows
@@ -934,7 +934,7 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - Ruling 13, changed in the build: a DELETE or COPY has no size limit (section 13.2). DAV marks only the folder row in the request, and a durable walk marks the rows below. The `drive` example marks its own web trash with a durable job (`drive-mark`), one page of 100 children for each run, so a web trash of any size succeeds. `dav_tree_too_large` is not a code.
   - Ruling 15: a duplicate name shows as `<stem> (<last 6 id characters>).<ext>` for the second and later rows in id order. A write to a shown name is 409 `dav_name_shown`.
   - Ruling 16: one `Range` gives 206. More than one range, or a range that does not parse, gives 200 with the whole body. A range past the end gives 416.
-  - Ruling 18: litmus runs in the CI job `dav` on the release binary, in all five groups. The script fails on a failure and on a warning.
+  - Ruling 18: litmus runs in the CI job `dav` on the release binary, in all five groups. The script fails on a failure and on a warning, except the one warning `basic`/`delete_fragment` (owner decision, 2026-12-20).
   - Ruling 20: the `drive` collections and rules. A share is not inherited below one level, because the rule language has no recursion.
   - Ruling 22: `dav.calendars` and `dav.addressbooks` take an optional `objects.modified` (a date column) for `DTSTAMP` and `REV`.
   - Ruling 23: a collection made at a segment that is not a ULID gets a new ULID. The segment is a private property `{urn:ferrobase:dav}segment` of that user, and the resolver finds the collection by it (dav-3, dav-4).
@@ -961,7 +961,7 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - A DAV soft delete (a DELETE of an entry with `deletedAt`) removes the dead properties of each user of the row, and the walk removes those of the rows below it. A web restore then brings the rows back with no dead properties.
   - The fixes of the final review: a PROPPATCH of `displayname` also checks the locks of the folder (a rename is an unbind and a bind, RFC 4918 section 7.4). A tree COPY does not copy or read a folder that it made, because a MOVE at the same time can put the target below the source. The roll back of a COPY clears the staging mark of each folder that it keeps (a folder that holds a row of the user): the folder takes the trash mark of its parent, else no mark. The hook `kind` is required, and its values are `calendars`, `addressbooks` and `files` (section 9.5). A `start` with another context than `router` writes an `error` line `dav_state_mismatch`.
   - The `drive` example: a user cannot set the staging mark (`dav_staging_mark`), and a row that a user puts into a staged folder gets no mark. So the roll back of a COPY keeps the row and its folder.
-  - Open: litmus `basic` gives one warning, `delete_fragment`. The `http` crate cuts the request target at `#` before hyper makes the request, so no handler sees the fragment. The owner decides the fix. So the CI job `dav` fails now, until the owner rules on it.
+  - litmus `basic` gives one warning, `delete_fragment`. hyper builds the request URI with `http::PathAndQuery::from_shared`, which cuts the request target at `#`, so no handler sees the fragment. RFC 9112 does not allow `#` in a request target. Owner decision (2026-12-20): `litmus.sh` permits this one warning and no other. A second warning, any other warning, or a failure fails the CI job `dav`.
 - dav-3: not built. The list of calcard gaps (section 27, risk 1) goes here.
 - dav-4: not built.
 - dav-5: not built.

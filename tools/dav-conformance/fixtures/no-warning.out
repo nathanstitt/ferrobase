@@ -1,0 +1,28 @@
+-> running `basic':
+ 0. init.................. pass
+ 1. begin................. pass
+ 8. delete_null........... pass
+ 9. delete_fragment....... pass
+10. mkcol................. pass
+15. finish................ pass
+<- summary for `basic': of 16 tests run: 16 passed, 0 failed. 100.0%
+-> running `copymove':
+ 0. init.................. pass
+ 4. copy_overwrite........ pass
+12. finish................ pass
+<- summary for `copymove': of 13 tests run: 13 passed, 0 failed. 100.0%
+-> running `props':
+ 0. init.................. pass
+ 4. propfind_d0........... pass
+29. finish................ pass
+<- summary for `props': of 30 tests run: 30 passed, 0 failed. 100.0%
+-> running `locks':
+ 0. init.................. pass
+ 6. lock_excl............. pass
+40. finish................ pass
+<- summary for `locks': of 41 tests run: 41 passed, 0 failed. 100.0%
+-> running `http':
+ 0. init.................. pass
+ 2. expect100............. pass
+ 3. finish................ pass
+<- summary for `http': of 4 tests run: 4 passed, 0 failed. 100.0%

@@ -7,7 +7,8 @@
 # the ready line, reads Ann's principal through PROPFIND, and runs litmus on her drive:
 # `litmus -k http://127.0.0.1:<port>/dav/files/<id>/drive/ ann@example.test seed-password`. It prints the summary of each
 # group, stops the server, and exits with 0 only when each of the five groups (basic, copymove, props, locks, http) ran
-# with no failure and no warning.
+# with no failure and with no warning other than the one warning basic/delete_fragment (owner decision 2026-12-20; see
+# litmus-check.sh).
 #
 # The environment variable LITMUS names the litmus program (default: `litmus` on the PATH). The example's node modules
 # must be installed (`pnpm install` in example/): the build of the app reads them.
@@ -113,29 +114,14 @@ status=0
 cat "$work/litmus.out"
 
 echo
-echo "summary:"
+# The check (litmus-check.sh, tested by litmus-check-test.sh) permits only the warning basic/delete_fragment (owner
+# decision 2026-12-20; the reason is at ALLOWED in litmus-check.sh).
 failed=0
-for group in $groups; do
-    line=$(grep -F "<- summary for \`$group'" "$work/litmus.out" || true)
-    if [ -z "$line" ]; then
-        echo "  $group: no summary"
-        failed=1
-        continue
-    fi
-    echo "  $line"
-    case $line in
-        *", 0 failed."*) ;;
-        *) failed=1 ;;
-    esac
-done
-if grep -E '^-> [0-9]+ warnings? (was|were) issued' "$work/litmus.out"; then
-    echo "error: litmus issued a warning (each warning fails this check)" >&2
-    failed=1
-fi
+"$root/tools/dav-conformance/litmus-check.sh" "$work/litmus.out" || failed=1
 if [ "$status" -ne 0 ] || [ "$failed" -ne 0 ]; then
     # neon writes each request header into debug.log, the Basic `Authorization` header too: no such line is printed.
     echo "error: litmus did not pass (exit $status); its debug.log (with no Authorization line) follows" >&2
     grep -iv 'authorization:' "$run/debug.log" | tail -n 200 >&2 || true
     exit 1
 fi
-echo "litmus passed: each group with no failure and no warning"
+echo "litmus passed: each group with no failure, and no warning other than basic/delete_fragment"
