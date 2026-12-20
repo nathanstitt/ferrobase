@@ -1639,8 +1639,8 @@ fn main() -> ExitCode {
         tracing::warn!(error = %error, "the first step could not catch SIGHUP");
     }
     if !matches!(cli.command, Command::Serve { .. } | Command::TestServer { .. }) {
-        // A task of the whole process: it starts with no span (the rule of `ferrobase_log::spawn`).
-        tracing::Span::none().in_scope(|| ferrobase_log::spawn_on(runtime.handle(), ferrobase::ignore_hangups()));
+        // A task of the whole process: a detached task, with no span of its caller (the rule of `ferrobase_log::spawn`).
+        ferrobase_log::spawn_detached_on(runtime.handle(), ferrobase::ignore_hangups());
     }
     let json = cli.command.json();
     // A panic of the command (the hook printed it already) must not unwind through the drop of the runtime: that drop

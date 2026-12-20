@@ -7,14 +7,17 @@
 //! Tokio and `std` start a task or a thread with no current span: its lines go to the delivery of the process. The lint
 //! `clippy::disallowed_methods` (`clippy.toml`) refuses their spawn functions outside this crate.
 //!
-//! Rule for each caller (Task 4b): a worker of the whole process (a thread or a task that a `OnceLock` or a `Lazy`
-//! starts, a shared pool, a shared resolver) must start with no span: `Span::none().in_scope(|| ferrobase_spawn::thread(..)
-//! .spawn(..))`, never in the span of its caller. A helper keeps the span of its caller for the whole life of the work,
-//! so a process-wide worker that the work of org A starts would give the lines of the later work of org B to A.
+//! Rule for each caller (Task 4b): a process-wide worker (a thread or a task that a `OnceLock` or a `Lazy` starts, a
+//! shared pool, a shared resolver, a signal task) starts with a detached helper ([`spawn_detached`],
+//! [`spawn_detached_on`], [`ThreadBuilder::spawn_detached`]), never with a helper that keeps the span of its caller. A
+//! helper keeps the span of its caller for the whole life of the work, so a process-wide worker that the work of org A
+//! starts would give the lines of the later work of org B to A. `Span::none().in_scope(..)` does not help: `Span::none()`
+//! has no id, so entering it does not change the current span, and the helper still takes the span of the caller.
 //!
-//! The helpers also keep the default dispatch of the caller. In a shard the process has one subscriber, so that dispatch
-//! is the same one; a test that captures the lines of its own thread with a scoped dispatch still sees the lines of the
-//! work that it starts.
+//! All helpers, the detached ones too, keep the default dispatch of the caller (not only its span). In a shard the
+//! process has one subscriber, so that dispatch is the same one; a test that captures the lines of its own thread with a
+//! scoped dispatch still sees the lines of the work that it starts. A caller that holds a scoped dispatch of its own
+//! therefore gives it to the work for the whole life of the work.
 //!
 //! The crate is below every other crate of the workspace, so that each crate can use it; `ferrobase-log` exports the
 //! helpers again (`ferrobase_log::spawn`, …).
@@ -49,6 +52,54 @@ where
 {
     let (dispatch, span) = (current(), Span::current());
     move || within(dispatch.as_ref(), &span, work)
+}
+
+/// `work` with the default dispatch of the caller and no span of the caller (the detached helpers).
+fn with_dispatch_only<F, R>(work: F) -> impl FnOnce() -> R
+where
+    F: FnOnce() -> R,
+{
+    let dispatch = current();
+    move || match &dispatch {
+        Some(dispatch) => tracing::dispatcher::with_default(dispatch, work),
+        None => work(),
+    }
+}
+
+/// `future` with the default dispatch of the caller and no span of the caller (the detached helpers).
+fn future_with_dispatch_only<F>(future: F) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    match current() {
+        Some(dispatch) => Either::Left(future.with_subscriber(dispatch)),
+        None => Either::Right(future),
+    }
+}
+
+/// `tokio::spawn` for a process-wide worker: the task gets the default dispatch of the caller but not its span, so its
+/// lines go to the delivery of the process, never to the org whose work started it.
+///
+/// # Panics
+///
+/// Outside a Tokio runtime, as `tokio::spawn`.
+#[expect(clippy::disallowed_methods, reason = "the helper that starts a process-wide worker with no span of its caller")]
+pub fn spawn_detached<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(future_with_dispatch_only(future))
+}
+
+/// `Handle::spawn` for a process-wide worker: as [`spawn_detached`], on the runtime of `handle`.
+#[expect(clippy::disallowed_methods, reason = "the helper that starts a process-wide worker with no span of its caller")]
+pub fn spawn_detached_on<F>(handle: &Handle, future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    handle.spawn(future_with_dispatch_only(future))
 }
 
 /// `future` in the current span of the caller, with its default dispatch: each poll of the future, and its drop, run in
@@ -190,6 +241,21 @@ impl ThreadBuilder {
         self.builder.spawn(carried(work))
     }
 
+    /// Starts the thread of a process-wide worker: `work` gets the default dispatch of the caller but not its span (see
+    /// [`spawn_detached`]).
+    ///
+    /// # Errors
+    ///
+    /// The OS cannot start the thread, as `std::thread::Builder::spawn`.
+    #[expect(clippy::disallowed_methods, reason = "the helper that starts a process-wide worker with no span of its caller")]
+    pub fn spawn_detached<F, T>(self, work: F) -> io::Result<std::thread::JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.builder.spawn(with_dispatch_only(work))
+    }
+
     /// Starts a scoped thread of `scope`; `work` runs in the current span of the caller, with its default dispatch.
     ///
     /// # Errors
@@ -281,6 +347,42 @@ mod tests {
             set.join_next().await.expect("a task of the set").expect("the task of the set ends");
         });
         assert_eq!(*seen.lock().unwrap(), ["caller"; 5], "each line is in the span of its caller");
+    }
+
+    /// Review C1 of Task 4b: work that a detached helper starts in an `org` span has no span; its twin that a plain helper
+    /// starts has `org`. The tasks run on a worker thread of the runtime, which has no span of its own.
+    #[test]
+    fn a_detached_worker_has_no_span_of_its_caller() {
+        let (dispatch, seen) = recording();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().expect("a runtime");
+        let handle = runtime.handle().clone();
+        // `tokio::spawn` needs a runtime context; the tasks still run on the worker thread.
+        let _context = runtime.enter();
+        // Runs `start` in an `org` span under the recording dispatch.
+        let in_org = |start: &dyn Fn()| {
+            tracing::dispatcher::with_default(&dispatch, || tracing::info_span!("org").in_scope(start));
+        };
+        let take = || std::mem::take(&mut *seen.lock().unwrap());
+        let wait = |task: tokio::task::JoinHandle<()>| runtime.block_on(task).expect("the task ends");
+
+        let task = std::cell::RefCell::new(None);
+        in_org(&|| *task.borrow_mut() = Some(super::spawn_detached(async { tracing::warn!("detached task") })));
+        wait(task.take().expect("a task"));
+        assert_eq!(take(), [""], "the task of spawn_detached has no span");
+        in_org(&|| *task.borrow_mut() = Some(super::spawn_detached_on(&handle, async { tracing::warn!("detached task") })));
+        wait(task.take().expect("a task"));
+        assert_eq!(take(), [""], "the task of spawn_detached_on has no span");
+        in_org(&|| *task.borrow_mut() = Some(super::spawn_on(&handle, async { tracing::warn!("plain task") })));
+        wait(task.take().expect("a task"));
+        assert_eq!(take(), ["org"], "the task of spawn_on has the span of its caller");
+
+        let thread = std::cell::RefCell::new(None);
+        in_org(&|| *thread.borrow_mut() = Some(super::thread("detached").spawn_detached(|| tracing::warn!("x")).expect("a thread")));
+        thread.take().expect("a thread").join().expect("the thread ends");
+        assert_eq!(take(), [""], "the thread of spawn_detached has no span");
+        in_org(&|| *thread.borrow_mut() = Some(super::thread("plain").spawn(|| tracing::warn!("x")).expect("a thread")));
+        thread.take().expect("a thread").join().expect("the thread ends");
+        assert_eq!(take(), ["org"], "the thread of spawn has the span of its caller");
     }
 
     #[test]

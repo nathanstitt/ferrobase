@@ -5,7 +5,8 @@
 # starts through the helpers of `ferrobase-spawn` (exported again as `ferrobase_log::spawn`, …). The crate
 # `ferrobase-spawn` is the one place that may call the spawn functions of Tokio and `std` (and the test code of
 # `ferrobase-testlog`, which is below it). `tokio::task::Builder::spawn` is not listed: it is in Tokio only with the cfg
-# `tokio_unstable`, so clippy cannot find it.
+# `tokio_unstable`, so clippy cannot find it. A `collect()` or an `extend()` of futures into a `JoinSet` (its
+# `FromIterator` and `Extend`) spawns too; those are trait methods of std, so a path cannot ban them: do not use them.
 disallowed-methods = [
     { path = "rusqlite::Connection::open", reason = "open connections with ferrobase_data::connection" },
     { path = "rusqlite::Connection::open_with_flags", reason = "open connections with ferrobase_data::connection" },
@@ -21,6 +22,11 @@ disallowed-methods = [
     { path = "tokio::task::spawn_blocking", reason = "use ferrobase_log::spawn_blocking (ferrobase_spawn::spawn_blocking), which keeps the app's log span" },
     { path = "tokio::task::JoinSet::spawn", reason = "use ferrobase_log::spawn_in (ferrobase_spawn::spawn_in), which keeps the app's log span" },
     { path = "tokio::task::JoinSet::spawn_blocking", reason = "use ferrobase_log::spawn_in (ferrobase_spawn::spawn_in), which keeps the app's log span" },
+    { path = "tokio::task::JoinSet::spawn_on", reason = "use ferrobase_log::spawn_in (ferrobase_spawn::spawn_in), which keeps the app's log span" },
+    { path = "tokio::task::JoinSet::spawn_blocking_on", reason = "use ferrobase_log::spawn_in (ferrobase_spawn::spawn_in), which keeps the app's log span" },
+    { path = "tokio::task::JoinSet::spawn_local", reason = "use ferrobase_log::spawn_in (ferrobase_spawn::spawn_in), which keeps the app's log span" },
+    { path = "tokio::task::JoinSet::spawn_local_on", reason = "use ferrobase_log::spawn_in (ferrobase_spawn::spawn_in), which keeps the app's log span" },
+    { path = "tokio::task::LocalSet::spawn_local", reason = "use ferrobase_log::spawn (ferrobase_spawn::spawn), which keeps the app's log span" },
     { path = "tokio::runtime::Handle::spawn", reason = "use ferrobase_log::spawn_on (ferrobase_spawn::spawn_on), which keeps the app's log span" },
     { path = "tokio::runtime::Handle::spawn_blocking", reason = "use ferrobase_log::spawn_blocking_on (ferrobase_spawn::spawn_blocking_on), which keeps the app's log span" },
     { path = "tokio::runtime::Runtime::spawn", reason = "use ferrobase_log::spawn_on (ferrobase_spawn::spawn_on), which keeps the app's log span" },

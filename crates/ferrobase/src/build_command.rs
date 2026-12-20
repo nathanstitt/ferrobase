@@ -248,20 +248,18 @@ impl Interrupt {
         let mut term = signal(SignalKind::terminate())?;
         let (sender, received) = tokio::sync::watch::channel(None);
         let (counter, count) = tokio::sync::watch::channel(0_u32);
-        // The signals of the whole process: the task starts with no span (the rule of `ferrobase_log::spawn`).
-        // The task lives as long as the process: its handle is dropped, which does not stop it.
-        drop(tracing::Span::none().in_scope(|| {
-            ferrobase_log::spawn(async move {
-                // The process keeps the handlers: each later signal is counted, and a command can act on it.
-                loop {
-                    let name = tokio::select! {
-                        _ = int.recv() => "SIGINT",
-                        _ = term.recv() => "SIGTERM",
-                    };
-                    sender.send_if_modified(|first| first.is_none() && first.replace(name).is_none());
-                    counter.send_modify(|count| *count = count.saturating_add(1));
-                }
-            })
+        // The signals of the whole process: a detached task, with no span of its caller (the rule of
+        // `ferrobase_log::spawn`). The task lives as long as the process: its handle is dropped, which does not stop it.
+        drop(ferrobase_log::spawn_detached(async move {
+            // The process keeps the handlers: each later signal is counted, and a command can act on it.
+            loop {
+                let name = tokio::select! {
+                    _ = int.recv() => "SIGINT",
+                    _ = term.recv() => "SIGTERM",
+                };
+                sender.send_if_modified(|first| first.is_none() && first.replace(name).is_none());
+                counter.send_modify(|count| *count = count.saturating_add(1));
+            }
         }));
         Ok(Self { received, count })
     }

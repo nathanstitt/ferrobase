@@ -23,6 +23,7 @@ pub mod test_support;
 /// The spawn helpers (the crate `ferrobase-spawn`).
 pub use ferrobase_spawn as spawn;
 pub use ferrobase_spawn::{
-    ThreadBuilder, carry, spawn, spawn_blocking, spawn_blocking_on, spawn_in, spawn_on, spawn_scoped, spawn_thread, thread,
+    ThreadBuilder, carry, spawn, spawn_blocking, spawn_blocking_on, spawn_detached, spawn_detached_on, spawn_in, spawn_on, spawn_scoped,
+    spawn_thread, thread,
 };
 pub use route::{LogRoutes, ORG_TARGET, OrgDispatch};
