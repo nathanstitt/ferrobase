@@ -25,9 +25,9 @@ enum Command {
         /// The data directory.
         #[arg(long)]
         data: PathBuf,
-        /// The port on 127.0.0.1; 0 is a free port.
-        #[arg(long, default_value_t = 0)]
-        port: u16,
+        /// The port on 127.0.0.1 (key http.port); 0 is a free port. With no flag and no value of http.port, a free port.
+        #[arg(long)]
+        port: Option<u16>,
         /// The public URL of the server (`http.publicUrl`).
         #[arg(long, value_name = "URL")]
         public_url: String,
@@ -187,12 +187,24 @@ async fn run(command: Command) -> anyhow::Result<u8> {
     let flags = vec![("http.publicUrl".to_string(), public_url)];
     let start = ferrobase::AuthStart { flags, set, ..Default::default() };
     // The same read as `serve`: each `--set` key is read by its group, and a key that no group knows refuses the start.
-    let given = ferrobase::serve_settings::ServeGiven { port: Some(port), ..Default::default() };
-    let read =
-        ferrobase::serve_settings::read(&given, ferrobase::ServerCodeFlags::default(), start, (&data, &app, None), registry()?, sync)?;
+    // A `--port` flag and a `--set http.port` together are refused, as in `serve`.
+    let given = ferrobase::serve_settings::ServeGiven { port, ..Default::default() };
+    let code = ferrobase::ServerCodeFlags::default();
+    ferrobase::serve_settings::refuse_doubled(&given, &code, &start.set)?;
+    let read = ferrobase::serve_settings::read(&given, code, start, (&data, &app, None), registry()?, sync)?;
+    let port = test_port(port, &read);
+    let source_maps = read.source_maps;
     let settings =
         ferrobase::Settings { test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() }, ..read.settings };
-    ferrobase::serve_for_tests(&app, &data, read.port, settings, provider.as_ref()).await.map(|()| 0)
+    ferrobase::serve_for_tests(&app, &data, port, source_maps, settings, provider.as_ref()).await.map(|()| 0)
+}
+
+/// The port of the test server: the `--port` flag, else the value of `http.port` in a layer, else 0 (a free port, in
+/// place of the default 8080 of `serve`).
+fn test_port(flag: Option<u16>, read: &ferrobase::serve_settings::StartRead) -> u16 {
+    let layers = read.settings.layers.as_ref().zip(read.settings.registry.as_ref());
+    let set = layers.is_some_and(|(layers, registry)| layers.raw(registry, "http.port").is_some());
+    if flag.is_some() || set { read.port } else { 0 }
 }
 
 fn main() -> ExitCode {

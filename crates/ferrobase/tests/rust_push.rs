@@ -44,8 +44,15 @@ fn app() -> tempfile::TempDir {
 
 /// The command `ferrobase-test serve` of `app` with `fbtest` active and the `--set` pairs `set`.
 fn serve(app: &Path, data: &Path, set: &[&str]) -> std::process::Command {
+    let mut command = serve_without_port(app, data, set);
+    command.args(["--port", "0"]);
+    command
+}
+
+/// [`serve`] with no `--port` flag.
+fn serve_without_port(app: &Path, data: &Path, set: &[&str]) -> std::process::Command {
     let (app, data) = (app.to_str().expect("a path"), data.to_str().expect("a path"));
-    let mut command = ferrobase_test(&["serve", "--app", app, "--data", data, "--port", "0", "--public-url", PUBLIC_URL]);
+    let mut command = ferrobase_test(&["serve", "--app", app, "--data", data, "--public-url", PUBLIC_URL]);
     for pair in set {
         command.args(["--set", pair]);
     }
@@ -164,4 +171,79 @@ fn the_test_server_refuses_a_misspelled_set_key() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the start stops");
     assert!(stderr.contains("push.sendsPerMinut"), "the message names the key: {stderr}");
+}
+
+/// The names in the data directory `data`, in order.
+fn entries(data: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(data)
+        .expect("the data directory")
+        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Final wave of mail-1b, item R28: the misspelled key of a group that is not auth is refused by the check of
+/// `serve_settings::read`, before the start takes the lock of the data directory. The start of auth refuses it too, but
+/// only after the lock: so the data directory stays empty only when the shared check refused it. The twin: a start
+/// with the right key takes the lock.
+#[test]
+fn the_shared_check_refuses_a_misspelled_key_before_the_start() {
+    let (app, data) = (app(), private_dir());
+    let output = exit_output(&mut serve(app.path(), data.path(), &["push.sendsPerMinut=1"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the start stops");
+    assert!(stderr.contains("push.sendsPerMinut"), "the message names the key: {stderr}");
+    assert_eq!(entries(data.path()), Vec::<String>::new(), "the check refused before the start: {stderr}");
+    let twin = private_dir();
+    let server = start_command(&mut serve(app.path(), twin.path(), &["push.sendsPerMinute=1"]));
+    assert!(entries(twin.path()).contains(&"lock".to_string()), "the twin takes the lock");
+    drop(server);
+}
+
+/// Final wave of mail-1b, item R28: `ferrobase-test serve` reads `http.port` as `serve` does. With no `--port` flag, a
+/// `--set http.port` value out of range refuses the start (the value is read, not dropped); the twin: a value in range
+/// starts. A `--port` flag and a `--set http.port` together are refused as in `serve`.
+#[test]
+fn the_test_server_reads_http_port() {
+    let app = app();
+    let data = private_dir();
+    let output = exit_output(&mut serve_without_port(app.path(), data.path(), &["http.port=70000"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("http.port"), "a value out of range is refused: {stderr}");
+    let twin = private_dir();
+    let server = start_command(&mut serve_without_port(app.path(), twin.path(), &["http.port=0"]));
+    assert_ne!(server.port(), 0, "the twin starts on a free port");
+    drop(server);
+    let doubled = private_dir();
+    let output = exit_output(&mut serve(app.path(), doubled.path(), &["http.port=0"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the start stops");
+    assert!(stderr.contains("--port and --set http.port"), "the doubled value is refused: {stderr}");
+}
+
+/// The source maps in the build directory of `data`.
+fn map_files(data: &Path) -> Vec<String> {
+    let mut maps: Vec<String> = std::fs::read_dir(data.join("build/assets"))
+        .expect("the assets of the build")
+        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".map"))
+        .collect();
+    maps.sort();
+    maps
+}
+
+/// Final wave of mail-1b, item R28: `ferrobase-test serve` reads `http.sourceMaps` as `serve` does: with the key true,
+/// the build has source maps. The twin: with no key, it has none.
+#[test]
+fn the_test_server_reads_http_source_maps() {
+    let app = app();
+    let data = private_dir();
+    let server = start_command(&mut serve(app.path(), data.path(), &["http.sourceMaps=true"]));
+    assert!(!map_files(data.path()).is_empty(), "with http.sourceMaps the build has maps");
+    drop(server);
+    let twin = private_dir();
+    let server = start_command(&mut serve(app.path(), twin.path(), &[]));
+    assert_eq!(map_files(twin.path()), Vec::<String>::new(), "the twin: no maps");
+    drop(server);
 }

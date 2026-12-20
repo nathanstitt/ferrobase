@@ -962,7 +962,8 @@ pub async fn serve(
 /// the wall clock plus an offset, and `POST /api/auth/_test/clock` moves it. Never in the binary `ferrobase`.
 ///
 /// With `provider` (plan Task 35), the provider requests of auth also reach the plain HTTP origin of that test
-/// provider, and the provider signs its ID tokens on the server's clock.
+/// provider, and the provider signs its ID tokens on the server's clock. `port` and `source_maps` are the values that
+/// `serve_settings::read` gives, as for `serve`.
 ///
 /// # Errors
 ///
@@ -972,6 +973,7 @@ pub async fn serve_for_tests(
     app_dir: &Path,
     data: &Path,
     port: u16,
+    source_maps: bool,
     settings: Settings,
     provider: Option<&ferrobase_auth::test_provider::TestProvider>,
 ) -> anyhow::Result<()> {
@@ -989,7 +991,7 @@ pub async fn serve_for_tests(
     let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
     let auth = AuthServe { timer, api, opened };
     let engine_counts = ferrobase_js::EngineCounts::new();
-    serve_with(Serve { app_dir, data, port, source_maps: false, prebuilt: None, settings, auth, engine_counts }).await
+    serve_with(Serve { app_dir, data, port, source_maps, prebuilt: None, settings, auth, engine_counts }).await
 }
 
 /// [`serve`] with its parts: the signals of the process stop it, the ready line goes to stdout, and the counts of the
