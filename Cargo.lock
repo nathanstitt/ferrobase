@@ -2117,6 +2117,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-packages",
+ "ferrobase-spawn",
  "ferrobase-testlog",
  "futures-util",
  "getrandom 0.4.3",

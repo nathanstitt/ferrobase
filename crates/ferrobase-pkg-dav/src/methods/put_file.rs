@@ -218,6 +218,7 @@ impl Put<'_> {
             }
             PutError::Cut => refusal(400, "body_cut"),
             PutError::Invalid(_) => refusal(400, "dav_bad_name"),
+            PutError::ReadOnly => DavError::ReadOnly,
             PutError::Storage(_) => {
                 tracing::error!(event = "dav_put_failed", "the files service could not store the body of a PUT");
                 server_error()

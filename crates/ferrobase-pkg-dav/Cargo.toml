@@ -20,6 +20,8 @@ ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-data = { path = "../ferrobase-data" }
 # The Basic sign-in (`auth.rs`): `VerifiedUser` and `BasicRefusal` of `PackageAuth::verify_basic`.
 ferrobase-auth = { path = "../ferrobase-auth" }
+# The spawns of tasks and blocking work, which keep the log span of the org (plan 9-1, ruling 16).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 axum.workspace = true
 # The chunks of a PUT body on their way to `PackageFiles::put`.
 bytes.workspace = true

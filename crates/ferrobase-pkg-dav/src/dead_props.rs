@@ -73,8 +73,10 @@ fn query_error(error: &QueryError) -> DavError {
 }
 
 fn write_error(error: &WriteError) -> DavError {
-    if matches!(error, WriteError::Busy) {
-        return DavError::Busy { retry_after: 1 };
+    match error {
+        WriteError::Busy => return DavError::Busy { retry_after: 1 },
+        WriteError::ReadOnly => return DavError::ReadOnly,
+        _ => {}
     }
     tracing::error!(event = "dav_props_failed", code = error.code(), "a write of the dead properties failed");
     server_error()
