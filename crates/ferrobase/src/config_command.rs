@@ -558,6 +558,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "convert.memoryMb" => plain(json!(serve.convert.memory_mb)),
         "convert.cpuMs" => plain(json!(serve.convert.cpu_ms)),
         "convert.timeoutMs" => plain(millis(serve.convert.timeout)),
+        "convert.requireLandlock" => plain(json!(serve.convert.require_landlock)),
         "serverCode.writeRuntimes" => derived(json!(code.write_runtimes)),
         "serverCode.sharedThreads" => derived(json!(code.shared_threads)),
         "serverCode.serverSessions" => derived(json!(code.server_sessions)),

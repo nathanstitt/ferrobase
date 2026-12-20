@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
 
-/// The five settings of spec 19.
+/// The five settings of spec 19, and `convert.requireLandlock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConvertSettings {
     /// The number of workers that can run at the same time (`convert.workers`).
@@ -27,11 +27,36 @@ pub struct ConvertSettings {
     pub cpu_ms: u64,
     /// The wall time of a worker; at its end the service kills the worker (`convert.timeoutMs`).
     pub timeout: Duration,
+    /// On Linux, a worker on a kernel with no Landlock refuses to run, and each call is `convert_failed`
+    /// (`convert.requireLandlock`, default true). When false, the worker runs there with no read limit, and the
+    /// service logs a WARN. No effect on another system: the worker has no read limit there.
+    pub require_landlock: bool,
 }
 
 impl Default for ConvertSettings {
     fn default() -> ConvertSettings {
-        ConvertSettings { workers: 2, wait: Duration::from_secs(30), memory_mb: 1024, cpu_ms: 60_000, timeout: Duration::from_secs(120) }
+        ConvertSettings {
+            workers: 2,
+            wait: Duration::from_secs(30),
+            memory_mb: 1024,
+            cpu_ms: 60_000,
+            timeout: Duration::from_secs(120),
+            require_landlock: true,
+        }
+    }
+}
+
+/// The one log line of a service about Landlock: none when the kernel has it or the system is not Linux.
+fn log_landlock(require: bool, kernel_has_landlock: bool) {
+    if kernel_has_landlock || !cfg!(target_os = "linux") {
+        return;
+    }
+    if require {
+        tracing::error!(
+            "the kernel has no Landlock, so each conversion fails (convert_failed); set convert.requireLandlock to false to convert with no read limit"
+        );
+    } else {
+        tracing::warn!("the kernel has no Landlock: the convert workers run with no read limit (convert.requireLandlock is false)");
     }
 }
 
@@ -212,16 +237,22 @@ struct Reply {
 pub struct Convert {
     settings: ConvertSettings,
     command: Arc<WorkerCommand>,
+    /// The folders that each worker can read under its read limit (`read_limit::worker_read_dirs`).
+    read_dirs: Arc<Vec<PathBuf>>,
     places: Arc<Semaphore>,
     probes: Probes,
 }
 
 impl Convert {
-    /// A service with `settings.workers` places.
+    /// A service with `settings.workers` places. On Linux it finds the font folders of the read limit, and logs one
+    /// line when the kernel has no Landlock: an ERROR when `require_landlock` is true (each call then fails), else a
+    /// WARN (the workers run with no read limit).
     pub fn new(settings: ConvertSettings, command: WorkerCommand) -> Convert {
         // `Semaphore::new` panics over `MAX_PERMITS`; no machine runs that many workers.
         let places = Arc::new(Semaphore::new(settings.workers.min(Semaphore::MAX_PERMITS)));
-        Convert { settings, command: Arc::new(command), places, probes: Probes::default() }
+        log_landlock(settings.require_landlock, crate::read_limit::kernel_has_landlock());
+        let read_dirs = Arc::new(crate::read_limit::worker_read_dirs());
+        Convert { settings, command: Arc::new(command), read_dirs, places, probes: Probes::default() }
     }
 
     /// The settings that the service was made with.
@@ -303,7 +334,13 @@ impl Convert {
         let Ok(Ok(place)) = tokio::time::timeout(self.settings.wait, Arc::clone(&self.places).acquire_owned()).await else {
             return Err(Cause::Busy);
         };
-        let job = Job { settings: self.settings, command: Arc::clone(&self.command), probes: self.probes.clone(), gated };
+        let job = Job {
+            settings: self.settings,
+            command: Arc::clone(&self.command),
+            probes: self.probes.clone(),
+            gated,
+            read_dirs: Arc::clone(&self.read_dirs),
+        };
         let task = tokio::spawn(async move {
             let result = job.run(header, data).await;
             drop(place);
@@ -460,6 +497,7 @@ struct Job {
     command: Arc<WorkerCommand>,
     probes: Probes,
     gated: bool,
+    read_dirs: Arc<Vec<PathBuf>>,
 }
 
 impl Job {
@@ -472,6 +510,16 @@ impl Job {
             .arg(self.settings.memory_mb.to_string())
             .arg("--cpu-ms")
             .arg(self.settings.cpu_ms.to_string())
+            // The read limit: the private directory, and the font folders (read only).
+            .arg("--tmpdir")
+            .arg(dir.path());
+        for read_dir in self.read_dirs.iter() {
+            command.arg("--read-dir").arg(read_dir);
+        }
+        if !self.settings.require_landlock {
+            command.arg("--landlock-optional");
+        }
+        command
             .env_clear()
             .env("TMPDIR", dir.path())
             .current_dir(dir.path())
@@ -582,12 +630,25 @@ async fn read_answer(stdout: &mut ChildStdout) -> Result<(Answer, Option<Vec<u8>
     Ok((answer, data))
 }
 
+/// What an exit code of a worker with no answer means (`worker::run`).
+fn exit_reason(code: i32) -> &'static str {
+    match code {
+        2 => "a bad argument of the worker",
+        3 => {
+            "the worker did not set up its limits: the descriptor close, a resource limit, the read limit (also a kernel with no Landlock when convert.requireLandlock is true) or the network filter"
+        }
+        4 => "the degradation collector of the worker did not start",
+        _ => "",
+    }
+}
+
 /// The result of a worker that ended within the wall time.
 fn finish(answer: Result<(Answer, Option<Vec<u8>>), Cause>, status: std::io::Result<std::process::ExitStatus>) -> Result<Reply, Cause> {
     let (answer, data) = match answer {
         Ok(answer) => answer,
         Err(cause) => {
-            tracing::warn!(%cause, ?status, "the convert worker gave no valid answer");
+            let reason = status.as_ref().ok().and_then(std::process::ExitStatus::code).map_or("", exit_reason);
+            tracing::warn!(%cause, ?status, reason, "the convert worker gave no valid answer");
             return Err(cause);
         }
     };
@@ -770,6 +831,24 @@ mod tests {
         assert_eq!(settings.memory_mb, 1024);
         assert_eq!(settings.cpu_ms, 60_000);
         assert_eq!(settings.timeout, Duration::from_secs(120));
+        // Fail closed: a kernel with no Landlock fails each call unless the owner of the server allows it.
+        assert!(settings.require_landlock);
+    }
+
+    // The log line of a worker that ends with no answer names the reason of its exit code.
+    #[test]
+    fn an_exit_with_no_answer_is_logged_with_its_reason() {
+        use std::os::unix::process::ExitStatusExt;
+        let ((), lines) = logged(|| {
+            let result = finish(Err(Cause::Frame(FrameError::Closed)), Ok(std::process::ExitStatus::from_raw(3 << 8)));
+            assert!(matches!(result, Err(Cause::Frame(FrameError::Closed))), "result: {:?}", result.map(|_| ()));
+        });
+        assert!(lines.iter().any(|line| line.contains("the read limit") && line.contains("Landlock")), "lines: {lines:?}");
+        // The twin: a signal (no exit code) has no reason of a set-up step.
+        let ((), lines) = logged(|| {
+            let _ = finish(Err(Cause::Frame(FrameError::Closed)), Ok(std::process::ExitStatus::from_raw(9)));
+        });
+        assert!(lines.iter().all(|line| !line.contains("Landlock")), "lines: {lines:?}");
     }
 
     #[test]

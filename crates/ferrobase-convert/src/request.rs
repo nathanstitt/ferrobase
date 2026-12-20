@@ -118,6 +118,14 @@ pub enum Op {
     #[cfg(feature = "test-support")]
     #[serde(rename = "test.crash")]
     TestCrash,
+    /// Test operation: read the file `path` whole, and answer the count of bytes, or the error kind and the raw OS error.
+    /// A refused read is also a degradation of the answer, with the path.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.read")]
+    TestRead {
+        /// The path of the file.
+        path: String,
+    },
 }
 
 /// The header frame of a request.

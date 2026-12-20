@@ -8,6 +8,10 @@ mod server_code;
 #[allow(dead_code, reason = "each test binary uses a part of the helpers")]
 mod common;
 
+#[cfg(target_os = "linux")]
+#[path = "common/fonts.rs"]
+mod fonts;
+
 use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
 use ferrobase_convert::model_depth::MAX_MODEL_DEPTH;
 use ferrobase_convert::request::{ModelFormat, Op};
@@ -268,6 +272,40 @@ async fn the_service_spawn_has_no_env_and_three_descriptors() {
     assert_eq!(names, ["TMPDIR"], "only the private directory is set");
     // The twin: the process of the test has variables, which the worker does not get.
     assert!(std::env::vars_os().count() > 0);
+}
+
+// LL3 through the service: the workers act as on a kernel with no Landlock (`--test-landlock-unsupported`). With
+// `convert.requireLandlock` true (the default) each call is `convert_failed`; with false the conversion passes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_kernel_without_landlock_fails_closed_through_the_service() {
+    let args = vec![OsString::from("convert-worker"), OsString::from("--test-landlock-unsupported")];
+    let command = WorkerCommand { program: env!("CARGO_BIN_EXE_ferrobase").into(), args };
+    let required = Convert::new(settings(), command.clone());
+    let result = required.file(hello_docx(), "docx", "pdf").await;
+    assert!(matches!(result, Err(ConvertError::Failed)), "result: {result:?}");
+    let cause = required.run_test_op(Op::TestEnv).await;
+    assert!(matches!(cause, Err(Cause::Frame(FrameError::Closed))), "an exit with no answer: {cause:?}");
+    // The twin: the same workers with `convert.requireLandlock` false convert.
+    let optional = Convert::new(ConvertSettings { require_landlock: false, ..settings() }, command);
+    let pdf = optional.file(hello_docx(), "docx", "pdf").await;
+    assert!(pdf.as_ref().is_ok_and(|pdf| pdf.bytes.starts_with(b"%PDF-")), "the docx converts with no read limit: {:?}", pdf.err());
+}
+
+// LL2 through the service: it gives its workers the font folders, so a conversion in an installed font finds the font
+// under the read limit.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_service_gives_its_workers_the_font_folders() {
+    let (_, family) = fonts::installed_font();
+    let html = format!(r#"<p style="font-family: '{family}'">Hello</p>"#);
+    let pdf = service().file(html.clone().into_bytes(), "html", "pdf").await.expect("the html converts to pdf");
+    assert!(pdf.bytes.starts_with(b"%PDF-"));
+    assert!(pdf.warnings.iter().all(|warning| !warning.message.contains("no face")), "{family}: {:?}", pdf.warnings);
+    // The twin: a family that is not installed is substituted, and the degradation says so.
+    let missing = service().file(b"<p style=\"font-family: 'No Such Family'\">Hello</p>".to_vec(), "html", "pdf").await;
+    let missing = missing.expect("the html converts to pdf");
+    assert!(missing.warnings.iter().any(|warning| warning.message.contains("no face")), "{:?}", missing.warnings);
 }
 
 // K7

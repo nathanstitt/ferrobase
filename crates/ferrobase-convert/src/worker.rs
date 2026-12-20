@@ -2,9 +2,11 @@
 //! reads one request from stdin, runs it, and writes one answer to stdout. One process runs one conversion.
 use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
 use crate::model_depth::{MAX_MODEL_DEPTH, depth_within};
+use crate::read_limit::{self, Applied, ReadLimit};
 use crate::request::{Answer, Degradation, ModelFormat, Op, Request, WorkerError};
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use tracing::field::{Field, Visit};
@@ -68,15 +70,18 @@ pub struct Limits {
 }
 
 /// The worker: parse `--memory-mb` and `--cpu-ms` of argv, set the limits, then read one request from stdin and write
-/// one answer to stdout. The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when the
-/// inherited descriptors cannot be closed or a limit or the network filter cannot be set (no request is read), 4 when
-/// the degradation collector cannot start (no request is read), and 1 when the answer cannot be written.
+/// one answer to stdout. The steps, in order: the argument parse, the close of each descriptor above 2, the resource
+/// limits, the read limit (Landlock, Linux only), the network filter, the degradation collector, then the first read.
+/// The exit code is 0 after an answer (also a failed one), 2 for a bad argument, 3 when the inherited descriptors cannot
+/// be closed, a resource limit, the read limit or the network filter cannot be set, or the kernel has no Landlock and
+/// `--landlock-optional` is not given (no request is read), 4 when the degradation collector cannot start (no request
+/// is read), and 1 when the answer cannot be written.
 ///
-/// Call only as the first step of a process's main: it closes each descriptor above 2, and sets the limits, the network
-/// filter and the global `tracing` subscriber of the whole process.
+/// Call only as the first step of a process's main: it closes each descriptor above 2, and sets the limits, the read
+/// limit, the network filter and the global `tracing` subscriber of the whole process.
 pub fn run() -> ExitCode {
-    let limits = match parse_args(std::env::args_os().skip(2)) {
-        Ok(limits) => limits,
+    let args = match parse_args(std::env::args_os().skip(2)) {
+        Ok(args) => args,
         Err(message) => {
             eprintln!("error: {message}");
             return ExitCode::from(EXIT_BAD_ARGUMENT);
@@ -88,7 +93,12 @@ pub fn run() -> ExitCode {
         eprintln!("error: {message}");
         return ExitCode::from(EXIT_LIMIT);
     }
-    if let Err(message) = apply_limits(&limits) {
+    if let Err(message) = apply_limits(&args.limits) {
+        eprintln!("error: {message}");
+        return ExitCode::from(EXIT_LIMIT);
+    }
+    // Before the network filter, because the set-up of Landlock uses system calls of its own.
+    if let Err(message) = limit_reads(&args) {
         eprintln!("error: {message}");
         return ExitCode::from(EXIT_LIMIT);
     }
@@ -118,16 +128,72 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// `--memory-mb N --cpu-ms N` in any order, each once, each at least 1.
-fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Limits, String> {
+/// The arguments of the worker.
+#[derive(Debug)]
+struct Args {
+    limits: Limits,
+    read_limit: ReadLimit,
+    /// False with `--landlock-optional`: on a kernel with no Landlock the worker runs with no read limit.
+    require_landlock: bool,
+    /// `--test-landlock-unsupported` (test-support only): the worker acts as on a kernel with no Landlock.
+    #[cfg(feature = "test-support")]
+    landlock_unsupported: bool,
+}
+
+/// Limit the reads of the worker (`read_limit`). A kernel with no Landlock is an error unless `--landlock-optional` is
+/// given (fail closed). On a system other than Linux there is no limit (ruling 6).
+fn limit_reads(args: &Args) -> Result<(), String> {
+    // The test argument acts only where Landlock exists: on another system the worker never limits its reads.
+    #[cfg(feature = "test-support")]
+    let applied = if args.landlock_unsupported && cfg!(target_os = "linux") {
+        Ok(Applied::KernelWithout)
+    } else {
+        read_limit::apply(&args.read_limit)
+    };
+    #[cfg(not(feature = "test-support"))]
+    let applied = read_limit::apply(&args.read_limit);
+    match applied? {
+        Applied::Limited | Applied::NotLinux => Ok(()),
+        Applied::KernelWithout if !args.require_landlock => Ok(()),
+        Applied::KernelWithout => Err("the kernel has no Landlock, and the read limit is required".to_string()),
+    }
+}
+
+/// `--memory-mb N --cpu-ms N --tmpdir PATH` in any order, each once, the numbers each at least 1 and the path absolute;
+/// then zero or more `--read-dir PATH` (absolute), and `--landlock-optional` at most once.
+fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut memory_mb = None;
     let mut cpu_ms = None;
+    let mut tmpdir = None;
+    let mut read_dirs = Vec::new();
+    let mut landlock_optional = false;
+    #[cfg(feature = "test-support")]
+    let mut landlock_unsupported = false;
     let mut args = args;
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
             Some("--memory-mb") => &mut memory_mb,
             Some("--cpu-ms") => &mut cpu_ms,
-            _ => return Err(format!("unknown argument {name:?}")),
+            Some(flag @ ("--tmpdir" | "--read-dir")) => {
+                let path = args.next().map(PathBuf::from).filter(|path| path.is_absolute());
+                let path = path.ok_or_else(|| format!("the value of {flag} is missing or not an absolute path"))?;
+                if flag == "--read-dir" {
+                    read_dirs.push(path);
+                } else if tmpdir.replace(path).is_some() {
+                    return Err("--tmpdir is repeated".to_string());
+                }
+                continue;
+            }
+            Some("--landlock-optional") if !landlock_optional => {
+                landlock_optional = true;
+                continue;
+            }
+            #[cfg(feature = "test-support")]
+            Some("--test-landlock-unsupported") if !landlock_unsupported => {
+                landlock_unsupported = true;
+                continue;
+            }
+            _ => return Err(format!("unknown or repeated argument {name:?}")),
         };
         let value = args.next().and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()));
         match value {
@@ -135,12 +201,18 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Limits, String> {
             _ => return Err(format!("the value of {name:?} is missing, repeated, or not a number of at least 1")),
         }
     }
-    let (Some(memory_mb), Some(cpu_ms)) = (memory_mb, cpu_ms) else {
-        return Err("--memory-mb and --cpu-ms are both needed".to_string());
+    let (Some(memory_mb), Some(cpu_ms), Some(tmpdir)) = (memory_mb, cpu_ms, tmpdir) else {
+        return Err("--memory-mb, --cpu-ms and --tmpdir are each needed".to_string());
     };
     let memory_bytes = memory_mb.checked_mul(1024 * 1024).ok_or("--memory-mb is too large")?;
-    // `RLIMIT_CPU` is in seconds, so a part of a second is rounded up.
-    Ok(Limits { memory_bytes, cpu_seconds: cpu_ms.div_ceil(1000), file_bytes: MAX_OUTPUT_BYTES })
+    Ok(Args {
+        // `RLIMIT_CPU` is in seconds, so a part of a second is rounded up.
+        limits: Limits { memory_bytes, cpu_seconds: cpu_ms.div_ceil(1000), file_bytes: MAX_OUTPUT_BYTES },
+        read_limit: ReadLimit { tmpdir, read_dirs },
+        require_landlock: !landlock_optional,
+        #[cfg(feature = "test-support")]
+        landlock_unsupported,
+    })
 }
 
 /// Close each descriptor above 2. On Linux one `close_range` call does it. A kernel older than 5.9 has no
@@ -433,6 +505,7 @@ mod test_ops {
             Op::TestTmpdir => tmpdir(),
             Op::TestBadFrame { header, length, body } => bad_frame(header.as_deref(), length, body),
             Op::TestAnswer { header, data } => raw_answer(&header, data.as_deref()),
+            Op::TestRead { path } => read(&path),
             Op::TestCrash => std::process::abort(),
             _ => Err(failed("not a test operation")),
         }
@@ -515,6 +588,21 @@ mod test_ops {
                 "kind": format!("{:?}", error.kind()),
                 "os": error.raw_os_error(),
             }),
+        };
+        serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
+    }
+
+    /// One read of the file `path`. A refusal (`EACCES`, the read limit) is a WARN event too, so that it is in the
+    /// degradations of the answer with its path.
+    fn read(path: &str) -> Result<Vec<u8>, WorkerError> {
+        let report = match std::fs::read(path) {
+            Ok(bytes) => serde_json::json!({ "read": true, "bytes": bytes.len() }),
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    tracing::warn!("the read limit refused a read of {path}");
+                }
+                serde_json::json!({ "read": false, "kind": format!("{:?}", error.kind()), "os": error.raw_os_error() })
+            }
         };
         serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
     }

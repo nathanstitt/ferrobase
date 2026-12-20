@@ -1,5 +1,9 @@
 //! The hidden `ferrobase convert-worker` command: its limits, its three descriptors, its empty environment, and one
 //! conversion for each kind of operation. Each test starts the binary of this crate and speaks the frames of the pipe.
+#[cfg(target_os = "linux")]
+#[path = "common/fonts.rs"]
+mod fonts;
+
 use ferrobase_convert::frame::{MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
 use ferrobase_convert::request::{Answer, Degradation, Op, Request, WorkerError};
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -33,9 +37,28 @@ impl Run {
     }
 }
 
-/// Start the worker with an empty environment and the given arguments, send the raw bytes, close stdin, and read what
-/// the worker wrote.
+/// A private directory of the test (mode 0700): the `--tmpdir` of a worker, or a place outside it.
+fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("the directory is made")
+}
+
+/// Start the worker with an empty environment, the given arguments and a new private directory as `--tmpdir`, send the
+/// raw bytes, close stdin, and read what the worker wrote.
 fn run_raw(args: &[&str], stdin_bytes: &[u8]) -> Run {
+    let tmpdir = private_dir();
+    run_in(tmpdir.path(), args, stdin_bytes)
+}
+
+/// [`run_raw`] with the private directory `tmpdir`.
+fn run_in(tmpdir: &std::path::Path, args: &[&str], stdin_bytes: &[u8]) -> Run {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ferrobase"));
+    command.arg("convert-worker").args(args).arg("--tmpdir").arg(tmpdir);
+    run_command(command, stdin_bytes)
+}
+
+/// [`run_raw`] with the arguments as they are: no `--tmpdir` is added.
+fn run_exact(args: &[&str], stdin_bytes: &[u8]) -> Run {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ferrobase"));
     command.arg("convert-worker").args(args);
     run_command(command, stdin_bytes)
@@ -242,6 +265,29 @@ fn a_bad_argument_is_exit_2() {
         assert_eq!(run.status.code(), Some(2), "args: {args:?}");
         assert!(run.answer.is_none(), "args: {args:?}");
     }
+    // The paths of the read limit: `--tmpdir` once and absolute, each `--read-dir` absolute, `--landlock-optional` once.
+    // These have no `--tmpdir` added.
+    let bad_paths: [&[&str]; 7] = [
+        &["--memory-mb", "1024", "--cpu-ms", "1000"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir", "relative"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir", "/a", "--tmpdir", "/b"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir", "/a", "--read-dir", "relative"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir", "/a", "--read-dir"],
+        &["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir", "/a", "--landlock-optional", "--landlock-optional"],
+    ];
+    let request = request_bytes(Op::TestEnv, None);
+    for args in bad_paths {
+        let run = run_exact(args, &request);
+        assert_eq!(run.status.code(), Some(2), "args: {args:?}");
+        assert!(run.answer.is_none(), "args: {args:?}");
+    }
+    // The twin: the same paths, each once and absolute, pass.
+    let tmpdir = private_dir();
+    let tmpdir = tmpdir.path().to_str().expect("the path is UTF-8");
+    let args = ["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir", tmpdir, "--read-dir", "/", "--landlock-optional"];
+    let run = run_exact(&args, &request);
+    assert!(run.ok(), "answer: {:?}, status: {:?}", run.answer, run.status);
     // The twin: the order of the two flags does not matter.
     let run = run_with(&["--cpu-ms", "60000", "--memory-mb", "1024"], Op::TestEnv, None);
     assert!(run.ok(), "answer: {:?}", run.answer);
@@ -278,9 +324,10 @@ fn the_worker_has_three_descriptors_and_no_env() {
 // descriptors only, and the tests that run at the same time hold the low numbers.
 #[test]
 fn an_inherited_descriptor_is_closed() {
+    let tmpdir = private_dir();
     let mut command = std::process::Command::new("/bin/bash");
-    let script = "exec 99</dev/null && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000";
-    command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]);
+    let script = "exec 99</dev/null && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000 --tmpdir \"$1\"";
+    command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]).arg(tmpdir.path());
     let run = run_command(command, &request_bytes(Op::TestFds, None));
     assert!(run.ok(), "answer: {:?}, status: {:?}", run.answer, run.status);
     let listed: Vec<u64> = serde_json::from_slice(run.data()).expect("the descriptors are a JSON list");
@@ -300,8 +347,10 @@ fn a_limit_that_cannot_be_set_is_exit_3() {
     // The limit of 10 s (soft and hard) is below the 60 s that the worker asks for, and a process cannot raise a hard
     // limit. The test assumes a user who is not root (root can raise it); the CI runners are not root. The `&&` stops
     // the exec when the `ulimit` fails, so the worker never runs with no limit.
+    let tmpdir = private_dir();
     let mut command = std::process::Command::new("/bin/sh");
-    command.args(["-c", "ulimit -t 10 && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000", env!("CARGO_BIN_EXE_ferrobase")]);
+    let script = "ulimit -t 10 && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000 --tmpdir \"$1\"";
+    command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]).arg(tmpdir.path());
     let run = run_command(command, &request_bytes(Op::TestEnv, None));
     assert_eq!(run.status.code(), Some(3), "status: {:?}", run.status);
     assert!(run.answer.is_none(), "no request is read: {:?}", run.answer);
@@ -332,4 +381,124 @@ fn the_worker_cannot_connect() {
         accepted.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
         "the listener saw a connection: {accepted:?}"
     );
+}
+
+/// The arguments of a worker that acts as on a kernel with no Landlock, and runs with no read limit.
+#[cfg(target_os = "linux")]
+const NO_LANDLOCK: [&str; 2] = ["--test-landlock-unsupported", "--landlock-optional"];
+
+/// The report of a `test.read` of `path` by a worker with the private directory `tmpdir` and the arguments `args`.
+#[cfg(target_os = "linux")]
+fn read_report(tmpdir: &std::path::Path, args: &[&str], path: &std::path::Path) -> (serde_json::Value, Vec<Degradation>) {
+    let path = path.to_str().expect("the path is UTF-8").to_string();
+    let run = run_in(tmpdir, args, &request_bytes(Op::TestRead { path }, None));
+    assert!(run.ok(), "answer: {:?}, status: {:?}", run.answer, run.status);
+    (serde_json::from_slice(run.data()).expect("the report is JSON"), run.warnings().to_vec())
+}
+
+/// The arguments of a worker: the limits of the other tests, and `--read-dir` for each of `dirs`.
+#[cfg(target_os = "linux")]
+fn with_read_dirs(dirs: &[std::path::PathBuf]) -> Vec<String> {
+    let mut args: Vec<String> = DEFAULT_ARGS.iter().map(|arg| (*arg).to_string()).collect();
+    for dir in dirs {
+        args.push("--read-dir".to_string());
+        args.push(dir.to_str().expect("the path is UTF-8").to_string());
+    }
+    args
+}
+
+// LL1. The test's own directory stands for the data directory of the server: the worker cannot read a file there.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_worker_cannot_read_outside_its_paths() {
+    let tmpdir = private_dir();
+    let inside = tmpdir.path().join("inside.txt");
+    std::fs::write(&inside, b"inside").expect("the file is written");
+    let data = private_dir();
+    let outside = data.path().join("data.db");
+    std::fs::write(&outside, b"a secret of the server").expect("the file is written");
+    let (refused, warnings) = read_report(tmpdir.path(), &DEFAULT_ARGS, &outside);
+    assert_eq!(refused, serde_json::json!({ "read": false, "kind": "PermissionDenied", "os": 13 }), "EACCES expected");
+    let path = outside.display().to_string();
+    assert!(warnings.iter().any(|warning| warning.message.contains(&path)), "the refusal is logged with its path: {warnings:?}");
+    // The twin: a file inside the private directory is read.
+    let (allowed, warnings) = read_report(tmpdir.path(), &DEFAULT_ARGS, &inside);
+    assert_eq!(allowed, serde_json::json!({ "read": true, "bytes": 6 }));
+    assert!(warnings.is_empty(), "warnings: {warnings:?}");
+    // The twin: with no read limit, the same file outside is read, so the refusal above is the limit's.
+    let args: Vec<&str> = DEFAULT_ARGS.iter().chain(&NO_LANDLOCK).copied().collect();
+    let (unlimited, _) = read_report(tmpdir.path(), &args, &outside);
+    assert_eq!(unlimited, serde_json::json!({ "read": true, "bytes": 22 }));
+}
+
+/// A docx of one paragraph "Hello" in the font family `family`.
+#[cfg(target_os = "linux")]
+fn docx_in(family: &str) -> Vec<u8> {
+    use omnidoc_docx::{Block, Document, ParaChild, Paragraph, Run, RunContent, RunProps};
+    let props = RunProps { family: Some(family.to_string()), ..RunProps::default() };
+    let run = Run { props, content: RunContent::Text("Hello".to_string()), kept: None };
+    let paragraph = Paragraph { props: Default::default(), content: vec![ParaChild::Run(run)], kept: None };
+    let document = Document { body: vec![Block::Paragraph(paragraph)], ..Document::default() };
+    document.to_bytes().expect("the document is written")
+}
+
+/// The PDF of `input` (of the format `from`) by a worker with `args`, under the limit and with no limit, and the
+/// degradations of each.
+#[cfg(target_os = "linux")]
+fn pdf_with_and_without_the_limit(args: &[&str], from: &str, input: &[u8]) -> [(Vec<u8>, Vec<Degradation>); 2] {
+    let tmpdir = private_dir();
+    let request = request_bytes(file_op(from, "pdf"), Some(input));
+    let unlimited_args: Vec<&str> = args.iter().copied().chain(NO_LANDLOCK).collect();
+    [args, &unlimited_args].map(|args| {
+        let run = run_in(tmpdir.path(), args, &request);
+        assert!(run.ok(), "{from}, args {args:?}: answer: {:?}, status: {:?}", run.answer, run.status);
+        assert!(run.data().starts_with(b"%PDF-"));
+        (run.data().to_vec(), run.warnings().to_vec())
+    })
+}
+
+// LL2. The service gives the font folders that omnidoc reads (`read_limit::worker_read_dirs`). A conversion that renders
+// text in an installed font gives the same PDF and the same degradations under the limit as with no limit: the limit
+// refuses no read that the conversion needs. A font file under the fallback folder of omnidoc is read under the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_font_read_works_under_the_limit() {
+    let dirs = ferrobase_convert::read_limit::worker_read_dirs();
+    assert!(!dirs.is_empty(), "the service gives no read folder");
+    let (font, family) = fonts::installed_font();
+    let args = with_read_dirs(&dirs);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The HTML path of omnidoc finds its fonts on the system (the docx path of this omnidoc uses its bundled fonts only).
+    let html = format!(r#"<p style="font-family: '{family}'">Hello</p>"#);
+    let [(limited, limited_warnings), (unlimited, unlimited_warnings)] = pdf_with_and_without_the_limit(&args, "html", html.as_bytes());
+    assert!(unlimited_warnings.iter().all(|warning| !warning.message.contains("no face")), "{family}: {unlimited_warnings:?}");
+    assert_eq!(limited_warnings, unlimited_warnings, "{family}");
+    assert!(limited == unlimited, "{family}: the PDF under the limit differs from the PDF with no limit (with {dirs:?})");
+    // A docx in that family converts under the limit too.
+    let [(limited, _), (unlimited, _)] = pdf_with_and_without_the_limit(&args, "docx", &docx_in(&family));
+    assert!(limited == unlimited, "{family}: the PDF of the docx under the limit differs from the PDF with no limit");
+    let tmpdir = private_dir();
+    let (read, warnings) = read_report(tmpdir.path(), &args, &font);
+    assert_eq!(read["read"], true, "{} under the limit with {dirs:?}: {read}, {warnings:?}", font.display());
+    // The twin: with no read folder, the same font is refused.
+    let (refused, _) = read_report(tmpdir.path(), &DEFAULT_ARGS, &font);
+    assert_eq!(refused["os"], 13, "{refused}");
+}
+
+// LL3. A kernel with no Landlock cannot be made in CI, so the test-support argument `--test-landlock-unsupported` makes
+// the worker act as on one. With the read limit required (the default) the worker refuses to run: exit 3, and no
+// request is read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kernel_without_landlock_fails_closed() {
+    let request = request_bytes(file_op("docx", "pdf"), Some(&hello_docx()));
+    let args: Vec<&str> = DEFAULT_ARGS.iter().copied().chain(["--test-landlock-unsupported"]).collect();
+    let refused = run_raw(&args, &request);
+    assert_eq!(refused.status.code(), Some(3), "status: {:?}", refused.status);
+    assert!(refused.answer.is_none(), "no request is read: {:?}", refused.answer);
+    // The twin: with `--landlock-optional` (`convert.requireLandlock` false) the conversion passes.
+    let args: Vec<&str> = DEFAULT_ARGS.iter().chain(&NO_LANDLOCK).copied().collect();
+    let optional = run_raw(&args, &request);
+    assert!(optional.ok(), "answer: {:?}, status: {:?}", optional.answer, optional.status);
+    assert!(optional.data().starts_with(b"%PDF-"));
 }

@@ -38,9 +38,13 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
 libc.workspace = true
 
-# The network filter of the worker (ruling 5): a safe API over the filter install.
+# The network filter of the worker (ruling 5): a safe API over the filter install. `landlock`: the read limit of the
+# worker, a safe API over Landlock. `fontconfig-parser`: the service finds the font folders of the read limit in the
+# fontconfig files, as omnidoc finds its system fonts.
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler.workspace = true
+landlock.workspace = true
+fontconfig-parser.workspace = true
 
 [dev-dependencies]
 # Names the workspace entry, as `ferrobase-sync` does.
