@@ -1065,7 +1065,8 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
         });
     }
     // Workers of the whole process: detached, with no span of an org.
-    let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config::router(shard.clone())).into_future());
+    let config_router = ferrobase_tls::linger::lingering(config::router(shard.clone()));
+    let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config_router).into_future());
     let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard)));
     let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard)));
     let ready = protocol::Ready {

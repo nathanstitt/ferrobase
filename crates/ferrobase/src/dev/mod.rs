@@ -163,7 +163,8 @@ where
     // axum gives the peer address (`ConnectInfo<SocketAddr>`, for the guard) of a `TapIo` listener of any kind, and of
     // no other listener of ours: the tap does nothing more.
     let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
-    // The guard reads the peer of each connection (spec 13 of 5e).
+    // The guard reads the peer of each connection (spec 13 of 5e). An unread request body is read after the answer.
+    let router = ferrobase_tls::linger::lingering(router);
     let serve = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>());
     (Box::pin(std::future::IntoFuture::into_future(serve)), on_closed)
 }

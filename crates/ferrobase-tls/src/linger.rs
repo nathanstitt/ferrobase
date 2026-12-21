@@ -10,8 +10,14 @@
 //! [`Linger::wait`] the task drops the body, and hyper closes the connection as before.
 //!
 //! Each serve path applies it: [`crate::public_serve::serve_connection`] (the TLS listener, port 80 and the HTTP
-//! socket of a shard) wraps its router in [`LingerService`], and the loopback listener (`axum::serve`) adds
-//! [`LingerLayer`] to its router.
+//! socket of a shard) wraps its router in [`LingerService`]. Each `axum::serve` of the binary (the loopback listener,
+//! the dev server and its test hooks, the config socket of a shard) gives its router through [`lingering`].
+//!
+//! The route drains of `ferrobase` (`routes_http::drain_later`, `drain_with`, and the file routes) stay. They drain a
+//! body that the route service refused or stopped reading part way, with the limits of its settings and on its `Clock`
+//! (the clock of the tests of those routes). A task of the route holds that body, so this layer sees a live reader and
+//! does nothing. This layer covers each body that no code holds after the answer. The cost is two mechanisms, each for
+//! its own case.
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -51,6 +57,11 @@ impl Default for Linger {
     fn default() -> Linger {
         Linger::DEFAULT
     }
+}
+
+/// `router` with [`LingerLayer`] and [`Linger::DEFAULT`]: the router that each `axum::serve` of the binary serves.
+pub fn lingering(router: axum::Router) -> axum::Router {
+    router.layer(LingerLayer(Linger::DEFAULT))
 }
 
 /// The layer that wraps each route of a router in [`LingerService`].

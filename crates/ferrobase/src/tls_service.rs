@@ -150,7 +150,7 @@ where
     L::Io: Send + Unpin + 'static,
     F: FnMut(&mut L::Io) + Send + 'static,
 {
-    let router = router.layer(ferrobase_tls::linger::LingerLayer(ferrobase_tls::linger::Linger::DEFAULT));
+    let router = ferrobase_tls::linger::lingering(router);
     Box::pin(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).into_future())
 }
 

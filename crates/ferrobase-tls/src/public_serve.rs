@@ -393,7 +393,9 @@ mod tests {
     async fn an_unread_body_that_does_not_end_closes_at_the_time_bound() {
         let mut client = started_with(HOUR, HOUR, Linger { bytes: LINGER_BYTES, wait: LIMIT });
         refused_then_late(&mut client, Some(10), &[b'x'; 5]).await;
-        assert!(!ended_within(&mut client, LIMIT / 2).await, "the connection is open before the bound");
-        assert!(ended_within(&mut client, LIMIT).await, "the connection closes at the bound");
+        // The paused clock does not move while the client reads the answer: the drain starts at the time of the answer.
+        let millisecond = Duration::from_millis(1);
+        assert!(!ended_within(&mut client, LIMIT - millisecond).await, "the connection is open 1 ms before the bound");
+        assert!(ended_within(&mut client, millisecond * 2).await, "the connection closes just after the bound");
     }
 }

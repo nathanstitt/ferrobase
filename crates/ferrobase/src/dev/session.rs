@@ -1974,7 +1974,7 @@ impl DevSession {
     /// Serves the router of `lists` on `tcp` (a second listener of a test, spec 13 of 5e). A test hook.
     #[cfg(feature = "test-support")]
     pub fn serve_on(&self, tcp: tokio::net::TcpListener, lists: Lists) -> tokio::task::JoinHandle<()> {
-        let router = self.router_for(lists);
+        let router = ferrobase_tls::linger::lingering(self.router_for(lists));
         ferrobase_log::spawn(async move {
             let _ = axum::serve(tcp, router.into_make_service_with_connect_info::<SocketAddr>()).await;
         })
@@ -1996,7 +1996,7 @@ impl DevSession {
         lists: Lists,
     ) -> tokio::task::JoinHandle<()> {
         let listener = super::tls::TlsListener::with_config(tcp, config, lists.clone());
-        let router = self.router_for_tls(lists);
+        let router = ferrobase_tls::linger::lingering(self.router_for_tls(lists));
         let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
         ferrobase_log::spawn(async move {
             let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
