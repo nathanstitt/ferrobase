@@ -1,0 +1,90 @@
+[package]
+name = "ferrobase-convert"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# The test operations of the worker (a worker that passes a limit on purpose). A production binary has none.
+test-support = []
+
+[dependencies]
+omnidoc.workspace = true
+# `serde`: the JSON form of the document model (`read` and `write` of docx).
+omnidoc-docx = { workspace = true, features = ["serde"] }
+# `serde`: the JSON form of the workbook model (`read` and `write` of xlsx).
+omnidoc-xlsx = { workspace = true, features = ["serde"] }
+# The ZIP errors of omnidoc: a model write whose package needs ZIP64 is a size limit (`TooLarge`). In Cargo.lock already.
+omnidoc-zip.workspace = true
+serde.workspace = true
+# `float_roundtrip`: omnidoc-xlsx needs a correctly rounded float parser, or a number of a model can change by 1 ULP.
+# Cargo unifies features, so each binary that links this crate gets `float_roundtrip` for its one serde_json.
+# `unbounded_depth`: a docx model nests deeper than the recursion limit of serde_json (128). The parse of a model turns
+# that limit off on its own deserializer, after `model_depth::depth_within` has bounded the depth.
+serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
+# The path of the field of a model that does not deserialize, for the log line of the failure.
+serde_path_to_error.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "sync", "time"] }
+thiserror.workspace = true
+# The private directory of each worker (mode 0700, deleted after the run).
+tempfile.workspace = true
+# The events of omnidoc are the degradations of an answer: a `Layer` of the worker's own subscriber collects them.
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["registry"] }
+
+# The limits of the worker: a safe wrapper of `setrlimit`. `libc`: the one unsafe function of this crate
+# (`worker::close_inherited`) closes the inherited descriptors with it, and the network filter takes its syscall
+# numbers from it.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
+libc.workspace = true
+
+# The network filter of the worker (ruling 5): a safe API over the filter install. `landlock`: the read limit of the
+# worker, a safe API over Landlock. `fontconfig-parser`: the service finds the font folders of the read limit in the
+# fontconfig files, as omnidoc finds its system fonts.
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler.workspace = true
+landlock.workspace = true
+fontconfig-parser.workspace = true
+
+[dev-dependencies]
+# Names the workspace entry, as `ferrobase-sync` does.
+ferrobase-convert = { workspace = true, features = ["test-support"] }
+
+# A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
+# `deny`, not `forbid`, so that the one function `close_inherited` (src/worker.rs) can `#[allow(unsafe_code)]`. It
+# closes the descriptors above 2 that the worker inherited. The project owner approved it on 2026-12-19
+# (.superpowers/owner-unsafe-approval-2026-12-19.txt), and any other unsafe needs a new owner approval. Keep the other
+# lints equal to the workspace's (tools/check-lint-table.sh checks it).
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = "warn"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+ignore_without_reason = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_continue = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+redundant_else = "warn"
+missing_errors_doc = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"

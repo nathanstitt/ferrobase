@@ -13,6 +13,7 @@ export const kv = api.kv
 export const files = api.files
 export const mail = api.mail
 export const push = api.push
+export const convert = api.convert
 export const config = api.config
 export const secrets = api.secrets
 export const tokens = api.tokens

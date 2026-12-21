@@ -66,6 +66,8 @@ pub(crate) struct LiveHandles {
     pub files: Arc<Files>,
     pub mail: Arc<MailService>,
     pub push: Arc<PushService>,
+    /// The one convert service of the running server: a seed may convert, as a job may.
+    pub convert: Arc<ferrobase_convert::service::Convert>,
     pub jobs: Arc<Jobs>,
     /// The timer of the limits of the backend: the seed pool shares it with the writer (a hook deadline of the writer is on
     /// this clock; with the timer of the system it would be a deadline of another clock in a held-limits test).
@@ -82,6 +84,7 @@ impl LiveHandles {
             files: Arc::downgrade(&self.files),
             mail: Arc::downgrade(&self.mail),
             push: Arc::downgrade(&self.push),
+            convert: Arc::downgrade(&self.convert),
             jobs: Arc::downgrade(&self.jobs),
             timer: self.timer.clone(),
         }
@@ -95,6 +98,7 @@ pub(crate) struct LiveWeak {
     files: Weak<Files>,
     mail: Weak<MailService>,
     push: Weak<PushService>,
+    convert: Weak<ferrobase_convert::service::Convert>,
     jobs: Weak<Jobs>,
     timer: Arc<dyn HookTimer>,
 }
@@ -108,6 +112,7 @@ impl LiveWeak {
             files: self.files.upgrade()?,
             mail: self.mail.upgrade()?,
             push: self.push.upgrade()?,
+            convert: self.convert.upgrade()?,
             jobs: self.jobs.upgrade()?,
             timer: self.timer.clone(),
         })
@@ -239,9 +244,12 @@ async fn fresh(
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
+    // A seed run is one start of its own: it has its own convert service, and none of a running server.
+    let convert = Arc::new(crate::convert_settings::service_of(settings.convert)?);
     let started = off_the_workers(|| {
         let opened = backend::open_backend(inputs, dir, &settings, pool, timer)?;
-        backend::finish_backend(opened, inputs, auth_inputs, &settings.files, &settings.mail, &settings.push, None)
+        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        backend::finish_backend(opened, inputs, auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;
     let services = Arc::new(AuthSeedServices::new(started.auth.clone(), started.database.clone(), &inputs.app));
@@ -293,6 +301,8 @@ async fn in_place(
     pool.attach_token_key(Arc::new(MasterTokenKey::of(&handles.auth)));
     pool.attach_mail(handles.mail.clone());
     pool.attach_push(handles.push.clone());
+    // The same one convert service as the server: an in-place seed shares its places, as the fresh run has its own.
+    pool.attach_convert(Arc::new(crate::convert_bridge::AppConvertService(handles.convert.clone())));
     pool.attach_package_secrets(Arc::new(AuthPackageSecrets::new(&handles.auth, &inputs.app)));
     let drive = Drive {
         app: &inputs.app,
@@ -1059,8 +1069,10 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     let report = if in_place {
         let defaults = Settings::default();
         let auth_inputs = auth_inputs_of(&dir, auth_settings, env_values, secret_keys)?;
-        let started = tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, |_| {}))
-            .map_err(backend::StartFailure::into_error)?;
+        let convert = Arc::new(crate::convert_settings::service_of(defaults.convert)?);
+        let started =
+            tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, &convert, |_| {}))
+                .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
         let server_code = settings.server_code.clone();
         let run = SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit, server_code, counts };

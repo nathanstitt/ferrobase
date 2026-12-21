@@ -429,6 +429,9 @@ pub(crate) struct Backend {
     pub mail: Arc<MailService>,
     /// The push of the backend: the one `Pusher` of the process, the devices of auth and the rate.
     pub push: Arc<PushService>,
+    /// The one convert service of the process or of the dev session, which the pools of this backend use. An in-place
+    /// seed run takes it too (`live_handles`).
+    pub convert: Arc<ferrobase_convert::service::Convert>,
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
@@ -495,6 +498,7 @@ impl Backend {
             files: self.files.clone(),
             mail: self.mail.clone(),
             push: self.push.clone(),
+            convert: self.convert.clone(),
             jobs: self.jobs.clone(),
             timer: self.pool.hook_timer(),
         }
@@ -634,7 +638,8 @@ impl StartFailure {
 /// [`StartFailure`], by what the database is now.
 #[cfg(test)]
 pub(crate) fn start_backend(inputs: &BackendInputs, data: &Path, auth: &AuthInputs, settings: &Settings) -> Result<Backend, StartFailure> {
-    start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), |_| {})
+    let convert = Arc::new(crate::convert_settings::service_of(settings.convert).map_err(StartFailure::Unchanged)?);
+    start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), &convert, |_| {})
 }
 
 /// [`start_backend`] that gives the database to `opened` as soon as it is open, before its migrations: the dev session
@@ -647,6 +652,7 @@ pub(crate) fn start_backend_with(
     auth: &AuthInputs,
     settings: &Settings,
     counts: &Arc<ferrobase_js::EngineCounts>,
+    convert: &Arc<ferrobase_convert::service::Convert>,
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
     let timer = crate::hook_timer(settings);
@@ -665,7 +671,8 @@ pub(crate) fn start_backend_with(
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
-    let backend = finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), &PushSettings::default(), None)?;
+    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert };
+    let backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
     let pool = backend.pool.clone();
@@ -724,11 +731,15 @@ pub(crate) struct Services {
     pub(crate) mail: Arc<MailService>,
     pub(crate) push: Arc<PushService>,
     pub(crate) channels: Arc<dyn AppChannels>,
+    /// The one convert service of the process (`serve`) or of the dev session: each backend and each live operation
+    /// shares it, so there is one set of places.
+    pub(crate) convert: Arc<ferrobase_convert::service::Convert>,
 }
 
 /// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
-/// `app`, the key of tokens and codes, files, mail and the delivery of channels. `finish_backend` and step 4 of a live operation call it. The hub's
-/// server code is not set here: `serve` gives the hub the pool of its live generation (`LiveCode`), so the pool of an
+/// `app`, the key of tokens and codes, files, mail, the delivery of channels and convert. `finish_backend` and step 4 of
+/// a live operation call it. The hub's server code is not set here: `serve` gives the hub the pool of its live
+/// generation (`LiveCode`), so the pool of an
 /// operation reaches the hub only at the swap.
 pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) {
     pool.attach(services.database.clone());
@@ -743,6 +754,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_mail(services.mail.clone());
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
+    // Each generation's pool gets the same one convert service, so all of them share its set of places.
+    pool.attach_convert(Arc::new(crate::convert_bridge::AppConvertService(services.convert.clone())));
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -895,6 +908,16 @@ pub(crate) fn open_backend_checking(
     })
 }
 
+/// What [`finish_backend`] opens the services with: the settings of files, mail and push, and the one convert service
+/// that the backend shares.
+#[derive(Clone, Copy)]
+pub(crate) struct ServiceSettings<'a> {
+    pub(crate) files: &'a FileSettings,
+    pub(crate) mail: &'a MailSettings,
+    pub(crate) push: &'a PushSettings,
+    pub(crate) convert: &'a Arc<ferrobase_convert::service::Convert>,
+}
+
 /// The last steps of a start: migrate, make the auth tables and set the guard, compare, read the schema version, attach
 /// the hub and the pool to the database, open the auth service and give the hub its authenticator, and start the job
 /// runner (its recovery of the runs that a stop cut first, spec 11.5 of part 3). A step that fails stops the database
@@ -907,11 +930,10 @@ pub(crate) fn finish_backend(
     opened: OpenedBackend,
     inputs: &BackendInputs,
     auth: &AuthInputs,
-    file_settings: &FileSettings,
-    mail_settings: &MailSettings,
-    push_settings: &PushSettings,
+    with: &ServiceSettings<'_>,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
+    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert } = *with;
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
@@ -947,6 +969,7 @@ pub(crate) fn finish_backend(
             mail: mail.clone(),
             push: push.clone(),
             channels: channels.clone(),
+            convert: convert.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
@@ -990,6 +1013,7 @@ pub(crate) fn finish_backend(
                 files,
                 mail,
                 push,
+                convert: convert.clone(),
                 rust: None,
                 rust_functions,
                 rust_channels,

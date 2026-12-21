@@ -19,6 +19,7 @@ use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use crate::manifest::ManifestError;
 use crate::package_auth::PackageAuth;
 use crate::package_channels::{PackageChannels, RustChannel};
+use crate::package_convert::PackageConvert;
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
 use crate::package_handles::{Follow, PackageMac, PackagePush, PackageSeal, PackageUsers};
 use crate::package_rpc::RustFunction;
@@ -188,6 +189,7 @@ pub struct PackageContext {
     follow: Option<Arc<Database>>,
     /// The typed handles of the started packages, shared by each context of one start (ruling 14).
     handles: HandleTable,
+    convert: Option<PackageConvert>,
 }
 
 /// A bound listener of a TLS mode: its sockets, its mode, its TLS configuration and its throttle. A listener that the
@@ -233,6 +235,7 @@ impl PackageContext {
             push: None,
             follow: None,
             handles: HandleTable::default(),
+            convert: None,
         }
     }
 
@@ -832,5 +835,20 @@ impl PackageContext {
     #[must_use]
     pub fn clock(&self) -> Arc<dyn Clock> {
         self.db.clock()
+    }
+}
+
+impl PackageContext {
+    /// The same context with the convert service of the app (plan 2d-4, ruling 19).
+    #[must_use]
+    pub fn with_convert(mut self, convert: PackageConvert) -> PackageContext {
+        self.convert = Some(convert);
+        self
+    }
+
+    /// The convert service of the app; `None` in a context that the binary gave none.
+    #[must_use]
+    pub fn convert(&self) -> Option<&PackageConvert> {
+        self.convert.as_ref()
     }
 }

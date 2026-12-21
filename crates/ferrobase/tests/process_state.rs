@@ -109,6 +109,12 @@ const ALLOWED: &[Allowed] = &[
         reason: "It names the temp directories of a build and holds no org data.",
     },
     Allowed {
+        path: "crates/ferrobase-convert/src/worker.rs",
+        item: "set_global_default",
+        class: Class::Nature,
+        reason: "The worker is a separate process for one conversion that then exits; no org shares it.",
+    },
+    Allowed {
         path: "crates/ferrobase-data/src/authorizer.rs",
         item: "STATEMENT_LAYERS",
         class: Class::Nature,

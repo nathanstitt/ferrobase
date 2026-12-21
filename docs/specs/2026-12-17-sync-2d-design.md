@@ -770,7 +770,9 @@ const text = await convert.text(bytes, { format: 'docx' })
 |---|---|---|
 | O1 | An `omnidoc-docx` editor that patches an existing package: it keeps untouched parts and unknown XML and writes only changed parts, as `omnidoc-xlsx` `File::edit` does. Today the docx reader drops unknown elements (`crates/docx/src/lib.rs:4-5`) | `convert.write` with a docx `source` |
 | O2 | A stable serialized form (serde, JSON) of the `omnidoc-docx` document model and the `omnidoc-xlsx` workbook model, so a model can cross the pipe and reach JS. The models have none today | `convert.read`, `convert.write` |
-| O3, … | Any other read or write feature that a 2d-4 task needs | That task |
+| O3 | `omnidoc-xlsx` `File::apply_workbook`: the map of a whole `Workbook` model to the calls of the editor, for a new file and for an existing one (omnidoc #205); and the fix of `serde_f64` for `serde_json`'s `arbitrary_precision` (omnidoc #210) | `convert.write` of xlsx |
+| O4 | Fuzz targets for each parser that the worker runs on hostile input, and a fuzz run of each with no open crash (omnidoc #211; risk 12) | The ship of 2d-4 |
+| O5, … | Any other read or write feature that a 2d-4 task needs | That task |
 
 ## 19. Settings, constants and `ready.limits`
 
@@ -935,6 +937,23 @@ Built (plan `docs/plans/2026-12-17-sync-2d-2-channels.md`). The plan rulings 3-2
 - `ferrobase`: the hidden command and the settings.
 - Tests: each function on small fixtures; a worker that passes its memory limit, its CPU limit and its wall time; a hostile zip bomb; no network from the worker; the place limit and `server_busy`; xlsx patch keeps untouched parts byte for byte; docx patch after O1.
 
+Built (plan `docs/plans/2026-12-17-sync-2d-4-convert.md`). The final omnidoc pin is `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"` (omnidoc `main`, #216) for `omnidoc`, `omnidoc-docx`, `omnidoc-xlsx` and `omnidoc-zip`. It holds O1 (#207), O2 (#204), O3 (#205, and #210 for `serde_f64`), O4 (#211) and `ErrorKind::TooLarge` (#212). The plan rulings 2-21 and the rulings of the build, in short:
+
+- The omnidoc crates are git workspace dependencies at one full `rev`; only `ferrobase-convert` and the tests of `ferrobase` name them (rulings 2, 4). No `deny.toml` exists; a later one must allow the git source (ruling 3).
+- The network filter is `seccompiler` on Linux only (ruling 5). It refuses with `EPERM` the socket calls, the three io_uring calls (a build ruling: an io_uring can open a socket around the filter) and each call of the x32 ABI.
+- macOS has no enforced memory limit (it refuses each finite `RLIMIT_AS`), no network filter and no read limit; the deployment target is Linux (ruling 6).
+- The worker is the first step of `main`, a hidden subcommand, before the tokio runtime (ruling 7). Its steps: the close of each descriptor above 2 (one unsafe item: `close_range`, or a loop of `close` over the listed descriptors; the owner approved it on 2026-12-19 and confirmed on 2026-12-20 that the approval covers the listing loop), the resource limits, the Landlock read limit (Linux; owner decision 2026-12-19), the network filter, the degradation collector, then the first read.
+- The pipe has frames with an 8-byte length: a header of at most 64 KiB, data of at most 256 MiB in each direction (ruling 8). `RLIMIT_FSIZE` is 256 MiB and `RLIMIT_CORE` is 0 (ruling 9). `convert.cpuMs` is rounded up to whole seconds (ruling 10).
+- The degradations are the WARN and ERROR events of omnidoc in the worker, at most 20 (a build ruling: the plan had 1,000, which could pass the header frame), each text cut to 256 characters, with a count entry for the rest (ruling 11).
+- The map of failures (ruling 12): `unsupported_format`, `server_busy`, and `convert_failed` for each other failure, with a fixed message and a bounded log line. omnidoc's `ErrorKind::TooLarge` is `ConvertError::TooLarge`, still `convert_failed`, with the message "the file passes a size limit of the converter".
+- The worker gets an empty environment with only `TMPDIR`, a private folder (mode 0700, deleted after the run) and no stderr (ruling 13). Landlock limits it to that folder and to the font folders of the system fontconfig; `convert.requireLandlock` (true) makes a kernel with no Landlock fail closed.
+- `convert` is refused while the module loads, in a guard, a `before` or `beforeCommit` hook, a migration step and a transaction (ruling 14). Each call takes one of the 8 in-flight places of a JS call.
+- `write` of xlsx goes through `File::apply_workbook` of O3 (ruling 15); `write` of docx through the editor of O1 (ruling 16). The model formats are `docx` and `xlsx` (ruling 17). The docx read keeps unknown XML (`keep_unknown`).
+- A model is checked JSON text end to end, nested at most 512 levels (`MAX_MODEL_DEPTH`, above the 457 levels of omnidoc's 64 nested tables), checked by a scan before each parse. In JS a model is at most 8 MiB.
+- The test operations of the worker exist only with `test-support` (ruling 18). Rust packages get the service through `PackageContext::with_convert` and `convert()` (ruling 19). The mail package's use is not in 2d-4 (ruling 20).
+- The worker opens each input with a sheet cell budget (owner order): 128 cells for each MiB of `convert.memoryMb`, at most omnidoc's cap of 8,388,608; 131,072 cells at the default 1,024 MiB. It is the total over all sheets. It also bounds the dense grid of an xlsx model of `read`. omnidoc's default let an 11 KB hostile `.xls` take 1.5 GiB; a sheet that fills the default budget takes about 645 MiB. A size error of omnidoc's docx, xlsx or zip crates is `TooLarge` too.
+- 2d-4 ships only after O4: O4 is merged with no open crash, and the pin holds it (ruling 21). Risk 12 is closed by O4.
+
 ## 23. Rulings
 
 Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a ruling that is hard to reverse. "Withdrawn" marks a ruling that the owner ruling of decision 10 removed; its number stays so that references do not move.
@@ -1039,7 +1058,7 @@ Close codes: no new code (ruling 38). 4001 for a `hello` of protocol 7. 1009 sta
 9. **Share credential scope.** A share connection is a new kind of identity in the hub. Each new frame kind of later parts must refuse it by default.
 10. **Real WebDAV clients** (record 9.4) are not tested by 2d. The `dav` package tests `If-Match` with real clients against the package routes.
 11. **omnidoc items O1 and O2.** The docx patch waits for O1; `convert.read` and `convert.write` wait for O2. A delay delays 2d-4 and the package work, not 2d-1 to 2d-3.
-12. **omnidoc on hostile input.** omnidoc has no fuzz targets in Rust yet (`SECURITY.md`). The converter process contains a crash or a hang, but a parser defect can still give a wrong document. Fuzz targets for the docx and xlsx readers are an omnidoc item to add before 2d-4 ships.
+12. **omnidoc on hostile input.** omnidoc has no fuzz targets in Rust yet (`SECURITY.md`). The converter process contains a crash or a hang, but a parser defect can still give a wrong document. Fuzz targets for the docx and xlsx readers are an omnidoc item to add before 2d-4 ships. **Closed by O4** (section 18.5; omnidoc #211, in the pin of 22.4): 25 fuzz targets, one for each parser that the worker runs; the acceptance run fixed 20 defects and ended with no open crash. A parser defect can still give a wrong document.
 13. **Generic restore.** Core restore deletes and inserts each root's content. On a large document this is a large update and a large undo step for clients. A package that cares uses its own diff (ruling 46).
 
 ## 26. Spike results

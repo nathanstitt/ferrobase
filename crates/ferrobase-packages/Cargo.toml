@@ -38,6 +38,8 @@ subtle = { workspace = true }
 # body read as a stream, and the permits of one client.
 reqwest = { workspace = true }
 ferrobase-client-tls = { path = "../ferrobase-client-tls" }
+# `PackageConvert` wraps the convert service (`package_convert.rs`, plan 2d-4, ruling 19).
+ferrobase-convert.workspace = true
 url = { workspace = true }
 ipnet = { workspace = true }
 tokio = { workspace = true }

@@ -39,8 +39,8 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
     // 4d added seed.clock, seed.env and seed.limitMs; 4g added packages.npmRegistry, npmScopes and maxUnpackedMb; 2d-1 added
-    // rpc.maxInFlight; 2d-2 added the four keys channels.*.
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 151);
+    // rpc.maxInFlight; 2d-2 added the four keys channels.*; 2d-4 added the six convert.* keys.
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 157);
     assert!(stdout.lines().any(|line| line == "rpc.maxInFlight = 16  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.npmRegistry = \"https://registry.npmjs.org/\"  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.maxUnpackedMb = 256  # the default"), "{stdout}");
@@ -60,6 +60,32 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.lines().any(|line| line == "mail.smtp.password: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "log.sentry.dsn: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "log.sqliteLevel = \"info\"  # the default"), "{stdout}");
+}
+
+/// S1: `ferrobase config show` lists the six keys of the convert service with their defaults, and a value of the file
+/// shows with its source (LL4: `convert.requireLandlock` too).
+#[test]
+fn the_convert_keys_have_their_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let stdout = String::from_utf8(show(&data, &[]).stdout).unwrap();
+    for line in [
+        "convert.workers = 2  # the default",
+        "convert.waitMs = 30000  # the default",
+        "convert.memoryMb = 1024  # the default",
+        "convert.cpuMs = 60000  # the default",
+        "convert.timeoutMs = 120000  # the default",
+        "convert.requireLandlock = true  # the default",
+    ] {
+        assert!(stdout.lines().any(|shown| shown == line), "{line}: {stdout}");
+    }
+    let path = config(&data, "[convert]\nworkers = 5\nrequireLandlock = false\n");
+    let stdout = String::from_utf8(show(&data, &[]).stdout).unwrap();
+    let line = format!("convert.workers = 5  # {} (the configuration file)", path.display());
+    assert!(stdout.lines().any(|shown| shown == line), "{line}: {stdout}");
+    let line = format!("convert.requireLandlock = false  # {} (the configuration file)", path.display());
+    assert!(stdout.lines().any(|shown| shown == line), "{line}: {stdout}");
 }
 
 #[test]

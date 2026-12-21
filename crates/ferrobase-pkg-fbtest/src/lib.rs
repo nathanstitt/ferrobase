@@ -290,6 +290,7 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
             .route("/api/fbtest/echo", get(echo))
             .route("/api/fbtest/labels", get(labels))
+            .route("/api/fbtest/convert-text", axum::routing::post(convert_text))
             .route("/api/fbtest/data/write", axum::routing::post(data::write))
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))
@@ -670,6 +671,17 @@ async fn add_token(State(cx): State<Arc<PackageContext>>, body: String) -> Respo
         Ok(Ok(false)) => failure(StatusCode::CONFLICT, "fbtest_token_exists", "the token is stored already"),
         Ok(Err(error)) => storage_failure(&error.to_string()),
         Err(error) => storage_failure(&error.to_string()),
+    }
+}
+
+/// The text of the docx in the body, through the convert service of the context (`PackageContext::convert`).
+async fn convert_text(State(cx): State<Arc<PackageContext>>, body: axum::body::Bytes) -> Response {
+    let Some(convert) = cx.convert() else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "fbtest_no_convert", "the binary gave no convert service");
+    };
+    match convert.convert().text(body.to_vec(), "docx").await {
+        Ok(converted) => converted.text.into_response(),
+        Err(error) => failure(StatusCode::BAD_GATEWAY, error.code(), "the conversion failed"),
     }
 }
 

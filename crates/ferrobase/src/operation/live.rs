@@ -61,6 +61,7 @@ pub(crate) struct OperationsParts {
     pub(crate) files: Weak<Files>,
     pub(crate) mail: Weak<MailService>,
     pub(crate) push: Weak<PushService>,
+    pub(crate) convert: Weak<ferrobase_convert::service::Convert>,
     pub(crate) jobs: Weak<Jobs>,
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) rust: Weak<RustRunning>,
@@ -105,6 +106,7 @@ struct Context {
     files: Arc<Files>,
     mail: Arc<MailService>,
     push: Arc<PushService>,
+    convert: Arc<ferrobase_convert::service::Convert>,
     jobs: Arc<Jobs>,
     cron: Option<Arc<Cron>>,
     rust: Arc<RustRunning>,
@@ -611,6 +613,7 @@ impl Operations {
             files: parts.files.upgrade()?,
             mail: parts.mail.upgrade()?,
             push: parts.push.upgrade()?,
+            convert: parts.convert.upgrade()?,
             jobs: parts.jobs.upgrade()?,
             cron: match &parts.cron {
                 Some(cron) => Some(cron.upgrade()?),
@@ -1105,6 +1108,7 @@ impl Operations {
                 mail: context.mail.clone(),
                 push: context.push.clone(),
                 channels: context.channels.clone(),
+                convert: context.convert.clone(),
             };
             backend::attach_services(&pool, &services, app);
             // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).

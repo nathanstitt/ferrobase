@@ -78,6 +78,25 @@ serde_path_to_error = "0.1.20"
 proptest = "1"
 axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"
+# The document converter of `ferrobase-convert`, from its git source at one commit. Only `ferrobase-convert` and the
+# tests of `ferrobase` name these crates. When a `deny.toml` is added, it must list the source in `[sources] allow-git`.
+omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
+omnidoc-docx = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
+omnidoc-xlsx = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
+# The ZIP crate of omnidoc: `ferrobase-convert` reads its size error, and the tests of `ferrobase` make a zip bomb with
+# its writer (the workspace has no other zip writer).
+omnidoc-zip = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
+ferrobase-convert = { path = "crates/ferrobase-convert" }
+# The network filter of the convert worker (Linux only). `libc` gives the syscall numbers of the filter, as constants.
+# Pinned: `sandbox::refuse_x32` inserts instructions into the program that this version builds, so it depends on the
+# layout of that program (the arch check ends with the first return).
+seccompiler = "=0.5.0"
+libc = "=0.2.191"
+# The read limit of the convert worker (Linux only): a safe API over Landlock, from the Landlock project.
+landlock = "=0.4.8"
+# The font folders of the read limit come from the fontconfig files, read as omnidoc reads them. In Cargo.lock already,
+# through omnidoc.
+fontconfig-parser = { version = "=0.5.9", default-features = false }
 # The type of an uploaded file from its first bytes (part 1e-2, spec section 6.1). In Cargo.lock already.
 infer = { version = "=0.22.0", default-features = false }
 # The file name of an upload (`X-File-Name`, part 1e-2). In Cargo.lock already, through `url`.

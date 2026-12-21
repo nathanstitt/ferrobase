@@ -17,6 +17,8 @@ pub mod channel_service;
 pub mod channel_settings;
 mod claims;
 pub mod config_command;
+pub mod convert_bridge;
+pub mod convert_settings;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
@@ -217,6 +219,8 @@ pub struct Settings {
     pub backup: backup_settings::BackupSettings,
     /// TLS (`tls.*`); `dev` and `test-server` keep the default (off).
     pub tls: tls_settings::TlsSettings,
+    /// The convert service (`convert.*`).
+    pub convert: ferrobase_convert::service::ConvertSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database.
     pub delivery: Option<ferrobase_log::layer::Delivery>,
@@ -1123,6 +1127,7 @@ where
         files,
         mailer,
         push,
+        convert,
         backup,
         control,
         tls,
@@ -1279,7 +1284,7 @@ where
     }));
     let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes);
     #[cfg(feature = "test-support")]
-    let routes = routes.merge(live::test_router(Arc::downgrade(&live)));
+    let routes = routes.merge(live::test_router(Arc::downgrade(&live))).merge(convert_settings::test_router(Arc::downgrade(&convert)));
     let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,
@@ -1375,6 +1380,8 @@ where
     // mail that waits for a worker; a mail that a worker already sends ends with it or at that drop. The sender ends its
     // runtime without a wait, so a send in progress is not waited for.
     drop(mailer);
+    // A conversion that runs ends with its call; the service has no task of its own.
+    drop(convert);
     // As the mail service: the pool holds the push service too, and a send in progress ends with its call.
     drop(push);
     // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
@@ -1457,6 +1464,8 @@ struct Started {
     mailer: Arc<mail_service::MailService>,
     /// The push service: kept for the stop in order, with the mail service. It has no task to end.
     push: Arc<push_service::PushService>,
+    /// The convert service: the one of the process, kept for the stop.
+    convert: Arc<ferrobase_convert::service::Convert>,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1596,6 +1605,9 @@ async fn start(
 ) -> anyhow::Result<Started> {
     let StartParts { auth_timer, counts } = parts;
     let timer = hook_timer(&settings);
+    // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
+    // operation and the test route share it. No other path starts one.
+    let convert = Arc::new(convert_settings::service_of(settings.convert)?);
     check_data_dir(data, settings.allow_acl)?;
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
@@ -1850,13 +1862,21 @@ async fn start(
         files,
         mail: mailer,
         push,
+        // `serve` holds the one convert service of the process itself (`convert`).
+        convert: _,
         rust: _,
         rust_functions,
         rust_channels,
         commit,
         channels,
-    } = backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
-        .map_err(StartFailure::into_error)?;
+    } = backend::finish_backend(
+        opened,
+        &inputs,
+        &auth_inputs,
+        &backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: push_settings, convert: &convert },
+        pre_migration.as_ref(),
+    )
+    .map_err(StartFailure::into_error)?;
     // The client of this start was built with the schema version of the migration files of the app (ruling 22); the hub
     // gives the one of the ledger. After the migrations they are one value; a difference (a ledger with rows of another
     // set) would refuse each client of this build with 4005, so the start stops (review of Task 9, I3).
@@ -2002,6 +2022,7 @@ async fn start(
             functions: rust_functions,
             channels: rust_channels,
             publisher: channels.clone(),
+            convert: convert.clone(),
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports))
@@ -2057,6 +2078,7 @@ async fn start(
             files: files.clone(),
             mail: mailer.clone(),
             push: push.clone(),
+            convert: convert.clone(),
             jobs: jobs.clone(),
             timer: live.current().pool.hook_timer(),
         };
@@ -2089,6 +2111,7 @@ async fn start(
                 files: Arc::downgrade(&files),
                 mail: Arc::downgrade(&mailer),
                 push: Arc::downgrade(&push),
+                convert: Arc::downgrade(&convert),
                 jobs: Arc::downgrade(&jobs),
                 cron: cron.as_ref().map(Arc::downgrade),
                 rust: Arc::downgrade(&rust_running),
@@ -2184,6 +2207,7 @@ async fn start(
         files,
         mailer,
         push,
+        convert,
         backup,
         control,
         tls,

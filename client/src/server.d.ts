@@ -520,8 +520,8 @@ declare module 'ferrobase:server' {
 
     /**
      * Files of the server (a `file` field holds the id of one). Each call acts with full authority and has no owner. Like
-     * `fetch`, each call throws `unavailable_here` while the module loads, in a guard or a hook, and in `db.transaction`
-     * (it waits on the disk and the writer), and on a server that has no data directory.
+     * `fetch`, each call throws `unavailable_here` while the module loads, in a guard, a `before` or `beforeCommit` hook,
+     * or a migration step, and in `db.transaction` (it waits on the disk and the writer), and on a server that has no data directory.
      */
     export const files: {
         /**
@@ -553,8 +553,8 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * Mail of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard or a hook, and in
-     * `db.transaction` (it waits on the network), and on a server that has no mail service.
+     * Mail of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard, a `before` or
+     * `beforeCommit` hook, or a migration step, and in `db.transaction` (it waits on the network), and on a server that has no mail service.
      */
     export const mail: {
         /**
@@ -603,13 +603,48 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * Push notifications of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard or
-     * a hook, and in `db.transaction` (it waits on the network), and on a server that has no push service. A value that the
+     * Push notifications of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard,
+     * a `before` or `beforeCommit` hook, or a migration step, and in `db.transaction` (it waits on the network), and on a server that has no push service. A value that the
      * checks refuse is `invalid_request`.
      */
     export const push: {
         /** Sends one message to the devices of `users` or to the `devices` (exactly one of the two). */
         send(options: PushSendOptions): Promise<PushSent>
+    }
+
+    /** One part of a document that the output of a conversion does not keep. */
+    export interface ConvertWarning {
+        /** The part of the converter that wrote the warning. */
+        target: string
+        message: string
+    }
+
+    /**
+     * File conversion on the server. Each conversion runs in a worker process with limits of memory, CPU time and wall
+     * time, and with no network. A format name is 1 to 16 lower-case letters (`docx`, `pdf`, `html`, ...). Like `fetch`, a
+     * call throws `unavailable_here` while the module loads, in a guard, a `before` or `beforeCommit` hook, or a
+     * migration step, and in `db.transaction` (a conversion can take minutes), and on a server that has no convert service. A wrong type is a `TypeError`. An option that the
+     * function does not have, and a model that is not JSON (a getter, a function, a cycle, a value that is not finite) or
+     * that is nested deeper than 512 levels, are `invalid_request`. More than 8 calls in flight in one call (conversions,
+     * fetches and mails together) is `limit_exceeded`. A format or a pair of formats that the converter does not support
+     * is `unsupported_format`; no free worker within `convert.waitMs` is `server_busy`; each other failure (a damaged
+     * file, a limit, an input over 256 MiB) is `convert_failed`.
+     *
+     * The limits for server code: the input, the source and the output file are each at most 256 MiB; a larger output
+     * is `convert_failed`. The JSON text of a model is at most 8 MiB in each direction: a `read` whose model is larger,
+     * and a `write` whose model text is larger, are `convert_failed` with a fixed message. A call on a shared thread has
+     * a memory limit of 16 MiB for all its values, so an output or a model that does not fit in it ends the call at its
+     * memory limit. Convert a larger document with `file`, or in a Rust package, which has no 8 MiB model limit.
+     */
+    export const convert: {
+        /** The file `bytes` of the format `from`, as a file of the format `to`. */
+        file(bytes: Uint8Array, options: { from: string; to: string }): Promise<{ bytes: Uint8Array; warnings: ConvertWarning[] }>
+        /** The model of the document `bytes`. */
+        read(bytes: Uint8Array, options: { format: 'docx' | 'xlsx' }): Promise<{ model: unknown; warnings: ConvertWarning[] }>
+        /** The model `model` as a file; with `source`, written into that file, so that the parts that the model does not hold stay. */
+        write(model: unknown, options: { format: 'docx' | 'xlsx'; source?: Uint8Array }): Promise<{ bytes: Uint8Array; warnings: ConvertWarning[] }>
+        /** The text of the document `bytes`. */
+        text(bytes: Uint8Array, options: { format: string }): Promise<{ text: string; warnings: ConvertWarning[] }>
     }
 
     /** The settings of this package (`pkg.<package>.<key>`, spec 7.3). They change at a restart. */

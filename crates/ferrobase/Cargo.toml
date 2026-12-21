@@ -25,6 +25,8 @@ test-support = [
     "ferrobase-config/test-support",
     "ferrobase-packages/test-support",
     "ferrobase-pkg-dav?/test-support",
+    # The test operations of the hidden `convert-worker` command.
+    "ferrobase-convert/test-support",
     "pkg-fbtest",
 ]
 
@@ -138,6 +140,8 @@ ferrobase-s3 = { path = "../ferrobase-s3" }
 ferrobase-thumbs = { path = "../ferrobase-thumbs" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
+# The hidden `convert-worker` command (`main` runs it as its first step).
+ferrobase-convert.workspace = true
 # `ferrobase logs` reads the log database.
 ferrobase-log = { path = "../ferrobase-log" }
 rusqlite.workspace = true
@@ -226,6 +230,11 @@ ferrobase = { path = ".", features = ["test-support"] }
 ferrobase-tls = { path = "../ferrobase-tls", features = ["test-support"] }
 # The fake npm registry (`npm::fake`) of the npm tests (plan 4g, ruling 26), so that they compile with no feature.
 ferrobase-packages = { path = "../ferrobase-packages", features = ["test-support"] }
+# `tests/convert_worker.rs`: the test documents are made by the writers of omnidoc.
+omnidoc-docx.workspace = true
+omnidoc-xlsx.workspace = true
+# `tests/convert.rs`: the zip bomb is made by the zip writer of omnidoc.
+omnidoc-zip.workspace = true
 # The tests of the development CA verify a chain with the CA as the only trust anchor.
 rustls-webpki.workspace = true
 # The paused clock of tokio: the test of the handshake limit of the TLS listener, and the unit tests of the body limits

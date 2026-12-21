@@ -254,6 +254,9 @@ enum Command {
         /// queue of a connection.
         #[command(flatten)]
         channels: ferrobase::channel_settings::ChannelFlags,
+        /// The convert service: the workers and their limits.
+        #[command(flatten)]
+        convert: ferrobase::convert_settings::ConvertGiven,
         /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
         /// commands as large.
         #[command(flatten)]
@@ -429,6 +432,11 @@ enum Command {
         #[command(subcommand)]
         command: PushCli,
     },
+    /// The worker process of the document converter. `main` runs it before it parses anything (see
+    /// `ferrobase_convert::worker`), so this variant exists only to keep the command out of `--help` and to make a stray
+    /// parse of it no error.
+    #[command(hide = true)]
+    ConvertWorker,
     /// Run the seeds of the app on a data directory. A directory with no database gets the seeded rows (a failed run leaves
     /// it with none); a directory with a database gets an in-place run that sets back the rows and the users that a seed
     /// owns, deletes the seeded rows that no seed writes now, and touches no row that a person made. When a server runs
@@ -1337,6 +1345,7 @@ impl Command {
             | Command::Files { .. }
             | Command::Backup { .. }
             | Command::Push { .. }
+            | Command::ConvertWorker
             | Command::Seed { .. }
             | Command::Auth { .. } => "warn",
         }
@@ -1587,6 +1596,11 @@ fn hold_at_the_first_step() {
 }
 
 fn main() -> ExitCode {
+    // The very first step (ruling 7): the converter's worker sets its limits before it reads a byte, with no other
+    // thread, so it comes before the runtime, the arguments and the log.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ferrobase_convert::worker::WORKER_ARG)) {
+        return ferrobase_convert::worker::run();
+    }
     // The first step: the runtime and the handler of SIGHUP, before the arguments and the log (review 7 of 3a, item
     // 7). From here on a SIGHUP never ends the process: `serve` reloads after it is ready, each other command ignores
     // it with a log line.
@@ -1765,6 +1779,7 @@ async fn run(
             wal_ceiling_mb,
             rpc_max_in_flight,
             channels,
+            convert,
             server_code,
             log_format: _,
             #[cfg(feature = "test-support")]
@@ -1806,6 +1821,7 @@ async fn run(
                 wal_ceiling_mb,
                 rpc_max_in_flight,
                 channels,
+                convert,
             };
             ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
             let defaults = ferrobase::SyncSettings::default();
@@ -1990,6 +2006,8 @@ async fn run(
             })
             .await
         }
+        // Never reached: `main` runs the worker before it parses.
+        Command::ConvertWorker => Ok(Outcome { code: 2, stdout: String::new(), stderr: String::new() }),
         Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,

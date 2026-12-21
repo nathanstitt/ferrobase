@@ -3509,6 +3509,101 @@ The commands go through the control socket of the running server and only there.
 - The listeners of the server speak HTTP/1.1 only. A connection that starts with the HTTP/2 preface is closed. Only the push client to APNs uses HTTP/2.
 - Tests use in-process servers with a test CA and fixed test keys. A send to the real APNs and FCM services, and the system roots of the push clients on a real host, are not proved by the tests.
 
+## Convert
+
+The server converts files between formats with omnidoc (see "Dependencies"). Server code converts with the export `convert` of `ferrobase:server`. A Rust package converts with `PackageContext::convert()`, which gives the same service. The spec is `docs/specs/2026-12-17-sync-2d-design.md`, section 18. The plan is `docs/plans/2026-12-17-sync-2d-4-convert.md`.
+
+Each conversion runs in a worker process of its own: the binary itself, started as the hidden command `ferrobase convert-worker`. The worker reads one request from a pipe, converts, writes one answer and exits. A hostile file can crash or stop its worker, but not the server.
+
+### The four functions
+
+```ts
+import { convert, log } from 'ferrobase:server'
+
+export async function toPdf(docx: Uint8Array): Promise<Uint8Array> {
+    const { bytes, warnings } = await convert.file(docx, { from: 'docx', to: 'pdf' })
+    if (warnings.length > 0) log.info('report.pdf', 'the PDF lost parts of the document', { warnings })
+    return bytes
+}
+```
+
+| Function | Options | Answer |
+|---|---|---|
+| `convert.file(bytes, { from, to })` | `from` and `to`: format names | `{ bytes, warnings }`: the file in the format `to` |
+| `convert.text(bytes, { format })` | `format`: the format of the input | `{ text, warnings }`: the text of the document |
+| `convert.read(bytes, { format })` | `format`: `docx` or `xlsx` | `{ model, warnings }`: the model of the document, in the JSON form of omnidoc |
+| `convert.write(model, { format, source? })` | `format`: `docx` or `xlsx`; `source`: an optional file | `{ bytes, warnings }`: the model as a file. With `source`, the model is written into that file, and each part that the model does not change keeps its bytes |
+
+- A format name is 1 to 16 lower-case letters, such as `docx`, `xlsx`, `xls`, `pptx`, `pdf`, `rtf`, `html`, `md`, `csv`, `tsv`, `epub`, `png` or `jpeg`. The pairs are the pairs of omnidoc.
+- `read` and `write` support `docx` and `xlsx` only. Another format is `unsupported_format`.
+- The model of a docx keeps the XML that omnidoc does not read, so that `write` into the source gives it back. A caller can so put any XML into its own output file.
+
+### The degradations list
+
+`warnings` is the list of the parts of the document that the output does not keep: each WARN or ERROR event of omnidoc in the worker, as `{ target, message }`. The list has at most 20 entries. When there are more, a last entry `{ target: "ferrobase_convert", message: "<n> more" }` gives the count of the rest. Each text is at most 256 characters; a longer text is cut and ends with `...`.
+
+### Where a conversion can run
+
+A call throws `unavailable_here` while the module loads, in a guard, in a `before` or `beforeCommit` hook, in a migration step and in `db.transaction`, as `fetch` does: a conversion can take minutes, and these places hold the writer or must end fast. Convert in a route, a job, a function or an `after` hook. A seed can also convert.
+
+A call takes one of the 8 places of a call for requests in flight (fetches, mails and conversions together). The ninth is `limit_exceeded`.
+
+### The failure codes
+
+| Code | When |
+|---|---|
+| `invalid_request` | An option that the function does not have; a model that is not JSON (a getter, a function, a cycle, a value that is not finite), or that is nested deeper than 512 levels |
+| `unsupported_format` | omnidoc does not know the format or does not convert the pair |
+| `server_busy` | No worker was free within `convert.waitMs` |
+| `convert_failed` | Each other failure: a damaged file, a limit of the worker (memory, CPU time, wall time), a size limit of omnidoc (such as the cell budget), an input or an output over 256 MiB, a model over 8 MiB in server code |
+| `limit_exceeded` | More than 8 requests in flight in the call |
+| `unavailable_here` | Not allowed in this place, or the server has no convert service |
+
+The message of each failure is fixed: no text of the worker reaches the caller, because the worker has read the hostile file and its text can quote it. A size limit of omnidoc has the message "the file passes a size limit of the converter". The log line of each failure names the cause, with the text of the worker escaped and cut to 200 characters.
+
+### The limits
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Workers at one time | `convert.workers` (2) | The call waits for a place for `convert.waitMs` (30 s), then `server_busy` |
+| Memory of a worker | `convert.memoryMb` (1,024 MiB of address space, `RLIMIT_AS`) | An allocation fails, the worker ends, `convert_failed`. Linux only |
+| CPU time of a worker | `convert.cpuMs` (60 s), rounded up to whole seconds (`RLIMIT_CPU`) | The kernel ends the worker, `convert_failed` |
+| Wall time of a worker | `convert.timeoutMs` (120 s) | The server kills the worker and reads its exit, `convert_failed` |
+| A file that the worker writes | 256 MiB (`RLIMIT_FSIZE`); no core file (`RLIMIT_CORE` 0) | The write fails, `convert_failed` |
+| Input, source and output | 256 MiB each, in frames with a length. The input and the source together: 256 MiB. An answer header: 64 KiB | The frame is refused before its bytes are read, `convert_failed` |
+| Cells of the sheets | 128 cells for each MiB of `convert.memoryMb` (131,072 by default), the total over all sheets of an xlsx, xls, csv or tsv input, and of an xlsx model of `read` | omnidoc refuses the file before the layout, or the worker refuses the model before it writes it: `convert_failed` |
+| Depth of a model | 512 levels (`MAX_MODEL_DEPTH`), checked by a scan of the JSON text before each parse | `invalid_request` in server code, `convert_failed` in Rust |
+| Model text in server code | 8 MiB in each direction | `convert_failed`. A Rust package has no such limit |
+
+The keys `convert.*` are deployment values, and each has a flag of `serve` (see "Limits and flags"). `ferrobase dev` uses the defaults.
+
+**The cell budget.** omnidoc lays out each place of the used range of a sheet as a table cell, also an empty one. A laid-out cell takes about 4.6 KiB (measured on Linux x86_64). omnidoc's own budget is 8,388,608 cells. With it, an 11 KB hostile `.xls` (one sheet of 25,857 x 12 places) took 1.5 GiB.
+
+The worker sets a budget of 128 cells for each MiB of `convert.memoryMb`, at most 8,388,608. The budget is the total over all sheets of the file. At the default 1,024 MiB it is 131,072 cells. Then the hostile file is refused at a peak of 28 MiB. A sheet that fills the budget converts at a peak of about 645 MiB.
+
+The budget grows with `convert.memoryMb`. A large sheet also needs more CPU time: to convert one, you can also need to raise `convert.cpuMs` and `convert.timeoutMs`.
+
+The model of an xlsx `read` writes each place of the range of each sheet. So the worker refuses a model whose sheets hold more cells than the budget.
+
+### The sandbox on Linux
+
+The worker sets its own limits in this order, before it reads a byte of the request:
+
+1. It closes each descriptor above 2 with `close_range`. When the kernel refuses `close_range` (`ENOSYS` before 5.9, or `EPERM`), it calls `close` for each descriptor that `/proc/self/fd` lists. So a descriptor that the parent of the server leaked does not reach the worker. This is the one `unsafe` item of `ferrobase-convert`. The owner approved it on 2026-12-19, and on 2026-12-20 confirmed that the approval covers the listing loop.
+2. The resource limits of the table above.
+3. A read limit with Landlock. The worker can read, write and make files only in its private folder (`TMPDIR`). It can also read the font folders. The font folders come from the system fontconfig only (`/etc/fonts` and `/usr/share/fontconfig`). No entry of a home or an XDG folder counts. The worker refuses a font folder that is `/`, that has fewer than two names (`/usr`), or that holds the temporary folder. The server writes a WARN line for each. Fonts in `~/.fonts` are not visible to the worker.
+4. A seccomp filter refuses the network with `EPERM`: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `sendmsg` and `sendmmsg`. It also refuses the three io_uring calls, because an io_uring could open a socket around the filter. It refuses each call of the x32 ABI too. Each other call is allowed.
+
+The server starts the worker with an empty environment: only `TMPDIR` is set. `TMPDIR` is a new private folder (mode 0700), and it is the current folder. The stderr of the worker goes to `/dev/null`. The server deletes the folder after the run.
+
+**`convert.requireLandlock`** (true by default). A kernel before 5.13, or with Landlock off, has no Landlock. There each worker refuses to start, and each conversion is `convert_failed`. The server writes one ERROR line at its start. To convert there with no read limit, set the key to false. The server then writes a WARN line.
+
+### macOS
+
+A worker on macOS closes its descriptors: it calls `close` for each descriptor that `/dev/fd` lists. It has the CPU time limit, the file size limit and the wall-time kill. It has no memory limit: macOS refuses each finite `RLIMIT_AS`, so a 2 GiB allocation passes a limit of 1,024 MiB. It has no network filter and no read limit. omnidoc reads bytes only and never opens the network. But a hostile file on macOS can use more memory. Deploy on Linux.
+
+**The first start of a worker after a build can stall on macOS.** macOS (Gatekeeper and XProtect) scans each new binary at its first start. On a slow external disk, the scan of the debug binary (about 300 MB) took 60 to 70 s. On the internal disk it took 3 s, and the next start took no time. The worker is the binary itself. So the first conversion after a build waits for the scan, and a test can pass its time bound. To prevent it, add the terminal app to System Settings > Privacy & Security > Developer Tools. Or keep `target/` on the internal disk. You can also run `target/debug/ferrobase --version` once after each build.
+
 ## Logs
 
 `ferrobase serve` writes each log line to stderr, as before. It also keeps the lines in a second SQLite file, `<data>/db/logs.sqlite`, and it can send warnings, errors and panics to Sentry. The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 8.
@@ -4120,6 +4215,8 @@ export async function addNote(owner: string): Promise<void> {
 }
 ```
 
+`convert` converts a file to another format, gives the text of a document, and reads and writes the model of a docx or an xlsx file: `convert.file`, `convert.text`, `convert.read` and `convert.write`. Each call runs in a worker process with limits. It does not work in a guard, a `before` or `beforeCommit` hook, a migration step or a transaction (see "Convert").
+
 `rpc.define(name, handler, options?)` registers a function that a client calls by name over the sync socket (`connection.call`). Like `hooks` and `routes`, it works only while the entry module loads. It gives a frozen handle `{ name }` of the type `RpcFunction<Name, Args, Result>`: export it from `server/rpc.ts` of the package, and `ferrobase types` gives the client typed arguments and a typed result.
 
 ```ts
@@ -4133,7 +4230,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 ```
 
 - **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
-- **The context** is `{ user, db, admin: { db }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `config`, `secrets`, `tokens` and `log`.
+- **The context** is `{ user, db, admin: { db }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
 - **`scope`** is `'write'` by default: a call with an API token that has no `write` scope gets `not_allowed`. A function with `{ scope: 'read' }` can be called with a read token, and needs no `read` scope. A write through `ctx.db` is still refused for a token with no `write` scope.
@@ -4378,6 +4475,11 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Payload of a push | 4 096 bytes for the APNs body and for the FCM message, each | `invalid_request` |
 | Pushes of server code and of Rust packages | `push.sendsPerMinute` (600 by default) in a window of one minute | `rate_limited`, and nothing is sent |
 | Capture file of push | 10 MiB for `captured-push.jsonl`; one old file `captured-push.jsonl.1` | The file moves to `.1`; the older `.1` is lost |
+| Convert workers at one time | `convert.workers` (2, `--convert-workers`; 1 to 64); a wait of `convert.waitMs` (30 000, `--convert-wait-ms`; 0 to 600 000) | `server_busy` (see "Convert") |
+| Memory of a convert worker | `convert.memoryMb` (1 024, `--convert-memory-mb`; 64 to 65 536), Linux only | `convert_failed` |
+| CPU time of a convert worker | `convert.cpuMs` (60 000, `--convert-cpu-ms`; 1 000 to 3 600 000), in whole seconds | `convert_failed` |
+| Wall time of a convert worker | `convert.timeoutMs` (120 000, `--convert-timeout-ms`; 1 000 to 3 600 000) | The server kills the worker: `convert_failed` |
+| A file of a conversion | 256 MiB for the input, the source and the output; 128 cells of its sheets for each MiB of `convert.memoryMb` (131 072 by default) | `convert_failed` |
 
 The two connection limits count a socket from its upgrade (and for its user from its `hello`) until the server ends it or sees that the client ended it. When the server ends a connection, it first frees all that the connection holds (its places in the limits, its subscriptions, its queues and the query permits that it waits for), and then sends the close frame. So a client that has read the close frame and connects again at once finds its places free. The frames before the close frame (such as the `error` of a refused `hello`) go out while the places are still held.
 
@@ -4396,6 +4498,8 @@ Flags of `serve`:
 
 - `--channels-max-subscriptions <n>`, `--channels-max-message-bytes <bytes>`, `--channels-publish-per-second <n>` and `--channels-queue-messages <n>`: the channel limits above. Each is also a deployment key (`channels.maxSubscriptions`, `channels.maxMessageBytes`, `channels.publishPerSecond`, `channels.queueMessages`) of the env, the flag or the file. The server tells the first two in `ready.limits.maxChannels` and `ready.limits.maxChannelBytes`. A channel can set its own `maxBytes` (up to 65,536) and `publishPerSecond` (up to 50).
 - `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
+- `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>` and `--convert-timeout-ms <ms>`: the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
+- `--convert-require-landlock <true|false>` (`convert.requireLandlock`, true by default): on Linux, refuse to convert on a kernel with no Landlock, the read limit of a worker. With false, a worker there runs with no read limit, and the server writes a WARN line. It has no effect on macOS (see "Convert").
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
 
@@ -4519,6 +4623,17 @@ A refusal of a `chsub` or a `chpub` is an `error` frame with the id of the subsc
 | `channel_name_taken`, `channel_name_package` | The load of the server code, or the start of a Rust package; `channels.publish` | Two channels have one name; a name does not start with its package, or a publish names a channel of another package |
 | `registration` | The load of the server code, or the start of a Rust package | A bad option of `channels.define` (a bad bound, a bad rule, an unknown key, a row collection that the package cannot address) |
 
+## Dependencies
+
+Each dependency comes from crates.io, except omnidoc.
+
+- **omnidoc** (`https://github.com/nathanstitt/omnidoc`): the document converter of the convert service. The root `Cargo.toml` names four of its crates (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`, `omnidoc-zip`) from the git source at one commit, `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"`. That commit holds the fuzz targets of omnidoc (item O4: 25 targets, one for each parser that the worker runs on hostile files; no open crash after the acceptance run). Only `ferrobase-convert` and the tests of `ferrobase` name these crates. A build needs GitHub or a cargo cache that holds the commit. To move the pin, change the `rev` of the four entries together, to a commit of omnidoc `main`.
+- **`seccompiler`** (`=0.5.0`, Linux only): the network filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
+- **`landlock`** (`=0.4.8`, Linux only): the read limit of the convert worker, from the Landlock project.
+- **`fontconfig-parser`** (`=0.5.9`, Linux only): the font folders of the read limit, from the system fontconfig files. It is in the lock through omnidoc.
+
+The repository has no `cargo deny` configuration. When a `deny.toml` is added, it must list `https://github.com/nathanstitt/omnidoc` in `[sources] allow-git`.
+
 ## Checks
 
 ```bash
@@ -4563,6 +4678,7 @@ crates/
     ferrobase-js/             # QuickJS runtime: hooks and the pure schema evaluation
     ferrobase-sync/           # protocol types, subscription matching, WebSocket server
     ferrobase-build/          # web SPA build, native bundle, fingerprint, server-code bundle and schema bundle
+    ferrobase-convert/        # the convert service: the worker process, its limits and sandbox, the pipe frames
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
     src/queue.ts              # the offline write queue; storages: memory-queue.ts, idb-queue.ts, sql-storage.ts

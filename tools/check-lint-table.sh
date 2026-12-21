@@ -1,8 +1,8 @@
 #!/bin/sh
-# crates/ferrobase-js/Cargo.toml has a copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint:
-# `unsafe_code` is `deny` there, `forbid` in the workspace, for the one function `js_bytes_to_vec`). This check fails
-# when the other lints of the copy and of the workspace table differ. It ignores comments, blank lines and
-# `unsafe_code`.
+# Two crates have a copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint): `unsafe_code` is
+# `deny` there, `forbid` in the workspace, for one owner-approved function each (crates/ferrobase-js: `js_bytes_to_vec`;
+# crates/ferrobase-convert: `close_inherited`). This check fails when the other lints of a copy and of the workspace
+# table differ. It ignores comments, blank lines and `unsafe_code`.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,10 +24,12 @@ tables() {
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 tables "$root/Cargo.toml" > "$scratch/workspace.txt"
-tables "$root/crates/ferrobase-js/Cargo.toml" > "$scratch/js.txt"
 
-if ! diff -u "$scratch/workspace.txt" "$scratch/js.txt"; then
-    echo "error: the lints of crates/ferrobase-js/Cargo.toml differ from [workspace.lints] in Cargo.toml (only unsafe_code may differ)" >&2
-    exit 1
-fi
-echo "the lint table of ferrobase-js equals the workspace table"
+for crate in ferrobase-js ferrobase-convert; do
+    tables "$root/crates/$crate/Cargo.toml" > "$scratch/$crate.txt"
+    if ! diff -u "$scratch/workspace.txt" "$scratch/$crate.txt"; then
+        echo "error: the lints of crates/$crate/Cargo.toml differ from [workspace.lints] in Cargo.toml (only unsafe_code may differ)" >&2
+        exit 1
+    fi
+    echo "the lint table of $crate equals the workspace table"
+done

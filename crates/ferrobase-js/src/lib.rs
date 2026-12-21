@@ -28,6 +28,7 @@ mod bundle;
 mod bytes;
 mod call;
 pub mod channels;
+pub mod convert;
 mod cron;
 mod cron_spec;
 mod egress;

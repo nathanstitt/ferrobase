@@ -13,6 +13,7 @@ use axum::response::Response;
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::service::Auth;
 use ferrobase_config::{Layers, Registry};
+use ferrobase_convert::service::Convert;
 use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
@@ -21,6 +22,7 @@ use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{ChannelPublisher, PackageChannels, RustChannel, check_channels};
+use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
 use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
@@ -567,6 +569,9 @@ pub struct RustStart<'a> {
     pub channels: RustChannels,
     /// The publish of a Rust package (`PackageContext::channels`): the delivery to the hub.
     pub publisher: Arc<dyn ChannelPublisher>,
+    /// The one convert service of the process or of the dev session: each package gets this handle, never a new service
+    /// (`PackageContext::convert`).
+    pub convert: Arc<Convert>,
 }
 
 /// Server code with the generation of the writer that it belongs to: its `pinned` gives both (plan dav-1b, ruling
@@ -750,6 +755,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         functions,
         channels,
         publisher,
+        convert,
     } = start;
     let access = Arc::new(app.access()?);
     // The names of the functions and the channels are checked before any package starts (rulings 17 and 20 of plan 2d-2),
@@ -842,7 +848,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 files: files.clone(),
             })
             .with_bound(bound)
-            .with_channels(PackageChannels::new(package.name.clone(), publisher.clone(), &own_channels));
+            .with_channels(PackageChannels::new(package.name.clone(), publisher.clone(), &own_channels))
+            .with_convert(PackageConvert::new(convert.clone()));
             let context = match &tls {
                 Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
                 None => context,
@@ -951,6 +958,8 @@ mod tests {
     use ferrobase_listen::{ConnThrottle, TlsMode};
     use ferrobase_packages::rust::{ListenerDecl, ListenerTls};
     use ferrobase_tls::service::{Mode, Tls, TlsConfig, TlsGuard};
+
+    use ferrobase_convert::service::{Convert, ConvertSettings, WorkerCommand};
 
     use super::RustFunctions;
     use super::{
@@ -1122,6 +1131,7 @@ mod tests {
             functions: functions.clone(),
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
+            convert: unused_convert(),
         })
         .await;
         let text = format!("{:#}", result.err().expect("the start fails"));
@@ -1187,11 +1197,17 @@ mod tests {
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
+            convert: unused_convert(),
         })
         .await;
         let text = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
         assert!(text.contains("channel_name_taken") && text.contains("chtwins.same"), "the start fails: {text}");
         assert!(ends.lock().unwrap().is_empty(), "no package started, so none ended");
+    }
+
+    /// A convert service for a start that never converts: its worker command names no program.
+    fn unused_convert() -> Arc<Convert> {
+        Arc::new(Convert::new(ConvertSettings::default(), WorkerCommand { program: "unused".into(), args: Vec::new() }))
     }
 
     struct NoSecrets;
@@ -1231,6 +1247,7 @@ mod tests {
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
+            convert: unused_convert(),
         })
         .await;
         (result, ends)
@@ -1336,6 +1353,7 @@ mod tests {
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
+            convert: unused_convert(),
         })
         .await
         .expect("the package starts");
@@ -1459,6 +1477,7 @@ mod tests {
             functions: RustFunctions::default(),
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
+            convert: unused_convert(),
         })
         .await;
         let started = starts.lock().unwrap().clone();
