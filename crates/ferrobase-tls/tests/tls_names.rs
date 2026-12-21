@@ -1,7 +1,7 @@
 //! Tests of the names that a package asks for at run time (mail-1a, Task 3; rulings 15 to 17): `Tls::request_name`,
 //! `Tls::release_name` and the rows of `_tls_names`, over the test ACME server, a `MemoryStore` and the test clock. A test
 //! waits on a watch, a count or a log line, never on time.
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};

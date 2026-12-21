@@ -1,11 +1,8 @@
 //! Tests of the mail TLS configuration (mail-1a, Task 2): the ALPN rule, the default name, the unknown name, the change
 //! of a certificate and of the names, and the facts of a session. Each handshake runs in process over a `duplex` pair.
-#[expect(dead_code, reason = "this test uses a part of the helpers that the tests of the listener share")]
-mod common;
-
 use std::sync::Arc;
 
-use common::{LEAF_KEY_PEM, client_config, guard, self_signed, serial_of};
+use crate::common::{LEAF_KEY_PEM, client_config, guard, self_signed, serial_of};
 use ferrobase_tls::certified::{Certified, key_from_pem, parse_chain_and_key};
 use ferrobase_tls::listener::server_config;
 use ferrobase_tls::mail::{MailTls, TlsInfo};

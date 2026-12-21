@@ -1,7 +1,7 @@
 //! Tests of the files mode of the `Tls` service (part 1e-8, Task 6): the checks at the start, the reload on the clock and
 //! at `reload()`, and the warning near the end of a certificate. The source of the files is a closure over two buffers of
 //! the test; the `TestClock` moves the check, and a test waits on the count of checks (never on time).
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};

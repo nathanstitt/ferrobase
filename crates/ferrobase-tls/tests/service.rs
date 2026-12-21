@@ -1,7 +1,7 @@
 //! Tests of the ACME mode of the `Tls` service (part 1e-8, Task 6): the first orders, a restart over stored rows, the
 //! renewal at a third of the life, a failed renewal, the back-off and the stop. The `TestClock` moves every time; a test
 //! waits on a watch, a count or a log line, never on time.
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
