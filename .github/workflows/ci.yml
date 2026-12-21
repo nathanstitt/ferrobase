@@ -18,11 +18,12 @@ concurrency:
 # are one for each platform and profile: `debug` (saved by rust-build, read by rust-lint) and `release` (saved by
 # build-numbers, read by release and dev-numbers).
 #
-# File and line in a backtrace, no variable info: the test binaries link about a third faster, and the cache is about
-# half the size. On Linux, mold links (each job that runs cargo installs it).
+# No debug info in CI (owner, 2026-12-21): the test binaries link faster, and the target, the test archive and the cache
+# are smaller (with no debug info cargo also strips the debug info of the standard library). A backtrace in CI has the
+# function names; for file and line, run the test locally. On Linux, mold links (each job that runs cargo installs it).
 env:
-    CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    CARGO_PROFILE_DEV_DEBUG: '0'
+    CARGO_PROFILE_TEST_DEBUG: '0'
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
 # The Hermes compiler that the ferrobase binary embeds, and the Hermes VM that the tests of the native dev bundle run,
@@ -408,7 +409,7 @@ jobs:
             - name: web-build-numbers
               run: |
                   set -o pipefail
-                  cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture | tee numbers.txt
+                  cargo test --release -p ferrobase --test numbers -- --ignored --nocapture build_numbers:: | tee numbers.txt
                   grep '^buildId: ' numbers.txt | cut -d' ' -f2 > build-id.txt
                   grep '^reactCompilerFiles: ' numbers.txt >> build-id.txt
                   # -eq: the wc of macOS writes spaces before the number.
@@ -425,7 +426,7 @@ jobs:
             - name: native-build-numbers
               run: |
                   set -o pipefail
-                  cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture | tee native-numbers.txt
+                  cargo test --release -p ferrobase --test numbers -- --ignored --nocapture native_numbers:: | tee native-numbers.txt
                   grep -E '^(nativeBundleId|bundleHbcSha256|nativeReactCompilerFiles) ' native-numbers.txt > native-ids.txt
                   test "$(grep -c '^nativeBundleId ' native-ids.txt)" = 2
                   test "$(grep -c '^nativeReactCompilerFiles ' native-ids.txt)" = 2
@@ -441,7 +442,7 @@ jobs:
             - name: fixture-numbers
               run: |
                   set -o pipefail
-                  cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture | tee fixture-numbers.txt
+                  cargo test --release -p ferrobase --test numbers -- --ignored --nocapture fixture_numbers:: | tee fixture-numbers.txt
                   grep -E '^(fixtureFingerprint|fixtureInput|fixtureBundleId|fixtureHbcSha256|fixtureFilesSha256|fixtureUpdateId) ' fixture-numbers.txt > fixture-ids.txt
                   for key in fixtureFingerprint fixtureBundleId fixtureHbcSha256 fixtureFilesSha256 fixtureUpdateId; do
                       test "$(grep -c "^$key " fixture-ids.txt)" = 2
@@ -497,10 +498,10 @@ jobs:
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - name: dev-build-numbers
               if: matrix.part == 'build'
-              run: cargo test --release -p ferrobase-build --test dev_numbers -- --ignored --nocapture
+              run: cargo test --release -p ferrobase-build --test numbers -- --ignored --nocapture dev_numbers::
             - name: dev-session-numbers
               if: matrix.part == 'session'
-              run: cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture
+              run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture dev_numbers::
     client:
         needs: release
         strategy:
