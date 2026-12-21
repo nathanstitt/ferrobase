@@ -1,0 +1,13 @@
+{
+    "name": "ferrobase",
+    "type": "dark",
+    "colors": { "editor.background": "#241a16", "editor.foreground": "#f3ebe6" },
+    "tokenColors": [
+        { "scope": ["comment", "punctuation.definition.comment"], "settings": { "foreground": "#b8a59b", "fontStyle": "italic" } },
+        { "scope": ["string", "string.quoted"], "settings": { "foreground": "#a9c99a" } },
+        { "scope": ["constant.numeric", "constant.language"], "settings": { "foreground": "#e8c07d" } },
+        { "scope": ["keyword", "storage", "storage.type", "storage.modifier"], "settings": { "foreground": "#f0a07c" } },
+        { "scope": ["entity.name.function", "support.function"], "settings": { "foreground": "#f7d9c9" } },
+        { "scope": ["punctuation"], "settings": { "foreground": "#c0aca1" } }
+    ]
+}

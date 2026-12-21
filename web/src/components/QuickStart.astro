@@ -1,0 +1,49 @@
+---
+import { Code } from 'astro:components'
+import type { ComponentProps } from 'astro/types'
+import { REPO } from '../lib/site'
+import shikiTheme from '../shiki-theme.json'
+
+const theme = shikiTheme as ComponentProps<typeof Code>['theme']
+const commands = `git clone ${REPO}
+cd ferrobase
+(cd example && pnpm install)
+
+# Make a user
+printf '%s\\n' 'alice example password 1' |
+  cargo run --release -p ferrobase -- auth create-user \\
+    --data /tmp/ferrobase-data --app example \\
+    --public-url http://localhost:4200 \\
+    --id 0616C696365000000000000000 \\
+    --email alice@example.test --role member \\
+    --name Alice --password-stdin
+
+# Start the server
+cargo run --release -p ferrobase -- serve \\
+  --app example --data /tmp/ferrobase-data \\
+  --port 4200 --public-url http://localhost:4200`
+---
+<section id="quick-start" class="section">
+    <div class="container">
+        <div class="card">
+            <div class="copy">
+                <span class="badge">Quick start</span>
+                <h2>Run the example app.</h2>
+                <p>There is no release to download yet, so build Ferrobase from source. You need Rust and pnpm.</p>
+                <p>Then open <code>http://localhost:4200</code> and sign in as <code>alice@example.test</code> with the password <code>alice example password 1</code>.</p>
+                <p class="note"><strong>Ferrobase is in early development.</strong> Its interfaces and data format change, and there is no upgrade path between versions. Do not use it in production.</p>
+                <a class="btn btn-primary" href="/docs/">Read the docs</a>
+            </div>
+            <Code code={commands} lang="bash" theme={theme} />
+        </div>
+    </div>
+</section>
+<style>
+    .card { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 48px; align-items: center; padding: clamp(24px, 5vw, 64px); background: var(--accent-soft); border-radius: 2px; }
+    .copy { display: flex; flex-direction: column; align-items: flex-start; gap: 16px; }
+    p { color: var(--text-muted); }
+    p code { font-size: .86em; color: var(--accent); overflow-wrap: anywhere; }
+    .note { padding-left: 16px; border-left: 2px solid var(--accent); font-size: .92rem; }
+    .note strong { color: var(--text); }
+    @media (max-width: 900px) { .card { grid-template-columns: minmax(0, 1fr); } }
+</style>

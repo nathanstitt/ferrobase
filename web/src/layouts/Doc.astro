@@ -1,0 +1,38 @@
+---
+import type { MarkdownHeading } from 'astro'
+import CommandPalette from '../components/docs/CommandPalette.astro'
+import PrevNext from '../components/docs/PrevNext.astro'
+import Sidebar from '../components/docs/Sidebar.astro'
+import TableOfContents from '../components/docs/TableOfContents.astro'
+import Nav from '../components/Nav.astro'
+import '../styles/docs.css'
+import Base from './Base.astro'
+
+interface Props {
+    title: string
+    description?: string
+    currentSlug: string
+    headings?: MarkdownHeading[]
+}
+
+const { title, description, currentSlug, headings = [] } = Astro.props
+---
+
+<Base title={`${title} | Ferrobase docs`} description={description}>
+    <Nav search />
+    <div class="docs-shell">
+        <Sidebar currentSlug={currentSlug} />
+        <main class="docs-article" data-pagefind-ignore={currentSlug === 'index' ? 'all' : undefined}>
+            <h1>{title}</h1>
+            <slot />
+            <PrevNext currentSlug={currentSlug} />
+        </main>
+        <aside class="docs-toc" data-pagefind-ignore>
+            <TableOfContents headings={headings} />
+        </aside>
+    </div>
+    <CommandPalette />
+    <script>
+        import '../lib/docs-client'
+    </script>
+</Base>

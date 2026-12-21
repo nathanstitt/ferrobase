@@ -1,0 +1,19 @@
+---
+import { REPO } from '../lib/site'
+---
+<footer>
+    <div class="container inner">
+        <span>Ferrobase. Open source.</span>
+        <div>
+            <a href="/docs/">Docs</a>
+            <a href={REPO}>GitHub</a>
+            <a href={`${REPO}/issues`}>Issues</a>
+        </div>
+    </div>
+</footer>
+<style>
+    footer { border-top: 1px solid var(--border); padding: 32px 0; font-size: .88rem; color: var(--text-dim); }
+    .inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; }
+    .inner div { display: flex; gap: 24px; }
+    a:hover { color: var(--text); }
+</style>

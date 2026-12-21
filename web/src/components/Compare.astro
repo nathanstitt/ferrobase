@@ -1,0 +1,51 @@
+---
+// Compared on 2026-12-21. Check the columns of the other products again when they release a major version.
+const products = ['Ferrobase', 'PocketBase', 'Supabase', 'Convex', 'Firebase']
+const rows = [
+    ['Runs as', 'One Rust binary', 'One Go binary', 'Docker services, or their cloud', 'Docker services, or their cloud', 'Google Cloud only'],
+    ['Database', 'SQLite', 'SQLite', 'Postgres', 'Documents, on SQLite, Postgres or MySQL', 'Firestore documents'],
+    ['Schema', 'TypeScript, generated SQL migrations', 'Dashboard or migration files', 'SQL migrations or dashboard', 'TypeScript, optional', 'None in Firestore'],
+    ['Access rules', 'TypeScript expressions', 'Filter expressions', 'Postgres row-level security', 'Checks in function code', 'Security Rules'],
+    ['Server code', 'TypeScript', 'JavaScript or Go', 'TypeScript on Deno', 'TypeScript', 'JavaScript, TypeScript or Python'],
+    ['Realtime', 'Live queries', 'Record subscriptions', 'Database changes, broadcast, presence', 'Live queries', 'Live queries'],
+    ['Offline writes', 'Yes, optional', 'Not built in', 'Through partners, such as PowerSync', 'In memory only', 'Yes'],
+    ['Builds your app', 'Web and native', 'No', 'No', 'No', 'Web, with App Hosting'],
+    ['Updates native apps', 'Yes', 'No', 'No', 'No', 'No'],
+    ['Admin', 'CLI and HTTP APIs, no dashboard by design', 'Dashboard', 'Dashboard', 'Dashboard', 'Dashboard'],
+    ['Hosted service', 'No', 'No', 'Yes', 'Yes', 'Yes'],
+    ['Ready for production', 'No: early development', 'Not for critical apps before 1.0', 'Yes', 'Yes', 'Yes'],
+]
+---
+<section id="compare" class="section">
+    <div class="container">
+        <span class="badge">TL;DR</span>
+        <h2>Like PocketBase or Supabase, but it also builds and ships your app.</h2>
+        <p>You get a database, auth, realtime data, files and server code, as you do from them. Ferrobase also builds your web and native app, and sends updates to the native apps that your users installed.</p>
+        <div class="scroll" role="region" aria-label="Comparison table" tabindex="0">
+            <table>
+                <thead><tr><td></td>{products.map(product => <th scope="col">{product}</th>)}</tr></thead>
+                <tbody>
+                    {rows.map(([name, ...cells]) => <tr><th scope="row">{name}</th>{cells.map(cell => <td>{cell}</td>)}</tr>)}
+                </tbody>
+            </table>
+        </div>
+        <p class="choose">Use <a href="https://pocketbase.io">PocketBase</a> if you want a small backend with a dashboard. Use <a href="https://supabase.com">Supabase</a> if you want Postgres. Use <a href="https://convex.dev">Convex</a> or <a href="https://firebase.google.com">Firebase</a> if you want a hosted service that is ready for production now.</p>
+        <p class="choose">For a Rust and SQLite backend that leaves the app build to you, look at <a href="https://trailbase.io">TrailBase</a>.</p>
+    </div>
+</section>
+<style>
+    h2 { margin: 16px 0 20px; max-width: 820px; }
+    p { color: var(--text-muted); max-width: 720px; }
+    .scroll { margin: 40px 0 28px; overflow-x: auto; }
+    table { width: 100%; min-width: 1040px; border-collapse: collapse; font-size: .88rem; }
+    th, td { padding: 14px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); }
+    thead th { font-size: 1rem; font-weight: 600; }
+    tbody th { padding-left: 0; font-weight: 500; }
+    td { color: var(--text-muted); }
+    tr > :nth-child(2) { background: var(--accent-soft); color: var(--text); }
+    thead th:nth-child(2) { color: var(--accent); }
+    /* Narrow columns: the PocketBase column shows at the edge, so a reader sees that the table scrolls. */
+    @media (max-width: 820px) { table { min-width: 820px; table-layout: fixed; font-size: .84rem; } th, td { padding: 12px 10px; } tr > :first-child { width: 96px; } }
+    .choose + .choose { margin-top: 12px; }
+    .choose a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+</style>

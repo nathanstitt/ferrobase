@@ -1,0 +1,142 @@
+---
+---
+
+<div class="docs-palette" role="dialog" aria-modal="true" aria-label="Documentation search" hidden>
+    <div class="docs-palette-scrim" data-palette-close></div>
+    <div class="docs-palette-card">
+        <div class="docs-palette-search">
+            <input
+                type="search"
+                class="docs-palette-input"
+                placeholder="Search documentation…"
+                aria-label="Search query"
+            />
+            <kbd class="docs-palette-esc">esc</kbd>
+        </div>
+
+        <div class="docs-palette-results" data-palette-results>
+            <section class="docs-palette-suggestions">
+                <p class="docs-palette-section-label">Start here</p>
+                <ul>
+                    <li><a href="/docs/quick-start/">Quick start</a></li>
+                    <li><a href="/docs/change-the-schema/">Schema and migrations</a></li>
+                    <li><a href="/docs/server-code/">Server code</a></li>
+                </ul>
+            </section>
+        </div>
+
+        <footer class="docs-palette-footer">
+            <span><kbd>esc</kbd> close</span>
+        </footer>
+    </div>
+</div>
+
+<style>
+    .docs-palette[hidden] {
+        display: none;
+    }
+
+    .docs-palette {
+        position: fixed;
+        inset: 0;
+        z-index: 300;
+        display: flex;
+        justify-content: center;
+        align-items: flex-start;
+        padding: 96px 24px 24px;
+    }
+
+    .docs-palette-scrim {
+        position: absolute;
+        inset: 0;
+        background: rgba(29, 21, 18, 0.6);
+        backdrop-filter: blur(4px);
+        -webkit-backdrop-filter: blur(4px);
+    }
+
+    .docs-palette-card {
+        position: relative;
+        width: 100%;
+        max-width: 600px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        max-height: 70vh;
+    }
+
+    .docs-palette-search {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 14px 18px;
+        border-bottom: 1px solid var(--border);
+    }
+
+    .docs-palette-input {
+        flex: 1;
+        background: transparent;
+        border: 0;
+        outline: 0;
+        color: var(--text);
+        font-family: var(--font-body);
+        font-size: 1rem;
+    }
+
+    .docs-palette-esc {
+        display: inline-block;
+        padding: 2px 6px;
+        font-family: var(--font-mono);
+        font-size: 0.72rem;
+        color: var(--text-dim);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 3px;
+    }
+
+    .docs-palette-results {
+        flex: 1;
+        overflow-y: auto;
+        padding: 8px 0;
+    }
+
+    .docs-palette-section-label {
+        padding: 10px 18px 6px;
+        font-size: 0.68rem;
+        font-weight: 600;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--text-dim);
+    }
+
+    .docs-palette-results ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+    }
+
+    .docs-palette-results li a {
+        display: block;
+        padding: 10px 18px;
+        color: var(--text);
+        border-left: 2px solid transparent;
+    }
+
+    .docs-palette-results li a:hover,
+    .docs-palette-results li a.active {
+        background: var(--surface-hover);
+        border-left-color: var(--accent);
+    }
+
+    .docs-palette-footer {
+        display: flex;
+        gap: 18px;
+        padding: 10px 18px;
+        border-top: 1px solid var(--border);
+        font-size: 0.78rem;
+        color: var(--text-dim);
+        font-family: var(--font-mono);
+    }
+</style>

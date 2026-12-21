@@ -2,6 +2,14 @@
 
 Ferrobase is a server framework for apps that run on web and native from one codebase. It is one Rust binary that stores data, syncs it to clients, runs server hooks, and builds and hosts the app.
 
+**TL;DR:** like PocketBase or Supabase, but it also builds your web and native app and sends updates to installed native apps. See the [comparison](https://ferrobase.org/#compare).
+
+[Website](https://ferrobase.org) · [Docs](https://ferrobase.org/docs/) · [Issues](https://github.com/nathanstitt/ferrobase/issues)
+
+**Made for agents.** The goal is that a coding agent can build an app and operate a server with no human-only step. That is why there is no dashboard: an agent, or you, uses the CLI of the binary and HTTP APIs. Many commands have `--json`, and errors have codes. A full admin API and an MCP endpoint are planned.
+
+Ferrobase comes from the pain points that we met when we built [TinyCld](https://tinycld.org), a suite of open-source apps for web and native.
+
 ## State: a thin slice
 
 This repository holds a thin slice of the design. It has one example app that runs from end to end on macOS, Linux x64 and Linux arm64.
@@ -5021,6 +5029,7 @@ example/                      # the example One app
 e2e/                          # Playwright tests against the binary
 e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
 spike/                        # the earlier spike and its answers
+web/                          # the website ferrobase.org (Astro), see web/README.md
 ```
 
 ## Documents
