@@ -454,7 +454,7 @@ impl Follow {
                 return Err(FollowError::CollectionsChanged);
             }
             let (database, collections, after) = (self.database.clone(), self.collections.clone(), self.after);
-            let read = tokio::task::spawn_blocking(move || database.follow_read(&collections, after))
+            let read = ferrobase_spawn::spawn_blocking(move || database.follow_read(&collections, after))
                 .await
                 .map_err(|error| FollowError::Storage(format!("the read of the follow did not end: {error}")))??;
             self.after = self.after.max(read.through);

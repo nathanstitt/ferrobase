@@ -98,7 +98,7 @@ async fn feed(State(cx): State<Arc<PackageContext>>, Json(body): Json<Feed>) -> 
         return failure(StatusCode::SERVICE_UNAVAILABLE, "fbtest_no_channels", "the binary gave this package no channels");
     };
     let (db, id) = (cx.db().clone(), body.id.clone());
-    let written = tokio::task::spawn_blocking(move || {
+    let written = ferrobase_spawn::spawn_blocking(move || {
         db.write(move |tx| {
             tx.execute("INSERT INTO fbtest_items (id, title) VALUES (?1, 'feed')", [&id])
                 .map(drop)

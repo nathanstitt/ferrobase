@@ -8,7 +8,6 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,7 +18,7 @@ use ferrobase_listen::framed::{
     ByteBudget, CallEnd, CallFailure, CallResult, CloseReason, ConnInfo, FramedCounts, FramedHandler, FramedShared, HeldFrame, IdSource,
     ListenerCalls, ListenerConnection, ListenerSpec, OUTPUT_BYTES, StopKind, WriteError, Writer,
 };
-use ferrobase_listen::{Accept, ConnThrottle, FrameLimits, ListenLimits, Listener, NextFrame, TlsMode};
+use ferrobase_listen::{Accept, Accepted, Accepting, ConnThrottle, FrameLimits, ListenLimits, Listener, NextFrame, TlsMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -272,11 +271,11 @@ fn small_send_buffer(_stream: &TcpStream) -> io::Result<()> {
 struct SmallBuffers(tokio::net::TcpListener);
 
 impl Accept for SmallBuffers {
-    fn accept(&mut self) -> Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + '_>> {
+    fn accept(&mut self) -> Accepting<'_> {
         Box::pin(async move {
             let (stream, peer) = self.0.accept().await?;
             small_send_buffer(&stream)?;
-            Ok((stream, peer))
+            Ok(Accepted { stream: Box::new(stream), peer, front_tls: None })
         })
     }
 

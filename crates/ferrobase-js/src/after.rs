@@ -323,7 +323,7 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
             waiting
         };
         for number in start {
-            tokio::spawn(dispatch_generation(shared.clone(), number));
+            ferrobase_log::spawn(dispatch_generation(shared.clone(), number));
         }
         notified.await;
     }
@@ -360,7 +360,7 @@ async fn dispatch_generation(shared: Arc<Shared>, number: u64) {
         // The guard is made here and moved into the task: a task that is dropped before its first poll (the drop of
         // this runtime) still counts the end of its run and logs it as lost.
         let running = Running::of(&shared, &run);
-        tokio::spawn(run_one(place, run, running));
+        ferrobase_log::spawn(run_one(place, run, running));
     }
 }
 
@@ -428,7 +428,7 @@ impl Drop for Running {
 async fn run_one(place: Place, run: AfterRun, mut running: Running) {
     let shared = running.shared.clone();
     let package = run.generation.registrations.package_of(run.index).map(PackageName::as_str);
-    let span = span_of(&run, package, place.build_id());
+    let span = span_of(&run, package, &place);
     let started = std::time::Instant::now();
     let result = match input_text(&run) {
         Ok(input) => {
@@ -462,8 +462,9 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
 }
 
 /// The span of an `after` run (spec 12.2, item 2): `debug`, with the request id of the write and the sequence number
-/// of its commit; `duration_us`, `outcome` and `reason` are recorded at its end.
-fn span_of(run: &AfterRun, package: Option<&str>, build_id: &str) -> tracing::Span {
+/// of its commit; the build id of `place` and `pool`, the key of the pool of `place`, as the span of a job has it (plan
+/// 9-1, Task 10); `duration_us`, `outcome` and `reason` are recorded at its end.
+fn span_of(run: &AfterRun, package: Option<&str>, place: &Place) -> tracing::Span {
     tracing::debug_span!(
         "ferrobase.after",
         package,
@@ -474,7 +475,8 @@ fn span_of(run: &AfterRun, package: Option<&str>, build_id: &str) -> tracing::Sp
         user.id = run.user.as_ref().map(|user| user.id.as_str()),
         seq = run.seq,
         depth = run.origin.depth,
-        build_id,
+        build_id = place.build_id(),
+        pool = place.pool_key().map(tracing::field::display),
         duration_us = tracing::field::Empty,
         outcome = tracing::field::Empty,
         reason = tracing::field::Empty,

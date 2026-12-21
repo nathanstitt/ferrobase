@@ -199,7 +199,7 @@ async fn make_set(
     let db_path = work.track(work_name("db.sqlite"));
     let copy = {
         let (dest, flag) = (db_path.clone(), cancel.clone());
-        let copying = tokio::task::spawn_blocking(move || {
+        let copying = ferrobase_spawn::spawn_blocking(move || {
             let copy = copy_database(&database, &dest, &flag, &SystemPacer, None);
             drop(database);
             copy
@@ -214,7 +214,7 @@ async fn make_set(
     let blobs_path = work.track(work_name("blobs.txt"));
     let list = if files.is_some() {
         let (from, out) = (db_path.clone(), blobs_path.clone());
-        join_error(tokio::task::spawn_blocking(move || list_blobs(&from, &out)).await)?
+        join_error(ferrobase_spawn::spawn_blocking(move || list_blobs(&from, &out)).await)?
     } else {
         create_private(&blobs_path)?.sync_all()?;
         BlobList { bytes: 0, sha256: HEXLOWER.encode(&Sha256::digest([])), count: 0 }
@@ -247,7 +247,7 @@ async fn make_set(
         check_stop(cancel)?;
         let path = work.track(work_name(&format!("part-{name}")));
         let (source, file, owned_name) = (part.clone(), path.clone(), name.to_string());
-        let snapshot = tokio::task::spawn_blocking(move || {
+        let snapshot = ferrobase_spawn::spawn_blocking(move || {
             let mut out = create_private(&file)?;
             source.snapshot(&mut out).map_err(|_| BackupError::PartFailed { name: owned_name })?;
             out.sync_all()?;

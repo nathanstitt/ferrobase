@@ -241,7 +241,7 @@ fn assert_writer_serves(fx: &Fx, short: &str) {
     let (sent, result) = std::sync::mpsc::channel();
     let db = fx.db.clone();
     let op = entry(short, "plain");
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let _ = sent.send(db.write_as(&Authority::Full, vec![op]));
     });
     let seq = result.recv_timeout(HANG_GUARD).expect("the next write is served").unwrap();

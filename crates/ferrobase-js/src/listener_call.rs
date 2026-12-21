@@ -427,7 +427,7 @@ async fn recheck(slot: &ListenerSlot) -> Option<ConnIdentity> {
     let kept = slot.identity()?;
     let check = kept.recheck.clone();
     let context = TraceContext::capture();
-    let checked = tokio::task::spawn_blocking(move || context.run(|| check.0.check())).await;
+    let checked = ferrobase_log::spawn_blocking(move || context.run(|| check.0.check())).await;
     match checked {
         Ok(Ok(fresh)) => {
             // The mark is of the session of the token: a recheck keeps it.

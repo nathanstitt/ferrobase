@@ -493,7 +493,7 @@ fn the_snapshot_and_seq_are_one_read_transaction() {
     };
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
+        let writer = ferrobase_spawn::spawn_scoped(scope, || {
             let mut k = 0;
             while !stop.load(Ordering::Relaxed) && k < 900 {
                 k += 1;

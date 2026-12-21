@@ -272,7 +272,7 @@ async fn a_waiting_follow_wakes_at_an_install() {
     );
     let mut follow = fx.follow();
     let mut waits = follow.waits();
-    let task = tokio::spawn(async move { follow.next().await });
+    let task = ferrobase_spawn::spawn(async move { follow.next().await });
     tokio::time::timeout(HANG_GUARD, waits.wait_for(|count| *count >= 1)).await.expect("the follow did not wait").unwrap();
     let seq = fx.db.seq().unwrap();
     fx.operation(r#"DROP TABLE "fb_notes";"#, schema(&["items"], &["items"]));

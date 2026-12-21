@@ -243,7 +243,7 @@ pub async fn build_native_for(
         return Ok(built);
     }
     let data = inputs.data.to_path_buf();
-    let compiler = tokio::task::spawn_blocking(move || hermesc::install(&data))
+    let compiler = ferrobase_log::spawn_blocking(move || hermesc::install(&data))
         .await
         .context("the install of the embedded Hermes compiler stopped")?
         .context("cannot install the embedded Hermes compiler")?
@@ -253,7 +253,7 @@ pub async fn build_native_for(
             continue;
         }
         let (data, platform_now) = (inputs.data.to_path_buf(), *platform);
-        let known_bytecode = tokio::task::spawn_blocking(move || Store::open(&data).known_bytecode(platform_now))
+        let known_bytecode = ferrobase_log::spawn_blocking(move || Store::open(&data).known_bytecode(platform_now))
             .await
             .context("the read of the update store stopped")?
             .map_err(|error| start_error("the update store cannot be read", &error))?;

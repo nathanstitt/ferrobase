@@ -23,7 +23,7 @@ mod framer;
 mod listener;
 mod tls;
 
-pub use accept::Accept;
+pub use accept::{Accept, Accepted, Accepting, ChannelAccept, FrontTls, Stream};
 pub use conn::Conn;
 pub use counts::ListenerCounts;
 pub use ferrobase_tls::mail::{MailTls, TlsInfo};

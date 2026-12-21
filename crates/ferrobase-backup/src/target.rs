@@ -988,7 +988,7 @@ fn copy_out(from: &Path, to: &Path, max: u64) -> Result<(String, u64), BackupErr
 
 /// Runs blocking work of the target on a blocking thread.
 fn blocking<'a, T: Send + 'static>(work: impl FnOnce() -> Result<T, BackupError> + Send + 'static) -> TargetFuture<'a, T> {
-    Box::pin(async move { tokio::task::spawn_blocking(work).await.map_err(|_| BackupError::Io(ErrorKind::Other))? })
+    Box::pin(async move { ferrobase_spawn::spawn_blocking(work).await.map_err(|_| BackupError::Io(ErrorKind::Other))? })
 }
 
 impl Target for LocalTarget {

@@ -301,7 +301,7 @@ async fn one_set_at_a_time() {
     scene.upload(b"first file").await;
     scene.held.hold_next_open();
     let service = scene.service.clone();
-    let first = tokio::spawn(async move { service.run_now(Kind::Manual).await });
+    let first = ferrobase_log::spawn(async move { service.run_now(Kind::Manual).await });
     scene.held.open_reached().await;
     let refused = scene.service.run_now(Kind::Manual).await.unwrap_err();
     assert_eq!((refused.code, refused.status), ("backup_running", 409));
@@ -366,7 +366,7 @@ async fn the_stop_ends_a_set() {
     scene.held.hold_next_open();
     scene.auth.clock().set(AT_MS);
     scene.held.open_reached().await;
-    let end = tokio::spawn(guard.end());
+    let end = ferrobase_log::spawn(guard.end());
     let_tasks_run().await;
     assert!(!end.is_finished(), "the stop waits for the set that runs");
     scene.held.release();
@@ -396,9 +396,9 @@ async fn the_stop_waits_for_a_socket_set() {
     let guard = start_schedule(&scene.service, clock);
     scene.held.hold_next_open();
     let service = scene.service.clone();
-    let socket = tokio::spawn(async move { BackupOps(service).run(&socket_actor(), "backup.now", json!({})).await });
+    let socket = ferrobase_log::spawn(async move { BackupOps(service).run(&socket_actor(), "backup.now", json!({})).await });
     scene.held.open_reached().await;
-    let end = tokio::spawn(guard.end());
+    let end = ferrobase_log::spawn(guard.end());
     let_tasks_run().await;
     assert!(!end.is_finished(), "the stop waits for the set of the socket");
     scene.held.release();
@@ -498,7 +498,7 @@ async fn an_s3_list_works_while_a_set_runs() {
     let service = open_s3(&scene, &server, env_with_key(&key_text), &log).await.unwrap();
     let hold = server.hold("PUT");
     let running = service.clone();
-    let run = tokio::spawn(async move { running.run_now(Kind::Manual).await });
+    let run = ferrobase_log::spawn(async move { running.run_now(Kind::Manual).await });
     guarded(hold.reached()).await;
     let listed = service.list().await.expect("a list while a set runs");
     assert_eq!(listed["sets"].as_array().unwrap().len(), 0, "the set that runs is not sealed: {listed}");
@@ -593,7 +593,7 @@ async fn open_s3_with(
     };
     let (data, database, files) = (scene.auth.data_dir().to_path_buf(), scene.auth.database().clone(), scene.files.clone());
     let dispatch = log.dispatch().clone();
-    let opening = tokio::task::spawn_blocking(move || {
+    let opening = ferrobase_log::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
             BackupService::open_with_secret(&settings, &data, database, files, secret, &env, Some("6".into()))
         })

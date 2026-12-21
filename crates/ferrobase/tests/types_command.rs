@@ -728,7 +728,7 @@ fn serve_outcome(app: &Path, data: &Path) -> (Option<String>, Option<i32>, Strin
     let mut child =
         common::serve_command(app, data).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let mut err = child.stderr.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_log::spawn_thread(move || {
         let mut text = String::new();
         err.read_to_string(&mut text).unwrap();
         text

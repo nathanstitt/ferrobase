@@ -516,7 +516,7 @@ fn recorded(files: &Files) -> Option<String> {
 async fn a_stalled_put_ends_the_copy() {
     let scene = stalled_scene().await;
     let hold = scene.server.hold("PUT");
-    let copying = tokio::spawn({
+    let copying = ferrobase_log::spawn({
         let files = scene.files.clone();
         let local = scene.local.clone();
         let s3 = scene.s3.clone();
@@ -544,7 +544,7 @@ async fn a_stalled_source_ends_the_copy() {
     scene.server.insert(&scene.s3.config().object_key(&scene.hash).unwrap(), bytes);
     let hold = scene.server.hold("GET");
     let target = LocalBlobs::at(&scene._dir.path().join("target")).unwrap();
-    let copying = tokio::spawn({
+    let copying = ferrobase_log::spawn({
         let files = scene.files.clone();
         let s3 = scene.s3.clone();
         async move { copy_blobs(&files, s3.as_ref(), &target).await }

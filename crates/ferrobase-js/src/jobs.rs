@@ -110,12 +110,17 @@ struct Inner {
     claims_failed: AtomicU64,
     /// The claims that waited for the `after` runs (`JobSettings::wait_for_after`).
     waits_for_after: AtomicU64,
+    /// The waits of the runner for the end of the read-only mode, before a claim.
+    read_only_waits: AtomicU64,
     /// Goes up at each change that `idle` checks again for: a claim and the end of a run.
     state: watch::Sender<u64>,
     /// Goes up at the end of each run: the runner checks the next due time again (a retry changes it).
     run_ends: watch::Sender<u64>,
     /// The subscriber of the log of the runner: the one of the caller of `start`.
     dispatch: tracing::Dispatch,
+    /// The span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the runner and each run
+    /// run in it, so that their lines go to the log of the app.
+    span: tracing::Span,
     /// The hold of the runner after a claim, before it takes the generation of the run (feature `test-support`).
     #[cfg(feature = "test-support")]
     claims: ClaimHold,
@@ -175,9 +180,11 @@ impl Jobs {
             ended: AtomicU64::new(0),
             claims_failed: AtomicU64::new(0),
             waits_for_after: AtomicU64::new(0),
+            read_only_waits: AtomicU64::new(0),
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
+            span: tracing::Span::current(),
             #[cfg(feature = "test-support")]
             claims: ClaimHold::default(),
             #[cfg(feature = "test-support")]
@@ -185,7 +192,11 @@ impl Jobs {
             #[cfg(feature = "test-support")]
             places: ClaimHold::default(),
         });
-        let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
+        let runner = ferrobase_log::spawn_on(
+            &handle,
+            run_loop(inner.clone()).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()),
+        )
+        .abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
     }
 
@@ -268,6 +279,12 @@ impl Jobs {
     #[cfg(feature = "test-support")]
     pub fn waits_for_after_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
         self.counted_for_tests(count, |inner| &inner.waits_for_after)
+    }
+
+    /// Resolves when the runner waited at least `count` times for the end of the read-only mode, before a claim.
+    #[cfg(feature = "test-support")]
+    pub fn read_only_waits_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.read_only_waits)
     }
 
     /// Makes the runner stop after each claim, before the run takes its place, until `release_claims_for_tests`.
@@ -365,7 +382,7 @@ fn attempts_limit(registrations: &Registrations, settings: &JobSettings, package
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     // The work runs in the context of its caller (the span of a run, the subscriber of the runner).
     let context = crate::TraceContext::capture();
-    match tokio::task::spawn_blocking(move || context.run(work)).await {
+    match ferrobase_log::spawn_blocking(move || context.run(work)).await {
         Ok(result) => result,
         Err(error) => Err(format!("a database call of the job runner failed: {error}")),
     }
@@ -378,8 +395,15 @@ async fn run_loop(inner: Arc<Inner>) {
     let mut ends = inner.run_ends.subscribe();
     // The wait after the last failed claim; `None` after a claim that did not fail.
     let mut backoff: Option<Duration> = None;
+    let read_only = inner.database.read_only();
     loop {
         while runs.try_join_next().is_some() {}
+        // No run starts in read-only mode (plan 9-1, ruling 14): the claim waits until the mode ends.
+        if read_only.is_held() {
+            inner.read_only_waits.fetch_add(1, Ordering::SeqCst);
+            inner.bump_state();
+            read_only.off().await;
+        }
         let Ok(permit) = inner.permits.clone().acquire_owned().await else { return };
         // A wake or an end from here on ends the wait below: none is lost between the claim and the wait.
         wake.borrow_and_update();
@@ -404,6 +428,11 @@ async fn run_loop(inner: Arc<Inner>) {
         // of the claim, and no `error` of the log (final review of 3a, item 9).
         let (claimed, stopped) = match claimed {
             Ok(Ok(job)) => (Ok(job), false),
+            Ok(Err(WriteError::ReadOnly)) => {
+                // The mode came on after the wait above: the loop waits for its end at the top.
+                drop((place, permit, claim));
+                continue;
+            }
             Ok(Err(WriteError::Busy)) => (Err(WriteError::Busy.to_string()), true),
             Ok(Err(error)) => (Err(error.to_string()), false),
             Err(error) => (Err(error), false),
@@ -429,7 +458,12 @@ async fn run_loop(inner: Arc<Inner>) {
                     (place, key) = (next, next_key);
                 }
                 claim.on_pool(key);
-                runs.spawn(run_job(inner.clone(), job, place, permit, claim).with_subscriber(inner.dispatch.clone()));
+                ferrobase_log::spawn_in(
+                    &mut runs,
+                    run_job(inner.clone(), job, place, permit, claim)
+                        .instrument(inner.span.clone())
+                        .with_subscriber(inner.dispatch.clone()),
+                );
                 continue;
             }
             Ok(None) => backoff = None,
@@ -609,8 +643,16 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     record_end(&span, started, outcome);
     #[cfg(feature = "test-support")]
     inner.hold_end().await;
-    let (database, id) = (inner.database.clone(), job.id.clone());
-    let ended = blocking(move || database.end_job(&id, end).map_err(|error| error.to_string())).instrument(span.clone()).await;
+    // An end in read-only mode is refused (plan 9-1, ruling 14): the row stays `running`, and holds its claim, until the
+    // mode ends; then the end is stored.
+    let ended = loop {
+        let (database, id, end) = (inner.database.clone(), job.id.clone(), end.clone());
+        match blocking(move || Ok(database.end_job(&id, end))).instrument(span.clone()).await {
+            Ok(Err(WriteError::ReadOnly)) => inner.database.read_only().off().await,
+            Ok(result) => break result.map_err(|error| error.to_string()),
+            Err(error) => break Err(error),
+        }
+    };
     span.in_scope(|| match ended {
         Ok(None) => {}
         Ok(Some(twin)) => tracing::warn!(
@@ -682,6 +724,8 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         seq: None,
         listener: None,
     };
+    // The count of the enters of the read-only mode before the run: the end compares it (`failed_attempt`).
+    let entries = inner.database.read_only().entries();
     let result = place.run(call).await;
     let outcome = Outcome::of_result(&result);
     match result {
@@ -691,15 +735,25 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
             tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
             (JobEnd::Failed { error: "unknown_job".to_string() }, outcome)
         }
-        Err(failure) => (failed_attempt(inner, &registrations, job, &failure), outcome),
+        Err(failure) => (failed_attempt(inner, &registrations, (job, entries), &failure), outcome),
     }
 }
 
 /// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the limit,
-/// `failed` and the `error` event `job_failed`.
-fn failed_attempt(inner: &Inner, registrations: &Registrations, job: &ClaimedJob, failure: &CallError) -> JobEnd {
+/// `failed` and the `error` event `job_failed`. `entries` is the count of the enters of the read-only mode at the start
+/// of the run.
+fn failed_attempt(inner: &Inner, registrations: &Registrations, (job, entries): (&ClaimedJob, u64), failure: &CallError) -> JobEnd {
     // The events have the stack (mapped, spec 12.3) in the field `stack`; the stored error has it after the message.
     let (text, stack) = (error_text(failure), stack_of(failure));
+    let read_only = inner.database.read_only();
+    // The code alone is not enough: server code can throw `read_only` itself. The run met the mode only when the mode is
+    // on now or an enter came during the run (server state).
+    let met_the_mode = read_only.is_on() || read_only.entries() != entries;
+    if met_the_mode && matches!(failure, CallError::Thrown { code: Some(code), .. } if code == "read_only") {
+        // A write of the run met the read-only mode (plan 9-1, ruling 14): no fault of the job, so the run does not count.
+        tracing::info!(name = %job.name, job_id = %job.id, attempt = job.attempts, "job_read_only: a run of a job met the read-only mode; it runs again after the mode");
+        return JobEnd::Again { run_at_ms: inner.clock.now_ms(), error: text };
+    }
     let error = if stack.is_empty() { text.clone() } else { format!("{text}\n{stack}") };
     let (outcome, attempt) = (failure.outcome(), job.attempts);
     match failure.reason() {

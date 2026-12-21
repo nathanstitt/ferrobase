@@ -112,13 +112,13 @@ impl Fixture {
     /// [`Fixture::grants_op`] on a blocking thread, for a test that keeps a socket open meanwhile.
     async fn grants_op_async(self: &Arc<Self>, args: &[&str]) -> Run {
         let (fixture, args) = (self.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || fixture.grants_op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
+        ferrobase_log::spawn_blocking(move || fixture.grants_op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
     }
 
     /// [`Fixture::op`] on a blocking thread.
     async fn op_async(self: &Arc<Self>, args: &[&str]) -> Run {
         let (fixture, args) = (self.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
+        ferrobase_log::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
     }
 
     /// `ferrobase seed --env test --production-seed` through the server.
@@ -213,7 +213,7 @@ impl Serving {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
                 if sent.send(line).is_err() {
@@ -303,7 +303,7 @@ fn get_json(url: &str, path: &str) -> Value {
 /// [`get_json`] on a blocking thread.
 async fn get_async(url: &str, path: &str) -> Value {
     let (url, path) = (url.to_string(), path.to_string());
-    tokio::task::spawn_blocking(move || get_json(&url, &path)).await.unwrap()
+    ferrobase_log::spawn_blocking(move || get_json(&url, &path)).await.unwrap()
 }
 
 fn database(data: &Path) -> rusqlite::Connection {
@@ -401,7 +401,7 @@ async fn a_revoke_on_a_running_server_applies_at_once() {
 
     // Ruling 27: a seed run and a same-set `SIGHUP` do not undo a revoke.
     fixture.grants_op_async(&["revoke", "sqluser:sql"]).await.ok();
-    let seeded = tokio::task::spawn_blocking({
+    let seeded = ferrobase_log::spawn_blocking({
         let fixture = fixture.clone();
         move || fixture.seed()
     })
@@ -466,7 +466,7 @@ async fn a_change_with_no_server() {
 async fn a_change_waits_for_no_operation() {
     let fixture = Arc::new(Fixture::with_sqluser(false));
     let mut serving = fixture.serving(&[("FERROBASE_TEST_OP_FAULT", "hold-gate")]);
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("fetcher-1.0.0"), "--grant", "fetcher:fetch"]).await }
     });
@@ -489,12 +489,12 @@ async fn a_change_waits_for_no_operation() {
 async fn a_revoke_holds_the_mutex_as_an_operation() {
     let fixture = Arc::new(Fixture::with_sqluser(false));
     let mut serving = fixture.serving(&[("FERROBASE_TEST_GRANT_FAULT", "gate")]);
-    let revoke = tokio::spawn({
+    let revoke = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.grants_op_async(&["revoke", "sqluser:sql"]).await }
     });
     serving.wait_line(event("grant_change_gate"));
-    let seeded = tokio::task::spawn_blocking({
+    let seeded = ferrobase_log::spawn_blocking({
         let fixture = fixture.clone();
         move || fixture.seed()
     })
@@ -540,7 +540,7 @@ fn held_listener() -> (u16, Receiver<()>, std::sync::mpsc::Sender<()>) {
     let port = listener.local_addr().unwrap().port();
     let (arrived, arrived_rx) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0u8; 1024];
         let _ = std::io::Read::read(&mut stream, &mut request).unwrap();
@@ -561,11 +561,11 @@ async fn a_call_in_flight_keeps_the_old_grant() {
     fixture.op_async(&["install", &fixture.spec("holder-1.0.0"), "--grant-all"]).await.done();
     assert_eq!(get_async(&serving.url(), "/api/holder/sql").await, json!({"n": 1}));
     let (port, arrived, release) = held_listener();
-    let held = tokio::task::spawn_blocking({
+    let held = ferrobase_log::spawn_blocking({
         let url = serving.url();
         move || get_json(&url, &format!("/api/holder/held?port={port}"))
     });
-    tokio::task::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the call reached its fetch");
+    ferrobase_log::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the call reached its fetch");
     fixture.grants_op_async(&["revoke", "holder:sql"]).await.ok();
     assert_eq!(get_async(&serving.url(), "/api/holder/sql").await, json!({"n": "capability_missing"}), "the next call");
     release.send(()).unwrap();
@@ -584,11 +584,11 @@ async fn a_live_fetch_revoke_is_seen_by_the_next_call() {
     let (port, arrived, release) = held_listener();
     release.send(()).unwrap();
     let path = format!("/api/fetcher/fetch?port={port}");
-    let first = tokio::task::spawn_blocking({
+    let first = ferrobase_log::spawn_blocking({
         let (url, path) = (serving.url(), path.clone());
         move || get_json(&url, &path)
     });
-    tokio::task::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the fetch arrived");
+    ferrobase_log::spawn_blocking(move || arrived.recv_timeout(HANG_GUARD)).await.unwrap().expect("the fetch arrived");
     assert_eq!(first.await.unwrap(), json!({"status": 200}));
     fixture.grants_op_async(&["revoke", "fetcher:fetch"]).await.ok();
     assert_eq!(get_async(&serving.url(), &path).await, json!({"code": "capability_missing"}));
@@ -606,7 +606,7 @@ async fn a_seed_run_has_the_revoked_grant() {
     fixture.grants_op_async(&["revoke", "seeder:sql"]).await.ok();
     let run_seed = |fixture: &Arc<Fixture>| {
         let fixture = fixture.clone();
-        tokio::task::spawn_blocking(move || fixture.seed())
+        ferrobase_log::spawn_blocking(move || fixture.seed())
     };
     let refused = run_seed(&fixture).await.unwrap();
     assert_ne!(refused.code, Some(0), "the seed ran with no grant: {}\n{}", refused.stdout, refused.stderr);

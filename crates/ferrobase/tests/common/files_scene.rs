@@ -319,7 +319,7 @@ impl Scene {
         // before its answer.
         while waits.try_recv().is_ok() {}
         let router = self.router.clone();
-        let answer = tokio::spawn(async move { send_to(&router, request).await });
+        let answer = ferrobase_log::spawn(async move { send_to(&router, request).await });
         // More chunks than the channel of the service holds (4): the upload waits for the sixth frame only after the
         // service took the first chunk, so the temp file exists and the service holds the upload when the test goes on.
         for _ in 0..HELD_CHUNKS {
@@ -352,7 +352,7 @@ impl Scene {
         let mut waits = self.waits.lock().await;
         while waits.try_recv().is_ok() {}
         let router = self.router.clone();
-        let answer = tokio::spawn(async move { send_to(&router, request).await });
+        let answer = ferrobase_log::spawn(async move { send_to(&router, request).await });
         sender.send(Ok(Bytes::from_static(b"{\"ids\":["))).await.unwrap();
         loop {
             let wait = guard("the wait of the route for the body", waits.recv()).await.expect("the clock lives");

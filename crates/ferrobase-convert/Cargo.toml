@@ -10,6 +10,8 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+# The task of each conversion keeps the log span of the org that calls it (plan 9-1, ruling 16).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 omnidoc.workspace = true
 # `serde`: the JSON form of the document model (`read` and `write` of docx).
 omnidoc-docx = { workspace = true, features = ["serde"] }

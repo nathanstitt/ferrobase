@@ -268,7 +268,7 @@ impl Fixture {
     /// [`Fixture::op`] through the server, on a blocking thread (the test keeps sockets open meanwhile).
     async fn op_async(self: &Arc<Self>, args: &[&str]) -> Run {
         let (fixture, args) = (self.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[])).await.unwrap()
+        ferrobase_log::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>(), &[])).await.unwrap()
     }
 
     /// The command `ferrobase serve` of this fixture with `env`.
@@ -412,7 +412,7 @@ impl Serving {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
                 if sent.send(line).is_err() {
@@ -565,7 +565,7 @@ async fn an_npm_install_on_a_running_server() {
     let fixture = Arc::new(Fixture::new());
     let serving = fixture.serve(&registry_env(&registry));
     let data = fixture.data().to_path_buf();
-    let token = tokio::task::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
+    let token = ferrobase_log::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
     let mut client = ready(serving.port(), &token).await;
     assert_eq!(get(&serving.url("/api/crm/hello")).0, 404, "no route of crm before the install");
 
@@ -627,7 +627,7 @@ async fn a_reload_after_a_live_install_keeps_the_client_part() {
     let fixture = Arc::new(Fixture::new());
     let mut serving = fixture.serve(&registry_env(&registry));
     let data = fixture.data().to_path_buf();
-    let token = tokio::task::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
+    let token = ferrobase_log::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
     fixture.op_async(&["install", "@acme/crm@^1"]).await.done();
 
     serving.signal(nix::sys::signal::Signal::SIGHUP);
@@ -882,7 +882,7 @@ async fn a_stop_during_fetch() {
     let gate = registry.hold("/-/t/ms/2.1.0.tgz");
     let fixture = Arc::new(Fixture::new());
     let serving = fixture.serve(&registry_env(&registry));
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", "@acme/crm@^1"]).await }
     });
@@ -907,7 +907,7 @@ async fn a_stop_during_plan() {
     let gate = registry.hold("/-/t/@acme/crm/1.1.0.tgz");
     let fixture = Arc::new(Fixture::new());
     let serving = fixture.serve(&registry_env(&registry));
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", "@acme/crm@^1"]).await }
     });
@@ -994,7 +994,7 @@ async fn a_live_dry_run_takes_the_mutex() {
     let mut env = registry_env(&registry);
     env.push(("FERROBASE_TEST_OP_FAULT", "hold-gate".to_string()));
     let mut serving = fixture.serve(&env);
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", "@acme/crm@^1"]).await }
     });

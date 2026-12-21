@@ -101,7 +101,8 @@ impl Secrets {
             .iter()
             .filter_map(|key| {
                 let (value, from) = env.get(&Registry::env_name(key))?;
-                let source = if from == EnvSource::Process { SecretSource::Env } else { SecretSource::EnvFile };
+                // The env file of the supervisor is the environment of an org of a shard.
+                let source = if from == EnvSource::File { SecretSource::EnvFile } else { SecretSource::Env };
                 Some((key.clone(), (Zeroizing::new(value.to_string()), source)))
             })
             .collect();
@@ -129,9 +130,11 @@ impl Secrets {
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a key that does not hold a list; `forbidden` for a user who is not a superuser; `storage`.
+    /// `invalid_request` for a key that does not hold a list; `forbidden` for a user who is not a superuser;
+    /// `shard_level_key` in an org of a shard for a key that the service holds ([`Auth::supervise`]); `storage`.
     pub fn remove_item(&self, auth: &Auth, actor: &Actor, key: &str, host: &str) -> AuthResult<bool> {
         superuser_only(actor)?;
+        auth.refuse_held_key(key)?;
         self.check_key(key)?;
         let Some(item_key) = self.repeat.get(key).copied() else {
             return Err(invalid(format!("{key} holds one value, not a list of items: remove the key")));
@@ -225,7 +228,8 @@ impl Secrets {
     /// # Errors
     ///
     /// `invalid_request` for a key that is not a secret key, or a value that is empty, longer than
-    /// [`MAX_SECRET_BYTES`] or holds a NUL; `forbidden` for a user who is not a superuser; `storage`.
+    /// [`MAX_SECRET_BYTES`] or holds a NUL; `forbidden` for a user who is not a superuser; `shard_level_key` in an org
+    /// of a shard for a key that the service holds ([`Auth::supervise`]); `storage`.
     pub fn set(&self, auth: &Auth, actor: &Actor, key: &str, value: Zeroizing<String>) -> AuthResult<SecretView> {
         self.check_key(key)?;
         check_value(&value)?;
@@ -234,6 +238,7 @@ impl Secrets {
             check_item(&value, item_key)?;
         }
         superuser_only(actor)?;
+        auth.refuse_held_key(key)?;
         let service = auth.arc()?;
         let refusal = Refusal::default();
         let kept = refusal.clone();
@@ -284,10 +289,11 @@ impl Secrets {
     ///
     /// `invalid_request` for a key that is not a secret key and has no stored row (a row of a key that the server does not
     /// read any more can be removed: it is the only way to clear it); `forbidden` for a user who is not a superuser;
-    /// `storage`.
+    /// `shard_level_key` in an org of a shard for a key that the service holds ([`Auth::supervise`]); `storage`.
     pub fn remove(&self, auth: &Auth, actor: &Actor, key: &str) -> AuthResult<bool> {
         let not_a_key = self.check_key(key).err();
         superuser_only(actor)?;
+        auth.refuse_held_key(key)?;
         let refusal = Refusal::default();
         let kept = refusal.clone();
         let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());

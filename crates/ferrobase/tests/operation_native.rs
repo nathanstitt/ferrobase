@@ -144,7 +144,7 @@ impl Fixture {
     async fn op_async(&self, args: &[&str]) -> Run {
         let (app, data) = (self.app(), self.data().to_path_buf());
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             let mut command = ferrobase(&["package"]);
             command.args(&args).arg("--app").arg(app).arg("--data").arg(data).arg("--json").env("RUST_LOG", "info");
             Run::of(&mut command)
@@ -260,7 +260,7 @@ impl Serving {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
                 if sent.send(line).is_err() {
@@ -313,7 +313,7 @@ impl Serving {
     /// has the bytecode version `bytecode`.
     async fn manifest(&self, fingerprint: &str, bytecode: u64) -> (u16, String) {
         let url = format!("{}/ota/v1/production/hbc-{bytecode}/ios/{fingerprint}/manifest.json", self.server.url);
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             let (status, response) = match ureq::get(&url).call() {
                 Ok(response) => (response.status(), response),
                 Err(ureq::Error::Status(code, response)) => (code, response),

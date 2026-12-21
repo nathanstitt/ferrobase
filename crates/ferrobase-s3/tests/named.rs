@@ -331,7 +331,7 @@ async fn the_deadlines_hold() {
     scene.fixture("sets/a");
     let hold = scene.server.hold("LIST");
     let store = Arc::clone(&scene.store);
-    let task = tokio::spawn(async move { store.list("sets/", None, 10).await });
+    let task = ferrobase_spawn::spawn(async move { store.list("sets/", None, 10).await });
     guard(hold.reached()).await;
     scene.clock.advance(Duration::from_secs(30));
     assert_eq!(guard(task).await.expect("the task").expect_err("the deadline"), S3Error::Timeout);
@@ -340,7 +340,7 @@ async fn the_deadlines_hold() {
     let hold = scene.server.hold("PUT");
     let store = Arc::clone(&scene.store);
     let temp = scene.temp(b"abc").await;
-    let task = tokio::spawn(async move { store.put_named(&name("sets/p"), temp).await });
+    let task = ferrobase_spawn::spawn(async move { store.put_named(&name("sets/p"), temp).await });
     guard(hold.reached()).await;
     scene.clock.advance(Duration::from_secs(120));
     assert_eq!(guard(task).await.expect("the task").expect_err("the deadline"), S3Error::Timeout);
@@ -349,7 +349,7 @@ async fn the_deadlines_hold() {
 
     let hold = scene.server.hold("DELETE");
     let store = Arc::clone(&scene.store);
-    let task = tokio::spawn(async move { store.delete_named(&name("sets/a")).await });
+    let task = ferrobase_spawn::spawn(async move { store.delete_named(&name("sets/a")).await });
     guard(hold.reached()).await;
     scene.clock.advance(Duration::from_secs(30));
     assert_eq!(guard(task).await.expect("the task").expect_err("the deadline"), S3Error::Timeout);

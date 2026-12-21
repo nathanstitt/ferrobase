@@ -53,7 +53,7 @@ impl Built {
         let app = server_code::fixture_copy("route_keys");
         let bundle = server_code::built_bundle(app.path()).await;
         let script = ferrobase_build::build_schema_bundle(app.path(), "demo").await.unwrap_or_else(|error| panic!("{error}"));
-        let schema_json = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
+        let schema_json = ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("the schema does not evaluate: {error}"));
@@ -85,7 +85,7 @@ impl Scene {
             ..PoolSettings::default()
         };
         let (bundle, schema, timer) = (built.bundle.clone(), Arc::new(schema), Arc::new(FrozenTimer::new()));
-        let pool = tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
+        let pool = ferrobase_log::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
@@ -107,7 +107,7 @@ impl Scene {
     async fn into_auth(self) -> TestAuth {
         let Scene { auth, router, pool } = self;
         drop(router);
-        tokio::task::spawn_blocking(move || drop(pool)).await.unwrap();
+        ferrobase_log::spawn_blocking(move || drop(pool)).await.unwrap();
         auth
     }
 

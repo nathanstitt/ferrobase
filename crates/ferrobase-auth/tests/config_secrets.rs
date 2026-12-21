@@ -432,6 +432,32 @@ async fn s10_users_as_actors() {
     assert_eq!(by, user.id);
 }
 
+/// Plan 9-1, ruling 3: in an org of a shard (`Auth::supervise`) a write of a held key is `shard_level_key`, also when
+/// `held` names its env name. A user who is not a superuser gets `forbidden` first, so the refusal tells it nothing of
+/// the held keys. The twin: a key that is not held passes.
+#[tokio::test]
+async fn s12_a_held_key_is_refused_after_the_role() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    let held = [KEY.to_string(), ferrobase_config::Registry::env_name("probe.other")].into_iter().collect();
+    assert!(auth.auth().supervise(held), "the first call holds the keys");
+    let member = Actor::User {
+        id: UserId::from("member".to_string()),
+        session: "s".into(),
+        superuser: false,
+        role: "member".into(),
+        api_token: false,
+    };
+    assert_eq!(secrets.set(auth.auth(), &member, KEY, value(STORED)).expect_err("a member").code, "forbidden");
+    assert_eq!(secrets.remove(auth.auth(), &member, KEY).expect_err("a member").code, "forbidden");
+    assert_eq!(secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect_err("held").code, "shard_level_key");
+    assert_eq!(secrets.remove(auth.auth(), &cli(), KEY).expect_err("held").code, "shard_level_key");
+    assert_eq!(rows(&auth), 0);
+    let by_env_name = ferrobase_auth::ops::settings_set(auth.auth(), &cli(), "probe.other", json!(true));
+    assert_eq!(by_env_name.expect_err("held by its env name").code, "shard_level_key");
+    ferrobase_auth::ops::settings_set(auth.auth(), &cli(), "requireMfa", json!(true)).expect("a key that is not held");
+}
+
 /// S11: a stored row whose key is no longer a secret key of the server is listed (marked unknown, no value) and can be
 /// removed, so a stale secret goes with no full reset. A key with no row stays refused.
 #[tokio::test]

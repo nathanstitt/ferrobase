@@ -12,6 +12,7 @@ use ferrobase_data::PackageName;
 pub use ferrobase_data::TraceContext;
 
 use crate::CallError;
+use crate::shared::Place;
 
 /// The end of a call, as its span records it: `outcome` and, for a time-out or a recreation, `reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +36,8 @@ impl Outcome {
 }
 
 /// The span of a route call (ruling 30): `info`, with the package of the route, the method, the pattern of the route
-/// (never the values of the path), the id of the request and the user. `status` is recorded at the head of the answer;
+/// (never the values of the path), the id of the request and the user; the build id of `place`, and `pool`, the key of
+/// the pool of `place`, as the span of a job has it (plan 9-1, Task 10). `status` is recorded at the head of the answer;
 /// `duration_us`, `outcome` and `reason` at the end of the call.
 pub(crate) fn route_span(
     package: &PackageName,
@@ -43,7 +45,7 @@ pub(crate) fn route_span(
     route: &str,
     request_id: &str,
     user: Option<&str>,
-    build_id: &str,
+    place: &Place,
 ) -> tracing::Span {
     tracing::info_span!(
         "ferrobase.route",
@@ -53,7 +55,8 @@ pub(crate) fn route_span(
         route,
         request_id,
         user.id = user,
-        build_id,
+        build_id = place.build_id(),
+        pool = place.pool_key().map(tracing::field::display),
         status = tracing::field::Empty,
         duration_us = tracing::field::Empty,
         outcome = tracing::field::Empty,

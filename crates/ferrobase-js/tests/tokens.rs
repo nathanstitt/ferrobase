@@ -188,7 +188,7 @@ impl Server {
     fn route(&self, request: RouteRequest) -> tokio::task::JoinHandle<RouteResponse> {
         let pool = self.pool.clone();
         let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
-        self.runtime.spawn(async move { pool.route(request, limits).await })
+        ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
     }
 
     /// The JSON body of the answer of a route that the test spawned.
@@ -906,7 +906,7 @@ fn two_redeems_of_one_code_at_one_time_give_exactly_one_subject() {
     let (started, is_held) = mpsc::channel();
     let (open, gate) = mpsc::channel::<()>();
     let db = server.db.clone();
-    let held = std::thread::spawn(move || {
+    let held = ferrobase_log::spawn_thread(move || {
         db.with_writer(move |_| {
             started.send(()).unwrap();
             gate.recv_timeout(HANG_GUARD).unwrap();

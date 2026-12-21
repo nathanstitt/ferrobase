@@ -148,7 +148,7 @@ async fn blocking<T: Send + 'static>(
     work: impl FnOnce(&dyn CertStore) -> Result<T, TlsError> + Send + 'static,
 ) -> Result<T, TlsError> {
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || work(store.as_ref())).await.map_err(|_| TlsError::Store)?
+    ferrobase_spawn::spawn_blocking(move || work(store.as_ref())).await.map_err(|_| TlsError::Store)?
 }
 
 /// The account of the directory: the stored one, or a new one that is stored at once.

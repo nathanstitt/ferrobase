@@ -77,7 +77,7 @@ impl Fixture {
     /// [`Fixture::op`] on a blocking thread, for a test that keeps a socket open meanwhile.
     async fn op_async(self: &Arc<Self>, args: &[&str]) -> Run {
         let (fixture, args) = (self.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
+        ferrobase_log::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
     }
 
     /// `ferrobase seed --env test --production-seed` through the server.
@@ -156,7 +156,7 @@ impl Serving {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
                 if sent.send(line).is_err() {
@@ -369,7 +369,7 @@ fn open_gate(data: &Path) {
 async fn an_install_on_a_running_server_serves_the_new_collection() {
     let fixture = Arc::new(Fixture::new());
     let serving = fixture.serve(&[], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -396,7 +396,7 @@ async fn an_install_on_a_running_server_serves_the_new_collection() {
 async fn a_write_held_by_the_hold_commits_against_the_new_schema() {
     let fixture = Arc::new(Fixture::new());
     let mut serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "hold-gate")], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -404,13 +404,13 @@ async fn a_write_held_by_the_hold_commits_against_the_new_schema() {
     .unwrap();
     let (_, before) = ready(serving.port(), &token, json!({})).await;
     let seq_before = before["seq"].as_u64().unwrap();
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
     });
     serving.wait_line(|line| line.contains("operation_hold_gate"));
     let note = test_id("held-note");
-    let write = std::thread::spawn({
+    let write = ferrobase_log::spawn_thread({
         let url = serving.url("/api/demo/note");
         let note = note.clone();
         move || post_json(&url, &json!({"id": note, "title": "held"}))
@@ -433,7 +433,7 @@ async fn a_write_held_by_the_hold_commits_against_the_new_schema() {
 async fn an_upgrade_and_a_downgrade_on_a_running_server() {
     let fixture = Arc::new(Fixture::new());
     let serving = fixture.serve(&[], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -466,7 +466,7 @@ async fn an_upgrade_and_a_downgrade_on_a_running_server() {
 async fn an_uninstall_on_a_running_server() {
     let fixture = Arc::new(Fixture::new());
     let serving = fixture.serve(&[], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -482,7 +482,7 @@ async fn an_uninstall_on_a_running_server() {
     assert!(!objects(fixture.data(), "extra_").is_empty());
 
     let notes: Vec<String> = (0..12).map(|index| test_id(&format!("note{index}"))).collect();
-    let writer = std::thread::spawn({
+    let writer = ferrobase_log::spawn_thread({
         let (url, notes) = (serving.url("/api/demo/note"), notes.clone());
         move || notes.iter().map(|note| post_json(&url, &json!({"id": note, "title": "beside"})).unwrap()).collect::<Vec<u16>>()
     });
@@ -506,7 +506,7 @@ async fn a_fault_at_each_step_leaves_the_last_good_state() {
     for fault in ["plan", "build", "load", "memory", "backup", "migrate"] {
         let fixture = Arc::new(Fixture::new());
         let serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", fault)], &[]);
-        let token = tokio::task::spawn_blocking({
+        let token = ferrobase_log::spawn_blocking({
             let data = fixture.data().to_path_buf();
             move || token_for(&data, "ann")
         })
@@ -539,14 +539,14 @@ async fn a_fault_at_each_step_leaves_the_last_good_state() {
 async fn one_operation_at_a_time_and_seed_runs() {
     let fixture = Arc::new(Fixture::new());
     let mut serving = fixture.serve_of(common::ferrobase_test, &[("FERROBASE_TEST_OP_FAULT", "hold-gate")], &["--test-hold-seed"]);
-    let first = tokio::spawn({
+    let first = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
     });
     serving.wait_line(|line| line.contains("operation_hold_gate"));
     let before = dump(fixture.data());
     assert_eq!(fixture.op_async(&["install", &fixture.spec("withkeys")]).await.refused(), "operation_running");
-    let seed = tokio::task::spawn_blocking({
+    let seed = ferrobase_log::spawn_blocking({
         let fixture = fixture.clone();
         move || fixture.seed()
     })
@@ -558,7 +558,7 @@ async fn one_operation_at_a_time_and_seed_runs() {
     first.await.unwrap().done();
 
     // A seed run after the operation passes; a held one refuses an install with `seed_running`.
-    let held = std::thread::spawn({
+    let held = ferrobase_log::spawn_thread({
         let fixture = fixture.clone();
         move || fixture.seed()
     });
@@ -595,7 +595,7 @@ async fn a_sighup_reload_closes_only_stale_sockets() {
     std::fs::create_dir_all(fixture.app().join("app")).unwrap();
     std::fs::write(fixture.app().join("app/index.tsx"), "export default function Index() {\n    return null\n}\n").unwrap();
     let mut serving = fixture.serve(&[], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -623,7 +623,7 @@ async fn a_sighup_reload_closes_only_stale_sockets() {
 /// The operation `args` of `fixture` while `serving` runs with the fault `build-gate`: `before` runs while the operation
 /// waits at the gate of step 3 (after the plan of step 1, before the hold).
 async fn op_through_build_gate(fixture: &Arc<Fixture>, serving: &mut Serving, args: &[&str], before: impl AsyncFnOnce()) -> Run {
-    let op = tokio::spawn({
+    let op = ferrobase_log::spawn({
         let (fixture, args) = (fixture.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
         async move { fixture.op_async(&args.iter().map(String::as_str).collect::<Vec<_>>()).await }
     });
@@ -641,7 +641,7 @@ async fn op_through_build_gate(fixture: &Arc<Fixture>, serving: &mut Serving, ar
 async fn a_row_written_after_the_plan_needs_the_permission_of_data_loss() {
     let fixture = Arc::new(Fixture::new());
     let mut serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "build-gate")], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -689,7 +689,7 @@ async fn a_server_code_only_operation_keeps_a_current_web_socket() {
     std::fs::create_dir_all(fixture.app().join("app")).unwrap();
     std::fs::write(fixture.app().join("app/index.tsx"), "export default function Index() {\n    return null\n}\n").unwrap();
     let serving = fixture.serve(&[], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -729,7 +729,7 @@ async fn a_held_stream_route_ends_at_the_drain_deadline() {
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
     assert_eq!(first, "open\n");
-    let stream = std::thread::spawn(move || {
+    let stream = ferrobase_log::spawn_thread(move || {
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).map(|_| rest.len())
     });
@@ -818,7 +818,7 @@ async fn the_help_values_follow_a_live_install_and_uninstall() {
     assert_ne!(with_token, text, "the manifest of withkeys has the line that the test extends");
     std::fs::write(&manifest, with_token).unwrap();
     let serving = fixture.serve(&[], &[]);
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -881,7 +881,7 @@ async fn a_live_uninstall_removes_the_handles_of_the_package() {
 async fn a_stop_during_an_operation() {
     let fixture = Arc::new(Fixture::new());
     let mut serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "hold-gate")], &[]);
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
     });
@@ -897,7 +897,7 @@ async fn a_stop_during_an_operation() {
 
     let fixture = Arc::new(Fixture::new());
     let mut serving = fixture.serve(&[("FERROBASE_TEST_OP_FAULT", "build-gate")], &[]);
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
     });

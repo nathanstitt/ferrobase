@@ -145,7 +145,7 @@ async fn an_upload_gives_its_row() {
     assert_eq!(body, json!({"id": id, "size": 5, "type": "text/plain", "name": "a b.txt"}));
 
     let files = scene.files.clone();
-    let row = tokio::task::spawn_blocking(move || files.get(&id)).await.unwrap().unwrap().expect("the row of the upload");
+    let row = ferrobase_log::spawn_blocking(move || files.get(&id)).await.unwrap().unwrap().expect("the row of the upload");
     assert_eq!(row.owner.as_ref().map(ToString::to_string), Some(user));
     assert_eq!(row.attached_at, None);
     assert_eq!(scene.file_rows(), 1);
@@ -434,7 +434,7 @@ async fn a_user_disabled_during_the_upload_stores_nothing() {
     let held = scene.hold(&token).await;
     scene.auth.auth().fail_next_user_change();
     let (database, id) = (scene.auth.database().clone(), user);
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&id])?;
             Ok::<(), WriteError>(())

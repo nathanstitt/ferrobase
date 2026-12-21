@@ -1,14 +1,17 @@
 //! The plain connections of the listen layer (Task 4 of plan mail-1a, tests P1-P8): the handler, the caps, the
 //! throttle and its order after the caps, the idle limit, the stop, the line limit, one cap for two sockets, and the
 //! log lines. Each socket binds `127.0.0.1:0`. No test sleeps: each waits on an event of the handler or on the client
-//! stream. `HANG_GUARD` bounds a wait on a failure path only.
+//! stream. `HANG_GUARD` bounds a wait on a failure path only. M6 of plan 9-1 (Task 8): each test passes with the generic
+//! `Accept`, and a stream that is not TCP, from a front that ended its TLS, reaches the handler with its facts.
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ferrobase_listen::{Conn, ConnThrottle, Handler, ListenError, ListenLimits, Listener, ListenerCounts, TlsMode};
+use ferrobase_listen::{
+    Accepted, ChannelAccept, Conn, ConnThrottle, FrontTls, Handler, ListenError, ListenLimits, Listener, ListenerCounts, TlsMode,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -476,4 +479,75 @@ impl Handler for StartTlsProbe {
             }
         })
     }
+}
+
+/// What a handler of a front connection tells the test: the peer, the local address, the TLS facts, and the error of
+/// `start_tls`.
+#[derive(Debug)]
+struct FrontSeen {
+    peer: SocketAddr,
+    local: SocketAddr,
+    tls: Option<ferrobase_listen::TlsInfo>,
+    start_tls: Option<ListenError>,
+}
+
+/// A handler that writes `front` and tells the facts of its connection.
+struct FrontProbe {
+    events: mpsc::UnboundedSender<FrontSeen>,
+}
+
+impl Handler for FrontProbe {
+    fn serve(&self, mut conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            let (peer, local, tls) = (conn.peer(), conn.local(), conn.tls().cloned());
+            if conn.write_all(b"front\r\n").await.is_err() {
+                return;
+            }
+            let start_tls = conn.start_tls(b"220 go\r\n").await.err();
+            let _ = events.send(FrontSeen { peer, local, tls, start_tls });
+        })
+    }
+}
+
+/// M6 (plan 9-1, ruling 19): a stream that is not TCP comes through a channel source with the peer of its front and the
+/// TLS that the front ended. The handler gets that peer, the local address of the source, and TLS facts with
+/// `terminated_in_front` and the name of the front; STARTTLS is refused with `AlreadyTls`, with no reply. The twin: a
+/// connection of a TCP socket has no TLS facts (`a_plain_connection_reaches_the_handler`), and one with no front name
+/// has `server_name: None`.
+#[tokio::test]
+async fn a_front_stream_reaches_the_handler_with_its_peer_and_its_tls() {
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let local: SocketAddr = "0.0.0.0:993".parse().unwrap();
+    let (connections, source) = ChannelAccept::channel(local, 4);
+    let (_stop, watched) = watch::channel(false);
+    let listener = Listener::serve_from(
+        vec![Box::new(source)],
+        TlsMode::StartTls,
+        None,
+        limits(8, 8),
+        Arc::new(AdmitAll),
+        Arc::new(FrontProbe { events }),
+        watched,
+    );
+    assert_eq!(listener.local_addrs(), vec![local]);
+    for (name, peer) in [(Some("mail.example.org"), "203.0.113.7:50123"), (None, "[2001:db8::1]:40000")] {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let peer: SocketAddr = peer.parse().unwrap();
+        let front_tls = Some(FrontTls { server_name: name.map(str::to_owned) });
+        connections.send(Accepted { stream: Box::new(server), peer, front_tls }).await.unwrap();
+        let mut greeting = [0_u8; 7];
+        within(client.read_exact(&mut greeting)).await.unwrap().unwrap();
+        assert_eq!(&greeting, b"front\r\n");
+        let event = within(seen.recv()).await.flatten().expect("the facts of the connection");
+        assert_eq!((event.peer, event.local), (peer, local));
+        let tls = event.tls.expect("TLS facts");
+        assert!(tls.terminated_in_front, "{tls:?}");
+        assert_eq!(tls.server_name.as_deref(), name);
+        assert_eq!(event.start_tls, Some(ListenError::AlreadyTls));
+        let mut rest = Vec::new();
+        within(client.read_to_end(&mut rest)).await.unwrap().unwrap();
+        assert!(rest.is_empty(), "a refused STARTTLS wrote: {rest:?}");
+    }
+    assert_eq!(listener.counts().accepted, 2);
 }

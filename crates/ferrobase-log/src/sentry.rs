@@ -129,11 +129,16 @@ const PANIC_FLUSH: Duration = Duration::from_secs(2);
 /// The fixed text of a panic report. The text of a panic can hold data (a value, an address): it never goes.
 const PANIC_TEXT: &str = "panic";
 
-/// The event of a panic: the fixed text and the location, never the text of the payload and no stack.
-fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Event<'static> {
-    let location = info.location().and_then(|location| {
-        let file = short_path(location.file());
-        is_plain(file).then(|| format!("{PANIC_TEXT} {file}:{}", location.line()))
+/// The target of the `error` event that the panic hook writes (plan 9-1, ruling 17). Its fields are `location`
+/// (`<file>:<line>`) and `thread`; its message is the text of the panic, which goes to the log database only.
+pub const PANIC_TARGET: &str = "ferrobase::panic";
+
+/// The Sentry event of the panic at `location` (`<file>:<line>`, the field of the event of [`PANIC_TARGET`]): the fixed
+/// text and the location, never the text of the payload and no stack.
+pub(crate) fn panic_event(location: Option<&str>) -> Event<'static> {
+    let location = location.and_then(|location| location.rsplit_once(':')).and_then(|(file, line)| {
+        let file = short_path(file);
+        (is_plain(file) && line.parse::<u32>().is_ok()).then(|| format!("{PANIC_TEXT} {file}:{line}"))
     });
     Event {
         level: Level::Fatal,
@@ -157,7 +162,7 @@ fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Event<'static> {
 pub(crate) fn flush_bounded(client: Arc<Client>, cut: impl FnOnce(std::sync::mpsc::Sender<bool>), limit: Option<Duration>) -> bool {
     let (events, wait) = std::sync::mpsc::channel();
     cut(events.clone());
-    let flusher = std::thread::Builder::new().name("sentry-flush".to_owned()).spawn(move || {
+    let flusher = crate::spawn::thread("sentry-flush").spawn(move || {
         client.flush(Some(PANIC_FLUSH));
         // The waiter may have gone: then nobody needs the message.
         let _ = events.send(true);
@@ -173,24 +178,45 @@ pub(crate) fn flush_bounded(client: Arc<Client>, cut: impl FnOnce(std::sync::mps
     done
 }
 
-/// Installs the panic hook of ruling 13 once for the process; the hook reads the client of `delivery`.
+/// Installs the panic hook of ruling 13 once for the process. The hook holds no delivery: it writes the panic as an
+/// `error` event of the target [`PANIC_TARGET`] to the default dispatch of the thread that panics, in the current span
+/// scope of that thread (plan 9-1, ruling 17), then runs the hook that was there. In a shard, the routing layer
+/// ([`crate::route`]) gives the event to the delivery of the nearest `org` span of that scope (the helpers of
+/// [`crate::spawn`] keep the span in the work of an app), else to the delivery of the process. In `serve`, the one
+/// delivery takes it.
 ///
-/// The hook sends the event of [`panic_event`] on the hub of the bound client and flushes for at most 2 s, then runs
-/// the hook that was there. It takes the lock of the client with `try_read`: a panic while the lock is held is not sent.
-pub fn install_panic_hook(delivery: &crate::layer::Delivery) {
+/// The delivery that takes the event keeps the event in its log database, and sends the event of [`panic_event`] on
+/// the hub of its bound client and flushes for at most 2 s. It takes the lock of the client with `try_read`: a panic
+/// while the lock is held is not sent. A panic inside a subscriber reaches no dispatch (`tracing` does not enter a
+/// dispatch again on the same thread).
+pub fn install_panic_hook() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
-        let delivery = delivery.clone();
-        let integration = sentry::integrations::panic::PanicIntegration::new().add_extractor(|info| Some(panic_event(info)));
         let next = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if let Some((hub, client)) = delivery.live_client() {
-                hub.capture_event(integration.event_from_panic_info(info));
-                flush_bounded(client, |_| {}, Some(PANIC_FLUSH));
-            }
+            log_panic(info);
             next(info);
         }));
     });
+}
+
+/// The `error` event of a panic, on the default dispatch of this thread: the text of the payload as the message, the
+/// location and the name of the thread as fields.
+fn log_panic(info: &std::panic::PanicHookInfo<'_>) {
+    let location = info.location().map(|location| format!("{}:{}", location.file(), location.line()));
+    let current = std::thread::current();
+    let thread = current.name().unwrap_or("unnamed");
+    let message = info.payload_as_str().unwrap_or(PANIC_TEXT);
+    tracing::error!(target: PANIC_TARGET, location = location.as_deref(), thread, "{message}");
+}
+
+/// Sends the panic event of `line` (an event of [`PANIC_TARGET`]) on `hub` and flushes `client` for at most 2 s. This
+/// runs inside the dispatch of the event, so the `sentry_flush_deadline` line of a flush that passes its deadline reaches
+/// no subscriber (`tracing` does not enter a dispatch again), and the `sentry-flush` thread starts with no dispatch.
+pub(crate) fn deliver_panic(hub: &Hub, client: Arc<Client>, line: &Line) {
+    let location = line.fields.get("location").and_then(Value::as_str);
+    hub.capture_event(panic_event(location));
+    flush_bounded(client, |_| {}, Some(PANIC_FLUSH));
 }
 
 /// What a client needs. `Debug` prints the environment and the rate, never the DSN.
@@ -311,7 +337,7 @@ impl SentryClient {
         let (events, wait) = std::sync::mpsc::channel();
         cut(events.clone());
         let client = Arc::clone(&self.client);
-        let closer = std::thread::Builder::new().name("sentry-close".to_owned()).spawn(move || {
+        let closer = crate::spawn::thread("sentry-close").spawn(move || {
             client.close(Some(CLOSE_WAIT));
             // The waiter may have gone: then nobody needs the message.
             let _ = events.send(true);

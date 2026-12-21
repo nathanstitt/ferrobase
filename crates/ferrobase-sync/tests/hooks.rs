@@ -87,13 +87,13 @@ fn settings(write_runtimes: usize) -> PoolSettings {
 /// Blocks on the blocking pool until `done` is true for the counts of `pool`.
 async fn counts(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
     let pool = pool.clone();
-    tokio::task::spawn_blocking(move || pool.wait_for_counts(done)).await.unwrap();
+    ferrobase_spawn::spawn_blocking(move || pool.wait_for_counts(done)).await.unwrap();
 }
 
 /// Blocks on the blocking pool until a hook made the request `text`.
 async fn requested(pool: &Arc<Pool>, text: &'static str) {
     let pool = pool.clone();
-    tokio::task::spawn_blocking(move || pool.wait_for_request_for_tests(text)).await.unwrap();
+    ferrobase_spawn::spawn_blocking(move || pool.wait_for_request_for_tests(text)).await.unwrap();
 }
 
 /// Reads until the `writeResult` of `id`.
@@ -229,7 +229,7 @@ hooks.before('notes/notes', 'create', ({ record }) => {
             let end_the_loop = async {
                 if title == "loop-14" {
                     let waiter = pool.clone();
-                    tokio::task::spawn_blocking(move || waiter.wait_for_requests_for_tests("mark:loop-14", attempt)).await.unwrap();
+                    ferrobase_spawn::spawn_blocking(move || waiter.wait_for_requests_for_tests("mark:loop-14", attempt)).await.unwrap();
                     // Past the record limit, and below the grace of a thread (2 s), so that the interrupt ends the call.
                     timer.advance(Duration::from_millis(200));
                 }
@@ -631,7 +631,7 @@ fn marks(pool: &Arc<Pool>, text: &str) -> usize {
 /// Blocks on the blocking pool until the hooks made the request `text` `count` times.
 async fn marked(pool: &Arc<Pool>, text: &'static str, count: usize) {
     let pool = pool.clone();
-    tokio::task::spawn_blocking(move || pool.wait_for_requests_for_tests(text, count)).await.unwrap();
+    ferrobase_spawn::spawn_blocking(move || pool.wait_for_requests_for_tests(text, count)).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

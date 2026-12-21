@@ -83,7 +83,7 @@ async fn blocking<T: Send + 'static>(
     work: impl FnOnce(&Files) -> Result<T, DbError> + Send + 'static,
 ) -> Result<T, DbError> {
     let files = files.clone();
-    match tokio::task::spawn_blocking(move || work(&files)).await {
+    match ferrobase_log::spawn_blocking(move || work(&files)).await {
         Ok(result) => result,
         Err(_) => Err(DbError { code: "storage", message: "a file task failed".to_string(), field: None, reason: None }),
     }
@@ -178,6 +178,7 @@ fn put_answer(result: Result<FileRecord, PutError>) -> String {
         Err(PutError::Cut) => error_message("upload_cut", "the upload was cut: its body did not end"),
         Err(PutError::Invalid(message)) => invalid(&message),
         Err(PutError::NoSpace) => error_message("no_space", "the file store has no space left"),
+        Err(PutError::ReadOnly) => error_message("read_only", "the app is read-only now; send the upload again later"),
         Err(PutError::Storage(message)) => {
             // The text names a kind of failure only, never a name or a path.
             tracing::warn!(event = "files_put_failed", detail = %message, "an upload of server code failed");
@@ -231,7 +232,7 @@ async fn pump(mut blob: BlobStream, size: u64, permits: Arc<Permits>) -> Incomin
     let held = permits.clone();
     // The drop of `ready` without a send (the end of the blob, after the release) also ends the wait below.
     let (ready, waited) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
+    let task = ferrobase_log::spawn(async move {
         let mut ready = Some(ready);
         let mut sent = 0_u64;
         let failure = loop {

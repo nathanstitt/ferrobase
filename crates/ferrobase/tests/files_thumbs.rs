@@ -145,7 +145,7 @@ impl Flight {
         let router = scene.router.clone();
         let sender = self.sender.clone();
         let request = request(Some(token), &format!("/api/files/{id}/thumb/{size}"), "GET", &[]);
-        tokio::spawn(async move {
+        ferrobase_log::spawn(async move {
             let answer = send_to(&router, request).await;
             let _ = sender.send((tag, answer));
         });

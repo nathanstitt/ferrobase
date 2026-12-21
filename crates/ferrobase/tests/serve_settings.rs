@@ -226,6 +226,18 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
         "serverCode.transactionHookLimitMs",
         "serverCode.transactionLimitMs",
         "serverCode.writeRuntimes",
+        // Plan 9-1, Task 3: the 9 keys `shard.*`, `storage.readers` and `storage.maxIdleReaders`.
+        "shard.maxKeptRuntimes",
+        "shard.maxOrgs",
+        "shard.memoryMb",
+        "shard.org.readers",
+        "shard.org.runtimeMemoryMb",
+        "shard.org.sharedCallMemoryMb",
+        "shard.org.sharedThreadMemoryMb",
+        "shard.org.sharedThreads",
+        "shard.org.writeRuntimes",
+        "storage.maxIdleReaders",
+        "storage.readers",
         "storage.walCeilingMb",
         "sync.maxClosingSockets",
         "sync.maxConnections",
@@ -242,6 +254,7 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
         "tls.port",
     ];
     assert_eq!(keys, expected);
+    assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
     assert_eq!(
         registry.secret_keys().collect::<Vec<_>>(),
         vec![

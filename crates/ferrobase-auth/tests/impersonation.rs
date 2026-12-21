@@ -66,7 +66,7 @@ async fn ended(auth: &TestAuth, token: &str, client: &mut Client, what: &str) {
 
 async fn system_sql(auth: &TestAuth, sql: &'static str, id: &str) {
     let (database, id) = (auth.database().clone(), id.to_string());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute(sql, [&id])?;
             Ok::<(), WriteError>(())

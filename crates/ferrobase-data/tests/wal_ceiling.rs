@@ -108,7 +108,7 @@ fn a_read_that_holds_the_wal_above_the_ceiling_is_stopped_with_server_busy() {
     let (began, running) = mpsc::channel();
     let (result, ended) = mpsc::channel();
     let db = fx.db.clone();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_spawn::spawn_thread(move || {
         let read = db.read_for_tests(|conn| {
             count(conn)?;
             began.send(()).unwrap();
@@ -144,7 +144,7 @@ fn a_read_below_the_ceiling_is_not_stopped() {
     let (gate, opened) = mpsc::channel::<()>();
     let (result, ended) = mpsc::channel();
     let db = fx.db.clone();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_spawn::spawn_thread(move || {
         let read = db.read_for_tests(|conn| {
             count(conn)?;
             began.send(()).unwrap();
@@ -172,7 +172,7 @@ fn a_read_between_two_statements_at_a_stop_round_keeps_its_own_result() {
     let (gate, opened) = mpsc::channel::<()>();
     let (result, ended) = mpsc::channel();
     let db = fx.db.clone();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_spawn::spawn_thread(move || {
         let read = db.read_for_tests(|conn| {
             count(conn)?;
             began.send(()).unwrap();
@@ -215,7 +215,7 @@ fn a_stopped_raw_read_of_server_code_is_server_busy_and_not_a_time_out() {
     let fx = open(MIB, Some(Arc::new(Ticking { ticks: Mutex::new(ticks) })));
     let (result, ended) = mpsc::channel();
     let db = fx.db.clone();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_spawn::spawn_thread(move || {
         let origin = Origin { request_id: "raw".into(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         result.send(db.sql(origin, FOR_EVER, &[])).unwrap();
     });

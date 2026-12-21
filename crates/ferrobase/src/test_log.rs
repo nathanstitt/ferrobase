@@ -166,7 +166,7 @@ mod tests {
     fn a_capture_has_the_lines_of_its_thread_only() {
         let capture = Capture::start();
         tracing::info!("the test thread");
-        std::thread::spawn(|| tracing::info!("another thread")).join().unwrap();
+        ferrobase_log::spawn_thread(|| tracing::info!("another thread")).join().unwrap();
         let text = capture.text();
         assert!(text.contains("the test thread"), "{text}");
         assert!(!text.contains("another thread"), "{text}");
@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn a_capture_dropped_on_another_thread_panics() {
         let capture = Capture::start();
-        let error = std::thread::spawn(move || drop(capture)).join().expect_err("the drop on another thread panics");
+        let error = ferrobase_log::spawn_thread(move || drop(capture)).join().expect_err("the drop on another thread panics");
         let message =
             error.downcast_ref::<String>().cloned().or_else(|| error.downcast_ref::<&str>().map(ToString::to_string)).unwrap_or_default();
         assert!(message.contains("must be dropped on the thread that started it"), "{message}");

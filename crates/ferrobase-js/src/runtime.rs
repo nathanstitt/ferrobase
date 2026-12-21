@@ -115,11 +115,17 @@ impl EngineCounts {
     /// Resolves when more than `MAX_KEPT_RUNTIMES` runtimes were kept; at once when that is so already. `serve` then
     /// makes an orderly stop with a failure status.
     pub async fn full(self: Arc<Self>) {
+        self.kept_above(MAX_KEPT_RUNTIMES).await;
+    }
+
+    /// Resolves when more than `count` runtimes were kept; at once when that is so already. A shard waits with the count
+    /// that it saw last, so that it adds the kept runtimes of all its orgs (plan 9-1, ruling 12).
+    pub async fn kept_above(self: Arc<Self>, count: usize) {
         loop {
             let notified = self.full.notified();
             let mut notified = std::pin::pin!(notified);
             notified.as_mut().enable();
-            if self.kept() > MAX_KEPT_RUNTIMES {
+            if self.kept() > count {
                 return;
             }
             notified.await;
@@ -133,8 +139,8 @@ impl EngineCounts {
         self.note_kept("test", 0, 0);
     }
 
-    /// Counts a runtime kept aside, logs it, and wakes [`EngineCounts::full`] past the bound. `of_thread` is the count of
-    /// the thread that kept it.
+    /// Counts a runtime kept aside, logs it, and wakes the waits of [`EngineCounts::kept_above`] (and so of
+    /// [`EngineCounts::full`]). `of_thread` is the count of the thread that kept it.
     fn note_kept(&self, kind: &'static str, obj_count: i64, of_thread: usize) {
         let kept = self.kept.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::error!(
@@ -144,16 +150,15 @@ impl EngineCounts {
             of_thread,
             "runtime_kept: a runtime had a JS value left at its drop; it is kept aside and never dropped (a defect of the engine)"
         );
-        if kept > MAX_KEPT_RUNTIMES {
-            if !self.full_logged.swap(true, Ordering::SeqCst) {
-                tracing::error!(
-                    kept,
-                    bound = MAX_KEPT_RUNTIMES,
-                    "kept_runtimes_full: the server kept more runtimes aside than its bound; the server must stop"
-                );
-            }
-            self.full.notify_waiters();
+        if kept > MAX_KEPT_RUNTIMES && !self.full_logged.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                kept,
+                bound = MAX_KEPT_RUNTIMES,
+                "kept_runtimes_full: the server kept more runtimes aside than its bound; the server must stop"
+            );
         }
+        // Each count wakes the waits: a wait below the bound of `serve` (the sum of a shard) sees it too.
+        self.full.notify_waiters();
     }
 
     /// Counts a thread that the host abandoned, and gives the new count.
@@ -721,16 +726,13 @@ impl RuntimeThread {
         };
         let control = Arc::new(Control::new(answer_limit, start.counts.clone()));
         let thread_control = control.clone();
-        // The events of server code go to the subscriber of the thread that starts the runtime.
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let thread = std::thread::Builder::new()
-            .name("ferrobase-js".to_string())
+        // The events of server code go to the subscriber of the thread that starts the runtime (the helper keeps it).
+        let thread = ferrobase_log::thread("ferrobase-js")
             .stack_size(THREAD_STACK_BYTES)
             .spawn(move || {
                 let _ended = ended_sender;
                 #[cfg(feature = "test-support")]
                 let _test_ended = test_sender;
-                let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 let _forgotten = Forgotten;
                 serve(&start, inbox, &loaded, &thread_control);
             })

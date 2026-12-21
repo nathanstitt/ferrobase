@@ -42,7 +42,7 @@ fn pki(ca_pem: &str) -> Pki {
 async fn handshake(server: Arc<rustls::ServerConfig>, client: rustls::ClientConfig) -> Result<Option<Vec<u8>>, ()> {
     let (client_io, server_io) = tokio::io::duplex(16 * 1024);
     let acceptor = TlsAcceptor::from(server);
-    let serving = tokio::spawn(async move { acceptor.accept(server_io).await.map(|_| ()) });
+    let serving = ferrobase_spawn::spawn(async move { acceptor.accept(server_io).await.map(|_| ()) });
     let connected = TlsConnector::from(Arc::new(client)).connect(ServerName::try_from("localhost").expect("a name"), client_io).await;
     let served = serving.await.expect("the server task ends");
     match (connected, served) {
@@ -78,7 +78,7 @@ async fn a_reqwest_client_built_by_ring_tls_gets_an_answer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let port = listener.local_addr().expect("an address").port();
     let acceptor = TlsAcceptor::from(trusted.server.clone());
-    let serving = tokio::spawn(async move {
+    let serving = ferrobase_spawn::spawn(async move {
         let (socket, _) = listener.accept().await.expect("a connection");
         let mut stream = acceptor.accept(socket).await.expect("a handshake");
         let mut head = [0_u8; 1024];

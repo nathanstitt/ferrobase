@@ -324,6 +324,9 @@ pub struct Auth {
     secrets: Secrets,
     /// The ops of another part of the server, set once at its start (1e-6 ruling 21).
     extra_ops: std::sync::OnceLock<Arc<dyn crate::control::ExtraOps>>,
+    /// The keys that an admin write must not change, set once when the service is the auth of an org of a shard
+    /// ([`Auth::supervise`]). Empty when unset.
+    held_keys: std::sync::OnceLock<BTreeSet<String>>,
     data: PathBuf,
     /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
     /// provider makes no TLS client. A test sets one that also reaches the test provider.
@@ -532,6 +535,7 @@ impl Auth {
             outbox: Arc::default(),
             secrets,
             extra_ops: std::sync::OnceLock::new(),
+            held_keys: std::sync::OnceLock::new(),
             data,
             provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -598,7 +602,7 @@ impl Auth {
     /// Runs `work` on a blocking thread: the database calls wait for the writer or a reader.
     pub(crate) async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&Auth) -> AuthResult<T> + Send + 'static) -> AuthResult<T> {
         let auth = self.arc()?;
-        tokio::task::spawn_blocking(move || work(&auth))
+        ferrobase_spawn::spawn_blocking(move || work(&auth))
             .await
             .map_err(|error| AuthError::storage(format!("an auth task did not end: {error}")))?
     }
@@ -732,6 +736,40 @@ impl Auth {
     /// The extra ops, if a hook was set.
     pub(crate) fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
         self.extra_ops.get()
+    }
+
+    /// Makes the service the auth of an org of a shard (plan 9-1, ruling 3), once (a second call is ignored and gives
+    /// false). An admin write of a key of `held` (a key of the shard, or a key that the supervisor set) is refused with
+    /// `shard_level_key` from then on, and the setup token of this start goes: the supervisor makes the first superuser
+    /// through the control socket, so no token is printed and R21 takes none.
+    pub fn supervise(&self, held: BTreeSet<String>) -> bool {
+        let first = self.held_keys.set(held).is_ok();
+        if first {
+            self.setup.clear();
+        }
+        first
+    }
+
+    /// Refuses an admin write of `key` when the service holds it ([`Auth::supervise`]): `held` names the key, or its env
+    /// name (a secret of a package that the env file of the supervisor gives). The caller checks the role of the actor
+    /// first, so that a user who may not write learns nothing of the held keys.
+    ///
+    /// # Errors
+    ///
+    /// `shard_level_key` (403), with the key.
+    pub(crate) fn refuse_held_key(&self, key: &str) -> AuthResult<()> {
+        let held = |held: &BTreeSet<String>| held.contains(key) || held.contains(&ferrobase_config::Registry::env_name(key));
+        if self.held_keys.get().is_some_and(held) {
+            return Err(AuthError::new(
+                "shard_level_key",
+                403,
+                format!(
+                    "the key {} is a key of the shard or of the supervisor of this org: an admin of the org cannot change it",
+                    ferrobase_config::shown_key(key)
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The gate of the tests inside `control::dispatch`, if one is set.
@@ -949,7 +987,7 @@ impl Auth {
         let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
         match (tokio::runtime::Handle::try_current(), self.arc()) {
             (Ok(runtime), Ok(auth)) => {
-                runtime.spawn_blocking(move || {
+                ferrobase_spawn::spawn_blocking_on(&runtime, move || {
                     let _write = write;
                     auth.mail_event(event, kind);
                 });
@@ -1109,7 +1147,7 @@ impl Auth {
         };
         match (tokio::runtime::Handle::try_current(), self.arc()) {
             (Ok(runtime), Ok(auth)) => {
-                runtime.spawn_blocking(move || {
+                ferrobase_spawn::spawn_blocking_on(&runtime, move || {
                     let _lookup = lookup;
                     work(&auth);
                     let _ = done.send(());

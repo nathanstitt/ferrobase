@@ -509,7 +509,7 @@ fn auth_of(service: &PushService) -> Result<Arc<Auth>, AuthError> {
 
 /// Runs `work` on a blocking thread.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, AuthError> + Send + 'static) -> Result<T, AuthError> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| AuthError::storage("the push work stopped before it ended"))?
+    ferrobase_log::spawn_blocking(work).await.map_err(|_| AuthError::storage("the push work stopped before it ended"))?
 }
 
 /// The id of the user that `user` names (an id or an email).

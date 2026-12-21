@@ -13,7 +13,9 @@ use ferrobase_tls::mail::MailTls;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::accept::Accept;
+use tokio::net::TcpStream;
+
+use crate::accept::{Accept, Accepted, tcp_of};
 use crate::conn::{Conn, Parts};
 use crate::counts::{Counters, ListenerCounts};
 use crate::tls::Handshakes;
@@ -126,12 +128,21 @@ impl Listener {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(ListenError::Socket);
         }
-        let mut accepts: Vec<Box<dyn Accept>> = Vec::with_capacity(sockets.len());
-        for socket in sockets {
-            socket.set_nonblocking(true).map_err(|_| ListenError::Socket)?;
-            accepts.push(Box::new(tokio::net::TcpListener::from_std(socket).map_err(|_| ListenError::Socket)?));
-        }
+        let accepts = sockets.into_iter().map(Listener::tcp_accept).collect::<Result<Vec<_>, _>>()?;
         Ok(Listener::serve_from(accepts, mode, tls, limits, throttle, handler, stop))
+    }
+
+    /// The source of connections of a bound TCP socket, for [`Listener::serve_from`]. Call it inside a Tokio runtime.
+    ///
+    /// # Errors
+    /// `Socket` when there is no runtime or the socket cannot be made non-blocking.
+    pub fn tcp_accept(socket: std::net::TcpListener) -> Result<Box<dyn Accept>, ListenError> {
+        // `TcpListener::from_std` needs a runtime; without one it panics.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(ListenError::Socket);
+        }
+        socket.set_nonblocking(true).map_err(|_| ListenError::Socket)?;
+        Ok(Box::new(tokio::net::TcpListener::from_std(socket).map_err(|_| ListenError::Socket)?))
     }
 
     /// As [`Listener::serve`], over sources of connections that are made already.
@@ -165,11 +176,12 @@ impl Listener {
             stopping_lock: tokio::sync::Mutex::new(()),
         });
         let local = accepts.iter().filter_map(|accept| accept.local_addr().ok()).collect();
-        let loops: Vec<JoinHandle<()>> = accepts.into_iter().map(|accept| tokio::spawn(accept_loop(accept, shared.clone()))).collect();
+        let loops: Vec<JoinHandle<()>> =
+            accepts.into_iter().map(|accept| ferrobase_spawn::spawn(accept_loop(accept, shared.clone()))).collect();
         *shared.accepts.lock().unwrap_or_else(PoisonError::into_inner) = loops;
         let watched = shared.clone();
         let grace = limits.grace;
-        let watcher = tokio::spawn(async move {
+        let watcher = ferrobase_spawn::spawn(async move {
             let mut stop = stop;
             stopped(&mut stop).await;
             watched.stop(grace).await;
@@ -299,7 +311,7 @@ async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>) {
         } else {
             None
         };
-        let (stream, peer) = match accept.accept().await {
+        let Accepted { stream, peer, front_tls } = match accept.accept().await {
             Ok(accepted) => accepted,
             Err(error) if one_connection(&error) => continue,
             Err(error) => {
@@ -329,20 +341,21 @@ async fn accept_loop(mut accept: Box<dyn Accept>, shared: Arc<Shared>) {
         }
         Counters::add(&shared.counters.accepted);
         tracing::debug!(event = "listen_conn_accepted", %peer, "a connection was accepted");
-        if let Err(error) = stream.set_nodelay(true) {
-            tracing::debug!(%error, "cannot set TCP_NODELAY on a connection");
-        }
-        let local = match stream.local_addr() {
+        // A TCP stream has its own local address; another stream has the address of its source.
+        let local = match tcp_of(stream.as_ref()).map_or_else(|| accept.local_addr(), TcpStream::local_addr) {
             Ok(local) => local,
             Err(error) => {
                 tracing::debug!(%error, "cannot read the local address of a connection");
                 continue;
             }
         };
+        // A connection whose TLS a front ended has no handshake here: its place comes back at once.
+        let place = place.filter(|_| front_tls.is_none());
         let conn = Conn::plain(Parts {
             stream,
             peer,
             local,
+            front_tls,
             mode: shared.mode,
             tls: shared.tls.clone(),
             stopping: shared.stopping.subscribe(),
@@ -381,7 +394,7 @@ fn spawn_conn(shared: &Arc<Shared>, conn: Conn, place: Option<OwnedSemaphorePerm
     };
     // The lock is held over the spawn: a task that ends at once removes its entry only after the entry is in.
     let mut tasks = shared.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-    let task = tokio::spawn(async move {
+    let task = ferrobase_spawn::spawn(async move {
         let _guard = guard;
         serving.await;
     });

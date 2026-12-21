@@ -28,6 +28,7 @@ ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 url.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 bytes.workspace = true
 jiff.workspace = true
 zeroize.workspace = true

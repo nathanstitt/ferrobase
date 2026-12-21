@@ -81,7 +81,7 @@ async fn totp_no_reuse() {
     let threads: Vec<_> = (0..2)
         .map(|_| {
             let (service, barrier, user, next) = (auth.auth().clone(), barrier.clone(), UserId::from(user.id.clone()), next.clone());
-            std::thread::spawn(move || {
+            ferrobase_spawn::spawn_thread(move || {
                 barrier.wait();
                 let database = service.database().clone();
                 database
@@ -126,7 +126,7 @@ async fn secret_is_sealed() {
 /// [`totp::store`] of `secret` for `user` with `confirmed_at`, in one write on the writer: the error code, if any.
 async fn store(auth: &TestAuth, user: &str, secret: &[u8], confirmed_at: Option<i64>) -> Option<String> {
     let (service, user, secret) = (auth.auth().clone(), UserId::from(user.to_string()), secret.to_vec());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         let database = service.database().clone();
         database.system_write(Vec::new(), move |tx| {
             let master = service.master();

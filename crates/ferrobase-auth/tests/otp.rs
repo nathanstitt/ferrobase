@@ -114,7 +114,7 @@ async fn otp_request_answers_equal() {
     let known = request(&auth, &alice.email).await;
     // The answer is here while the lookup is held.
     let (known_id, known_expires) = issued(&known);
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the lookup was reached");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the lookup was reached");
     release.send(()).expect("the lookup waits");
     let unknown = request(&auth, "nobody@example.com").await;
     let (unknown_id, unknown_expires) = issued(&unknown);
@@ -498,7 +498,7 @@ async fn an_otp_flood_keeps_the_mail_of_a_user() {
         issued(&request_from(&auth, "198.51.100.1", &user.email).await);
     }
     let reached = hold.reached;
-    let reached = tokio::task::spawn_blocking(move || {
+    let reached = ferrobase_spawn::spawn_blocking(move || {
         for _ in 0..2 {
             reached.recv().expect("a held send");
         }
@@ -534,7 +534,7 @@ fn answer_form(reply: &Reply) -> Value {
 
 /// Waits until `count` more R22 tasks reached the gate of `TestAuth::hold_otp_lookups`.
 async fn reach(reached: std::sync::mpsc::Receiver<()>, count: usize) -> std::sync::mpsc::Receiver<()> {
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         for _ in 0..count {
             reached.recv().expect("a task reached the gate");
         }
@@ -623,7 +623,7 @@ async fn unknown_otp_requests_take_no_queue_place() {
         auth.auth().send_test_mail(&format!("worker{n}@example.test"));
     }
     let reached = hold.reached;
-    let reached = tokio::task::spawn_blocking(move || {
+    let reached = ferrobase_spawn::spawn_blocking(move || {
         for _ in 0..MAIL_WORKERS {
             reached.recv().expect("a worker reached the mailer");
         }

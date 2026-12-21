@@ -357,7 +357,8 @@ impl Convert {
             gated,
             read_dirs: Arc::clone(&self.read_dirs),
         };
-        let task = tokio::spawn(async move {
+        // The task of one call: it keeps the span of the caller, so its lines go to the org that converts.
+        let task = ferrobase_spawn::spawn(async move {
             let result = job.run(header, data).await;
             drop(place);
             result
@@ -1082,7 +1083,7 @@ mod tests {
     async fn a_model_at_the_depth_limit_parses_on_a_runtime_thread() {
         let data = text(MAX_MODEL_DEPTH);
         let test_thread = std::thread::current().id();
-        let (thread, parsed) = tokio::spawn(async move {
+        let (thread, parsed) = ferrobase_spawn::spawn(async move {
             let thread = std::thread::current().id();
             let parsed = answer_model(data).and_then(|text| parse_value(&text)).map(|model| model == nested(MAX_MODEL_DEPTH));
             (thread, parsed)

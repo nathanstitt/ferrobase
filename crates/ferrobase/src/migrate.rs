@@ -694,7 +694,7 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
         let pool = steps_pool(app, data).await?;
         let limit = ServerCodeSettings::default().migration_step_limit;
         // The runner waits for the lease of a runtime: it runs on a blocking thread, and so does the drop of the pool.
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             let mut steps = PoolDataSteps { pool, limit };
             let reversed = down_in(&mut conn, &migrations, target.as_deref(), Some(&mut steps), &core_package::migrations());
             drop(steps);

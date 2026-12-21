@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
-use ferrobase_config::{KeySpec, Layers, Place, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Registry, Source};
 use ferrobase_data::files::FileLimits;
 use ferrobase_s3::{S3Config, S3ConfigError};
 
@@ -19,8 +19,9 @@ const MAX_UNATTACHED_HOURS: u64 = 8_760;
 /// The largest `files.uploads`.
 const MAX_UPLOADS: u64 = 4_096;
 
+/// A key of files: of the org, as the files of each org are in its own data directory or bucket.
 const fn file_key(key: &'static str) -> KeySpec {
-    KeySpec { key, place: Place::Deployment, repeat: false }
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Org }
 }
 
 /// The S3 keys that are not secret (ruling 20). `Debug` holds no access key id (see `S3Config`).
@@ -91,7 +92,7 @@ impl FileSettings {
         file_key("files.s3.pathStyle"),
         file_key("files.s3.accessKeyId"),
         file_key("files.s3.redirect"),
-        KeySpec { key: "files.s3.secretAccessKey", place: Place::Secret, repeat: false },
+        KeySpec { key: "files.s3.secretAccessKey", place: Place::Secret, repeat: false, level: Level::Org },
     ];
 
     /// The settings from the layers: a key that no layer gives has its default.

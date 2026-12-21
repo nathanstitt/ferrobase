@@ -3,7 +3,9 @@
 //!
 //! - `STARTTLS`: `220 go`, then the TLS handshake; `502 no tls` when the listener cannot start TLS (no TLS configuration,
 //!   or the connection is TLS already).
-//! - `WHO`: `tls <server name>` on a TLS connection (`tls -` when the client sent no server name), else `plain`.
+//! - `WHO`: `tls <server name>` on a TLS connection (`tls -` when the client sent no server name), `front <server name>`
+//!   on a connection whose TLS a front ended (an org of a shard, plan 9-1, ruling 19), else `plain`.
+//! - `PEER`: the address of the client, as the listener gives it.
 //! - `QUIT`: `221 bye`, then the connection closes.
 //! - Any other line: `500 unknown`.
 use std::sync::Arc;
@@ -22,12 +24,11 @@ const IDLE: Duration = Duration::from_secs(300);
 /// Serves `bound` with the limits of a mail listener and its own throttle.
 ///
 /// # Errors
-/// The error of [`Listener::serve`].
+/// The error of [`BoundListener::serve`].
 pub fn serve(bound: BoundListener) -> Result<Listener, ferrobase_listen::ListenError> {
-    let BoundListener { sockets, mode, tls, throttle } = bound;
     // The handle of the package stops the listener with `Listener::stop`; this watch never turns true.
     let (_never, stop) = watch::channel(false);
-    Listener::serve(sockets, mode, tls, ListenLimits::mail(), throttle, Arc::new(Secure), stop)
+    bound.serve(ListenLimits::mail(), Arc::new(Secure), stop)
 }
 
 struct Secure;
@@ -45,7 +46,10 @@ impl Handler for Secure {
 /// The answer to `WHO`.
 fn who(conn: &Conn) -> String {
     match conn.tls() {
-        Some(info) => format!("tls {}\r\n", info.server_name.as_deref().unwrap_or("-")),
+        Some(info) => {
+            let kind = if info.terminated_in_front { "front" } else { "tls" };
+            format!("{kind} {}\r\n", info.server_name.as_deref().unwrap_or("-"))
+        }
         None => "plain\r\n".to_owned(),
     }
 }
@@ -69,6 +73,10 @@ async fn session(mut conn: Conn) -> Result<(), ferrobase_listen::ListenError> {
             "STARTTLS" => conn.write_all(b"502 no tls\r\n").await.map_err(io)?,
             "WHO" => {
                 let answer = who(&conn);
+                conn.write_all(answer.as_bytes()).await.map_err(io)?;
+            }
+            "PEER" => {
+                let answer = format!("{}\r\n", conn.peer());
                 conn.write_all(answer.as_bytes()).await.map_err(io)?;
             }
             "QUIT" => {

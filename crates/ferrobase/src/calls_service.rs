@@ -166,7 +166,7 @@ async fn call_rust(
     // begun one rolls back at its commit step (spec 8.9).
     let _abandon = AbandonOnDrop(record.clone());
     let handler = entry.function.handler.clone();
-    let mut task = Aborting(tokio::spawn(async move { tokio::time::timeout(limit, handler(call)).await }));
+    let mut task = Aborting(ferrobase_log::spawn(async move { tokio::time::timeout(limit, handler(call)).await }));
     let ended = (&mut task.0).await;
     // The call is over (it answered, or its limit dropped the handler): no write commits after this point, and a write that
     // the writer has begun is waited for, so `seq` covers each commit of the call (spec 8.9).

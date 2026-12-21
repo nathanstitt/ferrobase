@@ -70,7 +70,7 @@ fn finished(mut command: Command) -> Output {
     let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let pid = child.id().to_string();
     let (ended, end) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let _ = ended.send(child.wait_with_output());
     });
     end.recv_timeout(HANG_GUARD)

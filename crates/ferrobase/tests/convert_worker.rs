@@ -75,7 +75,7 @@ fn run_command(mut command: std::process::Command, stdin_bytes: &[u8]) -> Run {
     let _ = stdin.write_all(stdin_bytes);
     drop(stdin);
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let _ = sender.send(child.wait_with_output());
     });
     let output = match receiver.recv_timeout(HANG_GUARD) {

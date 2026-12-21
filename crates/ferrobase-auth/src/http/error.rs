@@ -29,7 +29,8 @@ impl IntoResponse for AuthError {
         {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
-        if status.is_server_error() {
+        // A refusal of the read-only mode is no fault of the server: it is not logged at each request.
+        if status.is_server_error() && self.code != "read_only" {
             // The message holds no secret (`AuthError`); the code and the message help the operator.
             tracing::error!(code = self.code, message = %self.message, "an auth request failed");
         }

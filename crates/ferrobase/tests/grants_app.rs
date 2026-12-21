@@ -58,7 +58,7 @@ fn site() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (sent, paths) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let mut head = [0_u8; 1024];

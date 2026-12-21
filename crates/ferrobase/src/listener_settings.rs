@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry};
 use ferrobase_data::PackageName;
 use ferrobase_js::ListenerEntry;
 use ferrobase_listen::TlsMode;
@@ -23,14 +23,16 @@ use crate::tls_settings::{TlsModeSetting, TlsSettings};
 /// The most values that `listeners.bind` takes.
 const MAX_BINDS: usize = 64;
 
-/// The key `listeners.bind` (ruling 19). `dev` reads it too.
-pub const KEYS: &[KeySpec] = &[KeySpec { key: "listeners.bind", place: Place::Deployment, repeat: true }];
+/// The key `listeners.bind` (ruling 19). `dev` reads it too. A key of the shard (plan 9-1, ruling 20): an org binds no
+/// socket.
+pub const KEYS: &[KeySpec] = &[KeySpec { key: "listeners.bind", place: Place::Deployment, repeat: true, level: Level::Shard }];
 
 const fn limit_key(key: &'static str) -> KeySpec {
-    KeySpec { key, place: Place::Deployment, repeat: false }
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
 }
 
-/// The keys of the limits of the JS listeners (spec 8.10), each a deployment value of `serve`.
+/// The keys of the limits of the JS listeners (spec 8.10), each a deployment value of `serve` and a key of the shard (plan
+/// 9-1, ruling 8: the listeners of the process).
 pub const LIMIT_KEYS: &[KeySpec] = &[
     limit_key("listeners.maxConnections"),
     limit_key("listeners.maxConnectionsPerAddress"),
@@ -260,13 +262,13 @@ pub struct BindPlan {
 /// values.
 pub fn parse_binds(values: &[String]) -> anyhow::Result<Vec<ListenerBind>> {
     if values.len() > MAX_BINDS {
-        bail!("invalid_config: listeners.bind takes at most {MAX_BINDS} values");
+        return Err(crate::invalid_config(format!("listeners.bind takes at most {MAX_BINDS} values")));
     }
     values.iter().map(|value| parse_one(value)).collect()
 }
 
 fn invalid(value: &str, rule: &str) -> anyhow::Error {
-    anyhow!("invalid_config: the bind \"{value}\" of listeners.bind {rule}")
+    crate::invalid_config(format!("the bind \"{value}\" of listeners.bind {rule}"))
 }
 
 fn parse_one(value: &str) -> anyhow::Result<ListenerBind> {
@@ -305,11 +307,17 @@ fn parse_one(value: &str) -> anyhow::Result<ListenerBind> {
 pub fn resolve(layers: &Layers, registry: &Registry) -> anyhow::Result<Vec<ListenerBind>> {
     let Some((raw, source)) = layers.raw(registry, "listeners.bind") else { return Ok(Vec::new()) };
     let Raw::Texts(texts) = raw else {
-        bail!("invalid_config: listeners.bind must be a list of texts ({})", source.describe("listeners.bind"))
+        return Err(crate::invalid_config(format!("listeners.bind must be a list of texts ({})", source.describe("listeners.bind"))));
     };
     let values: Vec<String> =
         texts.iter().flat_map(|text| text.split(',')).map(|item| item.trim().to_owned()).filter(|item| !item.is_empty()).collect();
-    parse_binds(&values).map_err(|error| anyhow!("{error} ({})", source.describe("listeners.bind")))
+    // The source joins the message; a refusal keeps its type, so that a shard reads its code.
+    parse_binds(&values).map_err(|error| match error.downcast_ref::<crate::StartRefusal>() {
+        Some(refusal) => {
+            crate::StartRefusal::new(refusal.code, format!("{} ({})", refusal.message, source.describe("listeners.bind"))).into()
+        }
+        None => anyhow!("{error} ({})", source.describe("listeners.bind")),
+    })
 }
 
 /// What the start holds after the binds: the sockets for `start_rust_packages` and the ports for the ready line.
@@ -494,7 +502,10 @@ fn checked<'b>(
             }
         }
         if plans[..at].iter().any(|(_, other)| other.full == plan.full) {
-            bail!("invalid_config: the listener {} is bound two times in listeners.bind; give it one bind", plan.full);
+            return Err(crate::invalid_config(format!(
+                "the listener {} is bound two times in listeners.bind; give it one bind",
+                plan.full
+            )));
         }
     }
     Ok(plans)

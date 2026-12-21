@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, PackageName, UlidMaker};
 use tokio::sync::watch;
+use tracing::Instrument as _;
 use tracing::instrument::WithSubscriber;
 
 use crate::{CronSpec, Pool};
@@ -50,8 +51,12 @@ struct Inner {
     firing: AtomicUsize,
     /// The writes of the task that failed (a fire, a read or a sync).
     failures: AtomicU64,
+    /// The waits of the task for the end of the read-only mode.
+    read_only_waits: AtomicU64,
     ids: Mutex<UlidMaker>,
     dispatch: tracing::Dispatch,
+    /// The span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the task runs in it.
+    span: tracing::Span,
 }
 
 impl Cron {
@@ -91,11 +96,17 @@ impl Cron {
             synced: AtomicU64::new(u64::MAX),
             firing: AtomicUsize::new(0),
             failures: AtomicU64::new(0),
+            read_only_waits: AtomicU64::new(0),
             ids: Mutex::new(UlidMaker::default()),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
+            span: tracing::Span::current(),
         });
         inner.sync()?;
-        let task = handle.spawn(run_loop(inner.clone(), swaps).with_subscriber(inner.dispatch.clone())).abort_handle();
+        let task = ferrobase_log::spawn_on(
+            &handle,
+            run_loop(inner.clone(), swaps).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()),
+        )
+        .abort_handle();
         Ok(Arc::new(Cron { inner, task }))
     }
 
@@ -125,6 +136,21 @@ impl Cron {
             loop {
                 state.borrow_and_update();
                 if inner.failures.load(Ordering::SeqCst) >= count || state.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Resolves when the scheduler waited at least `count` times for the end of the read-only mode.
+    #[cfg(feature = "test-support")]
+    pub fn read_only_waits_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        async move {
+            let mut state = inner.state.subscribe();
+            loop {
+                state.borrow_and_update();
+                if inner.read_only_waits.load(Ordering::SeqCst) >= count || state.changed().await.is_err() {
                     return;
                 }
             }
@@ -264,6 +290,11 @@ impl Inner {
                 Ok(true) => self.plan(&package, &name, next),
                 // A swap changed the row between the plan and the fire: read the rows again.
                 Ok(false) => failed |= self.reread().await,
+                // The mode came on after the check at the top of the loop: no failure; the next pass waits for its end.
+                Err(error) if error.code == "read_only" => {
+                    failed = true;
+                    tracing::debug!(schedule = %name, "cron_read_only: the app became read-only before the fire; the fire waits for the end of the mode");
+                }
                 Err(error) => {
                     failed = true;
                     self.failures.fetch_add(1, Ordering::SeqCst);
@@ -335,7 +366,7 @@ fn next_run(spec: &CronSpec, due: i64, now: i64) -> i64 {
 /// Runs `work` on tokio's blocking pool, in the context of its caller. A panic of the work is an error.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
     let context = crate::TraceContext::capture();
-    match tokio::task::spawn_blocking(move || context.run(work)).await {
+    match ferrobase_log::spawn_blocking(move || context.run(work)).await {
         Ok(result) => result,
         Err(error) => Err(DbError {
             code: "server_error",
@@ -353,7 +384,15 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
     // the top (`has_changed`); one that ends a wait is seen by the arm of `changed`.
     let mut needs_sync = false;
     let mut replaced = inner.replaced.subscribe();
+    let read_only = inner.database.read_only();
     loop {
+        // No run starts in read-only mode (plan 9-1, ruling 14): the pass waits until the mode ends, and then fires each
+        // schedule that came due meanwhile, as after a stop.
+        if read_only.is_held() {
+            inner.read_only_waits.fetch_add(1, Ordering::SeqCst);
+            inner.bump();
+            read_only.off().await;
+        }
         if replaced.has_changed().unwrap_or(false) {
             replaced.borrow_and_update();
             swaps = inner.pool().swapped();

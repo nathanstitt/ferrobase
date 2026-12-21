@@ -272,7 +272,7 @@ impl Server {
     fn spawn(&self, conn: &Conn, frame: &str) -> tokio::task::JoinHandle<Result<ListenerAnswer, ListenerCallFailure>> {
         let input = Server::input(conn, Some(Bytes::copy_from_slice(frame.as_bytes())));
         let (pool, slot) = (self.pool.clone(), conn.slot.clone());
-        self.runtime.spawn(async move {
+        ferrobase_log::spawn_on(self.runtime.handle(), async move {
             let (hold, entry) = pool.hold_listener(NAME).expect("the generation defines the listener");
             pool.listener_call(&hold, &entry, input, slot, HOUR, HOUR).await
         })

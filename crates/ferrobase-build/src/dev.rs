@@ -437,7 +437,7 @@ impl DevWeb {
     pub async fn change(&self, changes: &[FileChange]) -> Task {
         let core = self.core.clone();
         let changes = changes.to_vec();
-        joined(tokio::spawn(async move { core.change(&changes).await })).await
+        joined(ferrobase_spawn::spawn(async move { core.change(&changes).await })).await
     }
 
     /// Reads the routes again and builds everything in the same engine.
@@ -447,7 +447,7 @@ impl DevWeb {
     /// A route error of `scan_routes`, and `BuildError::Bundler` when the engine is closed.
     pub async fn full_build(&self) -> Result<Task, BuildError> {
         let core = self.core.clone();
-        joined(tokio::spawn(async move { core.full_build().await })).await
+        joined(ferrobase_spawn::spawn(async move { core.full_build().await })).await
     }
 
     /// The lazy chunk of the proxy module `id` for the client `client`. Reads no file for an id that is no lazy route
@@ -483,7 +483,7 @@ impl DevWeb {
         }
         let core = self.core.clone();
         let client = client.to_string();
-        joined(tokio::spawn(async move { core.lazy(&engine_id, &client).await })).await
+        joined(ferrobase_spawn::spawn(async move { core.lazy(&engine_id, &client).await })).await
     }
 
     /// The proxy ids that `lazy` accepts for the routes, as a page sees them (relative to the app): one for each route

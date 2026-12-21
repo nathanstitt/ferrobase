@@ -736,7 +736,7 @@ fn a_limit_ends_the_process_promptly() {
         .unwrap();
     let (lines, log) = mpsc::channel();
     let stderr = child.stderr.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_log::spawn_thread(move || {
         for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
             let _ = lines.send(line);
         }
@@ -765,7 +765,7 @@ fn a_limit_ends_the_process_promptly() {
     // The waiter thread owns the child; a failed guard kills the process by its id, so no held process stays.
     let pid = child.id().to_string();
     let (ended, end) = mpsc::channel();
-    let waiter = std::thread::spawn(move || {
+    let waiter = ferrobase_log::spawn_thread(move || {
         let status = child.wait();
         let mut stdout = String::new();
         if let Some(mut out) = child.stdout.take() {

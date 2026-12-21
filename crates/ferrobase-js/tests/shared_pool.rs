@@ -242,7 +242,7 @@ fn hold_place(
     let (got, granted) = std::sync::mpsc::channel();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let pool = pool.clone();
-    runtime.spawn(async move {
+    ferrobase_log::spawn_on(runtime.handle(), async move {
         let place = pool.place(class).await;
         let _ = got.send(place.is_some());
         let _ = released.await;
@@ -469,7 +469,7 @@ fn a_dropped_place_run_cuts_its_call() {
     let call = job_call(&pool, "wait-a", HOUR);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let waiter = pool.clone();
-    let task = runtime.spawn(async move {
+    let task = ferrobase_log::spawn_on(runtime.handle(), async move {
         let place = waiter.place(Class::Job).await;
         if let Some(place) = place {
             tokio::select! {
@@ -482,7 +482,7 @@ fn a_dropped_place_run_cuts_its_call() {
     stop.send(()).unwrap();
     let joined = std::sync::mpsc::channel();
     let sender = joined.0;
-    runtime.spawn(async move {
+    ferrobase_log::spawn_on(runtime.handle(), async move {
         let _ = sender.send(task.await.is_ok());
     });
     assert!(within_guard(&joined.1, "the end of the task that dropped its call"));
@@ -750,7 +750,7 @@ fn churn(
     let (pool, call) = (pool.clone(), job_call(pool, name, limit));
     let placed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let has_place = placed.clone();
-    runtime.spawn(async move {
+    ferrobase_log::spawn_on(runtime.handle(), async move {
         let work = async move {
             if let Some(place) = pool.place(class).await {
                 has_place.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -796,7 +796,7 @@ fn each_end_of_a_call_frees_its_place_and_its_runtime() {
         let (panicking, call) = (pool.clone(), job_call(&pool, "never-wait", HOUR));
         let (panic_now, panics) = tokio::sync::oneshot::channel();
         drops.push(panic_now);
-        handles.push(runtime.spawn(async move {
+        handles.push(ferrobase_log::spawn_on(runtime.handle(), async move {
             if let Some(place) = panicking.place(class).await {
                 let run = place.run(call);
                 tokio::select! {

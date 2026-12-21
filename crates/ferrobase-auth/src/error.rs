@@ -28,18 +28,40 @@ impl AuthError {
         AuthError { code, status, message: message.into(), retry_after: None, cause: None }
     }
 
-    /// The error with the source of the fault, for the log of the caller.
+    /// The error with the source of the fault, for the log of the caller. A `storage` error whose cause is a write that
+    /// the read-only mode refused becomes [`AuthError::read_only`].
     #[must_use]
     pub fn with_cause(mut self, cause: impl Into<String>) -> AuthError {
-        self.cause = Some(cause.into());
+        let cause = cause.into();
+        if self.code == "storage" && cause.contains(ferrobase_data::READ_ONLY_MESSAGE) {
+            return AuthError::read_only().with_cause(cause);
+        }
+        self.cause = Some(cause);
         self
     }
 
     /// `storage` (500): a database or file error. A failure of the start (a key source, the key check) is one too: it
     /// is never an HTTP answer, and the message says what to do.
+    ///
+    /// The write errors reach this crate as text (`storage(format!("...: {error}"))`): a text that holds the refusal of
+    /// the read-only mode (`ferrobase_data::READ_ONLY_MESSAGE`) gives [`AuthError::read_only`], so each write of auth that
+    /// the mode refuses answers 503 `read_only` (plan 9-1, ruling 14).
     #[must_use]
     pub fn storage(message: impl Into<String>) -> AuthError {
+        let message = message.into();
+        if message.contains(ferrobase_data::READ_ONLY_MESSAGE) {
+            return AuthError::read_only().with_cause(message);
+        }
         AuthError::new("storage", 500, message)
+    }
+
+    /// `read_only` (503, `Retry-After: 2`): the app is in read-only mode, and the write did not run (plan 9-1, ruling 14).
+    #[must_use]
+    pub fn read_only() -> AuthError {
+        AuthError {
+            retry_after: Some(ferrobase_data::READ_ONLY_RETRY_AFTER_SECONDS),
+            ..AuthError::new("read_only", 503, "the app is read-only now; send the request again later")
+        }
     }
 }
 

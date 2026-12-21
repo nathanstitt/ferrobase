@@ -269,7 +269,7 @@ fn starts_that_race_to_make_the_key_file_get_one_key() {
     let loads: Vec<_> = (0..8)
         .map(|_| {
             let path = path.clone();
-            std::thread::spawn(move || load_key(&path, &no_env()).map(|(key, source)| (fingerprint(&key), source)))
+            ferrobase_spawn::spawn_thread(move || load_key(&path, &no_env()).map(|(key, source)| (fingerprint(&key), source)))
         })
         .collect();
     let results: Vec<_> = loads.into_iter().map(|load| load.join().expect("a thread").expect("each start gets the key")).collect();
@@ -639,7 +639,7 @@ fn a_fifo_key_file_is_refused_with_no_wait() {
     nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("mkfifo");
     let data = dir.path().to_path_buf();
     let (done, result) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let _ = done.send(load_key(&data, &no_env()).map(|_| ()).map_err(|error| error.message));
     });
     let outcome = result.recv_timeout(ferrobase_sync::test_support::HANG_GUARD).expect("the load of a FIFO key file hung");

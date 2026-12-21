@@ -77,8 +77,8 @@ async fn a_use_stays_visible_while_its_write_waits() {
     assert_eq!(auth.http().with_bearer(&signed.access_token).get("/api/auth/me").await.status, 200);
     let (reached, release) = auth.auth().hold_flush();
     let service = auth.auth().clone();
-    let flush = tokio::task::spawn_blocking(move || service.flush_last_used());
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the flush reached its step");
+    let flush = ferrobase_spawn::spawn_blocking(move || service.flush_last_used());
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the flush reached its step");
     let (_client, answer) = auth.socket(&signed.access_token).await;
     assert_eq!(answer["t"], "ready", "the use in memory counts while its write waits: {answer}");
     release.send(()).expect("the release");
@@ -214,7 +214,7 @@ async fn the_trim_ends_the_sessions_of_a_deleted_user() {
         .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
         .expect("the writer")
         .expect("a raw delete");
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
     let replay = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(code(&replay), "invalid_refresh", "the grace replay of a deleted user");
     let current = rotated.json()["refreshToken"].as_str().expect("refreshToken").to_string();

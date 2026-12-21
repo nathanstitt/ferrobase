@@ -1160,7 +1160,7 @@ fn compile_on_own_stack(bounds: &Bounds, input: &Input<'_>, watch: &CompileWatch
     let started = Instant::now();
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let worker = std::thread::Builder::new().name("react-compiler".into()).stack_size(COMPILE_STACK).spawn_scoped(scope, move || {
+        let worker = ferrobase_spawn::thread("react-compiler").stack_size(COMPILE_STACK).spawn_scoped(scope, move || {
             // The receiver waits until the result comes or the thread ends.
             let _ = sender.send(compile_within(bounds, input));
         });

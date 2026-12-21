@@ -154,7 +154,7 @@ impl Scene {
     ) -> Result<SetReport, BackupError> {
         let (target, db_file) = (self.target.clone(), database_file(&self.data.join("db")));
         let blobs: Vec<String> = blobs.iter().map(|hash| (*hash).to_string()).collect();
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             let database = open_source(&db_file).unwrap();
             target.write_db_set_with_blobs_blocking(
                 &database,
@@ -200,7 +200,7 @@ async fn a_set_with_blobs_holds_the_files_of_its_list() {
     let source = scene.store_source();
     let read = {
         let (source, hash) = (source.clone(), record.hash.clone());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             let mut got = Vec::new();
             let found = source.read_blob(&hash, &mut |chunk| {
                 got.extend_from_slice(chunk);
@@ -214,7 +214,7 @@ async fn a_set_with_blobs_holds_the_files_of_its_list() {
     assert_eq!(read, (Ok(true), b"the bytes of a file".to_vec()));
     let unknown = {
         let source = source.clone();
-        tokio::task::spawn_blocking(move || source.read_blob(NO_BLOB, &mut |_| Ok(()))).await.unwrap()
+        ferrobase_spawn::spawn_blocking(move || source.read_blob(NO_BLOB, &mut |_| Ok(()))).await.unwrap()
     };
     assert_eq!(unknown, Ok(false));
     let refused = scene.files.store().open("not a hash", None).await;

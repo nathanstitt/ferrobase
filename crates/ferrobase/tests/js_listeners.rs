@@ -84,7 +84,7 @@ impl Logged {
     fn start(mut command: Command) -> Logged {
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut stderr = child.stderr.take().unwrap();
-        let log = std::thread::spawn(move || {
+        let log = ferrobase_log::spawn_thread(move || {
             let mut text = String::new();
             stderr.read_to_string(&mut text).unwrap();
             text
@@ -409,7 +409,7 @@ impl InProcess {
             ..ferrobase::Settings::default()
         };
         let (app, data): (PathBuf, PathBuf) = (app.to_path_buf(), data.to_path_buf());
-        let server = tokio::spawn(async move {
+        let server = ferrobase_log::spawn(async move {
             let serve = ferrobase::Serve {
                 app_dir: &app,
                 data: &data,
@@ -644,7 +644,7 @@ impl Swapping {
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = BufReader::new(child.stderr.take().unwrap());
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in stderr.lines() {
                 let Ok(line) = line else { break };
                 if let Ok(value) = serde_json::from_str::<Value>(&line)
@@ -907,7 +907,7 @@ impl Lines {
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = BufReader::new(child.stderr.take().unwrap());
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in stderr.lines() {
                 let Ok(line) = line else { break };
                 if sent.send(line).is_err() {

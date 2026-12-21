@@ -50,6 +50,32 @@ enum Command {
         #[arg(long, hide = true)]
         test_hold_seed: bool,
     },
+    /// Opens the app as one `Instance` (plan 9-1, Task 3), prints its ready value as one JSON line on stdout, and closes
+    /// it. With `--org`, an org of a shard on the layers of `--set` and `--env-file`; else a standalone instance on
+    /// `--port`, whose `--set` values are flags.
+    InstanceOpen {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The name of the org: the instance is supervised.
+        #[arg(long)]
+        org: Option<String>,
+        /// The env file of the supervisor; required with `--org`.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// A setting: of the supervisor with `--org`, else as `ferrobase serve --set`.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// The port of a standalone instance on 127.0.0.1; 0 is a free port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// A directory of `ferrobase build`; an org of a shard needs one.
+        #[arg(long, value_name = "DIR")]
+        prebuilt: Option<PathBuf>,
+    },
     /// `ferrobase config`, with the registry of the test keys (`probe.secret`): the shipped binary has none of them.
     Config {
         #[command(subcommand)]
@@ -137,6 +163,9 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             test_without_rust_package,
             test_hold_seed,
         } => (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package, test_hold_seed),
+        Command::InstanceOpen { app, data, org, env_file, set, port, prebuilt } => {
+            return instance_open(&app, &data, org, env_file, set, port, prebuilt).await;
+        }
         Command::Config { command } => {
             let outcome = ferrobase::config_command::run(command, registry()?).await?;
             print!("{}", outcome.stdout);
@@ -198,6 +227,56 @@ async fn run(command: Command) -> anyhow::Result<u8> {
     let settings =
         ferrobase::Settings { test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() }, ..read.settings };
     ferrobase::serve_for_tests(&app, &data, port, source_maps, settings, provider.as_ref()).await.map(|()| 0)
+}
+
+/// `instance-open`: opens one instance, prints its ready value, and closes it in order.
+async fn instance_open(
+    app: &std::path::Path,
+    data: &std::path::Path,
+    org: Option<String>,
+    env_file: Option<PathBuf>,
+    set: Vec<(String, String)>,
+    port: u16,
+    prebuilt: Option<PathBuf>,
+) -> anyhow::Result<u8> {
+    let backup = ferrobase::backup_settings::BackupSettings {
+        target: ferrobase::backup_settings::BackupTargetChoice::Local {
+            dir: ferrobase::backup_settings::BackupSettings::default_dir(data),
+        },
+        ..Default::default()
+    };
+    let (embedding, auth) = match org {
+        Some(org) => {
+            let Some(env_file) = env_file else { anyhow::bail!("--org needs --env-file") };
+            let layers = ferrobase::shard_settings::OrgLayers::new(set.into_iter().collect(), env_file);
+            // Routes of its own: the global subscriber of this binary is its stderr layer, so the delivery of the org
+            // opens its log database but takes no line of the global subscriber; `instance-open` only opens and closes.
+            let log_routes = ferrobase_log::LogRoutes::new(false);
+            // `instance-open` has no supervisor that reads the events of the org: they go nowhere.
+            let supervisor = std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor);
+            // The convert service that a shard gives each org; `instance-open` converts nothing, so the defaults do.
+            let worker = ferrobase::convert_settings::worker_command()?;
+            let convert = std::sync::Arc::new(ferrobase_convert::service::Convert::new(Default::default(), worker));
+            (ferrobase::Embedding::Supervised { org, layers, log_routes, supervisor, convert }, ferrobase::AuthStart::default())
+        }
+        None => (ferrobase::Embedding::Standalone { port }, ferrobase::AuthStart { set, ..Default::default() }),
+    };
+    let settings = ferrobase::Settings { auth, backup, ..ferrobase::Settings::default() };
+    let spec = ferrobase::InstanceSpec {
+        app_dir: app,
+        data,
+        prebuilt: prebuilt.as_deref(),
+        source_maps: false,
+        settings,
+        auth: ferrobase::AuthServe::product(),
+        engine_counts: ferrobase_js::EngineCounts::new(),
+        embedding,
+    };
+    let ferrobase::Opened { instance, ready } = ferrobase::Instance::open(spec).await?;
+    println!("{ready}");
+    std::io::stdout().flush()?;
+    instance.close(1001).await.map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(0)
 }
 
 fn main() -> ExitCode {

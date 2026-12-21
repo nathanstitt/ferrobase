@@ -39,7 +39,7 @@ impl TempBlob {
     pub async fn discard(mut self) {
         if let Some(path) = self.path.take() {
             // The file may be gone already; a leftover is removed at the start of the service.
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
+            let _ = ferrobase_spawn::spawn_blocking(move || std::fs::remove_file(path)).await;
         }
     }
 }
@@ -202,7 +202,7 @@ impl LocalBlobs {
         let path = self.root.join("tmp").join(data_encoding::HEXLOWER.encode(&random));
         // The guard is made inside the blocking task: a cancelled caller drops the task result, and with it the guard, so
         // no cancel leaves the file behind.
-        let (guard, file) = tokio::task::spawn_blocking(move || {
+        let (guard, file) = ferrobase_spawn::spawn_blocking(move || {
             let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
             Ok::<_, Error>((TempBlob { path: Some(path) }, file))
         })
@@ -217,7 +217,7 @@ impl LocalBlobs {
     /// `hash` is not a hash, or a file operation failed; the temp file is deleted in each case.
     pub async fn put(&self, hash: &str, temp: TempBlob) -> std::io::Result<()> {
         let path = self.require_path(hash)?;
-        tokio::task::spawn_blocking(move || put_sync(&path, temp)).await.map_err(Error::other)?
+        ferrobase_spawn::spawn_blocking(move || put_sync(&path, temp)).await.map_err(Error::other)?
     }
 
     /// Whether the blob of `hash` exists.
@@ -226,7 +226,7 @@ impl LocalBlobs {
     /// `hash` is not a hash, or the check failed.
     pub async fn exists(&self, hash: &str) -> std::io::Result<bool> {
         let path = self.require_path(hash)?;
-        tokio::task::spawn_blocking(move || exists_at(&path)).await.map_err(Error::other)?
+        ferrobase_spawn::spawn_blocking(move || exists_at(&path)).await.map_err(Error::other)?
     }
 
     /// Opens the blob of `hash`, or one range of it.
@@ -255,7 +255,7 @@ impl LocalBlobs {
     /// `hash` is not a hash, or the delete failed.
     pub async fn delete(&self, hash: &str) -> std::io::Result<bool> {
         let path = self.require_path(hash)?;
-        tokio::task::spawn_blocking(move || delete_at(&path)).await.map_err(Error::other)?
+        ferrobase_spawn::spawn_blocking(move || delete_at(&path)).await.map_err(Error::other)?
     }
 }
 

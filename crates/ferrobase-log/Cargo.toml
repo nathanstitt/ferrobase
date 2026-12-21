@@ -28,9 +28,12 @@ reqwest.workspace = true
 ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 zeroize.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The spawn helpers (plan 9-1, ruling 16), exported again as `ferrobase_log::spawn`, ….
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 # The test Sentry server (feature `test-support`).
 axum = { workspace = true, optional = true }
+# The runtime of the test Sentry server (feature `test-support`).
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

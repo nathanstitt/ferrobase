@@ -1461,6 +1461,7 @@ fn key_of_env(env: &EnvValues) -> AuthResult<Option<(MasterKey, KeySource)>> {
     let Some((value, source)) = env.get(SECRET_KEY_ENV) else { return Ok(None) };
     let (place, key_source) = match source {
         EnvSource::Process => ("the process environment", KeySource::Env),
+        EnvSource::Supervisor => ("the env file of the supervisor", KeySource::Env),
         EnvSource::File => ("the .env file", KeySource::EnvFile),
     };
     let decoded =

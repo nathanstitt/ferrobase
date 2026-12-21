@@ -41,7 +41,7 @@ fn files_compiled_on_parallel_threads_give_their_single_thread_result() {
         let handles: Vec<_> = (0..THREADS)
             .map(|thread| {
                 let (files, alone, barrier) = (&files, &alone, &barrier);
-                scope.spawn(move || {
+                ferrobase_spawn::spawn_scoped(scope, move || {
                     barrier.wait();
                     let mut differences = Vec::new();
                     for round in 0..ROUNDS {

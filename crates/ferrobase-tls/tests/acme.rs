@@ -129,7 +129,7 @@ impl Fixture {
         let resolver = self.resolver.clone();
         let challenges = self.challenges.clone();
         let clock = self.counting.clone();
-        tokio::spawn(async move { issue(&name, &config, &client, &store, &resolver, &challenges, &clock).await })
+        ferrobase_spawn::spawn(async move { issue(&name, &config, &client, &store, &resolver, &challenges, &clock).await })
     }
 
     async fn issue(&self, name: &str, challenge: ChallengeKind) -> Result<CertRow, TlsError> {
@@ -229,7 +229,7 @@ async fn http01(challenges: &Challenges) -> (SocketAddr, Served, JoinHandle<()>)
         .with_state(Http01 { challenges: challenges.clone(), served: served.clone() });
     let tcp = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let address = tcp.local_addr().expect("the address");
-    let task = tokio::spawn(async move {
+    let task = ferrobase_spawn::spawn(async move {
         let _ = axum::serve(tcp, router).await;
     });
     (address, served, task)
@@ -457,7 +457,7 @@ impl Fake {
                 }),
             );
         let (address, listener) = listen(&resolver).await;
-        let task = tokio::spawn(async move {
+        let task = ferrobase_spawn::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Fake { address, root: issuer.der().clone(), target, task }

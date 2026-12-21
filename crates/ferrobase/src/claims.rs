@@ -447,7 +447,7 @@ mod tests {
         let threads: Vec<_> = (0..THREADS)
             .map(|_| {
                 let (broken, barrier) = (broken.clone(), barrier.clone());
-                std::thread::spawn(move || {
+                ferrobase_log::spawn_thread(move || {
                     barrier.wait();
                     first_mark(&broken)
                 })

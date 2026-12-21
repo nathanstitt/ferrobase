@@ -249,7 +249,7 @@ impl Tls {
         let name = checked_name(name)?;
         let change = Arc::clone(&self.changes).lock_owned().await;
         let (work, package) = (self.work.clone(), package.to_owned());
-        let task = tokio::spawn(async move {
+        let task = ferrobase_spawn::spawn(async move {
             let _change = change;
             work.request(name, package).await
         });
@@ -268,7 +268,7 @@ impl Tls {
         let name = checked_name(name)?;
         let change = Arc::clone(&self.changes).lock_owned().await;
         let (work, package) = (self.work.clone(), package.to_owned());
-        let task = tokio::spawn(async move {
+        let task = ferrobase_spawn::spawn(async move {
             let _change = change;
             work.release(name, package).await
         });
@@ -296,7 +296,7 @@ impl Tls {
         let mut source = self.core.resolver.watch(name).ok_or(TlsError::NotManaged)?;
         let first = self.core.until_stop(first_certificate(&mut source)).await.flatten().ok_or(TlsError::Stopped)?;
         let (sender, receiver) = watch::channel(first);
-        let forwarder = tokio::spawn(forward(Arc::clone(&self.core), source, sender));
+        let forwarder = ferrobase_spawn::spawn(forward(Arc::clone(&self.core), source, sender));
         let mut forwarders = self.forwarders();
         forwarders.retain(|task| !task.is_finished());
         forwarders.push(forwarder);
@@ -361,7 +361,7 @@ impl NameWork {
         // package gets the name back with no second row, and another package cannot take it.
         let store = Arc::clone(&self.store);
         let key = name.clone();
-        let stored = tokio::task::spawn_blocking(move || store.name_row(&key)).await.map_err(|_| TlsError::Store)??;
+        let stored = ferrobase_spawn::spawn_blocking(move || store.name_row(&key)).await.map_err(|_| TlsError::Store)??;
         match stored {
             Some(stored) if stored.package != package => return Err(TlsError::NotOwned),
             Some(_) => {}
@@ -371,7 +371,7 @@ impl NameWork {
                 }
                 let row = NameRow { name: name.clone(), package: package.clone(), added_at_ms: self.core.clock.now_ms() };
                 let store = Arc::clone(&self.store);
-                tokio::task::spawn_blocking(move || store.add_name(&row)).await.map_err(|_| TlsError::Store)??;
+                ferrobase_spawn::spawn_blocking(move || store.add_name(&row)).await.map_err(|_| TlsError::Store)??;
             }
         }
         self.core.resolver.add(&name);
@@ -403,7 +403,7 @@ impl NameWork {
         let key = name.clone();
         // The name is not managed now: `remove_cert` waits for a save of the aborted order that is in flight, and the gate
         // refuses each later save of the name.
-        tokio::task::spawn_blocking(move || store.remove_cert(&key).and_then(|()| store.remove_name(&key)))
+        ferrobase_spawn::spawn_blocking(move || store.remove_cert(&key).and_then(|()| store.remove_name(&key)))
             .await
             .map_err(|_| TlsError::Store)??;
         self.names().owners.remove(&name);
@@ -445,7 +445,7 @@ impl TlsGuard {
         }
         let gate = Arc::clone(&self.tls.work.store);
         // The write lock waits for a write that holds the read lock; a panic of the closing thread leaves nothing to do.
-        let _ = tokio::task::spawn_blocking(move || gate.close()).await;
+        let _ = ferrobase_spawn::spawn_blocking(move || gate.close()).await;
     }
 }
 
@@ -607,7 +607,7 @@ async fn start_acme(
     names: &[String],
 ) -> Result<Vec<(String, JoinHandle<()>)>, TlsError> {
     let store = Arc::clone(&acme.store);
-    let (rows, _unopened) = tokio::task::spawn_blocking(move || store.load()).await.map_err(|_| TlsError::Store)??;
+    let (rows, _unopened) = ferrobase_spawn::spawn_blocking(move || store.load()).await.map_err(|_| TlsError::Store)??;
     let now = core.clock.now_ms();
     let mut tasks = Vec::with_capacity(names.len());
     for name in names {
@@ -625,7 +625,7 @@ async fn start_acme(
 /// The rows of `_tls_names` (in `spawn_blocking`).
 async fn load_names(store: &Arc<GateStore>) -> Result<Vec<NameRow>, TlsError> {
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.names()).await.map_err(|_| TlsError::Store)?
+    ferrobase_spawn::spawn_blocking(move || store.names()).await.map_err(|_| TlsError::Store)?
 }
 
 /// The name that `request_name` and `release_name` use: normalised, and a DNS name (ruling 15).
@@ -644,7 +644,7 @@ fn checked_name(name: &str) -> Result<String, TlsError> {
 /// Starts the order and renewal task of `name`.
 fn order_task(core: &Arc<Core>, acme: &Arc<AcmeState>, challenges: &Challenges, name: &str, current: Option<(i64, i64)>) -> JoinHandle<()> {
     let renewal = Renewal { core: Arc::clone(core), acme: Arc::clone(acme), challenges: challenges.clone(), name: name.to_owned() };
-    tokio::spawn(renewal.run(current))
+    ferrobase_spawn::spawn(renewal.run(current))
 }
 
 /// Serves a stored row when it is usable now: it parses, its key matches, its leaf names `name`, and it is inside its
@@ -732,7 +732,7 @@ impl Renewal {
         let certified = parse_chain_and_key(row.chain_pem.as_bytes(), key).map_err(|_| TlsError::BadChain)?;
         let validity = (certified.not_before_ms, certified.not_after_ms);
         let store = Arc::clone(&self.acme.store);
-        tokio::task::spawn_blocking(move || store.save(&row)).await.map_err(|_| TlsError::Store)??;
+        ferrobase_spawn::spawn_blocking(move || store.save(&row)).await.map_err(|_| TlsError::Store)??;
         self.core.resolver.set(&self.name, certified);
         // The renewal time is in the line so that an operator need not compute it (the staging checklist of the README).
         tracing::info!(
@@ -775,7 +775,7 @@ fn same_pair(a: &FilePair, b: &FilePair) -> bool {
 /// Reads the two files in `spawn_blocking` (the source reads files).
 async fn read(source: &Arc<FileSource>) -> Result<FilePair, TlsError> {
     let source = Arc::clone(source);
-    tokio::task::spawn_blocking(move || (*source)()).await.map_err(|_| TlsError::File("the file source failed".to_owned()))?
+    ferrobase_spawn::spawn_blocking(move || (*source)()).await.map_err(|_| TlsError::File("the file source failed".to_owned()))?
 }
 
 /// The checks of ruling 19 on bytes that were read: the chain and the key parse and match, the leaf names each domain,
@@ -819,7 +819,7 @@ async fn start_files(
     warn_near_the_end(&mut state, core.clock.now_ms());
     // The time of the first check is fixed here, before the task runs, so a clock that moves after `start` still reaches it.
     let due = core.clock.now_ms().saturating_add(FILES_CHECK_MS);
-    Ok(vec![tokio::spawn(watch_files(Arc::clone(core), source, Arc::clone(reload), domains, state, due))])
+    Ok(vec![ferrobase_spawn::spawn(watch_files(Arc::clone(core), source, Arc::clone(reload), domains, state, due))])
 }
 
 /// Reads the files again at each `FILES_CHECK_MS` of the clock and at each `reload`.

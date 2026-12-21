@@ -192,6 +192,16 @@ pub(crate) fn grant_gate(path: &Path) -> std::io::Result<()> {
     remove()
 }
 
+/// The variable of [`stop_fault`].
+const STOP_FAULT: &str = "FERROBASE_TEST_STOP_FAULT";
+
+/// True when `FERROBASE_TEST_STOP_FAULT` names the org `org` (plan 9-1, Task 6): the close of that org of a shard ends
+/// with a `StopError` after its instance closed in order, as a stop that did not end in order would. The variable is
+/// read at each use.
+pub(crate) fn stop_fault(org: &str) -> bool {
+    std::env::var(STOP_FAULT).is_ok_and(|named| named == org)
+}
+
 /// The variable of [`hold_schema_evaluation`].
 const HOLD_SCHEMA_EVALUATION: &str = "FERROBASE_TEST_HOLD_SCHEMA_EVALUATION";
 
@@ -246,7 +256,7 @@ pub(crate) fn dev_end_on_stdin(source: Box<dyn ChangeSource>) -> (Box<dyn Change
     }
     let (hooks_sender, hooks) = std::sync::mpsc::channel::<BackendHooks>();
     let (end_sender, end) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let Ok(hooks) = hooks.recv() else { return };
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
@@ -269,7 +279,7 @@ pub(crate) fn dev_end_on_stdin(source: Box<dyn ChangeSource>) -> (Box<dyn Change
 pub(crate) fn dev_hold_write_on_stdin() -> Option<std::sync::mpsc::Sender<BackendHooks>> {
     std::env::var_os(DEV_HOLD_WRITE_ON_STDIN)?;
     let (hooks_sender, hooks) = std::sync::mpsc::channel::<BackendHooks>();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let Ok(hooks) = hooks.recv() else { return };
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
@@ -304,7 +314,7 @@ pub(crate) fn hold_schema_evaluation(bundle: &str) {
 pub(crate) fn time_limit_on_stdin() -> Option<impl Future<Output = ()>> {
     std::env::var_os(TIME_LIMIT_ON_STDIN)?;
     let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
         let _ = sender.send(());

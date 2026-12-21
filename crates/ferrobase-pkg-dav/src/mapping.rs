@@ -545,7 +545,7 @@ async fn gated<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     let guard = gate.clone().lock_owned().await;
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         let _guard = guard;
         work()
     })
@@ -774,7 +774,7 @@ mod tests {
         let (started, on_start) = std::sync::mpsc::channel::<()>();
         let (release, on_release) = std::sync::mpsc::channel::<()>();
         let first_work = work("first ends", Some(on_release));
-        let first = tokio::spawn({
+        let first = ferrobase_spawn::spawn({
             let gate = gate.clone();
             async move {
                 gated(&gate, move || {
@@ -784,11 +784,11 @@ mod tests {
                 .await
             }
         });
-        tokio::task::spawn_blocking(move || on_start.recv()).await.unwrap().unwrap();
+        ferrobase_spawn::spawn_blocking(move || on_start.recv()).await.unwrap().unwrap();
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled(), "the request of the first build is cancelled");
         assert!(gate.try_lock().is_err(), "the build of the cancelled request still holds the gate");
-        let second = tokio::spawn({
+        let second = ferrobase_spawn::spawn({
             let (gate, second_work) = (gate.clone(), work("second runs", None));
             async move { gated(&gate, second_work).await }
         });

@@ -135,7 +135,7 @@ pub async fn built_bundle(app: &Path) -> Bundle {
 /// The compiled schema of the package `notes` of `app`, as JSON text.
 pub async fn compiled_schema(app: &Path) -> String {
     let script = ferrobase_build::build_schema_bundle(app, "notes").await.unwrap_or_else(|error| panic!("{error}"));
-    tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
+    ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
         .await
         .unwrap()
         .unwrap_or_else(|error| panic!("the schema does not evaluate: {error}"))

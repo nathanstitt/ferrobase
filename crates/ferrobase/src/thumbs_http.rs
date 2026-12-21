@@ -428,6 +428,8 @@ async fn thumb_of(
             Ok(Some(stored)) => Ok(stored),
             // No file row names the blob any more: the file went while the thumbnail was made.
             Ok(None) => Err(Box::new(not_found())),
+            // Read-only mode (plan 9-1, ruling 14): the thumbnail is not stored, and the client asks again later.
+            Err(ferrobase_data::files::PutError::ReadOnly) => Err(Box::new(crate::routes_http::read_only())),
             Err(error) => Err(Box::new(thumb_fault(service, &record.id, &format!("the thumbnail could not be stored: {error:?}")))),
         },
         Ok(Err(error)) if error.is_permanent() => Err(failed(files, record, size_text, error).await),
@@ -499,7 +501,7 @@ async fn decode(
     size: ThumbSize,
     before_decode: impl FnOnce() + Send + 'static,
 ) -> Result<Result<ferrobase_thumbs::Thumb, ThumbError>, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         let _permit = permit;
         // The whole copy and its permit move in, so the temp file and the permit go with the closure, not the request.
         let HeldCopy { copy, permit: _copy_permit } = held;
@@ -547,7 +549,7 @@ async fn source_fault(service: &FileService, files: &Arc<Files>, record: &FileRe
     }
     if kind == io::ErrorKind::NotFound {
         let (files, id) = (files.clone(), record.id.clone());
-        if matches!(tokio::task::spawn_blocking(move || files.get(&id)).await, Ok(Ok(None))) {
+        if matches!(ferrobase_log::spawn_blocking(move || files.get(&id)).await, Ok(Ok(None))) {
             return Box::new(not_found());
         }
     }

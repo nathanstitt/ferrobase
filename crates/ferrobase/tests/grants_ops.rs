@@ -94,7 +94,7 @@ impl Fixture {
     /// [`Fixture::op`] on a blocking thread, for a test that keeps a socket open meanwhile.
     async fn op_async(self: &Arc<Self>, args: &[&str]) -> Run {
         let (fixture, args) = (self.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
+        ferrobase_log::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
     }
 
     /// `serve` with the loopback address open to `fetch`.
@@ -178,7 +178,7 @@ impl Serving {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
                 if sent.send(line).is_err() {
@@ -294,7 +294,7 @@ fn site() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (sent, paths) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let mut head = [0_u8; 1024];
@@ -430,7 +430,7 @@ fn an_operator_rust_row_stores_what_it_asks() {
 async fn a_live_install_with_its_grant() {
     let fixture = Arc::new(Fixture::started());
     let serving = fixture.serving();
-    let token = tokio::task::spawn_blocking({
+    let token = ferrobase_log::spawn_blocking({
         let data = fixture.data().to_path_buf();
         move || token_for(&data, "ann")
     })
@@ -439,7 +439,7 @@ async fn a_live_install_with_its_grant() {
 
     fixture.op_async(&["install", &fixture.spec("sqluser-1.0.0"), "--grant", "sqluser:sql"]).await.done();
     let url = serving.server.url.clone();
-    let answer = tokio::task::spawn_blocking(move || get_json(&url, "/api/sqluser/sql")).await.unwrap();
+    let answer = ferrobase_log::spawn_blocking(move || get_json(&url, "/api/sqluser/sql")).await.unwrap();
     assert_eq!(answer, json!({"n": 1}), "the new pool has the grant of the operation");
 
     let (mut client, ready) = Client::connect_with_token_resuming(serving.port(), &token, None).await;
@@ -470,6 +470,6 @@ async fn a_sighup_base_set_keeps_operator_grants() {
     assert_eq!(ops_rows(fixture.data())[0], ["base_set", "done", "sighup"]);
     assert_eq!((fixture.grants("fetcher"), fixture.grants("sqluser")), (FETCHER_GRANTED.to_string(), SQLUSER_GRANTED.to_string()));
     let url = serving.server.url.clone();
-    let answer = tokio::task::spawn_blocking(move || get_json(&url, "/api/sqluser/sql")).await.unwrap();
+    let answer = ferrobase_log::spawn_blocking(move || get_json(&url, "/api/sqluser/sql")).await.unwrap();
     assert_eq!(answer, json!({"n": 1}));
 }

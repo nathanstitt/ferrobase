@@ -253,7 +253,7 @@ fn settled_waits_for_the_after_hook_of_a_write() {
     // The hook is running (and waits at its gate) when it has set its `started` mark.
     while server.get("/api/notes/mark/started-w1")["value"].is_null() {}
     std::thread::scope(|scope| {
-        let settled = scope.spawn(|| server.control("/_test/settled", &json!({})));
+        let settled = ferrobase_log::spawn_scoped(scope, || server.control("/_test/settled", &json!({})));
         // The gate is closed, so `settled` has not answered while the server serves this many other requests (a count of
         // requests, not a time: a `settled` that answers at once has answered by then).
         for _ in 0..PROBES_WHILE_GATED {
@@ -451,7 +451,7 @@ async fn serve_control(peer: &str) -> u16 {
     let port = listener.local_addr().unwrap().port();
     let peer: SocketAddr = peer.parse().unwrap();
     let router = control_router(Arc::new(Stub), port).layer(MockConnectInfo(peer));
-    tokio::spawn(async move {
+    ferrobase_log::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
     port

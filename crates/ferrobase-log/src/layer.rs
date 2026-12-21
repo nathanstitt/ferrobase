@@ -19,7 +19,7 @@ use tracing_subscriber::{Registry, filter::Filtered, reload};
 use crate::database::{CHANNEL_LINES, DatabaseConfig, LogError, Message, QUEUE_BYTES, Writer, lock, open_file};
 use crate::filter::DeliveryFilter;
 use crate::line::{Line, SpanStore, line_of};
-use crate::sentry::{SentryClient, deliver};
+use crate::sentry::{PANIC_TARGET, SentryClient, deliver, deliver_panic};
 use ::sentry::Hub;
 
 /// The name of the writer thread.
@@ -45,7 +45,13 @@ struct Queue {
 
 struct Shared {
     clock: Arc<dyn Clock>,
-    handle: reload::Handle<DeliveryFilter, Registry>,
+    /// The reload handle of the filter of the layer of `serve` (`Delivery::new`); none for a delivery of the routing
+    /// layer (`Delivery::routed`), which reads `filter` itself.
+    handle: Option<reload::Handle<DeliveryFilter, Registry>>,
+    /// The filter now: the copy that the routing layer reads.
+    filter: RwLock<DeliveryFilter>,
+    /// Called after each change of `filter` (the routing layer computes its level again).
+    changed: Option<Box<dyn Fn() + Send + Sync>>,
     /// None until the first open.
     queue: RwLock<Option<Queue>>,
     /// The Sentry client, if any. The layer reads it on each event, from each thread (ruling 7).
@@ -113,34 +119,50 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DeliveryLayer
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        self.shared.deliver(event, &ctx);
+    }
+}
+
+impl Shared {
+    /// Makes a line of `event` and sends it to Sentry and to the queue of the log database, as the filter and the state
+    /// of each part say. The filter of the delivery let the event through already.
+    fn deliver<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(&self, event: &tracing::Event<'_>, ctx: &Context<'_, S>) {
         let level = *event.metadata().level();
+        // The event of the panic hook (plan 9-1, ruling 17) goes to Sentry as the panic event of ruling 13, with a flush,
+        // and takes the lock of the client with `try_read`, as the hook did: a panic while a thread holds it for a write
+        // sends nothing.
+        let panic = event.metadata().target() == PANIC_TARGET;
+        let panic_client = if panic { self.live_client() } else { None };
         // Each lock is held for a clone only: no capture and no line is made under a lock, and no two locks are held at
         // once.
-        let hub = self.sentry_hub(level);
+        let hub = if panic { None } else { self.sentry_hub(level) };
         // A line of the writer thread is never queued (a report that fills the queue would loop), but it goes to Sentry
         // like each other line: it tells an operator that the log database drops or fails.
         let database = if IN_WRITER.get() {
             None
         } else {
-            self.shared
-                .queue
+            self.queue
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .filter(|queue| level <= queue.level)
                 .map(|queue| queue.sender.clone())
         };
-        if hub.is_none() && database.is_none() {
+        if hub.is_none() && panic_client.is_none() && database.is_none() {
             return;
         }
         // One line for both parts.
-        let line = line_of(event, &ctx, self.shared.clock.now_ms());
+        let line = line_of(event, ctx, self.clock.now_ms());
         if let Some(hub) = hub {
             let _guard = InSentry::enter();
             deliver(&hub, &line);
         }
+        if let Some((hub, client)) = panic_client {
+            let _guard = InSentry::enter();
+            deliver_panic(&hub, client, &line);
+        }
         if let Some(sender) = database {
-            self.shared.enqueue(sender.as_ref(), line);
+            self.enqueue(sender.as_ref(), line);
         }
     }
 }
@@ -161,7 +183,7 @@ impl Drop for InSentry {
     }
 }
 
-impl DeliveryLayer {
+impl Shared {
     /// The hub of the client for an event at `level`, or none. Not for a thread of the transport (ruling 18: a failed
     /// send would log and send again), and not inside a hand-over of this thread. The in-capture mark is checked before
     /// the lock, so a nested event never takes the read lock again.
@@ -169,7 +191,25 @@ impl DeliveryLayer {
         if level > tracing::Level::INFO || IN_SENTRY.get() || std::thread::current().name() == Some(TRANSPORT_THREAD) {
             return None;
         }
-        self.shared.sentry.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(SentryClient::hub)
+        self.sentry.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(SentryClient::hub)
+    }
+
+    /// Changes the filter: the copy, the filter of the layer of `serve` (when there is one), and then the level of the
+    /// routing layer.
+    fn set_filter(&self, change: impl Fn(&mut DeliveryFilter)) {
+        change(&mut self.filter.write().unwrap_or_else(std::sync::PoisonError::into_inner));
+        // The handle fails only when the subscriber is gone; then no event reaches the layer and no filter is needed.
+        if let Some(handle) = &self.handle {
+            let _ = handle.modify(&change);
+        }
+        if let Some(changed) = &self.changed {
+            changed();
+        }
+    }
+
+    /// The filter now.
+    fn filter(&self) -> DeliveryFilter {
+        *self.filter.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -198,30 +238,67 @@ impl Shared {
     }
 }
 
-impl Delivery {
-    /// The hub and the client of the bound Sentry client, for the panic hook. `try_read`: a panic while a thread holds
-    /// the lock for a write finds it taken and sends nothing, instead of waiting on itself (ruling 13). A thread of the
-    /// transport (its consumer would wait on itself) and a thread inside a hand-over (the hub holds its own lock there)
-    /// get none, as in the layer (ruling 18).
-    pub(crate) fn live_client(&self) -> Option<(Arc<Hub>, Arc<::sentry::Client>)> {
+impl Shared {
+    /// The hub and the client of the bound Sentry client, for a panic. `try_read`: a panic while a thread holds the lock
+    /// for a write finds it taken and sends nothing, instead of waiting on itself (ruling 13). A thread of the transport
+    /// (its consumer would wait on itself) and a thread inside a hand-over (the hub holds its own lock there) get none, as
+    /// for each other line (ruling 18).
+    fn live_client(&self) -> Option<(Arc<Hub>, Arc<::sentry::Client>)> {
         if IN_SENTRY.get() || std::thread::current().name() == Some(TRANSPORT_THREAD) {
             return None;
         }
-        let guard = match self.shared.sentry.try_read() {
+        let guard = match self.sentry.try_read() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         guard.as_ref().map(|client| (client.hub(), client.client()))
     }
+}
 
+impl Delivery {
     /// A delivery that is off, and its layer with the filter OFF.
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> (Delivery, DeliveryParts) {
         let (filter, handle) = reload::Layer::new(DeliveryFilter::OFF);
-        let shared = Arc::new(Shared {
+        let shared = Arc::new(Shared::new(clock, Some(handle), None));
+        let parts: DeliveryParts = DeliveryLayer { shared: Arc::clone(&shared) }.with_filter(filter);
+        (Delivery { shared }, parts)
+    }
+
+    /// A delivery that is off, for the routing layer (`crate::route`): no layer of its own; the routing layer reads its
+    /// filter and gives it the events of its org. `changed` runs after each change of the filter.
+    pub(crate) fn routed(clock: Arc<dyn Clock>, changed: Box<dyn Fn() + Send + Sync>) -> Delivery {
+        Delivery { shared: Arc::new(Shared::new(clock, None, Some(changed))) }
+    }
+
+    /// True when the filter of the delivery lets `meta` through.
+    pub(crate) fn allows(&self, meta: &tracing::Metadata<'_>) -> bool {
+        self.shared.filter().allows(meta)
+    }
+
+    /// The most verbose level that the delivery takes now (`OFF`: none).
+    pub(crate) fn threshold(&self) -> LevelFilter {
+        self.shared.filter().threshold()
+    }
+
+    /// Delivers `event` (the routing layer checked the filter).
+    pub(crate) fn deliver<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(&self, event: &tracing::Event<'_>, ctx: &Context<'_, S>) {
+        self.shared.deliver(event, ctx);
+    }
+}
+
+impl Shared {
+    fn new(
+        clock: Arc<dyn Clock>,
+        handle: Option<reload::Handle<DeliveryFilter, Registry>>,
+        changed: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Shared {
+        Shared {
             clock,
             handle,
+            filter: RwLock::new(DeliveryFilter::OFF),
+            changed,
             queue: RwLock::new(None),
             sentry: RwLock::new(None),
             writer: Mutex::new(None),
@@ -231,11 +308,11 @@ impl Delivery {
             hold: Arc::new(Mutex::new(None)),
             #[cfg(feature = "test-support")]
             busy: Mutex::new(None),
-        });
-        let parts: DeliveryParts = DeliveryLayer { shared: Arc::clone(&shared) }.with_filter(filter);
-        (Delivery { shared }, parts)
+        }
     }
+}
 
+impl Delivery {
     /// Opens or makes the log database of `data` (rulings 2 and 3), trims it, starts the writer, and turns the
     /// filter on at `config.level`. Synchronous: the caller holds the data-directory lock.
     ///
@@ -263,21 +340,19 @@ impl Delivery {
         );
         writer.trim(self.shared.clock.now_ms());
         let (sender, queue) = sync_channel(CHANNEL_LINES);
-        // The writer's own lines go where this thread's lines go; the layer never queues them.
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let thread = std::thread::Builder::new()
-            .name(WRITER_THREAD.to_owned())
+        // The writer's own lines go where this thread's lines go (the helper keeps the dispatch); the layer never queues
+        // them.
+        let thread = crate::spawn::thread(WRITER_THREAD)
             .spawn(move || {
                 IN_WRITER.set(true);
                 let _end = WriterEnd;
-                tracing::dispatcher::with_default(&dispatch, || writer.run(&queue));
+                writer.run(&queue);
             })
             .map_err(|_| LogError::Query("the log writer thread cannot start"))?;
         *writer_slot = Some(thread);
         *self.shared.queue.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Queue { sender: Some(sender), level: config.level });
-        // The handle fails only when the subscriber is gone; then no event reaches the layer and no filter is needed.
-        let _ = self.shared.handle.modify(|filter| filter.sqlite = config.level);
+        self.shared.set_filter(|filter| filter.sqlite = config.level);
         for note in opened.notes {
             note.emit();
         }
@@ -297,7 +372,7 @@ impl Delivery {
     /// the flush ended; true when no client is bound.
     #[cfg(feature = "test-support")]
     pub fn flush_sentry_until(&self, cut: impl FnOnce(std::sync::mpsc::Sender<bool>)) -> bool {
-        self.live_client().is_none_or(|(_, client)| crate::sentry::flush_bounded(client, cut, None))
+        self.shared.live_client().is_none_or(|(_, client)| crate::sentry::flush_bounded(client, cut, None))
     }
 
     /// Binds `client` (or none), turns the `sentry` part of the filter on or off, and closes the old client within its
@@ -312,8 +387,7 @@ impl Delivery {
     fn swap_sentry(&self, client: Option<SentryClient>) -> Option<SentryClient> {
         let on = client.is_some();
         let old = std::mem::replace(&mut *self.shared.sentry.write().unwrap_or_else(std::sync::PoisonError::into_inner), client);
-        // The handle fails only when the subscriber is gone; then no event reaches the layer.
-        let _ = self.shared.handle.modify(|filter| filter.sentry = on);
+        self.shared.set_filter(|filter| filter.sentry = on);
         old
     }
 

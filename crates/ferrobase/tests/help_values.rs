@@ -100,7 +100,7 @@ async fn ask(url: &str, token: Option<&str>) -> (u16, String) {
 
 async fn token(data: &Path, name: &str) -> String {
     let (data, name) = (data.to_owned(), name.to_owned());
-    tokio::task::spawn_blocking(move || token_for(&data, &name)).await.unwrap()
+    ferrobase_log::spawn_blocking(move || token_for(&data, &name)).await.unwrap()
 }
 
 fn expected_values() -> Value {
@@ -115,7 +115,7 @@ async fn the_help_values_route_is_a_core_route() {
     let data = private_dir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
-        tokio::task::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
+        ferrobase_log::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
     };
     let (status, body) = ask(&server.url, None).await;
     let body: Value = serde_json::from_str(&body).unwrap();
@@ -130,7 +130,7 @@ async fn another_path_or_verb_is_a_json_error() {
     let data = private_dir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
-        tokio::task::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV], &[])).await.unwrap()
+        ferrobase_log::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV], &[])).await.unwrap()
     };
     let token = token(data.path(), "help-m2").await;
     let client = ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap();
@@ -164,7 +164,7 @@ async fn a_signed_in_user_gets_the_values() {
         let data = private_dir();
         let server = {
             let (app, data, web) = (app.path().to_owned(), data.path().to_owned(), web.clone());
-            tokio::task::spawn_blocking(move || {
+            ferrobase_log::spawn_blocking(move || {
                 let more: Vec<&str> = if prebuilt { vec!["--prebuilt", web.to_str().unwrap()] } else { Vec::new() };
                 serve(&app, &data, &[HOST_ENV, HIDE_ENV], &more)
             })
@@ -190,7 +190,7 @@ async fn no_session_no_values() {
     let data = private_dir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
-        tokio::task::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV], &[])).await.unwrap()
+        ferrobase_log::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV], &[])).await.unwrap()
     };
     for token in [None, Some("not-a-token-of-any-session")] {
         let (status, body) = ask(&server.url, token).await;
@@ -206,7 +206,7 @@ async fn a_setting_with_no_value_is_null() {
     let data = private_dir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
-        tokio::task::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
+        ferrobase_log::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
     };
     let token = token(data.path(), "help-b").await;
     let (status, body) = ask(&server.url, Some(&token)).await;
@@ -224,7 +224,7 @@ async fn secrets_are_never_answered() {
     // environment of the server and no name in the declared tokens and conditions.
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
-        tokio::task::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV, KEY_ENV], &[])).await.unwrap()
+        ferrobase_log::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV, KEY_ENV], &[])).await.unwrap()
     };
     let token = token(data.path(), "help-c").await;
     let (status, body) = ask(&server.url, Some(&token)).await;
@@ -416,7 +416,7 @@ async fn a_rust_token() {
     let data = private_dir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
-        tokio::task::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
+        ferrobase_log::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
     };
     let token = token(data.path(), "help-d").await;
     let (status, body) = ask(&server.url, Some(&token)).await;

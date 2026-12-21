@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use ferrobase_config::{KeySpec, Layers, Place, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Registry, Source};
 use ferrobase_mail::message::{parse_address, parse_mailbox};
 use ferrobase_mail::smtp::{Roots, Security, SmtpConfig, host_fault, is_loopback_host};
 
@@ -15,8 +15,9 @@ const MAX_TIMEOUT_SECONDS: u64 = 300;
 const MAX_POOL: u64 = 64;
 const MAX_SENDS_PER_MINUTE: u64 = 10_000;
 
+/// A key of mail: of the org, as each org sends its own mail.
 const fn mail_key(key: &'static str, place: Place) -> KeySpec {
-    KeySpec { key, place, repeat: false }
+    KeySpec { key, place, repeat: false, level: Level::Org }
 }
 
 /// How the mail leaves the process.

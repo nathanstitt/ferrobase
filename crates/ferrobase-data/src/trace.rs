@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn a_thread_with_no_subscriber_gives_no_dispatcher() {
-        let context = std::thread::spawn(TraceContext::capture).join().unwrap();
+        let context = ferrobase_spawn::spawn_thread(TraceContext::capture).join().unwrap();
         assert!(context.dispatch.is_none(), "{:?}", context.dispatch);
     }
 }

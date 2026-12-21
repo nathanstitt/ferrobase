@@ -112,7 +112,7 @@ async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet
     );
     // QuickJS blocks for up to the load limit; keep it off the async worker threads. The span lives on that thread,
     // so it closes when the evaluation ends: a build that a limit stopped drops its wait, not the evaluation.
-    let result = tokio::task::spawn_blocking(move || {
+    let result = ferrobase_log::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
         crate::test_hooks::hold_schema_evaluation(&bundle);
         let started = Instant::now();

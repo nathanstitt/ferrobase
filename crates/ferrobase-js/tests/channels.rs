@@ -124,7 +124,9 @@ impl Server {
     /// The same, as a task: the test goes on while the rule runs.
     fn spawn_rule(&self, channel: &str, rule: RuleUse, key: Option<&str>, name: &str) -> tokio::task::JoinHandle<Result<bool, CallError>> {
         let (pool, channel, key, identity) = (self.pool.clone(), channel.to_string(), key.map(str::to_string), identity(name));
-        self.runtime.spawn(async move { pool.channel_rule(&channel, rule, key, identity, "request-1".to_string(), limits()).await })
+        ferrobase_log::spawn_on(self.runtime.handle(), async move {
+            pool.channel_rule(&channel, rule, key, identity, "request-1".to_string(), limits()).await
+        })
     }
 
     fn finish(&self, task: tokio::task::JoinHandle<Result<bool, CallError>>) -> Result<bool, CallError> {
@@ -780,7 +782,7 @@ impl Server {
         let found = self.pool.find_function(function).unwrap_or_else(|| panic!("no function {function}"));
         let request = RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity: identity("alice") };
         let pool = self.pool.clone();
-        self.runtime.spawn(async move {
+        ferrobase_log::spawn_on(self.runtime.handle(), async move {
             match pool.rpc(found, request, limits()).await {
                 Ok(answer) => answer.value,
                 Err(failure) => panic!("the call failed: {failure:?}"),

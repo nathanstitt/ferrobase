@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context as _, anyhow, bail};
 use ferrobase_auth::settings::{AuthSettings, PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX};
-use ferrobase_config::{ConfigError, ConfigFile, EnvValues, KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_config::{ConfigError, ConfigFile, EnvValues, KeySpec, Layers, Level, Place, Raw, Registry, Source};
 use ferrobase_sync::limits::AllowedOrigin;
 
 use crate::{
@@ -25,21 +25,38 @@ use crate::{
     tls_settings::TlsSettings,
 };
 
+/// A key of `serve` of the org.
 const fn key(key: &'static str) -> KeySpec {
-    KeySpec { key, place: Place::Deployment, repeat: false }
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Org }
 }
+
+/// A key of `serve` of the shard (plan 9-1, ruling 8): the port and the disk of the process.
+const fn shard_key(key: &'static str) -> KeySpec {
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
+}
+
+/// The key of the database readers that the open makes (`Options::readers`, plan 9-1, ruling 11).
+pub const READERS_KEY: &str = "storage.readers";
+
+/// The key of the most idle database readers that the pool of readers keeps (`Options::readers`).
+pub const MAX_IDLE_READERS_KEY: &str = "storage.maxIdleReaders";
+
+/// The most database readers that [`READERS_KEY`] and [`MAX_IDLE_READERS_KEY`] take.
+pub const MAX_READERS: u64 = 256;
 
 /// The keys of `serve` that are not server code and not auth, each one a deployment value (env, flag or file).
 pub const SERVE_KEYS: &[KeySpec] = &[
-    key("http.port"),
+    shard_key("http.port"),
     key("http.sourceMaps"),
-    KeySpec { key: "http.allowOrigin", place: Place::Deployment, repeat: true },
+    KeySpec { key: "http.allowOrigin", place: Place::Deployment, repeat: true, level: Level::Org },
     key("sync.maxConnections"),
     key("sync.maxConnectionsPerUser"),
     key("sync.maxClosingSockets"),
     key("retention.tombstoneDays"),
     key("retention.writeKeyDays"),
-    key("storage.walCeilingMb"),
+    shard_key("storage.walCeilingMb"),
+    shard_key(READERS_KEY),
+    shard_key(MAX_IDLE_READERS_KEY),
     key("rpc.maxInFlight"),
 ];
 
@@ -91,6 +108,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(crate::npm_settings::KEYS)
         .chain(&crate::channel_settings::KEYS)
         .chain(&crate::convert_settings::KEYS)
+        .chain(crate::shard_settings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -131,6 +149,7 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(crate::npm_settings::KEYS)
             .chain(&crate::channel_settings::KEYS)
             .chain(&crate::convert_settings::KEYS)
+            .chain(crate::shard_settings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)
@@ -424,17 +443,46 @@ pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyh
         max_connections_per_user: count("sync.maxConnectionsPerUser", given.max_connections_per_user, limits.max_connections_per_user)?,
         max_closing_sockets: count("sync.maxClosingSockets", given.max_closing_sockets, limits.max_closing_sockets)?,
         retention: Retention { tombstones: days(tombstone_days), write_keys: days(write_key_days) },
-        storage: storage_settings(wal_mb),
+        storage: StorageSettings { readers: readers(layers, registry)?, ..storage_settings(wal_mb) },
         max_calls_in_flight: usize::try_from(max_calls).with_context(|| "the setting rpc.maxInFlight does not fit this machine")?,
         channels: crate::channel_settings::ChannelSettings::resolve(&given.channels, layers, registry)?,
         convert: crate::convert_settings::resolve(&given.convert, layers, registry)?,
     })
 }
 
-/// The settings of the writer and the disk for a WAL ceiling of `wal_ceiling_mb` MiB.
+/// The settings of the writer and the disk for a WAL ceiling of `wal_ceiling_mb` MiB, with the default readers.
 #[must_use]
 pub fn storage_settings(wal_ceiling_mb: u64) -> StorageSettings {
-    StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024) }
+    StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024), ..StorageSettings::default() }
+}
+
+/// The database readers of [`READERS_KEY`] and [`MAX_IDLE_READERS_KEY`]; a key that no layer gives has its default.
+///
+/// # Errors
+/// A value that is not a whole number from 1 to [`MAX_READERS`], or idle readers fewer than the readers of the open.
+fn readers(layers: &Layers, registry: &Registry) -> anyhow::Result<ferrobase_data::Readers> {
+    let defaults = ferrobase_data::Readers::default();
+    let of = |key: &str, default: usize| -> anyhow::Result<(usize, Option<Source>)> {
+        match whole(layers, registry, key, 1, MAX_READERS)? {
+            Some((value, source)) => {
+                Ok((usize::try_from(value).with_context(|| format!("the setting {key} does not fit this machine"))?, Some(source)))
+            }
+            None => Ok((default, None)),
+        }
+    };
+    let (open, open_source) = of(READERS_KEY, defaults.open)?;
+    let (max_idle, idle_source) = of(MAX_IDLE_READERS_KEY, defaults.max_idle)?;
+    if max_idle < open {
+        let named = |key: &str, source: Option<Source>| {
+            source.map_or_else(|| format!("{key} (the default)"), |source| format!("{key} ({})", source.describe(key)))
+        };
+        bail!(
+            "the setting {} is {max_idle}, below {} {open}: the pool would close readers that the open made",
+            named(MAX_IDLE_READERS_KEY, idle_source),
+            named(READERS_KEY, open_source)
+        );
+    }
+    Ok(ferrobase_data::Readers { open, max_idle })
 }
 
 /// The allowed origins: each `--allow-origin` if one is given, else the list of the layers.
@@ -492,20 +540,30 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
         Some(path) => ferrobase_auth::envfile::read_with(&path, app, prebuilt).map_err(|error| anyhow!(error.message))?,
         None => BTreeMap::new(),
     };
-    let package_json = match app.map(|app| app.join("package.json")) {
+    let package_json = match app {
         None => serde_json::Value::Null,
-        Some(package_path) => match std::fs::read_to_string(&package_path) {
-            Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
-            Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
-        },
+        Some(app) => package_json(app)?,
     };
     Ok(Layers {
         flags: start.flags.clone(),
         flag_names: flag_names(),
         set_flags: start.set.clone(),
+        set_by_supervisor: false,
         env: EnvValues::new(process, file),
         file: if start.no_config { None } else { ConfigFile::find(data, start.config.as_deref()).map_err(anyhow::Error::new)? },
         package_json,
     })
+}
+
+/// The `package.json` of `app`, or JSON `null` when it has none.
+///
+/// # Errors
+/// A `package.json` that cannot be read or is not JSON.
+pub(crate) fn package_json(app: &Path) -> anyhow::Result<serde_json::Value> {
+    let package_path = app.join("package.json");
+    match std::fs::read_to_string(&package_path) {
+        Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Err(error) => Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
+    }
 }

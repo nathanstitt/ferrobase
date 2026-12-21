@@ -38,7 +38,7 @@ fn mode(path: impl AsRef<Path>) -> u32 {
 /// Runs `work` on a thread and fails the test when it does not end within `HANG_GUARD`.
 fn guarded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (done, wait) = mpsc::channel();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_log::spawn_thread(move || {
         let _ = done.send(work());
     });
     let result = wait.recv_timeout(HANG_GUARD).expect("the work ended within the hang guard");
@@ -410,7 +410,7 @@ fn d8_stop_writes_what_waits() {
         for _ in 0..50 {
             tracing::info!("d8-marker");
         }
-        let releaser = std::thread::spawn(move || {
+        let releaser = ferrobase_log::spawn_thread(move || {
             hold.reached();
             hold.release();
         });

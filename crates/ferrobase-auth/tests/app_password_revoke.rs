@@ -164,7 +164,7 @@ async fn a_sync_delete_revokes_the_secret_at_once() {
     assert!(delete["error"].is_null(), "the owner deletes the row: {delete}");
     assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE id = ?1", &id), 0, "the row is gone");
     assert_eq!(revoked_at(&auth, &id), Some(Some(DISABLE_REVOKED)), "the commit of the delete revokes the secret");
-    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
     assert!(held.is_ok(), "the worker reached the hold");
     assert_eq!(revoked_at(&auth, &id), Some(Some(DISABLE_REVOKED)), "the secret is revoked while the worker is held");
     assert!(revoked_events(&auth).is_empty(), "no event before the worker runs");
@@ -192,7 +192,7 @@ async fn a_raw_sql_delete_revokes_the_secret() {
     auth.clock().advance(std::time::Duration::from_secs(5));
     let (reached, release) = auth.auth().hold_user_change_end();
     let (database, row) = (auth.database().clone(), id.clone());
-    let deleted = tokio::task::spawn_blocking(move || {
+    let deleted = ferrobase_spawn::spawn_blocking(move || {
         let origin = Origin { request_id: "raw-delete".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         database.sql(origin, "DELETE FROM app_passwords WHERE id = ?", &[SqlValue::Text(row)]).map(|rows| rows.len())
     })
@@ -201,7 +201,7 @@ async fn a_raw_sql_delete_revokes_the_secret() {
     assert_eq!(deleted.as_ref().map_err(|error| error.message.clone()), Ok(&0), "the raw delete runs");
     assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE id = ?1", &id), 0, "the row is gone");
     assert_eq!(revoked_at(&auth, &id), Some(Some(DISABLE_REVOKED)), "the commit of the statement revokes the secret");
-    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
     assert!(held.is_ok(), "the worker reached the hold");
     assert_eq!(revoked_at(&auth, &id), Some(Some(DISABLE_REVOKED)), "the secret is revoked while the worker is held");
     release.send(()).expect("the release");
@@ -265,7 +265,7 @@ async fn a_user_delete_removes_rows_and_secrets() {
     let id = app_password(&auth, &signed).await;
     let service = auth.auth().clone();
     let user = alice.id.clone();
-    tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &CLI, &user))
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &CLI, &user))
         .await
         .expect("the delete ends")
         .expect("the delete");
@@ -315,7 +315,7 @@ async fn a_disable_deletes_the_rows_and_the_secrets_get_their_time() {
     auth.api_token(&alice, &["read"]).await;
     auth.clock().advance(std::time::Duration::from_secs(5));
     let (service, user) = (auth.auth().clone(), alice.id.clone());
-    tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, true))
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, true))
         .await
         .expect("the disable ends")
         .expect("the disable");
@@ -336,7 +336,7 @@ async fn a_disable_deletes_the_rows_and_the_secrets_get_their_time() {
         id: other.clone().into(),
     };
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
+    ferrobase_spawn::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
         .await
         .expect("the write ends")
         .expect("the delete");
@@ -440,7 +440,7 @@ async fn a_disable_removes_them_and_an_enable_does_not_bring_them_back() {
     let ids = two_app_passwords(&auth, &signed).await;
     let set_disabled = |disabled: bool| {
         let (service, user) = (auth.auth().clone(), alice.id.clone());
-        tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, disabled))
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, disabled))
     };
     set_disabled(true).await.expect("the disable ends").expect("the disable");
     auth.user_changes_settled().await;
@@ -474,7 +474,7 @@ async fn a_late_disable_effect_keeps_a_new_app_password() {
     let old = app_password(&auth, &signed).await;
     let set_disabled = |disabled: bool| {
         let (service, user) = (auth.auth().clone(), alice.id.clone());
-        tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, disabled))
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, disabled))
     };
     auth.auth().fail_next_user_change();
     set_disabled(true).await.expect("the disable ends").expect("the disable");
@@ -483,7 +483,7 @@ async fn a_late_disable_effect_keeps_a_new_app_password() {
     // The enable is the next write: the writer gives the change row again, and the worker holds before its effect.
     let (reached, release) = auth.auth().hold_user_change_end();
     set_disabled(false).await.expect("the enable ends").expect("the enable");
-    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
     assert!(held.is_ok(), "the worker reached the hold");
     let new = app_password(&auth, &auth.sign_in(&alice).await).await;
     release.send(()).expect("the release");
@@ -505,7 +505,7 @@ async fn a_late_disable_effect_after_a_revoke_leaves_no_dead_row() {
     let (deleted, marked) = (app_password(&auth, &signed).await, app_password(&auth, &signed).await);
     let set_disabled = |disabled: bool| {
         let (service, user) = (auth.auth().clone(), alice.id.clone());
-        tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, disabled))
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &CLI, &user, disabled))
     };
     let (reached, release) = auth.auth().hold_user_change_end();
     let delete = ferrobase_data::Op::Delete {
@@ -513,11 +513,11 @@ async fn a_late_disable_effect_after_a_revoke_leaves_no_dead_row() {
         id: deleted.clone().into(),
     };
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
+    ferrobase_spawn::spawn_blocking(move || database.system_write(vec![delete], |_| Ok::<(), WriteError>(())))
         .await
         .expect("the write ends")
         .expect("the delete");
-    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
     assert!(held.is_ok(), "the worker holds on the change of the delete");
     set_disabled(true).await.expect("the disable ends").expect("the disable");
     set_disabled(false).await.expect("the enable ends").expect("the enable");

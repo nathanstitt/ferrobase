@@ -1433,9 +1433,11 @@ pub fn settings_get(auth: &Auth) -> AuthResult<Value> {
 ///
 /// # Errors
 ///
-/// `not_allowed` (a package actor), `invalid_request` for an unknown key or a value of another type, `storage`.
+/// `not_allowed` (a package actor); `shard_level_key` in an org of a shard for a key of the shard or a key that the
+/// supervisor set (plan 9-1, ruling 3); `invalid_request` for an unknown key or a value of another type, `storage`.
 pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> AuthResult<Value> {
     no_package(actor)?;
+    auth.refuse_held_key(key)?;
     if key != "requireMfa" {
         return Err(invalid_request("the org settings are: requireMfa"));
     }

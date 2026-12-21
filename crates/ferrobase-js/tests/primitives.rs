@@ -224,7 +224,7 @@ impl Server {
     fn job(&self, runtime: &tokio::runtime::Runtime, name: &str, payload: &str) -> Receiver<Result<String, CallError>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, name, payload) = (self.pool.clone(), name.to_string(), payload.to_string());
-        runtime.spawn(async move {
+        ferrobase_log::spawn_on(runtime.handle(), async move {
             let _ = sender.send(pool.run_for_tests(&name, &payload).await);
         });
         receiver
@@ -1375,7 +1375,7 @@ jobs.define('raw', async () => {{
 /// Runs the job `name` as a task that the test aborts: the drop of `Place::run` by its caller.
 fn abortable(server: &Server, runtime: &tokio::runtime::Runtime, name: &str) -> tokio::task::JoinHandle<Result<String, CallError>> {
     let (pool, name) = (server.pool.clone(), name.to_string());
-    runtime.spawn(async move { pool.run_for_tests(&name, "null").await })
+    ferrobase_log::spawn_on(runtime.handle(), async move { pool.run_for_tests(&name, "null").await })
 }
 
 /// The caller drops the call while the writer runs its record write (the `before` hook waits): the end cannot wait,

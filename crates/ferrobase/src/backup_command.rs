@@ -237,7 +237,7 @@ async fn now_direct(given: &Given, public_url: Option<String>, app: Option<PathB
     // The opens block (the probe of a bucket, the check of the store), so they run off the runtime.
     let service = {
         let (data, env, auth, database) = (given.data.clone(), layers.env.clone(), auth.clone(), database.clone());
-        tokio::task::spawn_blocking(move || -> anyhow::Result<Arc<BackupService>> {
+        ferrobase_log::spawn_blocking(move || -> anyhow::Result<Arc<BackupService>> {
             let files = open_files(&data, &auth, &database, &file_settings)?;
             // `None`: the direct path loads no app, so the manifest holds a `null` schema version.
             BackupService::open(&settings, &data, database, files, &auth, &env, None)
@@ -426,7 +426,7 @@ async fn list_direct(given: &Given, from: SetPlace) -> Result<Vec<Value>, Failed
         SetPlace::PreMigration => (EnvValues::default(), BackupSettings::default()),
     };
     let data = given.data.clone();
-    let reading = tokio::task::spawn_blocking({
+    let reading = ferrobase_log::spawn_blocking({
         let data = data.clone();
         move || open_reading(from, &settings, &env, &data, WorkPlace::Temp)
     })
@@ -434,7 +434,7 @@ async fn list_direct(given: &Given, from: SetPlace) -> Result<Vec<Value>, Failed
     .map_err(|_| failure("internal", "a backup task stopped on an internal fault"))??;
     let target = reading.target.as_ref();
     let key = reading.key.as_deref();
-    let own = tokio::task::spawn_blocking(move || owner_id_of(&data))
+    let own = ferrobase_log::spawn_blocking(move || owner_id_of(&data))
         .await
         .map_err(|_| failure("internal", "a backup task stopped on an internal fault"))??;
     // A read, never a claim: a target with no owner stays as it is. A target of another deployment is refused, so a list
@@ -512,7 +512,7 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
     let (env, settings) = settings_for(given, from)?;
     let reading = {
         let (env, data) = (env.clone(), data.clone());
-        tokio::task::spawn_blocking(move || open_reading(from, &settings, &env, &data, WorkPlace::Data))
+        ferrobase_log::spawn_blocking(move || open_reading(from, &settings, &env, &data, WorkPlace::Data))
             .await
             .map_err(|_| failure("internal", "a backup task stopped on an internal fault"))??
     };
@@ -549,7 +549,7 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
             let wrapped = crate::rust_packages::wrapped_tables().map_err(|error| ferrobase_auth::AuthError::storage(error.to_string()))?;
             key_fits(&data, &env, &database_file(&data.join("db")), &wrapped)
         };
-        match tokio::task::spawn_blocking(check).await {
+        match ferrobase_log::spawn_blocking(check).await {
             Ok(Ok(fit)) => fit,
             // The restore is done; a key that cannot be checked gets the warning, which is the safe word. The kind of the
             // fault is logged (it holds no key byte).

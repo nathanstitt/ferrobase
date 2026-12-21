@@ -178,7 +178,7 @@ async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts
     let Admitted { identity, auth } = admitted;
     let user = identity.user.id.to_string();
     let topic = routes.apns_topic.clone();
-    let made = tokio::task::spawn_blocking(move || auth.push_device_register(&user, device, topic.as_deref())).await;
+    let made = ferrobase_log::spawn_blocking(move || auth.push_device_register(&user, device, topic.as_deref())).await;
     match made {
         Ok(Ok(view)) => json_answer(&json!({ "device": view })),
         Ok(Err(error)) => auth_error(routes, &error),
@@ -199,7 +199,7 @@ async fn list_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, pe
     };
     let Admitted { identity, auth } = admitted;
     let user = identity.user.id.to_string();
-    match tokio::task::spawn_blocking(move || auth.push_devices(&user)).await {
+    match ferrobase_log::spawn_blocking(move || auth.push_devices(&user)).await {
         Ok(Ok(devices)) => json_answer(&json!({ "devices": devices })),
         Ok(Err(error)) => auth_error(routes, &error),
         Err(_) => task_fault(routes),
@@ -232,7 +232,7 @@ async fn remove_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, 
     }
     let Admitted { identity, auth } = admitted;
     let (user, id) = (identity.user.id.to_string(), id.to_string());
-    match tokio::task::spawn_blocking(move || auth.push_device_remove(Some(&user), &id)).await {
+    match ferrobase_log::spawn_blocking(move || auth.push_device_remove(Some(&user), &id)).await {
         Ok(Ok(true)) => {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = axum::http::StatusCode::NO_CONTENT;

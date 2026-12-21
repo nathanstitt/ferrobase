@@ -74,6 +74,10 @@ pub enum DavError {
         /// The seconds to wait.
         retry_after: u64,
     },
+    /// The app is in read-only mode (plan 9-1, ruling 14): the write did not run. 503 with `Retry-After`, as the other
+    /// surfaces of the app; the client sends the request again later.
+    #[error("dav read-only")]
+    ReadOnly,
     /// A method that a partial stage does not serve.
     #[error("dav not implemented")]
     NotImplemented,
@@ -161,6 +165,11 @@ impl DavError {
             DavError::Busy { retry_after } => {
                 body.code = "busy";
                 extra.push((header::RETRY_AFTER, HeaderValue::from(*retry_after)));
+                503
+            }
+            DavError::ReadOnly => {
+                body.code = "read_only";
+                extra.push((header::RETRY_AFTER, HeaderValue::from(ferrobase_data::READ_ONLY_RETRY_AFTER_SECONDS)));
                 503
             }
             DavError::NotImplemented => {

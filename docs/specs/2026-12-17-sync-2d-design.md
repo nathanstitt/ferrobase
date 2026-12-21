@@ -20,7 +20,7 @@ One WebSocket for each client carries all live traffic: queries, writes, RPC cal
 
 | Item | Where it goes |
 |---|---|
-| Shards: rooms, channels and calls across processes | Sub-project 9. In 2d all state belongs to the app object |
+| Shards: rooms, channels and calls across processes | Shards: one process with many orgs (sub-project 9); work across processes is not planned. In 2d all state belongs to the app object |
 | The tinycld migration tool (checkpoints and files into Ferrobase documents) | The tinycld port. 2d only proves with spike S5 that real tinycld checkpoints load (section 20) |
 | Files of a document: the link to a `file` field, exports, a stable file URL, uploads with `If-Match`, conflict copies, replacement, the native source, asset files | The packages (Drive, Text, Calc). Section 16 gives the reference design with the core API |
 | The map between a package's Yjs layout and omnidoc's model | The package that owns the layout (section 18.4) |

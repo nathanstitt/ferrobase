@@ -208,7 +208,7 @@ pub fn serve_tls_with(app: &Path, data: &Path, toml: &str, args: &[&str], env: &
     let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (sent, wanted) = tokio::sync::mpsc::unbounded_channel();
     let kept = lines.clone();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in stderr.lines() {
             let Ok(line) = line else { break };
             kept.lock().unwrap().push(line.clone());

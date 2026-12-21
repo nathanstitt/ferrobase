@@ -22,6 +22,7 @@ use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, RustPackages,
 };
+use ferrobase_packages::{Supervisor, SupervisorEvent};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -374,7 +375,34 @@ impl ConnThrottle for Admit {
 
 fn bound(mode: TlsMode) -> BoundListener {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    BoundListener { sockets: vec![socket], mode, tls: None, throttle: Arc::new(Admit) }
+    BoundListener { sockets: vec![socket], accepts: Vec::new(), mode, tls: None, throttle: Arc::new(Admit) }
+}
+
+/// A supervisor that keeps each event.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Vec<SupervisorEvent>>);
+
+impl Supervisor for Kept {
+    fn send(&self, event: SupervisorEvent) {
+        self.0.lock().expect("lock").push(event);
+    }
+}
+
+/// Plan 9-1, ruling 22: a context sends its events to the supervisor that the binary gives, in order; a context with
+/// none (`serve`) drops them.
+#[test]
+fn the_events_of_a_context_go_to_its_supervisor() {
+    let dir = tempfile::tempdir().expect("dir");
+    let kept = Arc::new(Kept::default());
+    let cx = context_of("demo", &dir).with_supervisor(kept.clone());
+    let claim = SupervisorEvent::Claim { kind: "mail-domain".to_string(), value: "a.example".to_string() };
+    let release = SupervisorEvent::Release { kind: "mail-domain".to_string(), value: "a.example".to_string() };
+    cx.supervisor().send(claim.clone());
+    cx.supervisor().send(release.clone());
+    assert_eq!(*kept.0.lock().expect("lock"), vec![claim.clone(), release]);
+    // The twin: a context with no supervisor sends to none, and the kept list does not change.
+    context_of("other", &dir).supervisor().send(claim);
+    assert_eq!(kept.0.lock().expect("lock").len(), 2);
 }
 
 /// K1: a bound listener is given one time with its mode, and only `take_bound` reaches a TLS bind.

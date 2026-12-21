@@ -241,14 +241,14 @@ async fn a_sweep_during_put_thumb_keeps_the_blob() {
     fx.files.database().files(FilesOp::Intent { hash: thumb_hash.clone() }).unwrap();
 
     fx.held.hold_next_put();
-    let putting = tokio::spawn({
+    let putting = ferrobase_spawn::spawn({
         let files = fx.files.clone();
         let hash = record.hash.clone();
         async move { files.put_thumb(&hash, "200x200", b"webp-bytes".to_vec()).await }
     });
     fx.held.put_reached().await;
 
-    let sweeping = tokio::spawn({
+    let sweeping = ferrobase_spawn::spawn({
         let files = fx.files.clone();
         async move { files.sweep().await }
     });
@@ -341,7 +341,7 @@ async fn a_cancelled_source_copy_leaves_no_temp_file() {
     let fx = fixture();
     let record = upload(&fx.files, b"src").await;
     let feed = fx.held.stall_next_open();
-    let copying = tokio::spawn({
+    let copying = ferrobase_spawn::spawn({
         let files = fx.files.clone();
         async move { files.source_copy(&record, 1024).await }
     });
@@ -359,7 +359,7 @@ async fn a_cancelled_put_thumb_leaves_no_temp_file() {
     let fx = fixture();
     let record = upload(&fx.files, b"src").await;
     fx.held.hold_next_put_before();
-    let putting = tokio::spawn({
+    let putting = ferrobase_spawn::spawn({
         let files = fx.files.clone();
         let hash = record.hash.clone();
         async move { files.put_thumb(&hash, "200x200", b"webp-bytes".to_vec()).await }

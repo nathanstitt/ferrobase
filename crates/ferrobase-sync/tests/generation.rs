@@ -220,7 +220,7 @@ async fn close_generation_inside_a_swap() {
     let (release, release_rx) = mpsc::channel::<()>();
     let (database, hub) = (server.database.clone(), server.hub.clone());
     let next = NextGeneration { schema: (*database.schema()).clone(), access: None };
-    let operation = std::thread::spawn(move || {
+    let operation = ferrobase_spawn::spawn_thread(move || {
         database.operation(
             move |_| {
                 entered_tx.send(()).map_err(|error| error.to_string())?;
@@ -233,17 +233,17 @@ async fn close_generation_inside_a_swap() {
             },
         )
     });
-    assert!(tokio::task::spawn_blocking(move || entered.recv_timeout(HANG_GUARD)).await.unwrap().is_ok(), "the work starts");
+    assert!(ferrobase_spawn::spawn_blocking(move || entered.recv_timeout(HANG_GUARD)).await.unwrap().is_ok(), "the work starts");
     let ops: Vec<WriteOp> =
         serde_json::from_value(json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": "held"}}]))
             .unwrap();
     let ops: Vec<Op> = ops.into_iter().map(|op| Op::try_from(op).unwrap()).collect();
     let database = server.database.clone();
-    let write = std::thread::spawn(move || database.write(&test_user(test_id("alice"), "member"), ops));
+    let write = ferrobase_spawn::spawn_thread(move || database.write(&test_user(test_id("alice"), "member"), ops));
     release.send(()).unwrap();
-    let ran = tokio::task::spawn_blocking(move || operation.join()).await.unwrap();
+    let ran = ferrobase_spawn::spawn_blocking(move || operation.join()).await.unwrap();
     assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
-    let written = tokio::task::spawn_blocking(move || write.join()).await.unwrap();
+    let written = ferrobase_spawn::spawn_blocking(move || write.join()).await.unwrap();
     assert!(matches!(written, Ok(Ok(_))), "the held write commits: {written:?}");
     assert_closed(&mut first, "the first subscriber").await;
     assert_closed(&mut second, "the second subscriber").await;

@@ -1181,7 +1181,7 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
     let (access, opened) = match opened {
         Ok(opened) => opened,
         Err(error) => {
-            let _ = tokio::task::spawn_blocking(move || drop(pool)).await;
+            let _ = ferrobase_log::spawn_blocking(move || drop(pool)).await;
             return failed("open_failed", "open", format!("{error:#}"));
         }
     };
@@ -1579,7 +1579,7 @@ mod tests {
                 tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
             };
             let (held, holding) = tokio::sync::oneshot::channel();
-            runtime.spawn(async move {
+            ferrobase_log::spawn_on(runtime.handle(), async move {
                 let _trim = PlanTrim { app_dir: &app, data: &data, with_npm: true, goes_on: false };
                 let _ = held.send(());
                 std::future::pending::<()>().await;

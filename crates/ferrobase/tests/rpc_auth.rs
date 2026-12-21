@@ -50,7 +50,7 @@ impl Scene {
         };
         let timer = Arc::new(FrozenTimer::new());
         let schema = Arc::new(schema);
-        let pool = tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
+        let pool = ferrobase_log::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
@@ -90,7 +90,7 @@ impl Scene {
     /// the end (no revoke reaches the sockets).
     async fn end_row(&self, sql: &'static str, id: &str) {
         let (database, id, at) = (self.auth.database().clone(), id.to_string(), self.auth.clock().now_ms());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             database.system_write(Vec::new(), move |tx| {
                 tx.execute(sql, rusqlite::params![at, id])?;
                 Ok::<(), WriteError>(())

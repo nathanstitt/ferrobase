@@ -218,7 +218,7 @@ impl RouteCaller for AuthRouteCaller {
         let token_text = token.to_string();
         let token = token_text.clone();
         Box::pin(async move {
-            let identity = match tokio::task::spawn_blocking(move || authenticator.authenticate(&token)).await {
+            let identity = match ferrobase_log::spawn_blocking(move || authenticator.authenticate(&token)).await {
                 Ok(Ok(identity)) => identity,
                 Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
                 Err(error) => {
@@ -432,6 +432,13 @@ pub(crate) fn busy() -> Response {
     error_answer(503, &json!({ "code": "server_busy", "message": "the server is busy; send the request again", "retryAfter": 1 }), Some(1))
 }
 
+/// `503 read_only` with `Retry-After: 2` (plan 9-1, ruling 14): the app is read-only now, and the write did not run.
+pub(crate) fn read_only() -> Response {
+    let seconds = ferrobase_js::READ_ONLY_RETRY_AFTER_SECONDS;
+    let error = json!({ "code": "read_only", "message": "the app is read-only now; send the request again later", "retryAfter": seconds });
+    error_answer(503, &error, Some(seconds))
+}
+
 /// An error answer: `{"error": {...}}` with the JSON content type; `Retry-After` for a wait, `WWW-Authenticate` for a 401.
 pub(crate) fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -534,12 +541,12 @@ pub(crate) async fn drain_with(mut frames: BodyStream<Body>, clock: &dyn Clock, 
 /// Drains `body` on a task of its own, so that the answer goes out first.
 fn drain_later(service: &Arc<RouteService>, frames: BodyStream<Body>) {
     let service = service.clone();
-    tokio::spawn(async move { drain(frames, &service).await });
+    ferrobase_log::spawn(async move { drain(frames, &service).await });
 }
 
 /// [`drain_later`] with the clock and the limits given: the file routes use it with no route service.
 pub(crate) fn drain_later_with(frames: BodyStream<Body>, clock: Arc<dyn Clock>, bytes: u64, wait: Duration) {
-    tokio::spawn(async move { drain_with(frames, clock.as_ref(), bytes, wait).await });
+    ferrobase_log::spawn(async move { drain_with(frames, clock.as_ref(), bytes, wait).await });
 }
 
 /// The bytes of one body that wait for a place: counted in the total of the service until the call has its answer.
@@ -635,7 +642,7 @@ async fn request_body<'a>(
     }
     if stream {
         let (sender, chunks) = mpsc::channel(BODY_CHUNKS);
-        tokio::spawn(pump(frames, sender, limit, service.clone()));
+        ferrobase_log::spawn(pump(frames, sender, limit, service.clone()));
         return Ok(Taken { body: Some(RouteBody { chunks, limit }), bytes: None });
     }
     let mut bytes = Reservation { service, bytes: 0 };
@@ -1009,7 +1016,7 @@ mod tests {
         let (_sender, frames) = fed();
         let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
         let start = Instant::now();
-        tokio::spawn(pump(frames, chunks, 1024, service.clone()));
+        ferrobase_log::spawn(pump(frames, chunks, 1024, service.clone()));
         // The guard turns a missing cut into a failed assertion: the paused clock gets to it when the pump has no timer.
         let cut = tokio::time::timeout(service.settings.stream_idle * 2, receiver.recv()).await;
         assert!(matches!(cut, Ok(Some(Err(BodyEnd::Cut)))), "the body is cut at the idle limit: {cut:?}");
@@ -1035,7 +1042,7 @@ mod tests {
         let (sender, frames) = fed();
         let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
         let start = Instant::now();
-        let ended = tokio::spawn(pump(frames, chunks, 10, service.clone()));
+        let ended = ferrobase_log::spawn(pump(frames, chunks, 10, service.clone()));
         sender.send(Ok(Bytes::from(vec![1_u8; 64]))).await.unwrap();
         assert!(matches!(receiver.recv().await, Some(Ok(chunk)) if chunk.len() == 10));
         assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::TooLarge))));
@@ -1097,7 +1104,7 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        ferrobase_log::spawn(async move { axum::serve(listener, router).await });
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         client.write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n").await.unwrap();
         let mut answer = Vec::new();

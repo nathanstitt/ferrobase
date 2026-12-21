@@ -197,7 +197,7 @@ impl Pusher {
         };
         let capture = Arc::clone(capture);
         // The write blocks on the disk.
-        match tokio::task::spawn_blocking(move || capture.write(push)).await {
+        match ferrobase_spawn::spawn_blocking(move || capture.write(push)).await {
             Ok(Ok(())) => Delivery::Sent,
             _ => Delivery::Failed("capture"),
         }

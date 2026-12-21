@@ -67,7 +67,7 @@ jobs.define('ok', () => 'ok')
         let mut calls = Vec::new();
         for _ in 0..512 {
             let (pool, call) = (pool.clone(), job_call(&pool, "wait", hour));
-            calls.push(runtime.spawn(async move {
+            calls.push(ferrobase_log::spawn_on(runtime.handle(), async move {
                 match pool.place(Class::Job).await {
                     Some(place) => Some(place.run(call).await),
                     None => None,

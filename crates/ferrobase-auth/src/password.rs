@@ -475,7 +475,7 @@ impl Hasher {
         let slots = self.memory.clone();
         #[cfg(feature = "test-support")]
         let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             let _held = (ticket, running);
             #[cfg(feature = "test-support")]
             if let Some(gate) = gate {

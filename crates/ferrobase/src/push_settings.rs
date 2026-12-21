@@ -2,7 +2,7 @@
 //! keys: they are never read here, never in the configuration file and never in a message. A refusal names the key, its
 //! source and the rule; it never holds a value.
 use anyhow::anyhow;
-use ferrobase_config::{KeySpec, Layers, Place, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Registry, Source};
 use ferrobase_push::apns::ApnsConfig;
 
 use crate::serve_settings::{scalar, whole};
@@ -20,8 +20,9 @@ const SENDS_PER_MINUTE: &str = "push.sendsPerMinute";
 const MAX_SENDS_PER_MINUTE: u64 = 100_000;
 const MAX_TOPIC_BYTES: usize = 155;
 
+/// A key of push: of the org, as each org sends its own push with its own keys.
 const fn push_key(key: &'static str, place: Place) -> KeySpec {
-    KeySpec { key, place, repeat: false }
+    KeySpec { key, place, repeat: false, level: Level::Org }
 }
 
 /// How the pushes leave the process.

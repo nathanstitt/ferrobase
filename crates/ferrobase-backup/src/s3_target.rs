@@ -347,7 +347,7 @@ impl Inner {
         let (key, from, cancel) = (self.key.clone(), from.to_path_buf(), cancel.cloned());
         // `seal_file` makes its output itself (`create_new`), so the empty file that the guard made is replaced at the same
         // path. The guard still removes the file on each path, and `seal_file` removes its own output when it fails.
-        let sealing = tokio::task::spawn_blocking(move || {
+        let sealing = ferrobase_spawn::spawn_blocking(move || {
             std::fs::remove_file(&path)?;
             match cancel {
                 Some(cancel) => seal_file_until(&key, &ad, &from, &path, &cancel),
@@ -374,7 +374,7 @@ impl Inner {
         let mut stream = store.open_named(object).await.map_err(s3_error)?;
         let (sender, receiver) = tokio::sync::mpsc::channel(FETCH_CHUNKS);
         let (key, to) = (self.key.clone(), to.to_path_buf());
-        let opening = tokio::task::spawn_blocking(move || {
+        let opening = ferrobase_spawn::spawn_blocking(move || {
             open_reader(&key, &ad, ChannelReader { receiver, current: None, offset: 0 }, &to, max_bytes)
         });
         let limit = sealed_limit(max_bytes);

@@ -96,6 +96,10 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
             Arc::new(ferrobase_pkg_fbtest::FailProbe),
             // A package that takes the typed handle of another package (plan mail-1b, Task 7): an app installs it by name.
             Arc::new(ferrobase_pkg_fbtest::ItipProbe),
+            // A package that takes its listener as a socket only (plan 9-1, ruling 20): an org of a shard refuses it.
+            Arc::new(ferrobase_pkg_fbtest::RawProbe),
+            // A package with an implicit TLS listener (plan 9-1, Task 8): the front of a shard ends its TLS.
+            Arc::new(ferrobase_pkg_fbtest::FrontProbe),
         ],
     ]
     .concat();
@@ -121,7 +125,9 @@ mod tests {
                 "fbclient",
                 "fbstartprobe",
                 "fbfailprobe",
-                "fbitipprobe"
+                "fbitipprobe",
+                "fbrawprobe",
+                "fbfrontprobe"
             ]
         );
         assert!(list.find("fbtest").is_some());

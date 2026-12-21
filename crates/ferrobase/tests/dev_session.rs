@@ -865,7 +865,7 @@ async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
     let workers: Vec<_> = (0..8)
         .map(|_| {
             let (url, stop, answered) = (url.clone(), stop.clone(), answered.clone());
-            std::thread::spawn(move || {
+            ferrobase_log::spawn_thread(move || {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     let _ = ureq::get(&url).call();
                     let _ = answered.send(());

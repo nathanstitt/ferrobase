@@ -852,12 +852,12 @@ async fn two_databases_claim_an_empty_prefix_at_once() {
     let first = Arc::new(s3_target(server, clock, key, dir_a.path()));
     let second = Arc::new(s3_target(server, clock, key, dir_b.path()));
     let (hold_a, hold_b) = (server.hold("PUT"), server.hold("PUT"));
-    let task_a = tokio::spawn({
+    let task_a = ferrobase_spawn::spawn({
         let target = first.clone();
         async move { claim_owner(&*target, OWN).await }
     });
     guard(hold_a.reached()).await;
-    let task_b = tokio::spawn({
+    let task_b = ferrobase_spawn::spawn({
         let target = second.clone();
         async move { claim_owner(&*target, FOREIGN).await }
     });

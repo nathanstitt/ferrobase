@@ -158,7 +158,7 @@ impl Watch {
 /// The lines of the stderr of a child, on a channel.
 fn lines_of(stderr: std::process::ChildStderr) -> Receiver<String> {
     let (sent, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in BufReader::new(stderr).lines() {
             let Ok(line) = line else { break };
             if sent.send(line).is_err() {

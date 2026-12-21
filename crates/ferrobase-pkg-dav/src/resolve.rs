@@ -85,10 +85,13 @@ pub(crate) fn not_found() -> DavError {
     DavError::Status { status: 404, precondition: None, code: "not_found" }
 }
 
-/// The refusal of a read of a data handle: 503 for a stopped read, else 500.
+/// The refusal of a read of a data handle: 503 for a stopped read or a write in read-only mode (the fallback of
+/// `write_refusal`), else 500.
 pub(crate) fn read_error(error: &DataError) -> DavError {
-    if matches!(error, DataError::Busy) {
-        return DavError::Busy { retry_after: 1 };
+    match error {
+        DataError::Busy => return DavError::Busy { retry_after: 1 },
+        DataError::ReadOnly => return DavError::ReadOnly,
+        _ => {}
     }
     tracing::error!(event = "dav_read_failed", code = error.code(), "a read of the DAV resolver failed");
     server_error()
@@ -331,7 +334,7 @@ pub async fn user_view(state: &DavState, user: &VerifiedUser) -> Result<UserView
 
 /// Runs `work` in `spawn_blocking` (spec 7.3).
 pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DavError> + Send + 'static) -> Result<T, DavError> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| server_error())?
+    ferrobase_spawn::spawn_blocking(work).await.map_err(|_| server_error())?
 }
 
 /// The principal of the user `id`, from the `users` row that the user reads.
@@ -573,5 +576,16 @@ mod tests {
         assert_eq!(real_of_shown("a.txt"), None);
         assert_eq!(real_of_shown("a (1).txt"), None);
         assert_eq!(real_of_shown(" (VWXYZ9)"), None);
+    }
+
+    /// A write in read-only mode (plan 9-1, ruling 14) is 503 `read_only` with `Retry-After`, through `read_error` (the
+    /// fallback of each write refusal), not a 500. Mutation: drop the `ReadOnly` arm → 500.
+    #[test]
+    fn a_write_in_read_only_mode_is_503_with_retry_after() {
+        let response = read_error(&DataError::ReadOnly).into_response();
+        assert_eq!(response.status(), 503);
+        let retry = response.headers().get(axum::http::header::RETRY_AFTER).and_then(|value| value.to_str().ok());
+        assert_eq!(retry, Some(ferrobase_data::READ_ONLY_RETRY_AFTER_SECONDS.to_string().as_str()));
+        assert_eq!(crate::files::write_refusal(&DataError::ReadOnly), DavError::ReadOnly);
     }
 }

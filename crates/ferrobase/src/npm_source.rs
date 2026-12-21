@@ -333,7 +333,7 @@ async fn refill_step<T: Send + 'static>(
     code: &'static str,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
-    let ended = tokio::task::spawn_blocking(work).await.map_err(anyhow::Error::from).and_then(|done| done);
+    let ended = ferrobase_log::spawn_blocking(work).await.map_err(anyhow::Error::from).and_then(|done| done);
     ended.map_err(|error| coded(&error, code))
 }
 

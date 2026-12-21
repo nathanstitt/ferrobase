@@ -209,14 +209,14 @@ async fn one_connection_stays_for_auth() {
     let settings = MailSettings { pool: 2, ..smtp_settings(sink.port()) };
     let scene = scene(&settings);
     sink.hold();
-    let first = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "One")));
+    let first = ferrobase_log::spawn(AppMail::send(&*scene.service, given("ann@b.example", "One")));
     guarded("the first app mail at the gate", sink.held_reach(1)).await;
     // The app share (1 of 2) is in use: this send waits for a permit and opens no session.
-    let second = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "Two")));
+    let second = ferrobase_log::spawn(AppMail::send(&*scene.service, given("ann@b.example", "Two")));
 
     let (answer, receive) = tokio::sync::oneshot::channel();
     let mailer = scene.service.mailer();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mail = Mail {
             to: "ann@b.example".to_owned(),
             kind: MailKind::PasswordChanged,
@@ -250,12 +250,12 @@ async fn a_cancelled_call_ends_its_send() {
     let sink = SmtpSink::start(SinkOptions::default()).await.unwrap();
     let scene = scene(&MailSettings { pool: 2, ..smtp_settings(sink.port()) });
     sink.hold();
-    let call = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "One")));
+    let call = ferrobase_log::spawn(AppMail::send(&*scene.service, given("ann@b.example", "One")));
     guarded("the mail at the gate", sink.held_reach(1)).await;
     call.abort();
     // The app share is 1 of 2: a second send gets its own session only when the send of the cancelled call has ended and
     // its permit is free. (The sink does not see the close of the first socket while its session waits at the gate.)
-    let next = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "Two")));
+    let next = ferrobase_log::spawn(AppMail::send(&*scene.service, given("ann@b.example", "Two")));
     guarded("the session of the next send", sink.sessions_reach(2)).await;
     sink.open();
     assert!(guarded("the next send", next).await.unwrap().is_ok());

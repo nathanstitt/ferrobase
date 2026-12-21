@@ -260,7 +260,7 @@ impl JsListeners {
         let swaps = swaps.and_then(|replaced| {
             let defined = defined_names(&*(calls.pool)()?);
             let bound = framed.keys().cloned().collect();
-            Some(runtime.spawn(watch_swaps(calls.pool.clone(), replaced, calls.generations.clone(), bound, defined)))
+            Some(ferrobase_log::spawn_on(&runtime, watch_swaps(calls.pool.clone(), replaced, calls.generations.clone(), bound, defined)))
         });
         let served = Arc::new(Served { listener: Mutex::new(listener), framed, ended, live, calls });
         Ok(JsListeners { served, kind, swaps, _stop: stop })
@@ -656,7 +656,7 @@ impl ListenerAuth for AuthListenerAuth {
             }
             let checked = token.clone();
             let check = authenticator.clone();
-            let checked = tokio::task::spawn_blocking(move || check.authenticate(&checked)).await;
+            let checked = ferrobase_log::spawn_blocking(move || check.authenticate(&checked)).await;
             if let Err(error) = &checked {
                 // The payload of a panic can hold the text of the token (spec 8.12, 8.14): the line has only its kind.
                 tracing::error!(

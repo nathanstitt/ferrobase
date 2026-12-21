@@ -1697,8 +1697,10 @@ dependencies = [
  "ferrobase-tls",
  "futures-util",
  "getrandom 0.3.4",
+ "http-body",
  "http-body-util",
  "hyper",
+ "hyper-util",
  "image",
  "ipnet",
  "nix 0.30.1",
@@ -1755,6 +1757,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-mail",
  "ferrobase-migrate",
+ "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
  "futures-util",
@@ -1794,6 +1797,7 @@ dependencies = [
  "data-encoding",
  "ferrobase-data",
  "ferrobase-s3",
+ "ferrobase-spawn",
  "ferrobase-testlog",
  "getrandom 0.4.3",
  "hmac",
@@ -1820,6 +1824,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-react-compiler",
+ "ferrobase-spawn",
  "getrandom 0.3.4",
  "icu_normalizer",
  "json-strip-comments",
@@ -1868,6 +1873,7 @@ dependencies = [
 name = "ferrobase-client-tls"
 version = "0.0.1"
 dependencies = [
+ "ferrobase-spawn",
  "rcgen",
  "reqwest",
  "rustls",
@@ -1895,6 +1901,7 @@ name = "ferrobase-convert"
 version = "0.0.1"
 dependencies = [
  "ferrobase-convert",
+ "ferrobase-spawn",
  "fontconfig-parser",
  "landlock",
  "libc",
@@ -1923,6 +1930,7 @@ dependencies = [
  "data-encoding",
  "ferrobase-data",
  "ferrobase-migrate",
+ "ferrobase-spawn",
  "getrandom 0.3.4",
  "infer",
  "percent-encoding",
@@ -1954,6 +1962,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-listen",
+ "ferrobase-log",
  "ferrobase-migrate",
  "ferrobase-testlog",
  "futures-util",
@@ -1982,6 +1991,7 @@ version = "0.0.1"
 dependencies = [
  "ferrobase-data",
  "ferrobase-listen",
+ "ferrobase-spawn",
  "ferrobase-testlog",
  "ferrobase-tls",
  "nix 0.30.1",
@@ -2003,6 +2013,7 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-log",
+ "ferrobase-spawn",
  "ferrobase-testlog",
  "libc",
  "rcgen",
@@ -2026,6 +2037,7 @@ name = "ferrobase-mail"
 version = "0.0.1"
 dependencies = [
  "ferrobase-mail",
+ "ferrobase-spawn",
  "getrandom 0.4.3",
  "lettre",
  "minijinja",
@@ -2071,6 +2083,7 @@ dependencies = [
  "ferrobase-migrate",
  "ferrobase-packages",
  "ferrobase-pkg-fbtest",
+ "ferrobase-spawn",
  "ferrobase-testlog",
  "ferrobase-tls",
  "flate2",
@@ -2107,6 +2120,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-packages",
+ "ferrobase-spawn",
  "ferrobase-testlog",
  "futures-util",
  "getrandom 0.4.3",
@@ -2135,6 +2149,7 @@ dependencies = [
  "ferrobase-js",
  "ferrobase-listen",
  "ferrobase-packages",
+ "ferrobase-spawn",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2155,6 +2170,7 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-push",
+ "ferrobase-spawn",
  "ferrobase-sync",
  "futures-util",
  "http-body-util",
@@ -2184,6 +2200,7 @@ name = "ferrobase-react-compiler"
 version = "0.0.1"
 dependencies = [
  "ferrobase-react-compiler",
+ "ferrobase-spawn",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -2209,6 +2226,7 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-s3",
+ "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
  "futures-util",
@@ -2230,6 +2248,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-spawn"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-testlog",
+ "futures-util",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ferrobase-sync"
 version = "0.0.1"
 dependencies = [
@@ -2237,6 +2266,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-migrate",
+ "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
  "futures-util",
@@ -2281,6 +2311,7 @@ dependencies = [
  "data-encoding",
  "ferrobase-client-tls",
  "ferrobase-data",
+ "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
  "ferrobase-tls",

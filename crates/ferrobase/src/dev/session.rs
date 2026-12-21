@@ -265,7 +265,7 @@ impl BackendThreads {
             .into_iter()
             .map(|database| {
                 let (closed, on_closed) = oneshot::channel();
-                std::thread::spawn(move || {
+                ferrobase_log::spawn_thread(move || {
                     // The writer thread can have panicked: the process exits all the same.
                     let _ = database.shutdown();
                     let _ = closed.send(());
@@ -659,7 +659,7 @@ impl BackendHooks {
         let database = self.database.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("a backend runs");
         let (entered, on_entered) = std::sync::mpsc::channel();
         let (release, on_release) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             database.with_writer(move |_| {
                 let _ = entered.send(());
                 // The job ends when the test drops the sender.
@@ -941,7 +941,7 @@ impl RunningDatabase {
     pub async fn close_within(&self, limit: std::time::Duration) {
         let Some(database) = self.0.lock().unwrap_or_else(PoisonError::into_inner).upgrade() else { return };
         let (closed, on_closed) = oneshot::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             // The writer thread can have panicked: the process exits all the same.
             let _ = database.shutdown();
             let _ = closed.send(());
@@ -1136,7 +1136,7 @@ impl Drop for DevSession {
             // No runtime to stop it on: the drop of the database shuts it down.
             return;
         };
-        let stop = runtime.spawn(backend.stop_until(Stop::Final, self.stop_limit.start()));
+        let stop = ferrobase_log::spawn_on(&runtime, backend.stop_until(Stop::Final, self.stop_limit.start()));
         let cancelled = Cancelled { thread: BackendThread::Stop(stop), _lock: self.lock.clone() };
         self.threads.cancelled.lock().unwrap_or_else(PoisonError::into_inner).push_back(cancelled);
     }
@@ -1222,6 +1222,7 @@ async fn start_rust(
         channels: backend.rust_channels.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
+        supervised: None,
     })
     .await?;
     backend.rust = Some(running);
@@ -1309,7 +1310,7 @@ fn spawn_start(
     let hook = threads.next_start();
     let (data, auth, settings, convert, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), convert.clone(), counts.clone());
     let starting = threads.starting.clone();
-    let started = tokio::task::spawn_blocking(move || {
+    let started = ferrobase_log::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
         let after_open = match hook {
             Ok(()) => None,
@@ -2041,8 +2042,8 @@ impl DevSession {
     /// Serves the router of `lists` on `tcp` (a second listener of a test, spec 13 of 5e). A test hook.
     #[cfg(feature = "test-support")]
     pub fn serve_on(&self, tcp: tokio::net::TcpListener, lists: Lists) -> tokio::task::JoinHandle<()> {
-        let router = self.router_for(lists);
-        tokio::spawn(async move {
+        let router = ferrobase_tls::linger::lingering(self.router_for(lists));
+        ferrobase_log::spawn(async move {
             let _ = axum::serve(tcp, router.into_make_service_with_connect_info::<SocketAddr>()).await;
         })
     }
@@ -2063,9 +2064,9 @@ impl DevSession {
         lists: Lists,
     ) -> tokio::task::JoinHandle<()> {
         let listener = super::tls::TlsListener::with_config(tcp, config, lists.clone());
-        let router = self.router_for_tls(lists);
+        let router = ferrobase_tls::linger::lingering(self.router_for_tls(lists));
         let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
-        tokio::spawn(async move {
+        ferrobase_log::spawn(async move {
             let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
         })
     }
@@ -2673,7 +2674,7 @@ impl DevSession {
             Client(ClientEvent),
             Lazy(LazyRequest),
         }
-        let mut checked = tokio::task::spawn_blocking(move || schema_pending(&inputs, &database));
+        let mut checked = ferrobase_log::spawn_blocking(move || schema_pending(&inputs, &database));
         #[cfg(feature = "test-support")]
         self.hooks.checks.send_modify(|checks| *checks += 1);
         let limit = self.limit();
@@ -2755,7 +2756,7 @@ impl DevSession {
             // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
             // the end of the loop waits for it, with the lock held (ruling 2 after Task 29).
             let stopping = OnItsThread {
-                handle: Some(tokio::spawn(self.stop_backend(running, Stop::Restart))),
+                handle: Some(ferrobase_log::spawn(self.stop_backend(running, Stop::Restart))),
                 threads: self.threads.clone(),
                 lock: self.lock.clone(),
                 kind: BackendThread::Stop,

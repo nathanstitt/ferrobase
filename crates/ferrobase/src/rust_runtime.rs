@@ -19,7 +19,8 @@ use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
 use ferrobase_js::push::AppPush;
 use ferrobase_js::{PackageConfig, PackageSecrets};
-use ferrobase_listen::{ConnThrottle, MailTls, TlsMode};
+use ferrobase_listen::{Accept, Accepted, ChannelAccept, ConnThrottle, MailTls, TlsMode};
+use ferrobase_packages::Supervisor;
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{ChannelPublisher, PackageChannels, RustChannel, check_channels};
 use ferrobase_packages::package_convert::PackageConvert;
@@ -431,7 +432,36 @@ pub struct RustRunning {
     /// The typed handles of the started packages (plan mail-1b, ruling 14), shared by each context of this start. The
     /// entry of a package goes out before its services stop.
     peers: HandleTable,
+    /// The listeners of an org of a shard, by full name (plan 9-1, ruling 19); empty for `serve`.
+    pub doors: ListenerDoors,
 }
+
+/// The listeners of the started packages of an org of a shard, by full name (`<package>.<name>`, plan 9-1, ruling 19):
+/// the sender of the channel source of each one and its declared kind. The shard sends each connection of its listener
+/// socket through it. When the listener stops, its source drops, and a send fails.
+#[derive(Clone, Default)]
+pub struct ListenerDoors(Arc<BTreeMap<String, ListenerDoor>>);
+
+/// One listener of an org of a shard: the sender of its channel source and the TLS kind that its package declares.
+#[derive(Clone)]
+pub struct ListenerDoor {
+    /// The sender of the channel source.
+    pub sender: tokio::sync::mpsc::Sender<Accepted>,
+    /// The declared kind: the shard gives an `Implicit` listener only a connection whose TLS the front ended, and a
+    /// `None` or `StartTls` listener only a plain one (plan 9-1, the Task 8 ruling I1).
+    pub tls: ListenerTls,
+}
+
+impl ListenerDoors {
+    /// The listener `full` (`<package>.<name>`), when a started package serves it.
+    #[must_use]
+    pub fn get(&self, full: &str) -> Option<&ListenerDoor> {
+        self.0.get(full)
+    }
+}
+
+/// The connections that wait for the accept of one listener of an org of a shard.
+const DOOR_CAPACITY: usize = 64;
 
 impl RustRunning {
     /// The value of a start that failed, only to stop the packages that started before the failure.
@@ -441,7 +471,15 @@ impl RustRunning {
         channels: RustChannels,
         peers: HandleTable,
     ) -> RustRunning {
-        RustRunning { states: Vec::new(), routes: RustRoutes::default(), handles: Mutex::new(handles), functions, channels, peers }
+        RustRunning {
+            states: Vec::new(),
+            routes: RustRoutes::default(),
+            handles: Mutex::new(handles),
+            functions,
+            channels,
+            peers,
+            doors: ListenerDoors::default(),
+        }
     }
 
     /// Stops the services of the package `name` (plan 4c, ruling 7: a live uninstall stops them before the backup) and
@@ -572,6 +610,10 @@ pub struct RustStart<'a> {
     /// The one convert service of the process or of the dev session: each package gets this handle, never a new service
     /// (`PackageContext::convert`).
     pub convert: Arc<Convert>,
+    /// The supervisor of an org of a shard (plan 9-1, rulings 19, 20 and 22); `None` for `serve` and `dev`. With a
+    /// supervisor, each context sends its events to it, and each listener that an active package declares is a bound
+    /// listener with a channel source and no socket ([`RustRunning::doors`]); `listeners` is then empty.
+    pub supervised: Option<Arc<dyn Supervisor>>,
 }
 
 /// Server code with the generation of the writer that it belongs to: its `pinned` gives both (plan dav-1b, ruling
@@ -690,9 +732,41 @@ fn split_listeners(
             (_, Some(tls)) => Some(tls.clone()),
             (_, None) => bail!("listener_needs_tls: the listener {}.{name} is bound in a TLS form, and tls.mode is off", decl.name),
         };
-        bound.insert(name, BoundListener { sockets: owned, mode, tls, throttle: Arc::clone(parts.throttle) });
+        bound.insert(name, BoundListener { sockets: owned, accepts: Vec::new(), mode, tls, throttle: Arc::clone(parts.throttle) });
     }
     Ok((plain, bound))
+}
+
+/// The listeners of the package of `decl` in an org of a shard (plan 9-1, rulings 19 and 20): each declared listener is a
+/// bound listener in the mode `Plain` with one channel source and no socket (TLS, when there is TLS, ends at the
+/// supervisor in front of it), and the senders of the sources by full name, with the declared kind of each. The local
+/// address of a source is the declared port on the unspecified address: the shard has no address of its own for it.
+fn fronted_listeners(decl: &PackageDecl, throttle: &Arc<dyn ConnThrottle>) -> (BTreeMap<String, BoundListener>, Vec<Door>) {
+    let (mut bound, mut doors) = (BTreeMap::new(), Vec::new());
+    for listener in decl.listeners {
+        let local = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, listener.port));
+        let (sender, source) = ChannelAccept::channel(local, DOOR_CAPACITY);
+        let accepts: Vec<Box<dyn Accept>> = vec![Box::new(source)];
+        bound.insert(
+            listener.name.to_string(),
+            BoundListener { sockets: Vec::new(), accepts, mode: TlsMode::Plain, tls: None, throttle: Arc::clone(throttle) },
+        );
+        doors.push(Door {
+            short: listener.name.to_string(),
+            full: format!("{}.{}", decl.name, listener.name),
+            door: ListenerDoor { sender, tls: listener.tls },
+        });
+    }
+    (bound, doors)
+}
+
+/// The channel source of one listener of an org of a shard, before its package starts.
+struct Door {
+    /// The short name of the listener.
+    short: String,
+    /// The full name, `<package>.<name>`.
+    full: String,
+    door: ListenerDoor,
 }
 
 /// The `MailTls` of the listeners of the package of `decl` (rulings 11 and 12), `None` when TLS is off.
@@ -756,7 +830,9 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         channels,
         publisher,
         convert,
+        supervised,
     } = start;
+    let mut doors = BTreeMap::new();
     let access = Arc::new(app.access()?);
     // The names of the functions and the channels are checked before any package starts (rulings 17 and 20 of plan 2d-2),
     // for each installed package, active or not: a wrong name or option stops the start with nothing to stop.
@@ -823,6 +899,11 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     return Err(error);
                 }
             };
+            // An org of a shard binds no socket: `listeners` is empty, and each declared listener gets a channel source.
+            let (bound, package_doors) = match &supervised {
+                Some(_) => fronted_listeners(decl, &throttle),
+                None => (bound, Vec::new()),
+            };
             let own_channels = declared_channels.remove(&package.name).unwrap_or_default();
             // The seal handle writes in the same scope as the package's database handle.
             let seal = PackageSeal::new(package.name.clone(), auth.clone(), database.clone(), scope.clone());
@@ -859,10 +940,30 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 Some(push) => context.with_push(PackagePush::new(Arc::clone(push))),
                 None => context,
             };
+            let context = match &supervised {
+                Some(supervisor) => context.with_supervisor(Arc::clone(supervisor)),
+                None => context,
+            };
             let cx = Arc::new(context);
             let router = rust.router(&cx);
             match rust.start(cx.clone()).await {
                 Ok(handle) => {
+                    // In an org of a shard, a declared listener that the package did not take as a bound listener is one
+                    // that the shard cannot serve (it took the plain socket of `take_listener`, which a shard never gives):
+                    // the open is refused (plan 9-1, ruling 20).
+                    let untaken: Vec<&str> =
+                        package_doors.iter().filter(|door| cx.take_bound(&door.short).is_some()).map(|door| door.full.as_str()).collect();
+                    if !untaken.is_empty() {
+                        let message = format!(
+                            "the package {} does not serve its listener {} as a bound listener, and an org of a shard has no socket of its own",
+                            package.name,
+                            untaken.join(", ")
+                        );
+                        handles.push((package.name.clone(), handle));
+                        RustRunning::stopping(handles, functions, channels, peers).stop().await;
+                        return Err(crate::StartRefusal::new("listener_in_shard", message).into());
+                    }
+                    doors.extend(package_doors.into_iter().map(|door| (door.full, door.door)));
                     by_name.insert(package.name.to_string(), RustRoute::Active(router));
                     handles.push((package.name.clone(), handle));
                     peers.insert(package.name.as_str(), rust.handles(&cx));
@@ -883,7 +984,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     }
     let routes =
         RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: peers.clone() };
-    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels, peers })
+    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels, peers, doors: ListenerDoors(Arc::new(doors)) })
 }
 
 /// The state of each Rust row of `rows`, computed with no server (ruling 23): the process env, the `.env` file and the
@@ -1132,6 +1233,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            supervised: None,
         })
         .await;
         let text = format!("{:#}", result.err().expect("the start fails"));
@@ -1198,6 +1300,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            supervised: None,
         })
         .await;
         let text = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
@@ -1248,6 +1351,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            supervised: None,
         })
         .await;
         (result, ends)
@@ -1354,6 +1458,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            supervised: None,
         })
         .await
         .expect("the package starts");
@@ -1478,6 +1583,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            supervised: None,
         })
         .await;
         let started = starts.lock().unwrap().clone();
@@ -1616,7 +1722,7 @@ mod tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
+        ferrobase_log::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
 
         let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
         let head = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1000000\r\n\r\n");
@@ -1678,7 +1784,7 @@ mod tests {
             ..PoolSettings::default()
         };
         let bundle = Bundle::single(PackageName::parse("crm").unwrap(), "", None, "b1");
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             Pool::start_with_timer(bundle, Arc::new(Schema::default()), settings, Arc::new(ferrobase_data::FrozenTimer::new()))
         })
         .await

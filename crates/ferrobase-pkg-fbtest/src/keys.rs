@@ -169,7 +169,7 @@ async fn store(State(cx): State<Arc<PackageContext>>, Json(body): Json<StoreBody
         Err(refusal) => return refusal.response(),
     };
     let id = body.id;
-    let written = tokio::task::spawn_blocking(move || {
+    let written = ferrobase_spawn::spawn_blocking(move || {
         seal.write(move |tx, keys| {
             let plain = match input {
                 Input::Plain(value) => value,

@@ -447,6 +447,9 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 17: a companion hoisted above the app is source by its link form and by its normalized path (4e final pass).
     (17, "5552211bf667d10fc4c686cde780f57e6884de2f1928bd04928aa19126b31b0a"),
     (18, "2f38269e42bef726bdeb8317c4aef5a2efac86139ad30d18a8e2f74ecd1c9a8e"),
+    // 19: the threads and the blocking tasks of the step start through the span helpers of `ferrobase_log` (plan 9-1,
+    // Task 4b).
+    (19, "bd4bbbb00877b4fcdbb5e104b77743a91246c4431c062a51b0a0c16bc3aa193f"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

@@ -30,6 +30,7 @@ use axum::routing::get;
 use ferrobase_data::WriteError;
 use ferrobase_js::seed::SeedUserArgs;
 use ferrobase_js::{Cardinality, EntryOutcome, RegistryDecl, RegistryForm, ValueFault};
+use ferrobase_packages::SupervisorEvent;
 use ferrobase_packages::itip::ItipReceiver;
 use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::package_rpc::RustFunction;
@@ -187,6 +188,76 @@ pub const FAIL_PROBE_DECL: PackageDecl = PackageDecl {
     ..PUT_PROBE_DECL
 };
 
+/// The declaration of `fbrawprobe`: an active package with one plain listener that it takes only as a socket of this
+/// process (`take_listener`), never as a bound listener, to test that an org of a shard refuses it (plan 9-1, ruling 20).
+pub const RAW_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbrawprobe",
+    description: "This package takes its listener as a socket only, to test the refusal of an org of a shard",
+    peer_versions: &[],
+    listeners: &[ListenerDecl { name: "raw", port: 7072, tls: ListenerTls::None }],
+    has_seed: false,
+    ..PUT_PROBE_DECL
+};
+
+/// The test package that takes its listener `raw` only as a socket of this process: in an org of a shard it gets none,
+/// and serves nothing.
+pub struct RawProbe;
+
+impl RustPackage for RawProbe {
+    fn decl(&self) -> &'static PackageDecl {
+        &RAW_PROBE_DECL
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
+        Router::new()
+    }
+
+    fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async move {
+            // The socket closes when it drops: the probe serves no connection, it only takes the socket.
+            drop(cx.take_listener("raw"));
+            Ok(PackageHandle::none())
+        })
+    }
+}
+
+/// The declaration of `fbfrontprobe`: an active package with one `Implicit` listener `imaps` that serves the line protocol
+/// of `secure.rs`, to test a connection whose TLS the front of a shard ended (plan 9-1, the Task 8 ruling I1).
+pub const FRONT_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbfrontprobe",
+    description: "This package has an implicit TLS listener, to test the TLS that the front of a shard ends",
+    peer_versions: &[],
+    listeners: &[ListenerDecl { name: "imaps", port: 7073, tls: ListenerTls::Implicit }],
+    has_seed: false,
+    ..PUT_PROBE_DECL
+};
+
+/// The test package with the `Implicit` listener `imaps`, taken as a bound listener.
+pub struct FrontProbe;
+
+impl RustPackage for FrontProbe {
+    fn decl(&self) -> &'static PackageDecl {
+        &FRONT_PROBE_DECL
+    }
+
+    fn router(&self, _cx: &Arc<PackageContext>) -> Router {
+        Router::new()
+    }
+
+    fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        Box::pin(async move {
+            let Some(bound) = cx.take_bound("imaps") else { return Ok(PackageHandle::none()) };
+            let listener =
+                secure::serve(bound).map_err(|error| PackageError { code: "fbfrontprobe_listener", message: error.to_string() })?;
+            Ok(PackageHandle::new(move || {
+                Box::pin(async move {
+                    listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
+                })
+            }))
+        })
+    }
+}
+
 /// The declaration of `fbclient`: a package with client parts in the companion npm package `@ferrobase/fbclient-client`
 /// (plan 4e, ruling 40). Its secret `token` is required and has no value in the tests, so the package is inactive: its
 /// client parts still mount (ruling 60). It has no seed.
@@ -288,6 +359,7 @@ impl RustPackage for Fbtest {
         Router::new()
             .route("/api/fbtest/state", get(state))
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
+            .route("/api/fbtest/claim", axum::routing::post(claim))
             .route("/api/fbtest/echo", get(echo))
             .route("/api/fbtest/labels", get(labels))
             .route("/api/fbtest/convert-text", axum::routing::post(convert_text))
@@ -325,23 +397,32 @@ impl RustPackage for Fbtest {
 
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         Box::pin(async move {
+            let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
+            let listen_fault = |error: ferrobase_listen::ListenError| PackageError { code: "fbtest_listener", message: error.to_string() };
             let mut task = match cx.take_listener("greet") {
                 Some(socket) => {
                     let fault = |error: std::io::Error| PackageError { code: "fbtest_listener", message: error.to_string() };
                     socket.set_nonblocking(true).map_err(fault)?;
                     let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
-                    let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
-                    Some(AbortOnDrop(tokio::spawn(greet(listener, greeting).instrument(cx.span()))))
+                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting.clone()).instrument(cx.span()))))
+                }
+                None => None,
+            };
+            // In an org of a shard, `greet` is a bound listener with the source of the shard (plan 9-1, ruling 20).
+            let greet_bound = match cx.take_bound("greet") {
+                Some(bound) => {
+                    let (_never, stop) = tokio::sync::watch::channel(false);
+                    let greet = Arc::new(Greet { line: format!("{greeting}\r\n") });
+                    Some(bound.serve(ferrobase_listen::ListenLimits::mail(), greet, stop).map_err(listen_fault)?)
                 }
                 None => None,
             };
             let secure = match cx.take_bound("secure") {
-                Some(bound) => {
-                    Some(secure::serve(bound).map_err(|error| PackageError { code: "fbtest_listener", message: error.to_string() })?)
-                }
+                Some(bound) => Some(secure::serve(bound).map_err(listen_fault)?),
                 None => None,
             };
-            if task.is_none() && secure.is_none() {
+            let listeners: Vec<ferrobase_listen::Listener> = greet_bound.into_iter().chain(secure).collect();
+            if task.is_none() && listeners.is_empty() {
                 return Ok(PackageHandle::none());
             }
             Ok(PackageHandle::new(move || {
@@ -351,7 +432,7 @@ impl RustPackage for Fbtest {
                         // The task ends by the abort; its result is a cancellation.
                         let _ = (&mut task.0).await;
                     }
-                    if let Some(listener) = secure {
+                    for listener in listeners {
                         listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
                     }
                 })
@@ -406,7 +487,7 @@ fn keyed(cx: &SeedContext, key: &str) -> Result<String, PackageError> {
 
 /// Runs the blocking work of a seed on the blocking pool (`PackageDb` and `SeedContext::put` block their thread).
 async fn blocking(work: impl FnOnce() -> Result<(), PackageError> + Send + 'static) -> Result<(), PackageError> {
-    tokio::task::spawn_blocking(work).await.map_err(|error| PackageError { code: "fbtest_seed_join", message: error.to_string() })?
+    ferrobase_spawn::spawn_blocking(work).await.map_err(|error| PackageError { code: "fbtest_seed_join", message: error.to_string() })?
 }
 
 /// The seed of `fbtest`: one item through `put` (owned check, write and mark in one transaction) and one token in its private
@@ -516,7 +597,7 @@ impl RustPackage for StartProbe {
             // `system()` skips the rules of `fbtest/items` (no user may create a row of it). It is safe here: this test
             // package writes one fixed row of its peer at its start, and no request reaches the write.
             let data = cx.system().ok_or_else(|| fault("the binary gave no data parts".to_string()))?;
-            let written = tokio::task::spawn_blocking(move || {
+            let written = ferrobase_spawn::spawn_blocking(move || {
                 let title = ferrobase_data::Row::from([("title".to_string(), ferrobase_data::Value::Text("start".to_string()))]);
                 match data.get("fbtest/items", START_ROW)? {
                     Some(_) => data.update("fbtest/items", START_ROW, title, None),
@@ -567,7 +648,7 @@ async fn seed_serial_probe(cx: SeedContext) -> Result<(), PackageError> {
 /// The seed of `fbstopprobe`: puts the rows `stop-<n>` on a blocking thread that it does not wait for, until a put fails; then
 /// logs `fbstopprobe_stopped` with the count of the puts and the code of the failure. The seed itself never returns.
 async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
-    drop(tokio::task::spawn_blocking(move || {
+    drop(ferrobase_spawn::spawn_blocking(move || {
         let mut puts: u64 = 0;
         loop {
             let id = format!("stop-{puts:06}");
@@ -629,6 +710,40 @@ async fn greet(listener: tokio::net::TcpListener, greeting: String) {
     }
 }
 
+/// The protocol of the bound listener `greet` (an org of a shard): it writes the greeting to each connection and closes
+/// it, as [`greet`] does on a socket of this process.
+struct Greet {
+    line: String,
+}
+
+impl ferrobase_listen::Handler for Greet {
+    fn serve(&self, mut conn: ferrobase_listen::Conn) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let line = self.line.clone();
+        Box::pin(async move {
+            if let Err(error) = conn.write_all(line.as_bytes()).await {
+                tracing::debug!(%error, "a greeting was not written");
+                return;
+            }
+            if let Err(error) = conn.shutdown().await {
+                tracing::debug!(%error, "a connection was not closed clean");
+            }
+        })
+    }
+}
+
+/// `POST /api/fbtest/claim` with `{kind, value}`: sends a `Claim` of the name to the supervisor of the server (plan 9-1,
+/// ruling 22), as a package does when it verifies a domain. A server with no supervisor drops it.
+async fn claim(State(cx): State<Arc<PackageContext>>, body: String) -> Response {
+    let Ok(body) = serde_json::from_str::<Value>(&body) else {
+        return failure(StatusCode::BAD_REQUEST, "fbtest_claim", "the body is not JSON");
+    };
+    let (Some(kind), Some(value)) = (body["kind"].as_str(), body["value"].as_str()) else {
+        return failure(StatusCode::BAD_REQUEST, "fbtest_claim", "the body has no kind and value texts");
+    };
+    cx.supervisor().send(SupervisorEvent::Claim { kind: kind.to_string(), value: value.to_string() });
+    Json(json!({ "sent": true })).into_response()
+}
+
 fn failure(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({ "error": { "code": code, "message": message } }))).into_response()
 }
@@ -641,7 +756,7 @@ fn storage_failure(message: &str) -> Response {
 async fn state(State(cx): State<Arc<PackageContext>>) -> Response {
     let db = cx.db().clone();
     // The database calls block their thread (`PackageDb`), so they run on the blocking pool.
-    let count = tokio::task::spawn_blocking(move || {
+    let count = ferrobase_spawn::spawn_blocking(move || {
         db.read(|conn| conn.query_row("SELECT count(*) FROM _fbtest_tokens", [], |row| row.get::<_, i64>(0)))
     })
     .await;
@@ -657,7 +772,7 @@ async fn add_token(State(cx): State<Arc<PackageContext>>, body: String) -> Respo
         return failure(StatusCode::BAD_REQUEST, "fbtest_token_invalid", "a token is a text of 1 to 64 bytes");
     }
     let db = cx.db().clone();
-    let written = tokio::task::spawn_blocking(move || {
+    let written = ferrobase_spawn::spawn_blocking(move || {
         db.write(move |tx| match tx.execute("INSERT INTO _fbtest_tokens (id, value) VALUES (?1, ?1)", [&body]) {
             Ok(_) => Ok(true),
             // A refused row leaves the transaction sound: the statement is the unit that failed.

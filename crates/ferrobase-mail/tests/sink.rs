@@ -143,11 +143,11 @@ async fn k4_hold_and_count() {
     let sink = SmtpSink::start(SinkOptions::default()).await.expect("sink");
     sink.hold();
     let client = plain_client(sink.port());
-    let first = tokio::spawn({
+    let first = ferrobase_spawn::spawn({
         let client = client.clone();
         async move { send(&client).await }
     });
-    let second = tokio::spawn(async move { send(&client).await });
+    let second = ferrobase_spawn::spawn(async move { send(&client).await });
 
     guarded("two open sessions", sink.sessions_reach(2)).await;
     assert_eq!(sink.max_sessions(), 2);

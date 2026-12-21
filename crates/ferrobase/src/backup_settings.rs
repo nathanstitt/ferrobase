@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
-use ferrobase_config::{EnvSource, EnvValues, KeySpec, Layers, Place, Registry, Source};
+use ferrobase_config::{EnvSource, EnvValues, KeySpec, Layers, Level, Place, Registry, Source};
 use ferrobase_js::CronSpec;
 use ferrobase_s3::{S3Error, S3Secret};
 use zeroize::Zeroizing;
@@ -20,8 +20,15 @@ pub use ferrobase_backup::BACKUP_KEY_ENV;
 /// The env name of the S3 secret of the backups, for the commands with no database (ruling 17).
 pub const S3_SECRET_KEY: &str = "backup.s3.secretAccessKey";
 
+/// A key of the backups: of the org, as each org has its own backups.
 const fn backup_key_spec(key: &'static str, place: Place) -> KeySpec {
-    KeySpec { key, place, repeat: false }
+    KeySpec { key, place, repeat: false, level: Level::Org }
+}
+
+/// A path key of the backups: of the shard (plan 9-1), as a path of an org file could name the directory of another
+/// org. Only the supervisor gives it.
+const fn backup_path_key(key: &'static str) -> KeySpec {
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
 }
 
 /// The store of the sets.
@@ -64,7 +71,7 @@ impl BackupSettings {
     pub const KEYS: &'static [KeySpec] = &[
         backup_key_spec("backup.schedule", Place::Deployment),
         backup_key_spec("backup.target", Place::Deployment),
-        backup_key_spec("backup.dir", Place::Deployment),
+        backup_path_key("backup.dir"),
         backup_key_spec("backup.keep", Place::Deployment),
         backup_key_spec("backup.s3.endpoint", Place::Deployment),
         backup_key_spec("backup.s3.region", Place::Deployment),
@@ -238,6 +245,7 @@ pub fn backup_key(env: &EnvValues) -> anyhow::Result<Option<ferrobase_backup::Ba
     let Some((text, from)) = env.get(BACKUP_KEY_ENV) else { return Ok(None) };
     let place = match from {
         EnvSource::Process => "the process environment",
+        EnvSource::Supervisor => "the env file of the supervisor",
         EnvSource::File => "the .env file",
     };
     // The error of the parser holds no part of the text.

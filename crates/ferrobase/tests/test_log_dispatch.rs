@@ -3,20 +3,14 @@
 //! while other tests run.
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. Each step waits on an event.
-use std::{
-    future::Future,
-    path::Path,
-    sync::mpsc,
-    task::Poll,
-    thread::{self, JoinHandle},
-};
+use std::{future::Future, path::Path, sync::mpsc, task::Poll, thread::JoinHandle};
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
 /// A thread that holds a scoped subscriber of the text format (`DEBUG` and up) until `release` gets a message, as a
 /// test of `log_format` does while other tests run.
 fn scoped_subscriber(ready: mpsc::Sender<()>, release: mpsc::Receiver<()>) -> JoinHandle<()> {
-    thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let subscriber = tracing_subscriber::fmt().with_writer(std::io::sink).with_max_level(tracing::Level::DEBUG).finish();
         ferrobase::test_log::scoped(subscriber, || {
             ready.send(()).expect("the test waits");
@@ -53,7 +47,7 @@ async fn a_capture_that_starts_during_a_rolldown_build_does_not_break_its_spans(
     let first = std::future::poll_fn(|cx| Poll::Ready(build.as_mut().poll(cx))).await;
     assert!(first.is_pending(), "the build waits on its module tasks after its first poll");
     // Another test's capture starts now, on its own thread.
-    thread::spawn(|| drop(ferrobase::test_log::Capture::start())).join().expect("the capture starts");
+    ferrobase_log::spawn_thread(|| drop(ferrobase::test_log::Capture::start())).join().expect("the capture starts");
     let bundle = build.await.expect("the schema of the example bundles");
     assert!(!bundle.is_empty(), "the bundle has code");
 

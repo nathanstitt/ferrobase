@@ -373,8 +373,9 @@ fn setup_token_on_stderr() {
         .spawn()
         .expect("serve");
     let stderr = child.stderr.take().expect("stderr");
-    let lines =
-        std::thread::spawn(move || std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok).collect::<Vec<_>>());
+    let lines = ferrobase_log::spawn_thread(move || {
+        std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok).collect::<Vec<_>>()
+    });
     let mut ready = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().expect("stdout")), &mut ready).expect("a line");
     assert!(ready.contains("\"ready\""), "{ready}");
@@ -409,7 +410,7 @@ fn setup_token_on_stderr() {
     };
     assert_ne!(new, token, "a new token at each start");
     // The rest of stderr is read on its own thread, so that the server never waits for a full pipe.
-    std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+    ferrobase_log::spawn_thread(move || std::io::copy(&mut stderr, &mut std::io::sink()));
     let mut ready = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(again.stdout.take().expect("stdout")), &mut ready).expect("a line");
     let url = serde_json::from_str::<Value>(&ready).expect("the ready line")["url"].as_str().expect("url").to_string();
@@ -672,7 +673,7 @@ async fn control_disable_closes_sockets_and_audits() {
     };
     let mut alice_socket = subscribed(alice_token.clone()).await;
     let mut bob_socket = subscribed(bob_token).await;
-    let disabled = tokio::task::spawn_blocking({
+    let disabled = ferrobase_log::spawn_blocking({
         let data = data.path().to_path_buf();
         move || auth(&data, &["disable", "--user", "alice@example.test", "--json"], "")
     })

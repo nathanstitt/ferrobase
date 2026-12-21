@@ -217,7 +217,7 @@ impl ApnsServer {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
         });
-        let task = tokio::spawn(apns_accept(listener, acceptor, Arc::clone(&shared)));
+        let task = ferrobase_spawn::spawn(apns_accept(listener, acceptor, Arc::clone(&shared)));
         Ok(ApnsServer { shared, url, task })
     }
 
@@ -297,7 +297,7 @@ async fn apns_accept(listener: TcpListener, acceptor: tokio_rustls::TlsAcceptor,
         while connections.try_join_next().is_some() {}
         let acceptor = acceptor.clone();
         let shared = Arc::clone(&shared);
-        connections.spawn(async move {
+        ferrobase_spawn::spawn_in(&mut connections, async move {
             // A client with no `h2` in its ALPN fails here.
             let Ok(tls) = acceptor.accept(stream).await else { return };
             let service = service_fn(move |request| apns_handle(Arc::clone(&shared), request));
@@ -475,7 +475,7 @@ impl FcmServer {
             .route("/token", post(fcm_token))
             .route("/v1/projects/{project}/messages:send", post(fcm_send))
             .with_state(Arc::clone(&shared));
-        let task = tokio::spawn(async move {
+        let task = ferrobase_spawn::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(FcmServer { shared, port, task })

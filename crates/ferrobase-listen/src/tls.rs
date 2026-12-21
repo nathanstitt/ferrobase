@@ -2,17 +2,19 @@
 //! bytes that a client sent before a STARTTLS handshake.
 use std::io;
 use std::net::SocketAddr;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use ferrobase_tls::mail::MailTls;
-use tokio::net::TcpStream;
+use tokio::io::ReadBuf;
 #[cfg(feature = "test-support")]
 use tokio::sync::watch;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::server::TlsStream;
 
+use crate::accept::Stream;
 use crate::counts::Counters;
 
 /// The most bytes that `start_tls` reads from the socket to drop them. A client that sends more before the handshake
@@ -93,10 +95,10 @@ impl Handshakes {
     pub(crate) async fn handshake(
         &self,
         tls: &MailTls,
-        stream: TcpStream,
+        stream: Box<dyn Stream>,
         peer: SocketAddr,
         counters: &Counters,
-    ) -> Option<TlsStream<TcpStream>> {
+    ) -> Option<TlsStream<Box<dyn Stream>>> {
         #[cfg(feature = "test-support")]
         self.probes.started.send_modify(|count| *count += 1);
         // The socket stays open until the count is done, so a client that sees the close also sees the count: after a
@@ -126,18 +128,21 @@ fn failure(error: &io::Error) -> &'static str {
     }
 }
 
-/// Drops the bytes that the socket has ready, at most `MAX_DROP`, with no wait (fact B3), and gives their count.
-pub(crate) fn drop_ready(stream: &TcpStream) -> Result<usize, io::Error> {
+/// Drops the bytes that the stream has ready, at most `MAX_DROP`, with no wait (fact B3), and gives their count. Each read
+/// is one poll: a stream with no byte ready gives `Pending`, and the drop ends there.
+pub(crate) async fn drop_ready(stream: &mut dyn Stream) -> Result<usize, io::Error> {
     let mut chunk = [0_u8; 4096];
     let mut dropped = 0;
     while dropped < MAX_DROP {
-        match stream.try_read(&mut chunk) {
+        let mut read = ReadBuf::new(&mut chunk);
+        let polled = std::future::poll_fn(|context| Poll::Ready(Pin::new(&mut *stream).poll_read(context, &mut read))).await;
+        match polled {
+            Poll::Pending => break,
             // The end of the stream: the handshake fails on it.
-            Ok(0) => break,
-            Ok(read) => dropped += read,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Poll::Ready(Ok(())) if read.filled().is_empty() => break,
+            Poll::Ready(Ok(())) => dropped += read.filled().len(),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Poll::Ready(Err(error)) => return Err(error),
         }
     }
     Ok(dropped)

@@ -142,13 +142,15 @@ impl std::fmt::Debug for TlsStarted {
 pub type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 /// Serves `router` on `listener`. Each request gets the peer address (`ConnectInfo`), which the plain HTTP rule and the
-/// throttles read.
+/// throttles read. A request body that a route did not read is read after the answer, as on a public listener
+/// ([`ferrobase_tls::linger`]).
 pub fn serving<L, F>(listener: TapIo<L, F>, router: Router) -> Serving
 where
     L: Listener<Addr = SocketAddr>,
     L::Io: Send + Unpin + 'static,
     F: FnMut(&mut L::Io) + Send + 'static,
 {
+    let router = ferrobase_tls::linger::lingering(router);
     Box::pin(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).into_future())
 }
 
@@ -165,7 +167,7 @@ where
     L: Listener<Addr = SocketAddr>,
     L::Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let limits = ferrobase_tls::public_serve::Limits { head, progress: PROGRESS_TIMEOUT };
+    let limits = ferrobase_tls::public_serve::Limits { head, progress: PROGRESS_TIMEOUT, linger: ferrobase_tls::linger::Linger::DEFAULT };
     Box::pin(ferrobase_tls::public_serve::serve_public(listener, router, limits))
 }
 
@@ -420,7 +422,7 @@ mod tests {
     async fn the_marker_passes_a_peer_that_is_not_loopback() {
         let pki = pki();
         let (listener, address, guard_of_tls) = tls_on_loopback(&pki, Duration::from_secs(3600)).await;
-        let secure = tokio::spawn(serving_public(outside(listener), tls_router(app()), HOUR));
+        let secure = ferrobase_log::spawn(serving_public(outside(listener), tls_router(app()), HOUR));
         let answer = guard(upgrade(client(&pki, address).get(format!("https://a.test:{}/ws", address.port()))).send()).await.unwrap();
         // The rule passed, so the hub took the upgrade.
         assert_eq!(answer.status(), 101);
@@ -432,7 +434,7 @@ mod tests {
 
         let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = plain.local_addr().unwrap().port();
-        let open = tokio::spawn(serving_public(outside(plain), app(), HOUR));
+        let open = ferrobase_log::spawn(serving_public(outside(plain), app(), HOUR));
         let refused = guard(upgrade(plain_client().get(format!("http://127.0.0.1:{port}/ws"))).send()).await.unwrap();
         assert_eq!(refused.status(), 403);
         let body: serde_json::Value = refused.json().await.unwrap();
@@ -447,7 +449,7 @@ mod tests {
         let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = plain.local_addr().unwrap().port();
         let router = http01_router(Challenges::default(), rule(), vec!["a.test".to_owned()], 8443);
-        let served = tokio::spawn(serving_public(outside(plain), router, HOUR));
+        let served = ferrobase_log::spawn(serving_public(outside(plain), router, HOUR));
         let client = plain_client();
         let base = format!("http://127.0.0.1:{port}");
         let refused = guard(client.get(format!("{base}/api/auth/config")).send()).await.unwrap();
@@ -469,7 +471,7 @@ mod tests {
         let cap = ConnCap::new(1, MAX_PER_PEER);
         let router = http01_router(Challenges::default(), rule(), vec!["a.test".to_owned()], 8443);
         let capped = CappedListener::new(ferrobase_sync::server::listener(plain), cap.clone());
-        let served = tokio::spawn(serving_public(capped, router, HOUR));
+        let served = ferrobase_log::spawn(serving_public(capped, router, HOUR));
 
         let mut first = TcpStream::connect(address).await.unwrap();
         let mut second = TcpStream::connect(address).await.unwrap();
@@ -513,7 +515,7 @@ mod tests {
         };
 
         let (listener, address, cut_guard) = tls_on_loopback(&pki, Duration::ZERO).await;
-        let cut = tokio::spawn(serving_public(outside(listener), tls_router(app()), Duration::ZERO));
+        let cut = ferrobase_log::spawn(serving_public(outside(listener), tls_router(app()), Duration::ZERO));
         let mut stream = connect(address).await;
         for byte in &request[..8] {
             // A write after the cut fails: that is the cut, not a fault of the test.
@@ -527,7 +529,7 @@ mod tests {
         cut_guard.end().await;
 
         let (listener, address, open_guard) = tls_on_loopback(&pki, Duration::from_secs(3600)).await;
-        let open = tokio::spawn(serving_public(outside(listener), tls_router(app()), HOUR));
+        let open = ferrobase_log::spawn(serving_public(outside(listener), tls_router(app()), HOUR));
         let mut stream = connect(address).await;
         stream.write_all(request).await.unwrap();
         let answer = String::from_utf8_lossy(&read_all(stream).await).into_owned();

@@ -159,6 +159,14 @@ pub enum JobEnd {
         /// The error of the run; at most [`MAX_JOB_ERROR`] bytes are stored.
         error: String,
     },
+    /// Back to `waiting` at `run_at_ms`, and the run is not counted as an attempt: the run met the read-only mode of the
+    /// app (plan 9-1, ruling 14), which is no fault of the job.
+    Again {
+        /// The time of the next run, in ms.
+        run_at_ms: i64,
+        /// Why the run did not count; at most [`MAX_JOB_ERROR`] bytes are stored.
+        error: String,
+    },
 }
 
 /// A command of the job runner on the writer (`WriterCommand::Jobs`).
@@ -241,6 +249,19 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                     "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
                     params![id, capped(&error), now_ms],
                 ),
+                // The claim counted the run (`attempts + 1`); this end takes it back.
+                JobEnd::Again { run_at_ms, error } => match waiting_twin(&tx, &id).map_err(write_storage)? {
+                    Some(twin) => {
+                        let changed = replace(&tx, &id, (&error, &twin), now_ms);
+                        replaced_by = Some(twin);
+                        changed
+                    }
+                    None => tx.execute(
+                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4, attempts = max(attempts - 1, 0) \
+                         WHERE id = ?1",
+                        params![id, run_at_ms, capped(&error), now_ms],
+                    ),
+                },
             }
             .map_err(write_storage)?;
             JobAnswer::Ended(replaced_by)

@@ -273,7 +273,7 @@ async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<
         }
         _ => {
             let (service, id) = (auth.auth().clone(), id.to_string());
-            tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &Actor::System, &id))
+            ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &Actor::System, &id))
                 .await
                 .expect("the delete ends")
                 .err()
@@ -286,7 +286,7 @@ async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<
 /// `None` when it passed, else the code and the message of the error.
 async fn raw(auth: &TestAuth, sql: &'static str, id: &str) -> Option<String> {
     let (database, id) = (auth.database().clone(), id.to_string());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         let origin = Origin { request_id: "raw".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         database.sql(origin, sql, &[SqlValue::Text(id)]).err().map(|error| format!("{} {}", error.code, error.message))
     })
@@ -383,11 +383,11 @@ async fn raced_patch(auth: &TestAuth, token: &str, id: &str, body: Value) -> Rep
     let request = {
         let (http, path) = (auth.http().with_bearer(token), format!("/api/auth/admin/users/{id}"));
         let body = serde_json::to_vec(&body).expect("json");
-        tokio::spawn(async move { http.send("PATCH", &path, Some("application/json"), body).await })
+        ferrobase_spawn::spawn(async move { http.send("PATCH", &path, Some("application/json"), body).await })
     };
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
     let (service, target) = (auth.auth().clone(), id.to_string());
-    tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &Actor::Cli { uid: 0 }, &target, true))
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_disabled(&service, &Actor::Cli { uid: 0 }, &target, true))
         .await
         .expect("the disable ends")
         .expect("the disable of the CLI");

@@ -13,6 +13,7 @@ test-support = []
 
 [dependencies]
 tokio.workspace = true
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 tracing.workspace = true
 thiserror.workspace = true
 # The cap of open connections (`ConnCap`) and the TLS of a mail listener (`MailTls`, `TlsInfo`).

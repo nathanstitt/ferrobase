@@ -301,7 +301,7 @@ async fn admin_list() {
     let member = auth.make_user("member").await;
     let member_token = auth.sign_in(&member).await.access_token;
     let (database, enrolled) = (auth.database().clone(), member.id.clone());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute("INSERT INTO _totp (user, secret, confirmed_at) VALUES (?1, x'00', 1)", [enrolled])?;
             Ok::<(), WriteError>(())
@@ -571,14 +571,14 @@ async fn race(auth: &TestAuth, actor: &Actor, target: &str, op: AdminOp, change:
     let (reached, release) = auth.auth().hold_admin_write();
     let acting = {
         let (service, actor, target) = (auth.auth().clone(), actor.clone(), target.to_string());
-        std::thread::spawn(move || op(&service, &actor, &target))
+        ferrobase_spawn::spawn_thread(move || op(&service, &actor, &target))
     };
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
     let Actor::User { id: actor_id, .. } = actor else { panic!("a user actor") };
     let (service, target, actor_id) = (auth.auth().clone(), target.to_string(), actor_id.to_string());
-    tokio::task::spawn_blocking(move || change(&service, &target, &actor_id)).await.expect("the change ends").expect("the change");
+    ferrobase_spawn::spawn_blocking(move || change(&service, &target, &actor_id)).await.expect("the change ends").expect("the change");
     release.send(()).expect("the op waits");
-    tokio::task::spawn_blocking(move || acting.join().expect("the op ends")).await.expect("the wait ends")
+    ferrobase_spawn::spawn_blocking(move || acting.join().expect("the op ends")).await.expect("the wait ends")
 }
 
 /// A signed-in admin and its actor, as the routes read it from the session row.
@@ -644,13 +644,13 @@ async fn admin_route_with_an_actor_demoted_mid_request() {
     let (reached, release) = auth.auth().hold_admin_write();
     let request = {
         let (http, id) = (auth.http().with_bearer(&signed.access_token), member.id.clone());
-        tokio::spawn(async move {
+        ferrobase_spawn::spawn(async move {
             http.send("PATCH", &format!("/api/auth/admin/users/{id}"), Some("application/json"), body(&json!({"name": "Renamed"}))).await
         })
     };
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("R43 reached its write");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("R43 reached its write");
     let (service, id) = (auth.auth().clone(), admin.id.clone());
-    tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_role(&service, &CLI, &id, "member"))
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_role(&service, &CLI, &id, "member"))
         .await
         .expect("the change ends")
         .expect("a demotion");

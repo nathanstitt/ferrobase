@@ -460,7 +460,7 @@ async fn roll_back(state: &Arc<DavState>, entry: &FileEntry, copy: &CopyRow) {
 /// Writes the roll-back walk `walk` of `copy` and deletes its record, in one transaction. `true` when it is written.
 async fn record_roll_back(state: &DavState, copy: &CopyRow, walk: &WalkRow) -> bool {
     let (db, id, walk, now) = (state.cx.db().clone(), copy.id.clone(), walk.clone(), state.clock.now_ms());
-    let written = tokio::task::spawn_blocking(move || {
+    let written = ferrobase_spawn::spawn_blocking(move || {
         db.write(move |tx| {
             tree::record(tx, &walk, now)?;
             tx.execute("DELETE FROM _dav_copies WHERE id = ?1", [&id]).map(drop).map_err(|error| storage(&error))
@@ -584,7 +584,7 @@ async fn unmark_page(data: &PackageData, entry: &FileEntry, copy: &str, mark: i6
     let (writer, all) = (data.clone(), ops.clone());
     match blocking(move || Ok(writer.batch(all))).await? {
         Ok(_) => return Ok(()),
-        Err(error @ (DataError::Busy | DataError::Storage(_))) => return Err(read_error(&error)),
+        Err(error @ (DataError::Busy | DataError::Storage(_) | DataError::ReadOnly)) => return Err(read_error(&error)),
         Err(_) => {}
     }
     for op in ops {
@@ -594,7 +594,7 @@ async fn unmark_page(data: &PackageData, entry: &FileEntry, copy: &str, mark: i6
                 (data.clone(), DataOp::Update { collection: collection.clone(), id: id.clone(), set: set.clone(), version });
             match blocking(move || Ok(writer.batch(vec![one]))).await? {
                 Ok(_) | Err(DataError::NotFound) => break,
-                Err(error @ (DataError::Busy | DataError::Storage(_))) => return Err(read_error(&error)),
+                Err(error @ (DataError::Busy | DataError::Storage(_) | DataError::ReadOnly)) => return Err(read_error(&error)),
                 Err(DataError::Stale) if attempt == 0 => {
                     let (reader, items, row_id) = (data.clone(), collection.clone(), id.clone());
                     let again = blocking(move || reader.get(&items, &row_id).map_err(|error| read_error(&error))).await?;
@@ -621,7 +621,7 @@ async fn unmark_page(data: &PackageData, entry: &FileEntry, copy: &str, mark: i6
 /// line.
 pub async fn resume(state: &Arc<DavState>) {
     let db = state.cx.db().clone();
-    let read = tokio::task::spawn_blocking(move || {
+    let read = ferrobase_spawn::spawn_blocking(move || {
         db.read(|conn| {
             let mut statement = conn.prepare("SELECT id, user, entry, root, mark, phase FROM _dav_copies ORDER BY id")?;
             let rows = statement.query_map([], |row| {

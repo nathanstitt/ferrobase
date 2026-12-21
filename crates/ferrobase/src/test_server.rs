@@ -292,7 +292,7 @@ async fn make_user(auth: &Arc<Auth>, role: String, superuser: bool) -> Result<Ne
     let actor = Actor::System;
     ops::user_create(auth, &actor, create).await.map_err(refuse)?;
     let session_auth = auth.clone();
-    let answer = tokio::task::spawn_blocking(move || ops::session_token(&session_auth, &actor, &id, false))
+    let answer = ferrobase_log::spawn_blocking(move || ops::session_token(&session_auth, &actor, &id, false))
         .await
         .map_err(|error| refuse(AuthError::storage(format!("the session task failed: {error}"))))?
         .map_err(refuse)?;
@@ -319,7 +319,7 @@ fn refusal_of(error: AuthError, route: &str, failed: &str) -> UserRefusal {
 async fn session_of(auth: &Arc<Auth>, email: String) -> Result<NewUser, UserRefusal> {
     let refuse = |error: AuthError| refusal_of(error, "/_test/session", "the session was not made");
     let auth = auth.clone();
-    let answer = tokio::task::spawn_blocking(move || {
+    let answer = ferrobase_log::spawn_blocking(move || {
         // `resolve_user` also takes an id; this route takes an email only (422 `invalid_email` for another text).
         let email = ferrobase_auth::names::email(&email)?;
         let id = auth.resolve_user(&email)?;

@@ -147,6 +147,10 @@ pub enum DataError {
     /// The database failed.
     #[error("storage: {0}")]
     Storage(String),
+    /// The app is in read-only mode (plan 9-1, ruling 14): the write did not run. The caller can send it again later; an
+    /// HTTP answer is 503 with `Retry-After: 2`.
+    #[error("the app is read-only now")]
+    ReadOnly,
 }
 
 impl DataError {
@@ -165,6 +169,7 @@ impl DataError {
             DataError::Busy => "server_busy",
             DataError::Address { .. } => "collection_not_addressable",
             DataError::Storage(_) => "storage",
+            DataError::ReadOnly => "read_only",
         }
     }
 }
@@ -183,6 +188,7 @@ fn write_error(error: WriteError) -> DataError {
         "stale" => DataError::Stale,
         "not_found" => DataError::NotFound,
         "server_busy" => DataError::Busy,
+        "read_only" => DataError::ReadOnly,
         _ => DataError::Storage(error.to_string()),
     }
 }

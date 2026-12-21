@@ -69,6 +69,9 @@ pub struct TlsInfo {
     pub version: &'static str,
     /// The cipher suite, for example `TLS13_AES_256_GCM_SHA384`.
     pub cipher_suite: &'static str,
+    /// True when a front ended the TLS before the connection came to this process (a shard, plan 9-1, ruling 19): the
+    /// server name is the one that the front gives, and the version and the cipher suite are `unknown`.
+    pub terminated_in_front: bool,
 }
 
 impl TlsInfo {
@@ -79,6 +82,13 @@ impl TlsInfo {
             server_name: connection.server_name().map(str::to_owned),
             version: connection.protocol_version().and_then(|version| version.as_str()).unwrap_or("unknown"),
             cipher_suite: connection.negotiated_cipher_suite().and_then(|suite| suite.suite().as_str()).unwrap_or("unknown"),
+            terminated_in_front: false,
         }
+    }
+
+    /// The facts of a connection whose TLS a front ended, with the server name that the front gives.
+    #[must_use]
+    pub fn in_front(server_name: Option<String>) -> TlsInfo {
+        TlsInfo { server_name, version: "unknown", cipher_suite: "unknown", terminated_in_front: true }
     }
 }

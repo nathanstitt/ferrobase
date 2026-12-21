@@ -15,7 +15,7 @@ pub use file::{CONFIG_FILE, ConfigFile, FileRule, FileValue, MAX_CONFIG_BYTES, r
 pub use layers::{ConfigWarning, Layers, Raw, Source};
 #[cfg(feature = "test-support")]
 pub use registry::test_keys;
-pub use registry::{ConfigError, KeyInfo, KeySpec, PackageKey, Place, Registry, shown_key};
+pub use registry::{ConfigError, KeyInfo, KeySpec, Level, PackageKey, Place, Registry, shown_key};
 
 // The later tasks of part 1e-1 use this crate; the lint of unused dependencies needs one use until then.
 use serde as _;

@@ -278,13 +278,13 @@ async fn the_mark_spans_the_delete() {
     assert_eq!(*waits.borrow(), 0);
 
     held.hold_next_delete();
-    let sweeper = tokio::spawn({
+    let sweeper = ferrobase_spawn::spawn({
         let files = files.clone();
         async move { files.sweep().await }
     });
     held.delete_reached().await;
 
-    let mut uploader = tokio::spawn({
+    let mut uploader = ferrobase_spawn::spawn({
         let files = files.clone();
         async move { upload(&files, b"same").await }
     });
@@ -324,7 +324,7 @@ async fn another_hash_does_not_wait_for_the_mark() {
     let waits = files.mark_waits();
 
     held.hold_next_delete();
-    let sweeper = tokio::spawn({
+    let sweeper = ferrobase_spawn::spawn({
         let files = files.clone();
         async move { files.sweep().await }
     });

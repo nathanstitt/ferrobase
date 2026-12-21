@@ -34,7 +34,7 @@ pub fn bundle() -> &'static str {
         std::os::unix::fs::symlink(example, dir.path().join("node_modules")).unwrap();
         // Its own runtime on its own thread: the first caller can be a task of `RUNTIME`.
         let app = dir.path().to_path_buf();
-        let built = std::thread::spawn(move || {
+        let built = ferrobase_log::spawn_thread(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async {
                 let package = app.join("packages/notes");

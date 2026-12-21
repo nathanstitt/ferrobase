@@ -18,6 +18,9 @@ pub mod manifest;
 #[allow(dead_code, reason = "only tests/seed_run.rs runs the seed command")]
 pub mod seed;
 
+#[allow(dead_code, reason = "only the tests of a shard reach its sockets")]
+pub mod shard;
+
 pub const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
 /// A running server; dropping it stops the process in order (SIGTERM), as an operator does, so that the next
@@ -70,7 +73,7 @@ pub fn wait_guarded(child: &mut Child) -> Result<ExitStatus, String> {
     let pid = child.id();
     let (sent, ended) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        ferrobase_log::spawn_scoped(scope, || {
             let _ = sent.send(child.wait());
         });
         match ended.recv_timeout(HANG_GUARD) {
@@ -262,7 +265,7 @@ pub fn exit_output(command: &mut Command) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     // The pipe of stderr is read on its own thread, so that a process that writes much to it never blocks.
-    let stderr = std::thread::spawn(move || {
+    let stderr = ferrobase_log::spawn_thread(move || {
         let mut bytes = Vec::new();
         stderr.read_to_end(&mut bytes).map(|_| bytes)
     });
@@ -297,7 +300,7 @@ pub fn exit_output(command: &mut Command) -> Output {
 pub fn guarded_output(command: &mut Command) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let read = |mut pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             let mut bytes = Vec::new();
             pipe.read_to_end(&mut bytes).map(|_| bytes)
         })
@@ -320,12 +323,18 @@ pub fn start_app_with(app: &Path, data: &Path, more: &[&str]) -> Server {
 
 /// Starts a `serve` command and waits for its ready line.
 pub fn start_command(command: &mut Command) -> Server {
+    start_command_ready(command).0
+}
+
+/// As [`start_command`], and the JSON of the ready line.
+pub fn start_command_ready(command: &mut Command) -> (Server, serde_json::Value) {
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
     assert_eq!(ready["event"], "ready");
-    Server { child, url: ready["url"].as_str().unwrap().to_string() }
+    let url = ready["url"].as_str().unwrap().to_string();
+    (Server { child, url }, ready)
 }
 
 /// A copy of the whole example app but its `node_modules`, its build output and its `vite.config.ts`, for a test
