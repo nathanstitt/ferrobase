@@ -42,8 +42,12 @@ pub const KEYS: &[KeySpec] = &[
     shard_key("shard.org.readers"),
 ];
 
-/// The default of `shard.maxOrgs`. Task 11 of plan 9-1 sets it from a measurement.
-pub const DEFAULT_MAX_ORGS: usize = 50;
+/// The default of `shard.maxOrgs`, from the measurement of Task 11 of plan 9-1 (`tests/shard_measure.rs`, macOS, a
+/// release build): an org of the example app adds about 10.6 MiB of resident memory and 10 threads to a shard, so the
+/// resident size reaches 75% of the default `shard.memoryMb` (6144 MiB) at about 556 orgs, rounded down to a multiple
+/// of 10. With the default sizes of an org (144 MiB of limits), the memory check of `shard.memoryMb` stops the opens
+/// first, at 56 orgs: this cap binds only when an operator sets a higher `shard.memoryMb` or smaller sizes.
+pub const DEFAULT_MAX_ORGS: usize = 550;
 
 /// The default of `shard.maxKeptRuntimes`: the sum of the kept runtimes of all orgs (ruling 12).
 pub const DEFAULT_MAX_KEPT_RUNTIMES: usize = 32;

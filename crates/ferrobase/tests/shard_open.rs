@@ -281,7 +281,7 @@ fn open_two_orgs_and_list_them() {
     assert_eq!(stats["opening"], 0, "{stats}");
     assert_eq!(stats["memoryMb"], 2 * (2 * 64 + 16), "{stats}");
     assert_eq!(stats["stopping"], false, "{stats}");
-    assert_eq!(stats["ceilings"], json!({"maxOrgs": 50, "maxKeptRuntimes": 32, "memoryMb": 8192}), "{stats}");
+    assert_eq!(stats["ceilings"], json!({"maxOrgs": 550, "maxKeptRuntimes": 32, "memoryMb": 8192}), "{stats}");
 }
 
 /// O2 (ruling 9): two opens of one org while its boot runs share the boot: the log of the shard has one boot of the org,

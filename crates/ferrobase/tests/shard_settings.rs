@@ -214,6 +214,23 @@ fn each_key_has_a_level() {
     assert_eq!(registry.keys().count(), shard.len() + org, "each key has one of the two levels");
 }
 
+/// The org cap that the measurement of Task 11 gives (`tests/shard_measure.rs`, macOS, release): the count of orgs of
+/// the example app at which the resident size of the shard reaches 75% of the default `shard.memoryMb` (8192 MiB),
+/// rounded down to a multiple of 10.
+const MEASURED_MAX_ORGS: usize = 550;
+
+/// X1 (Task 11): the default of `shard.maxOrgs` is the measured cap, in the settings of a shard with no `--set` value.
+/// The memory check binds before it with the default sizes and `shard.memoryMb`: 8192 MiB lets 56 orgs of 144 MiB open.
+#[test]
+fn the_default_cap_is_the_measured_one() {
+    let registry = ferrobase::serve_settings::registry().unwrap();
+    let settings = ShardSettings::resolve(&Layers::default(), &registry).unwrap();
+    assert_eq!(settings.max_orgs, MEASURED_MAX_ORGS, "the default of shard.maxOrgs");
+    assert_eq!(ShardSettings::default().max_orgs, MEASURED_MAX_ORGS);
+    assert_eq!(settings.memory_mb, 8192, "the measurement used the default of shard.memoryMb");
+    assert_eq!(settings.org, OrgSizes::default(), "the measurement used the default sizes of an org");
+}
+
 /// S2: a key of the shard in a file of the org refuses the open with `shard_level_key`, with the key and the file: the
 /// `.env` of the data directory, its `ferrobase.toml` and the `package.json` of the app. The message holds no value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
