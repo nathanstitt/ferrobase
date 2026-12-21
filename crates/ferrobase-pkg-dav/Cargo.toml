@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 
 [features]
@@ -54,6 +55,10 @@ tempfile.workspace = true
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # The log line of a start with another context (tests/decl.rs).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true
