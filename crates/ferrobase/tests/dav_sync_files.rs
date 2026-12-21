@@ -5,10 +5,7 @@
 //! password and no `Authorization` header goes into a failure message: each assert names a status or a body of the
 //! answer.
 #![cfg(unix)]
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[allow(dead_code, reason = "the harness of all the DAV tests; this file uses a part of it")]
-mod dav_support;
+use crate::dav_support;
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -1,10 +1,7 @@
 //! `ferrobase ota publish | rollback | retire | status | register` (spec section 9): the real binary on a data
 //! directory, with plain JavaScript bundles that the test writes (`--allow-plain-js`).
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[path = "common/ota.rs"]
-#[allow(dead_code, reason = "the bundles of the store tests; this file uses the plain ones")]
-mod ota_support;
+use crate::common;
+use crate::ota_support;
 
 use std::path::{Path, PathBuf};
 use std::process::Output;

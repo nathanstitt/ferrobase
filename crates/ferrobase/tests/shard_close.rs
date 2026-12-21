@@ -10,8 +10,7 @@
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, a frame, a count of the shard or the clock,
 //! or a line of the child. `HANG_GUARD` is a failure path only. Each refusal has a twin that passes.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     future::Future,

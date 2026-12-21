@@ -33,9 +33,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. The limits of the pool are held; the jobs have
 //! a `TestClock`. The runner is awaited with `Jobs::idle()`. The generator runs from a fixed seed: the same 64 cases each time.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;

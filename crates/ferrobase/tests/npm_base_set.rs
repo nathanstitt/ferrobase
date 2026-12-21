@@ -8,8 +8,7 @@
 //! links `node_modules/@ferrobase/client` to the client of the repository.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no network, no fixed port.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeSet,

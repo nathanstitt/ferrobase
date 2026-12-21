@@ -5,13 +5,9 @@
 //! The tests run the real binary on a copy of `tests/fixtures/data-step`: the package `notes`, whose migration 0001 makes
 //! `notes_notes` with two rows and whose migration 0002 adds the column `slug`, which its data step fills from the title.
 //! No test sleeps or bounds a time; a process that does not end fails at the hang guard of `exit_output`.
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the dev harness is shared with the dev tests, which use the rest of it")]
-mod dev;
-#[path = "common/package_server.rs"]
-mod package_server;
+use crate::common;
+use crate::dev;
+use crate::server_code::package_server;
 
 use std::path::Path;
 use std::sync::Arc;

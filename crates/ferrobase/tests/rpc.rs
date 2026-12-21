@@ -10,12 +10,9 @@
 //! Test rules: no sleep, no poll, no bound on elapsed time. The limits of the pool are held: the call limit of L1 is a
 //! setting, and the test moves the clock of the limits. A test waits on a frame, on a request of the pool or on a process
 //! line. `HANG_GUARD` is a failure path only.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::sync::Arc;

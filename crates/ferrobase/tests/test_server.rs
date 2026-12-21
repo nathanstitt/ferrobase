@@ -1,11 +1,9 @@
 //! `ferrobase test-server`: the real binary of the test build (`--features test-support`) on a copy of the example app
 //! with the server code of the harness fixture (`client/tests/fixtures/harness/packages/notes/server/index.ts`, which the client tests
 //! of `@ferrobase/client/testing` use too), and the control router on its own.
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
+use crate::common;
 
-#[path = "common/key_routes.rs"]
-mod key_routes;
+use crate::key_routes;
 
 use std::{
     future::Future,

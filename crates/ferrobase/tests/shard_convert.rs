@@ -12,8 +12,7 @@
 //!
 //! Rules: no sleep, no poll, no fixed port. A test waits on an answer or the stop of the shard; `HANG_GUARD` is a
 //! failure path only. Each "does not reach" has a twin that reaches.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     path::{Path, PathBuf},

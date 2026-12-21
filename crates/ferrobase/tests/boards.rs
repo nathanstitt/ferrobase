@@ -5,9 +5,7 @@
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. The pool's limits are held; the jobs have a
 //! `TestClock`. A test waits on the answer of its write, on a frame, or on `Jobs::idle()`; `HANG_GUARD` is a failure
 //! path only.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

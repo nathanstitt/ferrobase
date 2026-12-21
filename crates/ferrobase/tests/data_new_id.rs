@@ -1,5 +1,5 @@
 //! `ferrobase data new-id --data <dir>`: a new random database id, so that no client resumes (spec section 8).
-mod common;
+use crate::common;
 
 use std::path::Path;
 

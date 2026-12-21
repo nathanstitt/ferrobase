@@ -1,9 +1,7 @@
 //! The dev socket with native clients (`docs/specs/2026-12-10-native-dev-5e-design.md`, section 9 and S5, S6): the
 //! secret of a native `hello`, the state of each engine, the `log` frames, and the socket limit. The app is a copy of
 //! `e2e-native/fixture`; each test waits on frames, events and HTTP answers, never on time.
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
+use crate::dev;
 
 use axum::http::StatusCode;
 use dev::{DevSocket, Harness, shared_ios};

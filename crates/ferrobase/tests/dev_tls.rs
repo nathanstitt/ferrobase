@@ -2,9 +2,8 @@
 //! second loopback port with the lists of the loopback listener and its own port, and a rustls client of the test
 //! whose only root is the CA of a temporary directory. No test uses a trust store of the system or of the user. Each
 //! wait is on a handshake, an HTTP answer, a frame or an event; `HANG_GUARD` is a failure, not a wait.
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
+use crate::dev;
+use crate::own_process;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
@@ -426,6 +425,10 @@ fn key_files(dir: &Path) -> BTreeSet<String> {
 /// S16: the server key of `--tls` is in no file, and no key is in an answer, an event line or a log line.
 #[tokio::test]
 async fn no_key_leaves_the_process() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("dev_tls::no_key_leaves_the_process") {
+        return;
+    }
     let capture = Capture::start_all();
     let (mut h, ca) = start(true).await;
     let before = (key_files(&h.app), key_files(&h.data));

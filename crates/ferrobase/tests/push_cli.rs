@@ -3,8 +3,7 @@
 //!
 //! No test sleeps or polls. Each wait is a ready line, an answer or the exit of a child; the server is a child process that
 //! the test stops in order (drop = SIGTERM). Each data directory is a private (0700) tempdir. No random input.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;

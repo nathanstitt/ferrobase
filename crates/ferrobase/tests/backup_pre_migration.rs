@@ -2,11 +2,8 @@
 //! `<data>/backups/pre-migration/` before a start runs a pending migration, and keeps the last 10; `dev` makes none.
 //! Each test runs the real binary on its own copy of the example app and its own private data directory. The order of
 //! events comes from the stderr lines of the child, read through a channel, never from time.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with tests/dev_session.rs, which uses the rest of it")]
-mod dev;
+use crate::common;
+use crate::dev;
 
 use std::{
     io::{BufRead, BufReader, Write as _},

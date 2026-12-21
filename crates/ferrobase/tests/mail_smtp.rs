@@ -3,6 +3,8 @@
 //!
 //! No test sleeps or polls. Each wait is an event of the sink or of the sender, with `HANG_GUARD` as the failure path.
 
+use crate::own_process;
+
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -501,6 +503,10 @@ async fn send_blocking_off_and_on_a_blocking_thread() {
 /// name and no password.
 #[tokio::test]
 async fn no_secret_or_address_in_the_logs() {
+    // The bridge below sets the global subscriber of the process.
+    if !own_process::is_child("mail_smtp::no_secret_or_address_in_the_logs") {
+        return;
+    }
     // The records of `rustls` go through `log`; this installs the bridge to `tracing` (fact B6).
     let _ = tracing_subscriber::registry().try_init();
     let log = Capturing::start();

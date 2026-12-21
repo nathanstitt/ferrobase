@@ -6,11 +6,8 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. A test waits on the ready line, on an answer, or on the
 //! exit of the process. No password text goes into a failure message: each assert names a status and a code only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
+use crate::common;
+use crate::dev;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;

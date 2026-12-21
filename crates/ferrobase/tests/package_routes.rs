@@ -7,9 +7,7 @@
 //! A request goes to the router with `oneshot`.
 //!
 //! Test rules: no sleep, no bound on elapsed time. `HANG_GUARD` is a failure path only.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
 use std::future::Future;
 use std::net::SocketAddr;

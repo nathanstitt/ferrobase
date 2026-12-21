@@ -4,8 +4,7 @@
 //! to it, in the `node_modules` of its app or of a directory above the app (a hoisted workspace).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. A command is waited on by its exit.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     io::Read as _,

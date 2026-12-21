@@ -7,10 +7,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. `HANG_GUARD` is a failure
 //! path only.
-// The scene is shared with the upload tests; this file uses a part of it.
-#[allow(dead_code)]
-#[path = "common/files_scene.rs"]
-mod files_scene;
+use crate::files_scene;
 
 use std::time::Duration;
 

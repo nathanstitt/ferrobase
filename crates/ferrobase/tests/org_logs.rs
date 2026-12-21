@@ -12,8 +12,7 @@
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, the end count of the job runner or an
 //! envelope; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::path::Path;

@@ -6,8 +6,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Each `serve` binds port 0; the test's
 //! site for `fetch` listens on `127.0.0.1:0`; `serve` gets `--fetch-allow-cidr 127.0.0.1/32`.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

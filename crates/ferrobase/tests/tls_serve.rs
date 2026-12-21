@@ -10,11 +10,8 @@
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. A test waits on a ready
 //! line, an answer, a stderr line, an exit or a count of the ACME server. `HANG_GUARD` is a failure path only. A data
 //! directory is private (0700) and a key, certificate or configuration file has mode 0600.
-#[path = "common/mod.rs"]
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[path = "common/tls.rs"]
-mod tls;
+use crate::common;
+use crate::tls;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

@@ -8,14 +8,8 @@
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Data and app directories are `tempdir`s
 //! with mode 0700. A test waits on the ready line, a log line, the answer of a command, a frame or the exit of a process;
 //! `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[allow(dead_code, reason = "the harness of the dev session is shared; this file uses only the app copy")]
-mod dev;
-#[path = "common/dev_server.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the harness of `ferrobase dev`")]
-mod dev_server;
+use crate::common;
+use crate::dev_server;
 
 use std::{
     io::{BufRead as _, BufReader, Write as _},

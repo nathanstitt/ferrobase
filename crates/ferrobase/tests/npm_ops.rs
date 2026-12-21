@@ -9,14 +9,8 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Data and app directories are `tempdir`s
 //! with mode 0700; a test waits on the exit of a process or the ready line.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[allow(dead_code, reason = "the harness of the dev session is shared; this file uses only the app copy")]
-mod dev;
-#[path = "common/dev_server.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the harness of `ferrobase dev`")]
-mod dev_server;
+use crate::common;
+use crate::dev_server;
 
 use std::{
     os::unix::fs::PermissionsExt as _,

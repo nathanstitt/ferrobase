@@ -5,8 +5,7 @@
 //! `crates/ferrobase-auth/tests/package_users.rs`.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::Write as _;
 use std::path::Path;

@@ -1,6 +1,6 @@
 //! `ferrobase auth` with the real binary (spec 26): with no server it takes the lock and works directly; beside a
 //! server it goes through the control socket; with the lock held and no socket it writes nothing.
-mod common;
+use crate::common;
 
 use std::{
     io::Write as _,

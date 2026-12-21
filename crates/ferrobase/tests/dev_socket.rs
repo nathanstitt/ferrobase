@@ -1,6 +1,8 @@
 //! The dev socket (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 13): `hello`, the frames of a page, the
 //! limits, and the checks of an upgrade. Each test serves `Clients::upgrade` on a port of its own and waits on frames
 //! and events, never on time (`HANG_GUARD` is a failure, not a wait).
+use crate::own_process;
+
 use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
@@ -264,6 +266,10 @@ async fn a_log_frame_that_does_not_parse_is_dropped_and_the_socket_stays_open() 
 /// parser: a frame cannot put a line end, an escape or a bidi control on stderr (the reviewer's frames).
 #[tokio::test]
 async fn the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("dev_socket::the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame") {
+        return;
+    }
     let capture = Capture::start();
     let mut server = Server::start().await;
     let mut socket = server.joined(PAGE_A).await;
@@ -315,6 +321,10 @@ async fn send_bad_log_frames(count: usize) {
 /// (`left: 0 right: 1`); the capture of `ferrobase::test_log` is one global subscriber.
 #[tokio::test]
 async fn a_warning_that_another_thread_hit_first_is_in_the_capture() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("dev_socket::a_warning_that_another_thread_hit_first_is_in_the_capture") {
+        return;
+    }
     let capture = Capture::start();
     ferrobase_log::spawn_thread(|| {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(send_bad_log_frames(1));
@@ -331,6 +341,10 @@ async fn a_warning_that_another_thread_hit_first_is_in_the_capture() {
 /// some lines are dropped; with no limit, each frame has its line.
 #[tokio::test]
 async fn the_lines_of_log_frames_that_do_not_parse_are_rate_limited() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("dev_socket::the_lines_of_log_frames_that_do_not_parse_are_rate_limited") {
+        return;
+    }
     let capture = Capture::start();
     let frames = 2 * LOG_LINES_PER_WINDOW as usize + 10;
     send_bad_log_frames(frames).await;

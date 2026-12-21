@@ -8,8 +8,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. A test waits on a frame, a `pong` or
 //! the end of a serve; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

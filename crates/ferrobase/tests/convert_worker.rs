@@ -1,8 +1,7 @@
 //! The hidden `ferrobase convert-worker` command: its limits, its three descriptors, its empty environment, and one
 //! conversion for each kind of operation. Each test starts the binary of this crate and speaks the frames of the pipe.
 #[cfg(target_os = "linux")]
-#[path = "common/fonts.rs"]
-mod fonts;
+use crate::fonts;
 
 use ferrobase_convert::frame::{MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame, write_frame};
 use ferrobase_convert::request::{Answer, Degradation, Op, Request, WorkerError};

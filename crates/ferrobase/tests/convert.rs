@@ -1,16 +1,12 @@
 //! The convert service: its places, its wait, its wall-time kill, and its map of failures. Each test starts the
 //! worker of this crate's binary through `Convert`, as the server does. The last tests (J7, J8) call `convert` of
 //! `ferrobase:server` from a route of a served app.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 #[cfg(target_os = "linux")]
-#[path = "common/fonts.rs"]
-mod fonts;
+use crate::fonts;
 
 use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
 use ferrobase_convert::model_depth::MAX_MODEL_DEPTH;

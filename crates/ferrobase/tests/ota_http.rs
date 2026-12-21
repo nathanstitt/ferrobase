@@ -1,10 +1,7 @@
 //! The handler of `/ota/v1` (spec section 7): the real binary on the example app, a store filled with
 //! `ferrobase ota publish`, and requests on a raw TCP socket (no client rewrites a path).
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[path = "common/ota.rs"]
-#[allow(dead_code, reason = "the bundles of the store tests; this file uses some of them")]
-mod ota_support;
+use crate::common;
+use crate::ota_support;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

@@ -6,8 +6,7 @@ use std::path::Path;
 use ferrobase_data::{CollectionName, Operation, PackageName, Schema};
 use ferrobase_js::{Bundle, LoadError, Registrations, RuntimeSettings, RuntimeThread};
 
-#[path = "common/package_server.rs"]
-mod package_server;
+use crate::server_code::package_server;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,

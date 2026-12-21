@@ -1,12 +1,11 @@
 //! The numbers of the native build for the generated app of `build_numbers` (300 routes, seed 1), as Hermes
 //! bytecode for iOS and for Android. The test is ignored: run it with
-//! `cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture`.
+//! `cargo test --release -p ferrobase --test numbers -- --ignored --nocapture native_numbers::`.
 //! It runs the real binary (a new process for each build) with its embedded compiler, and prints the bundle
 //! id and the SHA-256 of `bundle.hbc` of each platform, and the times. CI compares the ids between its three
 //! targets (they must be equal) and records whether the bytecode hashes are equal. The test asserts
 //! correctness only: each build succeeds, writes bytecode version 99, and its manifest verifies.
-#[path = "../../ferrobase-build/tests/support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::{
     fmt::Write as _,

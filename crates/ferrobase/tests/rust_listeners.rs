@@ -5,11 +5,8 @@
 //! Test rules: no sleep, no poll, no time bound, no random input. A test waits on the ready line, on a socket read and
 //! on the exit of the process. Each bind uses port 0 (a free port that the OS gives and the ready line names); the
 //! fixed port of a bind that must fail is never bound, since the start fails before it binds.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/tls.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod tls;
+use crate::common;
+use crate::tls;
 
 use std::{
     io::{BufRead as _, BufReader, Read as _},

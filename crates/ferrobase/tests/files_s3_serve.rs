@@ -6,8 +6,7 @@
 //! of the S3 server, or the exit of a child; `HANG_GUARD` ends a wait on a failure path only. The S3 server runs in the
 //! process of the test with the system clock (the child signs with the real time) and holds its port while a child uses
 //! it. Each data directory is a private (0700) tempdir; the files of a stopped server are read after `wait_guarded`.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;

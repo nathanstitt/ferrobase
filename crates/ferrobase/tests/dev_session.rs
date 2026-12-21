@@ -7,11 +7,8 @@
 //! - `public/hello.txt`: a public file;
 //! - `app/about.tsx`: a second route;
 //! - `lib/env.ts`: a public env value, imported by `app/index.tsx` (which the copy writes again with the import).
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses the data dump and the user command")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with tests/dev_backend.rs, which uses the hooks of the backend")]
-mod dev;
+use crate::common;
+use crate::dev;
 
 use std::path::{Path, PathBuf};
 

@@ -10,16 +10,8 @@
 //! Test rules: no sleep, no poll, no fixed port. `HANG_GUARD` is the read limit of the socket: a failure path only. No
 //! password and no `Authorization` header goes into a failure message.
 #![cfg(unix)]
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[allow(dead_code, reason = "the harness of all the DAV tests; this file uses a part of it")]
-mod dav_support;
-#[path = "common/dev.rs"]
-#[allow(dead_code, reason = "the harness of the dev session is shared; this file uses only its private tempdir")]
-mod dev;
-#[path = "common/dev_server.rs"]
-#[allow(dead_code, reason = "the harness of `ferrobase dev` is shared; this file uses a part of it")]
-mod dev_server;
+use crate::dav_support;
+use crate::dev_server;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;

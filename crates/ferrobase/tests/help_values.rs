@@ -4,11 +4,8 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Each wait is a request, an answer, a
 //! ready line or a dev event; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other dev tests, which use the rest of it")]
-mod dev;
+use crate::common;
+use crate::dev;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;

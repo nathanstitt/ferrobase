@@ -1,8 +1,7 @@
 //! `ferrobase types`, run as the real binary on copies of the example app: the two generated files of spec 6.9 and
 //! 6.10, the checks of `build` for them (the warning `server_types_stale` and the error `server_fields_stale`), and
 //! `tsc` on the generated files.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

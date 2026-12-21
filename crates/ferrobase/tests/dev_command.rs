@@ -1,13 +1,9 @@
 //! `ferrobase dev` (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, sections 5, 14 and 17): the real binary on a
 //! copy of `e2e/fixture-dev`, with the real file watcher. Each wait is on a line of stdout or stderr, an HTTP answer or
 //! a frame of a dev socket; `HANG_GUARD` is a failure, not a wait.
-#[expect(dead_code, reason = "the helpers of `serve` are shared with the other tests of the binary")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness of the dev session is shared; this file uses only the app copy")]
-mod dev;
-#[path = "common/dev_server.rs"]
-mod dev_server;
+use crate::common;
+use crate::dev;
+use crate::dev_server;
 
 use std::{
     io::{Read, Write},

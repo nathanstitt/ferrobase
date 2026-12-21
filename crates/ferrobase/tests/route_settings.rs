@@ -5,14 +5,8 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. A test waits on the ready line, on a line of
 //! stderr or on an answer; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[allow(dead_code, reason = "the harness of the dev session is shared; this file uses only the app copy")]
-#[path = "common/dev.rs"]
-mod dev;
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-#[path = "common/dev_server.rs"]
-mod dev_server;
+use crate::common;
+use crate::dev_server;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;

@@ -1,7 +1,7 @@
 //! The numbers of the native e2e fixture (`e2e-native/fixture`) on each host: the runtime fingerprint of its iOS and
 //! Android binary (fact N4 of the OTA spec: it must be equal on each host), and the bundle id and the hashes of its
 //! Hermes bytecode build (fact N5: CI records whether the bytecode is byte-equal). The tests are ignored: run them
-//! with `cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture`.
+//! with `cargo test --release -p ferrobase --test numbers -- --ignored --nocapture fixture_numbers::`.
 //!
 //! They run the real binary in a new process with an empty environment and an empty `PATH`, as `native_numbers.rs`
 //! does. `the_fixture_prints_its_fingerprints` prints one `fixtureFingerprint <platform> <value>` line for each

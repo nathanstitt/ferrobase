@@ -1,11 +1,8 @@
 //! `ferrobase ota patch`, `ferrobase ota embed` and the patch check of `ferrobase fingerprint` (spec sections 6, 9, 10
 //! and 12; plan Task 16): the real binary on the example app (One as published), on the native e2e fixture (One with
 //! the patch), and on stand-in apps that the test writes.
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[path = "common/ota.rs"]
-#[allow(dead_code, reason = "the bundles of the store tests; this file uses the plain ones")]
-mod ota_support;
+use crate::common;
+use crate::ota_support;
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};

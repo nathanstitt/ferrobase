@@ -18,8 +18,7 @@
 //! org, so a test that wrote nothing cannot pass. No sleep, no poll, no fixed port: a test waits on an answer, a frame,
 //! the end of a stream or the stop of the shard (which closes the Sentry client of each org, and so sends its events).
 //! `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     path::{Path, PathBuf},

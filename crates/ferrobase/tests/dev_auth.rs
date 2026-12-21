@@ -2,11 +2,8 @@
 //! HTTP (a request with no `Origin` comes from the loopback host or from a device of `--lan`), the rule of 1c for a
 //! browser, and a token that a phone on the LAN address uses. The users are made through the control socket of the
 //! session, as the CLI makes them (`common::token_for` makes one). Each wait is on an answer; `HANG_GUARD` is a failure.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
+use crate::common;
+use crate::dev;
 
 use std::{net::IpAddr, sync::Arc};
 

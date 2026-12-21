@@ -12,11 +12,8 @@
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a
 //! failure path. No random input. Each server and each listener binds `127.0.0.1:0`; the fixed port of a bind that must
 //! fail is never bound, since the start fails before it binds.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the harness of the dev session")]
-mod dev;
+use crate::common;
+use crate::dev;
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::IpAddr;

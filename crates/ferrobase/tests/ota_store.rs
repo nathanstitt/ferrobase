@@ -1,7 +1,7 @@
 //! The update store (spec `docs/specs/2026-12-07-build-5c-ota-design.md`, section 8): its layout, the import of a
 //! bundle and the verification of an update. Bundles are made by the test: no app, no binary, no compiler.
-#[path = "common/ota.rs"]
-mod ota_support;
+use crate::ota_support;
+use crate::own_process;
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -1136,6 +1136,10 @@ fn probe_warning() {
 /// subscriber then misses its own warning. The capture must see each line of its own thread all the same.
 #[test]
 fn a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("ota_store::a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first") {
+        return;
+    }
     let ((), warned) = warnings(|| {
         ferrobase_log::spawn_thread(probe_warning).join().unwrap();
         probe_warning();
@@ -1149,6 +1153,10 @@ fn a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first() {
 /// keep their state. Each time that this sets an inactive line active is one warning, because it can undo `ota retire`.
 #[test]
 fn a_serve_release_sets_its_own_line_active_again() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("ota_store::a_serve_release_sets_its_own_line_active_again") {
+        return;
+    }
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     let line = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].clone();
@@ -1258,6 +1266,10 @@ fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
 /// of that warning is often first hit by them.
 #[test]
 fn only_a_new_line_of_publish_retires_the_other_lines() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("ota_store::only_a_new_line_of_publish_retires_the_other_lines") {
+        return;
+    }
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     let active = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].active;
@@ -1288,6 +1300,10 @@ fn only_a_new_line_of_publish_retires_the_other_lines() {
 #[test]
 fn a_publish_names_what_it_retired_and_warns_only_after_its_commit() {
     use std::os::unix::fs::PermissionsExt;
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("ota_store::a_publish_names_what_it_retired_and_warns_only_after_its_commit") {
+        return;
+    }
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a", Source::Publish);

@@ -5,8 +5,7 @@
 //! `HANG_GUARD` ends a wait on a failure path only. The S3 server of a CLI test runs in the process of the test with the
 //! system clock (the child signs with the real time); the two tests of a stalled S3 run the copy in the process of the
 //! test with a `TestClock` that the test moves. Each directory is a private (0700) tempdir.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;

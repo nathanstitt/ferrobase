@@ -1,9 +1,8 @@
 //! The static file handler of `ferrobase serve`, for a prebuilt directory and for a build at start:
 //! headers, conditional requests, the fallback, paths that try to leave the directory, and a directory
 //! that the server refuses.
-mod common;
-#[path = "common/package_server.rs"]
-mod package_server;
+use crate::common;
+use crate::server_code::package_server;
 
 use std::{
     io::{BufRead, BufReader, Read, Write},

@@ -6,8 +6,7 @@
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep; a test waits on a
 //! frame or on the result of `Pool::run_for_tests`.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod proof_support;
+use crate::proof_support;
 
 use ferrobase_sync::test_support::{Client, TestServer, test_id};
 use proof_support::{RUNTIME, RowRules, run, schema_json, serve, user_json};

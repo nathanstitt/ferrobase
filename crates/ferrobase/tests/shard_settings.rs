@@ -8,8 +8,7 @@
 //! empty prebuilt directory.
 //!
 //! Test rules: no sleep, no poll, no fixed port. `HANG_GUARD` is a failure path only. Each refusal has a twin that passes.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _, path::Path};
 

@@ -10,8 +10,7 @@
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, a frame or a count of the shard.
 //! `HANG_GUARD` is a failure path only. Each refusal has a twin that passes. Each "A does not see B" is checked in both
 //! directions.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     net::{IpAddr, Ipv4Addr},

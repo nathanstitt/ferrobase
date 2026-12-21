@@ -1,6 +1,6 @@
 //! The org cap of a shard: a measurement (plan 9-1, Task 11; rulings 2, 11 and 12). The tests are ignored: run each one
 //! by hand, in release mode, with
-//! `cargo test --release -p ferrobase --test shard_measure -- --ignored --exact --nocapture <test>`.
+//! `cargo test --release -p ferrobase --test integration -- --ignored --exact --nocapture shard_measure::<test>`.
 //! The variable `FERROBASE_MEASURE_MAX` sets the last count of orgs (the default is 200; at most 600).
 //!
 //! Each test starts `ferrobase shard` as a child process, with `shard.memoryMb` and `shard.maxOrgs` set so high that
@@ -15,8 +15,7 @@
 //! `meas<i>` installed), with one build for each set.
 //!
 //! The tests assert correctness only (each open and each request passes). `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},

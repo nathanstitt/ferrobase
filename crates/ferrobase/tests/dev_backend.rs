@@ -2,11 +2,8 @@
 //! on a copy of the example app: a Server batch loads the inputs again, and the backend stays, is `unchanged`, is
 //! `pending`, starts again, or fails. Each test waits on the events of the session, the frames of a dev socket and the
 //! messages of a sync client, never on time.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with tests/dev_session.rs, which uses the rest of it")]
-mod dev;
+use crate::common;
+use crate::dev;
 
 use std::path::PathBuf;
 

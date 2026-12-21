@@ -3,8 +3,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Test apps are `tempdir`s with mode 0700; the test waits
 //! on the ready line of the server.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{os::unix::fs::PermissionsExt as _, path::Path};
 

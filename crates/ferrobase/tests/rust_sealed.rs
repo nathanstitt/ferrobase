@@ -10,8 +10,7 @@
 //! `ferrobase-test serve`; R2 runs `PackageSeal::write` on a `TestAuth` server.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. No failure message holds a value, a MAC or key bytes.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;

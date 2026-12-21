@@ -4,9 +4,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. A held decode is
 //! `ThumbWork::hold_decode`; time moves only on the clock of the scene; each image is made here from fixed pixels.
-#[allow(dead_code)]
-#[path = "common/files_scene.rs"]
-mod files_scene;
+use crate::files_scene;
 
 use std::io::Cursor;
 use std::time::Duration;

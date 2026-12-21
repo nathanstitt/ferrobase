@@ -5,11 +5,8 @@
 //! No test sleeps or polls. Each wait is an event: the ready line, a stderr line (read through a channel), a count of
 //! the test Sentry server, or the exit of a child. `HANG_GUARD` ends a wait on a failure path only. Each Sentry server
 //! holds its port while a child uses it, and each data directory is a private (0700) tempdir.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-#[path = "common/key_routes.rs"]
-mod key_routes;
+use crate::common;
+use crate::key_routes;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;

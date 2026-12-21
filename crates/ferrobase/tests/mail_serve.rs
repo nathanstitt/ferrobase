@@ -4,11 +4,9 @@
 //!
 //! No test sleeps or polls. Each wait is an event of the sink, the mail queue or a child process (its ready line and its
 //! exit); `HANG_GUARD` ends a wait on a failure path only. Each sink holds its port while a child uses it.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-#[path = "common/key_routes.rs"]
-mod key_routes;
+use crate::common;
+use crate::key_routes;
+use crate::own_process;
 
 use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read as _};
@@ -176,12 +174,15 @@ fn service(settings: &MailSettings, credentials: &Arc<AuthCredentials>) -> Arc<M
 
 /// V4: a refusal of the server is one warning with the kind and the code, one event `mail.failed` with the kind, and no
 /// address anywhere. The warning comes from a thread of the mail queue, which no scoped subscriber reaches, so the
-/// capture is the default of the process. The test in this binary that runs beside it (V5) sends no mail through the
-/// queue, and V4 counts only the warnings with its own marker: the reply code 551, which no other test here gives.
+/// capture is the default of the process, and the test runs in a process of its own (`own_process`). V4 counts only
+/// the warnings with its own marker: the reply code 551, which no other test here gives.
 #[tokio::test]
 async fn a_refusal_is_one_warning_and_mail_failed() {
+    if !own_process::is_child("mail_serve::a_refusal_is_one_warning_and_mail_failed") {
+        return;
+    }
     let log = Capturing::start();
-    // This test is the one in this binary that sets the default of the process; a second set is a failure.
+    // This test is the one in its process that sets the default of the process; a second set is a failure.
     tracing::dispatcher::set_global_default(log.dispatch().clone()).expect("no other default of the process");
     let sink = SmtpSink::start(SinkOptions { refuse_rcpt: Some(551), ..SinkOptions::default() }).await.unwrap();
     let credentials = AuthCredentials::new("probe.secret");

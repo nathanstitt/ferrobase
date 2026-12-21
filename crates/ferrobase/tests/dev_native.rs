@@ -2,9 +2,8 @@
 //! stock React Native paths on the router of the session, one engine for each platform beside the web engine, and the
 //! secret. The app is a copy of `e2e-native/fixture`. Each test drives a `ChannelSource` and waits on the events of the
 //! session, the hooks of `ferrobase::test_hooks`, frames and HTTP answers, never on time.
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
+use crate::dev;
+use crate::own_process;
 
 use axum::{
     body::Body,
@@ -538,6 +537,10 @@ async fn the_secret_is_only_in_the_head_line() {
             }
         }
     }
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("dev_native::the_secret_is_only_in_the_head_line") {
+        return;
+    }
     // Every level, `TRACE` included (Review 16, item 6).
     let capture = Capture::start_all();
     // Fast Refresh is on, so the change below gives the phone a patch and the session keeps its map.
@@ -651,6 +654,10 @@ async fn after_a_failed_later_build_a_phone_gets_the_last_good_bundle_and_ready_
 /// warnings (`dev=false`, `minify=true`), and Android one for `bytecode=hermes`.
 #[tokio::test]
 async fn a_production_form_query_gives_one_warning_for_each_platform_and_value() {
+    // The capture is the global subscriber of the process.
+    if !own_process::is_child("dev_native::a_production_form_query_gives_one_warning_for_each_platform_and_value") {
+        return;
+    }
     let capture = Capture::start();
     let h = native().await;
     let plain = h.bundle("ios").await.1;
