@@ -12,7 +12,7 @@ use crate::serve_settings::{boolean, whole};
 /// `convert.workers`, `convert.waitMs`, `convert.memoryMb`, `convert.cpuMs`, `convert.timeoutMs`,
 /// `convert.requireLandlock`. Each is a key of the shard: the process has one convert service, and its places, limits
 /// and sandbox are the same for each org.
-pub(crate) const KEYS: [KeySpec; 6] = [
+pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec { key: "convert.workers", place: Place::Deployment, repeat: false, level: Level::Shard },
     KeySpec { key: "convert.waitMs", place: Place::Deployment, repeat: false, level: Level::Shard },
     KeySpec { key: "convert.memoryMb", place: Place::Deployment, repeat: false, level: Level::Shard },
@@ -27,7 +27,7 @@ pub(crate) fn is_key(key: &str) -> bool {
 }
 
 /// The flag of each key of [`KEYS`].
-pub(crate) const FLAGS: [(&str, &str); 6] = [
+pub(crate) const FLAGS: &[(&str, &str)] = &[
     ("convert.workers", "--convert-workers"),
     ("convert.waitMs", "--convert-wait-ms"),
     ("convert.memoryMb", "--convert-memory-mb"),

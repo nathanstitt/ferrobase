@@ -67,7 +67,7 @@ pub const DEFAULT_MAX_CALLS_IN_FLIGHT: usize = ferrobase_sync::limits::MAX_CALLS
 pub const MAX_CALLS_IN_FLIGHT_LIMIT: u64 = 1_000;
 
 /// The flag of each key of [`SERVE_KEYS`] that has one.
-const SERVE_FLAGS: [(&str, &str); 10] = [
+const SERVE_FLAGS: &[(&str, &str)] = &[
     ("http.port", "--port"),
     ("http.sourceMaps", "--source-maps"),
     ("http.allowOrigin", "--allow-origin"),
@@ -79,6 +79,40 @@ const SERVE_FLAGS: [(&str, &str); 10] = [
     ("storage.walCeilingMb", "--wal-ceiling-mb"),
     ("rpc.maxInFlight", "--rpc-max-in-flight"),
 ];
+
+/// The keys of `serve` apart from auth: the list of each module, in the order of the module names. A new module adds one
+/// line in its place, so two changes that each add a module change different lines. The registry sorts the keys.
+const SERVE_KEY_GROUPS: &[&[KeySpec]] = &[
+    BackupSettings::KEYS,
+    crate::channel_settings::KEYS,
+    crate::convert_settings::KEYS,
+    FileSettings::KEYS,
+    listener_settings::KEYS,
+    listener_settings::LIMIT_KEYS,
+    LogSettings::KEYS,
+    MailSettings::KEYS,
+    crate::npm_settings::KEYS,
+    PushSettings::KEYS,
+    crate::seed_settings::KEYS,
+    SERVE_KEYS,
+    ServerCodeSettings::KEYS,
+    crate::shard_settings::KEYS,
+    TlsSettings::KEYS,
+];
+
+/// The groups of [`SERVE_KEY_GROUPS`] that `dev` reads too (plan 4b, ruling 24; plan 3c-2, ruling 4; plan 4d, rulings 13,
+/// 18, 46): `dev` binds the listeners of its active Rust packages and of its bundle, and `dev --seed` and `ferrobase seed`
+/// read the keys `seed.*`.
+const DEV_KEY_GROUPS: &[&[KeySpec]] = &[listener_settings::KEYS, listener_settings::LIMIT_KEYS, crate::seed_settings::KEYS];
+
+/// The flags of the keys of `serve` that a module gives as a table, in the order of the module names.
+const FLAG_GROUPS: &[&[(&str, &str)]] =
+    &[crate::channel_settings::FLAGS, crate::convert_settings::FLAGS, listener_settings::FLAGS, SERVE_FLAGS];
+
+/// Each key of `groups`.
+fn keys_of(groups: &'static [&'static [KeySpec]]) -> impl Iterator<Item = KeySpec> {
+    groups.iter().flat_map(|group| group.iter().copied())
+}
 
 /// The registry of the keys of the binary: `serve`, server code and auth, with the family of the provider secrets.
 ///
@@ -93,25 +127,7 @@ pub fn registry() -> Result<Registry, ConfigError> {
 /// # Errors
 /// As [`registry`].
 pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registry, ConfigError> {
-    let keys = SERVE_KEYS
-        .iter()
-        .chain(ServerCodeSettings::KEYS)
-        .chain(FileSettings::KEYS)
-        .chain(MailSettings::KEYS)
-        .chain(LogSettings::KEYS)
-        .chain(BackupSettings::KEYS)
-        .chain(PushSettings::KEYS)
-        .chain(TlsSettings::KEYS)
-        .chain(listener_settings::KEYS)
-        .chain(listener_settings::LIMIT_KEYS)
-        .chain(crate::seed_settings::KEYS)
-        .chain(crate::npm_settings::KEYS)
-        .chain(&crate::channel_settings::KEYS)
-        .chain(&crate::convert_settings::KEYS)
-        .chain(crate::shard_settings::KEYS)
-        .copied()
-        .chain(AuthSettings::key_specs())
-        .chain(extra);
+    let keys = keys_of(SERVE_KEY_GROUPS).chain(AuthSettings::key_specs()).chain(extra);
     let mut registry = Registry::new(keys)?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     // The backup key is an env name, not a key (1e-6 ruling 3): the section `backup` must not refuse it.
@@ -124,34 +140,12 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
 /// # Errors
 /// As [`registry`].
 pub fn dev_registry() -> Result<Registry, ConfigError> {
-    // `listeners.bind` and the limits `listeners.*` are keys of `dev` too (plan 4b, ruling 24; plan 3c-2, ruling 4): `dev`
-    // binds the listeners of its active Rust packages and of its bundle. `dev --seed` and `ferrobase seed` read the keys
-    // `seed.*` (plan 4d, rulings 13, 18, 46).
-    let mut registry = Registry::new(
-        AuthSettings::key_specs()
-            .chain(listener_settings::KEYS.iter().copied())
-            .chain(listener_settings::LIMIT_KEYS.iter().copied())
-            .chain(crate::seed_settings::KEYS.iter().copied()),
-    )?;
+    let mut registry = Registry::new(AuthSettings::key_specs().chain(keys_of(DEV_KEY_GROUPS)))?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     registry.allow_env_name(BACKUP_KEY_ENV);
     // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.
-    registry.ignore_env_of(
-        SERVE_KEYS
-            .iter()
-            .chain(ServerCodeSettings::KEYS)
-            .chain(FileSettings::KEYS)
-            .chain(MailSettings::KEYS)
-            .chain(LogSettings::KEYS)
-            .chain(BackupSettings::KEYS)
-            .chain(PushSettings::KEYS)
-            .chain(TlsSettings::KEYS)
-            .chain(crate::npm_settings::KEYS)
-            .chain(&crate::channel_settings::KEYS)
-            .chain(&crate::convert_settings::KEYS)
-            .chain(crate::shard_settings::KEYS)
-            .map(|spec| spec.key),
-    );
+    let not_read: Vec<&str> = keys_of(SERVE_KEY_GROUPS).map(|spec| spec.key).filter(|key| registry.spec(key).is_none()).collect();
+    registry.ignore_env_of(not_read);
     Ok(registry)
 }
 
@@ -509,14 +503,8 @@ fn origins(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyhow::
 
 /// The named flag of each key that has one, by key, for the messages of the layers.
 fn flag_names() -> BTreeMap<String, String> {
-    let serve = SERVE_FLAGS.iter().chain(&listener_settings::FLAGS).map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
-    let convert = crate::convert_settings::FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
-    serve
-        .chain(convert)
-        .chain(AuthSettings::flag_names())
-        .chain(ServerCodeSettings::flag_names())
-        .chain(crate::channel_settings::ChannelSettings::flag_names())
-        .collect()
+    let tables = FLAG_GROUPS.iter().flat_map(|group| group.iter()).map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
+    tables.chain(AuthSettings::flag_names()).chain(ServerCodeSettings::flag_names()).collect()
 }
 
 /// The layers of one start: the flags of `start`, the process env, the `.env` file, the configuration file and the

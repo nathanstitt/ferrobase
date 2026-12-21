@@ -16,17 +16,18 @@ pkg-fbtest = ["dep:ferrobase-pkg-fbtest"]
 # `POST /api/auth/_test/clock`. Never `ferrobase-auth/test-routes`. `cargo build --release -p ferrobase` builds neither.
 # Also the hidden test flags of `serve` (`--test-hold-start`, `--test-kill-writer`), and the test hooks of the binary,
 # which the tests of the binary turn on by environment variables (`test_hooks`). A release build has none of them: the
-# tests of this crate turn the feature on through the dev-dependency on the crate itself.
+# tests of this crate turn the feature on through the dev-dependency on the crate itself. One line for each crate, in name
+# order: a new crate adds its line in its place.
 test-support = [
     "ferrobase-auth/test-support",
-    "ferrobase-data/test-support",
     "ferrobase-build/test-support",
-    "ferrobase-js/test-support",
     "ferrobase-config/test-support",
-    "ferrobase-packages/test-support",
-    "ferrobase-pkg-dav?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
+    "ferrobase-data/test-support",
+    "ferrobase-js/test-support",
+    "ferrobase-packages/test-support",
+    "ferrobase-pkg-dav?/test-support",
     "pkg-fbtest",
 ]
 
@@ -36,19 +37,21 @@ name = "ferrobase-test"
 path = "src/test_main.rs"
 required-features = ["test-support"]
 
+# The tests that need `test-support`, in name order: a new test adds its block in its place.
+
+# It runs `ferrobase build --data`, `ferrobase package` and `serve --test-held-limits` beside a shard of this process.
+[[test]]
+name = "build_data"
+required-features = ["test-support"]
+
 # It runs `ferrobase-test config`, which has the test key `probe.secret`.
 [[test]]
 name = "config_secret_cli"
 required-features = ["test-support"]
 
-# It runs `ferrobase-test serve` and the fault seam of an operation (`FERROBASE_TEST_OP_FAULT`).
+# It runs `ferrobase serve --test-held-limits`, and `serve_until` with the probe of the JS listeners (`TestSeams::listeners`).
 [[test]]
-name = "operation_direct"
-required-features = ["test-support"]
-
-# It runs `ferrobase package` against a `FakeRegistry` and the fault-free binary with the test package `fbtest`.
-[[test]]
-name = "npm_ops"
+name = "js_listeners"
 required-features = ["test-support"]
 
 # It runs `ferrobase serve` and `ferrobase package` against a `FakeRegistry`, with the faults of the test binary.
@@ -56,9 +59,34 @@ required-features = ["test-support"]
 name = "npm_live"
 required-features = ["test-support"]
 
+# It runs `ferrobase package` against a `FakeRegistry` and the fault-free binary with the test package `fbtest`.
+[[test]]
+name = "npm_ops"
+required-features = ["test-support"]
+
+# It runs `ferrobase-test serve` and the fault seam of an operation (`FERROBASE_TEST_OP_FAULT`).
+[[test]]
+name = "operation_direct"
+required-features = ["test-support"]
+
+# It runs `ferrobase-test serve` with the follow routes of the test package `fbtest` (`cx.follow()`).
+[[test]]
+name = "rust_follow"
+required-features = ["test-support"]
+
 # It runs a `TestAuth` server with the schema of the test package `fbtest`.
 [[test]]
 name = "rust_groups"
+required-features = ["test-support"]
+
+# It runs `ferrobase-test serve` with the typed peer handles of the test packages `fbtest` and `fbitipprobe`.
+[[test]]
+name = "rust_handles"
+required-features = ["test-support"]
+
+# It runs `ferrobase serve` with the push route of the test package `fbtest` (`cx.push()`).
+[[test]]
+name = "rust_push"
 required-features = ["test-support"]
 
 # It runs `TestAuth` servers and `ferrobase-test serve` with the wrapped table of the test package `fbtest`.
@@ -71,39 +99,14 @@ required-features = ["test-support"]
 name = "rust_users"
 required-features = ["test-support"]
 
-# It runs `ferrobase serve` with the push route of the test package `fbtest` (`cx.push()`).
-[[test]]
-name = "rust_push"
-required-features = ["test-support"]
-
-# It runs `ferrobase-test serve` with the follow routes of the test package `fbtest` (`cx.follow()`).
-[[test]]
-name = "rust_follow"
-required-features = ["test-support"]
-
-# It runs `ferrobase-test serve` with the typed peer handles of the test packages `fbtest` and `fbitipprobe`.
-[[test]]
-name = "rust_handles"
-required-features = ["test-support"]
-
-# It runs `ferrobase serve --test-held-limits`, and `serve_until` with the probe of the JS listeners (`TestSeams::listeners`).
-[[test]]
-name = "js_listeners"
-required-features = ["test-support"]
-
-# It runs `ferrobase-test instance-open` and reads the sizes of an instance (`Instance::sizes_for_tests`).
-[[test]]
-name = "shard_settings"
-required-features = ["test-support"]
-
 # It runs `ferrobase shard` with its hidden test flags (`--test-hold-boot`, `--test-kept-at-open`).
 [[test]]
 name = "shard_open"
 required-features = ["test-support"]
 
-# It runs `ferrobase build --data`, `ferrobase package` and `serve --test-held-limits` beside a shard of this process.
+# It runs `ferrobase-test instance-open` and reads the sizes of an instance (`Instance::sizes_for_tests`).
 [[test]]
-name = "build_data"
+name = "shard_settings"
 required-features = ["test-support"]
 
 [dependencies]

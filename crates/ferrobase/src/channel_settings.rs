@@ -15,11 +15,11 @@ const fn key(key: &'static str) -> KeySpec {
 }
 
 /// The four keys of channels, each a deployment value (env, flag or file).
-pub const KEYS: [KeySpec; 4] =
-    [key("channels.maxSubscriptions"), key("channels.maxMessageBytes"), key("channels.publishPerSecond"), key("channels.queueMessages")];
+pub const KEYS: &[KeySpec] =
+    &[key("channels.maxSubscriptions"), key("channels.maxMessageBytes"), key("channels.publishPerSecond"), key("channels.queueMessages")];
 
 /// The flag of each key of [`KEYS`].
-pub const FLAGS: [(&str, &str); 4] = [
+pub const FLAGS: &[(&str, &str)] = &[
     ("channels.maxSubscriptions", "--channels-max-subscriptions"),
     ("channels.maxMessageBytes", "--channels-max-message-bytes"),
     ("channels.publishPerSecond", "--channels-publish-per-second"),

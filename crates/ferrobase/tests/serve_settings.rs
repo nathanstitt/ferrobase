@@ -58,217 +58,50 @@ fn s2_a_wrong_value_names_the_key_and_the_file() {
     assert!(plain.contains("--job-retry-base-ms") && !plain.contains("(from "), "{plain}");
 }
 
-#[test]
-fn s3_the_registry_holds_each_flag_of_serve_once() {
+/// Each key of the registries, one line each in key order: the key, its place, its level, whether it repeats, its flag
+/// (`-` for none), and how `dev` takes it (`dev` reads it, `ignored` is a `serve` env name that `dev` does not refuse,
+/// `-` for neither).
+fn key_table() -> String {
     let registry = serve_settings::registry().unwrap();
-    let mut keys: Vec<_> = registry.keys().map(|spec| spec.key).collect();
-    keys.sort_unstable();
-    let mut once = keys.clone();
-    once.dedup();
-    assert_eq!(keys, once, "a key is in the registry twice");
-    // One list of every key, so a failure names the key that is missing or extra. A new key goes in here, in order.
-    let expected = [
-        "auth.accessTokenSeconds",
-        "auth.apiTokenPrefix",
-        "auth.apiTokens.defaultDays",
-        "auth.apiTokens.maxPerUser",
-        "auth.argon2.iterations",
-        "auth.argon2.lanes",
-        "auth.argon2.memoryKiB",
-        "auth.emailChangeMinutes",
-        "auth.eventKeepDays",
-        "auth.firstRole",
-        "auth.hashConcurrency",
-        "auth.impersonation.minutes",
-        "auth.impersonation.notice",
-        "auth.inviteDays",
-        "auth.issuerName",
-        "auth.managerRoles",
-        "auth.mfa.enrolMinutes",
-        "auth.mfa.verifyMinutes",
-        "auth.otp.enabled",
-        "auth.otp.minutes",
-        "auth.passwordMinLength",
-        "auth.refreshGraceSeconds",
-        "auth.resetMinutes",
-        "auth.roles",
-        "auth.sessionIdleDays",
-        "auth.sessionKeepDays",
-        "auth.sessionMaxDays",
-        "auth.signInWith",
-        "auth.stepUpMinutes",
-        "auth.throttle.accountFailures",
-        "auth.throttle.addressFailures",
-        "auth.throttle.mailsPerHour",
-        "auth.throttle.windowMinutes",
-        "auth.urls.emailChange",
-        "auth.urls.invite",
-        "auth.urls.oauthReturn",
-        "auth.urls.oauthReturnNative",
-        "auth.urls.reset",
-        "auth.urls.setup",
-        "auth.urls.verify",
-        "auth.verifyHours",
-        "backup.dir",
-        "backup.keep",
-        "backup.s3.accessKeyId",
-        "backup.s3.bucket",
-        "backup.s3.endpoint",
-        "backup.s3.pathStyle",
-        "backup.s3.prefix",
-        "backup.s3.region",
-        "backup.s3.secretAccessKey",
-        "backup.schedule",
-        "backup.target",
-        "channels.maxMessageBytes",
-        "channels.maxSubscriptions",
-        "channels.publishPerSecond",
-        "channels.queueMessages",
-        "convert.cpuMs",
-        "convert.memoryMb",
-        "convert.requireLandlock",
-        "convert.timeoutMs",
-        "convert.waitMs",
-        "convert.workers",
-        "fetch.allowCidr",
-        "fetch.calls",
-        "fetch.connections",
-        "files.maxUploadMb",
-        "files.s3.accessKeyId",
-        "files.s3.bucket",
-        "files.s3.endpoint",
-        "files.s3.pathStyle",
-        "files.s3.prefix",
-        "files.s3.redirect",
-        "files.s3.region",
-        "files.s3.secretAccessKey",
-        "files.store",
-        "files.unattachedHours",
-        "files.uploads",
-        "files.uploadsPerUser",
-        "files.urlMinutes",
-        "http.allowOrigin",
-        "http.csp",
-        "http.port",
-        "http.publicUrl",
-        "http.sourceMaps",
-        "http.trustedProxy",
-        "listeners.bind",
-        "listeners.bufferMb",
-        "listeners.callLimitMs",
-        "listeners.calls",
-        "listeners.frameMs",
-        "listeners.maxConnections",
-        "listeners.maxConnectionsPerAddress",
-        "listeners.waitMs",
-        "log.keepDays",
-        "log.sentry.dsn",
-        "log.sentry.environment",
-        "log.sentry.sampleRate",
-        "log.sqliteLevel",
-        "mail.from",
-        "mail.replyTo",
-        "mail.sendsPerMinute",
-        "mail.smtp.host",
-        "mail.smtp.password",
-        "mail.smtp.pool",
-        "mail.smtp.port",
-        "mail.smtp.security",
-        "mail.smtp.timeoutSeconds",
-        "mail.smtp.username",
-        "mail.transport",
-        "packages.maxUnpackedMb",
-        "packages.npmRegistry",
-        "packages.npmScopes",
-        "packages.npmToken",
-        "packages.npmTokens",
-        "push.apns.key",
-        "push.apns.keyId",
-        "push.apns.teamId",
-        "push.apns.topic",
-        "push.fcm.serviceAccount",
-        "push.sendsPerMinute",
-        "push.transport",
-        "retention.tombstoneDays",
-        "retention.writeKeyDays",
-        "routes.bodyLimitMb",
-        "routes.calls",
-        "routes.streamLimitMb",
-        "routes.streamLimitMs",
-        "routes.waitMs",
-        "rpc.maxInFlight",
-        "seed.clock",
-        "seed.env",
-        "seed.limitMs",
-        "serverCode.afterHookBacklog",
-        "serverCode.afterHookConcurrency",
-        "serverCode.beforeCommitLimitMs",
-        "serverCode.callLimitMs",
-        "serverCode.failedJobRetentionDays",
-        "serverCode.guardLimitMs",
-        "serverCode.hookDepth",
-        "serverCode.hookLimitMs",
-        "serverCode.jobAttempts",
-        "serverCode.jobConcurrency",
-        "serverCode.jobRetryBaseMs",
-        "serverCode.jobRetryMaxMs",
-        "serverCode.migrationStepLimitMs",
-        "serverCode.runtimeLoadLimitMs",
-        "serverCode.runtimeMemoryMb",
-        "serverCode.runtimeQueueLimit",
-        "serverCode.runtimeQueueWaitMs",
-        "serverCode.serverSessions",
-        "serverCode.sharedCallMemoryMb",
-        "serverCode.sharedIdleRuntimes",
-        "serverCode.sharedThreadMemoryMb",
-        "serverCode.sharedThreads",
-        "serverCode.sharedTurnLimitMs",
-        "serverCode.transactionHookLimitMs",
-        "serverCode.transactionLimitMs",
-        "serverCode.writeRuntimes",
-        // Plan 9-1, Task 3: the 9 keys `shard.*`, `storage.readers` and `storage.maxIdleReaders`.
-        "shard.maxKeptRuntimes",
-        "shard.maxOrgs",
-        "shard.memoryMb",
-        "shard.org.readers",
-        "shard.org.runtimeMemoryMb",
-        "shard.org.sharedCallMemoryMb",
-        "shard.org.sharedThreadMemoryMb",
-        "shard.org.sharedThreads",
-        "shard.org.writeRuntimes",
-        "storage.maxIdleReaders",
-        "storage.readers",
-        "storage.walCeilingMb",
-        "sync.maxClosingSockets",
-        "sync.maxConnections",
-        "sync.maxConnectionsPerUser",
-        "tls.acme.challenge",
-        "tls.acme.directory",
-        "tls.acme.email",
-        "tls.bind",
-        "tls.certFile",
-        "tls.domains",
-        "tls.httpPort",
-        "tls.keyFile",
-        "tls.mode",
-        "tls.port",
-    ];
-    assert_eq!(keys, expected);
-    assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
-    assert_eq!(
-        registry.secret_keys().collect::<Vec<_>>(),
-        vec![
-            "backup.s3.secretAccessKey",
-            "files.s3.secretAccessKey",
-            "log.sentry.dsn",
-            "mail.smtp.password",
-            "packages.npmToken",
-            "packages.npmTokens",
-            "push.apns.key",
-            "push.fcm.serviceAccount"
-        ],
-        "the shipped registry has the secret keys of the backups, of files, of the log, of mail, of npm and of push"
-    );
+    let dev = serve_settings::dev_registry().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let flags = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap().flag_names;
+    let mut keys: std::collections::BTreeSet<String> = registry.keys().map(|spec| spec.key.to_string()).collect();
+    keys.extend(dev.keys().map(|spec| spec.key.to_string()));
+    keys.extend(flags.keys().cloned());
+    let mut table = String::new();
+    for key in keys {
+        let spec = registry.spec(&key).or_else(|| dev.spec(&key));
+        let (place, level, repeat) = spec.map_or_else(
+            || ("-".to_string(), "-".to_string(), "-".to_string()),
+            |spec| (format!("{:?}", spec.place), format!("{:?}", spec.level), spec.repeat.to_string()),
+        );
+        let flag = flags.get(&key).map_or("-", String::as_str);
+        let in_dev = if dev.spec(&key).is_some() {
+            "dev"
+        } else if dev.is_ignored_env_name(&ferrobase_config::Registry::env_name(&key)) {
+            "ignored"
+        } else {
+            "-"
+        };
+        table.push_str(&format!("{key} {place} {level} {repeat} {flag} {in_dev}\n"));
+    }
+    table
+}
+
+/// The registries and the flags of the keys are the ones of `fixtures/keys.txt`: one line for each key, so a failure
+/// names the key that is missing, extra or changed. A new key adds its line there, in key order, so two changes that
+/// each add a key change different lines.
+#[test]
+fn s3_the_keys_are_the_ones_of_the_fixture() {
+    let table = key_table();
+    let expected = include_str!("fixtures/keys.txt");
+    let actual: Vec<&str> = table.lines().collect();
+    let wanted: Vec<&str> = expected.lines().collect();
+    let missing: Vec<&&str> = wanted.iter().filter(|line| !actual.contains(line)).collect();
+    let extra: Vec<&&str> = actual.iter().filter(|line| !wanted.contains(line)).collect();
+    assert!(missing.is_empty() && extra.is_empty(), "missing: {missing:#?}\nextra: {extra:#?}");
+    assert_eq!(table, expected, "the lines of fixtures/keys.txt are in key order");
 }
 
 /// The keys of the S3 store resolve with their defaults; a `files.s3.*` key with the local store is noted.
