@@ -27,7 +27,11 @@ use std::{
 };
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
-use common::{PUBLIC_URL, copy_dir, example_copy, ferrobase, in_process::prebuilt_of, private_dir, token_for, wait_guarded};
+use common::{
+    PUBLIC_URL, copy_dir, example_copy, ferrobase,
+    in_process::{convert_worker, prebuilt_of},
+    private_dir, token_for, wait_guarded,
+};
 use ferrobase::shard::{HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, Shard, ShardCode, ShardSeams, config_router};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, TestClock, test_id};
 use serde_json::{Value, json};
@@ -105,7 +109,8 @@ impl Org {
 /// A shard in this process whose timer is `clock`.
 fn shard_with(seams: ShardSeams) -> (Arc<Shard>, TestClock) {
     let clock = TestClock::at(1_000_000);
-    let shard = Shard::with_timer(Default::default(), ferrobase_log::LogRoutes::new(false), seams, Arc::new(clock.clone()));
+    let shard =
+        Shard::with_timer(Default::default(), ferrobase_log::LogRoutes::new(false), convert_worker(), seams, Arc::new(clock.clone()));
     (Arc::new(shard), clock)
 }
 

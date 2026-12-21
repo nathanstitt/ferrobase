@@ -4674,6 +4674,7 @@ Each key of the registry has a level. These keys are keys of the shard:
 - The size keys `serverCode.writeRuntimes`, `serverCode.sharedThreads`, `serverCode.runtimeMemoryMb`, `serverCode.sharedCallMemoryMb`, `serverCode.sharedThreadMemoryMb`.
 - `fetch.allowCidr`. An org file can give it only to narrow the ranges of the supervisor. Each range of the org must be inside a range of the supervisor.
 - The keys `shard.*` (see below).
+- The keys `convert.*` (see "The convert service of the shard").
 
 Only the supervisor gives a key of the shard, in `set` or in its env file. The files of the org are `<data>/.env`, `<data>/ferrobase.toml` and the `package.json` of the app. A key of the shard in a file of the org refuses the open with `shard_level_key`. An admin write of the settings of an org also gets `shard_level_key` for these keys:
 
@@ -4715,6 +4716,10 @@ The ceilings of the shard:
 | `shard.maxKeptRuntimes` | 32 | The most runtimes that the engines of all orgs kept aside. Past it, the shard closes each org and exits with code 70. |
 
 The memory check counts limits, not use. With the default sizes an org counts 144 MiB: two runtimes of 64 MiB and one shared call of 16 MiB. Thus with the default `shard.memoryMb` the check stops the opens first, at 56 orgs. To open more orgs, the supervisor sets a higher `shard.memoryMb` or smaller sizes. For 550 orgs, `shard.memoryMb` is about 79200. The count of kept runtimes only increases. A kept runtime is never freed, also when its org closes.
+
+### The convert service of the shard
+
+A shard has one convert service for all its orgs (see "Convert"). The keys `convert.*` set it, with `--set` on the command line of the shard, for example `--set convert.workers=4`. Thus `convert.workers` is the most conversions that run at one time in the shard, for all orgs together. A conversion of an org that gets no place within `convert.waitMs` fails with `server_busy`. A key `convert.*` in the `set` of an open refuses the open with `shard_level_key`. A conversion of an org counts in the conversions, mails and fetches of its call, as in `serve`, and its log lines go to the org. A standalone `serve` has its own convert service, from its own settings.
 
 ### Logs of each org
 

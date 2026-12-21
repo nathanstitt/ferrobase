@@ -286,7 +286,7 @@ struct Scene {
 
 impl Scene {
     fn start() -> Scene {
-        let shard = Arc::new(Shard::new(Default::default(), ferrobase_log::LogRoutes::new(false)));
+        let shard = Arc::new(Shard::new(Default::default(), ferrobase_log::LogRoutes::new(false), common::in_process::convert_worker()));
         let dir = private_dir();
         let socket = dir.path().join("http.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();

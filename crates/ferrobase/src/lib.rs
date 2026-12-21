@@ -1384,6 +1384,9 @@ struct StartParts {
     /// The supervisor of an org of a shard (plan 9-1, ruling 22); `None` for a standalone start, whose packages send
     /// their events to no one.
     supervisor: Option<Arc<dyn ferrobase_packages::Supervisor>>,
+    /// The one convert service of the shard, for an org of a shard; `None` for a standalone start, which makes its own
+    /// from `settings.convert`.
+    convert: Option<Arc<ferrobase_convert::service::Convert>>,
 }
 
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
@@ -1399,11 +1402,15 @@ async fn start(
     mut settings: Settings,
     parts: StartParts,
 ) -> anyhow::Result<Started> {
-    let StartParts { auth_timer, counts, held, supervisor } = parts;
+    let StartParts { auth_timer, counts, held, supervisor, convert: shard_convert } = parts;
     let timer = hook_timer(&settings);
     // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
-    // operation and the test route share it. No other path starts one.
-    let convert = Arc::new(convert_settings::service_of(settings.convert)?);
+    // operation and the test route share it. An org of a shard takes the one of the shard; a standalone start makes its
+    // own. No other path starts one.
+    let convert = match shard_convert {
+        Some(convert) => convert,
+        None => Arc::new(convert_settings::service_of(settings.convert)?),
+    };
     check_data_dir(data, settings.allow_acl)?;
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;

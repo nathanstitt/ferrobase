@@ -15,7 +15,7 @@ use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _, path::Path};
 
 use common::{
     PUBLIC_URL, example_copy, ferrobase, ferrobase_test, guarded_output,
-    in_process::{backup_in, org_layers, prebuilt_of},
+    in_process::{backup_in, convert_service, org_layers, prebuilt_of},
     private_dir,
 };
 use ferrobase::{
@@ -119,6 +119,7 @@ impl Org {
                 layers,
                 log_routes: ferrobase_log::LogRoutes::new(false),
                 supervisor: std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor),
+                convert: convert_service(),
             },
         }
     }

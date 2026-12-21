@@ -4,6 +4,20 @@ use std::{path::Path, sync::Arc};
 
 use super::PUBLIC_URL;
 
+/// The command of a convert worker in a test: the binary `ferrobase` (the test binary is no worker).
+pub fn convert_worker() -> ferrobase_convert::service::WorkerCommand {
+    ferrobase_convert::service::WorkerCommand {
+        program: env!("CARGO_BIN_EXE_ferrobase").into(),
+        args: vec![std::ffi::OsString::from("convert-worker")],
+    }
+}
+
+/// A convert service with the default settings and the worker [`convert_worker`], for the embedding of a supervised
+/// instance that a test opens with no shard.
+pub fn convert_service() -> Arc<ferrobase_convert::service::Convert> {
+    Arc::new(ferrobase_convert::service::Convert::new(ferrobase_convert::service::ConvertSettings::default(), convert_worker()))
+}
+
 /// The layers of an org of a shard (plan 9-1, ruling 7): the public URL [`PUBLIC_URL`] in `set`, and the env file
 /// `<dir>/supervisor.env` (mode 0600) with the lines `env`. `dir` must be a private directory outside the app.
 pub fn org_layers(dir: &Path, env: &str) -> ferrobase::shard_settings::OrgLayers {

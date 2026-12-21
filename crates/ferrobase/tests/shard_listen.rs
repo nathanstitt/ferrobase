@@ -22,7 +22,7 @@ use std::{
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
     PUBLIC_URL, example_copy,
-    in_process::prebuilt_of,
+    in_process::{convert_worker, prebuilt_of},
     private_dir,
     shard::{guarded, read_all, supervisor_dir, text_of},
 };
@@ -109,6 +109,7 @@ impl Harness {
         let shard = Arc::new(Shard::with_timer(
             Default::default(),
             ferrobase_log::LogRoutes::new(false),
+            convert_worker(),
             ShardSeams::default(),
             Arc::new(clock.clone()),
         ));

@@ -11,7 +11,7 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
     copy_dir, example_copy,
-    in_process::{backup_in, org_layers, prebuilt_of},
+    in_process::{backup_in, convert_service, org_layers, prebuilt_of},
     private_dir,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings};
@@ -60,6 +60,7 @@ impl Org {
                 layers: org_layers(self.supervisor.path(), ""),
                 log_routes: ferrobase_log::LogRoutes::new(false),
                 supervisor: Arc::new(ferrobase_packages::supervisor::NoSupervisor),
+                convert: convert_service(),
             },
         }
     }

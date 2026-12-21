@@ -38,6 +38,10 @@ pub enum Embedding {
         log_routes: ferrobase_log::LogRoutes,
         /// The supervisor of the org (plan 9-1, ruling 22): the events of its packages go there.
         supervisor: Arc<dyn ferrobase_packages::Supervisor>,
+        /// The one convert service of the shard: the org converts with it in the place of a service of its own, so the
+        /// places of `convert.workers` are for all orgs of the process together. A call of the org runs in its `org`
+        /// span, so its lines go to the org.
+        convert: Arc<ferrobase_convert::service::Convert>,
     },
 }
 
@@ -106,7 +110,7 @@ pub struct Instance {
     rust: Arc<rust_runtime::RustRunning>,
     mailer: Arc<mail_service::MailService>,
     push: Arc<push_service::PushService>,
-    /// The convert service of the instance, kept for the stop.
+    /// The convert service of the instance (with `Supervised`, a clone of the one of the shard), kept for the stop.
     convert: Arc<ferrobase_convert::service::Convert>,
     files: Arc<ferrobase_data::files::Files>,
     cron: Option<Arc<Cron>>,
@@ -269,11 +273,11 @@ impl Instance {
         let AuthServe { timer: auth_timer, api, opened } = auth;
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends) = (settings.test.kill_writer, settings.test.hold_job_ends);
-        let supervisor = match &embedding {
-            Embedding::Standalone { .. } => None,
-            Embedding::Supervised { supervisor, .. } => Some(Arc::clone(supervisor)),
+        let (supervisor, shard_convert) = match &embedding {
+            Embedding::Standalone { .. } => (None, None),
+            Embedding::Supervised { supervisor, convert, .. } => (Some(Arc::clone(supervisor)), Some(Arc::clone(convert))),
         };
-        let parts = StartParts { auth_timer, counts: engine_counts.clone(), held, supervisor };
+        let parts = StartParts { auth_timer, counts: engine_counts.clone(), held, supervisor, convert: shard_convert };
         let Started {
             lock,
             log,
@@ -746,7 +750,8 @@ impl Instance {
         // each mail that waits for a worker; a mail that a worker already sends ends with it or at that drop. The sender
         // ends its runtime without a wait, so a send in progress is not waited for.
         drop(mailer);
-        // A conversion that runs ends with its call; the service has no task of its own.
+        // A conversion that runs ends with its call; the service has no task of its own. With `Supervised` this is a clone
+        // of the service of the shard, which stays for the other orgs and stops at the drop of the shard.
         drop(convert);
         // As the mail service: the pool holds the push service too, and a send in progress ends with its call.
         drop(push);

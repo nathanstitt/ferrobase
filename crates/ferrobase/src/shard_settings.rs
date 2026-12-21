@@ -111,7 +111,7 @@ impl OrgSizes {
     }
 }
 
-/// The settings of a shard: its ceilings (ruling 12) and the sizes of each org (ruling 11).
+/// The settings of a shard: its ceilings (ruling 12), the sizes of each org (ruling 11) and its convert service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShardSettings {
     /// `shard.maxOrgs`: the most orgs that are open at one time; one more open is `shard_full`.
@@ -122,6 +122,9 @@ pub struct ShardSettings {
     pub memory_mb: u64,
     /// `shard.org.*`: the sizes of each org.
     pub org: OrgSizes,
+    /// `convert.*`: the one convert service of the shard. Each org converts with it, so its places are for all orgs
+    /// together.
+    pub convert: ferrobase_convert::service::ConvertSettings,
 }
 
 impl Default for ShardSettings {
@@ -131,6 +134,7 @@ impl Default for ShardSettings {
             max_kept_runtimes: DEFAULT_MAX_KEPT_RUNTIMES,
             memory_mb: DEFAULT_MEMORY_MB,
             org: OrgSizes::default(),
+            convert: ferrobase_convert::service::ConvertSettings::default(),
         }
     }
 }
@@ -170,6 +174,7 @@ impl ShardSettings {
             max_kept_runtimes: size("shard.maxKeptRuntimes", usize::MAX, defaults.max_kept_runtimes)?,
             memory_mb: number("shard.memoryMb", u64::MAX, defaults.memory_mb)?,
             org,
+            convert: crate::convert_settings::resolve(&crate::convert_settings::ConvertGiven::default(), layers, registry)?,
         })
     }
 }
@@ -358,7 +363,13 @@ pub(crate) struct OrgStart {
 /// `shard_level_key` for a key of the shard in a file of the org (the `.env`, `ferrobase.toml`, `package.json`) or a
 /// `fetch.allowCidr` of the org that widens the one of the supervisor; `private_target` for an egress target of an org
 /// file on a loopback or private host; a refusal of the checks of the layers, or a value that does not fit its key.
+/// `shard_level_key` also for a key `convert.*` in `set`: the shard has one convert service, made from the settings of
+/// the shard command, so a value of one org would have no effect.
 pub(crate) fn org_start(org: &OrgLayers, data: &Path, app: &Path, prebuilt: Option<&Path>, base: Settings) -> anyhow::Result<OrgStart> {
+    if let Some(key) = org.set.keys().find(|key| crate::convert_settings::KEYS.iter().any(|spec| spec.key == key.as_str())) {
+        let message = format!("the key {key} is of the shard command (--set {key}=...): the shard has one convert service for all orgs");
+        return Err(StartRefusal::new("shard_level_key", message).into());
+    }
     let registry = base.registry_or_default()?;
     let mut set = OrgSizes::default().set_entries();
     set.extend(org.set.iter().map(|(key, value)| (key.clone(), value.clone())));

@@ -39,6 +39,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
+use ferrobase_convert::service::WorkerCommand;
 use ferrobase_js::EngineCounts;
 use ferrobase_sync::server::CLOSE_SERVICE_RESTART;
 use futures_util::{
@@ -425,6 +426,11 @@ struct Inner {
     failed: tokio::sync::watch::Sender<bool>,
     /// The timer of the drains and of the limits of the shard.
     timer: Arc<dyn ferrobase_sync::time::Timer>,
+    /// The one convert service of the shard, from `settings.convert`: each org converts with it, so `convert.workers`
+    /// is the count of workers of the process, not of each org. Each instance holds a clone until its close; the
+    /// service stops when the last holder drops, after each org closed. It has no task of its own: each call runs on a
+    /// task that keeps the span of its caller, so its lines go to the org that converts.
+    convert: Arc<ferrobase_convert::service::Convert>,
     #[cfg(feature = "test-support")]
     seams: ShardSeams,
     #[cfg(feature = "test-support")]
@@ -444,17 +450,18 @@ pub struct Shard {
 }
 
 impl Shard {
-    /// A shard with no org, with the ceilings and the org sizes of `settings`. Each org gets its own delivery in
-    /// `log_routes`, whose dispatch is the global subscriber of the process.
+    /// A shard with no org, with the ceilings, the org sizes and the convert service of `settings`. Each org gets its
+    /// own delivery in `log_routes`, whose dispatch is the global subscriber of the process. `worker` is the command of
+    /// a convert worker (`convert_settings::worker_command`, this binary).
     #[must_use]
-    pub fn new(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes) -> Shard {
-        Shard::with_seams(settings, log_routes, ShardSeams::default())
+    pub fn new(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes, worker: WorkerCommand) -> Shard {
+        Shard::with_seams(settings, log_routes, worker, ShardSeams::default())
     }
 
     /// A shard as [`Shard::new`], with the seams of the tests.
     #[must_use]
-    pub fn with_seams(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes, seams: ShardSeams) -> Shard {
-        Shard::with_timer(settings, log_routes, seams, Arc::new(ferrobase_sync::time::SystemTimer))
+    pub fn with_seams(settings: ShardSettings, log_routes: ferrobase_log::LogRoutes, worker: WorkerCommand, seams: ShardSeams) -> Shard {
+        Shard::with_timer(settings, log_routes, worker, seams, Arc::new(ferrobase_sync::time::SystemTimer))
     }
 
     /// A shard as [`Shard::with_seams`], whose drains and limits wait on `timer` (a test gives a clock that it moves).
@@ -462,12 +469,15 @@ impl Shard {
     pub fn with_timer(
         settings: ShardSettings,
         log_routes: ferrobase_log::LogRoutes,
+        worker: WorkerCommand,
         seams: ShardSeams,
         timer: Arc<dyn ferrobase_sync::time::Timer>,
     ) -> Shard {
         // A build without the feature `test-support` has seams with no field.
         #[cfg(not(feature = "test-support"))]
         let ShardSeams {} = seams;
+        // Made outside the span of an org: its one line about Landlock is of the shard.
+        let convert = Arc::new(ferrobase_convert::service::Convert::new(settings.convert, worker));
         Shard {
             inner: Arc::new(Inner {
                 table: Mutex::new(Table::default()),
@@ -477,6 +487,7 @@ impl Shard {
                 kept_over: tokio::sync::watch::Sender::new(false),
                 failed: tokio::sync::watch::Sender::new(false),
                 timer,
+                convert,
                 #[cfg(feature = "test-support")]
                 seams,
                 #[cfg(feature = "test-support")]
@@ -664,7 +675,8 @@ impl Shard {
     /// The stop of the shard (ruling 23): each open is refused from now on, and the stop waits for each boot that runs
     /// for up to the default drain (10 s). Then each org closes as `close` does, with the default drain, all in parallel;
     /// a close that runs already is awaited. The sync sockets get 1012 ("service restart"), so that their clients
-    /// connect again at once. A boot that ends after the wait closes its own instance.
+    /// connect again at once. A boot that ends after the wait closes its own instance. The convert service of the shard
+    /// does not stop here: it stops once, at the drop of the shard, after each org closed and dropped its clone.
     ///
     /// # Errors
     ///
@@ -824,7 +836,7 @@ impl Inner {
 
     /// Opens the `Instance` of `request` with `Supervised` on `data`, the canonical data directory that the checks of the
     /// open used (a link made after the checks cannot send the boot to another directory): the `set` of the request with
-    /// the sizes of the shard above it, and the log routes of the shard. The one trusted proxy of the org is
+    /// the sizes of the shard above it, the log routes and the convert service of the shard. The one trusted proxy of the org is
     /// [`TRUSTED_PROXY`], in the place of a value of `set` (ruling 18): each request of the HTTP socket comes from
     /// [`HTTP_PEER`], so the auth layer reads the client address from `X-Forwarded-For`.
     async fn open_instance(&self, request: &OpenRequest, data: &Path, counts: Arc<EngineCounts>) -> anyhow::Result<Opened> {
@@ -844,6 +856,7 @@ impl Inner {
                 layers,
                 log_routes: self.log_routes.clone(),
                 supervisor,
+                convert: Arc::clone(&self.convert),
             },
         };
         Instance::open(spec).await
@@ -1027,6 +1040,8 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
         }
         dirs.push(check_socket_dir(path, euid)?);
     }
+    // Before a socket is bound: a shard that cannot start a convert worker does not start.
+    let worker = crate::convert_settings::worker_command()?;
     // Before the ready line: a SIGTERM after it always reaches the stop.
     let stop = crate::stop_signal().context("the shard cannot catch SIGTERM and SIGINT")?;
     let mut bound = BoundSockets(Vec::new());
@@ -1035,7 +1050,7 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
     let listen_listener = bind_socket(&args.listen_socket, &dirs[2], &mut bound)?;
     #[cfg(feature = "test-support")]
     let hold_boots = args.seams.hold_boots;
-    let shard = Arc::new(Shard::with_seams(settings, log_routes, args.seams));
+    let shard = Arc::new(Shard::with_seams(settings, log_routes, worker, args.seams));
     #[cfg(feature = "test-support")]
     if hold_boots {
         let released = Arc::downgrade(&shard);
@@ -1097,9 +1112,14 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
 /// secret: only the process environment gives it (`FERROBASE_LOG_SENTRY_DSN`), as for `serve`.
 const SHARD_LOG_KEYS: [&str; 2] = ["log.sentry.environment", "log.sentry.sampleRate"];
 
-/// The settings of the shard from its `--set` values: each key must be a key `shard.*` or a key of
-/// [`SHARD_LOG_KEYS`]. The settings of an org come in its open, never from the command line or the environment of the
-/// shard.
+/// True for a key of the one convert service of the shard (`convert.*`).
+fn is_convert_key(key: &str) -> bool {
+    crate::convert_settings::KEYS.iter().any(|spec| spec.key == key)
+}
+
+/// The settings of the shard from its `--set` values: each key must be a key `shard.*`, a key `convert.*` (the one
+/// convert service of the shard) or a key of [`SHARD_LOG_KEYS`]. The settings of an org come in its open, never from
+/// the command line or the environment of the shard.
 fn shard_settings_of(set: &[(String, String)]) -> anyhow::Result<ShardSettings> {
     if set.iter().any(|(key, _)| key == crate::log_service::DSN_KEY) {
         bail!(
@@ -1108,13 +1128,15 @@ fn shard_settings_of(set: &[(String, String)]) -> anyhow::Result<ShardSettings> 
             ferrobase_config::Registry::env_name(crate::log_service::DSN_KEY)
         );
     }
-    if let Some((key, _)) = set.iter().find(|(key, _)| !key.starts_with("shard.") && !SHARD_LOG_KEYS.contains(&key.as_str())) {
+    if let Some((key, _)) =
+        set.iter().find(|(key, _)| !key.starts_with("shard.") && !is_convert_key(key) && !SHARD_LOG_KEYS.contains(&key.as_str()))
+    {
         bail!(
-            "--set {key}: the shard takes only the keys shard.*, log.sentry.environment and log.sentry.sampleRate; the supervisor gives each setting of an org in its open"
+            "--set {key}: the shard takes only the keys shard.*, convert.*, log.sentry.environment and log.sentry.sampleRate; the supervisor gives each setting of an org in its open"
         );
     }
     let registry = crate::serve_settings::registry()?;
-    let shard_keys = set.iter().filter(|(key, _)| key.starts_with("shard.")).cloned().collect();
+    let shard_keys = set.iter().filter(|(key, _)| key.starts_with("shard.") || is_convert_key(key)).cloned().collect();
     let layers = ferrobase_config::Layers { set_flags: shard_keys, ..ferrobase_config::Layers::default() };
     ShardSettings::resolve(&layers, &registry)
 }
@@ -1285,6 +1307,18 @@ mod tests {
         }
         send::<OrgApp>();
         let _ = (open_is_send, close_is_send);
+    }
+
+    /// The shard command takes the keys `convert.*` of its one convert service; the twin: a key of an org is refused.
+    #[test]
+    fn the_shard_command_takes_the_convert_keys() {
+        let set = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
+        let settings = shard_settings_of(&set("convert.workers", "3")).unwrap();
+        assert_eq!(settings.convert.workers, 3);
+        assert_eq!(shard_settings_of(&[]).unwrap().convert, ferrobase_convert::service::ConvertSettings::default());
+        assert!(shard_settings_of(&set("convert.workers", "0")).is_err(), "a value out of its range");
+        let refused = shard_settings_of(&set("convert.bogus", "1")).unwrap_err().to_string();
+        assert!(refused.contains("takes only the keys shard.*, convert.*"), "{refused}");
     }
 
     /// Ruling 12: the need of an org of the default sizes: 2 write runtimes of 64 MiB and 1 call place of 16 MiB.

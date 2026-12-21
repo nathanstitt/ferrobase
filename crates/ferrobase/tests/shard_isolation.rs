@@ -28,7 +28,7 @@ use std::{
 
 use common::{
     PUBLIC_URL, copy_dir, example_copy,
-    in_process::{prebuilt_of, process_log_routes},
+    in_process::{convert_worker, prebuilt_of, process_log_routes},
     private_dir,
     shard::{HttpConn, WebSocket, guarded, next_frame, supervisor_dir, text_of, websocket},
     token_for,
@@ -176,7 +176,7 @@ struct Scene {
 impl Scene {
     /// A shard with the default settings: `shard.maxKeptRuntimes` is 32.
     fn start() -> Scene {
-        let shard = Arc::new(Shard::new(ShardSettings::default(), process_log_routes().clone()));
+        let shard = Arc::new(Shard::new(ShardSettings::default(), process_log_routes().clone(), convert_worker()));
         let dir = private_dir();
         let (http, listen) = (dir.path().join("http.sock"), dir.path().join("listen.sock"));
         ferrobase_log::spawn(serve_http(tokio::net::UnixListener::bind(&http).unwrap(), Arc::clone(&shard)));

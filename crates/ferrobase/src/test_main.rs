@@ -254,7 +254,10 @@ async fn instance_open(
             let log_routes = ferrobase_log::LogRoutes::new(false);
             // `instance-open` has no supervisor that reads the events of the org: they go nowhere.
             let supervisor = std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor);
-            (ferrobase::Embedding::Supervised { org, layers, log_routes, supervisor }, ferrobase::AuthStart::default())
+            // The convert service that a shard gives each org; `instance-open` converts nothing, so the defaults do.
+            let worker = ferrobase::convert_settings::worker_command()?;
+            let convert = std::sync::Arc::new(ferrobase_convert::service::Convert::new(Default::default(), worker));
+            (ferrobase::Embedding::Supervised { org, layers, log_routes, supervisor, convert }, ferrobase::AuthStart::default())
         }
         None => (ferrobase::Embedding::Standalone { port }, ferrobase::AuthStart { set, ..Default::default() }),
     };

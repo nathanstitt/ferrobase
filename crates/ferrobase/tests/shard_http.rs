@@ -22,7 +22,7 @@ use std::{
 
 use common::{
     PUBLIC_URL, copy_dir, example_copy,
-    in_process::prebuilt_of,
+    in_process::{convert_worker, prebuilt_of},
     private_dir,
     shard::{HttpConn, WebSocket, guarded, next_frame, supervisor_dir, websocket},
     token_for,
@@ -112,6 +112,7 @@ impl Scene {
         let shard = Arc::new(Shard::with_timer(
             Default::default(),
             ferrobase_log::LogRoutes::new(false),
+            convert_worker(),
             ShardSeams::default(),
             Arc::new(clock.clone()),
         ));

@@ -21,7 +21,7 @@ use std::path::Path;
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
     copy_dir, example_copy,
-    in_process::{backup_in, org_layers, prebuilt_of, process_log_routes},
+    in_process::{backup_in, convert_service, org_layers, prebuilt_of, process_log_routes},
     private_dir,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
@@ -125,6 +125,7 @@ impl Two {
                 layers: org_layers(org.supervisor.path(), &env),
                 log_routes: routes().clone(),
                 supervisor: std::sync::Arc::new(ferrobase_packages::supervisor::NoSupervisor),
+                convert: convert_service(),
             },
         }
     }
