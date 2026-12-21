@@ -29,7 +29,7 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 
-mod support;
+use crate::support;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,

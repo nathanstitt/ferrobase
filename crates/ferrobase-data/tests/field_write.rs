@@ -5,11 +5,9 @@ use std::path::Path;
 use ferrobase_data::{Authority, CollectionName, Database, Op, Options, PackageName, Row, Schema, User, Value, WriteError, test_id};
 use serde_json::json;
 
-mod support;
+use crate::support;
 
-#[path = "support/before.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the hook support")]
-mod before;
+use crate::before;
 
 /// `pay`: `salary` is readable by the row's owner and an admin, and writable by an admin; `locked` is
 /// writable by the row's owner (a rule that reads the row); `rate` (real) and `meta` (json) are

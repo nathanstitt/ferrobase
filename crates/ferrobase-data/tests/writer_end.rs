@@ -2,7 +2,7 @@
 //! stops the server so that its supervisor starts it again; and a write that reaches a writer that has stopped (an
 //! orderly stop on SIGTERM, or a writer that died) is `server_busy`, so that the client sends it again after the
 //! restart.
-mod support;
+use crate::support;
 
 use std::path::Path;
 

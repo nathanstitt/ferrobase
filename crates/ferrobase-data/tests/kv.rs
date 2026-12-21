@@ -3,10 +3,8 @@
 //! it, a set in a transaction exists exactly when it commits, a package sees only its own rows, and neither a client nor
 //! raw SQL reaches the table. A test of "no row" has its twin that makes the row. The clock of the database is a
 //! `TestClock` that only the test moves: no sleep, no bound on elapsed time.
-#[path = "support/scripted.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
-mod scripted;
-mod support;
+use crate::scripted;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

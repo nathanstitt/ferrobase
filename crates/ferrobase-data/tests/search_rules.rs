@@ -2,11 +2,8 @@
 //! field read rules on fields outside the index, users, rows and searches, the rows of a search equal the rows of
 //! `Database::query` for that user and filter that the model matcher keeps: the same ids and the same projected rows.
 //! So no row outside the read rule and no hidden field is in a search.
-#[path = "support/search_fixture.rs"]
-mod search_fixture;
-#[path = "support/search_model.rs"]
-mod search_model;
-mod support;
+use crate::search_fixture;
+use crate::search_model;
 
 use std::{cell::RefCell, collections::BTreeMap};
 

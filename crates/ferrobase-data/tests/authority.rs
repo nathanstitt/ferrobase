@@ -8,9 +8,8 @@ use ferrobase_data::{
     test_id,
 };
 
-#[path = "support/scan.rs"]
-mod scan;
-mod support;
+use crate::scan;
+use crate::support;
 
 /// `notes`: each rule is "the row's owner is the user"; `pinned` is writable by an admin only. `tags`
 /// has a relation to `notes`, for the relation check.

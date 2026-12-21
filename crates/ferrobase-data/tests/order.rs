@@ -24,7 +24,7 @@ fn server_code_defaults_nulls_to_first_and_the_wire_form_requires_it() {
     assert!(ferrobase_data::server_code_order(&json!([{"field": "title", "direction": "asc", "nulls": "middle"}])).is_err());
 }
 
-mod support;
+use crate::support;
 
 /// `items`: one field of each orderable kind, a json field, `secret` (readable by the row's owner: a
 /// rule that reads the row; required, so it is null only where it is hidden) and `grade` (readable by

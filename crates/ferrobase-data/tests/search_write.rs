@@ -7,8 +7,7 @@ use ferrobase_data::{Database, Options, Schema};
 use rusqlite::config::DbConfig;
 use tempfile::TempDir;
 
-#[path = "support/fts_fixture.rs"]
-mod fts_fixture;
+use crate::fts_fixture;
 
 use fts_fixture::{TOKENIZE_WORDS, index_sql};
 

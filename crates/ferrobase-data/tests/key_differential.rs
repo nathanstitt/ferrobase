@@ -22,7 +22,7 @@ use proptest::{
     test_runner::{Config, FileFailurePersistence, TestRunner},
 };
 
-mod support;
+use crate::support;
 
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 const OWNERS: [&str; 2] = ["alice", "bob"];

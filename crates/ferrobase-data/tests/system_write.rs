@@ -1,8 +1,6 @@
 //! `Database::system_write` (part 1c, spec 5.4): a write batch of the server with no row rule and no field write rule,
 //! with the type checks and the change capture, and a closure on the same transaction.
-#[path = "support/auth_fixture.rs"]
-mod auth_fixture;
-mod support;
+use crate::auth_fixture;
 
 use auth_fixture::{GUARD, id, insert_user, notes, open, row, text, users};
 use ferrobase_data::{Op, User, Value, WriteError};

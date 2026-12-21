@@ -4,7 +4,7 @@
 //! with a delta, the rows that a client held at N for the subscription, with the delta applied (upsert
 //! `rows`, remove `deletes`), equal a fresh snapshot of the subscription at the delta's `seq`. The delta
 //! has no row that the user may not read now and no field that the user may not read.
-mod support;
+use crate::support;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

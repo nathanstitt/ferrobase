@@ -34,9 +34,7 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 
-#[path = "support/expand_fixture.rs"]
-mod expand_fixture;
-mod support;
+use crate::expand_fixture;
 
 use expand_fixture::{capped_at, id, name, name_of, open, put, text, user};
 use ferrobase_data::test_id;

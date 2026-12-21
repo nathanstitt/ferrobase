@@ -11,9 +11,7 @@ use ferrobase_data::{
     MAX_SNAPSHOT_ROWS, NodeRows, Nulls, Op, OrderTerm, Resume, ResumeRefusal, Row, RowId, Scalar, User, Value, Window, WindowEnd,
 };
 
-#[path = "support/expand_fixture.rs"]
-mod expand_fixture;
-mod support;
+use crate::expand_fixture;
 
 use expand_fixture::{capped_at, id, name, name_of, open, put, text, user};
 use ferrobase_data::test_id;

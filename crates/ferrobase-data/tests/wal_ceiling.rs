@@ -11,9 +11,8 @@ use ferrobase_data::{
     QueryError, Row, Schema, Value, test_id,
 };
 
-#[path = "support/events.rs"]
-mod events;
-mod support;
+use crate::events;
+use crate::support;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,

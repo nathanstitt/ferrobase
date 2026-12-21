@@ -1,5 +1,5 @@
 //! The `_seq` column, the tombstones, the horizon and the trim (spec section 7).
-mod support;
+use crate::support;
 
 use std::{
     collections::BTreeMap,
@@ -96,7 +96,7 @@ fn timed(work: impl FnOnce()) -> f64 {
 }
 
 /// The write cost that spec section 16 (risk 6) asks to measure before and after `_seq` and the
-/// tombstones. Run it with `cargo test --release -p ferrobase-data --test seq -- --ignored --nocapture`.
+/// tombstones. Run it with `cargo test --release -p ferrobase-data --test integration seq:: -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, not a check; run it by hand in a release build"]
 fn write_benchmark() {

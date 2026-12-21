@@ -1,10 +1,8 @@
 //! The commit watch (`Database::commit_wake`, ruling 9 and 10 of core-groups): it moves to the `seq` of a commit
 //! after `on_commit` returned, and a rolled-back write does not move it. Each test waits on the watch or on the
 //! commit; no test sleeps.
-#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
-#[path = "support/scripted.rs"]
-mod scripted;
-mod support;
+use crate::scripted;
+use crate::support;
 
 use std::{
     os::unix::fs::PermissionsExt,

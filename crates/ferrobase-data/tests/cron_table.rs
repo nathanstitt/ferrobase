@@ -1,7 +1,7 @@
 //! The schedule table of the cron (docs/plans/2026-12-12-js-runtime-3b.md, ruling 22; Task 9): a fire enqueues the job once
 //! for one due time, a sync keeps the next run of a schedule that did not change and drops one that is gone, a package
 //! sees only its own rows, and raw SQL cannot reach the table. The clock is a `TestClock` that only the test moves.
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

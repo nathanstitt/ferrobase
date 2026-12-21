@@ -2,11 +2,9 @@
 //! their bounds, the progress handler, and the capture of raw changes for the change feed. A test that needs time
 //! uses a `SteppingTimer`: each read of the time moves it one minute, so no real time passes and a statement that
 //! never ends is stopped by the reads of its progress handler.
-#[path = "support/events.rs"]
-mod events;
-#[path = "support/scripted.rs"]
-mod scripted;
-mod support;
+use crate::events;
+use crate::scripted;
+use crate::support;
 
 use std::{
     sync::{
@@ -1131,7 +1129,7 @@ const SMALL_STACK: usize = 512 * 1024;
 #[test]
 fn many_statements_in_one_text_are_refused_with_no_recursion() {
     if std::env::var_os(CHILD).is_none() {
-        in_child("many_statements_in_one_text_are_refused_with_no_recursion");
+        in_child("raw_sql::many_statements_in_one_text_are_refused_with_no_recursion");
         return;
     }
     let fx = open();

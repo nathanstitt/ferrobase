@@ -16,7 +16,7 @@ use proptest::{
     test_runner::{Config, TestRunner},
 };
 
-mod support;
+use crate::support;
 
 /// `notes` is dependent: a note is visible to a member of its project. `members` has a pure read rule:
 /// a user reads the own member rows. `members` declares an index on `project`.

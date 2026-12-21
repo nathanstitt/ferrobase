@@ -9,7 +9,7 @@ use ferrobase_data::{
 };
 use serde_json::json;
 
-mod support;
+use crate::support;
 
 /// `notes`: a user reads a row that is theirs or that is not private. `secret` is readable by the row's
 /// owner; `vault` by an admin only (hidden from a member in every row). `label`, `other` and `rank` can

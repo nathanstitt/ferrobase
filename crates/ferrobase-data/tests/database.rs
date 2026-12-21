@@ -10,8 +10,7 @@ use ferrobase_data::{
     Scalar, Schema, Snapshot, User, Value, WriteError, test_id,
 };
 
-#[path = "support/before.rs"]
-mod before;
+use crate::before;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
@@ -714,7 +713,7 @@ fn a_change_names_the_collection_of_its_table() {
 
 // ---- Field types, defaults, nullable fields and relations (data core 1a, Task 4) ----
 
-mod support;
+use crate::support;
 
 /// Every rule is true: these tests are about values, not access.
 const TYPES: &str = r#"{

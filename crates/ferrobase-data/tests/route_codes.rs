@@ -2,10 +2,8 @@
 //! a redeem compares the keyed hash and raises the tries, a code of one package is not a code of another, an ended code
 //! stays ended, the trim deletes the rows that ended, and raw SQL cannot reach the table. A test of "no change" has its twin
 //! that changes. The clock of the database is a `TestClock` that only the test moves: no sleep, no bound on elapsed time.
-#[path = "support/scripted.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
-mod scripted;
-mod support;
+use crate::scripted;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

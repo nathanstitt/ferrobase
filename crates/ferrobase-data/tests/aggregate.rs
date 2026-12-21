@@ -13,7 +13,7 @@ use ferrobase_data::{
     Scalar, Schema, User, Value, test_id,
 };
 
-mod support;
+use crate::support;
 
 /// `things`: every kind; `h` is readable by the row's owner; `open` has a read rule that is true for every
 /// user. A row is readable when `e` is not `draft`, or by its owner. `notes` is dependent: a note is

@@ -1,11 +1,7 @@
 //! The auth scope and the guard of the writer and the readers (part 1c, spec 5.5, ruling R-c). `with_writer` stands
 //! for server code: its SQL runs outside the auth scope.
-#[path = "support/auth_fixture.rs"]
-mod auth_fixture;
-#[path = "support/scripted.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
-mod scripted;
-mod support;
+use crate::auth_fixture;
+use crate::scripted;
 
 use std::sync::Arc;
 

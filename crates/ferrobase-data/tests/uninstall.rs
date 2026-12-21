@@ -3,7 +3,7 @@
 //! (a prefix of `extra`).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Each statement is a static text with bound values.
-mod support;
+use crate::support;
 
 use std::{sync::Arc, time::Duration};
 

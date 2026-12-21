@@ -2,7 +2,7 @@
 //! left, and the refusal of raw SQL of server code.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
-mod support;
+use crate::support;
 
 use std::{sync::Arc, time::Duration};
 

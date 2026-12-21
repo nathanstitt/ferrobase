@@ -3,13 +3,10 @@
 //! limit of `db.transaction` ends it. A scripted `HookSession` runs the hooks; no JS runs. Each test that has
 //! hooks asserts the number of hook calls. A test waits on events (a channel, a barrier, a thread's end); the
 //! hang guard only turns a hang into a failure.
-#[path = "support/events.rs"]
-mod events;
-#[path = "support/scripted.rs"]
-mod scripted;
-mod support;
-#[path = "support/timer.rs"]
-mod timer;
+use crate::events;
+use crate::scripted;
+use crate::support;
+use crate::timer;
 
 use std::{
     sync::{Arc, Barrier, Mutex, mpsc},

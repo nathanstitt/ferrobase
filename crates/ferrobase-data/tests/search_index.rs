@@ -1,8 +1,6 @@
 //! The search index follows the rows (spec sections 6.2 and 16): after every kind of write, the index of
 //! `demo/notes` passes its integrity check, and a search finds the rows that hold a word and no other.
-#[path = "support/search_fixture.rs"]
-mod search_fixture;
-mod support;
+use crate::search_fixture;
 
 use std::{
     cell::RefCell,

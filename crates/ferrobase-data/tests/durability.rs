@@ -8,9 +8,8 @@ use ferrobase_data::{
 };
 use rusqlite::OptionalExtension;
 
-#[path = "support/events.rs"]
-mod events;
-mod support;
+use crate::events;
+use crate::support;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
