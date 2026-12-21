@@ -1,7 +1,7 @@
 //! The natives of the web script (`web/url.js`): the parse and the setters of a URL, and the form text of a query; and
 //! the UTF-8 of a text for `ctx.write` (`web/listener.js`).
-//! The URL natives are the `url` crate. It rejects a few hosts that the WHATWG standard keeps (an invalid punycode label after
-//! numeric labels, fact F51), so this is not full conformance with the standard for such hosts.
+//! The URL natives are the `url` crate. It rejects a few hosts that the WHATWG standard keeps (an invalid punycode
+//! label after numeric labels, fact F51), so this is not full conformance with the standard for such hosts.
 
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, String as JsString, Value};
 use url::Url;
@@ -143,14 +143,29 @@ fn well_formed(mut wtf8: &[u8], first: usize) -> Vec<u8> {
 
 /// `native.utf8Encode(text)`: a new `ArrayBuffer` of the UTF-8 of `text`, as WHATWG `TextEncoder.encode` gives it. The
 /// engine makes the WTF-8 of the text in C, and Rust replaces each lone surrogate, so no JS loop runs over the text and
-/// a long text takes almost no JS time of the turn. The buffer is a copy that counts against the memory limit of the
-/// runtime.
+/// a long text takes almost no JS time of the turn.
+///
+/// The memory limit of the runtime sees each large copy. The WTF-8 copy and the buffer are engine memory. For a text
+/// with a lone surrogate, Rust builds the fixed bytes in a `Vec` first. A U+FFFD has the same 3 bytes as the surrogate
+/// that it replaces, so the `Vec` has the size of the WTF-8. Before the `Vec` is made, a placeholder buffer of that size
+/// takes engine memory, and it is freed only after the `Vec` was copied, so the limit counts the `Vec` too.
+///
+/// When the engine has no memory for its WTF-8 copy, `to_cstring` gives `Error::Unknown`, but the engine's own
+/// out-of-memory error is pending. `Error::Exception` keeps that error, so the call ends `OutOfMemory`; else rquickjs
+/// would throw a new error that a script can catch.
 fn utf8_encode<'js>(ctx: Ctx<'js>, text: JsString<'js>) -> rquickjs::Result<ArrayBuffer<'js>> {
-    let wtf8 = text.to_cstring()?;
-    match lone_surrogate(wtf8.as_bytes()) {
-        None => ArrayBuffer::new_copy(ctx, wtf8.as_bytes()),
-        Some(first) => ArrayBuffer::new_copy(ctx, well_formed(wtf8.as_bytes(), first)),
-    }
+    let wtf8 = text.to_cstring().map_err(|error| match error {
+        rquickjs::Error::Unknown => rquickjs::Error::Exception,
+        other => other,
+    })?;
+    let Some(first) = lone_surrogate(wtf8.as_bytes()) else {
+        return ArrayBuffer::new_copy(ctx, wtf8.as_bytes());
+    };
+    let placeholder = ArrayBuffer::new_copy(ctx.clone(), wtf8.as_bytes())?;
+    let bytes = well_formed(wtf8.as_bytes(), first);
+    let buffer = ArrayBuffer::new_copy(ctx, &bytes);
+    drop(placeholder);
+    buffer
 }
 
 /// Sets `native.urlParse`, `native.urlSet`, `native.formDecode`, `native.formEncode` and `native.utf8Encode` on the

@@ -914,7 +914,8 @@ fn sized_writes() -> [(String, Vec<u8>); 2] {
 /// character for a pair that sits across the 64 KiB piece boundary of a write of more than 1 MiB.
 #[test]
 fn a_text_write_gives_the_whatwg_utf8_bytes() {
-    let head: [u16; 8] = [0x41, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x78, 0xdc00];
+    // ... `x`, a lone low, then two highs before a low: U+FFFD, then one four-byte character.
+    let head: [u16; 11] = [0x41, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x78, 0xdc00, 0xd800, 0xd83d, 0xde00];
     let head_bytes = whatwg_utf8(&head).len();
     // The pair starts two bytes before the end of the first piece.
     let pad = 64 * 1024 - 2 - head_bytes;
@@ -931,6 +932,7 @@ fn a_text_write_gives_the_whatwg_utf8_bytes() {
     text.extend(std::iter::repeat_n(0x62, tail));
     text.extend([0xdc00, 0xd800]);
     let big = whatwg_utf8(&text);
+    assert_eq!(&big[head_bytes - 7..head_bytes], &[0xef, 0xbf, 0xbd, 0xf0, 0x9f, 0x98, 0x80], "two highs before a low");
     assert_eq!(&big[64 * 1024 - 2..64 * 1024 + 2], &[0xf0, 0x9f, 0x98, 0x80], "the pair is across the piece boundary");
     let pieces = Arc::new(Pieces::default());
     let (_, recorder) = Writer::recording(ByteBudget::new(1));
@@ -963,6 +965,8 @@ fn a_text_write_runs_no_js_loop_over_the_text() {
     assert_eq!(one, b"a");
     for (frame, bytes) in sized_writes() {
         let (polls, written) = polls_of(&frame);
+        // The margin of 4 polls is for the JS loop of the pieces: 256 iterations of 64 KiB for 16 MiB, each a side
+        // request and an await, which is less than 40,000 steps of JS. A JS encoder adds hundreds of polls for 1 MiB.
         assert!(polls <= base + 4, "{frame}: {polls} polls; a write of one byte: {base}");
         assert!(written == bytes, "{frame}: the bytes differ");
     }
@@ -980,5 +984,31 @@ fn a_big_text_write_ends_in_the_default_turn_limit() {
         let mut conn = server.conn_to(pieces.clone(), recorder);
         assert_eq!(server.call(&mut conn, &frame), Ok(empty()), "{frame}");
         assert!(pieces.0.lock().unwrap().concat() == bytes, "{frame}: the bytes differ");
+    }
+}
+
+/// F8 (review of the encode fix): a wide text of 8 MiB (4 Mi times `€`) fits in a call memory of 16 MiB, but the 12 MiB
+/// WTF-8 copy that the engine makes of it does not: the call ends `OutOfMemory`, not with an error that the handler
+/// catches. The twin with 128 MiB writes the exact bytes.
+#[test]
+fn a_text_whose_bytes_do_not_fit_ends_out_of_memory() {
+    let count = 4 * 1024 * 1024;
+    let code = on_frame(&format!(
+        "let caught = false\ntry {{ await ctx.write('\\u20ac'.repeat({count})) }} catch {{ caught = true }}\nif (caught) await ctx.write('caught')"
+    ));
+    for (settings, fits) in [(settings(), false), (big_settings(), true)] {
+        let server = server_with(&code, settings);
+        let pieces = Arc::new(Pieces::default());
+        let (_, recorder) = Writer::recording(ByteBudget::new(1));
+        let mut conn = server.conn_to(pieces.clone(), recorder);
+        let result = server.call(&mut conn, "go");
+        let written = pieces.0.lock().unwrap().concat();
+        if fits {
+            assert_eq!(result, Ok(empty()));
+            assert!(written == "\u{20ac}".repeat(count).into_bytes(), "the bytes differ");
+        } else {
+            assert_eq!(result, Err(ListenerCallFailure::Failed(CallError::OutOfMemory)));
+            assert!(written.is_empty(), "{} bytes written", written.len());
+        }
     }
 }
