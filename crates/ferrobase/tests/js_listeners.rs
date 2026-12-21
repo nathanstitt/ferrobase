@@ -1090,9 +1090,10 @@ const DEV_BUSY: &str = "import { listeners } from 'ferrobase:server'\n\nlistener
 /// `START` and nothing more); `set` are settings of the session.
 ///
 /// The limits of the pool are held (`--test-held-limits`), and the turn limit is 1 ms: no turn limit and no call limit
-/// ends by real time, and a turn limit that real time could end would cut the call every time. Each write of `x` encodes
-/// 1 MiB of text in JS in one turn, which takes 100 to 250 ms on a fast host: with the default turn limit (1 s), a slow
-/// host that also builds the change cut that turn, and the peer read no byte of the output (CI job 156547833384).
+/// ends by real time, and a turn limit that real time could end would cut the call every time. Each write of `x`
+/// encodes 1 MiB of text in one turn. The encode is native now (`native.utf8Encode`), but the held limits stay: when the
+/// encode was a JS loop, a slow host that also built the change cut that turn with the default turn limit (1 s), and the
+/// peer read no byte of the output (CI job 156547833384). The test must not depend on the time of a turn.
 async fn busy_session(set: &[(&str, &str)]) -> (dev::Harness, Client, Client) {
     let added = [("packages/notes/manifest.ts", DEV_MANIFEST), ("packages/notes/server/index.ts", DEV_BUSY)];
     let h = dev_session_edited(&added, set, |options| {

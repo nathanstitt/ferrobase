@@ -1,6 +1,6 @@
 //! The natives of the web script (`web/url.js`): the parse and the setters of a URL, and the form text of a query; and
 //! the UTF-8 of a text for each text encode of the server (`utf8Encode` of `server_module.js`: `TextEncoder`, the
-//! bodies of `Response` and `Request`, `Blob`, and `ctx.write`), its byte length (`utf8Bytes`: the size checks of
+//! bodies of `Response` and `Request`, `Blob`, and `ctx.write`), its byte length (`utf8Over`: the size checks of
 //! `kv.set`, tokens and job keys), and the UTF-8 decode of `TextDecoder` (`Blob.text()`, `body.text()`, `body.json()`).
 //! The URL natives are the `url` crate. It rejects a few hosts that the WHATWG standard keeps (an invalid punycode
 //! label after numeric labels, fact F51), so this is not full conformance with the standard for such hosts.
@@ -178,11 +178,13 @@ fn wtf8_of(text: JsString<'_>) -> rquickjs::Result<rquickjs::CString<'_>> {
 }
 
 /// `native.utf8Length(text)`: the length of the WHATWG UTF-8 of `text`, the `byteLength` of `utf8Encode(text)`. It is
-/// the length of the WTF-8 of the text, with no scan: a pair is one 4-byte sequence in both, and a lone surrogate is 3
+/// the length of the WTF-8 of the text, with no scan in Rust: a pair is one 4-byte sequence in both, and a lone surrogate is 3
 /// bytes in WTF-8 and the 3 bytes of U+FFFD in UTF-8.
 ///
 /// rquickjs 0.15 has no safe read of the code units of a string, so a count with no copy needs `unsafe`. The copy is
-/// engine memory, so the memory limit counts it, and it is freed when this function returns.
+/// engine memory, so the memory limit counts it, and it is freed when this function returns. The copy can be 3 times
+/// the text, so a size check does not call this for a text with more code units than its limit: `utf8Over` of
+/// `server_module.js` refuses such a text first, with no copy.
 fn utf8_length(text: JsString<'_>) -> rquickjs::Result<usize> {
     Ok(wtf8_of(text)?.len())
 }
@@ -199,9 +201,11 @@ const BOM: &[u8] = "\u{feff}".as_bytes();
 /// - With `fatal`, bytes that are not valid UTF-8 give `null`, and the JS half throws the `TypeError`.
 /// - With no `ignoreBOM`, one BOM at the start is removed.
 ///
-/// The memory limit of the runtime sees each large copy. The JS string is the engine's own string
-/// (`JS_NewStringLen`). The copy of the view and the fixed text of bytes that are not valid are Rust memory: for each
-/// one, a placeholder buffer of its size takes engine memory until the string is made.
+/// The JS string is the engine's own string (`JS_NewStringLen`), so the memory limit counts it. The copy of the view
+/// and the fixed text of bytes that are not valid are Rust memory. Each one is made first, and then a placeholder
+/// buffer of its size takes engine memory until the string is made. So for a short time, from when a Rust copy is made
+/// to when its placeholder is made, the limit does not count that copy. When the placeholder does not fit, the call
+/// ends out of memory, and the copy is freed.
 pub(crate) fn utf8_decode<'js>(ctx: Ctx<'js>, bytes: &[u8], fatal: bool, ignore_bom: bool) -> rquickjs::Result<Value<'js>> {
     let input = ArrayBuffer::new_copy(ctx.clone(), bytes)?;
     let body = if ignore_bom { bytes } else { bytes.strip_prefix(BOM).unwrap_or(bytes) };

@@ -800,12 +800,14 @@ const MAX_JOB_DELAY = 30 * 86_400_000
 const MAX_JOB_KEY_BYTES = 255
 
 /**
- * The bytes of `text` in WHATWG UTF-8 (the length of `utf8Encode(text)`): a lone surrogate counts as the 3 bytes of its
- * replacement. It is native (`native.utf8Length`): the checks of `kv.set`, tokens and job keys count the whole text
- * before they compare it with their limit, and a JS loop over a long text would use most of the turn limit.
+ * Whether the WHATWG UTF-8 of `text` (`utf8Encode(text)`; a lone surrogate counts as the 3 bytes of its replacement) has
+ * more than `limit` bytes: the size checks of `kv.set`, tokens and job keys. Each code unit is at least one byte, so a
+ * text with more code units than `limit` is over with no count. Else the count is native (`native.utf8Length`): a JS
+ * loop over a long text would use most of the turn limit. The native makes a copy of up to 3 bytes for each code unit,
+ * so the first check keeps a long text from running out of memory before its refusal.
  */
-function utf8Bytes(text) {
-    return native.utf8Length(text)
+function utf8Over(text, limit) {
+    return text.length > limit || native.utf8Length(text) > limit
 }
 
 /**
@@ -826,7 +828,7 @@ async function enqueue(P, name, payload, options) {
         throw typeError('jobs.enqueue', `the delay must be a number of milliseconds from 0 to ${MAX_JOB_DELAY} (30 days)`)
     }
     const key = options === undefined || options.key === undefined ? null : options.key
-    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Bytes(key) > MAX_JOB_KEY_BYTES)) {
+    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES))) {
         throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes`)
     }
     let json
@@ -952,11 +954,11 @@ function kvRequest(name, kind, fields) {
 
 /** A text of at most `MAX_KV_KEY_BYTES` bytes with no lone surrogate. */
 function kvTextOk(text) {
-    return typeof text === 'string' && StringToWellFormed(text) === text && utf8Bytes(text) <= MAX_KV_KEY_BYTES
+    return typeof text === 'string' && !utf8Over(text, MAX_KV_KEY_BYTES) && StringToWellFormed(text) === text
 }
 
 function kvKey(key) {
-    if (typeof key !== 'string' || key.length === 0 || StringToWellFormed(key) !== key || utf8Bytes(key) > MAX_KV_KEY_BYTES) {
+    if (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_KV_KEY_BYTES) || StringToWellFormed(key) !== key) {
         throw new FerrobaseError('invalid_row', `the key of a KV row must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`, { field: 'key' })
     }
     return key
@@ -987,7 +989,7 @@ async function kvSet(P, key, value, options) {
     if (typeof ifAbsent !== 'boolean') throw typeError('kv.set', 'ifAbsent must be true or false')
     const checked = kvKey(key)
     const json = JSONStringify(plainValue(value, 'value'))
-    if (utf8Bytes(json) > MAX_KV_VALUE_BYTES) {
+    if (utf8Over(json, MAX_KV_VALUE_BYTES)) {
         throw new FerrobaseError('invalid_row', `the value of a KV row must be JSON of at most ${MAX_KV_VALUE_BYTES} bytes`, { field: 'value' })
     }
     const fields = { key: checked, value: json, ttl: ttl === null ? null : ttl - (ttl % 1), ifAbsent }
@@ -1082,7 +1084,7 @@ function secretPurpose(name, options) {
 
 function secretSubject(name, options) {
     const subject = ownOption(name, options, 'subject')
-    if (typeof subject !== 'string' || subject.length === 0 || StringToWellFormed(subject) !== subject || utf8Bytes(subject) > MAX_TOKEN_SUBJECT_BYTES) {
+    if (typeof subject !== 'string' || subject.length === 0 || utf8Over(subject, MAX_TOKEN_SUBJECT_BYTES) || StringToWellFormed(subject) !== subject) {
         throw typeError(name, `the subject must be a text of 1 to ${MAX_TOKEN_SUBJECT_BYTES} bytes of UTF-8`)
     }
     return subject
@@ -1114,7 +1116,7 @@ async function tokenSign(P, options) {
         } catch {
             throw typeError(name, 'the data must be JSON')
         }
-        if (typeof data !== 'string' || utf8Bytes(data) > MAX_TOKEN_DATA_BYTES) {
+        if (typeof data !== 'string' || utf8Over(data, MAX_TOKEN_DATA_BYTES)) {
             throw typeError(name, `the data must be JSON of at most ${MAX_TOKEN_DATA_BYTES} bytes`)
         }
     }
@@ -1130,7 +1132,7 @@ async function tokenVerify(P, text, options) {
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
     // A header or query value that is missing reads as `null`: that is a bad token from the client, not a fault of the app.
-    if (typeof text !== 'string' || utf8Bytes(text) > MAX_TOKEN_BYTES || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
+    if (typeof text !== 'string' || utf8Over(text, MAX_TOKEN_BYTES) || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
     const answer = await askIn(P, secretRequest(name, 'token.verify', { text, purpose }))
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }

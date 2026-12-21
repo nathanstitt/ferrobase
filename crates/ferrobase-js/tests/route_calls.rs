@@ -1220,14 +1220,16 @@ fn js_text(units: &[u16]) -> String {
 /// before a low.
 const BYTE_CASES: [&[u16]; 7] = [&[0x41], &[0xe9], &[0x20ac], &[0xd83d, 0xde00], &[0xd800], &[0xdc00], &[0xd800, 0xd83d, 0xde00]];
 
-/// The size checks of RB1 and RB2. `keyFits(key)` is `over` when `jobs.enqueue` refuses the key for its bytes (more than
-/// 255), else `in`. `valueFits(value)` is `over` when `kv.set` refuses the value for its bytes (JSON of more than
-/// 64 KiB), else `in`.
+/// The size checks of RB1 to RB3. `keyFits(key)` is `over` when `jobs.enqueue` refuses the key for its bytes (more than
+/// 255), `in` when it takes the key, and `other: <error>` for another error. `valueFits(value)` is the same for the
+/// value of `kv.set` (JSON of more than 64 KiB). `/sized-*` uses `count` times `é`, and `/wide-*` uses `count` times `€`.
 const SIZE_ROUTES: &str = "const keyFits = async (key) => {
     try { await jobs.enqueue('noop', null, { key }); return 'in' } catch (error) {
-        return error instanceof TypeError && error.message.includes('bytes') ? 'over' : 'in'
+        return error instanceof TypeError && error.message.includes('bytes') ? 'over' : `other: ${error}`
     }
 }
+routes.get('/wide-key/:count', async (request, ctx) => new Response(await keyFits('\\u20ac'.repeat(Number(ctx.params.count)))))
+routes.get('/wide-value/:count', async (request, ctx) => new Response(await valueFits('\\u20ac'.repeat(Number(ctx.params.count)))))
 const valueFits = async (value) => {
     try { await kv.set('v', value); return 'in' } catch (error) {
         return error.code === 'invalid_row' && error.field === 'value' ? 'over' : `other: ${error}`
@@ -1237,11 +1239,12 @@ routes.get('/sized-key/:count', async (request, ctx) => new Response(await keyFi
 routes.get('/sized-value/:count', async (request, ctx) => new Response(await valueFits('\\u00e9'.repeat(Number(ctx.params.count)))))
 ";
 
-/// RB1: `utf8Bytes` (the size checks of `kv.set`, tokens and job keys) counts the bytes of WHATWG `TextEncoder.encode`
+/// RB1: `utf8Over` (the size checks of `kv.set`, tokens and job keys) counts the bytes of WHATWG `TextEncoder.encode`
 /// of each text. Rust computes the length `n` of each text. A job key of the text and `255 - n` more bytes fits, and
 /// one more byte does not: with the pad before the text (a lone surrogate at the end) and after it. For each
 /// well-formed text, the JSON value of `kv.set` fits at 64 KiB and not one byte over (`JSON.stringify` escapes a lone
-/// surrogate, so a lone surrogate never reaches the value check).
+/// surrogate, so a lone surrogate never reaches the value check). A job key with a lone surrogate that passes the size
+/// check is refused after it, by the check of the request (`AFTER_THE_SIZE_CHECK`).
 #[test]
 fn utf8_bytes_counts_the_whatwg_bytes_of_each_text() {
     let mut checks = Vec::new();
@@ -1249,12 +1252,14 @@ fn utf8_bytes_counts_the_whatwg_bytes_of_each_text() {
     for units in BYTE_CASES {
         let bytes = whatwg_utf8(units).len();
         let text = js_text(units);
-        for (pad, answer) in [(255 - bytes, "in"), (256 - bytes, "over")] {
+        let well_formed = char::decode_utf16(units.iter().copied()).all(|unit| unit.is_ok());
+        let fits = if well_formed { "in" } else { AFTER_THE_SIZE_CHECK };
+        for (pad, answer) in [(255 - bytes, fits), (256 - bytes, "over")] {
             checks.push(format!("await keyFits('k'.repeat({pad}) + {text})"));
             checks.push(format!("await keyFits({text} + 'k'.repeat({pad}))"));
             expected.extend([answer, answer]);
         }
-        if char::decode_utf16(units.iter().copied()).all(|unit| unit.is_ok()) {
+        if well_formed {
             for (pad, answer) in [(64 * 1024 - 2 - bytes, "in"), (64 * 1024 - 1 - bytes, "over")] {
                 checks.push(format!("await valueFits({text} + 'x'.repeat({pad}))"));
                 expected.push(answer);
@@ -1262,8 +1267,24 @@ fn utf8_bytes_counts_the_whatwg_bytes_of_each_text() {
         }
     }
     let server = server(&format!("{SIZE_ROUTES}routes.get('/bytes', async () => Response.json([{}]))", checks.join(", ")));
-    assert_eq!(json_of(&server, server.route("GET", "/bytes", Some(alice())), 200), json!(expected));
+    let answer = json_of(&server, server.route("GET", "/bytes", Some(alice())), 200);
+    let Json::Array(answer) = answer else { panic!("not a list: {answer}") };
+    let answer: Vec<&str> = answer
+        .iter()
+        .map(|item| match item.as_str() {
+            Some(text) if text.starts_with(REQUEST_REFUSED) => AFTER_THE_SIZE_CHECK,
+            Some(text) => text,
+            None => panic!("not a text: {item}"),
+        })
+        .collect();
+    assert_eq!(answer, expected);
 }
+
+/// The start of the error of a job key with a lone surrogate after the size check: its request is not valid JSON.
+const REQUEST_REFUSED: &str = "other: FerrobaseError: db: the request of the primitive is not valid";
+
+/// The answer of RB1 for such a key.
+const AFTER_THE_SIZE_CHECK: &str = "refused after the size check";
 
 /// The polls of the interrupt handler for `GET path` (see RE2), and the body.
 fn polls_of(server: &Server, counts: &EngineCounts, path: &str) -> (u64, Vec<u8>) {
@@ -1289,6 +1310,33 @@ fn a_size_check_runs_no_js_loop_over_the_text() {
         }
     }
     assert!(over.is_empty(), "{over:?}");
+}
+
+/// RB3 (review of `72b654fa`): a text far over its limit gets the size refusal also in a call memory that has no room
+/// for its UTF-8 copy, because the check sees first that the text has more code units than the limit has bytes.
+/// - The key is 4 Mi times `€` (an 8 MiB wide string, 12 MiB of UTF-8), in a call memory of 16 MiB (as RE4).
+/// - The value is 8 Mi times `€` (16 MiB, and its JSON 16 MiB more), in a call memory of 54 MiB. Measured with a probe
+///   (removed): the refusal passes from 50 MiB; a check that counts the bytes first passes only from 58 MiB.
+///
+/// A check that counts the bytes first ends each far call out of memory (a 500). The twins are texts at the limit (85
+/// times `€` is 255 bytes; the JSON of 21,844 times `€` is 65,534 bytes), which fit.
+#[test]
+fn a_text_far_over_its_limit_is_refused_with_no_copy() {
+    let mib = 1024 * 1024;
+    let key = server_with(SIZE_ROUTES, memory_settings(16 * mib));
+    let value = server_with(SIZE_ROUTES, memory_settings(54 * mib));
+    for (server, path, answer) in [
+        (&key, format!("/wide-key/{}", 4 * mib), "over"),
+        (&value, format!("/wide-value/{}", 8 * mib), "over"),
+        (&key, "/wide-key/85".to_string(), "in"),
+        (&value, "/wide-value/21844".to_string(), "in"),
+    ] {
+        let (status, _, bytes) = match server.route("GET", &path, Some(alice())) {
+            RouteResponse::Error { status, code, message, .. } => panic!("{path}: an error answer: {status} {code}: {message}"),
+            head_answer => head(server, head_answer),
+        };
+        assert_eq!((status, String::from_utf8_lossy(&bytes).as_ref()), (200, answer), "{path}");
+    }
 }
 
 /// The UTF-8 decoder of the Encoding Standard, step by step: the code points of `bytes`, with `None` for each error.
@@ -1345,8 +1393,9 @@ fn decoded_units(points: &[Option<char>], strip: bool) -> Vec<u16> {
 
 /// The bytes of RD1: valid text of each width and at the ends of each width; a lone continuation byte; truncated
 /// sequences (at the end and before ASCII); overlong forms; the surrogates `ED A0 80` and `ED BF BF`; bytes over `F4`;
-/// sequences over U+10FFFF; the mixed example of the Unicode Standard (table 3-8); and BOMs.
-const DECODE_CASES: [&[u8]; 41] = [
+/// sequences over U+10FFFF; the mixed example of the Unicode Standard (table 3-8); BOMs; and U+0000 (inside a text,
+/// and before a bad byte).
+const DECODE_CASES: [&[u8]; 43] = [
     &[0x41],
     &[0xc3, 0xa9],
     &[0xe2, 0x82, 0xac],
@@ -1388,6 +1437,8 @@ const DECODE_CASES: [&[u8]; 41] = [
     &[0xef, 0xbb],
     &[0xef, 0xbb, 0x61],
     &[0xff, 0xef, 0xbb, 0xbf],
+    &[0x61, 0x00, 0x62],
+    &[0x00, 0xff],
 ];
 
 /// The message of the `TypeError` of a fatal decode of bytes that are not valid UTF-8.
