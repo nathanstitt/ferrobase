@@ -27,61 +27,20 @@ use ferrobase_js::EngineCounts;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
-/// The keys of the shard (ruling 8 and the rulings of the review): the port, the trusted proxies, TLS, the binds, the WAL
-/// ceiling, Sentry, the five sizes of the pool and the readers (ruling 11), the fetch ranges, the backup directory, the
-/// keys `shard.*`, the keys `convert.*` (the one convert service of the process), and the seven limits `listeners.*` of
-/// the JS listeners (plan 3c-2: the listeners of the process).
-const SHARD_KEYS: &[&str] = &[
-    "backup.dir",
-    "convert.cpuMs",
-    "convert.memoryMb",
-    "convert.requireLandlock",
-    "convert.timeoutMs",
-    "convert.waitMs",
-    "convert.workers",
-    "fetch.allowCidr",
-    "http.port",
-    "http.publicUrl",
-    "http.trustedProxy",
-    "listeners.bind",
-    "listeners.bufferMb",
-    "listeners.callLimitMs",
-    "listeners.calls",
-    "listeners.frameMs",
-    "listeners.maxConnections",
-    "listeners.maxConnectionsPerAddress",
-    "listeners.waitMs",
-    "log.sentry.dsn",
-    "log.sentry.environment",
-    "log.sentry.sampleRate",
-    "serverCode.runtimeMemoryMb",
-    "serverCode.sharedCallMemoryMb",
-    "serverCode.sharedThreadMemoryMb",
-    "serverCode.sharedThreads",
-    "serverCode.writeRuntimes",
-    "shard.maxKeptRuntimes",
-    "shard.maxOrgs",
-    "shard.memoryMb",
-    "shard.org.readers",
-    "shard.org.runtimeMemoryMb",
-    "shard.org.sharedCallMemoryMb",
-    "shard.org.sharedThreadMemoryMb",
-    "shard.org.sharedThreads",
-    "shard.org.writeRuntimes",
-    "storage.maxIdleReaders",
-    "storage.readers",
-    "storage.walCeilingMb",
-    "tls.acme.challenge",
-    "tls.acme.directory",
-    "tls.acme.email",
-    "tls.bind",
-    "tls.certFile",
-    "tls.domains",
-    "tls.httpPort",
-    "tls.keyFile",
-    "tls.mode",
-    "tls.port",
-];
+/// The keys of the shard (ruling 8 and the rulings of the review): the keys of level `Shard` in `fixtures/keys.txt`
+/// (the port, the trusted proxies, TLS, the binds, the WAL ceiling, Sentry, the five sizes of the pool and the readers
+/// (ruling 11), the fetch ranges, the backup directory, the keys `shard.*`, the keys `convert.*` (the one convert
+/// service of the process), and the limits `listeners.*` of the JS listeners (plan 3c-2: the listeners of the process)).
+fn shard_keys() -> BTreeSet<&'static str> {
+    include_str!("fixtures/keys.txt")
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split(' ');
+            let key = columns.next()?;
+            (columns.nth(1)? == "Shard").then_some(key)
+        })
+        .collect()
+}
 
 /// A master key for the env file: base64url of 32 bytes of 7, with no padding.
 const MASTER_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
@@ -219,7 +178,7 @@ fn each_key_has_a_level() {
     let registry = ferrobase::serve_settings::registry().unwrap();
     let shard: BTreeSet<&str> = registry.keys().filter(|spec| spec.level == Level::Shard).map(|spec| spec.key).collect();
     let org = registry.keys().filter(|spec| spec.level == Level::Org).count();
-    assert_eq!(shard, SHARD_KEYS.iter().copied().collect::<BTreeSet<_>>(), "the keys of the shard");
+    assert_eq!(shard, shard_keys(), "the keys of the shard");
     assert!(org > 50, "the other keys are of the org: {org}");
     assert_eq!(registry.keys().count(), shard.len() + org, "each key has one of the two levels");
 }

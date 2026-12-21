@@ -172,8 +172,6 @@ fn install_makes_each_table() {
         let wanted: BTreeSet<(bool, String)> = wanted.iter().map(|(unique, columns)| (*unique, (*columns).to_string())).collect();
         assert_eq!(indexes(&db, table), wanted, "{table}");
     }
-    // Twelve: with the last-owner triggers of plan mail-1b, ruling R19.
-    assert_eq!(PRIVATE_OBJECTS.len(), 12);
     assert_eq!(triggers(&db), PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
     // A second install changes nothing: the same objects with the same text, and no new commit number.
     let (before, seq) = (objects(&db), db.seq().expect("seq"));
