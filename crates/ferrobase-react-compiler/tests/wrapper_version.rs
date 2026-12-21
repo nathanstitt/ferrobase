@@ -34,6 +34,8 @@ const RECORDED: &[(u32, &str)] = &[
     (11, "b87084d6d47ad080d3f024e711b8b965b0c8151df4d4348f14e9e3cc1a1aa05a"),
     // 12: `jsx_in_js` gives JSX to `.js` only (not `.mjs`, `.cjs`), as the bundlers read them.
     (12, "709a9d0bb2272cf9167bb4908be1bcb4744d0551471601062921ceec44996774"),
+    // 13: the spawn calls go through the spawn helpers.
+    (13, "8d56589c1ffca6373567141497d33611324606462d9b952da31c50201d62e61a"),
 ];
 
 fn crate_dir() -> PathBuf {
