@@ -65,7 +65,6 @@ const StringStartsWith = uncurry(String.prototype.startsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
 const StringToWellFormed = uncurry(String.prototype.toWellFormed)
-const StringCodePointAt = uncurry(String.prototype.codePointAt)
 const StringCharCodeAt = uncurry(String.prototype.charCodeAt)
 const StringPadStart = uncurry(String.prototype.padStart)
 const NumberToString = uncurry(Number.prototype.toString)
@@ -2179,38 +2178,22 @@ function randomUUID() {
 
 const crypto = { getRandomValues, randomUUID }
 
+/**
+ * The UTF-8 of the string `text`, as WHATWG `TextEncoder.encode` gives it (a lone surrogate is U+FFFD). It is native
+ * (`native.utf8Encode`): a JS loop over a text of some MiB would use most of the turn limit. Each text encode of the
+ * server uses it.
+ */
+function utf8Encode(text) {
+    return new Uint8ArrayConstructor(native.utf8Encode(text))
+}
+
 class TextEncoder {
     get encoding() {
         return 'utf-8'
     }
 
     encode(input = '') {
-        const text = StringConstructor(input)
-        const bytes = new Uint8ArrayConstructor(text.length * 3)
-        let at = 0
-        for (let i = 0; i < text.length; i++) {
-            let point = StringCodePointAt(text, i)
-            if (point > 0xffff) i++
-            if (point >= 0xd800 && point <= 0xdfff) point = 0xfffd
-            if (point < 0x80) {
-                bytes[at++] = point
-            } else if (point < 0x800) {
-                bytes[at++] = 0xc0 | (point >> 6)
-                bytes[at++] = 0x80 | (point & 0x3f)
-            } else if (point < 0x10000) {
-                bytes[at++] = 0xe0 | (point >> 12)
-                bytes[at++] = 0x80 | ((point >> 6) & 0x3f)
-                bytes[at++] = 0x80 | (point & 0x3f)
-            } else {
-                bytes[at++] = 0xf0 | (point >> 18)
-                bytes[at++] = 0x80 | ((point >> 12) & 0x3f)
-                bytes[at++] = 0x80 | ((point >> 6) & 0x3f)
-                bytes[at++] = 0x80 | (point & 0x3f)
-            }
-        }
-        const result = new Uint8ArrayConstructor(at)
-        TypedArraySet(result, new Uint8ArrayConstructor(TypedArrayBuffer(bytes), 0, at))
-        return result
+        return utf8Encode(StringConstructor(input))
     }
 }
 

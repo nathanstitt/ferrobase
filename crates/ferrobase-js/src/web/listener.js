@@ -33,12 +33,9 @@ async function listenerAsk(P, op, fields, bytes) {
     return pair
 }
 
-/**
- * The bytes of `data` for `ctx.write`: a text as UTF-8, or a `Uint8Array`. The UTF-8 is native (`native.utf8Encode`):
- * a JS loop over a text of some MiB would use most of the turn limit.
- */
+/** The bytes of `data` for `ctx.write`: a text as UTF-8 (`utf8Encode`, native), or a `Uint8Array`. */
 function listenerBytes(data) {
-    if (typeof data === 'string') return new Uint8ArrayConstructor(native.utf8Encode(data))
+    if (typeof data === 'string') return utf8Encode(data)
     if (ArrayBufferIsView(data) && TypedArrayTag(data) === 'Uint8Array') return data
     throw typeError('ctx.write', 'the data must be a string or a Uint8Array')
 }

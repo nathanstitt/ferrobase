@@ -1,5 +1,6 @@
 //! The natives of the web script (`web/url.js`): the parse and the setters of a URL, and the form text of a query; and
-//! the UTF-8 of a text for `ctx.write` (`web/listener.js`).
+//! the UTF-8 of a text for each text encode of the server (`utf8Encode` of `server_module.js`: `TextEncoder`, the
+//! bodies of `Response` and `Request`, `Blob`, and `ctx.write`).
 //! The URL natives are the `url` crate. It rejects a few hosts that the WHATWG standard keeps (an invalid punycode
 //! label after numeric labels, fact F51), so this is not full conformance with the standard for such hosts.
 

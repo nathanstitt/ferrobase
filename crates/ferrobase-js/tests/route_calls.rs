@@ -3,7 +3,8 @@
 //! of a token, the error map, the bodies in and out, the place and the wait, the cut of a call, the span, and the
 //! caller in the origin of a write.
 //!
-//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer (no limit comes by real time). A test
+//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer (no limit comes by real time). The one
+//! exception is RE3, which keeps the default turn limit on the real clock and asserts only that a call ends. A test
 //! waits on a result, on a count of the pool, or on a request that the pool recorded. `HANG_GUARD` is a failure path.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
@@ -18,10 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id};
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, HookTimer, Op, Options, PackageName, Row, RowId, Schema, SystemTimer, User, Value,
+    test_id,
+};
 use ferrobase_js::{
-    BodyEnd, CallerCheck, CallerGone, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
-    RouteResponse, RouteResponseBody, RouteScopes,
+    BodyEnd, CallerCheck, CallerGone, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup,
+    RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -105,8 +109,12 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_timed(code, settings, TestTimer::held())
+}
+
+/// As `server_with`, with the clock `timer` for the limits of the pool and of the database.
+fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
     let events = collect_events();
-    let timer = TestTimer::held();
     let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
@@ -1045,4 +1053,138 @@ fn a_fault_of_the_recheck_of_a_route_is_503_server_busy() {
 
     json_of(&server, server.route("POST", "/w", Some(rechecked(Ok(())))), 200);
     assert_eq!(server.count_notes_of(&alice_id()), 1, "a caller that is there writes");
+}
+
+/// The four text encodes of a route body (owner decision of 2026-12-21): `new Response(text)`, `Response.json(text)`,
+/// `new Response(new Blob([text]))` and `new Response(new TextEncoder().encode(text))`.
+const ENCODES: [&str; 4] = ["text", "json", "blob", "encoder"];
+
+/// The routes of RE1 to RE4: `make(how, text)` gives the response of one encode of `text`.
+const ENCODE_ROUTES: &str = "const make = (how, text) => {
+    if (how === 'text') return new Response(text)
+    if (how === 'json') return Response.json(text)
+    if (how === 'blob') return new Response(new Blob([text]))
+    return new Response(new TextEncoder().encode(text))
+}
+routes.get('/sized/:how/:count', async (request, ctx) => make(ctx.params.how, '\\u00e9'.repeat(Number(ctx.params.count))))
+routes.get('/big', async () => new Response('a'.repeat(16 * 1024 * 1024)))
+";
+
+/// The code units of RE1: one to four bytes for each character; a lone high, a lone low, two highs before a low, a low
+/// before a high, and a lone high at the end.
+const UNITS: [u16; 13] = [0x41, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x78, 0xdc00, 0xd800, 0xd83d, 0xde00, 0xdc00, 0xd800];
+
+/// The WHATWG UTF-8 of the code units `units` (`TextEncoder.encode`): a lone surrogate is U+FFFD, a pair one character.
+fn whatwg_utf8(units: &[u16]) -> Vec<u8> {
+    char::decode_utf16(units.iter().copied()).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>().into_bytes()
+}
+
+/// The UTF-8 of `JSON.stringify` of the text of `units`: a lone surrogate is the escape `\udxxx`, in lower case.
+fn json_utf8(units: &[u16]) -> Vec<u8> {
+    let mut text = String::from("\"");
+    for unit in char::decode_utf16(units.iter().copied()) {
+        match unit {
+            Ok(character) => text.push(character),
+            Err(lone) => text.push_str(&format!("\\u{:04x}", lone.unpaired_surrogate())),
+        }
+    }
+    text.push('"');
+    text.into_bytes()
+}
+
+/// The settings of a route call with a call memory of `call` bytes.
+fn memory_settings(call: usize) -> PoolSettings {
+    PoolSettings { shared_call_memory_bytes: call, shared_thread_memory_bytes: 8 * call, ..settings() }
+}
+
+/// The settings of RE2 and RE3: a 16 MiB text and its bytes need more than the default call memory.
+fn big_settings() -> PoolSettings {
+    memory_settings(128 * 1024 * 1024)
+}
+
+/// The body of a 200 answer to `GET path`.
+fn body_of(server: &Server, path: &str) -> Vec<u8> {
+    let (status, _, bytes) = head(server, server.route("GET", path, Some(alice())));
+    assert_eq!(status, 200, "{path}");
+    bytes
+}
+
+/// RE1: each text encode of a route body gives the bytes of WHATWG `TextEncoder.encode`; `Response.json` gives those of
+/// `JSON.stringify`, which escapes each lone surrogate.
+#[test]
+fn each_text_encode_of_a_body_gives_the_whatwg_bytes() {
+    let units: Vec<String> = UNITS.iter().map(u16::to_string).collect();
+    let server = server(&format!(
+        "{ENCODE_ROUTES}routes.get('/exact/:how', async (request, ctx) => make(ctx.params.how, String.fromCharCode({})))",
+        units.join(", ")
+    ));
+    for how in ENCODES {
+        let expected = if how == "json" { json_utf8(&UNITS) } else { whatwg_utf8(&UNITS) };
+        assert_eq!(body_of(&server, &format!("/exact/{how}")), expected, "{how}");
+    }
+}
+
+/// RE2: no text encode runs a JS loop over the text. The polls of the interrupt handler (one for each 10,000 steps of
+/// JS) of a route that encodes 1 MiB of text are those of a route that encodes one character, plus a margin of 4 for
+/// the other JS that grows with the size (none is expected). A JS encoder adds hundreds of polls for 1 MiB. The bytes
+/// are exact.
+#[test]
+fn no_text_encode_runs_a_js_loop_over_the_text() {
+    let counts = EngineCounts::new();
+    let server = server_with(ENCODE_ROUTES, PoolSettings { counts: counts.clone(), ..big_settings() });
+    let half_mib = 512 * 1024;
+    let mut over = Vec::new();
+    for how in ENCODES {
+        let polls_of = |count: usize| -> (u64, Vec<u8>) {
+            let before = counts.interrupt_polls();
+            let bytes = body_of(&server, &format!("/sized/{how}/{count}"));
+            (counts.interrupt_polls() - before, bytes)
+        };
+        let (base, _) = polls_of(1);
+        let (polls, bytes) = polls_of(half_mib);
+        if polls > base + 4 {
+            over.push(format!("{how}: {polls} polls; one character: {base}"));
+        }
+        let text = "\u{e9}".repeat(half_mib);
+        let expected = if how == "json" { format!("\"{text}\"").into_bytes() } else { text.into_bytes() };
+        assert!(bytes == expected, "{how}: the bytes differ");
+    }
+    assert!(over.is_empty(), "{over:?}");
+}
+
+/// RE3: with the default turn limit (1 s) on the real clock, a route that answers `new Response` of 16 MiB of text ends,
+/// and the bytes are exact. It asserts no elapsed time; RE2 is the deterministic form.
+#[test]
+fn a_16_mib_text_response_ends_in_the_default_turn_limit() {
+    let settings = PoolSettings { turn_limit: PoolSettings::default().turn_limit, ..big_settings() };
+    let server = server_timed(ENCODE_ROUTES, settings, Arc::new(SystemTimer));
+    assert!(body_of(&server, "/big") == vec![b'a'; 16 * 1024 * 1024], "the bytes differ");
+}
+
+/// RE4: the encode of `new Response(text)` is synchronous. A wide text of 8 MiB (4 Mi times `€`) fits in a call memory
+/// of 16 MiB, but its 12 MiB WTF-8 copy does not. The route catches the error of the encode and answers `caught`, but
+/// the call still ends out of memory (a 500 and `route_failed` that names it), as an out-of-memory rejection of an
+/// async encode does. The engine makes each `InternalError` (its out-of-memory error too) an error that no `catch`
+/// gets, and `native.utf8Encode` keeps that error (it does not throw a new one). The row of `kv` proves that the text
+/// was made before the encode, so the memory ran out in the encode, not in `repeat`. The twin with 128 MiB answers the
+/// exact bytes.
+#[test]
+fn a_caught_out_of_memory_of_a_sync_encode_still_ends_the_call() {
+    let count = 4 * 1024 * 1024;
+    let code = format!(
+        "routes.get('/wide', async () => {{
+    const text = '\\u20ac'.repeat({count})
+    await kv.set('made', text.length)
+    try {{ return new Response(text) }} catch {{ return new Response('caught') }}
+}})"
+    );
+    let small = server_with(&code, memory_settings(16 * 1024 * 1024));
+    let (status, code_text, ..) = error_of(small.route("GET", "/wide", Some(alice())));
+    assert_eq!((status, code_text.as_str()), (500, "server_error"));
+    assert_eq!(small.count("_kv"), 1, "the text was made before the encode");
+    let failed = small.events.named("route_failed");
+    assert_eq!(failed.len(), 1, "{:?}", small.events.all());
+    assert!(format!("{:?}", failed[0]).contains("ran out of memory"), "{:?}", failed[0]);
+    let big = server_with(&code, big_settings());
+    assert!(body_of(&big, "/wide") == "\u{20ac}".repeat(count).into_bytes(), "the bytes differ");
 }

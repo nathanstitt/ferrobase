@@ -1,12 +1,11 @@
 // `Blob` (plan 3b, Task 5): bytes in memory, with a type. No `File`, no `FormData`, and no disk (ruling 15).
 
-const TextEncoderEncode = uncurry(TextEncoder.prototype.encode)
 const TextDecoderDecode = uncurry(TextDecoder.prototype.decode)
 const MathMax = Math.max
 const MathMin = Math.min
 
-/** The text encoder and decoder of the bodies of this script: instances of the classes of the module. */
-const bodyEncoder = new TextEncoder()
+/** The text decoder of the bodies of this script: an instance of the class of the module. A text encode of a body is
+ * `utf8Encode` of the module. */
 const bodyDecoder = new TextDecoder()
 
 /** The state of each `Blob`, by blob: `{ bytes, type }`. `bytes` is never changed, so a slice or a clone shares it. */
@@ -36,7 +35,7 @@ function partBytes(part) {
         const bytes = asBytes(part)
         if (bytes !== undefined) return bytes
     }
-    return TextEncoderEncode(bodyEncoder, StringToWellFormed(`${part}`))
+    return utf8Encode(`${part}`)
 }
 
 /** A new `Blob` of `bytes`, which the caller does not change after. */
