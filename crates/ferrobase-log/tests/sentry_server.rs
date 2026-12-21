@@ -218,7 +218,7 @@ fn g6_a_proxy_in_the_env_does_not_divert_the_envelope() {
     let proxy = SentryServer::start();
     let proxy_url = format!("http://127.0.0.1:{}", proxy.port());
     let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args(["--exact", "g6_a_proxy_in_the_env_does_not_divert_the_envelope", "--nocapture", "--test-threads=1"])
+        .args(["--exact", "sentry_server::g6_a_proxy_in_the_env_does_not_divert_the_envelope", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .env("HTTP_PROXY", &proxy_url)
         .env("http_proxy", &proxy_url)
