@@ -16,8 +16,7 @@ use ferrobase_sync::test_support::HANG_GUARD;
 use rustls::pki_types::CertificateDer;
 use serde_json::Value;
 
-mod common;
-use common::chain;
+use crate::common::chain;
 
 const P256: &str = include_str!("fixtures/test-only-p256.pem");
 const P256_B: &str = include_str!("fixtures/test-only-p256-b.pem");

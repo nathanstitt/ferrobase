@@ -19,8 +19,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
 use url::Url;
 
-mod common;
-use common::{Chain, chain};
+use crate::common::{Chain, chain};
 
 const P256: &str = include_str!("fixtures/test-only-p256.pem");
 const P256_B: &str = include_str!("fixtures/test-only-p256-b.pem");

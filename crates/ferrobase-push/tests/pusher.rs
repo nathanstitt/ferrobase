@@ -18,8 +18,7 @@ use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-mod common;
-use common::chain;
+use crate::common::chain;
 
 const P256: &str = include_str!("fixtures/test-only-p256.pem");
 const RSA: &str = include_str!("fixtures/test-only-rsa-2048.pem");

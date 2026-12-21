@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 
 [features]
@@ -58,6 +59,10 @@ rustls.workspace = true
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 ferrobase-push = { path = ".", features = ["test-support"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true
