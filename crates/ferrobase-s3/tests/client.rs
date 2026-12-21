@@ -77,7 +77,7 @@ async fn proxy_child() {
 async fn run_child(mode: &str, proxy: SocketAddr, target: SocketAddr) -> std::process::ExitStatus {
     let proxy = format!("http://{proxy}");
     let mut child = tokio::process::Command::new(std::env::current_exe().expect("the test binary"))
-        .args(["--exact", "proxy_child", "--nocapture"])
+        .args(["--exact", "client::proxy_child", "--nocapture"])
         .env("S3_CLIENT_CHILD", mode)
         .env("S3_CLIENT_TARGET", target.to_string())
         .env("HTTP_PROXY", &proxy)
