@@ -2,15 +2,17 @@
 //!
 //! `e2e-native/build-binaries.sh` deletes, installs and patches the tree in place, and `tools/ota-patch-check.sh`
 //! reads it; both hold a lock while they use it (`e2e-native/lib/fixture-lock.sh`). The lock is a kernel lock,
-//! flock(2), on one lock file (review 18, item 1): the shell holds it on a descriptor that it opened, Rust on its own
-//! open file (`File::try_lock`, which is flock(2) on macOS and Linux). A holder that ends, also by kill -9, frees it
-//! at once: no stale lock is ever taken over. A held lock is refused (no wait); the file holds `<pid> <what>` of the
-//! holder, for the message only. The tests of one process run side by side and only read the tree, so they share one
-//! lock: the first holder takes it, the last one frees it.
+//! flock(2), on one lock file (review 18, item 1): the shell holds it exclusive on a descriptor that it opened, Rust
+//! shared on its own open file (`File::try_lock_shared`, which is flock(2) on macOS and Linux). The tests only read the
+//! tree, so the tests of many processes (cargo-nextest runs each test in its own process) hold the shared lock at one
+//! time, and the exclusive lock of the shell excludes them all. A holder that ends, also by kill -9, frees its lock at
+//! once: no stale lock is ever taken over. A held lock is refused (no wait). The file holds a line `<pid> <what>` of each
+//! holder, for the message only: the shell writes its line over the file, each reader adds its line. The tests of one
+//! process share one open file of the lock: the first holder takes it, the last one frees it.
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions, TryLockError},
-    io::{Read, Seek, Write},
+    io::{Read, Seek, SeekFrom, Write},
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
@@ -70,13 +72,14 @@ fn take(path: &Path, what: &str) -> Result<File, String> {
         std::fs::create_dir_all(dir).map_err(|e| io("make the directory of", e))?;
     }
     let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|e| io("open", e))?;
-    match file.try_lock() {
+    match file.try_lock_shared() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Err(refusal(path, &mut file, what)),
         Err(TryLockError::Error(error)) => return Err(io("lock", error)),
     }
-    file.set_len(0).map_err(|e| io("write", e))?;
-    file.rewind().map_err(|e| io("write", e))?;
+    // Other readers can hold the lock now: each one adds its own line and none removes a line. The shell, which takes
+    // the lock only when no reader holds it, writes the file new.
+    file.seek(SeekFrom::End(0)).map_err(|e| io("write", e))?;
     file.write_all(format!("{} {what}\n", std::process::id()).as_bytes()).map_err(|e| io("write", e))?;
     Ok(file)
 }

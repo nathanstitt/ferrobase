@@ -3,7 +3,8 @@
 //! it and the tests hold one lock, so a test never reads a tree that a build is changing. The lock is a kernel lock,
 //! flock(2), on one lock file (review 18, item 1): the shell holds it on a descriptor that it opened
 //! (`e2e-native/lib/fixture-lock.sh`), Rust on its own open file. A holder that ends (also by kill -9) frees it at once,
-//! so there is no stale lock to take over. The tests of one process share the lock.
+//! so there is no stale lock to take over. The tests (readers of the tree) hold the lock shared, also from many
+//! processes; the shell holds it exclusive.
 use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -132,6 +133,94 @@ fn a_lock_that_rust_holds_is_refused_in_the_shell_with_its_owner() {
     drop(held);
     let output = shell_take(&file);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// The environment variable that makes the test `READER_TEST` of this binary a reader that holds the lock of the file
+/// that the variable names until its stdin ends.
+const READER: &str = "FERROBASE_FIXTURE_READER";
+const READER_TEST: &str = "readers_in_two_processes_share_the_lock_and_the_shell_lock_excludes_them";
+
+/// A reader of the tree in another process: this test binary, which runs `READER_TEST` with `READER` set to `file`.
+struct ChildReader {
+    process: Child,
+    _lines: BufReader<ChildStdout>,
+}
+
+impl ChildReader {
+    /// Starts the child and returns it with its answer: `held` (it holds the lock until `end`) or `refused`.
+    fn start(file: &Path) -> (ChildReader, String) {
+        let module = module_path!().split_once("::").map_or("", |(_, path)| path);
+        let test = if module.is_empty() { READER_TEST.to_string() } else { format!("{module}::{READER_TEST}") };
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--test-threads", "1"])
+            .env(READER, file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let Some(stdout) = process.stdout.take() else {
+            let status = process.wait();
+            panic!("the child reader has no stdout ({status:?})");
+        };
+        let mut lines = BufReader::new(stdout);
+        let mut seen = String::new();
+        loop {
+            let mut line = String::new();
+            if lines.read_line(&mut line).unwrap_or(0) == 0 {
+                let status = process.wait();
+                panic!("the child reader ended before its answer ({status:?}): {seen}");
+            }
+            let answer = line.trim();
+            if answer == "held" || answer == "refused" {
+                return (ChildReader { process, _lines: lines }, answer.to_string());
+            }
+            seen.push_str(&line);
+        }
+    }
+
+    /// Ends the child: the end of its stdin drops its lock.
+    fn end(mut self) {
+        drop(self.process.stdin.take());
+        assert!(self.process.wait().unwrap().success(), "the child reader failed");
+    }
+}
+
+/// The tests that read the tree run in many processes at one time (cargo-nextest runs each test in its own process):
+/// each reader takes a shared lock, and the exclusive lock of the shell (a build of the binaries) excludes them all.
+#[test]
+fn readers_in_two_processes_share_the_lock_and_the_shell_lock_excludes_them() {
+    if let Some(file) = std::env::var_os(READER) {
+        // The test harness writes the name of the test with no line end before the first line of the child.
+        let held = hold(Path::new(&file), "a reader in a child");
+        println!("\n{}", if held.is_ok() { "held" } else { "refused" });
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        drop(held);
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("lock");
+    let (child, answer) = ChildReader::start(&file);
+    assert_eq!(answer, "held", "the child reader was refused on a free lock");
+    let held = hold(&file, "a reader in the parent");
+    assert!(held.is_ok(), "a reader of another process holds the lock, and this reader is refused: {held:?}");
+    let output = shell_take(&file);
+    assert_eq!(output.status.code(), Some(1), "the shell took the lock while two readers hold it: {output:?}");
+    drop(held);
+    let output = shell_take(&file);
+    assert_eq!(output.status.code(), Some(1), "the shell took the lock while the child reader holds it: {output:?}");
+    child.end();
+    let output = shell_take(&file);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // While the shell holds the lock, a reader of this process and a reader of another process are both refused.
+    let mut holder = ShellHolder::start(&file, None);
+    let refused = hold(&file, "a reader in the parent");
+    assert!(refused.is_err(), "a reader took the lock that the shell holds");
+    let (child, answer) = ChildReader::start(&file);
+    assert_eq!(answer, "refused", "a reader of another process took the lock that the shell holds");
+    child.end();
+    drop(holder.process.stdin.take());
+    assert!(holder.process.wait().unwrap().success());
 }
 
 /// Review 18, item 1 (probe P23): a holder that is killed with kill -9 frees the lock at once, with no take-over.

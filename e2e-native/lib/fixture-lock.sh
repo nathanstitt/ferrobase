@@ -14,8 +14,11 @@
 # descriptor, so the lock stays until the last process that holds it ends, also after a kill -9 of the shell (a child
 # that still changes the tree keeps it). A holder that ends frees the lock at once: there is no stale lock and no
 # take-over. The file holds `<pid> <what>` of the holder, for the message only. ferrobase_build::fixture_lock (the
-# Rust tests) takes flock(2) on the same file (`File::try_lock`), so the two exclude each other. macOS lockf(1) and
-# Linux flock(1) also use flock(2) (their manuals), so a lock that they hold excludes this one too.
+# Rust tests, which only read the tree) takes a shared flock(2) lock on the same file (`File::try_lock_shared`): the
+# readers of many processes hold it at one time, adding one line each to the file, and this exclusive lock excludes
+# them all (and they exclude it). The message of a refusal by readers names the reader of the first line, which can
+# have ended: `lsof` names the readers that hold the lock. macOS lockf(1) and Linux flock(1) also use flock(2) (their
+# manuals), so a lock that they hold excludes this one too.
 #
 # A process that must outlive the script (a daemon) must start with descriptor 7 closed (`7>&-`), or it keeps the lock.
 
