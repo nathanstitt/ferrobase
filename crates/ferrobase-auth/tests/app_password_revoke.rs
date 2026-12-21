@@ -5,8 +5,6 @@
 //! delete the rows, so they use the same trigger. No test waits on real time: the
 //! server's clock is a `TestClock`, a socket test waits on a frame, and the worker is held or waited on with
 //! `user_changes_settled`.
-use std::sync::{Arc, Mutex, OnceLock};
-
 use ferrobase_auth::{
     Actor,
     mail::{Mail, MailKind},
@@ -17,6 +15,8 @@ use ferrobase_data::{Clock as _, Origin, SqlValue, WriteError};
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
+
+use crate::log_lines::{Lines, log_lines};
 
 /// The actor of the ops that a test calls: the CLI.
 const CLI: Actor = Actor::Cli { uid: 0 };
@@ -29,38 +29,6 @@ const UNKNOWN_KIND: &str = "a user change of an unknown kind";
 
 /// One day in milliseconds.
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// The log lines of this test binary: one subscriber for the whole process, so that the lines of the worker thread of
-/// the user changes are in it too.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .without_time()
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
-}
 
 /// The log of this process so far, as text.
 fn logged(lines: &Lines) -> String {

@@ -7,40 +7,15 @@ use ferrobase_auth::{
 };
 use ferrobase_mail::templates::{RenderFault, TEMPLATE_FUEL, TemplateError, Templates};
 use serde_json::json;
-use std::{
-    io::Write,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// The log lines of this test binary (one global subscriber: a mail job runs on a thread of the blocking pool).
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
+use crate::log_lines::log_lines;
 
-impl Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The text that the global subscriber has caught so far.
+/// The text that the global subscriber has caught so far (one global subscriber: a mail job runs on a thread of the
+/// blocking pool).
 fn logged() -> String {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    let lines = LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
-        // Another test of the binary may have set one: then the text of this one stays empty and the test says so.
-        let _ = tracing::subscriber::set_global_default(subscriber);
-        lines
-    });
-    String::from_utf8_lossy(&lines.0.lock().expect("lock")).into_owned()
+    String::from_utf8_lossy(&log_lines().0.lock().expect("lock")).into_owned()
 }
 
 const LINK: &str = "https://a.example/r?t=T";

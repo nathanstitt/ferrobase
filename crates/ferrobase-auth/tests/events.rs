@@ -1,10 +1,7 @@
 //! The audit events of spec 23 that Task 10 writes: each row is written in the transaction of its change, keeps the
 //! cut IP and the user agent, and holds no secret; failed sign-ins of a known user have a bound, and an unknown name
 //! writes no row. No test waits on real time.
-use std::{
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use ferrobase_auth::{
     events::EVENTS,
@@ -12,36 +9,10 @@ use ferrobase_auth::{
 };
 use serde_json::{Value, json};
 
+use crate::log_lines::log_lines;
+
 const AGENT: &str = "events-test-agent/1.0";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The log lines of this test binary: one subscriber for the whole process, so that the lines of the blocking
-/// threads of the server are in it too.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber =
-            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::DEBUG).finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
-}
 
 fn code(reply: &Reply) -> String {
     reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()

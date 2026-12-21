@@ -1,11 +1,7 @@
 //! The control socket (spec 26.1, 26.2, 28): the socket file and its mode, the uid of the peer, the bad requests, the
 //! bound of 8 connections, the list of ops, the user ops with the actor `cli`, the org settings, an imported hash, and
 //! no secret in a log line. No test waits on real time: the 10 s of a request is the `TestClock` of the server.
-use std::{
-    os::unix::fs::PermissionsExt as _,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::{os::unix::fs::PermissionsExt as _, time::Duration};
 
 use ferrobase_auth::{
     control::{self, CONTROL_SOCKET, OPS},
@@ -13,6 +9,8 @@ use ferrobase_auth::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use crate::log_lines::log_lines;
 
 /// The three timers of `Auth::open` sleep on the clock of the server.
 const TIMERS: usize = 3;
@@ -845,33 +843,6 @@ async fn control_password_hash() {
     assert_eq!(error_code(&refused), "invalid_request");
     let both = auth.control(&json!({"v": 1, "op": "user.create", "args": {"email": "both@example.test", "role": "member", "passwordHash": phc, "password": password}})).await;
     assert_eq!(error_code(&both), "invalid_request", "one of password and passwordHash");
-}
-
-/// The log lines of this test binary: one subscriber for the whole process.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber =
-            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
 }
 
 /// Spec 26.2 and spec 28 `control_no_secret_in_logs` (the `set-password` part): the log and the events have no

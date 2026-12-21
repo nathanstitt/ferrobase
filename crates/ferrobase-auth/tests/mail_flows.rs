@@ -3,8 +3,7 @@
 //! a task of its own; a test waits for it with `TestAuth::mails`, which waits until each such task ended. No test waits
 //! on real time: the server's clock is a `TestClock`.
 use std::{
-    io::Write,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -16,6 +15,8 @@ use ferrobase_auth::{
 };
 use ferrobase_data::{Clock as _, WriteError, test_id};
 use serde_json::{Value, json};
+
+use crate::log_lines::log_lines;
 
 const PUBLIC: &str = "https://app.example.test";
 
@@ -1191,35 +1192,9 @@ async fn mail_class_m() {
     assert_eq!(admin.post(&path, &json!({"sendMail": true, "sendTo": "else@example.test"})).await.status, 200);
 }
 
-/// The log output of this test process: a `tracing` subscriber that keeps each line, set once for the process.
+/// The log output of this test process (`log_lines`).
 fn log() -> Arc<Mutex<Vec<u8>>> {
-    static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
-    LOG.get_or_init(|| {
-        let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
-        let writer = kept.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || Kept(writer.clone()))
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        kept
-    })
-    .clone()
-}
-
-/// A writer into the kept log.
-struct Kept(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Kept {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    log_lines().0.clone()
 }
 
 /// Spec 28 `no_secret_in_logs`, the mail part: the marked passwords and each mail token are in no log line, no row of

@@ -2,14 +2,15 @@
 //! one first superuser, the lock of class S, and no token in the log output. No test waits on real time: the server's
 //! clock is a `TestClock`.
 use std::{
-    io::Write,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use ferrobase_auth::test_support::{Reply, SettingsPatch, TestAuth};
 use ferrobase_data::test_id;
 use serde_json::{Value, json};
+
+use crate::log_lines::log_lines;
 
 fn tinycld() -> SettingsPatch {
     SettingsPatch::default()
@@ -22,35 +23,9 @@ fn code(reply: &Reply) -> String {
     reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()
 }
 
-/// The log output of this test process: a `tracing` subscriber that keeps each line, set once for the process.
+/// The log output of this test process (`log_lines`).
 fn log() -> Arc<Mutex<Vec<u8>>> {
-    static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
-    LOG.get_or_init(|| {
-        let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
-        let writer = kept.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || Kept(writer.clone()))
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        kept
-    })
-    .clone()
-}
-
-/// A writer into the kept log.
-struct Kept(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Kept {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    log_lines().0.clone()
 }
 
 /// The body of R21 for the user `name`.

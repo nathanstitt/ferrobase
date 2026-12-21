@@ -1,10 +1,6 @@
 //! The `Secrets` service (Task 9 of part 1e-1): the stored configuration secrets. No test sleeps or polls with a
 //! deadline; the one time bound is `HANG_GUARD`, on a wait that must end.
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::{collections::BTreeMap, path::Path};
 
 use ferrobase_auth::{
     Actor,
@@ -16,6 +12,8 @@ use ferrobase_data::UserId;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::json;
 use zeroize::Zeroizing;
+
+use crate::log_lines::log_lines;
 
 const STORED: &str = "fb-marker-stored-7c25";
 const ENV: &str = "fb-marker-env-7c26";
@@ -242,33 +240,6 @@ async fn l3_a_bad_item_is_refused() {
     assert_eq!(refused.code, "invalid_request");
     let plain = secrets.set(auth.auth(), &cli(), KEY, value("not=an item list")).expect("a plain key keeps any text");
     assert_eq!(plain.key, KEY);
-}
-
-/// The log lines of the process.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber =
-            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
 }
 
 /// S6: no log line and no `Debug` text holds a value.
