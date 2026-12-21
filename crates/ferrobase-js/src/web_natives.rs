@@ -1,8 +1,9 @@
-//! The natives of the web script (`web/url.js`): the parse and the setters of a URL, and the form text of a query.
-//! They are the `url` crate. It rejects a few hosts that the WHATWG standard keeps (an invalid punycode label after
+//! The natives of the web script (`web/url.js`): the parse and the setters of a URL, and the form text of a query; and
+//! the UTF-8 of a text for `ctx.write` (`web/listener.js`).
+//! The URL natives are the `url` crate. It rejects a few hosts that the WHATWG standard keeps (an invalid punycode label after
 //! numeric labels, fact F51), so this is not full conformance with the standard for such hosts.
 
-use rquickjs::{Ctx, Function, Object, Value};
+use rquickjs::{ArrayBuffer, Ctx, Function, Object, String as JsString, Value};
 use url::Url;
 
 /// The longest text that `urlParse` and `urlSet` take, in bytes: a longer one is not a URL of this server. It keeps one
@@ -116,7 +117,44 @@ fn apply(url: &mut Url, part: &str, value: &str) {
     }
 }
 
-/// Sets `native.urlParse`, `native.urlSet`, `native.formDecode` and `native.formEncode` on the object `natives`.
+/// The bytes of U+FFFD in UTF-8.
+const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+
+/// The start of the first lone surrogate in `wtf8`, the WTF-8 of a JS text. The engine gives a pair as one four-byte
+/// character, so a three-byte sequence `ED A0..BF xx` is a lone surrogate. `ED` is never a continuation byte.
+fn lone_surrogate(wtf8: &[u8]) -> Option<usize> {
+    wtf8.windows(2).position(|pair| pair[0] == 0xed && pair[1] >= 0xa0)
+}
+
+/// The UTF-8 of `wtf8` as WHATWG `TextEncoder.encode` gives it: each lone surrogate becomes U+FFFD. `first` is the
+/// start of the first one.
+fn well_formed(mut wtf8: &[u8], first: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(wtf8.len());
+    let mut next = Some(first);
+    while let Some(at) = next {
+        bytes.extend_from_slice(wtf8.get(..at).unwrap_or_default());
+        bytes.extend_from_slice(REPLACEMENT);
+        wtf8 = wtf8.get(at + 3..).unwrap_or_default();
+        next = lone_surrogate(wtf8);
+    }
+    bytes.extend_from_slice(wtf8);
+    bytes
+}
+
+/// `native.utf8Encode(text)`: a new `ArrayBuffer` of the UTF-8 of `text`, as WHATWG `TextEncoder.encode` gives it. The
+/// engine makes the WTF-8 of the text in C, and Rust replaces each lone surrogate, so no JS loop runs over the text and
+/// a long text takes almost no JS time of the turn. The buffer is a copy that counts against the memory limit of the
+/// runtime.
+fn utf8_encode<'js>(ctx: Ctx<'js>, text: JsString<'js>) -> rquickjs::Result<ArrayBuffer<'js>> {
+    let wtf8 = text.to_cstring()?;
+    match lone_surrogate(wtf8.as_bytes()) {
+        None => ArrayBuffer::new_copy(ctx, wtf8.as_bytes()),
+        Some(first) => ArrayBuffer::new_copy(ctx, well_formed(wtf8.as_bytes(), first)),
+    }
+}
+
+/// Sets `native.urlParse`, `native.urlSet`, `native.formDecode`, `native.formEncode` and `native.utf8Encode` on the
+/// object `natives`.
 ///
 /// - `urlParse(input, base)`: the parts `{ href, protocol, username, password, host, hostname, port, pathname, search,
 ///   hash, origin }`, or `null` when `input` is not a URL (`base` is a string, or `undefined`).
@@ -124,6 +162,7 @@ fn apply(url: &mut Url, part: &str, value: &str) {
 ///   the value).
 /// - `formDecode(text)`: the flat list `[name, value, name, value, ...]` of `application/x-www-form-urlencoded` text.
 /// - `formEncode(list)`: the text of such a flat list.
+/// - `utf8Encode(text)`: an `ArrayBuffer` of the WHATWG UTF-8 of `text` (see [`utf8_encode`]).
 pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
     natives.set(
         "urlParse",
@@ -163,6 +202,7 @@ pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rqu
             serializer.finish()
         })?,
     )?;
+    natives.set("utf8Encode", Function::new(ctx.clone(), utf8_encode)?)?;
     Ok(())
 }
 

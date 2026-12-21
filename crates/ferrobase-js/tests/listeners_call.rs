@@ -2,7 +2,8 @@
 //! the identity through `ctx.authenticate` and its recheck, `ctx.write` and its frame, the result check, the places of
 //! `Class::Listener`, and the failures.
 //!
-//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer: no limit and no wait ends by real time. A
+//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer: no limit and no wait ends by real time. The
+//! one exception is F7, which keeps the default turn limit on the real clock and asserts only that a call ends. A
 //! test holds a call at a gate (`__test.wait`) and opens it; it waits on an answer, a count of the pool, a request that the
 //! pool recorded, or a log line. `HANG_GUARD` is a failure path only. The input has no random part.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
@@ -21,14 +22,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::{
-    Authority, CollectionName, CommitMark, Database, Durability, Grants, Op, Options, Origin, PackageName, Row, Schema, User, Value,
-    test_id,
+    Authority, CollectionName, CommitMark, Database, Durability, Grants, HookTimer, Op, Options, Origin, PackageName, Row, Schema,
+    SystemTimer, User, Value, test_id,
 };
 use ferrobase_js::listener_call::{AuthFuture, MAX_STATE_BYTES, MAX_TOKEN_BYTES, WriteFuture};
 use ferrobase_js::{
-    CallError, CallerCheck, CallerGone, Class, ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure,
-    ListenerCallInput, ListenerOutput, ListenerSlot, NextFrame, OutputGone, Pool, PoolSettings, Recheck, RouteIdentity, RouteScopes,
-    TopCall, TopTarget,
+    CallError, CallerCheck, CallerGone, Class, ConnIdentity, EngineCounts, ListenerAnswer, ListenerAuth, ListenerAuthError,
+    ListenerCallFailure, ListenerCallInput, ListenerOutput, ListenerSlot, NextFrame, OutputGone, Pool, PoolSettings, Recheck,
+    RouteIdentity, RouteScopes, TopCall, TopTarget,
 };
 use ferrobase_listen::framed::{ByteBudget, HeldFrame, Recorder, Writer};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, job_result, seen, shared_settings, spawn_job, tokio_runtime_with, wait_for};
@@ -180,8 +181,12 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_timed(code, settings, TestTimer::held())
+}
+
+/// As `server_with`, with the clock `timer` for the limits of the pool and of the database.
+fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
     let events = collect_events();
-    let timer = TestTimer::held();
     let mut bundle = bundle(&format!("{PRELUDE}{code}"));
     bundle.grants.set(notes(), Grants { listen: vec!["hello".to_string(), "other".to_string()], ..Grants::app_code() });
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
@@ -874,5 +879,106 @@ fn a_write_over_1_mib_goes_in_64_kib_pieces() {
             assert_eq!(pieces[count - 1].len(), 100);
         }
         assert_eq!(pieces.concat(), pattern(size), "{size}");
+    }
+}
+
+/// The WHATWG UTF-8 of the code units `units` (`TextEncoder.encode`): a lone surrogate is U+FFFD, a pair one character.
+fn whatwg_utf8(units: &[u16]) -> Vec<u8> {
+    char::decode_utf16(units.iter().copied()).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>().into_bytes()
+}
+
+/// The JS text of `String.fromCharCode` for `units`.
+fn from_char_code(units: &[u16]) -> String {
+    let list: Vec<String> = units.iter().map(u16::to_string).collect();
+    format!("String.fromCharCode({})", list.join(", "))
+}
+
+/// The settings of a call that writes 16 MiB of text: the text and its bytes are each 16 MiB of the call's memory. The
+/// limit is large enough that a slow encoder meets the turn limit before the memory limit.
+fn big_settings() -> PoolSettings {
+    let call = 128 * 1024 * 1024;
+    PoolSettings { shared_call_memory_bytes: call, shared_thread_memory_bytes: 16 * call, ..settings() }
+}
+
+/// The text of the frame `<kind> <count>` of F6 and F7: `count` times `é` (two bytes each) for `w`, else `a`.
+const SIZED_TEXT: &str = "const [kind, count] = line.split(' ')\nawait ctx.write((kind === 'w' ? '\\u00e9' : 'a').repeat(Number(count)))";
+
+/// The frames of F6 and F7 and their bytes: 1 MiB of two-byte text and 16 MiB of ASCII.
+fn sized_writes() -> [(String, Vec<u8>); 2] {
+    let mib = 1024 * 1024;
+    [(format!("w {}", mib / 2), "\u{e9}".repeat(mib / 2).into_bytes()), (format!("a {}", 16 * mib), vec![b'a'; 16 * mib])]
+}
+
+/// F5b (owner decision of 2026-12-21): a text `ctx.write` gives the bytes of WHATWG `TextEncoder.encode`: one to four
+/// bytes for each character, U+FFFD for a lone high or low surrogate (also at the end of the text), and one four-byte
+/// character for a pair that sits across the 64 KiB piece boundary of a write of more than 1 MiB.
+#[test]
+fn a_text_write_gives_the_whatwg_utf8_bytes() {
+    let head: [u16; 8] = [0x41, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x78, 0xdc00];
+    let head_bytes = whatwg_utf8(&head).len();
+    // The pair starts two bytes before the end of the first piece.
+    let pad = 64 * 1024 - 2 - head_bytes;
+    let tail = 1024 * 1024;
+    let server = server(&on_frame(&format!(
+        "const head = {}\nawait ctx.write(head)\nawait ctx.write(head + 'a'.repeat({pad}) + {} + 'b'.repeat({tail}) + {})",
+        from_char_code(&head),
+        from_char_code(&[0xd83d, 0xde00]),
+        from_char_code(&[0xdc00, 0xd800]),
+    )));
+    let mut text: Vec<u16> = head.to_vec();
+    text.extend(std::iter::repeat_n(0x61, pad));
+    text.extend([0xd83d, 0xde00]);
+    text.extend(std::iter::repeat_n(0x62, tail));
+    text.extend([0xdc00, 0xd800]);
+    let big = whatwg_utf8(&text);
+    assert_eq!(&big[64 * 1024 - 2..64 * 1024 + 2], &[0xf0, 0x9f, 0x98, 0x80], "the pair is across the piece boundary");
+    let pieces = Arc::new(Pieces::default());
+    let (_, recorder) = Writer::recording(ByteBudget::new(1));
+    let mut conn = server.conn_to(pieces.clone(), recorder);
+    assert_eq!(server.call(&mut conn, "go"), Ok(empty()));
+    let pieces = pieces.0.lock().unwrap().clone();
+    assert_eq!(pieces[0], whatwg_utf8(&head), "the short write is one piece");
+    assert_eq!(pieces[1].len(), 64 * 1024);
+    assert!(pieces[1..].concat() == big, "the bytes of the long write differ");
+}
+
+/// F6 (owner decision of 2026-12-21): a text `ctx.write` runs no JS loop over the text. The engine polls the interrupt
+/// handler once for each 10,000 steps of JS, so the polls of a call that writes 1 MiB or 16 MiB of text are the polls of
+/// a call that writes one byte, plus a few for the loop of the 64 KiB pieces. A JS encoder polls many times for each
+/// MiB. The bytes are exact.
+#[test]
+fn a_text_write_runs_no_js_loop_over_the_text() {
+    let counts = EngineCounts::new();
+    let server = server_with(&on_frame(SIZED_TEXT), PoolSettings { counts: counts.clone(), ..big_settings() });
+    let polls_of = |frame: &str| -> (u64, Vec<u8>) {
+        let pieces = Arc::new(Pieces::default());
+        let (_, recorder) = Writer::recording(ByteBudget::new(1));
+        let mut conn = server.conn_to(pieces.clone(), recorder);
+        let before = counts.interrupt_polls();
+        assert_eq!(server.call(&mut conn, frame), Ok(empty()), "{frame}");
+        let polls = counts.interrupt_polls() - before;
+        (polls, pieces.0.lock().unwrap().concat())
+    };
+    let (base, one) = polls_of("a 1");
+    assert_eq!(one, b"a");
+    for (frame, bytes) in sized_writes() {
+        let (polls, written) = polls_of(&frame);
+        assert!(polls <= base + 4, "{frame}: {polls} polls; a write of one byte: {base}");
+        assert!(written == bytes, "{frame}: the bytes differ");
+    }
+}
+
+/// F7 (owner decision of 2026-12-21): with the default turn limit (1 s) on the real clock, a text write of 1 MiB and one
+/// of 16 MiB end, and the bytes are exact. It asserts no elapsed time; F6 is the deterministic form.
+#[test]
+fn a_big_text_write_ends_in_the_default_turn_limit() {
+    let settings = PoolSettings { turn_limit: PoolSettings::default().turn_limit, ..big_settings() };
+    let server = server_timed(&on_frame(SIZED_TEXT), settings, Arc::new(SystemTimer));
+    for (frame, bytes) in sized_writes() {
+        let pieces = Arc::new(Pieces::default());
+        let (_, recorder) = Writer::recording(ByteBudget::new(1));
+        let mut conn = server.conn_to(pieces.clone(), recorder);
+        assert_eq!(server.call(&mut conn, &frame), Ok(empty()), "{frame}");
+        assert!(pieces.0.lock().unwrap().concat() == bytes, "{frame}: the bytes differ");
     }
 }

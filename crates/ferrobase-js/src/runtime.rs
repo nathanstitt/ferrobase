@@ -69,6 +69,9 @@ pub struct EngineCounts {
     full_logged: AtomicBool,
     /// Wakes the futures of [`EngineCounts::full`].
     full: tokio::sync::Notify,
+    /// The calls of the interrupt handlers of the runtimes (see [`EngineCounts::interrupt_polls`]).
+    #[cfg(feature = "test-support")]
+    interrupt_polls: AtomicU64,
 }
 
 impl EngineCounts {
@@ -80,7 +83,18 @@ impl EngineCounts {
             kept: AtomicUsize::new(0),
             full_logged: AtomicBool::new(false),
             full: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            interrupt_polls: AtomicU64::new(0),
         })
+    }
+
+    /// The calls of the interrupt handlers of the runtimes of this start, so far (feature `test-support`). The engine
+    /// polls the handler once for each 10,000 steps of its counter of JS bytecode, so the count measures the JS that ran
+    /// without a clock: a test can assert that some work runs no JS loop.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn interrupt_polls(&self) -> u64 {
+        self.interrupt_polls.load(Ordering::SeqCst)
     }
 
     /// The runtime threads that the host abandoned: a load or a stop that did not answer in its limit plus
@@ -500,6 +514,12 @@ impl Control {
                 waker.notify_one();
             }
         }
+    }
+
+    /// Counts one call of the interrupt handler of a runtime of this thread (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_interrupt_poll(&self) {
+        self.counts.interrupt_polls.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `Stop` when the stop flag is set, `Cut` when the owner cut the call whose JS runs now.

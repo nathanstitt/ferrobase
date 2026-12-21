@@ -97,6 +97,8 @@ impl Ends {
 /// The interrupt handler of one runtime: true (stop) when the stop flag is set, when the owner cut the call that runs,
 /// or when one end of the runtime is past. It reads only the ends of its own runtime.
 fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bool {
+    #[cfg(feature = "test-support")]
+    control.note_interrupt_poll();
     let mut ends = ends.lock().unwrap_or_else(PoisonError::into_inner);
     if ends.fired.is_some() {
         return true;
