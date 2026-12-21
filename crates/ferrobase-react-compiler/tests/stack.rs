@@ -48,6 +48,15 @@ fn main() {
         child(depth.parse().unwrap_or_else(|e| panic!("{DEPTH_VARIABLE}: {e}")));
         return;
     }
+    // The list protocol of libtest, which cargo-nextest uses (`--list --format terse`, and with `--ignored` for the
+    // ignored tests): one test, `stack`, not ignored. Any other call runs the test.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("stack: test");
+        }
+        return;
+    }
     // The parent goes on after each child, also after one that overflowed: that is the assertion.
     if survives(MAX_DEPTH) {
         println!("stack: no overflow up to {MAX_DEPTH} nested JSX elements on a {STACK}-byte thread");
