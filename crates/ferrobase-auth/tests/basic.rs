@@ -305,6 +305,7 @@ async fn no_secret_in_events_or_logs() {
     }
     let events: Vec<String> = auth.events().iter().map(|row| format!("{row:?}")).collect();
     let logged = lines.text();
+    let all = lines.all_text();
     // The positive controls: the search reads rows and lines that exist.
     assert!(events.iter().any(|row| row.contains("basic_signin")), "the success events are read");
     assert!(events.iter().any(|row| row.contains("wrong_scope")), "the refusal events are read");
@@ -322,7 +323,7 @@ async fn no_secret_in_events_or_logs() {
         for row in &events {
             assert!(!holds(row, secret), "{label} is in an event row");
         }
-        assert!(!holds(&logged, secret), "{label} is in the log");
+        assert!(!holds(&all, secret), "{label} is in the log");
     }
 }
 

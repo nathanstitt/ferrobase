@@ -869,7 +869,7 @@ async fn control_no_secret_in_logs() {
     let logged = lines.text();
     assert!(logged.contains("user.set_password"), "the op is logged: {logged}");
     assert!(logged.contains("provider.set"), "the op is logged: {logged}");
-    assert!(!logged.contains("MARK"), "a secret in the log");
+    assert!(!lines.all_text().contains("MARK"), "a secret in the log");
     let events = format!("{:?}", auth.events());
     assert!(events.contains("password.set") && events.contains("provider.changed"));
     assert!(!events.contains("MARK"), "a secret in an event");
@@ -906,7 +906,7 @@ async fn a_set_through_the_socket_is_seen() {
     assert_eq!(result(&removed), &json!({"removed": true}));
     let logged = lines.text();
     assert!(logged.contains("secret.set"), "the op is logged: {logged}");
-    assert!(!logged.contains(marker), "the value is in a log line");
+    assert!(!lines.all_text().contains(marker), "the value is in a log line");
     for answer in [&set, &listed, &extra, &typo, &removed] {
         assert!(!answer.to_string().contains(marker), "the value is in an answer: {answer}");
     }

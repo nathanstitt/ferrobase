@@ -60,4 +60,11 @@ impl TestLog {
         let all = String::from_utf8_lossy(&log_lines().0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
         all.lines().filter(|line| line.contains(&self.marker)).map(|line| format!("{line}\n")).collect()
     }
+
+    /// All the lines of the process so far: those of the other tests, and those with no test span (a detached
+    /// worker). A check that a secret is in no line reads these: no test ever logs a secret, so a hit in any line is a
+    /// defect.
+    pub fn all_text(&self) -> String {
+        String::from_utf8_lossy(&log_lines().0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
 }

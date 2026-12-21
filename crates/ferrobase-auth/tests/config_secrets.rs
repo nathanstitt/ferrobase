@@ -254,8 +254,9 @@ async fn s6_secret_values_never_logged() {
     secrets.list(auth.auth()).expect("a list");
     assert!(secrets.remove(auth.auth(), &cli(), KEY).expect("a remove"));
     let text = lines.text();
-    assert!(!text.contains(STORED), "a log line holds the stored value");
-    assert!(!text.contains(ENV), "a log line holds the env value");
+    let all = lines.all_text();
+    assert!(!all.contains(STORED), "a log line holds the stored value");
+    assert!(!all.contains(ENV), "a log line holds the env value");
     assert!(text.contains(KEY), "twin: the lines name the key: {text}");
     let debug = format!("{secrets:?}");
     assert!(!debug.contains(STORED) && !debug.contains(ENV), "{debug}");

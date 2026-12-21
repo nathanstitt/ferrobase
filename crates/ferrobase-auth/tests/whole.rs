@@ -761,6 +761,7 @@ async fn no_secret_in_logs() {
     let (auth, seen) = scripted_run().await;
     let events: Vec<String> = auth.events().iter().map(|event| format!("{event:?}")).collect();
     let logged = lines.text();
+    let all = lines.all_text();
     assert!(!events.is_empty() && !seen.errors.is_empty() && !seen.control.is_empty() && !logged.is_empty());
     // The positive controls of the search: a marked value that is no secret is found where it belongs.
     assert!(events.iter().any(|row| row.contains("Marked Member")), "the new name is in user.renamed");
@@ -772,7 +773,7 @@ async fn no_secret_in_logs() {
         for row in &events {
             assert!(!holds(row, secret), "a secret in an event row: {row}");
         }
-        assert!(!holds(&logged, secret), "a secret in the log: {secret}");
+        assert!(!holds(&all, secret), "a secret in the log: {secret}");
         for body in &seen.errors {
             assert!(!holds(body, secret), "a secret in an error body: {body}");
         }
@@ -782,7 +783,7 @@ async fn no_secret_in_logs() {
             assert!(!answer.contains(value), "a given secret in a control answer: {answer}");
         }
     }
-    assert!(!logged.contains("MARK"), "a marked value in the log");
+    assert!(!all.contains("MARK"), "a marked value in the log");
     assert!(!events.iter().any(|row| row.contains("MARK")), "a marked value in an event row");
 }
 

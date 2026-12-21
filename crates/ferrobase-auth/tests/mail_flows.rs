@@ -1220,9 +1220,10 @@ async fn no_secret_in_logs_of_the_mail_flows() {
     assert!(rows.iter().any(|row| row.contains("password.reset")), "the flows wrote their events");
     let logged = log.text();
     assert!(!logged.is_empty(), "the log output was captured");
+    let all = log.all_text();
     for secret in &secrets {
         assert!(secret.len() > 10, "{secret}");
-        assert!(!logged.contains(secret.as_str()), "a secret in the log");
+        assert!(!all.contains(secret.as_str()), "a secret in the log");
         for row in &rows {
             assert!(!row.contains(secret.as_str()), "a secret in an event row: {row}");
         }

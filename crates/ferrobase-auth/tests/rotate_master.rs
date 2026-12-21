@@ -197,7 +197,7 @@ async fn rotate_master_key_to_env() {
     assert!(!format!("{events:?}").contains(&key), "an event holds the key");
     let logged = lines.text();
     assert!(logged.contains("key.rotate_master"), "the op is logged");
-    assert!(!logged.contains(&key), "a log line holds the key");
+    assert!(!lines.all_text().contains(&key), "a log line holds the key");
     assert_eq!(whoami(&auth, &signed.access_token).await.status, 200);
     refresh_works(&auth, &signed.refresh_token).await;
     let stopped = auth.stop().await;

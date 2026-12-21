@@ -133,7 +133,7 @@ async fn github_flow() {
     let tokens = provider.github_tokens();
     assert_eq!(tokens.len(), 3, "one access token for each flow");
     let db = database_bytes(&auth);
-    let log = lines.text().into_bytes();
+    let log = lines.all_text().into_bytes();
     for token in &tokens {
         assert!(!holds(&db, token), "an access token in the database");
         assert!(!holds(&log, token), "an access token in a log line");

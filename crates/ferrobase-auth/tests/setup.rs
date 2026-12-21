@@ -119,9 +119,10 @@ async fn setup_once() {
     assert_eq!(setup_required(&auth).await, false);
     let output = log.text();
     assert!(!output.is_empty(), "the log output was captured");
-    assert!(!output.contains(&token), "the log output holds the setup token");
+    let all = log.all_text();
+    assert!(!all.contains(&token), "the log output holds the setup token");
     let secret = &token["fb_setup_".len()..];
-    assert!(!output.contains(secret), "the log output holds the secret part of the setup token");
+    assert!(!all.contains(secret), "the log output holds the secret part of the setup token");
 }
 
 /// Spec 28 `setup_token_changes_at_restart`: each start makes a new token; the token of the start before is

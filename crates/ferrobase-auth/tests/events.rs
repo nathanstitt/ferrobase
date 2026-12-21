@@ -188,6 +188,7 @@ async fn events_have_no_secret() {
     assert!(events.len() >= 8, "the routes wrote their events: {events:?}");
     let rows: Vec<String> = events.iter().map(|event| format!("{event:?}")).collect();
     let logged = lines.text();
+    let all = lines.all_text();
     assert!(logged.contains("an unknown name"), "the failed sign-in of an unknown name is a log line: {logged}");
     assert!(!bodies.is_empty());
     for secret in &secrets {
@@ -195,7 +196,7 @@ async fn events_have_no_secret() {
         for row in &rows {
             assert!(!row.contains(secret.as_str()), "a secret in an event row: {row}");
         }
-        assert!(!logged.contains(secret.as_str()), "a secret in the log");
+        assert!(!all.contains(secret.as_str()), "a secret in the log");
         for body in &bodies {
             assert!(!body.contains(secret.as_str()), "a secret in an answer body: {body}");
         }
@@ -255,5 +256,5 @@ async fn the_unknown_name_log_line_has_its_own_label() {
     let throttle = data_encoding::HEXLOWER.encode(&throttle);
     let logged = lines.text();
     assert!(logged.contains("an unknown name"), "{logged}");
-    assert!(!logged.contains(&throttle), "the log line holds the hash of the throttle maps");
+    assert!(!lines.all_text().contains(&throttle), "the log line holds the hash of the throttle maps");
 }

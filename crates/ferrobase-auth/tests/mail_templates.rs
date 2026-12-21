@@ -304,7 +304,8 @@ async fn a_failed_render_sends_nothing_and_leaks_nothing() {
     assert!(!text.contains("fail.one") && !text.contains("fb_reset"), "{text}");
     let log = own.text();
     assert!(log.contains("a mail was not rendered"), "the warning: {log}");
-    assert!(!log.contains("fail.one@example.test") && !log.contains("fb_reset"), "{log}");
+    let all = own.all_text();
+    assert!(!all.contains("fail.one@example.test") && !all.contains("fb_reset"), "{all}");
 }
 
 /// Review 1, item 6: a template that fails again and again writes one event and one warning for each kind in a
