@@ -1,7 +1,7 @@
 //! The lingering close of `serve` and of `ferrobase dev` (`ferrobase_tls::linger`): a route that answers before it
 //! reads the request body (a 404 of DAV, a 401 of Basic, a 401 of a core handler, a 405 of a core route) keeps the
-//! connection open when the body comes after the answer. Before the layer, hyper closed the connection after the answer, and the late body made the kernel reset it
-//! (the EINVAL of `dav_sync_files` on macOS).
+//! connection open when the body comes after the answer. Before the layer, hyper closed the connection after the
+//! answer, and the late body made the kernel reset it (the EINVAL of `dav_sync_files` on macOS).
 //!
 //! Each case uses a raw socket: it sends the head with `Expect: 100-continue`, reads the whole answer, then writes the
 //! body, then sends a second request on the same connection and reads its answer. The order is driven by the answer, not
@@ -137,8 +137,8 @@ fn auth_401(port: u16) -> Result<String, String> {
 }
 
 /// A body that comes after the answer of a refusal keeps the connection, for a 404 of DAV, a 401 of Basic, a 401 of a
-/// core handler (`POST /api/auth/tokens` with no bearer) and a 405 of a core route. The twin: a body over the byte bound
-/// closes the connection after the answer, as before the layer.
+/// core handler (`POST /api/auth/admin/users` with an unknown `fb_pat_` API token) and a 405 of a core route. The twin:
+/// a body over the byte bound closes the connection after the answer, as before the layer.
 #[test]
 fn a_late_body_after_a_refusal_keeps_the_connection() {
     let dav = DavApp::start();
