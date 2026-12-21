@@ -498,10 +498,10 @@ jobs:
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - name: dev-build-numbers
               if: matrix.part == 'build'
-              run: cargo test --release -p ferrobase-build --test numbers -- --ignored --nocapture dev_numbers::
+              run: cargo test --release -p ferrobase-build --test numbers -- --ignored --nocapture 'dev_numbers::'
             - name: dev-session-numbers
               if: matrix.part == 'session'
-              run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture dev_numbers::
+              run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
     client:
         needs: release
         strategy:
