@@ -1055,10 +1055,20 @@ async fn dev_binds_and_keeps_the_port_across_a_restart() {
 /// A `dev` session of the dev fixture with the files `added` and the settings `set` (as `--set`), which binds a default
 /// for each JS listener (as `ferrobase dev` does).
 async fn dev_session_with(added: &[(&str, &str)], set: &[(&str, &str)]) -> dev::Harness {
+    dev_session_edited(added, set, |_| {}).await
+}
+
+/// [`dev_session_with`], and the options that `edit` changes.
+async fn dev_session_edited(
+    added: &[(&str, &str)],
+    set: &[(&str, &str)],
+    edit: impl FnOnce(&mut ferrobase::dev::session::SessionOptions),
+) -> dev::Harness {
     let set: Vec<(String, String)> = set.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect();
     dev::Harness::start(&dev::repo().join("e2e/fixture-dev"), added, |options| {
         options.settings.js_listener_defaults = true;
         options.settings.auth.set.extend(set);
+        edit(options);
     })
     .await
 }
@@ -1078,9 +1088,18 @@ const DEV_BUSY: &str = "import { listeners } from 'ferrobase:server'\n\nlistener
 
 /// A `dev` session with [`DEV_BUSY`], one idle connection, and one connection whose call waits on the peer (it read
 /// `START` and nothing more); `set` are settings of the session.
+///
+/// The limits of the pool are held (`--test-held-limits`), and the turn limit is 1 ms: no turn limit and no call limit
+/// ends by real time, and a turn limit that real time could end would cut the call every time. Each write of `x` encodes
+/// 1 MiB of text in JS in one turn, which takes 100 to 250 ms on a fast host: with the default turn limit (1 s), a slow
+/// host that also builds the change cut that turn, and the peer read no byte of the output (CI job 156547833384).
 async fn busy_session(set: &[(&str, &str)]) -> (dev::Harness, Client, Client) {
     let added = [("packages/notes/manifest.ts", DEV_MANIFEST), ("packages/notes/server/index.ts", DEV_BUSY)];
-    let h = dev_session_with(&added, set).await;
+    let h = dev_session_edited(&added, set, |options| {
+        options.settings.test.held_limits = true;
+        options.settings.server_code.shared_turn_limit = std::time::Duration::from_millis(1);
+    })
+    .await;
     let port = dev_port(&h, HELLO).expect("dev binds the JS listener");
     let mut idle = Client::connect(port).await;
     assert_eq!(idle.line().await.as_deref(), Some("V1"));
@@ -1102,11 +1121,16 @@ async fn all_lines(client: &mut Client) -> Vec<String> {
 
 /// Item 1 of the review of Task 8 (spec 8.13: "a swap of dev follows section 8.9"): at a restart of `dev`, the idle
 /// connection gets the close reply at once; the busy one gets the whole output of its call, then the close reply. The
-/// idle one reads its reply before the test reads the busy one, so the swap reached the busy call while it was busy. The
-/// call limit is 10 minutes: the call runs while the change builds, and a slow host must not cut it.
+/// idle one reads its reply before the test reads the busy one, so the swap reached the busy call while it was busy.
+///
+/// No limit ends by real time while the call runs: the limits of the pool are held ([`busy_session`]), and the test takes
+/// the bound of the wait of the restart from the clock. The call limit is 1 ms, so the bound of the wait (the smaller of
+/// it and `SWAP_LIMIT`) would cut the call every time if real time could end it.
 #[tokio::test]
 async fn a_dev_restart_lets_a_busy_call_end() {
-    let (mut h, mut idle, mut busy) = busy_session(&[("listeners.callLimitMs", "600000")]).await;
+    let capture = ferrobase_testlog::Capturing::start();
+    let (mut h, mut idle, mut busy) = busy_session(&[("listeners.callLimitMs", "1")]).await;
+    h.hooks.take_listener_cut();
     h.send_one(h.write("packages/notes/server/index.ts", DEV_V1));
     assert_eq!(idle.line().await.as_deref(), Some("BYE closing"), "the idle connection gets the close reply at once");
     assert_eq!(idle.rest().await, b"");
@@ -1114,6 +1138,8 @@ async fn a_dev_restart_lets_a_busy_call_end() {
     let shape: Vec<(usize, bool)> = lines.iter().map(|line| (line.len(), line.bytes().all(|byte| byte == b'x'))).collect();
     assert_eq!(shape, [(BUSY_BYTES, true), (3, false), (11, false)], "the whole output of the call, then the reply");
     assert_eq!(lines[1..], ["END", "BYE closing"]);
+    assert!(capture.named("listener_call_failed").is_empty(), "no limit cut the call");
+    assert!(capture.named("listeners_cut").is_empty(), "the wait of the restart ended with the call");
     assert_eq!(backend_state(&mut h).await, ferrobase::dev::events::BackendState::Restarted);
     h.stop().await;
 }

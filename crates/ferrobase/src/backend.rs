@@ -520,21 +520,22 @@ impl Backend {
     ///
     /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
-        self.stop_with_cut(stop, limit, std::future::pending()).await
+        self.stop_with_cut(stop, limit, tokio::time::sleep).await
     }
 
-    /// As [`Backend::stop_until`]; at a restart, `cut` also ends the wait for the JS calls of the old code (the test
-    /// hook of `dev`). That wait is bounded by the smaller of `listeners.callLimitMs` and [`SWAP_LIMIT`]; at its end the
-    /// calls that still run are cut as at a stop, and the restart goes on.
+    /// As [`Backend::stop_until`]; at a restart, the wait for the JS calls of the old code ends at `cut(bound)`. The bound
+    /// is the smaller of `listeners.callLimitMs` and [`SWAP_LIMIT`], and `cut` is `tokio::time::sleep` in the product
+    /// (the test hooks of `dev` end it before its time, or take it from the clock). At its end the calls that still run
+    /// are cut as at a stop, and the restart goes on.
     ///
     /// # Errors
     ///
     /// As [`Backend::stop_until`].
-    pub(crate) async fn stop_with_cut(
+    pub(crate) async fn stop_with_cut<C: Future<Output = ()>>(
         self,
         stop: Stop,
         limit: impl Future<Output = ()>,
-        cut: impl Future<Output = ()>,
+        cut: impl FnOnce(Duration) -> C,
     ) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
@@ -553,13 +554,7 @@ impl Backend {
             match stop {
                 Stop::Restart => {
                     let bound = js_listeners.call_limit().min(SWAP_LIMIT);
-                    let cut = async move {
-                        tokio::select! {
-                            () = tokio::time::sleep(bound) => {}
-                            () = cut => {}
-                        }
-                    };
-                    js_listeners.swap_stop(cut).await;
+                    js_listeners.swap_stop(cut(bound)).await;
                 }
                 Stop::Final => js_listeners.stop().await,
             }
