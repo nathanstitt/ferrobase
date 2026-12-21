@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 
 [dependencies]
@@ -30,6 +31,10 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The router and the listener of the package run against a real database in `tests/runtime.rs`.
 tempfile.workspace = true
 tower.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true
