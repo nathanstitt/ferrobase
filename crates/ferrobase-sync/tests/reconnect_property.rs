@@ -1204,15 +1204,6 @@ fn the_property_detects_a_since_one_commit_too_high() {
     let mut runner =
         TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
     let counts = Counts::default();
-    // The failures that this test expects print nothing; a panic on another thread prints as before.
-    let quiet = std::thread::current().name().map(str::to_string);
-    let previous = std::sync::Arc::new(std::panic::take_hook());
-    let fallback = previous.clone();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().name().map(str::to_string) != quiet {
-            fallback(info);
-        }
-    }));
     let outcome = runner.run(&case(), |case| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(case, &counts, 1))) {
         Ok(()) => Ok(()),
         Err(payload) => {
@@ -1224,9 +1215,6 @@ fn the_property_detects_a_since_one_commit_too_high() {
             Err(TestCaseError::fail(message))
         }
     });
-    // Gives the earlier hook back for the tests that run after this one.
-    drop(std::panic::take_hook());
-    std::panic::set_hook(Box::new(move |info| previous(info)));
     // The failure must be the property's own: a held subscription that differs from a new snapshot. Any
     // other panic (a frame that breaks an order rule, a socket that closed) is not this defect.
     let Err(TestError::Fail(reason, _)) = outcome else { panic!("a since one commit too high went unnoticed: {outcome:?}") };

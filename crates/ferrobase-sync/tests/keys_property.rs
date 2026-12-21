@@ -75,8 +75,7 @@ use proptest::{
 use serde_json::{Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 
-#[path = "support/notes_strategies.rs"]
-mod strategies;
+use crate::notes_strategies as strategies;
 
 use strategies::{op, ops, path_kind};
 
@@ -2552,15 +2551,6 @@ fn find(defect: Defect, focus: Focus) -> Option<String> {
 /// other panic (an error frame, a socket that closed) is not the defect.
 #[test]
 fn the_property_detects_each_planted_defect_of_the_reference_client() {
-    // The failures that this test expects print nothing; a panic on another thread prints as before.
-    let quiet = std::thread::current().name().map(str::to_string);
-    let previous = std::sync::Arc::new(std::panic::take_hook());
-    let fallback = previous.clone();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().name().map(str::to_string) != quiet {
-            fallback(info);
-        }
-    }));
     // Each defect, the steps that find it, and the compares (tags) that its failure can come from. A key set
     // defect cannot fail the root compare; only the version rule reaches root rows.
     let planted = [
@@ -2572,9 +2562,6 @@ fn the_property_detects_each_planted_defect_of_the_reference_client() {
     ];
     let reasons: Vec<(Defect, Focus, &[&str], Option<String>)> =
         planted.into_iter().map(|(defect, focus, tags)| (defect, focus, tags, find(defect, focus))).collect();
-    // Gives the earlier hook back for the tests that run after this one.
-    drop(std::panic::take_hook());
-    std::panic::set_hook(Box::new(move |info| previous(info)));
     for (defect, focus, _, reason) in &reasons {
         println!("{defect:?} ({focus:?}): {}", reason.as_deref().and_then(|reason| reason.lines().next()).unwrap_or("not found"));
     }

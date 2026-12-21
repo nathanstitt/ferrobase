@@ -48,8 +48,7 @@ use proptest::{
 };
 use serde_json::{Value, json};
 
-#[path = "support/notes_strategies.rs"]
-mod strategies;
+use crate::notes_strategies as strategies;
 
 use strategies::{op, ops, path_kind};
 
