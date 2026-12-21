@@ -1,0 +1,30 @@
+---
+const points = [
+    { name: 'One CLI', text: 'The binary makes migrations, builds, users, packages and backups. Many commands have --json output, and errors have codes.' },
+    { name: 'No prompts', text: 'When a schema change needs a decision, the command writes nothing and prints the flags of each alternative. An agent reads them and runs it again.' },
+    { name: 'APIs, not screens', text: 'There is no dashboard, by design. Auth administration has an HTTP API now. A full admin API and an MCP endpoint are planned.' },
+    { name: 'Docs as Markdown', text: 'Each docs page is also plain Markdown, and llms.txt lists them all.' },
+]
+---
+<section id="agents" class="section">
+    <div class="container">
+        <span class="badge">Made for agents</span>
+        <h2>Your coding agent can drive it.</h2>
+        <p class="lead">The goal is that an agent can build the app and operate the server with no human-only step. Give your agent <a href="/llms.txt">llms.txt</a> to start.</p>
+        <div class="grid">
+            {points.map(point => <article><h3>{point.name}</h3><p>{point.text}</p></article>)}
+        </div>
+    </div>
+</section>
+<style>
+    h2 { margin: 16px 0 20px; }
+    .lead { max-width: 640px; margin-bottom: 40px; }
+    .lead a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+    p { color: var(--text-muted); }
+    .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 32px; }
+    article { border-top: 1px solid var(--border); padding: 24px 0 32px; }
+    h3 { font-size: 1.05rem; letter-spacing: -.01em; margin-bottom: 10px; }
+    article p { font-size: .92rem; }
+    @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } }
+</style>

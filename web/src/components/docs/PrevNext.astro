@@ -1,0 +1,74 @@
+---
+import { docsOrder } from '../../lib/nav'
+
+interface Props {
+    currentSlug: string
+}
+
+const { currentSlug } = Astro.props
+const at = docsOrder.findIndex(page => page.slug === currentSlug)
+const prev = at > 0 ? docsOrder[at - 1] : null
+const next = docsOrder[at + 1] ?? null
+---
+
+{(prev || next) && (
+    <nav class="docs-prevnext" aria-label="Previous and next page">
+        {prev ? (
+            <a class="docs-prevnext-prev" href={`/docs/${prev.slug}/`}>
+                <span class="docs-prevnext-label">← Previous</span>
+                <span class="docs-prevnext-title">{prev.label}</span>
+            </a>
+        ) : <span />}
+        {next ? (
+            <a class="docs-prevnext-next" href={`/docs/${next.slug}/`}>
+                <span class="docs-prevnext-label">Next →</span>
+                <span class="docs-prevnext-title">{next.label}</span>
+            </a>
+        ) : <span />}
+    </nav>
+)}
+
+<style>
+    .docs-prevnext {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 16px;
+        margin: 96px 0 0;
+        padding-top: 32px;
+        border-top: 1px solid var(--border);
+    }
+
+    .docs-prevnext a {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 16px 20px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        text-decoration: none;
+        color: var(--text);
+        transition: border-color 0.15s, background 0.15s;
+    }
+
+    .docs-prevnext a:hover {
+        border-color: var(--accent);
+    }
+
+    .docs-prevnext-next {
+        text-align: right;
+    }
+
+    .docs-prevnext-label {
+        font-family: var(--font-mono);
+        font-size: 0.72rem;
+        color: var(--text-dim);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+    }
+
+    .docs-prevnext-title {
+        font-family: var(--font-display);
+        font-weight: 600;
+        font-size: 1.05rem;
+    }
+</style>

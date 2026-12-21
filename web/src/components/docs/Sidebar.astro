@@ -1,0 +1,104 @@
+---
+import { docsNav } from '../../lib/nav'
+
+interface Props {
+    currentSlug: string
+}
+
+const { currentSlug } = Astro.props
+---
+
+<button class="docs-sidebar-toggle" type="button" aria-label="Open documentation menu" aria-expanded="false">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+    <span>Menu</span>
+</button>
+
+<aside class="docs-sidebar" data-pagefind-ignore>
+    <nav aria-label="Documentation">
+        {docsNav.map((section) => (
+            <section class="docs-sidebar-section">
+                <header>
+                    <span class="docs-sidebar-heading">{section.heading}</span>
+                </header>
+                <ul>
+                    {section.pages.map((page) => {
+                        const active = page.slug === currentSlug
+                        return (
+                            <li>
+                                <a
+                                    href={`/docs/${page.slug}/`}
+                                    class={active ? 'active' : ''}
+                                    aria-current={active ? 'page' : undefined}
+                                >
+                                    {page.label}
+                                </a>
+                            </li>
+                        )
+                    })}
+                </ul>
+            </section>
+        ))}
+    </nav>
+</aside>
+
+<style>
+    .docs-sidebar {
+        width: 260px;
+        padding: 32px 16px 48px 0;
+        font-family: var(--font-body);
+        font-size: 0.92rem;
+    }
+
+    .docs-sidebar-section {
+        margin-bottom: 28px;
+    }
+
+    .docs-sidebar-section header {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        padding: 0 12px;
+        margin-bottom: 8px;
+    }
+
+    .docs-sidebar-heading {
+        font-size: 0.72rem;
+        font-weight: 600;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--text-dim);
+    }
+
+    .docs-sidebar ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        border-left: 1px solid var(--border);
+    }
+
+    .docs-sidebar li a {
+        display: block;
+        padding: 5px 12px;
+        color: var(--text-muted);
+        border-left: 2px solid transparent;
+        margin-left: -1px;
+        transition:
+            color 0.15s,
+            border-color 0.15s;
+    }
+
+    .docs-sidebar li a:hover {
+        color: var(--text);
+    }
+
+    .docs-sidebar li a.active {
+        color: var(--text);
+        border-left-color: var(--accent);
+    }
+
+    @media (max-width: 1023px) {
+        .docs-sidebar {
+            width: 220px;
+        }
+    }
+</style>

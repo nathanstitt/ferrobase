@@ -1,0 +1,32 @@
+---
+const features = [
+    { name: 'Live queries', href: '/docs/use-a-collection-in-the-app/', text: 'A client subscribes to a query, and the server sends each change. TanStack DB holds the rows on the client.' },
+    { name: 'Offline writes', href: '/docs/offline-writes/', text: 'An optional queue keeps writes while the client is offline and sends them after it connects again.' },
+    { name: 'Schema and migrations', href: '/docs/change-the-schema/', text: 'Declare collections in TypeScript. The CLI writes the SQL migration, and stops for a decision when a change can lose data.' },
+    { name: 'Access rules', href: '/docs/rules/', text: 'Each collection has read, create, update and delete rules. A missing rule denies.' },
+    { name: 'Auth', href: '/docs/auth/', text: 'Passwords, codes by email, OIDC and GitHub sign-in, TOTP, invites and API tokens.' },
+    { name: 'Server code', href: '/docs/server-code/', text: 'Hooks, HTTP routes, jobs and schedules in TypeScript. They run inside the server.' },
+    { name: 'Native updates', href: '/docs/serve-updates-to-native-apps/', text: 'The server hosts Hermes bundles and sends updates to the native apps that connect to it.' },
+    { name: 'Search and files', href: '/docs/search/', text: 'Full-text search in SQLite. Files on disk or in S3, with thumbnails.' },
+    { name: 'Operations', href: '/docs/backups/', text: 'Backups, TLS with ACME, email, push notifications and logs are in the same binary.' },
+]
+---
+<section id="features" class="section">
+    <div class="container">
+        <span class="badge">Features</span>
+        <h2>The parts that each app needs.</h2>
+        <div class="grid">
+            {features.map(feature => <article><h3><a href={feature.href}>{feature.name}</a></h3><p>{feature.text}</p></article>)}
+        </div>
+    </div>
+</section>
+<style>
+    h2 { margin: 16px 0 48px; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 32px; }
+    article { border-top: 1px solid var(--border); padding: 24px 0 32px; }
+    h3 { font-size: 1.05rem; letter-spacing: -.01em; margin-bottom: 10px; }
+    h3 a:hover { color: var(--accent); }
+    p { color: var(--text-muted); font-size: .92rem; }
+    @media (max-width: 820px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } }
+</style>

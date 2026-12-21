@@ -1,0 +1,37 @@
+---
+import { REPO } from '../lib/site'
+
+interface Props {
+    search?: boolean
+}
+
+const { search = false } = Astro.props
+---
+<nav class="nav" aria-label="Main">
+    <div class="nav-inner container">
+        <a href="/" class="brand"><img src="/favicon.svg" alt="" width="28" height="28" />Ferrobase</a>
+        <div class="nav-links">
+            <a class="wide" href="/#compare">Compare</a>
+            <a class="wide" href="/#features">Features</a>
+            <a class="wide" href="/#code">Code</a>
+            <a class="wide" href="/#quick-start">Quick start</a>
+            <a class={search ? 'wide' : undefined} href="/docs/">Docs</a>
+            {search && <button class="search" type="button" data-palette-open>Search <kbd>⌘K</kbd></button>}
+            <a href={REPO} class="btn btn-secondary btn-sm">GitHub</a>
+        </div>
+    </div>
+</nav>
+<style>
+    .nav { position: fixed; inset: 0 0 auto; z-index: 100; padding: 16px 0; background: var(--paper); border-bottom: 1px solid var(--border); }
+    .nav-inner { display: flex; align-items: center; justify-content: space-between; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.2rem; letter-spacing: -.03em; }
+    .nav-links { display: flex; align-items: center; gap: 24px; }
+    .nav-links a:not(.btn) { font-size: .92rem; font-weight: 500; color: var(--text-muted); transition: color .2s; }
+    .nav-links a:not(.btn):hover { color: var(--text); }
+    .btn-sm { padding: 8px 16px; font-size: .88rem; }
+    .search { padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: .85rem; color: var(--text-muted); }
+    .search:hover { color: var(--text); }
+    .search kbd { font-family: var(--font-mono); font-size: .72rem; color: var(--text-dim); }
+    @media (max-width: 720px) { .search kbd { display: none; } .nav-links { gap: 14px; } }
+    @media (max-width: 820px) { .nav-links a.wide { display: none; } }
+</style>
