@@ -1,0 +1,18 @@
+name: free-disk
+description: >-
+    Removes preinstalled tools that no job of this workflow uses from a Linux runner: the test binaries of the whole
+    workspace (built in rust-build, extracted in each part of rust) fill its disk (the arm runner had 2 MB left). The
+    tool cache goes too: actions/setup-node downloads Node when it is not there. On macOS it does nothing.
+runs:
+    using: composite
+    steps:
+        - if: runner.os == 'Linux'
+          shell: bash
+          run: |
+              df -h /
+              for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift \
+                  /usr/local/share/powershell /usr/local/julia* /opt/hostedtoolcache; do
+                  sudo rm -rf "$dir" &
+              done
+              wait
+              df -h /

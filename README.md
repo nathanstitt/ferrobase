@@ -4984,7 +4984,7 @@ The client's tests need Node 26 or later (`engines` in `client/package.json`): t
 
 The Rust tests of the native build also need the Hermes compiler: run `tools/build-hermesc.sh` first.
 
-CI runs all checks on Linux x64, Linux arm64 and macOS. On macOS it also fails when the linker warns "`__eh_frame` section too large" (see `.cargo/config.toml`).
+CI runs all checks on Linux x64 and Linux arm64 for each pull request and each push to main. The daily run on main, and a run started by hand (`gh workflow run ci.yml --ref <branch>`), also run all checks on macOS. CI builds the Rust tests once for each platform and runs them with cargo-nextest (each test in its own process, the tests of all binaries at the same time); run them the same way with `cargo nextest run --workspace` (doc tests: `cargo test --workspace --doc`). On macOS it also fails when the linker warns "`__eh_frame` section too large" (see `.cargo/config.toml`).
 
 ### Rules for contributors
 
