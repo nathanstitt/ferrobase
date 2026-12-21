@@ -8,10 +8,8 @@
 //! they work at run time.
 //!
 //! N4 (the build half): the native preamble runs before React Native, with one copy of react-refresh.
-#[path = "support/hermes_vm.rs"]
-mod hermes_vm;
-#[path = "support/native_app.rs"]
-mod native_app;
+use crate::hermes_vm;
+use crate::native_app;
 
 use std::path::{Path, PathBuf};
 

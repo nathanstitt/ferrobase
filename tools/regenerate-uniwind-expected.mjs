@@ -1,5 +1,5 @@
 // Writes the CSS that uniwind's own Vite plugin gives for crates/ferrobase-build/tests/fixture-uniwind,
-// the reference of the uniwind adapter's check (`cargo test -p ferrobase-build --test tailwind`).
+// the reference of the uniwind adapter's check (`cargo test -p ferrobase-build --test integration tailwind::`).
 //
 // A developer tool: it needs Node and the fixture's node_modules (`pnpm install --frozen-lockfile` in the
 // fixture), and no build or test runs it. Run it from anywhere after a change of the pinned uniwind or

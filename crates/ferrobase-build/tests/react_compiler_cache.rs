@@ -14,9 +14,7 @@ use ferrobase_build::{
 };
 use sha2::{Digest, Sha256};
 
-#[path = "support/generate_app.rs"]
-#[expect(dead_code, reason = "these tests take only link_node_modules of the proof app's support")]
-mod generate_app;
+use crate::generate_app;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()

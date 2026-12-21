@@ -1,10 +1,9 @@
 //! Fact N5 (`docs/specs/2026-12-10-native-dev-5e-design.md`, section 5): the time and the memory of the first native
 //! dev build of the generated app of 300 routes, the lowering step, one change, and the resident size of a process with
 //! the web engine and both native engines. Each test is ignored: run them with
-//! `cargo test --release -p ferrobase-build --test native_dev_numbers -- --ignored --nocapture --test-threads 1`.
+//! `cargo test --release -p ferrobase-build --test integration -- --ignored --nocapture --test-threads 1 native_dev_numbers::`.
 //! Each prints lines `n5 <name> <value> <unit>` (the median of 3 runs) and asserts only that each build is good.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;

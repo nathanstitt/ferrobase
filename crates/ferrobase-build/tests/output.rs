@@ -8,8 +8,7 @@ use std::{
 use ferrobase_build::{BuildError, BuildOptions, FileEntry, ManifestError, SourceMaps, WebOutput, read_manifest, scan_routes};
 use sha2::{Digest, Sha256};
 
-#[path = "support/server_one.rs"]
-mod server_one;
+use crate::server_one;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()

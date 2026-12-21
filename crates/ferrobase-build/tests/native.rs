@@ -1,6 +1,5 @@
 //! The native bundle of the generated proof app, for iOS and Android, built in process.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::path::{Path, PathBuf};
 

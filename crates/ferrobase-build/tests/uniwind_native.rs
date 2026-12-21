@@ -6,9 +6,7 @@
 //! a developer runs it, never a test). The apps here are copies of the fixture's sources with the example's
 //! `node_modules` and a copy of uniwind (`support/generate_app.rs`, `link_node_modules`), so that the native bundle
 //! has React Native and One.
-#[path = "support/generate_app.rs"]
-#[expect(dead_code, reason = "these tests take only link_node_modules of the proof app's support")]
-mod generate_app;
+use crate::generate_app;
 
 use std::path::{Path, PathBuf};
 

@@ -1,7 +1,6 @@
 //! The routes of the packages in the web, native and dev builds (plan 4e, Task 4, rulings 5, 31 and 32): each package
 //! with `routes` is mounted at `/<package>/`, and a route file that is server code or outside its directory is refused.
-#[path = "support/native_app.rs"]
-mod native_app;
+use crate::native_app;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

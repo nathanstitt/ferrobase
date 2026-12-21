@@ -1,5 +1,5 @@
-// Writes the reference of the native build's Flow strip (`cargo test -p ferrobase-build --test flow_strip`): for each
-// Flow file of React Native's `Libraries/`, the import and export-from sources that Metro's Babel keeps after its Flow
+// Writes the reference of the native build's Flow strip (`cargo test -p ferrobase-build --test integration
+// flow_strip::`): for each Flow file of React Native's `Libraries/`, the import and export-from sources that Metro's Babel keeps after its Flow
 // strip, in order. Only the sources are compared, not the code: the printers of Babel and SWC differ.
 //
 // A developer tool: it needs Node, the example's node_modules (the React Native files that the build bundles;

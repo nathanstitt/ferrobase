@@ -15,8 +15,7 @@
 //! that task.
 //!
 //! U9: the source map of a patch and of a lazy chunk gives the source line, through React Compiler and the dev footer.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

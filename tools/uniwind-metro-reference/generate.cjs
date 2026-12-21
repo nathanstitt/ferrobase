@@ -1,5 +1,5 @@
-// Writes the reference of uniwind's native style module (`cargo test -p ferrobase-build --test uniwind_native`): the
-// module that uniwind's own Metro transformer gives for the CSS entry of crates/ferrobase-build/tests/fixture-uniwind.
+// Writes the reference of uniwind's native style module (`cargo test -p ferrobase-build --test integration
+// uniwind_native::`): the module that uniwind's own Metro transformer gives for the CSS entry of crates/ferrobase-build/tests/fixture-uniwind.
 //
 // A developer tool: it needs Node and the fixture's node_modules (`pnpm install --frozen-lockfile` in the fixture;
 // Metro, @react-native/metro-config, react-native and react are dev dependencies of the fixture for this tool only),

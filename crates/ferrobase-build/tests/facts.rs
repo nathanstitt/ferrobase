@@ -269,7 +269,8 @@ async fn a_pre_transformed_module_gives_the_same_output_unless_it_has_an_enum() 
     }
 }
 
-/// The numbers of Fact B. Release profile: `cargo test --release -p ferrobase-build --test facts -- --ignored --nocapture`.
+/// The numbers of Fact B. Release profile: `cargo test --release -p ferrobase-build --test integration -- --ignored --nocapture
+/// --exact facts::measure_the_cache_seam_on_300_modules`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement that takes about a minute; run it by hand and record its output in the design"]
 async fn measure_the_cache_seam_on_300_modules() {

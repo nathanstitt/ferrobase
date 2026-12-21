@@ -1,8 +1,7 @@
 //! The review of Task 11 (the probes of `probes11.rs`, kept as tests): which files of a native package change which
 //! fingerprint, links, the limits of the walk, codegen sources wherever they are, the grammar of manifest paths, a build
 //! that cannot be an update, and the bytecode that a build takes from an earlier build.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};

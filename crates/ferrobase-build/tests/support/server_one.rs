@@ -1,6 +1,5 @@
 //! The server build of an app with one package, `notes`: the form that the tests of one module use (plan 4a-2, ruling 17).
 //! The code of the package is `packages/notes/server/index.ts`; the package has no entry file when that file does not exist.
-#![allow(dead_code, reason = "each test binary that includes this file uses a part of it")]
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{BuildError, Diagnostic, ServerBundle, ServerPackageInput, build_server_bundle_with_files};

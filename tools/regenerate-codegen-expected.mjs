@@ -1,6 +1,6 @@
 // Writes the output of React Native's own view-config codegen (`@react-native/babel-plugin-codegen`, run with
 // Babel) for each component spec in example/node_modules, the reference of the native build's codegen
-// step (`cargo test -p ferrobase-build --test codegen`).
+// step (`cargo test -p ferrobase-build --test integration codegen::`).
 //
 // A developer tool: it needs Node and the example's node_modules (`pnpm install --frozen-lockfile` in
 // example/), and no build or test runs it. Run it from anywhere after a change of React Native, a

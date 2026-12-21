@@ -1,8 +1,7 @@
 //! The Hermes step of the native build: `bundle.hbc` of bytecode version 99 from the compiler that
 //! `tools/build-hermesc.sh` builds, with no absolute path in it, the bundle id of the plain JavaScript, and
 //! a failed or wrong compiler that leaves the last output as it was.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::path::{Path, PathBuf};
 

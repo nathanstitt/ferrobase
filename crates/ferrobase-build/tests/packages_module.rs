@@ -3,9 +3,7 @@
 //! Unix system.
 #![cfg(unix)]
 
-#[path = "support/native_app.rs"]
-#[expect(dead_code, reason = "these tests read their files with their own helper")]
-mod native_app;
+use crate::native_app;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::BuildError;
 
-#[path = "support/server_one.rs"]
-mod server_one;
+use crate::server_one;
 use server_one::{One, build_one, build_one_with};
 
 fn crate_dir() -> PathBuf {
