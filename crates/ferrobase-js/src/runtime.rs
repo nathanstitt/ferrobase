@@ -1663,6 +1663,19 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
             views.views.borrow_mut().get_or_insert_with(|| getters.save(&ctx));
         })?,
     )?;
+    // `utf8Decode(view, fatal, ignoreBOM)` of `TextDecoder.decode` (`web_natives::utf8_decode`): the bytes of the view
+    // are copied out of JS through the saved getters, as each read of a view.
+    let decode = state.clone();
+    natives.set(
+        "utf8Decode",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, view: Value<'js>, fatal: bool, ignore_bom: bool| -> rquickjs::Result<Value<'js>> {
+                let bytes = decode.bytes_of("utf8Decode", &ctx, &view)?.unwrap_or_default();
+                crate::web_natives::utf8_decode(ctx, &bytes, fatal, ignore_bom)
+            },
+        )?,
+    )?;
     // The shared `log` is the one of `console`; a package logs through its own native. There is no shared `register`.
     let log = state.clone();
     natives.set(

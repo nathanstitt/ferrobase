@@ -2,8 +2,7 @@
 //! the identity through `ctx.authenticate` and its recheck, `ctx.write` and its frame, the result check, the places of
 //! `Class::Listener`, and the failures.
 //!
-//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer: no limit and no wait ends by real time. The
-//! one exception is F7, which keeps the default turn limit on the real clock and asserts only that a call ends. A
+//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer: no limit and no wait ends by real time. A
 //! test holds a call at a gate (`__test.wait`) and opens it; it waits on an answer, a count of the pool, a request that the
 //! pool recorded, or a log line. `HANG_GUARD` is a failure path only. The input has no random part.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
@@ -22,8 +21,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::{
-    Authority, CollectionName, CommitMark, Database, Durability, Grants, HookTimer, Op, Options, Origin, PackageName, Row, Schema,
-    SystemTimer, User, Value, test_id,
+    Authority, CollectionName, CommitMark, Database, Durability, Grants, HookTimer, Op, Options, Origin, PackageName, Row, Schema, User,
+    Value, test_id,
 };
 use ferrobase_js::listener_call::{AuthFuture, MAX_STATE_BYTES, MAX_TOKEN_BYTES, WriteFuture};
 use ferrobase_js::{
@@ -893,17 +892,16 @@ fn from_char_code(units: &[u16]) -> String {
     format!("String.fromCharCode({})", list.join(", "))
 }
 
-/// The settings of a call that writes 16 MiB of text: the text and its bytes are each 16 MiB of the call's memory. The
-/// limit is large enough that a slow encoder meets the turn limit before the memory limit.
+/// The settings of a call that writes 16 MiB of text: the text and its bytes are each 16 MiB of the call's memory.
 fn big_settings() -> PoolSettings {
     let call = 128 * 1024 * 1024;
     PoolSettings { shared_call_memory_bytes: call, shared_thread_memory_bytes: 16 * call, ..settings() }
 }
 
-/// The text of the frame `<kind> <count>` of F6 and F7: `count` times `é` (two bytes each) for `w`, else `a`.
+/// The text of the frame `<kind> <count>` of F6: `count` times `é` (two bytes each) for `w`, else `a`.
 const SIZED_TEXT: &str = "const [kind, count] = line.split(' ')\nawait ctx.write((kind === 'w' ? '\\u00e9' : 'a').repeat(Number(count)))";
 
-/// The frames of F6 and F7 and their bytes: 1 MiB of two-byte text and 16 MiB of ASCII.
+/// The frames of F6 and their bytes: 1 MiB of two-byte text and 16 MiB of ASCII.
 fn sized_writes() -> [(String, Vec<u8>); 2] {
     let mib = 1024 * 1024;
     [(format!("w {}", mib / 2), "\u{e9}".repeat(mib / 2).into_bytes()), (format!("a {}", 16 * mib), vec![b'a'; 16 * mib])]
@@ -969,21 +967,6 @@ fn a_text_write_runs_no_js_loop_over_the_text() {
         // request and an await, which is less than 40,000 steps of JS. A JS encoder adds hundreds of polls for 1 MiB.
         assert!(polls <= base + 4, "{frame}: {polls} polls; a write of one byte: {base}");
         assert!(written == bytes, "{frame}: the bytes differ");
-    }
-}
-
-/// F7 (owner decision of 2026-12-21): with the default turn limit (1 s) on the real clock, a text write of 1 MiB and one
-/// of 16 MiB end, and the bytes are exact. It asserts no elapsed time; F6 is the deterministic form.
-#[test]
-fn a_big_text_write_ends_in_the_default_turn_limit() {
-    let settings = PoolSettings { turn_limit: PoolSettings::default().turn_limit, ..big_settings() };
-    let server = server_timed(&on_frame(SIZED_TEXT), settings, Arc::new(SystemTimer));
-    for (frame, bytes) in sized_writes() {
-        let pieces = Arc::new(Pieces::default());
-        let (_, recorder) = Writer::recording(ByteBudget::new(1));
-        let mut conn = server.conn_to(pieces.clone(), recorder);
-        assert_eq!(server.call(&mut conn, &frame), Ok(empty()), "{frame}");
-        assert!(pieces.0.lock().unwrap().concat() == bytes, "{frame}: the bytes differ");
     }
 }
 

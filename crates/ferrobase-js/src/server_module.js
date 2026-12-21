@@ -50,7 +50,6 @@ const TypeErrorConstructor = TypeError
 const RangeErrorConstructor = RangeError
 const DOMExceptionConstructor = DOMException
 const Uint8ArrayConstructor = Uint8Array
-const Uint16ArrayConstructor = Uint16Array
 const ArrayBufferIsView = ArrayBuffer.isView
 const ArrayIsArray = Array.isArray
 const TypedArrayPrototype = ReflectGetPrototypeOf(Uint8Array.prototype)
@@ -800,22 +799,13 @@ function routesOf(P) {
 const MAX_JOB_DELAY = 30 * 86_400_000
 const MAX_JOB_KEY_BYTES = 255
 
-/** The bytes of `text` in UTF-8: a lone surrogate counts as the 3 bytes of its replacement. */
+/**
+ * The bytes of `text` in WHATWG UTF-8 (the length of `utf8Encode(text)`): a lone surrogate counts as the 3 bytes of its
+ * replacement. It is native (`native.utf8Length`): the checks of `kv.set`, tokens and job keys count the whole text
+ * before they compare it with their limit, and a JS loop over a long text would use most of the turn limit.
+ */
 function utf8Bytes(text) {
-    let bytes = 0
-    for (let i = 0; i < text.length; i++) {
-        const unit = StringCharCodeAt(text, i)
-        if (unit < 0x80) bytes += 1
-        else if (unit < 0x800) bytes += 2
-        else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
-            const next = StringCharCodeAt(text, i + 1)
-            if (next >= 0xdc00 && next <= 0xdfff) {
-                bytes += 4
-                i++
-            } else bytes += 3
-        } else bytes += 3
-    }
-    return bytes
+    return native.utf8Length(text)
 }
 
 /**
@@ -2250,83 +2240,15 @@ class TextDecoder {
         return this.#ignoreBOM
     }
 
-    /** The UTF-8 decoder of the Encoding Standard, with no stream state. */
+    /**
+     * The UTF-8 decoder of the Encoding Standard, with no stream state. It is native (`native.utf8Decode`): `Blob.text()`,
+     * `body.text()` and `body.json()` decode the whole body in one turn, and a JS loop over some MiB would use most of
+     * the turn limit. The native gives `null` for bytes that are not valid UTF-8 when the decoder is fatal.
+     */
     decode(input, options) {
         if (options?.stream) throw new TypeErrorConstructor('TextDecoder.decode: the stream option is not supported')
-        const bytes = bytesOf(input)
-        const units = new Uint16ArrayConstructor(4096)
-        let count = 0
-        let text = ''
-        const flush = () => {
-            text += ReflectApply(StringFromCharCode, null, new Uint16ArrayConstructor(TypedArrayBuffer(units), 0, count))
-            count = 0
-        }
-        const push = (point) => {
-            if (count >= 4094) flush()
-            if (point > 0xffff) {
-                point -= 0x10000
-                units[count++] = 0xd800 | (point >> 10)
-                units[count++] = 0xdc00 | (point & 0x3ff)
-            } else {
-                units[count++] = point
-            }
-        }
-        const bad = () => {
-            if (this.#fatal) throw new TypeErrorConstructor('TextDecoder.decode: the input is not valid UTF-8')
-            push(0xfffd)
-        }
-        let point = 0
-        let needed = 0
-        let seen = 0
-        let lower = 0x80
-        let upper = 0xbf
-        for (let i = 0; i < bytes.length; i++) {
-            const byte = bytes[i]
-            if (needed === 0) {
-                if (byte <= 0x7f) {
-                    push(byte)
-                } else if (byte >= 0xc2 && byte <= 0xdf) {
-                    needed = 1
-                    point = byte & 0x1f
-                } else if (byte >= 0xe0 && byte <= 0xef) {
-                    if (byte === 0xe0) lower = 0xa0
-                    if (byte === 0xed) upper = 0x9f
-                    needed = 2
-                    point = byte & 0x0f
-                } else if (byte >= 0xf0 && byte <= 0xf4) {
-                    if (byte === 0xf0) lower = 0x90
-                    if (byte === 0xf4) upper = 0x8f
-                    needed = 3
-                    point = byte & 0x07
-                } else {
-                    bad()
-                }
-                continue
-            }
-            if (byte < lower || byte > upper) {
-                point = 0
-                needed = 0
-                seen = 0
-                lower = 0x80
-                upper = 0xbf
-                bad()
-                i--
-                continue
-            }
-            lower = 0x80
-            upper = 0xbf
-            point = (point << 6) | (byte & 0x3f)
-            seen++
-            if (seen === needed) {
-                push(point)
-                point = 0
-                needed = 0
-                seen = 0
-            }
-        }
-        if (needed !== 0) bad()
-        flush()
-        if (!this.#ignoreBOM && StringCharCodeAt(text, 0) === 0xfeff) return StringSlice(text, 1)
+        const text = native.utf8Decode(bytesOf(input), this.#fatal, this.#ignoreBOM)
+        if (text === null) throw new TypeErrorConstructor('TextDecoder.decode: the input is not valid UTF-8')
         return text
     }
 }
