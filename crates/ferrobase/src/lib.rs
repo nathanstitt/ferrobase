@@ -1406,7 +1406,7 @@ async fn start(
     let timer = hook_timer(&settings);
     // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
     // operation and the test route share it. An org of a shard takes the one of the shard; a standalone start makes its
-    // own. No other path starts one.
+    // own. No other path of a start starts one.
     let convert = match shard_convert {
         Some(convert) => convert,
         None => Arc::new(convert_settings::service_of(settings.convert)?),

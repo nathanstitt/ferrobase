@@ -1112,11 +1112,6 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
 /// secret: only the process environment gives it (`FERROBASE_LOG_SENTRY_DSN`), as for `serve`.
 const SHARD_LOG_KEYS: [&str; 2] = ["log.sentry.environment", "log.sentry.sampleRate"];
 
-/// True for a key of the one convert service of the shard (`convert.*`).
-fn is_convert_key(key: &str) -> bool {
-    crate::convert_settings::KEYS.iter().any(|spec| spec.key == key)
-}
-
 /// The settings of the shard from its `--set` values: each key must be a key `shard.*`, a key `convert.*` (the one
 /// convert service of the shard) or a key of [`SHARD_LOG_KEYS`]. The settings of an org come in its open, never from
 /// the command line or the environment of the shard.
@@ -1128,15 +1123,16 @@ fn shard_settings_of(set: &[(String, String)]) -> anyhow::Result<ShardSettings> 
             ferrobase_config::Registry::env_name(crate::log_service::DSN_KEY)
         );
     }
-    if let Some((key, _)) =
-        set.iter().find(|(key, _)| !key.starts_with("shard.") && !is_convert_key(key) && !SHARD_LOG_KEYS.contains(&key.as_str()))
+    if let Some((key, _)) = set
+        .iter()
+        .find(|(key, _)| !key.starts_with("shard.") && !crate::convert_settings::is_key(key) && !SHARD_LOG_KEYS.contains(&key.as_str()))
     {
         bail!(
             "--set {key}: the shard takes only the keys shard.*, convert.*, log.sentry.environment and log.sentry.sampleRate; the supervisor gives each setting of an org in its open"
         );
     }
     let registry = crate::serve_settings::registry()?;
-    let shard_keys = set.iter().filter(|(key, _)| key.starts_with("shard.") || is_convert_key(key)).cloned().collect();
+    let shard_keys = set.iter().filter(|(key, _)| key.starts_with("shard.") || crate::convert_settings::is_key(key)).cloned().collect();
     let layers = ferrobase_config::Layers { set_flags: shard_keys, ..ferrobase_config::Layers::default() };
     ShardSettings::resolve(&layers, &registry)
 }

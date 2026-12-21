@@ -21,6 +21,11 @@ pub(crate) const KEYS: [KeySpec; 6] = [
     KeySpec { key: "convert.requireLandlock", place: Place::Deployment, repeat: false, level: Level::Shard },
 ];
 
+/// True for a key of [`KEYS`].
+pub(crate) fn is_key(key: &str) -> bool {
+    KEYS.iter().any(|spec| spec.key == key)
+}
+
 /// The flag of each key of [`KEYS`].
 pub(crate) const FLAGS: [(&str, &str); 6] = [
     ("convert.workers", "--convert-workers"),

@@ -27,7 +27,7 @@ use common::{
     private_dir,
     shard::{HttpConn, guarded, supervisor_dir},
 };
-use ferrobase::shard::{OpenRequest, Shard, ShardCode, serve_http};
+use ferrobase::shard::{OpenRequest, OrgName, Shard, ShardCode, serve_http};
 use ferrobase::shard_settings::ShardSettings;
 use ferrobase_convert::service::ConvertSettings;
 use serde_json::{Value, json};
@@ -182,6 +182,9 @@ fn two_orgs_share_the_places_of_the_shard() {
         assert_eq!(guarded("the gate of b", held_b).await.unwrap(), json!({ "ok": true }));
         assert_eq!(scene.convert(a.name, "pdf").await, "convert_failed", "org a converts when a place is free");
         assert_eq!(scene.convert(b.name, "pdf").await, "convert_failed", "org b converts when a place is free");
+        // The close of org a drops only its clone: the service of the shard stays for org b.
+        guarded("the close of a", scene.shard.close(&OrgName::parse(a.name).unwrap(), Duration::from_secs(10))).await.unwrap();
+        assert_eq!(scene.convert(b.name, "pdf").await, "convert_failed", "org b converts after the close of org a");
         scene.stop().await;
     });
 }
@@ -220,6 +223,24 @@ fn a_convert_key_of_an_org_is_refused() {
         assert_eq!(error.code, ShardCode::ShardLevelKey, "{error}");
         assert!(error.message.contains("convert.workers"), "{error}");
         scene.open(&org).await;
+        scene.stop().await;
+    });
+}
+
+// C3b: the same refusal for the env name of a key `convert.*` in the env file of the supervisor. The twin: an env file
+// with another key of the shard (`FERROBASE_LOG_SENTRY_ENVIRONMENT`) opens.
+#[test]
+fn a_convert_key_in_the_env_file_is_refused() {
+    let name = ferrobase_config::Registry::env_name("convert.workers");
+    let refused_org = Org { name: "convenv", data: private_dir(), supervisor: supervisor_dir(&format!("{name}=8\n")) };
+    let opened_org = Org { name: "convenvok", data: private_dir(), supervisor: supervisor_dir("FERROBASE_LOG_SENTRY_ENVIRONMENT=test\n") };
+    run(async {
+        let scene = Scene::start(2);
+        let refused = guarded("the open", scene.shard.open(refused_org.request_with(&[]))).await;
+        let error = refused.expect_err("a convert key in the env file is refused");
+        assert_eq!(error.code, ShardCode::ShardLevelKey, "{error}");
+        assert!(error.message.contains("convert.workers") && error.message.contains("the env file"), "{error}");
+        scene.open(&opened_org).await;
         scene.stop().await;
     });
 }

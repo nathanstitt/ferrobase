@@ -363,17 +363,13 @@ pub(crate) struct OrgStart {
 /// `shard_level_key` for a key of the shard in a file of the org (the `.env`, `ferrobase.toml`, `package.json`) or a
 /// `fetch.allowCidr` of the org that widens the one of the supervisor; `private_target` for an egress target of an org
 /// file on a loopback or private host; a refusal of the checks of the layers, or a value that does not fit its key.
-/// `shard_level_key` also for a key `convert.*` in `set`: the shard has one convert service, made from the settings of
-/// the shard command, so a value of one org would have no effect.
+/// `shard_level_key` also for a key `convert.*` in `set` or in the env file of the supervisor (`check_convert_keys`).
 pub(crate) fn org_start(org: &OrgLayers, data: &Path, app: &Path, prebuilt: Option<&Path>, base: Settings) -> anyhow::Result<OrgStart> {
-    if let Some(key) = org.set.keys().find(|key| crate::convert_settings::KEYS.iter().any(|spec| spec.key == key.as_str())) {
-        let message = format!("the key {key} is of the shard command (--set {key}=...): the shard has one convert service for all orgs");
-        return Err(StartRefusal::new("shard_level_key", message).into());
-    }
     let registry = base.registry_or_default()?;
     let mut set = OrgSizes::default().set_entries();
     set.extend(org.set.iter().map(|(key, value)| (key.clone(), value.clone())));
     let sources = org.read(data, app, prebuilt)?;
+    check_convert_keys(&org.set, &sources, &registry)?;
     let layers = checked_layers(&sources, &set, &registry)?;
     let given = serve_settings::ServeGiven { prebuilt: prebuilt.is_some(), ..serve_settings::ServeGiven::default() };
     let values = serve_settings::resolve(&given, &layers, &registry)?;
@@ -406,6 +402,33 @@ pub(crate) fn org_start(org: &OrgLayers, data: &Path, app: &Path, prebuilt: Opti
         ..base
     };
     Ok(OrgStart { settings, held })
+}
+
+/// Refuses a key `convert.*` that the supervisor gives for one org: in `set`, or as its env name in the env file of the
+/// supervisor. The shard has one convert service, made from the settings of the shard command, so a value of one org
+/// would have no effect. A key `convert.*` in a file of the org is a key of the shard there (`checked_layers`).
+///
+/// # Errors
+/// `shard_level_key`, with the key and where it came from.
+fn check_convert_keys(set: &BTreeMap<String, String>, sources: &Sources, registry: &Registry) -> anyhow::Result<()> {
+    let in_set = set.keys().find(|key| crate::convert_settings::is_key(key)).map(|key| (key.clone(), "the set of the open"));
+    let in_env = || {
+        sources.supervisor_env.keys().find_map(|name| {
+            registry
+                .by_env_name(name)
+                .filter(|spec| crate::convert_settings::is_key(spec.key))
+                .map(|spec| (spec.key.to_string(), "the env file"))
+        })
+    };
+    match in_set.or_else(in_env) {
+        Some((key, source)) => {
+            let message = format!(
+                "the key {key} in {source} is of the shard command only (--set {key}=...): the shard has one convert service for all orgs"
+            );
+            Err(StartRefusal::new("shard_level_key", message).into())
+        }
+        None => Ok(()),
+    }
 }
 
 /// The keys that an admin write of an org of a shard must not change (ruling 3): each key of the shard, each key of
