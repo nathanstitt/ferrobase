@@ -371,12 +371,14 @@ enum Command {
         run: DevRunArgs,
     },
     /// Serve many orgs in one process, for a supervisor (plan 9-1). The shard holds no list of orgs: the supervisor opens
-    /// each org over the config socket (HTTP/1.1 over a Unix socket: POST /shard/open, GET /shard/orgs, GET /shard/stats).
-    /// The directory of each socket must exist with the mode 0700 and belong to the user of the shard; each socket gets
-    /// the mode 0600. When the three sockets accept, stdout has one ready line,
-    /// `{"event":"ready","configSocket":…,"httpSocket":…,"listenSocket":…}`. The HTTP socket and the listener socket close
-    /// each connection with no byte in this version. SIGTERM and SIGINT close each org in order, then exit 0. Exit 70: the
-    /// stop of an org failed, or the kept runtimes of all orgs passed shard.maxKeptRuntimes. Exit 1: a failure at start.
+    /// and closes each org over the config socket (HTTP/1.1 over a Unix socket: POST /shard/open, POST /shard/close,
+    /// GET /shard/orgs, GET /shard/stats, POST /org/read-only, POST /org/snapshot, GET /org/events). The HTTP socket takes
+    /// the requests of the orgs (one Ferrobase-Org header each); the listener socket takes the connections of the
+    /// listeners of their Rust packages (a FERROBASE-ORG first line each). The directory of each socket must exist with
+    /// the mode 0700 and belong to the user of the shard; each socket gets the mode 0600. When the three sockets accept,
+    /// stdout has one ready line, `{"event":"ready","configSocket":…,"httpSocket":…,"listenSocket":…}`. SIGTERM and SIGINT
+    /// close each org in order, then exit 0. Exit 70: the stop of an org failed, the writer of an org died, or the kept
+    /// runtimes of all orgs passed shard.maxKeptRuntimes. Exit 1: a failure at start.
     Shard {
         /// The path of the config socket.
         #[arg(long, value_name = "PATH")]

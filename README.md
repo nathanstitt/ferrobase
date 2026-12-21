@@ -4530,6 +4530,216 @@ The offline queue's limits and constants (exported by `@ferrobase/client`; see "
 
 The memory limit of a JS runtime (`--runtime-memory-mb`, `--shared-call-memory-mb`) counts the live bytes that QuickJS asked for. QuickJS takes small blocks from arenas of 4 KiB, and the limit does not count the arena, only the blocks in it. A script that keeps one small object in each arena can hold several times the limit in real memory. One probe held about 112 MB under a limit of 16 MiB. Set the memory limit of the process (the operating system or the container) as the outer bound. A later change can count the arenas (spec `docs/specs/2026-12-06-js-runtime-3-design.md`, section 3).
 
+## Shard mode
+
+`ferrobase shard` serves many orgs of one app in one process. Each org has its own data directory, databases, settings, operator packages, runtime pools, sync state, job queues, logs and locks. One org does not see the data, the runtimes, the logs, the sockets or the connections of another org. Tests prove this (`crates/ferrobase/tests/shard_isolation.rs`).
+
+A shard is passive. It does not keep a list of orgs, it does not route by host name, it holds no TLS key, and it has no idle timer. A supervisor outside the core does these tasks: it opens and closes each org, it ends TLS, it chooses the org of each connection, and it decides when an org is idle. The shard only does what the supervisor tells it on its config socket.
+
+### The three sockets
+
+```bash
+ferrobase shard \
+    --config-socket /run/fb/config.sock \
+    --http-socket /run/fb/http.sock \
+    --listen-socket /run/fb/listen.sock \
+    --set shard.memoryMb=16384
+```
+
+The directory of each socket must exist, must not be a link, must belong to the user of the shard and must have the mode 0700. The shard makes each socket file with the mode 0600. If a socket file is there and a connect to it fails, the shard removes the file. If the socket answers, the start fails with `socket_in_use`: a shard never takes the socket of a live shard. When the three sockets accept, stdout gets one line:
+
+```json
+{"event":"ready","configSocket":"/run/fb/config.sock","httpSocket":"/run/fb/http.sock","listenSocket":"/run/fb/listen.sock"}
+```
+
+- **The config socket** is HTTP/1.1 over a Unix socket, with JSON bodies (see the table below).
+- **The HTTP socket** carries the HTTP requests and the sync sockets of the orgs (see "The header and the preamble").
+- **The listener socket** carries the raw connections of the listeners of Rust packages, for example `mail.imaps` (see "The header and the preamble").
+
+The routes of the config socket:
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /shard/open` | `{org, appDir, data, prebuilt, set, envFile}` | `{"opened": true}` when the boot of the org ended |
+| `POST /shard/close` | `{org, drainMs}` | `{"closed": true}` when the close ended |
+| `GET /shard/orgs` | none | `{orgs: [...]}`: the counters of each org |
+| `GET /shard/stats` | none | the totals of the orgs and the ceilings of the shard |
+| `POST /org/read-only` | `{on}` | `{readOnly, seq}` |
+| `POST /org/snapshot` | `{dir}` | `{seq, files}` |
+| `GET /org/events` | none | `{events, dropped}` |
+
+A request of `/org/*` names its org with exactly one `Ferrobase-Org` header. A refusal has a status that is not 2xx and the body `{"error": {"code", "message"}}`. The codes are: `invalid_org`, `invalid_request`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `prebuilt_mismatch`, `private_target`, `invalid_config` (400); `not_open` (404); `already_open`, `data_dir_locked`, `not_read_only` (409); `shard_full`, `memory_full`, `stopping`, `closing` (503); `open_failed`, `stop_failed`, `read_only_failed`, `snapshot_failed` (500).
+
+The supervisor is trusted. Only the user of the shard can reach the sockets.
+
+### Open
+
+The body of `POST /shard/open`:
+
+| Field | Meaning |
+|---|---|
+| `org` | The name of the org: `^[a-z0-9][a-z0-9-]{0,62}$` (a DNS label). |
+| `appDir` | The app directory. Each org of a shard must use the same app directory. The supervisor makes sure of this; the shard does not check it. |
+| `data` | The data directory of the org. It must not be the app directory or the build, and it must not hold, or be inside, the data directory of another org of the shard. |
+| `prebuilt` | The output of `ferrobase build --data <data>` for this org (see "Server JS of each org"). An open with no build is refused (`prebuilt_required`). |
+| `set` | The settings of the supervisor, by key. They are above all other layers of the org. |
+| `envFile` | The env file of the supervisor (mode 0600): the secrets of the org, for example `FERROBASE_SECRET_KEY` and `log.sentry.dsn`. |
+
+Each path is absolute. The answer comes when the boot of the org ended. If the supervisor goes away, the boot continues to its end. A second open of an org whose boot runs waits for the same boot when its body is equal. A different body gets `already_open`, with the name of the field that differs. An open of an org that is open or closing also gets `already_open`. The open takes the lock of the data directory, so a second process cannot open it (`data_dir_locked`).
+
+If the boot of an org panics, the open fails with `open_failed`. The shard then quarantines the name of the org and its data directory until the process ends: each later open of the name or of the directory is refused with `open_failed`. The reason: a half-started instance can still have a live writer. The supervisor must open that org in another shard. A panic of one boot does not stop the opens of other orgs.
+
+### Close
+
+`POST /shard/close` with `{"org": "acme", "drainMs": 10000}` closes one org. `drainMs` is 10000 when absent, and at most 60000. The close does these steps in this order:
+
+1. It marks the org closing. Each new HTTP request of the org gets 503 `closing` with `Retry-After: 1`. Each new connection of the listener socket for the org is closed with no byte. A snapshot copy that runs stops.
+2. It turns on the read-only mode. If the hooks of the mode do not end in their limit (30 s), the close drops them, logs a `warn` line, and turns on the mode all the same.
+3. It waits up to `drainMs` for the HTTP requests in flight. It does not wait for sync sockets or streams.
+4. It closes each sync socket of the org with the code 1012 ("service restart"). The client connects again at once.
+5. It stops the services of the Rust packages of the org. Their listeners stop with their grace.
+6. It does the rest of the stop of `serve`: the writer, the pool, the log.
+7. It removes the org from the table of the shard.
+
+The other orgs are not touched. A close runs on a task of its own: if the supervisor goes away, the close continues. A second close of a closing org waits for the same close. A close of an org whose boot runs waits for the boot, then closes the org.
+
+If the stop of an org does not end in order (`stop_failed`), or the close panics, the shard quarantines the org and its data directory. It then closes the other orgs and exits with code 70. The data directory must not open again in that process.
+
+At SIGTERM or SIGINT the shard stops: it stops accepting on its three sockets and removes their files. It refuses each new open with `stopping`, waits up to 10 s for the boots that run, then closes each org in parallel as a close does, with a drain of 10 s. Then it exits with code 0. The exit code is 70 when the stop of an org failed, when a boot did not end in the wait, when the writer of an org died, or when the kept runtimes of the shard passed `shard.maxKeptRuntimes`. In each of these cases the shard also closes the other orgs first. The exit code is 1 for a failure at start.
+
+### Read-only
+
+`POST /org/read-only` with `{"on": true}` turns on the read-only mode of the org. The shard waits for the writes in progress, and runs the hooks of the app that flush state (the document rooms), with a limit of 30 s. Then it answers with `seq`, the sequence number of the last commit. `seq` does not change while the mode is on. If the hooks do not end in their limit, or the writer stopped, the answer is `read_only_failed` and the mode stays off. `{"on": false}` turns the mode off.
+
+While the mode is on:
+
+- Each write of a user, of server code, of a job, of a document and of a Rust package is refused with `read_only`. An HTTP write gets 503 with `Retry-After: 2`. A sync write gets the error `read_only`.
+- The client keeps a refused write in its queue, with the later writes after it. It sends the write again after 2 s, or at the next `ready`, whichever comes first. This is not an error for the app, and it counts no attempt.
+- Jobs and cron start no new runs.
+- The log database is still written.
+
+### Snapshot
+
+`POST /org/snapshot` with `{"dir": "/srv/move/acme"}` writes an online copy of each database of the org into `dir`: `data.sqlite` and `logs.sqlite` of `<data>/db`. The answer has `seq` (the last commit of the copy) and `files` (the names of the files). These rules apply:
+
+- The read-only mode must be on. Else the answer is `not_read_only`. The mode stays on until the copy ends.
+- `dir` must be absolute, a directory and not a link, of the user of the shard, of mode 0700, and empty. It must be on the file system of the data directory of the org. It must not hold, or be inside, the data directory of an open or opening org. Else the answer is `invalid_request`.
+- The copy does not include the secret files (`secret.key`, `secret.key.new`) or file blobs.
+- A close of the org stops a copy that runs. The answer is then `closing`. The files that were copied stay in `dir`.
+- A copy that fails gives `snapshot_failed`. The files that were copied stay in `dir`.
+
+### Events
+
+`GET /org/events` is a long poll. It gives the events that the packages of an org send to their supervisor. In this version the events are `claim` and `release` of a name, for example `{"type": "claim", "kind": "mail-domain", "value": "example.com"}`. When events wait, the answer comes at once. Else the request waits up to 30 s for the next event, and an answer with no event comes after the wait.
+
+- Each event goes to one poll only, in the order that the org sent it.
+- Delivery is at most once. The shard takes the events out of the queue before it writes the answer. An answer that does not reach the supervisor loses its events.
+- The queue of an org holds at most 1024 events. The shard drops a new event past that cap, logs a `warn` line, and the next answer has `"dropped": true`.
+- After a loss, or when `dropped` is true, the supervisor must read the names of the org again from the org.
+- The queue stays after the close of the org until a poll takes its last event, so the `release` events of the stop are not lost. A poll of an org that is not open and has no event gets `not_open`.
+
+### The header and the preamble
+
+On the HTTP socket each request must have exactly one `Ferrobase-Org` header (the case of the name is not important). Its value must be the name of an org of the shard. Else the answer is 421 `misdirected`. Its text does not name an org, and the shard logs a `warn` line with no header value. The shard removes the header before the org sees the request. Each request has the peer address `127.0.0.1:0`, and the one trusted proxy of each org is `127.0.0.1/32`. Thus the auth layer reads the client address from `X-Forwarded-For`. The supervisor must always set `X-Forwarded-For`. One connection can carry the requests of more than one org: each request goes to the org of its own header. After the upgrade of a WebSocket, the connection carries the frames of that org only.
+
+On the listener socket, the first line of each connection is:
+
+```
+FERROBASE-ORG <org> <listener> <peer address> <server name or ->\r\n
+```
+
+The line has at most 256 bytes with its CRLF, and it must come in 5 s. The bytes after it are the bytes of the client. `<listener>` is the full name of a listener of a started Rust package of that org, for example `mail.imaps`. `<peer address>` is the IP address and the port of the client. A server name means that the supervisor ended the TLS of the client: `Conn::tls()` then reports a `FrontTls` with that name. `-` means that no TLS is in front: the connection is plain. The kind of the listener must agree:
+
+| Kind of the listener | Last field |
+|---|---|
+| `Implicit` (TLS at connect) | A server name. A TLS connection with no SNI still needs a name. |
+| `None` (plain) | `-` |
+| `StartTls` | `-`. In a shard the package cannot start TLS itself, so STARTTLS does not work in a shard in this version. |
+
+A bad line, an unknown org or listener, a closing org or a kind that does not agree closes the connection with no byte. A connection never reaches the listener of another org.
+
+### Counters
+
+`GET /shard/orgs` gives, for each org: `state` (`open` or `closing`), `requests` and `requestNanos` (the HTTP requests that ended, up to the head of each answer; not WebSockets, not streams, not the 503 `closing` refusals), `sockets` (the open sync sockets), `listenerConns` (the open listener connections), `lastActivityMs` (the clock time of the last request, client frame or client listener byte; the server pushes do not count), `keptRuntimes` and `memoryMb`. `GET /shard/stats` gives the totals, the count of orgs whose boot runs, `stopping`, and the ceilings.
+
+### The levels of keys
+
+Each key of the registry has a level. These keys are keys of the shard:
+
+- `http.port`, `http.trustedProxy`, `tls.*`, `listeners.bind`, `storage.walCeilingMb`, `storage.readers` and the most idle readers.
+- `log.sentry.dsn`, `log.sentry.environment`, `log.sentry.sampleRate`.
+- `backup.dir`: a path in an org file could name the directory of another org.
+- The size keys `serverCode.writeRuntimes`, `serverCode.sharedThreads`, `serverCode.runtimeMemoryMb`, `serverCode.sharedCallMemoryMb`, `serverCode.sharedThreadMemoryMb`.
+- `fetch.allowCidr`. An org file can give it only to narrow the ranges of the supervisor: each range of the org must be inside a range of the supervisor.
+- The keys `shard.*` (see below).
+
+Only the supervisor gives a key of the shard, in `set` or in its env file. A key of the shard in a file of the org (`<data>/.env`, `<data>/ferrobase.toml`, the `package.json` of the app) refuses the open with `shard_level_key`. An admin write of the settings of an org also gets `shard_level_key` for a key of the shard, for a key of `set`, and for a key whose env name the env file gives.
+
+The layers of an org are, from the top: `set`, the env file of the supervisor, `<data>/.env`, `<data>/ferrobase.toml`, the `package.json` of the app. The shard never reads the environment of its process for an org: a `FERROBASE_*` value of the process is of the shard. Each operator secret that `serve` reads from the process environment (the master key, the Sentry DSN, the mail, push and S3 keys) comes from the env file in a shard. The `.env` of the data directory can give each secret of the org too.
+
+An org file must not point `files.s3.endpoint`, `backup.s3.endpoint` or `mail.smtp.host` at `localhost` or at a literal loopback, private, link-local, shared or unspecified address: the open is refused with `private_target`. The supervisor can give any value. In this version a DNS name that resolves to a private address is not checked.
+
+A superuser of an org keeps its rights in the org, with three exceptions: the settings writes above, the package operations (`package_ops_supervised`, see below), and the first-run setup token, which a shard never prints. The supervisor makes the first superuser through the control socket of the data directory of the org.
+
+### Sizes of each org and the ceilings
+
+Each org gets the same small sizes. The supervisor changes them for all orgs of the shard with `--set` on the command line of the shard:
+
+| Key | Default | The key of the org that it sets |
+|---|---|---|
+| `shard.org.writeRuntimes` | 2 | `serverCode.writeRuntimes`. With 1 the org has no server session, and an app with jobs or `after` hooks does not open. |
+| `shard.org.sharedThreads` | 1 | `serverCode.sharedThreads` |
+| `shard.org.runtimeMemoryMb` | 64 | `serverCode.runtimeMemoryMb` |
+| `shard.org.sharedCallMemoryMb` | 16 | `serverCode.sharedCallMemoryMb` |
+| `shard.org.sharedThreadMemoryMb` | 64 | `serverCode.sharedThreadMemoryMb` (4 call places) |
+| `shard.org.readers` | 2 | the database readers at the open, and the most idle readers |
+
+The ceilings of the shard:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `shard.maxOrgs` | 550 | The most orgs that are open at one time. One more open gets `shard_full`. |
+| `shard.memoryMb` | 8192 | The sum of the memory limits of the orgs, in MiB. An open past it gets `memory_full`. |
+| `shard.maxKeptRuntimes` | 32 | The most runtimes that the engines of all orgs kept aside. Past it, the shard closes each org and exits with code 70. |
+
+The memory check counts limits, not use. With the default sizes an org counts 144 MiB (two runtimes of 64 MiB and one shared call of 16 MiB). Thus with the default `shard.memoryMb` the check stops the opens first, at 56 orgs. To open more orgs, the supervisor sets a higher `shard.memoryMb` (about 79200 for 550 orgs) or smaller sizes. The count of kept runtimes only increases: a kept runtime is never freed, also when its org closes.
+
+### Logs of each org
+
+Each instance has a root span `org` (with the field `org=<name>`), and each task and thread of the org runs in it. The routing layer of the process gives each line to the org of the nearest `org` span: the log database of the org (`<data>/db/logs.sqlite`) and the Sentry client of the org (from the DSN of its env file). On stderr each line of an org starts with `org{org=<name>}`. A line with no `org` span goes to the stderr of the shard. A panic goes to the org of the span of the thread that panics. A line of work that a dependency starts outside the span of the org goes to the stderr of the shard, never to another org.
+
+### Server JS of each org
+
+Orgs of one shard can have different server JS, with these four conditions:
+
+1. A shard serves one app directory (the app shell and its base package set). Orgs differ only by their operator packages: the rows of `_packages`, their npm store and their grants, all in the data directory of the org.
+2. A shard never builds. The supervisor builds each org with `ferrobase build --app <app> --out <build> --data <data> --set <key>=<value> --env-file <file>`, with the same `set` and env file as the open (see "Build for production"). `build.json` records the inputs of the build. The open compares them with the org and refuses a build with other inputs, or none, with `prebuilt_mismatch`. Orgs with equal inputs can share one build directory. A shared build saves disk, not memory: each runtime reads the bundle.
+3. A package operation from inside an org (`install`, `upgrade`, `downgrade`, `uninstall`, `grant`, `revoke`) is refused with `package_ops_supervised`. The supervisor closes the org, runs `ferrobase package install … --data <data>` with no server, builds, and opens the org again. The org is offline during this time.
+4. Each org has the small fixed sizes above.
+
+The Rust packages are the same in each org, because the binary is one. Each org chooses which of the compiled-in packages it installs. An org with a JS listener cannot open in a shard (`listener_in_shard`): it needs its own `serve`. An org binds no TCP or TLS socket: its Rust package listeners get their connections only from the listener socket.
+
+### Measured numbers
+
+These numbers are from macOS (Apple silicon, 14 cores, 48 GiB), a release build, with orgs of the example app and the default sizes (`crates/ferrobase/tests/shard_measure.rs`, run by hand with `--ignored`). Linux can give other numbers.
+
+| Orgs | RSS (MiB) | Threads |
+|---:|---:|---:|
+| 0 | 14.2 | 15 |
+| 1 | 85 | 44 |
+| 10 | 248-337 | 139-144 |
+| 50 | 736-770 | 544-550 |
+| 100 | 1235-1300 | 1046-1050 |
+| 200 | 2246-2367 | 2047-2055 |
+| 500 | 5266-5551 | 5049-5058 |
+| 600 | 6269-6609 | 6049-6058 |
+
+- Each org adds about 10.6 MiB of RSS and 10 threads. The first org costs about 71 MiB.
+- A shared build and a build for each org give the same RSS.
+- The default `shard.maxOrgs` 550 is where the RSS reaches 75% of the default `shard.memoryMb` (6144 MiB), rounded down to a multiple of 10.
+- 550 orgs need about 5500 threads. On Linux, a systemd unit with the default `TasksMax` (often 15% of `pid_max`, for example 4915) stops a shard at about 490 orgs. Set a higher `TasksMax` for the unit of a shard.
+- The example app is small. An app with a large bundle uses more memory in each runtime, so the cap is an average, not a bound.
+
 ## Restore a data directory: `ferrobase data new-id`
 
 ```bash

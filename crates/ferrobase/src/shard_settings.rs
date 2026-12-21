@@ -118,7 +118,7 @@ pub struct ShardSettings {
     pub max_orgs: usize,
     /// `shard.maxKeptRuntimes`: the most kept runtimes of all orgs; past it the shard closes each org and exits 70.
     pub max_kept_runtimes: usize,
-    /// `shard.memoryMb`: the memory limits of the server code of all orgs, in MiB; an open past it is `shard_full`.
+    /// `shard.memoryMb`: the memory limits of the server code of all orgs, in MiB; an open past it is `memory_full`.
     pub memory_mb: u64,
     /// `shard.org.*`: the sizes of each org.
     pub org: OrgSizes,
