@@ -21,7 +21,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 use tower::ServiceExt as _;
 
-/// The time limits of a public connection.
+use crate::linger::{Linger, LingerService};
+
+/// The limits of a public connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// The time that each request head has to come, from the end of the answer before it (or from the start for the
@@ -29,6 +31,8 @@ pub struct Limits {
     pub head: Duration,
     /// The time with no progress: no byte of an answer that the peer takes, and no byte of a request body that comes.
     pub progress: Duration,
+    /// The bounds of the read of an unread request body after the answer ([`crate::linger`]).
+    pub linger: Linger,
 }
 
 /// True while the handler of a request may still read its body.
@@ -144,13 +148,15 @@ impl<T> ProgressIo<T> {
 }
 
 /// Serves one connection until it ends. Each request gets `ConnectInfo<SocketAddr>` (the peer). An upgrade (the sync
-/// socket) is served; no timer of `limits.head` runs after it.
+/// socket) is served; no timer of `limits.head` runs after it. A request body that the router did not read is read
+/// after the answer, in the bounds of `limits.linger` ([`crate::linger`]).
 pub async fn serve_connection<I>(io: I, peer: SocketAddr, router: Router, limits: Limits)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let body_active = Arc::new(AtomicBool::new(false));
     let tracking = body_active.clone();
+    let router = LingerService::new(router, limits.linger);
     let service = hyper::service::service_fn(move |mut request: hyper::Request<Incoming>| {
         request.extensions_mut().insert(ConnectInfo(peer));
         let router = router.clone();
@@ -189,6 +195,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
     use super::*;
+    use crate::linger::LINGER_BYTES;
 
     /// Not the 30 s that hyper uses with no setting: a limit that is not applied fails the tests.
     const LIMIT: Duration = Duration::from_secs(10);
@@ -198,20 +205,31 @@ mod tests {
     const BIG: usize = 1 << 20;
 
     fn started(head: Duration, progress: Duration) -> DuplexStream {
+        started_with(head, progress, Linger::DEFAULT)
+    }
+
+    /// As [`started`], with the bounds `linger` of an unread body. `/refuse` answers 401 `no` and reads no body.
+    fn started_with(head: Duration, progress: Duration, linger: Linger) -> DuplexStream {
         let (client, server) = tokio::io::duplex(4096);
         let router = Router::new()
             .route("/", get(|| async { "ok" }))
             .route("/big", get(|| async { vec![b'a'; BIG] }))
-            .route("/len", post(|body: Bytes| async move { body.len().to_string() }));
-        ferrobase_spawn::spawn(serve_connection(server, "192.0.2.9:40000".parse().unwrap(), router, Limits { head, progress }));
+            .route("/len", post(|body: Bytes| async move { body.len().to_string() }))
+            .route("/refuse", post(|| async { (axum::http::StatusCode::UNAUTHORIZED, "no") }));
+        ferrobase_spawn::spawn(serve_connection(server, "192.0.2.9:40000".parse().unwrap(), router, Limits { head, progress, linger }));
         client
     }
 
     /// Reads one answer (the head and a body of two bytes) and returns its text.
     async fn answer(client: &mut DuplexStream) -> String {
+        reply(client, b"\r\n\r\nok").await
+    }
+
+    /// Reads one answer that ends with `end` and returns its text.
+    async fn reply(client: &mut DuplexStream, end: &[u8]) -> String {
         let mut text = Vec::new();
         let mut buffer = [0_u8; 256];
-        while !text.ends_with(b"\r\n\r\nok") {
+        while !text.ends_with(end) {
             let count = client.read(&mut buffer).await.expect("an answer");
             assert_ne!(count, 0, "the connection ended before the answer: {}", String::from_utf8_lossy(&text));
             text.extend_from_slice(&buffer[..count]);
@@ -307,5 +325,75 @@ mod tests {
         tokio::time::sleep(LIMIT * 3).await;
         client.write_all(REQUEST).await.unwrap();
         assert!(answer(&mut client).await.starts_with("HTTP/1.1 200"));
+    }
+
+    /// The head of a POST to `/refuse` with `Expect: 100-continue` and a body of `length` bytes, or a chunked body.
+    fn refused_head(length: Option<usize>) -> String {
+        let framing = length.map_or_else(|| "Transfer-Encoding: chunked".to_string(), |length| format!("Content-Length: {length}"));
+        format!("POST /refuse HTTP/1.1\r\nHost: a.test\r\nExpect: 100-continue\r\n{framing}\r\n\r\n")
+    }
+
+    /// Sends the head of a refused request, reads the whole answer (401), and only then writes `body`. A write to a
+    /// closed connection is not an error here: the test reads what the server does next.
+    async fn refused_then_late(client: &mut DuplexStream, length: Option<usize>, body: &[u8]) {
+        client.write_all(refused_head(length).as_bytes()).await.unwrap();
+        let refusal = reply(client, b"\r\n\r\nno").await;
+        assert!(refusal.starts_with("HTTP/1.1 401"), "the refusal comes before the body, with no 100: {refusal}");
+        let _ = client.write_all(body).await;
+    }
+
+    /// A body that the handler did not read and that comes after the answer is read and dropped: the connection stays
+    /// open and serves the next request.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_body_that_comes_after_the_answer_keeps_the_connection() {
+        let mut client = started(HOUR, HOUR);
+        refused_then_late(&mut client, Some(10), &[b'x'; 10]).await;
+        let _ = client.write_all(REQUEST).await;
+        assert!(answer(&mut client).await.starts_with("HTTP/1.1 200"), "the next request on the connection is served");
+
+        let mut chunked = started(HOUR, HOUR);
+        refused_then_late(&mut chunked, None, b"a\r\nxxxxxxxxxx\r\n0\r\n\r\n").await;
+        let _ = chunked.write_all(REQUEST).await;
+        assert!(answer(&mut chunked).await.starts_with("HTTP/1.1 200"), "the next request after a chunked body is served");
+    }
+
+    /// A body that the handler read keeps the connection open too.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_the_handler_read_keeps_the_connection() {
+        let mut client = started(HOUR, HOUR);
+        for _ in 0..2 {
+            client.write_all(b"POST /len HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc").await.unwrap();
+            assert!(reply(&mut client, b"\r\n\r\n3").await.starts_with("HTTP/1.1 200"));
+        }
+    }
+
+    /// An unread body over the byte bound closes the connection after the answer, by its length or by the bytes that
+    /// come; the twin at the bound keeps it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_body_over_the_byte_bound_closes_the_connection() {
+        // The time bound is far past the wait of the test: only the byte bound can close.
+        let linger = Linger { bytes: 100, wait: HOUR * 4 };
+        let mut long = started_with(HOUR, HOUR, linger);
+        refused_then_late(&mut long, Some(101), &[b'x'; 101]).await;
+        assert!(ended_within(&mut long, HOUR).await, "a length over the bound closes the connection");
+
+        let mut chunked = started_with(HOUR, HOUR, linger);
+        // No last chunk: a body that ends in the bytes that are read is complete, and keeps the connection.
+        refused_then_late(&mut chunked, None, format!("c8\r\n{}\r\n", "x".repeat(200)).as_bytes()).await;
+        assert!(ended_within(&mut chunked, HOUR).await, "chunked bytes over the bound close the connection");
+
+        let mut twin = started_with(HOUR, HOUR, linger);
+        refused_then_late(&mut twin, Some(100), &[b'x'; 100]).await;
+        let _ = twin.write_all(REQUEST).await;
+        assert!(answer(&mut twin).await.starts_with("HTTP/1.1 200"), "a body at the bound keeps the connection");
+    }
+
+    /// An unread body that does not end within the time bound closes the connection at the bound, not before it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_body_that_does_not_end_closes_at_the_time_bound() {
+        let mut client = started_with(HOUR, HOUR, Linger { bytes: LINGER_BYTES, wait: LIMIT });
+        refused_then_late(&mut client, Some(10), &[b'x'; 5]).await;
+        assert!(!ended_within(&mut client, LIMIT / 2).await, "the connection is open before the bound");
+        assert!(ended_within(&mut client, LIMIT).await, "the connection closes at the bound");
     }
 }

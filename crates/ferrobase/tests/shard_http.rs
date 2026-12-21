@@ -440,3 +440,59 @@ async fn the_counters_count_requests_not_sockets() {
     drop(socket);
     scene.stop().await;
 }
+
+/// Reads one whole answer of `reader` (its head, and a body of `Content-Length` bytes) and gives its status line, or the
+/// error of the read (a closed or reset connection).
+async fn raw_answer(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Result<String, String> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let mut status = String::new();
+    let mut length = 0_usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match guarded("a line of the answer", reader.read_line(&mut line)).await {
+            Ok(0) => return Err(format!("the connection ended after {status:?}")),
+            Ok(_) => {}
+            Err(error) => return Err(format!("the read failed after {status:?}: {error}")),
+        }
+        if status.is_empty() {
+            status = line.trim_end().to_string();
+        } else if line == "\r\n" {
+            break;
+        } else if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0_u8; length];
+    guarded("the body of the answer", reader.read_exact(&mut body)).await.map_err(|error| format!("the body of {status:?}: {error}"))?;
+    Ok(status)
+}
+
+/// The lingering close on the HTTP socket (`ferrobase_tls::linger`): a request that the shard refuses before it reads the
+/// body (421, no header) keeps the connection when its body comes after the answer. The head has
+/// `Expect: 100-continue`; the client reads the whole answer, then writes the body, then sends a second request on the
+/// same connection, whose answer comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_body_after_a_refusal_keeps_the_connection() {
+    use tokio::io::AsyncWriteExt as _;
+    let scene = Scene::start().await;
+    let stream = guarded("the connect", tokio::net::UnixStream::connect(&scene.socket)).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(reader);
+    let body = b"{\"late\":true}";
+    let head = format!(
+        "POST /api/notes/ro/note HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    writer.write_all(head.as_bytes()).await.unwrap();
+    let first = raw_answer(&mut reader).await.unwrap_or_else(|error| panic!("the first answer: {error}"));
+    assert!(first.starts_with("HTTP/1.1 421 "), "the refusal comes before the body, with no 100: {first}");
+    // A write to a closed connection is not the failure: the read of the next answer shows what the shard did.
+    let _ = writer.write_all(body).await;
+    let _ = writer.write_all(b"GET /api/notes/ro/note/x HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let next = raw_answer(&mut reader).await;
+    assert!(next.as_deref().is_ok_and(|status| status.starts_with("HTTP/1.1 421 ")), "the next request is served: {next:?}");
+    scene.stop().await;
+}

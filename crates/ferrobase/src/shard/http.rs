@@ -44,9 +44,13 @@ pub const TRUSTED_PROXY: &str = "127.0.0.1/32";
 /// The key of the trusted proxies of an org.
 pub(super) const TRUSTED_PROXY_KEY: &str = "http.trustedProxy";
 
-/// The time limits of a connection: the limits of a public listener. The head limit is also the idle time of a
-/// keep-alive connection; no limit runs on a WebSocket after its upgrade, other than the progress of its writes.
-const LIMITS: Limits = Limits { head: ferrobase_sync::head_timeout::HEAD_TIMEOUT, progress: crate::tls_service::PROGRESS_TIMEOUT };
+/// The limits of a connection: the limits of a public listener. The head limit is also the idle time of a keep-alive
+/// connection; no limit runs on a WebSocket after its upgrade, other than the progress of its writes.
+const LIMITS: Limits = Limits {
+    head: ferrobase_sync::head_timeout::HEAD_TIMEOUT,
+    progress: crate::tls_service::PROGRESS_TIMEOUT,
+    linger: ferrobase_tls::linger::Linger::DEFAULT,
+};
 
 /// Accepts on the HTTP socket `listener` until the task ends, and serves each connection on a detached task of its own
 /// (a connection is of the shard, not of one org: each request runs in the `org` span of its own org).

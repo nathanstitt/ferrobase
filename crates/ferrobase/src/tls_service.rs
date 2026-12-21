@@ -142,13 +142,15 @@ impl std::fmt::Debug for TlsStarted {
 pub type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 /// Serves `router` on `listener`. Each request gets the peer address (`ConnectInfo`), which the plain HTTP rule and the
-/// throttles read.
+/// throttles read. A request body that a route did not read is read after the answer, as on a public listener
+/// ([`ferrobase_tls::linger`]).
 pub fn serving<L, F>(listener: TapIo<L, F>, router: Router) -> Serving
 where
     L: Listener<Addr = SocketAddr>,
     L::Io: Send + Unpin + 'static,
     F: FnMut(&mut L::Io) + Send + 'static,
 {
+    let router = router.layer(ferrobase_tls::linger::LingerLayer(ferrobase_tls::linger::Linger::DEFAULT));
     Box::pin(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).into_future())
 }
 
@@ -165,7 +167,7 @@ where
     L: Listener<Addr = SocketAddr>,
     L::Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let limits = ferrobase_tls::public_serve::Limits { head, progress: PROGRESS_TIMEOUT };
+    let limits = ferrobase_tls::public_serve::Limits { head, progress: PROGRESS_TIMEOUT, linger: ferrobase_tls::linger::Linger::DEFAULT };
     Box::pin(ferrobase_tls::public_serve::serve_public(listener, router, limits))
 }
 
