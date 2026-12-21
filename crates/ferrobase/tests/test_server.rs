@@ -22,8 +22,10 @@ use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use serde_json::{Value, json};
 
 /// The app of these tests and its web build: the example, one more package (`kinds`, which the client tests use too) and
-/// the server code of the harness fixture. Made once for the run, in the target directory of the build.
+/// the server code of the harness fixture. Made once for each test process, in a private directory of that process: a
+/// test runner that starts one process for each test (nextest) runs these setups at the same time.
 struct Harness {
+    _root: tempfile::TempDir,
     app: PathBuf,
     web: PathBuf,
 }
@@ -40,9 +42,8 @@ fn run_ok(args: &[&str]) {
 fn harness() -> &'static Harness {
     static HARNESS: OnceLock<Harness> = OnceLock::new();
     HARNESS.get_or_init(|| {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-server-harness");
-        let _ = std::fs::remove_dir_all(&root);
-        let app = root.join("app");
+        let root = common::private_dir();
+        let app = root.path().join("app");
         for entry in std::fs::read_dir(EXAMPLE).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
@@ -78,9 +79,9 @@ fn harness() -> &'static Harness {
         let app_arg = app.to_str().unwrap();
         run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
         run_ok(&["types", "--app", app_arg]);
-        let web = root.join("web");
+        let web = root.path().join("web");
         run_ok(&["build", "--app", app_arg, "--out", web.to_str().unwrap()]);
-        Harness { app, web }
+        Harness { _root: root, app, web }
     })
 }
 
@@ -633,19 +634,19 @@ fn the_session_route_is_not_on_serve() {
     }
 }
 
-/// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for the run. The build does not depend on the
-/// copy of the app that a test serves, so each test copies the fixture itself: the cache of snapshots is in the copy.
+/// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for each test process, in a private
+/// directory of that process (as the harness). The build does not depend on the copy of the app that a test serves, so
+/// each test copies the fixture itself: the cache of snapshots is in the copy.
 fn seeded_web() -> &'static Path {
-    static WEB: OnceLock<PathBuf> = OnceLock::new();
-    WEB.get_or_init(|| {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-server-seeded");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+    static WEB: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &WEB.get_or_init(|| {
+        let root = common::private_dir();
         let app = fixture_app();
-        let web = root.join("web");
+        let web = root.path().join("web");
         run_ok(&["build", "--app", app.path().to_str().unwrap(), "--out", web.to_str().unwrap()]);
-        web
+        (root, web)
     })
+    .1
 }
 
 /// `test-server` on `app` with the arguments `more`; its stderr (at `info`) goes to the file `log`.
