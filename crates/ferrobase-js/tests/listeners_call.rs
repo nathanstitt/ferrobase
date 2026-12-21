@@ -993,10 +993,28 @@ fn a_big_text_write_ends_in_the_default_turn_limit() {
 #[test]
 fn a_text_whose_bytes_do_not_fit_ends_out_of_memory() {
     let count = 4 * 1024 * 1024;
+    let expected = "\u{20ac}".repeat(count).into_bytes();
+    let cases = [(memory_settings(16 * 1024 * 1024), false), (big_settings(), true)];
+    check_out_of_memory("\\u20ac", count, &expected, cases);
+}
+
+/// The settings of `settings()` with a call memory of `call` bytes.
+fn memory_settings(call: usize) -> PoolSettings {
+    PoolSettings { shared_call_memory_bytes: call, shared_thread_memory_bytes: 16 * call, ..settings() }
+}
+
+/// Runs a call that makes `'<unit>'.repeat(count)` (`unit` is JS text), writes its length and a space, then writes the
+/// text, catches an error of that write, and writes `caught` after one. For each case: with `fits`, the call ends with
+/// the length and `expected`; else it ends `OutOfMemory` after the length only. The length proves that the text was
+/// made, so the memory ran out in the encode, not in `repeat`.
+fn check_out_of_memory(unit: &str, count: usize, expected: &[u8], cases: [(PoolSettings, bool); 2]) {
     let code = on_frame(&format!(
-        "let caught = false\ntry {{ await ctx.write('\\u20ac'.repeat({count})) }} catch {{ caught = true }}\nif (caught) await ctx.write('caught')"
+        "const text = '{unit}'.repeat({count})\nawait ctx.write(text.length + ' ')\nlet caught = false
+try {{ await ctx.write(text) }} catch {{ caught = true }}\nif (caught) await ctx.write('caught')"
     ));
-    for (settings, fits) in [(settings(), false), (big_settings(), true)] {
+    let length = format!("{count} ").into_bytes();
+    for (settings, fits) in cases {
+        let call_memory = settings.shared_call_memory_bytes;
         let server = server_with(&code, settings);
         let pieces = Arc::new(Pieces::default());
         let (_, recorder) = Writer::recording(ByteBudget::new(1));
@@ -1004,11 +1022,26 @@ fn a_text_whose_bytes_do_not_fit_ends_out_of_memory() {
         let result = server.call(&mut conn, "go");
         let written = pieces.0.lock().unwrap().concat();
         if fits {
-            assert_eq!(result, Ok(empty()));
-            assert!(written == "\u{20ac}".repeat(count).into_bytes(), "the bytes differ");
+            assert_eq!(result, Ok(empty()), "{call_memory}");
+            assert!(written == [length.as_slice(), expected].concat(), "{call_memory}: the bytes differ");
         } else {
-            assert_eq!(result, Err(ListenerCallFailure::Failed(CallError::OutOfMemory)));
-            assert!(written.is_empty(), "{} bytes written", written.len());
+            assert_eq!(result, Err(ListenerCallFailure::Failed(CallError::OutOfMemory)), "{call_memory}");
+            assert_eq!(written, length, "{call_memory}: the text was made, then only the encode failed");
         }
     }
+}
+
+/// F9 (review of the encode fix): the memory limit counts the Rust `Vec` of a text with lone surrogates, through the
+/// placeholder buffer. `'\ud800'.repeat(2 Mi)` is a 4 MiB string; its WTF-8 and its UTF-8 are each 6 MiB. The engine
+/// memory at the peak is the string, the WTF-8 copy, the placeholder and the buffer (22 MiB and the baseline); with no
+/// placeholder it is 16 MiB and the baseline. Measured on 2026-12-21: the call passes from 23 MiB with the placeholder,
+/// and from 17 MiB without it. So 20 MiB ends `OutOfMemory` (3 MiB under the one, 3 MiB over the other), and the twin
+/// at 26 MiB writes the exact bytes.
+#[test]
+fn the_memory_limit_counts_the_vec_of_lone_surrogates() {
+    let count = 2 * 1024 * 1024;
+    let expected = "\u{fffd}".repeat(count).into_bytes();
+    let mib = 1024 * 1024;
+    let cases = [(memory_settings(20 * mib), false), (memory_settings(26 * mib), true)];
+    check_out_of_memory("\\ud800", count, &expected, cases);
 }
