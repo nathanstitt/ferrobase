@@ -4,8 +4,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input; `HANG_GUARD` is a failure path only; log lines are
 //! read with `ferrobase_testlog::capture`.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

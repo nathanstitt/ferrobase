@@ -8,8 +8,7 @@
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The child waits on
 //! `Pool::wait_for_counts` and on the requests of its calls; its watchdog (`HANG_GUARD`) is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::time::Duration;
 
@@ -91,7 +90,7 @@ jobs.define('ok', () => 'ok')
         println!("ended ok {ended}");
         return;
     }
-    let child = run_child(support::CHILD_CASE, NAME);
+    let child = run_child(support::CHILD_CASE, module_path!(), NAME);
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     assert!(child.printed("first call done"), "{report}");

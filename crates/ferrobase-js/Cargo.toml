@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 
 [features]
 # `RuntimeThread::eval_for_tests` and the other test functions of a runtime thread, for the tests of this crate.
@@ -63,6 +64,11 @@ axum.workspace = true
 rusqlite.workspace = true
 # The capture of the log events of the tests, with their fields and their spans.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+# All integration tests in one binary: each test binary links the whole dependency tree.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 # The cost of a runtime for each call on a shared thread (spec 21, risk 10). It measures; no test asserts it. It uses
 # the test functions of a runtime thread, so it needs the feature `test-support`.

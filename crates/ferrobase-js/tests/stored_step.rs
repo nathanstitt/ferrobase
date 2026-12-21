@@ -2,8 +2,7 @@
 //! runtime, with no file of the app, against the connection of the migration.
 //!
 //! Test rules as in `pool.rs`: a held timer, no sleep, no bound on elapsed time.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

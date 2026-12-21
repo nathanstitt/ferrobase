@@ -4,8 +4,7 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
 //! `Pool::wait_for_counts`, on a channel, or on the result of a call. Each pool runs on a held timer: a test about a
 //! limit moves the timer past it. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;

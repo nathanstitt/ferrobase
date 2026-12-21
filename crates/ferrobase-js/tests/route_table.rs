@@ -3,8 +3,7 @@
 //! the load (RT7, RT8, RT9) and the options that server code cannot forge (RT10).
 //!
 //! No sleep, no time bound: the tests start no call.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::time::Duration;

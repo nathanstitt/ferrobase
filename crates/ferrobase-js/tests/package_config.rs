@@ -2,12 +2,8 @@
 //! settings and secrets, a key of another package is refused, no secret is in a log line, and a web global cannot ask.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

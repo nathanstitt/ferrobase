@@ -3,8 +3,7 @@
 //! the instance of another package or the runtime module, a shared chunk loads once, and a failed package names itself.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

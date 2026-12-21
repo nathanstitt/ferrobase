@@ -4,12 +4,8 @@
 //! Each test runs a job that returns a JSON result; `attempt` turns a throw or a rejection into `{ error }`. Test rules:
 //! no sleep and no assertion on elapsed time; `HANG_GUARD` is a failure path only. No test claims a timing property:
 //! the constant-time compares are the ones of the crates (`verify_slice`), not ours.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;

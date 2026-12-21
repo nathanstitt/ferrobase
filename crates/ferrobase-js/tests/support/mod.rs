@@ -345,10 +345,20 @@ impl Child {
     }
 }
 
-/// Runs the test `name` of this binary in a child process, with `variable` set to `name`.
-pub fn run_child(variable: &str, name: &str) -> Child {
+/// The name of a test for `--exact`: the module path without the name of the crate, then the function's name.
+/// `module` is the `module_path!()` of the test's file.
+pub fn test_path(module: &str, name: &str) -> String {
+    match module.split_once("::") {
+        Some((_, path)) => format!("{path}::{name}"),
+        None => name.to_string(),
+    }
+}
+
+/// Runs the test `name` of the module `module` (its `module_path!()`) of this binary in a child process, with
+/// `variable` set to `name`.
+pub fn run_child(variable: &str, module: &str, name: &str) -> Child {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+        .args(["--exact", &test_path(module, name), "--nocapture", "--test-threads", "1"])
         .env(variable, name)
         .output()
         .unwrap();

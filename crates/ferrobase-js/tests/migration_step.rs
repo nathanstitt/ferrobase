@@ -2,8 +2,7 @@
 //! build registers with the hidden `__registerMigrationStep`, and serves its `sql` on the connection that it is given.
 //!
 //! Test rules as in `pool.rs`: a held timer, no sleep, no bound on elapsed time. The limit of a step is the test timer.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -5,12 +5,8 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each pool runs on a
 //! held timer: no limit comes by real time. A test about a limit has code that never ends, waits for its mark, and moves
 //! the timer past the limit. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

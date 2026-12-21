@@ -8,8 +8,7 @@
 //! the clock past it. The race probes (`capped`) race a give-up with a drop on purpose: a thread of the test fires the
 //! give-up (it moves the held clock and wakes the waits), and they assert only what holds for each order. `HANG_GUARD`
 //! is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};

@@ -2,12 +2,8 @@
 //! entry of a package with a `seed.ts` calls. Only `Pool::run_seed` calls the registered function (Task 4).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
