@@ -15,7 +15,7 @@ use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 /// A password that no user of these tests has.
 const WRONG: &str = "a wrong password that no user has";
@@ -286,7 +286,7 @@ fn holds(text: &str, secret: &str) -> bool {
 /// B5: no event and no log line holds the account password, the app password, its typed form or its normal form.
 #[tokio::test]
 async fn no_secret_in_events_or_logs() {
-    let lines = log_lines();
+    let lines = test_log("basic::no_secret_in_events_or_logs");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let member = auth.make_user("member").await;
     let (_, password) = app_password(&auth, &member, Some(&["dav"])).await;
@@ -304,7 +304,7 @@ async fn no_secret_in_events_or_logs() {
         assert_eq!(auth.auth().verify_basic(&name, &text, protocol, ip(1)).await, Err(BasicRefusal::Invalid));
     }
     let events: Vec<String> = auth.events().iter().map(|row| format!("{row:?}")).collect();
-    let logged = String::from_utf8_lossy(&lines.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
+    let logged = lines.text();
     // The positive controls: the search reads rows and lines that exist.
     assert!(events.iter().any(|row| row.contains("basic_signin")), "the success events are read");
     assert!(events.iter().any(|row| row.contains("wrong_scope")), "the refusal events are read");

@@ -1,5 +1,6 @@
 //! The integration tests of the auth crate, in one test binary: each former test file is a module. The log capture
-//! that several modules read (`log_lines`) is a module of the crate root, once: one subscriber for the process.
+//! that several modules read (`log_lines`) is a module of the crate root, once: one subscriber for the process, and a
+//! test reads only the lines of its own span.
 
 mod log_lines;
 

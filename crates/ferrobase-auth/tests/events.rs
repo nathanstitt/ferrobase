@@ -9,7 +9,7 @@ use ferrobase_auth::{
 };
 use serde_json::{Value, json};
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 const AGENT: &str = "events-test-agent/1.0";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -137,7 +137,7 @@ async fn failed_sign_in_rows_are_bounded() {
 /// row of `_auth_events`, no log line and no error body.
 #[tokio::test]
 async fn events_have_no_secret() {
-    let lines = log_lines();
+    let lines = test_log("events::events_have_no_secret");
     let password = "MARKpw-right-0d1e2f3a4b5c";
     let wrong = "MARKpw-wrong-9f8e7d6c5b4a";
     let unknown = "markunknown-7a6b5c@example.test";
@@ -187,7 +187,7 @@ async fn events_have_no_secret() {
     let events = auth.events();
     assert!(events.len() >= 8, "the routes wrote their events: {events:?}");
     let rows: Vec<String> = events.iter().map(|event| format!("{event:?}")).collect();
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(logged.contains("an unknown name"), "the failed sign-in of an unknown name is a log line: {logged}");
     assert!(!bodies.is_empty());
     for secret in &secrets {
@@ -245,7 +245,7 @@ async fn failures_past_the_bound_are_counted() {
 /// the hash of the throttle maps.
 #[tokio::test]
 async fn the_unknown_name_log_line_has_its_own_label() {
-    let lines = log_lines();
+    let lines = test_log("events::the_unknown_name_log_line_has_its_own_label");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let name = "label-check-5e4d@example.test";
     let reply = auth.http().post("/api/auth/sign-in", &sign_in_body(name, "some password text")).await;
@@ -253,7 +253,7 @@ async fn the_unknown_name_log_line_has_its_own_label() {
     let form = ferrobase_auth::names::email(name).expect("an email");
     let throttle = auth.auth().master().mac_key(ferrobase_auth::secrets::MacLabel::Throttle).mac(&[b"name", form.as_bytes()]);
     let throttle = data_encoding::HEXLOWER.encode(&throttle);
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(logged.contains("an unknown name"), "{logged}");
     assert!(!logged.contains(&throttle), "the log line holds the hash of the throttle maps");
 }

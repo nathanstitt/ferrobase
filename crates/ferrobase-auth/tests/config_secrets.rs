@@ -13,7 +13,7 @@ use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 const STORED: &str = "fb-marker-stored-7c25";
 const ENV: &str = "fb-marker-env-7c26";
@@ -245,7 +245,7 @@ async fn l3_a_bad_item_is_refused() {
 /// S6: no log line and no `Debug` text holds a value.
 #[tokio::test]
 async fn s6_secret_values_never_logged() {
-    let lines = log_lines();
+    let lines = test_log("config_secrets::s6_secret_values_never_logged");
     let auth = TestAuth::start(SettingsPatch::default().env("FERROBASE_PROBE_SECRET", ENV)).await;
     let secrets = auth.auth().secrets();
     secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
@@ -253,7 +253,7 @@ async fn s6_secret_values_never_logged() {
     secrets.set(auth.auth(), &cli(), "probe.secrte", value(STORED)).expect_err("a typo");
     secrets.list(auth.auth()).expect("a list");
     assert!(secrets.remove(auth.auth(), &cli(), KEY).expect("a remove"));
-    let text = String::from_utf8_lossy(&lines.0.lock().expect("lock")).to_string();
+    let text = lines.text();
     assert!(!text.contains(STORED), "a log line holds the stored value");
     assert!(!text.contains(ENV), "a log line holds the env value");
     assert!(text.contains(KEY), "twin: the lines name the key: {text}");

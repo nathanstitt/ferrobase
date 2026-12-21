@@ -12,7 +12,7 @@ use ferrobase_data::Clock as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Value, json};
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 /// The GitHub provider id of the tests.
 const GITHUB: &str = "gh";
@@ -88,7 +88,7 @@ fn link_count(auth: &TestAuth) -> i64 {
 /// `id`, or with an `id` that is text, is `provider_error`.
 #[tokio::test]
 async fn github_flow() {
-    let lines = log_lines();
+    let lines = test_log("oauth_kinds::github_flow");
     let (auth, provider) = start_with(SettingsPatch::default().set("auth.urls.oauthReturn", TEST_OAUTH_RETURN)).await;
     auth.github_provider(GITHUB).await;
     let (alice, bob) = (auth.make_user("member").await, auth.make_user("member").await);
@@ -133,7 +133,7 @@ async fn github_flow() {
     let tokens = provider.github_tokens();
     assert_eq!(tokens.len(), 3, "one access token for each flow");
     let db = database_bytes(&auth);
-    let log = lines.0.lock().expect("lock").clone();
+    let log = lines.text().into_bytes();
     for token in &tokens {
         assert!(!holds(&db, token), "an access token in the database");
         assert!(!holds(&log, token), "an access token in a log line");

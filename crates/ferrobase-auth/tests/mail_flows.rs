@@ -2,10 +2,7 @@
 //! (R13, R14, R45), the email verification (R15, R16) and the email change (R17, R18). A mail goes after the commit, in
 //! a task of its own; a test waits for it with `TestAuth::mails`, which waits until each such task ended. No test waits
 //! on real time: the server's clock is a `TestClock`.
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
 use ferrobase_auth::{
     Actor,
@@ -16,7 +13,7 @@ use ferrobase_auth::{
 use ferrobase_data::{Clock as _, WriteError, test_id};
 use serde_json::{Value, json};
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 const PUBLIC: &str = "https://app.example.test";
 
@@ -892,7 +889,7 @@ async fn a_hanging_mailer_fills_a_capped_queue() {
 /// the workers hold still go.
 #[tokio::test]
 async fn queued_mails_are_dropped_at_shutdown() {
-    let log = log();
+    let log = test_log("mail_flows::queued_mails_are_dropped_at_shutdown");
     let auth = TestAuth::start(tinycld()).await;
     let hold = auth.hold_mails();
     for n in 0..MAIL_WORKERS {
@@ -911,7 +908,7 @@ async fn queued_mails_are_dropped_at_shutdown() {
         auth.auth().send_test_mail(&format!("waiting{n}@example.test"));
     }
     let lines = || {
-        let text = String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).to_string();
+        let text = log.text();
         text.lines().filter(|line| line.contains("a mail was dropped at shutdown")).count()
     };
     let before = lines();
@@ -975,13 +972,13 @@ async fn a_panicking_mail_job_is_a_failure() {
 /// the same flow with a working mailer writes no such line.
 #[tokio::test]
 async fn a_failed_mail_is_one_warning() {
-    let log = log();
+    let log = test_log("mail_flows::a_failed_mail_is_one_warning");
     let auth = TestAuth::start(tinycld()).await;
     let user = user_with_email(&auth, "member", "failing.mail@example.test").await;
     let signed = auth.sign_in(&user).await;
     let bearer = auth.http().with_bearer(&signed.access_token);
     let lines = || {
-        let text = String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).to_string();
+        let text = log.text();
         text.lines().filter(|line| line.contains("a mail was not sent")).map(str::to_string).collect::<Vec<_>>()
     };
     assert_eq!(bearer.post("/api/auth/email/verify/request", &json!({})).await.status, 202);
@@ -1192,16 +1189,11 @@ async fn mail_class_m() {
     assert_eq!(admin.post(&path, &json!({"sendMail": true, "sendTo": "else@example.test"})).await.status, 200);
 }
 
-/// The log output of this test process (`log_lines`).
-fn log() -> Arc<Mutex<Vec<u8>>> {
-    log_lines().0.clone()
-}
-
 /// Spec 28 `no_secret_in_logs`, the mail part: the marked passwords and each mail token are in no log line, no row of
 /// `_auth_events` and no answer body (but the answer of R45, which holds its token).
 #[tokio::test]
 async fn no_secret_in_logs_of_the_mail_flows() {
-    let log = log();
+    let log = test_log("mail_flows::no_secret_in_logs_of_the_mail_flows");
     let auth = TestAuth::start(tinycld()).await;
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
@@ -1226,7 +1218,7 @@ async fn no_secret_in_logs_of_the_mail_flows() {
     secrets.extend([verify, change, reset, link.json()["reset"]["token"].as_str().expect("a token").to_string()]);
     let rows: Vec<String> = auth.events().iter().map(|event| format!("{event:?}")).collect();
     assert!(rows.iter().any(|row| row.contains("password.reset")), "the flows wrote their events");
-    let logged = String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).to_string();
+    let logged = log.text();
     assert!(!logged.is_empty(), "the log output was captured");
     for secret in &secrets {
         assert!(secret.len() > 10, "{secret}");

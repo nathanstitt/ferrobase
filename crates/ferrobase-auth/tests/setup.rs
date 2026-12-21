@@ -1,16 +1,13 @@
 //! First-run setup (spec 16.2; spec 28 `setup_once`; plan Task 21): the setup token of each start, R21 that makes the
 //! one first superuser, the lock of class S, and no token in the log output. No test waits on real time: the server's
 //! clock is a `TestClock`.
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
 use ferrobase_auth::test_support::{Reply, SettingsPatch, TestAuth};
 use ferrobase_data::test_id;
 use serde_json::{Value, json};
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 fn tinycld() -> SettingsPatch {
     SettingsPatch::default()
@@ -21,11 +18,6 @@ fn tinycld() -> SettingsPatch {
 
 fn code(reply: &Reply) -> String {
     reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()
-}
-
-/// The log output of this test process (`log_lines`).
-fn log() -> Arc<Mutex<Vec<u8>>> {
-    log_lines().0.clone()
 }
 
 /// The body of R21 for the user `name`.
@@ -84,7 +76,7 @@ async fn setup_with_require_mfa_gives_an_enrolment_step() {
 /// `setupRequired: false`; the captured `tracing` output holds no token.
 #[tokio::test]
 async fn setup_once() {
-    let log = log();
+    let log = test_log("setup::setup_once");
     let auth = TestAuth::start(tinycld()).await;
     let token = auth.setup_token().expect("a setup token while no superuser exists");
     assert!(token.starts_with("fb_setup_") && token.len() > 20, "{token}");
@@ -125,7 +117,7 @@ async fn setup_once() {
     let after = setup(&auth, &body(&token, "late")).await;
     assert_eq!((after.status, code(&after).as_str()), (404, "not_found"), "{after:?}");
     assert_eq!(setup_required(&auth).await, false);
-    let output = String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).to_string();
+    let output = log.text();
     assert!(!output.is_empty(), "the log output was captured");
     assert!(!output.contains(&token), "the log output holds the setup token");
     let secret = &token["fb_setup_".len()..];

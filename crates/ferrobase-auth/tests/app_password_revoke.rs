@@ -16,7 +16,7 @@ use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
 
-use crate::log_lines::{Lines, log_lines};
+use crate::log_lines::test_log;
 
 /// The actor of the ops that a test calls: the CLI.
 const CLI: Actor = Actor::Cli { uid: 0 };
@@ -29,11 +29,6 @@ const UNKNOWN_KIND: &str = "a user change of an unknown kind";
 
 /// One day in milliseconds.
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// The log of this process so far, as text.
-fn logged(lines: &Lines) -> String {
-    String::from_utf8_lossy(&lines.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned()
-}
 
 /// A member and a new session of it (R54 needs a fresh proof).
 async fn member(auth: &TestAuth) -> (TestUser, Signed) {
@@ -227,7 +222,7 @@ async fn the_trigger_is_made_again() {
 /// runs in the cascade (the writer gives its change), and the worker handles that change with no error line.
 #[tokio::test]
 async fn a_user_delete_removes_rows_and_secrets() {
-    let lines = log_lines();
+    let lines = test_log("app_password_revoke::a_user_delete_removes_rows_and_secrets");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (alice, signed) = member(&auth).await;
     let id = app_password(&auth, &signed).await;
@@ -245,7 +240,7 @@ async fn a_user_delete_removes_rows_and_secrets() {
     assert!(kinds.iter().any(|kind| kind == "deleted"), "the delete of the user: {kinds:?}");
     assert!(kinds.iter().any(|kind| kind == "app_password_revoked"), "the trigger ran in the cascade: {kinds:?}");
     assert_eq!(count(&auth, "SELECT count(*) FROM _auth_changes WHERE user = ?1", &alice.id), 0, "each change row is handled");
-    let log = logged(lines);
+    let log = lines.text();
     assert!(log.contains("ferrobase"), "the log has lines of the server");
     // The subscriber is global: only the error line of an unknown kind for this kind counts, not a line of another test.
     let errors: Vec<&str> =

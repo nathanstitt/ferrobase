@@ -27,7 +27,7 @@ use ferrobase_data::{Clock as _, CollectionName, Op, Row, Value as DataValue, Wr
 use ferrobase_sync::test_support::Client;
 use serde_json::{Value, json};
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -757,10 +757,10 @@ fn holds(text: &str, secret: &str) -> bool {
 /// in or got out.
 #[tokio::test]
 async fn no_secret_in_logs() {
-    let lines = log_lines();
+    let lines = test_log("whole::no_secret_in_logs");
     let (auth, seen) = scripted_run().await;
     let events: Vec<String> = auth.events().iter().map(|event| format!("{event:?}")).collect();
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(!events.is_empty() && !seen.errors.is_empty() && !seen.control.is_empty() && !logged.is_empty());
     // The positive controls of the search: a marked value that is no secret is found where it belongs.
     assert!(events.iter().any(|row| row.contains("Marked Member")), "the new name is in user.renamed");

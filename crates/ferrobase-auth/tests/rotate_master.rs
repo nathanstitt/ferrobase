@@ -22,7 +22,7 @@ use hmac::{Hmac, Mac as _};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 const WHOAMI: &str = "/api/auth/_test/whoami";
 const REFRESH: &str = "/api/auth/refresh";
@@ -177,7 +177,7 @@ fn env_key(byte: u8) -> String {
 /// with it works.
 #[tokio::test]
 async fn rotate_master_key_to_env() {
-    let lines = log_lines();
+    let lines = test_log("rotate_master::rotate_master_key_to_env");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
@@ -195,7 +195,7 @@ async fn rotate_master_key_to_env() {
     assert_eq!(events_named(&events, "key.master_rotated").len(), 1);
     assert_eq!(events_named(&events, "key.master_rotated")[0].detail["toEnv"], true);
     assert!(!format!("{events:?}").contains(&key), "an event holds the key");
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(logged.contains("key.rotate_master"), "the op is logged");
     assert!(!logged.contains(&key), "a log line holds the key");
     assert_eq!(whoami(&auth, &signed.access_token).await.status, 200);

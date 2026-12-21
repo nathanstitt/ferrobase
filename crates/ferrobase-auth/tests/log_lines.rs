@@ -1,13 +1,16 @@
-//! The log lines of the test process: one `tracing` subscriber for the whole process, set at the first call, so that
-//! the lines of the blocking threads and of the worker threads of the server are in it too. The tests of the binary
-//! share it, and they run at the same time: a test finds its own lines by a value that only it uses.
+//! The log lines of a test. The process has one `tracing` subscriber, set at the first call, so that the lines of the
+//! blocking threads and of the worker threads of the server are in it too. The tests of the binary share it, and they
+//! run at the same time, so a test reads only its own lines: it runs in a span `test{name=…}` of its own, each task and
+//! thread that it starts keeps that span (`ferrobase_spawn`), and each line in the span names it.
 //!
 //! No time on a line: a time is a run of digits that could hold a code of 6 digits by chance.
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// The text of the log so far.
+use tracing::span::EnteredSpan;
+
+/// The text of the log of the process so far.
 #[derive(Clone, Default)]
-pub struct Lines(pub Arc<Mutex<Vec<u8>>>);
+struct Lines(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Lines {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -21,7 +24,7 @@ impl std::io::Write for Lines {
 }
 
 /// The log lines of the process, at each level. The first call sets the subscriber.
-pub fn log_lines() -> &'static Lines {
+fn log_lines() -> &'static Lines {
     static LINES: OnceLock<Lines> = OnceLock::new();
     LINES.get_or_init(|| {
         let lines = Lines::default();
@@ -35,4 +38,26 @@ pub fn log_lines() -> &'static Lines {
         tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
         lines
     })
+}
+
+/// The log of one test, while the test holds it: the test runs in its span.
+pub struct TestLog {
+    /// The text that each line in the span holds.
+    marker: String,
+    _entered: EnteredSpan,
+}
+
+/// Enters the span of the test `name` (`module::test`, unique in the binary). Call it first in the test, before it
+/// starts a server, so that the work of the server runs in the span.
+pub fn test_log(name: &str) -> TestLog {
+    log_lines();
+    TestLog { marker: format!("test{{name={name}}}"), _entered: tracing::info_span!("test", name = %name).entered() }
+}
+
+impl TestLog {
+    /// The lines of this test so far, each with its line end.
+    pub fn text(&self) -> String {
+        let all = String::from_utf8_lossy(&log_lines().0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+        all.lines().filter(|line| line.contains(&self.marker)).map(|line| format!("{line}\n")).collect()
+    }
 }

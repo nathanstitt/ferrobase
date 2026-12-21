@@ -10,7 +10,7 @@ use ferrobase_auth::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::log_lines::log_lines;
+use crate::log_lines::test_log;
 
 /// The three timers of `Auth::open` sleep on the clock of the server.
 const TIMERS: usize = 3;
@@ -849,7 +849,7 @@ async fn control_password_hash() {
 /// password of a request.
 #[tokio::test]
 async fn control_no_secret_in_logs() {
-    let lines = log_lines();
+    let lines = test_log("control::control_no_secret_in_logs");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
     let marked = "MARKcli-password-5b4a3c2d1e0f";
@@ -866,7 +866,7 @@ async fn control_no_secret_in_logs() {
     assert_eq!(error_code(&refused_provider), "invalid_request");
     let listed = auth.control(&json!({"v": 1, "op": "provider.list"})).await;
     assert_eq!(listed["result"]["providers"][0]["id"], "gh", "{listed}");
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(logged.contains("user.set_password"), "the op is logged: {logged}");
     assert!(logged.contains("provider.set"), "the op is logged: {logged}");
     assert!(!logged.contains("MARK"), "a secret in the log");
@@ -882,7 +882,7 @@ async fn control_no_secret_in_logs() {
 /// the answer nor a log line holds the value; `secret.list` and `secret.remove` answer by the spec.
 #[tokio::test]
 async fn a_set_through_the_socket_is_seen() {
-    let lines = log_lines();
+    let lines = test_log("control::a_set_through_the_socket_is_seen");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let marker = "fb-marker-socket-7c28";
     let mut changes = auth.auth().secrets().changes();
@@ -904,7 +904,7 @@ async fn a_set_through_the_socket_is_seen() {
     assert_eq!(error_code(&typo), "invalid_request");
     let removed = auth.control(&json!({"v": 1, "op": "secret.remove", "args": {"key": "probe.secret"}})).await;
     assert_eq!(result(&removed), &json!({"removed": true}));
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(logged.contains("secret.set"), "the op is logged: {logged}");
     assert!(!logged.contains(marker), "the value is in a log line");
     for answer in [&set, &listed, &extra, &typo, &removed] {

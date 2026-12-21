@@ -10,13 +10,7 @@ use serde_json::json;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-use crate::log_lines::log_lines;
-
-/// The text that the global subscriber has caught so far (one global subscriber: a mail job runs on a thread of the
-/// blocking pool).
-fn logged() -> String {
-    String::from_utf8_lossy(&log_lines().0.lock().expect("lock")).into_owned()
-}
+use crate::log_lines::test_log;
 
 const LINK: &str = "https://a.example/r?t=T";
 
@@ -294,7 +288,7 @@ const FAILS_WITHOUT_A_LINK: &str = "Subject: Reset\n\n{% if link is not none %}{
 /// puts no address or token in the event or the log.
 #[tokio::test]
 async fn a_failed_render_sends_nothing_and_leaks_nothing() {
-    let _ = logged();
+    let own = test_log("mail_templates::a_failed_render_sends_nothing_and_leaks_nothing");
     let dir = app_mail(&[("reset.txt", FAILS_WITHOUT_A_LINK)]);
     let auth = TestAuth::start(SettingsPatch::default().mail_dir(dir.path())).await;
     let user = auth.make_user_with(NewTestUser { email: Some("fail.one@example.test".into()), ..NewTestUser::default() }).await;
@@ -308,7 +302,7 @@ async fn a_failed_render_sends_nothing_and_leaks_nothing() {
     assert_eq!(failed[0].detail, json!({"kind": "reset"}));
     let text = format!("{failed:?}");
     assert!(!text.contains("fail.one") && !text.contains("fb_reset"), "{text}");
-    let log = logged();
+    let log = own.text();
     assert!(log.contains("a mail was not rendered"), "the warning: {log}");
     assert!(!log.contains("fail.one@example.test") && !log.contains("fb_reset"), "{log}");
 }
@@ -317,7 +311,7 @@ async fn a_failed_render_sends_nothing_and_leaks_nothing() {
 /// minute of the service clock; the next line tells how many failures it left out.
 #[tokio::test]
 async fn a_failing_template_is_reported_once_a_minute() {
-    let _ = logged();
+    let own = test_log("mail_templates::a_failing_template_is_reported_once_a_minute");
     let dir = app_mail(&[("reset.txt", FAILS_WITHOUT_A_LINK)]);
     let auth = TestAuth::start(SettingsPatch::default().mail_dir(dir.path())).await;
     let user = auth.make_user_with(NewTestUser { email: Some("cap@example.test".into()), ..NewTestUser::default() }).await;
@@ -336,5 +330,5 @@ async fn a_failing_template_is_reported_once_a_minute() {
     auth.mails().await;
     auth.mail_events_settled().await;
     assert_eq!(count(&auth), 2);
-    assert!(logged().contains("suppressed_before=1"), "{}", logged());
+    assert!(own.text().contains("suppressed_before=1"), "{}", own.text());
 }
