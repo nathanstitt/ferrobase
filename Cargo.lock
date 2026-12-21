@@ -1901,6 +1901,7 @@ name = "ferrobase-convert"
 version = "0.0.1"
 dependencies = [
  "ferrobase-convert",
+ "ferrobase-spawn",
  "fontconfig-parser",
  "landlock",
  "libc",
