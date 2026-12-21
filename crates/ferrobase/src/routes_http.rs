@@ -233,8 +233,9 @@ impl RouteCaller for AuthRouteCaller {
     }
 }
 
-/// The recheck of the caller of `token`, as a route runs it before each write.
-fn recheck_of(authenticator: Arc<dyn Authenticator>, token: Zeroizing<String>) -> Recheck {
+/// The recheck of the caller of `token`, as a route runs it before each write (and a listener connection before each
+/// call, plan 3c-2).
+pub(crate) fn recheck_of(authenticator: Arc<dyn Authenticator>, token: Zeroizing<String>) -> Recheck {
     Recheck(Arc::new(TokenCheck { authenticator, token }))
 }
 
@@ -245,7 +246,8 @@ pub(crate) fn binding_recheck_of(authenticator: Arc<dyn Authenticator>, binding:
     Recheck(Arc::new(BindingCheck { authenticator, binding }))
 }
 
-fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
+/// The identity of a route caller from the identity of the authenticator.
+pub(crate) fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
     let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
     RouteIdentity { user: identity.user, scopes, mark: identity.mark, recheck }
 }

@@ -16,6 +16,11 @@ const testBinary = join(targetDir, 'release/ferrobase-test')
 // gets one such warning for each server start.
 // The example's own seeds (of `notes` and of `drive`) are left out too: with one, each test server would make or restore a
 // seed snapshot, and the copy would have the seeded users, notes and items, which the client suites do not expect.
+/**
+ * The limit of the check load of the server code in the build of the test setup (`--runtime-load-limit-ms`): one minute,
+ * a test value. The production default (5 s) does not change.
+ */
+const BUILD_LOAD_LIMIT_MS = 60_000
 const LEFT_OUT = new Set(['node_modules', 'dist', 'vite.config.ts', 'packages/notes/seed.ts', 'packages/drive/seed.ts'])
 
 /** The copy of the example app and its built web app, below a directory of its own that `remove` removes. */
@@ -101,6 +106,10 @@ function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleC
     // The web app is built once for the run: each test server serves this directory (`serve --prebuilt`) and builds
     // only its schemas and server code at a start.
     const web = join(copyRoot, 'web')
-    execFileSync(ferrobase, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
+    // The check load of the server code gets the test limit (`BUILD_LOAD_LIMIT_MS`), not the 5 s default: on a machine
+    // that other builds load, the load can take longer, and the result of a test must not depend on that.
+    execFileSync(ferrobase, ['build', '--app', app, '--out', web, '--runtime-load-limit-ms', String(BUILD_LOAD_LIMIT_MS)], {
+        stdio: ['ignore', 'ignore', 'inherit'],
+    })
     return { app, web, remove }
 }

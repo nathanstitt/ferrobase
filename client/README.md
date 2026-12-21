@@ -302,12 +302,12 @@ The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.a
 
 ### Tests
 
-`@ferrobase/client/testing` starts `ferrobase test-server` for the tests of an app. Set `FERROBASE_BIN` to the binary.
+`@ferrobase/client/testing` starts `ferrobase test-server` for the tests of an app. To use a binary that is not `ferrobase` on the PATH, give its path as the option `binary` of `startServer`. If you do not give `binary`, `startServer` uses `FERROBASE_BIN`. A test that gives `binary` does not change the environment of its own process.
 
 ```ts
 import { startServer } from '@ferrobase/client/testing'
 
-const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build' })
+const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
 await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
 await server.jobs.idle() // no schedule is due and no job runs
 await server.hooks.settled() // no `after` hook is queued or running
@@ -321,6 +321,19 @@ await server.stop()
 const alice = await server.signIn({ role: 'member' })
 const answer = await alice.fetch('/api/notes/notes/n1/title')
 ```
+
+`server.listeners` has the address of each JS listener that the app defines, by its full name. `test-server` binds each one on `127.0.0.1` with a free port, in plain mode (no TLS). An app with no JS listener gets an empty map. A test connects with `node:net`:
+
+```ts
+import net from 'node:net'
+
+const alice = await server.signIn({ role: 'member' })
+const socket = net.connect(server.listeners['notes.hello']) // { host: '127.0.0.1', port }
+// The listener greets, then reads `AUTH <token>` and `QUIT`.
+socket.write(`AUTH ${alice.token}\r\n`)
+```
+
+The idle limit and the frame limit of a listener connection run on the clock of the server, so `server.clock.advance(ms)` moves them. The call limit runs on the real timer. The listener of the example app is `example/packages/notes/server/hello-listener.ts`, and its test is `hello-listener.test.ts`.
 
 ### Seeds
 

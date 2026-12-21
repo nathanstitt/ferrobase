@@ -69,6 +69,9 @@ pub struct EngineCounts {
     full_logged: AtomicBool,
     /// Wakes the futures of [`EngineCounts::full`].
     full: tokio::sync::Notify,
+    /// The calls of the interrupt handlers of the runtimes (see [`EngineCounts::interrupt_polls`]).
+    #[cfg(feature = "test-support")]
+    interrupt_polls: AtomicU64,
 }
 
 impl EngineCounts {
@@ -80,7 +83,18 @@ impl EngineCounts {
             kept: AtomicUsize::new(0),
             full_logged: AtomicBool::new(false),
             full: tokio::sync::Notify::new(),
+            #[cfg(feature = "test-support")]
+            interrupt_polls: AtomicU64::new(0),
         })
+    }
+
+    /// The calls of the interrupt handlers of the runtimes of this start, so far (feature `test-support`). The engine
+    /// polls the handler once for each 10,000 steps of its counter of JS bytecode, so the count measures the JS that ran
+    /// without a clock: a test can assert that some work runs no JS loop.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn interrupt_polls(&self) -> u64 {
+        self.interrupt_polls.load(Ordering::SeqCst)
     }
 
     /// The runtime threads that the host abandoned: a load or a stop that did not answer in its limit plus
@@ -505,6 +519,12 @@ impl Control {
                 waker.notify_one();
             }
         }
+    }
+
+    /// Counts one call of the interrupt handler of a runtime of this thread (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_interrupt_poll(&self) {
+        self.counts.interrupt_polls.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `Stop` when the stop flag is set, `Cut` when the owner cut the call whose JS runs now.
@@ -1318,7 +1338,8 @@ impl State {
         let operation = text("operation", MAX_OPERATION_BYTES)?;
         // The key of a data step, `<package>/<file stem>`, is longer than a job name.
         let job = text("job", if kind == RegistrationKind::MigrationStep { MAX_ADDRESS_BYTES } else { MAX_JOB_NAME_BYTES })?;
-        let name = text("name", MAX_JOB_NAME_BYTES)?;
+        // The name of a listener, `<package>.<name>`, can be longer than a job name.
+        let name = text("name", if kind == RegistrationKind::Listener { MAX_ADDRESS_BYTES } else { MAX_JOB_NAME_BYTES })?;
         let spec = text("spec", MAX_CRON_SPEC_BYTES)?;
         let payload = text("payload", ferrobase_data::MAX_JOB_PAYLOAD)?;
         let method = text("method", MAX_FIELD_NAME_BYTES)?;
@@ -1643,6 +1664,19 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
             let getters = crate::bytes::DataViewGetters::new(buffer, offset, length);
             views.views.borrow_mut().get_or_insert_with(|| getters.save(&ctx));
         })?,
+    )?;
+    // `utf8Decode(view, fatal, ignoreBOM)` of `TextDecoder.decode` (`web_natives::utf8_decode`): the bytes of the view
+    // are copied out of JS through the saved getters, as each read of a view.
+    let decode = state.clone();
+    natives.set(
+        "utf8Decode",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, view: Value<'js>, fatal: bool, ignore_bom: bool| -> rquickjs::Result<Value<'js>> {
+                let bytes = decode.bytes_of("utf8Decode", &ctx, &view)?.unwrap_or_default();
+                crate::web_natives::utf8_decode(ctx, &bytes, fatal, ignore_bom)
+            },
+        )?,
     )?;
     // The shared `log` is the one of `console`; a package logs through its own native. There is no shared `register`.
     let log = state.clone();

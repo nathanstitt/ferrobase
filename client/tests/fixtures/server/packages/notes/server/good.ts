@@ -36,6 +36,10 @@ import {
     hooks,
     jobs,
     kv,
+    type ListenerContext,
+    type ListenerResult,
+    type NextFrame,
+    listeners,
     log,
     registries,
     routes,
@@ -303,3 +307,34 @@ registries.provide('demo.greet', async (input, ctx) => {
     const others = ctx.as === null ? 0 : (await ctx.as.find('notes/notes')).length
     return { greeting: `hello ${input.name} from entry ${ctx.entry} of ${ctx.registry}, ${others} notes` }
 })
+
+// A listener (spec 7): the state has the type of `define`, each form of `next`, and a context of each member.
+const frames: NextFrame[] = ['line', { bytes: 4 }, { until: '.' }]
+listeners.define<{ greeted: boolean; count: number }>('notes.hello', {
+    port: 7000,
+    maxLine: 1024,
+    maxFrame: 4096,
+    idleMs: 60_000,
+    closeReply: 'BYE\r\n',
+    async onConnect(ctx) {
+        await ctx.write('HELLO\r\n')
+        return { state: { greeted: true, count: 0 } }
+    },
+    async onFrame(frame, ctx): Promise<ListenerResult<{ greeted: boolean; count: number }>> {
+        const line = new TextDecoder().decode(frame)
+        const count = (ctx.state?.count ?? 0) + frame.byteLength
+        if (line.startsWith('AUTH ')) {
+            const user = await ctx.authenticate(line.slice(5))
+            await ctx.write(`OK ${user.id} ${ctx.listener} ${ctx.connection} ${ctx.peer.address} ${ctx.tls?.serverName ?? ''}\r\n`)
+            const mine = ctx.user === null ? [] : await ctx.db.find('notes/notes')
+            const all = await ctx.admin.db.find('notes/notes')
+            return { state: { greeted: true, count: count + mine.length + all.length }, next: frames[count % 3] }
+        }
+        if (line === 'QUIT') {
+            await ctx.write(new Uint8Array([66, 89, 69]))
+            return { close: true }
+        }
+        return { next: { bytes: 8 } }
+    },
+})
+listeners.define('notes.plain', { port: 7001, onFrame: (_frame: Uint8Array, _ctx: ListenerContext<unknown>) => undefined })

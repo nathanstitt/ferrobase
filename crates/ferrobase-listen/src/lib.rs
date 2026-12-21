@@ -18,6 +18,8 @@ use std::time::Duration;
 mod accept;
 mod conn;
 mod counts;
+pub mod framed;
+mod framer;
 mod listener;
 mod tls;
 
@@ -25,6 +27,7 @@ pub use accept::{Accept, Accepted, Accepting, ChannelAccept, FrontTls, Stream};
 pub use conn::Conn;
 pub use counts::ListenerCounts;
 pub use ferrobase_tls::mail::{MailTls, TlsInfo};
+pub use framer::{FrameEvent, FrameLimits, Framer, NextFrame};
 pub use listener::Listener;
 
 /// How a listener uses TLS.
@@ -109,4 +112,7 @@ pub enum ListenError {
     /// A listening socket cannot be used (no runtime, or the socket cannot be made non-blocking).
     #[error("the listening socket cannot be used")]
     Socket,
+    /// The caller runs outside a Tokio runtime: a listener and its tasks need one.
+    #[error("there is no Tokio runtime to run the listener")]
+    NoRuntime,
 }

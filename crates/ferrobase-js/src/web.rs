@@ -9,7 +9,7 @@
 /// may use the ones before it: `streams.js` (the body streams) before `blob.js`, `body.js` (`Headers`, the body mixin)
 /// and `request.js`; `subtle.js` (`crypto.subtle`), `fetch.js` (`fetch`, which uses `Request` and `Response`) and
 /// `files.js` (`files` of server code, which uses the streams and the body helpers) and `route.js` (the `Request` and
-/// the answer of a route call) come last.
+/// the answer of a route call) come last, then `listener.js` (the context of a listener call, which uses `route.js`).
 pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/prelude.js"),
     "\n",
@@ -44,6 +44,8 @@ pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/convert.js"),
     "\n",
     include_str!("web/route.js"),
+    "\n",
+    include_str!("web/listener.js"),
 );
 
 /// The text of the module `ferrobase:runtime`: the JS half of the server module, then the web script. Its one export,
@@ -164,6 +166,7 @@ mod tests {
             ("web/push.js", include_str!("web/push.js")),
             ("web/convert.js", include_str!("web/convert.js")),
             ("web/route.js", include_str!("web/route.js")),
+            ("web/listener.js", include_str!("web/listener.js")),
         ];
         assert_eq!(duplicate_names(&files), Vec::<String>::new());
         let joined: String = files.iter().map(|(_, text)| *text).collect();

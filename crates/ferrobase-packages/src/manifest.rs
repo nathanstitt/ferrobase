@@ -569,10 +569,11 @@ fn is_lower_name(text: &str, max: usize, dash: bool) -> bool {
         && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9') || (dash && b == b'-'))
 }
 
-/// `^[a-z][a-z0-9-]{0,31}$`: the one rule for a listener name, in a manifest and in the decl of a Rust package.
+/// `^[a-z][a-z0-9-]{0,31}$`: the one rule for a listener name, in a manifest and in the decl of a Rust package. It is
+/// `ferrobase_data::is_listener_name`, which `listeners.define` of server code also uses.
 #[must_use]
 pub fn is_listener_name(text: &str) -> bool {
-    is_lower_name(text, 32, true)
+    ferrobase_data::is_listener_name(text)
 }
 
 /// `^[a-z][a-z0-9-]{0,31}$`: the rule for the name of a help token (ruling 23 of plan 4e), the rule of a listener name.

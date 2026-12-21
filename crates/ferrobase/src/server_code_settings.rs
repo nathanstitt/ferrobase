@@ -14,7 +14,10 @@ use ferrobase_data::HookLimits;
 use ferrobase_js::{EgressSettings, JobSettings, PoolSettings, RuntimeSettings};
 use ipnet::IpNet;
 
-use crate::routes_http::RouteSettings;
+use crate::{
+    app::{App, Package},
+    routes_http::RouteSettings,
+};
 
 /// One MiB.
 const MIB: usize = 1024 * 1024;
@@ -43,6 +46,9 @@ pub const MAX_ROUTE_BODY_LIMIT_MB: usize = 256;
 pub const MAX_ROUTE_STREAM_LIMIT_MB: usize = 1_048_576;
 /// The largest `--route-stream-limit-ms`: 1 day.
 pub const MAX_ROUTE_STREAM_LIMIT_MS: u64 = 86_400_000;
+/// The default of `serverCode.sharedIdleRuntimes` for an app that can define a JS listener and has no given value: one
+/// frame costs about 5 ms with no idle runtime and under 0.1 ms with one (macOS, plan 3c-2, fact B6).
+pub const IDLE_RUNTIMES_WITH_LISTENERS: usize = 1;
 /// The largest `--fetch-calls`.
 pub const MAX_FETCH_CALLS: usize = 1000;
 /// The largest `--fetch-connections`.
@@ -66,6 +72,9 @@ pub struct ServerCodeSettings {
     pub shared_turn_limit: Duration,
     /// `--shared-idle-runtimes`: the idle runtimes kept on one shared thread, 0.
     pub shared_idle_runtimes: usize,
+    /// True when a flag, the env, the `.env` file or the configuration file gave `shared_idle_runtimes`. A given value
+    /// always wins over [`IDLE_RUNTIMES_WITH_LISTENERS`] (plan 3c-2, ruling 20).
+    pub shared_idle_runtimes_given: bool,
     /// `--server-sessions`: the write runtimes that server sessions hold at one time, half of the write runtimes, at
     /// least 1.
     pub server_sessions: usize,
@@ -121,6 +130,8 @@ pub struct ServerCodeSettings {
     pub fetch_calls: usize,
     /// `--fetch-connections`: the fetch connections in the process, 256.
     pub fetch_connections: usize,
+    /// The limits of the JS listeners (`listeners.*`, plan 3c-2): the pool takes `calls` and `wait`.
+    pub listeners: crate::listener_settings::ListenerSettings,
 }
 
 impl Default for ServerCodeSettings {
@@ -215,9 +226,25 @@ impl ServerCodeSettings {
             .collect()
     }
 
-    /// The settings of the pool.
+    /// The settings of the pool of `app`. Each pool of an app gets its settings here or from [`ServerCodeSettings::pool_of`],
+    /// so that no caller can skip the idle default of ruling 20 of plan 3c-2.
     #[must_use]
-    pub fn pool(&self) -> PoolSettings {
+    pub fn pool(&self, app: &App) -> PoolSettings {
+        self.pool_of(&app.packages)
+    }
+
+    /// The settings of the pool of the package set `packages` (an empty set has no JS listener). `config show` uses it,
+    /// as it loads the set but no schema.
+    #[must_use]
+    pub fn pool_of(&self, packages: &[Package]) -> PoolSettings {
+        self.pool_for(crate::app::can_define_listeners(packages))
+    }
+
+    /// The settings of the pool. `listeners` is true when the app can define a JS listener (a package has the `listen`
+    /// grant). The frame of a listener runs one call on a shared thread, and a call with no idle runtime costs about 5 ms
+    /// (measured, plan 3c-2, fact B6), so then the default of `serverCode.sharedIdleRuntimes` is
+    /// [`IDLE_RUNTIMES_WITH_LISTENERS`], not 0. A value that the operator gave wins.
+    fn pool_for(&self, listeners: bool) -> PoolSettings {
         let mut pool = PoolSettings {
             write_runtimes: self.write_runtimes,
             shared_threads: self.shared_threads,
@@ -225,7 +252,11 @@ impl ServerCodeSettings {
             shared_call_memory_bytes: self.shared_call_memory_mb.saturating_mul(MIB),
             shared_thread_memory_bytes: self.shared_thread_memory_mb.saturating_mul(MIB),
             turn_limit: self.shared_turn_limit,
-            idle_runtimes: self.shared_idle_runtimes,
+            idle_runtimes: if listeners && !self.shared_idle_runtimes_given {
+                IDLE_RUNTIMES_WITH_LISTENERS
+            } else {
+                self.shared_idle_runtimes
+            },
             call_limit: self.call_limit,
             queue_limit: self.runtime_queue_limit,
             queue_wait: self.runtime_queue_wait,
@@ -236,6 +267,9 @@ impl ServerCodeSettings {
             // Set below from the places of the threads (ruling 6).
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
+            // Set below: `listeners.calls`, else a quarter of the places of the threads (plan 3c-2, ruling 11).
+            listener_calls: 1,
+            listener_wait: self.listeners.wait,
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
@@ -253,7 +287,14 @@ impl ServerCodeSettings {
             counts: ferrobase_js::EngineCounts::new(),
         };
         pool.registry_calls = pool.quarter_of_the_places();
+        pool.listener_calls = self.listeners.calls.unwrap_or_else(|| pool.quarter_of_the_places());
         pool
+    }
+
+    /// The places of the shared threads: the threads times the calls of one thread.
+    #[must_use]
+    pub fn places(&self) -> usize {
+        self.shared_threads.saturating_mul(self.shared_thread_memory_mb.checked_div(self.shared_call_memory_mb).unwrap_or(0))
     }
 
     /// The limits of the HTTP side of routes.
@@ -819,6 +860,7 @@ impl ServerCodeFlags {
             shared_thread_memory_mb,
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(0),
+            shared_idle_runtimes_given: self.shared_idle_runtimes.is_some(),
             server_sessions: self.server_sessions.unwrap_or_else(|| ferrobase_js::default_server_sessions(write_runtimes)),
             after_hook_concurrency: self
                 .after_hook_concurrency
@@ -848,6 +890,8 @@ impl ServerCodeFlags {
             fetch_allow_cidr: routes.fetch_allow_cidr.clone(),
             fetch_calls: routes.fetch_calls.unwrap_or(8),
             fetch_connections: routes.fetch_connections.unwrap_or(256),
+            // `serve` resolves them from the layers after these settings (`ListenerSettings::resolve`).
+            listeners: crate::listener_settings::ListenerSettings::default(),
         }
     }
 }
@@ -861,4 +905,30 @@ pub enum LogFormat {
     Text,
     /// One JSON object for each event, with the current span and the span list.
     Json,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IDLE_RUNTIMES_WITH_LISTENERS, ServerCodeFlags};
+
+    fn flags(idle: Option<usize>) -> ServerCodeFlags {
+        ServerCodeFlags { shared_idle_runtimes: idle, ..ServerCodeFlags::default() }
+    }
+
+    /// An app that can define a JS listener runs with one idle runtime when no value is given (plan 3c-2, ruling 20); a
+    /// given value, also 0, wins; an app with no listener keeps 0.
+    #[test]
+    fn idle_runtimes_default_with_listeners() {
+        let unset = flags(None).resolve();
+        assert!(!unset.shared_idle_runtimes_given);
+        assert_eq!(unset.pool_for(true).idle_runtimes, IDLE_RUNTIMES_WITH_LISTENERS);
+        assert_eq!(unset.pool_for(false).idle_runtimes, 0);
+        assert_eq!(unset.pool_of(&[]).idle_runtimes, 0);
+        let zero = flags(Some(0)).resolve();
+        assert!(zero.shared_idle_runtimes_given);
+        assert_eq!(zero.pool_for(true).idle_runtimes, 0, "a given 0 wins");
+        let three = flags(Some(3)).resolve();
+        assert_eq!(three.pool_for(true).idle_runtimes, 3);
+        assert_eq!(three.pool_for(false).idle_runtimes, 3);
+    }
 }

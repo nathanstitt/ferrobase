@@ -35,6 +35,8 @@ export default defineManifest({
     description: 'Notes, tags and authors of the example app',
     peerVersions: { ferrobase: '>=0.0.1 <1' },
     server: 'server/index.ts',
+    // The server code of the example defines the listener `notes.hello`, which needs this grant.
+    capabilities: { listen: ['hello'] },
     config: {
         host: { type: 'string', description: 'The host of the notes site' },
         hideTips: { type: 'bool', default: false, description: 'Hide the tips' },

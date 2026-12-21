@@ -249,7 +249,7 @@ class Response {
         const text = JSONStringify(data)
         if (text === undefined) throw typeError('Response.json', 'the data is not JSON')
         const response = new Response(null, init)
-        setResponseBody(response, { record: { stream: null, bytes: TextEncoderEncode(bodyEncoder, text), used: false }, type: 'application/json' })
+        setResponseBody(response, { record: { stream: null, bytes: utf8Encode(text), used: false }, type: 'application/json' })
         return response
     }
 

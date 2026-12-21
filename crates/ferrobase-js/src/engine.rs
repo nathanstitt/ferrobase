@@ -97,6 +97,8 @@ impl Ends {
 /// The interrupt handler of one runtime: true (stop) when the stop flag is set, when the owner cut the call that runs,
 /// or when one end of the runtime is past. It reads only the ends of its own runtime.
 fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bool {
+    #[cfg(feature = "test-support")]
+    control.note_interrupt_poll();
     let mut ends = ends.lock().unwrap_or_else(PoisonError::into_inner);
     if ends.fired.is_some() {
         return true;
@@ -582,6 +584,12 @@ impl TableKey {
     }
 }
 
+/// The hash of the raw table `raw`, as a call runtime compares it with the table of its thread.
+#[cfg(feature = "test-support")]
+pub(crate) fn table_hash(raw: &[RawRegistration]) -> u64 {
+    TableKey::of(raw).hash
+}
+
 /// A canonical text of a registration. Its `Debug` text is not canonical for NaN, so `attempts` is its bit pattern;
 /// each text has its length first.
 fn canonical(registration: &RawRegistration) -> String {
@@ -599,6 +607,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Rpc => "rpc",
         RegistrationKind::Channel => "channel",
         RegistrationKind::ChannelRule => "channelRule",
+        RegistrationKind::Listener => "listener",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
     let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));

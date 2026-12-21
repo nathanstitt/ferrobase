@@ -278,7 +278,7 @@ function extractBody(init) {
         if (params !== undefined) {
             const text = native.formEncode(params.list)
             return {
-                record: { stream: null, bytes: TextEncoderEncode(bodyEncoder, text), used: false },
+                record: { stream: null, bytes: utf8Encode(text), used: false },
                 type: 'application/x-www-form-urlencoded;charset=UTF-8',
             }
         }
@@ -291,8 +291,7 @@ function extractBody(init) {
         const bytes = asBytes(init)
         if (bytes !== undefined) return { record: { stream: null, bytes: copyBytes(bytes), used: false }, type: null }
     }
-    const text = StringToWellFormed(`${init}`)
-    return { record: { stream: null, bytes: TextEncoderEncode(bodyEncoder, text), used: false }, type: 'text/plain;charset=UTF-8' }
+    return { record: { stream: null, bytes: utf8Encode(`${init}`), used: false }, type: 'text/plain;charset=UTF-8' }
 }
 
 /** A copy of the body for `clone()`: a stream body is split with `tee`, a body in memory is shared (it never changes). */

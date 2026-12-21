@@ -216,6 +216,14 @@ impl Listener {
         self.shared.handshakes.probes().waiting.subscribe()
     }
 
+    /// Stops the accepts only: the connections that are open go on, and `stopping` does not change. The sockets stay
+    /// open while another holder keeps them, so a peer that connects now waits in the backlog for the next listener on
+    /// those sockets. A later [`Listener::stop`] stops the connections.
+    pub async fn stop_accepts(&self) {
+        let _one = self.shared.stopping_lock.lock().await;
+        self.shared.end_accepts().await;
+    }
+
     /// Stops the accepts, sets `stopping` of each connection, waits `grace` for the handlers to end, then aborts the
     /// rest (each counted in `closed_stop`). It returns when each connection task has ended, with the last counts.
     pub async fn stop(self, grace: Duration) -> ListenerCounts {
@@ -240,14 +248,7 @@ impl Shared {
     /// The stop of [`Listener::stop`] and of the stop watch of the owner: one path for both.
     async fn stop(&self, grace: Duration) {
         let _one = self.stopping_lock.lock().await;
-        let accepts = std::mem::take(&mut *self.accepts.lock().unwrap_or_else(PoisonError::into_inner));
-        for accept in &accepts {
-            accept.abort();
-        }
-        // An accept loop can spawn a connection task until its abort takes effect; after this no new task starts.
-        for accept in accepts {
-            let _ = accept.await;
-        }
+        self.end_accepts().await;
         self.stopping.send_replace(true);
         let mut running = self.running.subscribe();
         if tokio::time::timeout(grace, running.wait_for(|count| *count == 0)).await.is_err() {
@@ -256,6 +257,18 @@ impl Shared {
             // An aborted task ends at its next poll and drops its connection; the sender lives in `self`, so the wait
             // ends.
             let _ = running.wait_for(|count| *count == 0).await;
+        }
+    }
+
+    /// Aborts the accept loops and waits for their end. The caller holds `stopping_lock`.
+    async fn end_accepts(&self) {
+        let accepts = std::mem::take(&mut *self.accepts.lock().unwrap_or_else(PoisonError::into_inner));
+        for accept in &accepts {
+            accept.abort();
+        }
+        // An accept loop can spawn a connection task until its abort takes effect; after this no new task starts.
+        for accept in accepts {
+            let _ = accept.await;
         }
     }
 

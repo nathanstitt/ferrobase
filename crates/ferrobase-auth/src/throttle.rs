@@ -294,6 +294,20 @@ impl Throttle {
         self.lookup(class, key).map_or(0, |(_, map)| map.lock().unwrap_or_else(PoisonError::into_inner).counters.len())
     }
 
+    /// The count of `key` in `class` in the window now (feature `test-support`): a test reads that a refusal did not
+    /// count. 0 for a key with no counter, or of a kind that the class does not count.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn count_for_tests(&self, class: LimitClass, key: &ThrottleKey) -> u64 {
+        let Some((rule, map)) = self.lookup(class, key) else { return 0 };
+        let now = self.timer.now_ms();
+        let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.counters.get_mut(key).map_or(0, |counter| {
+            counter.advance(now.div_euclid(bucket_length(rule)));
+            counter.total()
+        })
+    }
+
     /// True when no map holds a key.
     #[must_use]
     pub fn is_empty(&self) -> bool {

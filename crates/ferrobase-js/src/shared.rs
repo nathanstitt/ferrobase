@@ -37,6 +37,9 @@ pub enum Class {
     /// A function entry of a registry (part 3c-1): at most `PoolSettings::registry_calls` at one time, and with route
     /// calls at most `route_calls`.
     Registry,
+    /// A call of a JS listener (part 3c-2): at most `PoolSettings::listener_calls` at one time, and with route calls and
+    /// registry calls at most `route_calls`, so that `after` runs keep the other half (plan 3c-2, ruling 11).
+    Listener,
 }
 
 impl Class {
@@ -48,6 +51,7 @@ impl Class {
             Class::Route => 2,
             Class::StreamRoute => 3,
             Class::Registry => 4,
+            Class::Listener => 5,
         }
     }
 
@@ -105,6 +109,15 @@ pub enum TopTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// A JS listener (part 3c-2): the full name of the listener and the index of its registration. The attempt finds the
+    /// listener in the table of its own place's generation, and fails closed when that table has no listener of the name
+    /// at the index.
+    Listener {
+        /// The full name `<package>.<name>`.
+        name: String,
+        /// The index of the registration.
+        index: usize,
+    },
     /// The seed of a package (plan 4d, ruling 10): each attempt finds it in the table of its own place's generation, or
     /// fails with `CallError::UnknownJob("seed <package>")`. The run is the one of `_seed_runs`: the attempt serves
     /// `ctx.users` and `ctx.assets` for this package and this run, and never for a package or a run that the JS names.
@@ -134,8 +147,11 @@ pub struct TopCall {
     /// The body, the head sender and the caller of a route call; `None` for each other call.
     pub route: Option<Arc<RouteChannels>>,
     /// The record of a call of `rpc.define` or of a function rule of a channel (its commits, and a caller that a recheck
-    /// found gone); `None` for each other call.
+    /// found gone), and of a listener call (its caller-gone mark); `None` for each other call.
     pub seq: Option<Arc<crate::rpc::CallSeq>>,
+    /// The connection of a listener call: its output, its identity and its frame (`listener.write`,
+    /// `listener.authenticate`, `listener.frame`). `None` for each other call: then those requests are refused.
+    pub listener: Option<Arc<crate::listener_call::ListenerCallSide>>,
 }
 
 /// Why a top-level call failed.
@@ -167,6 +183,9 @@ pub enum CallError {
     Recreated(&'static str),
     /// The call ran in a thread that was abandoned.
     Abandoned,
+    /// A listener call ended with work in flight (spec 8.7): a `ctx.write` or another request that it did not await. A
+    /// listener call only: each other call gives its own result (3a section 7.3).
+    Floating,
     /// The generation of the place defines no job with the name of the call (a job that moved to a new generation
     /// whose bundle dropped it); the text is the name.
     UnknownJob(String),
@@ -189,7 +208,8 @@ impl CallError {
             | CallError::NeverEnds
             | CallError::LoadFailed(_)
             | CallError::UnknownJob(_)
-            | CallError::UnknownRegistryEntry { .. } => "error",
+            | CallError::UnknownRegistryEntry { .. }
+            | CallError::Floating => "error",
             CallError::Timeout(_) => "timeout",
             CallError::OutOfMemory => "out_of_memory",
             CallError::Recreated(_) => "recreated",
@@ -206,6 +226,7 @@ impl CallError {
             CallError::Timeout(TimeoutOf::Load) => Some("load"),
             CallError::Recreated(reason) => Some(reason),
             CallError::UnknownRegistryEntry { .. } => Some("unknown_registry_entry"),
+            CallError::Floating => Some("floating"),
             CallError::Thrown { .. }
             | CallError::OutOfMemory
             | CallError::NeverEnds
@@ -378,15 +399,17 @@ struct State {
     slots: Slots,
     /// The callers of `place` that wait.
     waiting: usize,
-    /// The calls of each class (`After`, `Job`, `Route`, `StreamRoute`, `Registry`) that wait to start again, at the head
-    /// of their class: their thread ended before it started them.
-    head: [usize; 5],
+    /// The calls of each class (`After`, `Job`, `Route`, `StreamRoute`, `Registry`, `Listener`) that wait to start again,
+    /// at the head of their class: their thread ended before it started them.
+    head: [usize; 6],
     /// The places that `after` runs hold.
     after: usize,
     /// The places that route calls hold (`Route` and `StreamRoute`).
     route: usize,
     /// The places that registry calls hold.
     registry: usize,
+    /// The places that listener calls hold.
+    listener: usize,
     /// The places that calls of `stream` routes hold.
     route_stream: usize,
     /// The id of the next place.
@@ -513,6 +536,8 @@ pub(crate) struct Threads {
     stream_calls: usize,
     /// The places that registry calls take at most.
     registry_calls: usize,
+    /// The places that listener calls take at most.
+    listener_calls: usize,
     /// True for the pool of a fresh seed run (`PoolSettings::serial`): at most one place at a time over all classes.
     serial: bool,
     /// How a new thread starts.
@@ -534,7 +559,7 @@ impl Threads {
         threads: Vec<RuntimeThread>,
         generation: &Arc<Generation>,
         places: usize,
-        (after_calls, route_calls, stream_calls, registry_calls): (usize, usize, usize, usize),
+        (after_calls, route_calls, stream_calls, registry_calls, listener_calls): (usize, usize, usize, usize, usize),
         serial: bool,
         start: ThreadStart,
     ) -> Threads {
@@ -546,10 +571,11 @@ impl Threads {
             state: Mutex::new(State {
                 slots,
                 waiting: 0,
-                head: [0, 0, 0, 0, 0],
+                head: [0; 6],
                 after: 0,
                 route: 0,
                 registry: 0,
+                listener: 0,
                 route_stream: 0,
                 next_place: 0,
                 unstarted: HashMap::new(),
@@ -569,6 +595,7 @@ impl Threads {
             route_calls,
             stream_calls,
             registry_calls,
+            listener_calls,
             serial,
             start,
         }
@@ -681,8 +708,9 @@ impl Threads {
         if class == Class::After && state.after >= self.after_calls {
             return None;
         }
-        // Route calls and registry calls share one half of the places, so `after` runs keep the other (ruling 5).
-        let half_taken = state.route + state.registry >= self.route_calls;
+        // Route calls, registry calls and listener calls share one half of the places, so `after` runs keep the other
+        // (ruling 5 of 3c-1, ruling 11 of 3c-2).
+        let half_taken = state.route + state.registry + state.listener >= self.route_calls;
         if class.is_route() && half_taken {
             return None;
         }
@@ -690,6 +718,9 @@ impl Threads {
             return None;
         }
         if class == Class::Registry && (half_taken || state.registry >= self.registry_calls) {
+            return None;
+        }
+        if class == Class::Listener && (half_taken || state.listener >= self.listener_calls) {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
@@ -778,6 +809,9 @@ impl Drop for Place {
             }
             if self.class == Class::Registry {
                 state.registry = state.registry.saturating_sub(1);
+            }
+            if self.class == Class::Listener {
+                state.listener = state.listener.saturating_sub(1);
             }
             state.unstarted.remove(&self.id);
             // A count at the head that no wait took over (the future of the call was dropped) is given back.
@@ -940,6 +974,9 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 }
                 if class == Class::Registry {
                     state.registry += 1;
+                }
+                if class == Class::Listener {
+                    state.listener += 1;
                 }
                 let id = state.next_place;
                 state.next_place += 1;
@@ -1320,9 +1357,11 @@ impl Place {
                         }
                     };
                     // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
-                    // call on the generation whose table it matched (ruling 31), and a registry entry on the generation of its
-                    // consumer call (ruling 7); a job goes to the current generation.
-                    let only = (class == Class::After || class.is_route() || class == Class::Registry).then_some(self.generation.number);
+                    // call on the generation whose table it matched (ruling 31), a registry entry on the generation of its
+                    // consumer call (ruling 7), and a listener call on the generation of its connection (spec 8.9); a job
+                    // goes to the current generation.
+                    let only = (class == Class::After || class.is_route() || class == Class::Registry || class == Class::Listener)
+                        .then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]
@@ -1392,6 +1431,15 @@ impl Place {
                 }
                 CallTarget::Registry { index: *index }
             }
+            // The listener of the table of this place's generation, at the same index, or the call fails closed: it never
+            // runs the handlers of another listener.
+            TopTarget::Listener { name, index } => {
+                let held = self.generation.registrations.listeners.get(name).is_some_and(|entry| entry.index == *index);
+                if !held {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("listener {name}"))));
+                }
+                CallTarget::Listener { index: *index }
+            }
             // The seed of the package in the table of this place's generation.
             TopTarget::Seed { package, .. } => match self.generation.registrations.seeds.get(package) {
                 Some(index) => CallTarget::Seed { index: *index },
@@ -1444,7 +1492,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services, &call.target, &call_package);
+        let context = self.side_context(services, call, &call_package);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1565,6 +1613,11 @@ impl Place {
                     if let CallEnd::Recreated(reason) = end {
                         thread_ended(shared, self.slot, &self.thread, reason);
                     }
+                    // A listener call that left work in flight (a `ctx.write` that it did not await) fails: the bytes of
+                    // the connection would come in an order that no call controls (spec 8.7).
+                    if call.listener.is_some() && matches!(end, CallEnd::Floating(_)) {
+                        return Attempt::Ended(Err(CallError::Floating));
+                    }
                     return Attempt::Ended(result_of(end, &self.generation));
                 }
                 None => {
@@ -1605,9 +1658,12 @@ impl Place {
         in_transaction: bool,
         (request, text, bytes): (u64, String, Option<bytes::Bytes>),
     ) {
-        // The test server records each side request (a `test.echo` is recorded by `serve`).
+        // The test server records each side request (a `test.echo` is recorded by `serve`), but for the op of an
+        // `authenticate`: its text holds a token, which no list of the server keeps.
         #[cfg(feature = "test-support")]
-        if matches!(side_kind(&text), Some(kind) if kind != SideKind::TestEcho) {
+        if side_kind(&text) == Some(SideKind::ListenerAuthenticate) {
+            self.shared.threads.note_for_tests(r#"{"op":"listener.authenticate"}"#, &self.shared.changes);
+        } else if matches!(side_kind(&text), Some(kind) if kind != SideKind::TestEcho) {
             self.shared.threads.note_for_tests(&text, &self.shared.changes);
         }
         #[cfg(feature = "test-support")]
@@ -1644,9 +1700,10 @@ impl Place {
     }
 
     /// What the side requests of an attempt of this place use. The seed requests have the package and the run of the
-    /// call, only when the call is a seed (plan 4d, Task 4).
-    fn side_context(&self, services: AttachedServices, target: &TopTarget, package: &PackageName) -> SideContext {
-        let seed = match target {
+    /// call, only when the call is a seed (plan 4d, Task 4). The listener requests have the connection of the call, only
+    /// when the call is a listener call (plan 3c-2, ruling 16): never a connection that a request names.
+    fn side_context(&self, services: AttachedServices, call: &TopCall, package: &PackageName) -> SideContext {
+        let seed = match &call.target {
             TopTarget::Seed { package, run } => {
                 Some(crate::seed::SeedAttempt { package: package.clone(), run: run.clone(), services: services.seed.clone() })
             }
@@ -1654,6 +1711,7 @@ impl Place {
         };
         SideContext {
             seed,
+            listener: call.listener.clone(),
             clock: services.clock,
             files: services.files,
             mail: services.mail,

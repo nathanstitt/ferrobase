@@ -435,6 +435,10 @@ pub(crate) struct Backend {
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
+    /// The JS listeners that run on this backend (plan 3c-2, Task 8). `None` from [`finish_backend`]: `dev` starts them
+    /// with its Rust packages, on the pool of this backend, and its stop ends them before the Rust packages, the pool and
+    /// the database. `serve` keeps its own.
+    pub js_listeners: Option<crate::listener_service::JsListeners>,
     /// The functions of the Rust packages that a client calls over the socket. The call service of the hub reads this table;
     /// the start of the Rust packages (of `serve` and of `dev`) fills it. It is a field of the backend, so a new backend of
     /// `dev` starts with no function of the old one.
@@ -473,6 +477,10 @@ pub enum StopError {
     #[error("{0}")]
     Close(String),
 }
+
+/// The longest wait of a restart for the JS calls of the old code: half of [`STOP_LIMIT`], so the steps after it keep the
+/// other half. A restart is never refused because of listeners (spec 8.9): at the end of the wait the calls are cut.
+pub(crate) const SWAP_LIMIT: Duration = Duration::from_secs(STOP_LIMIT.as_secs() / 2);
 
 /// Why a backend stops: the close code and reason that its sync sockets get.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,13 +524,44 @@ impl Backend {
     ///
     /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
+        self.stop_with_cut(stop, limit, tokio::time::sleep).await
+    }
+
+    /// As [`Backend::stop_until`]; at a restart, the wait for the JS calls of the old code ends at `cut(bound)`. The bound
+    /// is the smaller of `listeners.callLimitMs` and [`SWAP_LIMIT`], and `cut` is `tokio::time::sleep` in the product
+    /// (the test hooks of `dev` end it before its time, or take it from the clock). At its end the calls that still run
+    /// are cut as at a stop, and the restart goes on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::stop_until`].
+    pub(crate) async fn stop_with_cut<C: Future<Output = ()>>(
+        self,
+        stop: Stop,
+        limit: impl Future<Output = ()>,
+        cut: impl FnOnce(Duration) -> C,
+    ) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
             () = &mut limit => return Err(StopError::Sockets),
+        }
+        // The JS listeners use the pool and the database, so they end before both, as in `serve`. A restart is the swap of
+        // `dev` (spec 8.9, 8.13): an idle connection gets the close reply at once, and a busy one closes when its call ends,
+        // for at most the smaller of `listeners.callLimitMs` and `SWAP_LIMIT`; then the rest is cut and the restart goes on
+        // (it is never refused because of listeners). The final stop is the stop of spec 8.9: a call in flight is cut at
+        // the grace time of the listen layer.
+        if let Some(js_listeners) = js_listeners {
+            match stop {
+                Stop::Restart => {
+                    let bound = js_listeners.call_limit().min(SWAP_LIMIT);
+                    js_listeners.swap_stop(cut(bound)).await;
+                }
+                Stop::Final => js_listeners.stop().await,
+            }
         }
         // The services of the Rust packages use the database and the pool: they end before both.
         if let Some(rust) = rust {
@@ -661,8 +700,10 @@ pub(crate) fn start_backend_with(
 ) -> Result<Backend, StartFailure> {
     let timer = crate::hook_timer(settings);
     // Before the database opens: a bundle that does not load leaves it as it was.
-    let pool_settings =
-        inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), counts).map_err(StartFailure::Unchanged)?;
+    let pool_settings = inputs
+        .app
+        .pool_settings(settings.server_code.pool(&inputs.app), inputs.package_config.clone(), counts)
+        .map_err(StartFailure::Unchanged)?;
     let pool = Pool::start_with_timer(inputs.bundle.clone(), Arc::new(inputs.app.schema.clone()), pool_settings, timer.clone())
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))
         .map_err(StartFailure::Unchanged)?;
@@ -1020,6 +1061,7 @@ pub(crate) fn finish_backend(
                 push,
                 convert: convert.clone(),
                 rust: None,
+                js_listeners: None,
                 rust_functions,
                 rust_channels,
                 commit,
@@ -1421,7 +1463,7 @@ pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> any
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
     let bundle = bundle_of(app, &server, DEV_BUILD_ID)?;
-    check_load(app, bundle.clone()).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    check_load(app, bundle.clone(), None).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     Ok(bundle)
 }
 
@@ -1533,13 +1575,17 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
 /// of `app` does not have, or two loads that differ fail here. One write runtime for the writes and one for a server
 /// session, and one shared thread: two loads, so that `registration_differs` has two tables to compare. The check runs
 /// no write; it has one server session all the same, because the pool refuses a bundle with jobs or `after` hooks and
-/// none (review 8 of 3a, item 3).
+/// none (review 8 of 3a, item 3). `load_limit` is the limit of the load in one runtime (`--runtime-load-limit-ms`);
+/// `None` is the default of `serverCode.runtimeLoadLimitMs`.
 ///
 /// # Errors
 ///
 /// The load failed, or the task of the check did not end.
-pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> {
-    let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Duration>) -> anyhow::Result<()> {
+    let mut settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+    if let Some(limit) = load_limit {
+        settings.runtime.load_limit = limit;
+    }
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
     let settings = app.pool_settings(settings, Arc::default(), &ferrobase_js::EngineCounts::new())?;

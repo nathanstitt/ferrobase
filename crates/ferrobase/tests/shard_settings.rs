@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 
 /// The keys of the shard (ruling 8 and the rulings of the review): the port, the trusted proxies, TLS, the binds, the WAL
 /// ceiling, Sentry, the five sizes of the pool and the readers (ruling 11), the fetch ranges, the backup directory, the
-/// keys `shard.*`, and the keys `convert.*` (the one convert service of the process).
+/// keys `shard.*`, the keys `convert.*` (the one convert service of the process), and the seven limits `listeners.*` of
+/// the JS listeners (plan 3c-2: the listeners of the process).
 const SHARD_KEYS: &[&str] = &[
     "backup.dir",
     "convert.cpuMs",
@@ -43,6 +44,13 @@ const SHARD_KEYS: &[&str] = &[
     "http.publicUrl",
     "http.trustedProxy",
     "listeners.bind",
+    "listeners.bufferMb",
+    "listeners.callLimitMs",
+    "listeners.calls",
+    "listeners.frameMs",
+    "listeners.maxConnections",
+    "listeners.maxConnectionsPerAddress",
+    "listeners.waitMs",
     "log.sentry.dsn",
     "log.sentry.environment",
     "log.sentry.sampleRate",

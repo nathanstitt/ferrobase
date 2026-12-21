@@ -86,6 +86,12 @@ pub struct PoolSettings {
     pub registry_calls: usize,
     /// The longest wait of one function entry for a place: 5 s; then the entry is `EntryOutcome::Busy`.
     pub registry_wait: Duration,
+    /// The listener calls at one time (`listeners.calls`): a quarter of the places of the shared threads, at least 1. Route
+    /// calls, registry calls and listener calls together hold at most `route_calls` (plan 3c-2, ruling 11).
+    pub listener_calls: usize,
+    /// The longest wait of one listener call for a place (`listeners.waitMs`): 5 s; then the call is
+    /// `ListenerCallFailure::Busy`.
+    pub listener_wait: Duration,
     /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
@@ -145,6 +151,8 @@ impl Default for PoolSettings {
             route_calls: 1,
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
+            listener_calls: 1,
+            listener_wait: Duration::from_secs(5),
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
             registries: Catalogue::empty(),
@@ -158,6 +166,7 @@ impl Default for PoolSettings {
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
         settings.registry_calls = settings.quarter_of_the_places();
+        settings.listener_calls = settings.quarter_of_the_places();
         settings
     }
 }
@@ -207,6 +216,9 @@ impl PoolSettings {
         }
         if self.registry_calls == 0 {
             return Some("registry_calls is 0: no function entry of a registry could ever get a place".to_string());
+        }
+        if self.listener_calls == 0 {
+            return Some("listener_calls is 0: no call of a listener could ever get a place".to_string());
         }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
@@ -597,7 +609,9 @@ fn load(
     if tables.iter().any(|raw| !same_table(raw, &table)) {
         return Err(LoadError::RegistrationDiffers.into());
     }
-    let mut checked = Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries, &bundle.access)?;
+    // The grants are those of this bundle, at the start and at each swap: a swap may change them (plan 3c-2, ruling 8).
+    let mut checked =
+        Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries, &bundle.access, &bundle.grants)?;
     for routes in checked.routes.values_mut() {
         routes.set_generation(number);
     }
@@ -755,7 +769,13 @@ impl Pool {
                 shared_threads,
                 &generation,
                 settings.places_of_a_thread(),
-                (settings.after_calls, settings.route_calls, settings.stream_route_calls(), settings.registry_calls),
+                (
+                    settings.after_calls,
+                    settings.route_calls,
+                    settings.stream_route_calls(),
+                    settings.registry_calls,
+                    settings.listener_calls,
+                ),
                 settings.serial,
                 shared_start(&settings),
             ),
@@ -922,6 +942,13 @@ impl Pool {
         self.shared.swaps.subscribe()
     }
 
+    /// The idle runtimes that each shared thread of this pool keeps (`PoolSettings::idle_runtimes`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn idle_runtimes_for_tests(&self) -> usize {
+        self.settings.idle_runtimes
+    }
+
     /// The number of the current generation (0 at the start) and its build id.
     #[must_use]
     pub fn generation(&self) -> (u64, String) {
@@ -1019,6 +1046,7 @@ impl Pool {
             job: id.map(str::to_string),
             route: None,
             seq: None,
+            listener: None,
         };
         place.run(call).await
     }
@@ -1364,6 +1392,7 @@ impl Pool {
             job: None,
             route: None,
             seq: None,
+            listener: None,
         };
         place.run(call).await.map(drop)
     }
@@ -1430,6 +1459,14 @@ impl Pool {
     #[cfg(feature = "test-support")]
     pub fn script_code_bytes_for_tests(&self, bytes: &[u8]) {
         *self.code_bytes.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes.iter().copied().collect());
+    }
+
+    /// The hash of the raw registration table of the current generation: the hash that a call runtime compares with
+    /// the table of its thread (`registration_differs`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn table_hash_for_tests(&self) -> u64 {
+        crate::engine::table_hash(&self.shared.current().table)
     }
 
     /// The registration table of the current generation. A call that starts later can run on a later generation: it
@@ -2121,6 +2158,7 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
                 && left.path == right.path
                 && left.public.map(f64::to_bits) == right.public.map(f64::to_bits)
                 && left.stream.map(f64::to_bits) == right.stream.map(f64::to_bits)
+                && left.scope == right.scope
                 && left.function == right.function
                 && left.position == right.position
                 && left.too_long == right.too_long
@@ -2172,6 +2210,7 @@ mod tests {
             ("function", RawRegistration { function: false, ..route() }),
             ("position", RawRegistration { position: "server/index.js:2:1".to_string(), ..route() }),
             ("package", RawRegistration { package: PackageName::parse("crm").unwrap(), ..route() }),
+            ("scope", RawRegistration { scope: Some("read".to_string()), ..route() }),
         ];
         for (field, other) in variants {
             assert!(!same_table(std::slice::from_ref(&base), std::slice::from_ref(&other)), "{field}");

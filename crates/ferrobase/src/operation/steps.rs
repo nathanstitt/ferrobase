@@ -820,7 +820,7 @@ async fn plan_inner(
 
         // The memory of a loaded idle pool of the new set (ruling 23), once for each operation.
         let pool_settings =
-            new_app.pool_settings(dir.server_code.pool(), package_settings.config.clone(), &dir.counts).map_err(internal)?;
+            new_app.pool_settings(dir.server_code.pool(&new_app), package_settings.config.clone(), &dir.counts).map_err(internal)?;
         let need = crate::memory::pool_need_bytes(&pool_settings);
         let free = free_memory();
         plan.memory = Some(json!({ "need": need, "free": free }));
@@ -1162,7 +1162,7 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
     }
     let app = &planned.new_app;
     let pool = async {
-        let settings = app.pool_settings(dir.server_code.pool(), planned.package_config.clone(), &dir.counts)?;
+        let settings = app.pool_settings(dir.server_code.pool(app), planned.package_config.clone(), &dir.counts)?;
         backend::start_pool(bundle, app.schema.clone(), settings, dir.timer.clone()).await
     };
     let pool = match pool.await {

@@ -784,6 +784,73 @@ fn dev_refuses_a_set_of_a_key_of_serve() {
     assert!(stderr.contains("sync.maxConnections") && stderr.contains("does not exist"), "{stderr}");
 }
 
+/// Writes into `app` the code of `notes` with the JS listener `notes.hello` (it greets with `HELLO`) and the grant of it.
+fn add_hello_listener(app: &Path) {
+    let manifest = "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' }, server: 'server/index.ts', capabilities: { listen: ['hello'] } }\n";
+    let code = "import { listeners } from 'ferrobase:server'\n\nlisteners.define('notes.hello', {\n    port: 7070,\n    async onConnect(ctx) {\n        await ctx.write('HELLO\\r\\n')\n    },\n    onFrame() {},\n})\n";
+    std::fs::write(app.join("packages/notes/manifest.ts"), manifest).unwrap();
+    std::fs::write(app.join("packages/notes/server/index.ts"), code).unwrap();
+}
+
+/// Plan 3c-2, ruling 4: `dev` takes `--listen` and a flag for each key `listeners.*`, and it reads the keys from the env
+/// as `serve` does. A limit out of range (by its flag, and by its env name) and a bind of a name that the bundle does not
+/// define each stop the start with the key. The twin: good values of the same flags and env name start `dev`, which
+/// binds the listener from the value of `--listen` (its `listener_bound` line has `source` `value`; a default bind has
+/// `default`, see T14 in `js_listeners.rs`) and serves it, and the cap of `--listeners-max-connections 1` refuses a second
+/// connection with no byte. No port is chosen by the test: a port that the test takes and drops can be taken by another
+/// process before `dev` binds it.
+#[test]
+fn dev_takes_the_flags_and_the_env_of_the_listeners() {
+    /// The flags, the env value, and the texts of the refusal.
+    type Refusal<'a> = (&'a [&'a str], Option<(&'a str, &'a str)>, [&'a str; 2]);
+    let refusals: [Refusal; 3] = [
+        (&["--listeners-max-connections", "0"], None, ["listeners.maxConnections", "must be a whole number"]),
+        (&[], Some(("FERROBASE_LISTENERS_FRAME_MS", "0")), ["listeners.frameMs", "must be a whole number"]),
+        (&["--listen", "notes.nope=127.0.0.1:0/plain"], None, ["listener_unknown", "listeners.bind"]),
+    ];
+    for (args, env, wanted) in refusals {
+        let (_dir, app, data) = dev_copy();
+        add_hello_listener(&app);
+        let mut command = dev_command(&app, &data);
+        command.args(args);
+        if let Some((name, value)) = env {
+            command.env(name, value);
+        }
+        let output = finished(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?} {env:?}: {stderr}");
+        for text in wanted {
+            assert!(stderr.contains(text), "{args:?} {env:?}: no {text}: {stderr}");
+        }
+    }
+    let (_dir, app, data) = dev_copy();
+    add_hello_listener(&app);
+    let mut command = dev_command(&app, &data);
+    command.args(["--listen", "notes.hello=127.0.0.1:0/plain", "--listeners-max-connections", "1"]);
+    command.env("FERROBASE_LISTENERS_FRAME_MS", "1000");
+    let server = start_dev_command(command);
+    server.wait_stderr(|line| line.contains("listener_bound: notes.hello listens on 127.0.0.1:"));
+    let line = server.stderr_now().into_iter().find(|line| line.contains("listener_bound: notes.hello")).unwrap();
+    let port: u16 = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("port="))
+        .and_then(|port| port.trim_matches('"').parse().ok())
+        .unwrap_or_else(|| panic!("no port in {line:?}"));
+    let source = line.split_whitespace().find_map(|word| word.strip_prefix("source=")).map(|source| source.trim_matches('"'));
+    assert_eq!(source, Some("value"), "the bind comes from --listen, not from the default: {line}");
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let mut greeting = [0u8; 7];
+    stream.read_exact(&mut greeting).unwrap();
+    assert_eq!(&greeting, b"HELLO\r\n");
+    // `--listeners-max-connections 1`: a second connection while the first is open gets no byte.
+    let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    second.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let mut rest = Vec::new();
+    second.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty(), "the cap refuses the second connection with no byte: {rest:?}");
+}
+
 #[test]
 fn the_help_of_native_says_what_it_does_and_has_no_experimental_label() {
     let output = finished(ferrobase(&["dev", "--help"]));

@@ -405,6 +405,7 @@ impl Pool {
             job: None,
             route: None,
             seq: None,
+            listener: None,
         };
         let result = place.run(top).instrument(span.clone()).await;
         let outcome = match result {

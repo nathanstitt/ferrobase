@@ -315,8 +315,9 @@ async fn equal_inputs_are_unchanged_and_no_socket_closes() {
 #[tokio::test]
 async fn a_capabilities_only_edit_restarts_the_backend() {
     const MANIFEST: &str = "packages/notes/manifest.ts";
-    const SERVER_LINE: &str = "server: 'server/index.ts',";
-    const WITH: &str = "server: 'server/index.ts',\n    capabilities: { sql: true },";
+    // The example asks for its listener already (plan 3c-2, Task 8): the edit adds `sql` to that one `capabilities`.
+    const SERVER_LINE: &str = "capabilities: { listen: ['hello'] },";
+    const WITH: &str = "capabilities: { listen: ['hello'], sql: true },";
     let mut h = start().await;
     h.send_one(replace(&h, MANIFEST, SERVER_LINE, WITH));
     assert_eq!(backend(&mut h).await.0, BackendState::Restarted, "a capability added");
@@ -673,8 +674,7 @@ async fn a_signal_during_a_restart_waits_for_the_start_with_the_lock_held() {
     drop(release);
     tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
     // The start ran to its end: its migration is committed, and its database stopped (the lock is free).
-    // Not the flock: a child that a parallel test spawns holds a copy of its descriptor until its exec ends. The test
-    // counts the holders of the lock in this process.
+    // The test counts the holders of the lock in this process.
     assert_eq!(h.hooks.lock_holders(), 0, "the process holds the lock of the data directory after the loop");
     let db =
         ferrobase_data::connection::open_with_flags(h.data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();

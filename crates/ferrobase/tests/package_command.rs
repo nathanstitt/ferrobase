@@ -105,9 +105,16 @@ fn list_after_a_start() {
     let notes = packages.iter().find(|package| package["name"] == "notes").unwrap_or_else(|| panic!("{value}"));
     assert_eq!(
         (notes["name"].clone(), notes["kind"].clone(), notes["origin"].clone(), notes["source"].clone(), notes["grants"].clone()),
-        (json!("notes"), json!("js"), json!("app"), json!({"local": "packages/notes"}), json!({"fetch": [], "sql": false, "listen": []}))
+        (
+            json!("notes"),
+            json!("js"),
+            json!("app"),
+            json!({"local": "packages/notes"}),
+            json!({"fetch": [], "sql": false, "listen": ["hello"]})
+        )
     );
-    assert_eq!(notes["capabilities"], json!({"fetch": [], "sql": false, "listen": []}));
+    // The example asks for its listener `notes.hello` (plan 3c-2, Task 8); a package of the app gets what it asks for.
+    assert_eq!(notes["capabilities"], json!({"fetch": [], "sql": false, "listen": ["hello"]}));
     assert_eq!(notes["version"], "1.0.0");
 
     let plain = run(&["package", "list", "--data", text(data.path())]);

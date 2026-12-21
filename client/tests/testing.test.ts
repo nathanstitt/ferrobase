@@ -17,7 +17,6 @@ let app = ''
 let web = ''
 
 beforeAll(() => {
-    process.env.FERROBASE_BIN = binary
     root = mkdtempSync(join(tmpdir(), 'ferrobase-harness-'))
     app = join(root, 'app')
     web = join(root, 'web')
@@ -44,7 +43,7 @@ afterAll(() => {
 const started: TestServer[] = []
 
 async function start(): Promise<TestServer> {
-    const server = await startServer({ app, prebuilt: web })
+    const server = await startServer({ app, prebuilt: web, binary })
     started.push(server)
     return server
 }
@@ -122,7 +121,7 @@ it('a server that the test leaves running gets SIGTERM at the exit of the test p
     const tmp = mkdtempSync(join(tmpdir(), 'ferrobase-leave-'))
     try {
         // The script starts a server and ends its process when the test writes a line; the script does not stop the server.
-        const script = spawn(process.execPath, [join(import.meta.dirname, 'fixtures/harness/leave-running.ts'), app, web], {
+        const script = spawn(process.execPath, [join(import.meta.dirname, 'fixtures/harness/leave-running.ts'), app, web, binary], {
             env: { ...process.env, TMPDIR: tmp },
             stdio: ['pipe', 'pipe', 'inherit'],
         })
@@ -152,14 +151,45 @@ it('stop rejects when the server exits with a failure, with what it wrote to std
     const stub = join(root, 'failing-server.sh')
     writeFileSync(stub, '#!/bin/sh\necho \'{"event":"ready","url":"http://127.0.0.1:1"}\'\ncat > /dev/null\necho boom >&2\nexit 3\n')
     chmodSync(stub, 0o755)
-    const real = process.env.FERROBASE_BIN
-    process.env.FERROBASE_BIN = stub
-    try {
-        const server = await startServer({ app })
-        await expect(server.stop()).rejects.toThrow(/code 3.*boom/s)
-    } finally {
-        process.env.FERROBASE_BIN = real
-    }
+    const server = await startServer({ app, binary: stub })
+    await expect(server.stop()).rejects.toThrow(/code 3.*boom/s)
+})
+
+/** A stub of the binary that prints `ready` and waits for the end of its stdin, for `startServer({ binary })`. */
+function readyStub(name: string, ready: string): string {
+    const stub = join(root, name)
+    writeFileSync(stub, `#!/bin/sh\necho '${ready}'\ncat > /dev/null\n`)
+    chmodSync(stub, 0o755)
+    return stub
+}
+
+// T11 (plan 3c-2; spec 8.13): the ports of the JS listeners in the ready line are `server.listeners`, each on the loopback
+// address that `test-server` binds. The twin: a ready line with no listeners gives an empty map. The ports are text of a
+// stub: no socket is bound on them.
+it('ready_line_listeners_are_read', async () => {
+    const ready = '{"event":"ready","url":"http://127.0.0.1:1","listeners":{"notes.hello":4321,"notes.second":4322}}'
+    const listening = await startServer({ app, binary: readyStub('listening-server.sh', ready) })
+    expect(listening.listeners).toEqual({ 'notes.hello': { host: '127.0.0.1', port: 4321 }, 'notes.second': { host: '127.0.0.1', port: 4322 } })
+    await listening.stop()
+    const quiet = await startServer({ app, binary: readyStub('quiet-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}') })
+    expect(quiet.listeners).toEqual({})
+    await quiet.stop()
+})
+
+// A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.
+it('a ready line with a bad listener port rejects', async () => {
+    const ready = '{"event":"ready","url":"http://127.0.0.1:1","listeners":{"notes.hello":"4321"}}'
+    const stub = readyStub('bad-listener-server.sh', ready)
+    await expect(startServer({ app, binary: stub })).rejects.toThrow(/listeners.*notes\.hello/s)
+})
+
+// The option `binary` wins over `FERROBASE_BIN`, which stays as the fallback of a user. The process environment of the
+// test is not changed: `FERROBASE_BIN` is the one that vitest started with.
+it('the option binary wins over FERROBASE_BIN', async () => {
+    const ready = '{"event":"ready","url":"http://127.0.0.1:1","listeners":{"notes.option":4323}}'
+    const server = await startServer({ app, binary: readyStub('option-server.sh', ready) })
+    expect(server.listeners).toEqual({ 'notes.option': { host: '127.0.0.1', port: 4323 } })
+    await server.stop()
 })
 
 it('signIn gives a fetch that reaches a private route as that user', async () => {
@@ -206,5 +236,5 @@ it('stop ends the child', async () => {
 })
 
 it('a child that exits before its ready line rejects with its stderr', async () => {
-    await expect(startServer({ app: join(root, 'no-such-app') })).rejects.toThrow(/no-such-app/)
+    await expect(startServer({ app: join(root, 'no-such-app'), binary })).rejects.toThrow(/no-such-app/)
 })

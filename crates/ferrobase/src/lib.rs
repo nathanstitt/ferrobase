@@ -32,6 +32,7 @@ pub mod hermesc;
 mod http;
 mod instance;
 pub mod listen_throttle;
+pub mod listener_service;
 pub mod listener_settings;
 pub(crate) mod live;
 pub mod log_format;
@@ -263,6 +264,9 @@ pub struct Settings {
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
     pub harness: Option<test_server::Harness>,
+    /// True for `test-server` and `dev` (plan 3c-2, ruling 5): each JS listener of the bundle that no value of
+    /// `listeners.bind` names is bound on 127.0.0.1 with a free port. `serve` binds only the values.
+    pub js_listener_defaults: bool,
     /// The flags of the start-time settings and the `.env` file.
     pub auth: AuthStart,
     /// The registry of the keys that the start checks: the caller's, or [`serve_settings::registry`] when `None`.
@@ -678,6 +682,9 @@ pub struct TestSeams {
     /// `--test-listen-limit <n>`: the package listeners get a throttle of class L of their own with the limit `n`
     /// (`Throttle::with_rule`), so that a test reaches the limit with a few connections (mail-1a, Task 8).
     pub listen_limit: Option<u32>,
+    /// The parts of the JS listener service that a test in the process reads (the auth throttle and the counts); the
+    /// start fills it (plan 3c-2, Task 6).
+    pub listeners: Option<Arc<listener_service::ListenerProbe>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -694,6 +701,7 @@ impl std::fmt::Debug for TestSeams {
             .field("without_rust", &self.without_rust)
             .field("hold_seed", &self.hold_seed)
             .field("listen_limit", &self.listen_limit)
+            .field("listeners", &self.listeners.is_some())
             .finish()
     }
 }
@@ -788,12 +796,32 @@ fn needs_fields_module(error: &anyhow::Error) -> bool {
 /// [`ferrobase_data::restore_marker`]), so that the message comes before any other work of the command. This is a second
 /// check: the gate that no command can skip is `Database::open`, which refuses the same marker. Only the restore command
 /// itself goes past this one (`lock_data_dir_checked(data, false)`).
-pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<DataDirLock> {
     lock_data_dir_checked(data, true)
 }
 
+/// The lock of a data directory from [`lock_data_dir`]: an exclusive flock(2) of `<data>/lock`, which its drop unlocks
+/// before the close.
+///
+/// A close alone is not sufficient. A flock belongs to the open file description, and a child that another thread
+/// spawns (`posix_spawn` or fork) gets a copy of the descriptor until its exec closes it (`FD_CLOEXEC`). If the last
+/// close of this process comes in that window, the copy keeps the lock, and the next lock of the directory fails with
+/// "in use". An unlock through any descriptor of the description ends the lock at once, also for the copies.
+#[derive(Debug)]
+pub(crate) struct DataDirLock {
+    file: std::fs::File,
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(error = %error, "the lock of the data directory was not unlocked before its close");
+        }
+    }
+}
+
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
-pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<DataDirLock> {
     std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
@@ -813,6 +841,8 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
             return Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())));
         }
     }
+    // Before the check of the marker: its refusal drops the lock, and the drop unlocks.
+    let lock = DataDirLock { file };
     // After the lock: a restore that runs holds it, and its marker is then not a fault.
     if let Some(cut) = ferrobase_data::restore_marker::cut_restore(data).filter(|_| refuse_cut_restore) {
         bail!(
@@ -823,7 +853,7 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
             data.join(ferrobase_data::restore_marker::RESTORE_MARKER).display()
         );
     }
-    Ok(file)
+    Ok(lock)
 }
 
 /// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
@@ -1219,7 +1249,7 @@ where
 struct Started {
     /// The log delivery of `serve`. It comes first, so that it drops (and stops) before the lock is released.
     log: Option<log_service::LogGuard>,
-    lock: std::fs::File,
+    lock: DataDirLock,
     database: Arc<Database>,
     /// The live generation (ruling 16 of plan 4c): the pool, the routes and the inputs that each request reads.
     live: Arc<live::Live>,
@@ -1263,9 +1293,12 @@ struct Started {
     /// The Rust packages that run: their routers, and their services, which end before the pool, the jobs and the database.
     /// An operation stops one of them (ruling 7 of plan 4c).
     rust: Arc<rust_runtime::RustRunning>,
-    /// The port of each bound listener of a Rust package, by full name (`fbtest.greet`), for the ready line. The sockets are
-    /// held by the packages, which end them with their services.
+    /// The port of each bound listener of a Rust package and of each JS listener, by full name (`fbtest.greet`,
+    /// `notes.hello`), for the ready line. The sockets of a Rust package are held by the package, which ends them with its
+    /// services; the sockets of the JS listeners by `js_listeners`.
     listeners: std::collections::BTreeMap<String, u16>,
+    /// The JS listeners (plan 3c-2): they stop after the sync sockets and before the Rust packages.
+    js_listeners: listener_service::JsListeners,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1582,11 +1615,15 @@ async fn start(
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
-    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config, &counts)?;
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(&inputs.app), package_config, &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
+    // The second check of the binds (plan 3c-2, ruling 7): the JS listeners are known now that the bundle loaded. It runs
+    // before the database opens, so a bad bind of a JS name changes nothing.
+    let js_defined = pool.registrations().listeners.clone();
+    listener_settings::check_js_binds(&inputs.app, &requested_binds, http_port, &settings.tls, &js_defined)?;
     // The change of the base set (rulings 8, 9 and 15 of plan 4c): one `base_set` operation of actor `start`, with its backup,
     // before the backend opens. Its pool is the pool of the start, which runs the data steps.
     if let Some(change) = &base_set_change {
@@ -1695,6 +1732,7 @@ async fn start(
         // `serve` holds the one convert service of the process itself (`convert`).
         convert: _,
         rust: _,
+        js_listeners: _,
         rust_functions,
         rust_channels,
         commit,
@@ -1832,10 +1870,36 @@ async fn start(
     let static_names = rust_runtime::static_tls_names(&inputs.app, &inputs.package_config, &states);
     let active: Vec<String> =
         states.iter().filter(|state| state.state == rust_runtime::Activity::Active).map(|state| state.package.clone()).collect();
-    let tls = tls_service::start_tls(&settings.tls, &static_names, &active, &auth, clock, acme_roots(&settings)?).await?;
+    let tls = tls_service::start_tls(&settings.tls, &static_names, &active, &auth, clock.clone(), acme_roots(&settings)?).await?;
     let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
     let packages_started = async {
-        let listener_binds = listener_settings::bind(&inputs.app, &requested_binds, &states, http_port, &settings.tls)?;
+        // `test-server` binds each JS listener that no value names on 127.0.0.1 with a free port (plan 3c-2, ruling 5;
+        // spec 8.13); `serve` binds only the values. A supervised instance binds no socket (plan 9-1, ruling 20).
+        let binds = if settings.js_listener_defaults && port.is_some() {
+            listener_settings::with_defaults(&requested_binds, &js_defined)
+        } else {
+            requested_binds.clone()
+        };
+        let listener_binds = listener_settings::bind(&inputs.app, &binds, &states, http_port, &settings.tls, &js_defined)?;
+        // The JS listeners (plan 3c-2, ruling 22): the caps of `listeners.*`, class L of the same throttle as the Rust
+        // listeners, and class T of the auth throttle for `ctx.authenticate`.
+        let listener_auth = Arc::new(listener_service::AuthListenerAuth::new(
+            Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
+            auth.throttle().clone(),
+        ));
+        let js_listeners = listener_service::JsListeners::start(
+            listener_binds.js,
+            listener_service::CodeSource::live(&live),
+            listener_auth,
+            conn_throttle.clone(),
+            &settings.server_code.listeners,
+            clock,
+        )
+        .map_err(|error| anyhow::anyhow!("listener_bind: the JS listeners cannot serve their sockets: {error}"))?;
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &settings.test.listeners {
+            probe.fill(auth.throttle().clone(), js_listeners.handle());
+        }
         // The Rust packages reach the pool of the current generation, not the pool of the start (row 55 of the pre-flight).
         let pool_of_live = live.weak_pool_source();
         let running = rust_runtime::start_rust_packages(rust_runtime::RustStart {
@@ -1861,10 +1925,10 @@ async fn start(
             supervised: supervisor.clone(),
         })
         .await?;
-        anyhow::Ok((Arc::new(running), listener_binds.ports))
+        anyhow::Ok((Arc::new(running), listener_binds.ports, js_listeners))
     }
     .await;
-    let (rust_running, listener_ports) = match packages_started {
+    let (rust_running, listener_ports, js_listeners) = match packages_started {
         Ok(started) => started,
         Err(error) => {
             end_tls(tls).await;
@@ -2056,6 +2120,7 @@ async fn start(
         tls,
         rust: rust_running,
         listeners: listener_ports,
+        js_listeners,
     })
 }
 
@@ -2187,6 +2252,38 @@ mod tests {
         super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
         std::fs::remove_file(&marker).unwrap();
         super::lock_data_dir(&data).expect("a finished restore lets the start go");
+    }
+
+    /// A child that holds a copy of the descriptor of the lock does not keep the lock after the drop. A child that
+    /// another thread spawns holds such a copy until its exec; here the copy is its stdin, so it stays until the kill.
+    #[test]
+    fn a_child_with_a_copy_of_the_descriptor_does_not_keep_the_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Kills and waits for the child also when the test panics, so that no `sleep` stays.
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                // The child can be gone already; the kill then fails, and the wait still reaps it.
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = dir.path().join("data");
+        let lock = super::lock_data_dir(&data).unwrap();
+        let copy = lock.file.try_clone().unwrap();
+        let child = {
+            let mut command = std::process::Command::new("/bin/sleep");
+            command.arg("600").stdin(copy).stdout(std::process::Stdio::null());
+            Reaped(command.spawn().unwrap())
+        };
+        drop(lock);
+        let again = super::lock_data_dir(&data).map(drop).map_err(|error| error.to_string());
+        drop(child);
+        assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the lock after the drop");
     }
 
     /// The native parts (SQLite with the preupdate hook, QuickJS, Rolldown) must build and run on each target.

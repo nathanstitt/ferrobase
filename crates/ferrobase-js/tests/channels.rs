@@ -616,6 +616,7 @@ fn a_rule_call_whose_target_is_not_that_rule_fails_closed() {
                 job: None,
                 route: None,
                 seq: None,
+                listener: None,
             };
             place.run(call).await
         })

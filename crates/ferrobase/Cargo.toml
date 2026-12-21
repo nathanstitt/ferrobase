@@ -86,6 +86,11 @@ required-features = ["test-support"]
 name = "rust_handles"
 required-features = ["test-support"]
 
+# It runs `ferrobase serve --test-held-limits`, and `serve_until` with the probe of the JS listeners (`TestSeams::listeners`).
+[[test]]
+name = "js_listeners"
+required-features = ["test-support"]
+
 # It runs `ferrobase-test instance-open` and reads the sizes of an instance (`Instance::sizes_for_tests`).
 [[test]]
 name = "shard_settings"

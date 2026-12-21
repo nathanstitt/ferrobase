@@ -257,6 +257,13 @@ impl RouteChannels {
         RouteChannels { caller: Some(caller), admin: false, parts: Mutex::new(None) }
     }
 
+    /// The channels of a listener call (plan 3c-2): the identity of the connection at the start of the call, or none, and
+    /// no body and no head. `ctx.db` acts for the identity, `ctx.admin.db` has full authority, and the global `db` is
+    /// refused, as in a route.
+    pub(crate) fn for_listener(caller: Option<RouteIdentity>) -> RouteChannels {
+        RouteChannels { caller, admin: true, parts: Mutex::new(None) }
+    }
+
     /// The caller, for the primitives of the call.
     pub(crate) fn scope(&self) -> RouteScope {
         RouteScope { caller: self.caller.clone(), admin: self.admin }
@@ -489,6 +496,7 @@ pub(crate) fn report(error: &CallError, kind: Reported) {
         CallError::Abandoned => ("ran on an abandoned thread", String::new(), ""),
         CallError::UnknownJob(name) => ("is not in the table of its generation", name.clone(), ""),
         CallError::UnknownRegistryEntry { registry, .. } => ("ran a registry target", registry.clone(), ""),
+        CallError::Floating => ("ended with work in flight", String::new(), ""),
     };
     match kind {
         Reported::Route => tracing::error!(error = %detail, stack, "route_failed: the route {what}"),
@@ -572,6 +580,7 @@ impl Pool {
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
             seq: None,
+            listener: None,
         };
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();

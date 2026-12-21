@@ -448,6 +448,79 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * The next frame of a connection: `'line'` (up to LF; a CR before the LF is removed too), `{ bytes }` (exactly this
+     * count of bytes) or `{ until }` (the lines up to a line equal to this text).
+     */
+    export type NextFrame = 'line' | { readonly bytes: number } | { readonly until: string }
+
+    /** What a listener call gives back. Each member is optional. */
+    export interface ListenerResult<S> {
+        /** The new connection state. Absent: the state does not change. At most 64 KiB of JSON. */
+        readonly state?: S
+        /** The form of the next frame. Absent: `'line'`. */
+        readonly next?: NextFrame
+        /** True: the server sends what the call wrote, then closes the connection. */
+        readonly close?: boolean
+    }
+
+    /** The context of a listener call. */
+    export interface ListenerContext<S> {
+        /** The name of the listener, `<package>.<name>`. */
+        readonly listener: string
+        /** An id of the connection, for logs. It is not secret. */
+        readonly connection: string
+        /** The address of the peer, as text. */
+        readonly peer: { readonly address: string }
+        /** The server name that the client gave in TLS, or null. Null on a plain listener. */
+        readonly tls: { readonly serverName: string | null } | null
+        /** The connection state. Null before the first call returns a state. */
+        readonly state: S | null
+        /** The user of the connection, after `authenticate`. Null before. */
+        readonly user: Caller | null
+        /** `db.as(user)`. It throws `unavailable_here` while `user` is null. */
+        readonly db: UserDb & ReadDb
+        /** Full authority. */
+        readonly admin: { readonly db: Db }
+        /**
+         * Checks a bearer (an API token or an access token of part 1c). On success the connection has this user for each
+         * later call, and the promise gives the user. On failure it throws `invalid_token`. `ctx.user` and `ctx.db` of the
+         * call that authenticates do not change: they act for the new user from the next call on.
+         */
+        authenticate(token: string): Promise<Caller>
+        /** Sends bytes to the peer (a text is sent as UTF-8). The promise resolves when the server took the bytes. */
+        write(data: string | Uint8Array): Promise<void>
+    }
+
+    /** The definition of a listener. */
+    export interface ListenerDefinition<S> {
+        /** The port that the listener asks for, such as 993. The operator can give another one. */
+        readonly port: number
+        /** The longest line, in bytes, without its end. Default 8 KiB, at most 64 KiB. */
+        readonly maxLine?: number
+        /** The longest frame of the forms `bytes` and `until`, in bytes. Default 1 MiB, at most 8 MiB. */
+        readonly maxFrame?: number
+        /** The longest time with no complete frame, in ms. Default 5 minutes, at least 1 s, at most 1 hour. */
+        readonly idleMs?: number
+        /** Fixed bytes that the server sends before each close that it starts (busy, a limit, a swap, a stop); at most 512 bytes of UTF-8. */
+        readonly closeReply?: string
+        /** One call when a connection opens, before the first frame. It can write a greeting. */
+        onConnect?(ctx: ListenerContext<S>): ListenerResult<S> | void | Promise<ListenerResult<S> | void>
+        /** One call for each frame. */
+        onFrame(frame: Uint8Array, ctx: ListenerContext<S>): ListenerResult<S> | void | Promise<ListenerResult<S> | void>
+    }
+
+    /**
+     * Listeners: `define` works only while the entry module loads. `name` is `<package>.<name>`: the package part is the
+     * package of this module, and the rest matches `[a-z][a-z0-9-]{0,31}`; a name that two `define` calls give refuses the
+     * bundle, and a package has at most 16 listeners. The manifest must ask for the short name in `capabilities.listen`,
+     * and the operator must grant it, else the bundle is refused (`capability_missing`). A listener accepts nothing until
+     * the operator binds it (`listeners.bind`).
+     */
+    export const listeners: {
+        define<S = unknown>(name: `${string}.${string}`, definition: ListenerDefinition<S>): void
+    }
+
+    /**
      * The registries of the server: a Rust package of the server adds each of its registries as a member, in its own
      * declaration file (interface merging), with the type of the value of a data registry or the function type of a
      * function registry (`RegistryFunction`). With no such package the interface is empty, and no name is valid.

@@ -63,7 +63,7 @@ use crate::backend::{
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
 use crate::{
-    Settings,
+    DataDirLock, Settings,
     build_command::{printable, printable_lines},
     files_http, lock_data_dir, push_http, routes_http,
     rust_runtime::{RoutesSource, RustRoutes, TopLevel},
@@ -128,7 +128,7 @@ pub struct BackendThreads {
 /// A thread of the backend whose future was dropped, with the lock of the data directory.
 struct Cancelled {
     thread: BackendThread,
-    _lock: Arc<std::fs::File>,
+    _lock: Arc<DataDirLock>,
 }
 
 /// The handle of a thread of the backend.
@@ -150,7 +150,7 @@ struct ThreadHooks {
     /// A hold of the session before its first web build: the test is told, and the start waits for the release.
     first_build: Arc<std::sync::Mutex<Option<FirstBuildHold>>>,
     /// The lock of the data directory of the session, weakly: a test counts its holders in this process.
-    lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
+    lock: Arc<std::sync::Mutex<std::sync::Weak<DataDirLock>>>,
     /// The trim tasks that the session started, to see that each one ended.
     trims: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
@@ -309,8 +309,7 @@ impl BackendThreads {
     }
 
     /// The number of holders of the lock of the data directory in this process (the session, and each thread that it
-    /// cancelled). Zero means the process let go of it: the flock itself can stay held a short time by a child that a
-    /// parallel test spawned (a copy of the descriptor lives until its exec), so a test never reads the flock to see this.
+    /// cancelled). Zero means the process let go of it: the drop of the last holder unlocks the flock (`DataDirLock`).
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn lock_holders(&self) -> usize {
@@ -354,7 +353,7 @@ impl BackendThreads {
 struct OnItsThread<T> {
     handle: Option<tokio::task::JoinHandle<T>>,
     threads: BackendThreads,
-    lock: Arc<std::fs::File>,
+    lock: Arc<DataDirLock>,
     kind: fn(tokio::task::JoinHandle<T>) -> BackendThread,
 }
 
@@ -385,27 +384,49 @@ impl<T> Drop for OnItsThread<T> {
 struct Limit {
     #[cfg(feature = "test-support")]
     hook: tokio::sync::watch::Sender<StopLimit>,
+    /// The test hooks [`BackendHooks::take_listener_cut`] and [`BackendHooks::fire_listener_cut`] of the wait of a
+    /// restart for the JS calls.
+    #[cfg(feature = "test-support")]
+    cut: tokio::sync::watch::Sender<StopLimit>,
+}
+
+/// Ends when the test fires `hook`, or after `time` when the hook is `Time` at the first poll (a hook that the test took
+/// has no time limit).
+#[cfg(feature = "test-support")]
+async fn hooked_limit(mut hook: tokio::sync::watch::Receiver<StopLimit>, time: std::time::Duration) {
+    let timed = *hook.borrow() == StopLimit::Time;
+    let fired = async move {
+        // A sender that is gone (the session was dropped, and its stop runs on) fires nothing.
+        if hook.wait_for(|limit| *limit == StopLimit::Fired).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        () = tokio::time::sleep(time), if timed => {}
+        () = fired => {}
+    }
 }
 
 impl Limit {
+    /// The end of the wait of a restart for the JS calls ([`Backend::stop_with_cut`]): its bound from now, or the test
+    /// hooks of the session.
+    #[cfg(feature = "test-support")]
+    fn listener_cut(&self) -> impl FnOnce(std::time::Duration) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static {
+        let hook = self.cut.subscribe();
+        move |bound| Box::pin(hooked_limit(hook, bound))
+    }
+
+    /// The end of the wait of a restart for the JS calls: its bound from now.
+    #[cfg(not(feature = "test-support"))]
+    fn listener_cut(&self) -> impl FnOnce(std::time::Duration) -> tokio::time::Sleep + Send + 'static {
+        tokio::time::sleep
+    }
+
     /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
     /// borrow (see `start_with`).
     #[cfg(feature = "test-support")]
     fn start(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut limit = self.hook.subscribe();
-        async move {
-            let timed = *limit.borrow() == StopLimit::Time;
-            let fired = async move {
-                // A sender that is gone (the session was dropped, and its stop runs on) fires nothing.
-                if limit.wait_for(|limit| *limit == StopLimit::Fired).await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            };
-            tokio::select! {
-                () = tokio::time::sleep(STOP_LIMIT), if timed => {}
-                () = fired => {}
-            }
-        }
+        hooked_limit(self.hook.subscribe(), STOP_LIMIT)
     }
 
     /// The end of [`STOP_LIMIT`] from now.
@@ -461,6 +482,7 @@ pub struct BackendHooks {
     /// The auth service of the backend that runs, weak: a stopped backend is not kept alive.
     auth: Arc<std::sync::Mutex<std::sync::Weak<ferrobase_auth::Auth>>>,
     stop_limit: tokio::sync::watch::Sender<StopLimit>,
+    listener_cut: tokio::sync::watch::Sender<StopLimit>,
     layout: Arc<std::sync::Mutex<Layout>>,
     /// The threads of the backend: the start hooks, and the waits for cancelled threads.
     threads: BackendThreads,
@@ -534,11 +556,11 @@ impl StartHookRun {
     }
 }
 
-/// The limit of a stop under the test hooks.
+/// The limit of a stop, or of the wait of a restart for the JS calls, under the test hooks.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum StopLimit {
-    /// The product's limit: [`STOP_LIMIT`].
+    /// The product's limit: [`STOP_LIMIT`], or the bound of the wait.
     #[default]
     Time,
     /// The test took the limit: a stop waits until the test fires it, with no time limit.
@@ -554,6 +576,7 @@ impl BackendHooks {
             database: Arc::default(),
             auth: Arc::default(),
             stop_limit: limit.hook.clone(),
+            listener_cut: limit.cut.clone(),
             layout: Arc::new(std::sync::Mutex::new(layout)),
             threads,
             checks: tokio::sync::watch::Sender::new(0),
@@ -712,6 +735,24 @@ impl BackendHooks {
     /// Fires the limit of each stop of a backend, now and later: a stop that cannot end fails at once.
     pub fn fire_stop_limit(&self) {
         self.stop_limit.send_replace(StopLimit::Fired);
+    }
+
+    /// Ends the wait of each restart for the JS calls of the old code, now and later, as the end of its bound would: the
+    /// calls that still run are cut, and the restart goes on.
+    pub fn fire_listener_cut(&self) {
+        self.listener_cut.send_replace(StopLimit::Fired);
+    }
+
+    /// Takes the bound of the wait of each restart for the JS calls of the old code from the clock: the wait ends when no
+    /// connection of the old code is open, or at [`BackendHooks::fire_listener_cut`], with no time limit.
+    pub fn take_listener_cut(&self) {
+        self.listener_cut.send_if_modified(|cut| {
+            let take = *cut == StopLimit::Time;
+            if take {
+                *cut = StopLimit::Taken;
+            }
+            take
+        });
     }
 
     /// The layout of the classes after the last batch.
@@ -919,7 +960,7 @@ pub struct DevSession {
     source: Box<dyn ChangeSource>,
     /// The lock of the data directory, held until the session ends; each thread of the backend that a stop cancelled
     /// holds it too, until the end waited for it.
-    lock: Arc<std::fs::File>,
+    lock: Arc<DataDirLock>,
     /// The starts and the stops of a backend that a stop cancelled (review 27, rulings after Task 29).
     threads: BackendThreads,
     /// The engine counts of the session: the pool and the seed pools of each backend start get them (ruling 6 of plan
@@ -964,7 +1005,8 @@ pub struct DevSession {
     /// The layers of the start (the flags, the env, the file): each backend start resolves the settings of the packages
     /// from them again, so a package or a setting key that the session adds gets its value and its checks.
     package_layers: ferrobase_config::Layers,
-    /// The sockets of the listeners of the Rust packages (`listeners.bind`): kept across the restarts of the backend.
+    /// The sockets of the listeners of the Rust packages (`listeners.bind`) and of the JS listeners (a value, or the
+    /// default of plan 3c-2, ruling 5): kept across the restarts of the backend.
     listeners: Arc<Mutex<crate::listener_settings::KeptListeners>>,
     /// The secret keys of the packages that the auth service of the start knows. Auth keeps no later key, so a change of
     /// this set needs a restart of dev.
@@ -1128,12 +1170,34 @@ async fn start_rust(
     backend: &mut Backend,
     layers: &ferrobase_config::Layers,
     listeners: &Mutex<crate::listener_settings::KeptListeners>,
+    limits: &crate::listener_settings::ListenerSettings,
 ) -> anyhow::Result<()> {
     let mut registry = crate::serve_settings::dev_registry()?;
     crate::package_settings::resolve_package_settings(&inputs.app, layers, &mut registry)?;
     let states = crate::rust_runtime::package_states(&inputs.app, layers, &registry, &backend.auth)?;
-    // The lock is not held across an `await`: the sockets are clones, taken here.
-    let sockets = listeners.lock().unwrap_or_else(PoisonError::into_inner).sockets(&inputs.app, &states)?;
+    // The JS listeners of the bundle of this backend (plan 3c-2, ruling 5): each one that no value names has a default
+    // socket. The lock is not held across an `await`: the sockets are clones, taken here.
+    let defined = backend.pool.registrations().listeners.clone();
+    let (sockets, js_sockets) = listeners.lock().unwrap_or_else(PoisonError::into_inner).sockets(&inputs.app, &states, &defined)?;
+    let throttle = Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone()));
+    // A change of the code starts a new backend, so the service has the one pool of this backend; the stop of the backend
+    // stops it first, which closes each connection of the old code with its close reply (spec 8.9, 8.13). The time limits
+    // run on the system clock (ruling 17). Before the Rust packages, as in `serve`: a package that fails to start stops
+    // the backend, and so the listeners.
+    let listener_auth = Arc::new(crate::listener_service::AuthListenerAuth::new(
+        Arc::new(ferrobase_auth::AuthAuthenticator::new(backend.auth.clone())),
+        backend.auth.throttle().clone(),
+    ));
+    let js_listeners = crate::listener_service::JsListeners::start(
+        js_sockets,
+        crate::listener_service::CodeSource::pool(&backend.pool),
+        listener_auth,
+        throttle.clone(),
+        limits,
+        Arc::new(ferrobase_data::SystemClock),
+    )
+    .map_err(|error| anyhow::anyhow!("listener_bind: the JS listeners cannot serve their sockets: {error}"))?;
+    backend.js_listeners = Some(js_listeners);
     let pool = Arc::downgrade(&backend.pool);
     let code_pool = pool.clone();
     let running = crate::rust_runtime::start_rust_packages(crate::rust_runtime::RustStart {
@@ -1153,7 +1217,7 @@ async fn start_rust(
         // `dev` has no TLS service (ruling 22): `KeptListeners` binds each listener with a TLS mode in the `/plain` form.
         tls: None,
         push: Some(backend.push.clone() as Arc<dyn ferrobase_js::push::AppPush>),
-        throttle: Arc::new(crate::listen_throttle::AuthConnThrottle::new(backend.auth.throttle().clone())),
+        throttle,
         functions: backend.rust_functions.clone(),
         channels: backend.rust_channels.clone(),
         publisher: backend.channels.clone(),
@@ -1239,7 +1303,7 @@ fn spawn_start(
     settings: &Settings,
     convert: &Arc<ferrobase_convert::service::Convert>,
     threads: &BackendThreads,
-    lock: &Arc<std::fs::File>,
+    lock: &Arc<DataDirLock>,
     counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]
@@ -1409,7 +1473,11 @@ impl DevSession {
             BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
-        let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port)));
+        // The limits of the JS listeners, from the layers as for `serve` (plan 3c-2, ruling 4): the pool takes
+        // `listeners.calls` at each start of the backend.
+        settings.server_code.listeners =
+            crate::listener_settings::ListenerSettings::resolve(&package_layers, &registry, settings.server_code.places())?;
+        let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port, settings.js_listener_defaults)));
         kept_listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&loaded.app)?;
         let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
         for warning in &package_settings.warnings {
@@ -1468,7 +1536,7 @@ impl DevSession {
             eprintln!("{line}");
         }
         // The packages start first: the op `package.list` of the control socket answers their states.
-        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers, &kept_listeners).await {
+        if let Err(error) = start_rust(&inputs, &mut backend, &package_layers, &kept_listeners, &settings.server_code.listeners).await {
             let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
             return Err(error);
         }
@@ -1689,7 +1757,7 @@ impl DevSession {
         KeptCounts { site: self.shared.site.clone(), pages: self.kept_pages.clone(), engine: self.kept_engine.clone() }
     }
 
-    /// The kept sockets of the listeners of the Rust packages (their ports). A test hook.
+    /// The kept sockets of the listeners of the Rust packages and of the JS listeners (their ports). A test hook.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn listener_hook(&self) -> Arc<Mutex<crate::listener_settings::KeptListeners>> {
@@ -2777,7 +2845,8 @@ impl DevSession {
     /// The Rust packages start first: when one that is active does not start, the backend stops in order, the slot stays
     /// `None`, and the text of the failure is the error.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, mut backend: Backend) -> Result<(), String> {
-        if let Err(error) = start_rust(&inputs, &mut backend, &self.package_layers, &self.listeners).await {
+        let limits = self.settings.server_code.listeners.clone();
+        if let Err(error) = start_rust(&inputs, &mut backend, &self.package_layers, &self.listeners, &limits).await {
             let message = format!("{error:#}");
             if let Err(stop) = backend.stop_until(Stop::Restart, self.limit()).await {
                 let message = format!("{message}; the backend did not stop: {stop}");
@@ -2826,7 +2895,7 @@ impl DevSession {
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
     /// [`BackendHooks::fire_stop_limit`]).
     fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
-        backend.stop_until(stop, self.limit())
+        backend.stop_with_cut(stop, self.limit(), self.stop_limit.listener_cut())
     }
 
     /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no

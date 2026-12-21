@@ -84,7 +84,7 @@ fn schema() -> Schema {
 fn check(bundle: &Bundle, catalogue: &Catalogue) -> Result<Registrations, LoadError> {
     let (_runtime, raw) =
         RuntimeThread::start(bundle, &RuntimeSettings::default()).unwrap_or_else(|error| panic!("the load failed: {error}"));
-    Registrations::check_with(raw, &schema(), None, catalogue, &bundle.access)
+    Registrations::check_with(raw, &schema(), None, catalogue, &bundle.access, &bundle.grants)
 }
 
 /// The code and the message of a registration error of the table.

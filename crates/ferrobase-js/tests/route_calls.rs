@@ -18,10 +18,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id};
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, HookTimer, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id,
+};
 use ferrobase_js::{
-    BodyEnd, CallerCheck, CallerGone, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
-    RouteResponse, RouteResponseBody, RouteScopes,
+    BodyEnd, CallerCheck, CallerGone, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup,
+    RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -105,8 +107,12 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_timed(code, settings, TestTimer::held())
+}
+
+/// As `server_with`, with the clock `timer` for the limits of the pool and of the database.
+fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
     let events = collect_events();
-    let timer = TestTimer::held();
     let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
@@ -1045,4 +1051,485 @@ fn a_fault_of_the_recheck_of_a_route_is_503_server_busy() {
 
     json_of(&server, server.route("POST", "/w", Some(rechecked(Ok(())))), 200);
     assert_eq!(server.count_notes_of(&alice_id()), 1, "a caller that is there writes");
+}
+
+/// The text encodes of a body (owner decision of 2026-12-21): `new Response(text)`, `Response.json(text)`,
+/// `new Response(new Blob([text]))`, `new Response(new TextEncoder().encode(text))`, the body of
+/// `new Request(.., { body: text })`, and the body of `new Response(new URLSearchParams({ t: text }))`.
+const ENCODES: [&str; 6] = ["text", "json", "blob", "encoder", "request", "form"];
+
+/// The routes of RE1 and RE2: `make(how, text)` gives the response of one encode of `text`.
+const ENCODE_ROUTES: &str = "const make = (how, text) => {
+    if (how === 'text') return new Response(text)
+    if (how === 'json') return Response.json(text)
+    if (how === 'blob') return new Response(new Blob([text]))
+    if (how === 'request') return new Request('https://example.com/', { method: 'POST', body: text }).arrayBuffer().then((bytes) => new Response(bytes))
+    if (how === 'form') return new Response(new URLSearchParams({ t: text }))
+    return new Response(new TextEncoder().encode(text))
+}
+routes.get('/sized/:how/:count', async (request, ctx) => make(ctx.params.how, '\\u00e9'.repeat(Number(ctx.params.count))))
+";
+
+/// The code units of RE1: U+0000 and the control character U+001F; one to four bytes for each character; a lone high, a
+/// lone low, two highs before a low, a low before a high, and a lone high at the end.
+const UNITS: [u16; 15] = [0x0, 0x1f, 0x41, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x78, 0xdc00, 0xd800, 0xd83d, 0xde00, 0xdc00, 0xd800];
+
+/// The WHATWG UTF-8 of the code units `units` (`TextEncoder.encode`): a lone surrogate is U+FFFD, a pair one character.
+fn whatwg_utf8(units: &[u16]) -> Vec<u8> {
+    char::decode_utf16(units.iter().copied()).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>().into_bytes()
+}
+
+/// The UTF-8 of `JSON.stringify` of the text of `units`: a lone surrogate and a control character with no short escape
+/// are the escape `\uxxxx`, in lower case.
+fn json_utf8(units: &[u16]) -> Vec<u8> {
+    let mut text = String::from("\"");
+    for unit in char::decode_utf16(units.iter().copied()) {
+        match unit {
+            Ok('"') => text.push_str("\\\""),
+            Ok('\\') => text.push_str("\\\\"),
+            Ok('\u{8}') => text.push_str("\\b"),
+            Ok('\t') => text.push_str("\\t"),
+            Ok('\n') => text.push_str("\\n"),
+            Ok('\u{c}') => text.push_str("\\f"),
+            Ok('\r') => text.push_str("\\r"),
+            Ok(control) if control < ' ' => text.push_str(&format!("\\u{:04x}", u32::from(control))),
+            Ok(character) => text.push(character),
+            Err(lone) => text.push_str(&format!("\\u{:04x}", lone.unpaired_surrogate())),
+        }
+    }
+    text.push('"');
+    text.into_bytes()
+}
+
+/// The body of `URLSearchParams({ t: text })` for the code units `units`: `t=` and the WHATWG
+/// `application/x-www-form-urlencoded` bytes of the UTF-8 of the text.
+fn form_utf8(units: &[u16]) -> Vec<u8> {
+    let mut body = b"t=".to_vec();
+    for byte in whatwg_utf8(units) {
+        match byte {
+            b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => body.push(byte),
+            b' ' => body.push(b'+'),
+            _ => body.extend_from_slice(format!("%{byte:02X}").as_bytes()),
+        }
+    }
+    body
+}
+
+/// The expected body of the encode `how` of the code units `units`.
+fn expected_of(how: &str, units: &[u16]) -> Vec<u8> {
+    match how {
+        "json" => json_utf8(units),
+        "form" => form_utf8(units),
+        _ => whatwg_utf8(units),
+    }
+}
+
+/// The settings of a route call with a call memory of `call` bytes.
+fn memory_settings(call: usize) -> PoolSettings {
+    PoolSettings { shared_call_memory_bytes: call, shared_thread_memory_bytes: 8 * call, ..settings() }
+}
+
+/// The settings of RE2 and of the large twin of RE4: a large text and its bytes need more than the default call memory.
+fn big_settings() -> PoolSettings {
+    memory_settings(128 * 1024 * 1024)
+}
+
+/// The body of a 200 answer to `GET path`.
+fn body_of(server: &Server, path: &str) -> Vec<u8> {
+    let (status, _, bytes) = head(server, server.route("GET", path, Some(alice())));
+    assert_eq!(status, 200, "{path}");
+    bytes
+}
+
+/// RE1: each text encode of a body gives the bytes of WHATWG `TextEncoder.encode`; `Response.json` gives those of
+/// `JSON.stringify`, which escapes each lone surrogate and control character; `URLSearchParams` gives the form bytes
+/// of that UTF-8.
+#[test]
+fn each_text_encode_of_a_body_gives_the_whatwg_bytes() {
+    let units: Vec<String> = UNITS.iter().map(u16::to_string).collect();
+    let server = server(&format!(
+        "{ENCODE_ROUTES}routes.get('/exact/:how', async (request, ctx) => make(ctx.params.how, String.fromCharCode({})))",
+        units.join(", ")
+    ));
+    for how in ENCODES {
+        assert_eq!(body_of(&server, &format!("/exact/{how}")), expected_of(how, &UNITS), "{how}");
+    }
+}
+
+/// RE2: no text encode runs a JS loop over the text. The polls of the interrupt handler (one for each 10,000 steps of
+/// JS) of a route that encodes 1 MiB of text are those of a route that encodes one character, plus a margin of 4 for
+/// the other JS that grows with the size (none is expected). A JS encoder adds hundreds of polls for 1 MiB. The bytes
+/// are exact.
+#[test]
+fn no_text_encode_runs_a_js_loop_over_the_text() {
+    let counts = EngineCounts::new();
+    let server = server_with(ENCODE_ROUTES, PoolSettings { counts: counts.clone(), ..big_settings() });
+    let half_mib = 512 * 1024;
+    let mut over = Vec::new();
+    for how in ENCODES {
+        let polls_of = |count: usize| -> (u64, Vec<u8>) {
+            let before = counts.interrupt_polls();
+            let bytes = body_of(&server, &format!("/sized/{how}/{count}"));
+            (counts.interrupt_polls() - before, bytes)
+        };
+        let (base, _) = polls_of(1);
+        let (polls, bytes) = polls_of(half_mib);
+        if polls > base + 4 {
+            over.push(format!("{how}: {polls} polls; one character: {base}"));
+        }
+        assert!(bytes == expected_of(how, &vec![0xe9; half_mib]), "{how}: the bytes differ");
+    }
+    assert!(over.is_empty(), "{over:?}");
+}
+
+/// RE4: the encode of `new Response(text)` is synchronous. A wide text of 8 MiB (4 Mi times `€`) fits in a call memory
+/// of 16 MiB, but its 12 MiB WTF-8 copy does not. The route catches the error of the encode and answers `caught`, but
+/// the call still ends out of memory (a 500 and `route_failed` that names it). The engine makes each `InternalError`
+/// (its out-of-memory error too) an error that no `catch` gets, and `native.utf8Encode` keeps that error (it does not
+/// throw a new one). The async route function does not reject its promise on such an error: the error leaves through
+/// the pending job, and the call ends through its job error. The row of `kv` proves that the text was made before the
+/// encode, so the memory ran out in the encode, not in `repeat`. The twin with 128 MiB answers the exact bytes.
+#[test]
+fn a_caught_out_of_memory_of_a_sync_encode_still_ends_the_call() {
+    let count = 4 * 1024 * 1024;
+    let code = format!(
+        "routes.get('/wide', async () => {{
+    const text = '\\u20ac'.repeat({count})
+    await kv.set('made', text.length)
+    try {{ return new Response(text) }} catch {{ return new Response('caught') }}
+}})"
+    );
+    let small = server_with(&code, memory_settings(16 * 1024 * 1024));
+    let (status, code_text, ..) = error_of(small.route("GET", "/wide", Some(alice())));
+    assert_eq!((status, code_text.as_str()), (500, "server_error"));
+    assert_eq!(small.count("_kv"), 1, "the text was made before the encode");
+    let failed = small.events.named("route_failed");
+    assert_eq!(failed.len(), 1, "{:?}", small.events.all());
+    assert!(format!("{:?}", failed[0]).contains("ran out of memory"), "{:?}", failed[0]);
+    let big = server_with(&code, big_settings());
+    assert!(body_of(&big, "/wide") == "\u{20ac}".repeat(count).into_bytes(), "the bytes differ");
+}
+
+/// The JS text of the code units `units`.
+fn js_text(units: &[u16]) -> String {
+    let units: Vec<String> = units.iter().map(u16::to_string).collect();
+    format!("String.fromCharCode({})", units.join(", "))
+}
+
+/// The texts of RB1, as code units: ASCII, characters of 2, 3 and 4 bytes, a lone high, a lone low, and two highs
+/// before a low.
+const BYTE_CASES: [&[u16]; 7] = [&[0x41], &[0xe9], &[0x20ac], &[0xd83d, 0xde00], &[0xd800], &[0xdc00], &[0xd800, 0xd83d, 0xde00]];
+
+/// The size checks of RB1 to RB3. `keyFits(key)` is `over` when `jobs.enqueue` refuses the key for its bytes (more than
+/// 255), `in` when it takes the key, and `other: <error>` for another error. `valueFits(value)` is the same for the
+/// value of `kv.set` (JSON of more than 64 KiB). `/sized-*` uses `count` times `é`, and `/wide-*` uses `count` times `€`.
+const SIZE_ROUTES: &str = "const keyFits = async (key) => {
+    try { await jobs.enqueue('noop', null, { key }); return 'in' } catch (error) {
+        return error instanceof TypeError && error.message.includes('bytes') ? 'over' : `other: ${error}`
+    }
+}
+routes.get('/wide-key/:count', async (request, ctx) => new Response(await keyFits('\\u20ac'.repeat(Number(ctx.params.count)))))
+routes.get('/wide-value/:count', async (request, ctx) => new Response(await valueFits('\\u20ac'.repeat(Number(ctx.params.count)))))
+const valueFits = async (value) => {
+    try { await kv.set('v', value); return 'in' } catch (error) {
+        return error.code === 'invalid_row' && error.field === 'value' ? 'over' : `other: ${error}`
+    }
+}
+routes.get('/sized-key/:count', async (request, ctx) => new Response(await keyFits('\\u00e9'.repeat(Number(ctx.params.count)))))
+routes.get('/sized-value/:count', async (request, ctx) => new Response(await valueFits('\\u00e9'.repeat(Number(ctx.params.count)))))
+";
+
+/// RB1: `utf8Over` (the size checks of `kv.set`, tokens and job keys) counts the bytes of WHATWG `TextEncoder.encode`
+/// of each text. Rust computes the length `n` of each text. A job key of the text and `255 - n` more bytes fits, and
+/// one more byte does not: with the pad before the text (a lone surrogate at the end) and after it. For each
+/// well-formed text, the JSON value of `kv.set` fits at 64 KiB and not one byte over (`JSON.stringify` escapes a lone
+/// surrogate, so a lone surrogate never reaches the value check). A job key with a lone surrogate that passes the size
+/// check is refused after it, by the check of the request (`AFTER_THE_SIZE_CHECK`).
+#[test]
+fn utf8_bytes_counts_the_whatwg_bytes_of_each_text() {
+    let mut checks = Vec::new();
+    let mut expected = Vec::new();
+    for units in BYTE_CASES {
+        let bytes = whatwg_utf8(units).len();
+        let text = js_text(units);
+        let well_formed = char::decode_utf16(units.iter().copied()).all(|unit| unit.is_ok());
+        let fits = if well_formed { "in" } else { AFTER_THE_SIZE_CHECK };
+        for (pad, answer) in [(255 - bytes, fits), (256 - bytes, "over")] {
+            checks.push(format!("await keyFits('k'.repeat({pad}) + {text})"));
+            checks.push(format!("await keyFits({text} + 'k'.repeat({pad}))"));
+            expected.extend([answer, answer]);
+        }
+        if well_formed {
+            for (pad, answer) in [(64 * 1024 - 2 - bytes, "in"), (64 * 1024 - 1 - bytes, "over")] {
+                checks.push(format!("await valueFits({text} + 'x'.repeat({pad}))"));
+                expected.push(answer);
+            }
+        }
+    }
+    let server = server(&format!("{SIZE_ROUTES}routes.get('/bytes', async () => Response.json([{}]))", checks.join(", ")));
+    let answer = json_of(&server, server.route("GET", "/bytes", Some(alice())), 200);
+    let Json::Array(answer) = answer else { panic!("not a list: {answer}") };
+    let answer: Vec<&str> = answer
+        .iter()
+        .map(|item| match item.as_str() {
+            Some(text) if text.starts_with(REQUEST_REFUSED) => AFTER_THE_SIZE_CHECK,
+            Some(text) => text,
+            None => panic!("not a text: {item}"),
+        })
+        .collect();
+    assert_eq!(answer, expected);
+}
+
+/// The start of the error of a job key with a lone surrogate after the size check: its request is not valid JSON.
+const REQUEST_REFUSED: &str = "other: FerrobaseError: db: the request of the primitive is not valid";
+
+/// The answer of RB1 for such a key.
+const AFTER_THE_SIZE_CHECK: &str = "refused after the size check";
+
+/// The polls of the interrupt handler for `GET path` (see RE2), and the body.
+fn polls_of(server: &Server, counts: &EngineCounts, path: &str) -> (u64, Vec<u8>) {
+    let before = counts.interrupt_polls();
+    let bytes = body_of(server, path);
+    (counts.interrupt_polls() - before, bytes)
+}
+
+/// RB2: the size checks of `kv.set` and of a job key run no JS loop over the text: the polls of a route whose value or
+/// key is 1 MiB of text (512 Ki times `é`) are those of a route with one character, plus a margin of 4 (see RE2). The
+/// one character fits, and the 1 MiB is refused for its size.
+#[test]
+fn a_size_check_runs_no_js_loop_over_the_text() {
+    let counts = EngineCounts::new();
+    let server = server_with(SIZE_ROUTES, PoolSettings { counts: counts.clone(), ..big_settings() });
+    let mut over = Vec::new();
+    for what in ["key", "value"] {
+        let (base, small) = polls_of(&server, &counts, &format!("/sized-{what}/1"));
+        let (polls, big) = polls_of(&server, &counts, &format!("/sized-{what}/{}", 512 * 1024));
+        assert_eq!((small.as_slice(), big.as_slice()), (b"in".as_slice(), b"over".as_slice()), "{what}");
+        if polls > base + 4 {
+            over.push(format!("{what}: {polls} polls; one character: {base}"));
+        }
+    }
+    assert!(over.is_empty(), "{over:?}");
+}
+
+/// RB3 (review of `72b654fa`): a text far over its limit gets the size refusal also in a call memory that has no room
+/// for its UTF-8 copy, because the check sees first that the text has more code units than the limit has bytes.
+/// - The key is 4 Mi times `€` (an 8 MiB wide string, 12 MiB of UTF-8), in a call memory of 16 MiB (as RE4).
+/// - The value is 8 Mi times `€` (16 MiB, and its JSON 16 MiB more), in a call memory of 54 MiB. Measured with a probe
+///   (removed): the refusal passes from 50 MiB; a check that counts the bytes first passes only from 58 MiB.
+///
+/// A check that counts the bytes first ends each far call out of memory (a 500). The twins are texts at the limit (85
+/// times `€` is 255 bytes; the JSON of 21,844 times `€` is 65,534 bytes), which fit.
+#[test]
+fn a_text_far_over_its_limit_is_refused_with_no_copy() {
+    let mib = 1024 * 1024;
+    let key = server_with(SIZE_ROUTES, memory_settings(16 * mib));
+    let value = server_with(SIZE_ROUTES, memory_settings(54 * mib));
+    for (server, path, answer) in [
+        (&key, format!("/wide-key/{}", 4 * mib), "over"),
+        (&value, format!("/wide-value/{}", 8 * mib), "over"),
+        (&key, "/wide-key/85".to_string(), "in"),
+        (&value, "/wide-value/21844".to_string(), "in"),
+    ] {
+        let (status, _, bytes) = match server.route("GET", &path, Some(alice())) {
+            RouteResponse::Error { status, code, message, .. } => panic!("{path}: an error answer: {status} {code}: {message}"),
+            head_answer => head(server, head_answer),
+        };
+        assert_eq!((status, String::from_utf8_lossy(&bytes).as_ref()), (200, answer), "{path}");
+    }
+}
+
+/// The UTF-8 decoder of the Encoding Standard, step by step: the code points of `bytes`, with `None` for each error.
+/// It is the reference of RD1, apart from the decoder of the server.
+fn whatwg_decode(bytes: &[u8]) -> Vec<Option<char>> {
+    let mut out = Vec::new();
+    let (mut point, mut needed, mut seen, mut lower, mut upper) = (0u32, 0, 0, 0x80u8, 0xbfu8);
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        if needed == 0 {
+            match byte {
+                0x00..=0x7f => out.push(Some(char::from(byte))),
+                0xc2..=0xdf => (needed, point) = (1, u32::from(byte & 0x1f)),
+                0xe0..=0xef => {
+                    lower = if byte == 0xe0 { 0xa0 } else { 0x80 };
+                    upper = if byte == 0xed { 0x9f } else { 0xbf };
+                    (needed, point) = (2, u32::from(byte & 0x0f));
+                }
+                0xf0..=0xf4 => {
+                    lower = if byte == 0xf0 { 0x90 } else { 0x80 };
+                    upper = if byte == 0xf4 { 0x8f } else { 0xbf };
+                    (needed, point) = (3, u32::from(byte & 0x07));
+                }
+                _ => out.push(None),
+            }
+            at += 1;
+        } else if !(lower..=upper).contains(&byte) {
+            // The byte is not part of the sequence: an error, and the byte is read again.
+            (point, needed, seen, lower, upper) = (0, 0, 0, 0x80, 0xbf);
+            out.push(None);
+        } else {
+            (lower, upper) = (0x80, 0xbf);
+            point = (point << 6) | u32::from(byte & 0x3f);
+            seen += 1;
+            at += 1;
+            if seen == needed {
+                out.push(char::from_u32(point));
+                (point, needed, seen) = (0, 0, 0);
+            }
+        }
+    }
+    if needed != 0 {
+        out.push(None);
+    }
+    out
+}
+
+/// The code units of the text of `points` (U+FFFD for each error); with `strip`, a U+FEFF at the start is removed.
+fn decoded_units(points: &[Option<char>], strip: bool) -> Vec<u16> {
+    let skip = usize::from(strip && points.first() == Some(&Some('\u{feff}')));
+    let text: String = points.iter().skip(skip).map(|point| point.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+    text.encode_utf16().collect()
+}
+
+/// The bytes of RD1: valid text of each width and at the ends of each width; a lone continuation byte; truncated
+/// sequences (at the end and before ASCII); overlong forms; the surrogates `ED A0 80` and `ED BF BF`; bytes over `F4`;
+/// sequences over U+10FFFF; the mixed example of the Unicode Standard (table 3-8); BOMs; and U+0000 (inside a text,
+/// and before a bad byte).
+const DECODE_CASES: [&[u8]; 43] = [
+    &[0x41],
+    &[0xc3, 0xa9],
+    &[0xe2, 0x82, 0xac],
+    &[0xf0, 0x9f, 0x98, 0x80],
+    &[0x7f, 0xc2, 0x80, 0xdf, 0xbf, 0xe0, 0xa0, 0x80, 0xed, 0x9f, 0xbf, 0xee, 0x80, 0x80, 0xef, 0xbf, 0xbf],
+    &[0xf0, 0x90, 0x80, 0x80, 0xf4, 0x8f, 0xbf, 0xbf],
+    &[0x80],
+    &[0xbf, 0x41],
+    &[0xc2],
+    &[0xe2, 0x82],
+    &[0xe2, 0x82, 0x41],
+    &[0xf0, 0x9f, 0x98],
+    &[0xf0, 0x9f, 0x98, 0x41],
+    &[0xf0, 0x9f, 0x41, 0x98],
+    &[0xc0, 0xaf],
+    &[0xc1, 0xbf],
+    &[0xe0, 0x80, 0xaf],
+    &[0xe0, 0x9f, 0xbf],
+    &[0xf0, 0x80, 0x80, 0xaf],
+    &[0xf0, 0x8f, 0xbf, 0xbf],
+    &[0xed, 0xa0, 0x80],
+    &[0xed, 0xbf, 0xbf],
+    &[0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80],
+    &[0xf5, 0x80, 0x80, 0x80],
+    &[0xf8, 0x88, 0x80, 0x80, 0x80],
+    &[0xfe],
+    &[0xff, 0x41],
+    &[0xf4, 0x90, 0x80, 0x80],
+    &[0xf7, 0xbf, 0xbf, 0xbf],
+    &[0x61, 0xf1, 0x80, 0x80, 0xe1, 0x80, 0xc2, 0x62, 0x80, 0x63, 0x80, 0xbf, 0x64],
+    &[0xc2, 0xc3, 0xa9],
+    &[0xe2, 0xe2, 0x82, 0xac],
+    &[],
+    &[0xef, 0xbb, 0xbf],
+    &[0xef, 0xbb, 0xbf, 0x61],
+    &[0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf],
+    &[0xef, 0xbb, 0xbf, 0xff],
+    &[0x61, 0xef, 0xbb, 0xbf],
+    &[0xef, 0xbb],
+    &[0xef, 0xbb, 0x61],
+    &[0xff, 0xef, 0xbb, 0xbf],
+    &[0x61, 0x00, 0x62],
+    &[0x00, 0xff],
+];
+
+/// The message of the `TypeError` of a fatal decode of bytes that are not valid UTF-8.
+const NOT_UTF8: &str = "TypeError: TextDecoder.decode: the input is not valid UTF-8";
+
+/// RD1: `TextDecoder.decode`, `Blob.text()` and `body.text()` give the UTF-8 decode of the Encoding Standard for each
+/// case of `DECODE_CASES`: the decoder of the standard, step by step in Rust (`whatwg_decode`), gives the expected code
+/// units. For each case: the default decoder (one BOM at the start is removed), `ignoreBOM: true` (it stays), `fatal:
+/// true` (a `TypeError` for an error), `Blob.text()` and `Response.text()`. `String::from_utf8_lossy` gives the same
+/// text as the reference for each case. It also checks the windows of a view, `stream` (not supported: a `TypeError`;
+/// `stream: false` decodes), and `body.json()` after a BOM.
+#[test]
+fn each_decode_gives_the_whatwg_text() {
+    let cases: Vec<String> = DECODE_CASES.iter().map(|bytes| format!("{bytes:?}")).collect();
+    let server = server(&format!(
+        "const units = (text) => {{ const out = []; for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i)); return out }}
+const attempt = (run) => {{ try {{ return units(run()) }} catch (error) {{ return `${{error.name}}: ${{error.message}}` }} }}
+routes.get('/decode', async () => {{
+    const out = []
+    for (const bytes of [{}]) {{
+        const view = new Uint8Array(bytes)
+        out.push(attempt(() => new TextDecoder().decode(view)))
+        out.push(attempt(() => new TextDecoder('utf-8', {{ ignoreBOM: true }}).decode(view)))
+        out.push(attempt(() => new TextDecoder('utf-8', {{ fatal: true }}).decode(view)))
+        out.push(units(await new Blob([view]).text()))
+        out.push(units(await new Response(view).text()))
+    }}
+    return Response.json(out)
+}})
+routes.get('/options', async () => {{
+    const view = new Uint8Array([0x78, 0xc3, 0xa9, 0xff, 0x78])
+    return Response.json([
+        new TextDecoder().decode(view.subarray(1, 3)),
+        new TextDecoder().decode(new DataView(view.buffer, 2, 3)),
+        new TextDecoder().decode(view.buffer),
+        attempt(() => new TextDecoder().decode(view, {{ stream: true }})),
+        new TextDecoder().decode(view, {{ stream: false }}),
+        await new Response(new Uint8Array([0xef, 0xbb, 0xbf, 0x22, 0xc3, 0xa9, 0x22])).json(),
+    ])
+}})",
+        cases.join(", ")
+    ));
+    let answer = json_of(&server, server.route("GET", "/decode", Some(alice())), 200);
+    let Json::Array(answer) = answer else { panic!("not a list: {answer}") };
+    let mut answers = answer.chunks(5);
+    for bytes in DECODE_CASES {
+        let points = whatwg_decode(bytes);
+        let all = decoded_units(&points, false);
+        assert_eq!(String::from_utf8_lossy(bytes).encode_utf16().collect::<Vec<_>>(), all, "from_utf8_lossy differs for {bytes:x?}");
+        let text = json!(decoded_units(&points, true));
+        let fatal = if points.contains(&None) { json!(NOT_UTF8) } else { text.clone() };
+        let expected = [text.clone(), json!(all), fatal, text.clone(), text];
+        assert_eq!(answers.next(), Some(expected.as_slice()), "default, ignoreBOM, fatal, Blob.text, Response.text of {bytes:x?}");
+    }
+    assert_eq!(answers.next(), None, "one answer for each case");
+    let stream = "TypeError: TextDecoder.decode: the stream option is not supported";
+    assert_eq!(
+        json_of(&server, server.route("GET", "/options", Some(alice())), 200),
+        json!(["\u{e9}", "\u{fffd}\u{fffd}x", "x\u{e9}\u{fffd}x", stream, "x\u{e9}\u{fffd}x", "\u{e9}"])
+    );
+}
+
+/// The routes of RD2: `GET /decode-sized/<how>/<count>` decodes the UTF-8 of `count` times `é` and answers the text.
+/// `json` decodes the JSON string of it.
+const DECODE_ROUTES: &str = "routes.get('/decode-sized/:how/:count', async (request, ctx) => {
+    const how = ctx.params.how
+    const text = '\\u00e9'.repeat(Number(ctx.params.count))
+    const bytes = new TextEncoder().encode(how === 'json' ? `\"${text}\"` : text)
+    if (how === 'decoder') return new Response(new TextDecoder().decode(bytes))
+    if (how === 'blob') return new Response(await new Blob([bytes]).text())
+    if (how === 'text') return new Response(await new Response(bytes).text())
+    return new Response(await new Response(bytes).json())
+})
+";
+
+/// RD2: no decode runs a JS loop over the bytes: `TextDecoder.decode`, `Blob.text()`, `body.text()` and `body.json()`.
+/// The polls of a route that decodes 1 MiB (512 Ki times `é`) are those of a route that decodes one character, plus a
+/// margin of 4 (see RE2). The text is exact.
+#[test]
+fn no_decode_runs_a_js_loop_over_the_bytes() {
+    let counts = EngineCounts::new();
+    let server = server_with(DECODE_ROUTES, PoolSettings { counts: counts.clone(), ..big_settings() });
+    let half_mib = 512 * 1024;
+    let mut over = Vec::new();
+    for how in ["decoder", "blob", "text", "json"] {
+        let (base, _) = polls_of(&server, &counts, &format!("/decode-sized/{how}/1"));
+        let (polls, bytes) = polls_of(&server, &counts, &format!("/decode-sized/{how}/{half_mib}"));
+        if polls > base + 4 {
+            over.push(format!("{how}: {polls} polls; one character: {base}"));
+        }
+        assert!(bytes == "\u{e9}".repeat(half_mib).into_bytes(), "{how}: the text differs");
+    }
+    assert!(over.is_empty(), "{over:?}");
 }

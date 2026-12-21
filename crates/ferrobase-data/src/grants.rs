@@ -228,6 +228,14 @@ fn is_below(host: &str, suffix: &str) -> bool {
     host.len() > suffix.len() + 1 && host.ends_with(suffix) && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.')
 }
 
+/// `^[a-z][a-z0-9-]{0,31}$`: the one rule for a listener name: in a manifest, in the decl of a Rust package, and in the
+/// short part of the name of `listeners.define` (part 3c-2). It is here so that each crate that checks a name uses it.
+#[must_use]
+pub fn is_listener_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= 32 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
 /// The grants of a set of packages; a package with no entry has no grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageGrants {

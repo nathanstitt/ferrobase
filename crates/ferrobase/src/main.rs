@@ -90,6 +90,11 @@ enum Command {
         /// relative path starts at the current directory, not at --app.
         #[arg(long, value_name = "DIR")]
         cache: Option<PathBuf>,
+        /// The limit of the check load of the server code in one runtime, in ms, as the flag of `serve`. Without it,
+        /// the default of the setting serverCode.runtimeLoadLimitMs applies. A test setup on a loaded machine can
+        /// give a larger value.
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
+        runtime_load_limit_ms: Option<u64>,
     },
     /// Build the React Native bundle of the app for iOS or Android into a directory.
     ///
@@ -280,6 +285,9 @@ enum Command {
         /// commands as large.
         #[command(flatten)]
         server_code: Box<ferrobase::ServerCodeFlags>,
+        /// The binds and the limits of the listeners (`listeners.*`). Boxed, as the flags of server code.
+        #[command(flatten)]
+        listeners: Box<ferrobase::listener_settings::ListenerFlags>,
         /// The format of the log on stderr: text (one line for each event) or json (one object for each event, with
         /// the current span and the span list). The ready line on stdout does not change.
         #[arg(long, value_enum, default_value_t = ferrobase::LogFormat::Text)]
@@ -349,6 +357,10 @@ enum Command {
         /// The limits of routes and of `fetch`, as for `serve`.
         #[command(flatten)]
         routes: ferrobase::RouteFlags,
+        /// The binds and the limits of the listeners, as for `serve`. Each JS listener that no --listen names is bound on
+        /// 127.0.0.1 with a free port; the ready line gives its port.
+        #[command(flatten)]
+        listeners: ferrobase::listener_settings::ListenerFlags,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -926,6 +938,10 @@ struct DevRunArgs {
     /// The limits of routes and of `fetch`, as for `serve`.
     #[command(flatten)]
     routes: ferrobase::RouteFlags,
+    /// The binds and the limits of the listeners, as for `serve`. Each JS listener that no --listen names is bound on
+    /// 127.0.0.1 with a free port, which the line listener_bound of the log gives; a restart keeps the port.
+    #[command(flatten)]
+    listeners: ferrobase::listener_settings::ListenerFlags,
     /// Seed the database at the start. An empty database gets the snapshot of the environment (made one time in
     /// <app>/.ferrobase/cache/seed); a database with data gets an in-place run of the seeds, which sets back the rows
     /// that a seed owns and touches no other row. A backend restart of the session does not seed again.
@@ -1795,6 +1811,7 @@ async fn run(
             json,
             no_react_compiler,
             cache,
+            runtime_load_limit_ms,
         } => {
             let data = data.map(|dir| ferrobase::build_command::DataBuild { dir, set: set.into_iter().collect(), env_file, allow_acl });
             let args = ferrobase::build_command::BuildArgs {
@@ -1808,6 +1825,7 @@ async fn run(
                 json,
                 react_compiler: !no_react_compiler,
                 cache,
+                runtime_load_limit: runtime_load_limit_ms.map(std::time::Duration::from_millis),
             };
             Ok(ferrobase::build_command::run(&args).await)
         }
@@ -1900,6 +1918,7 @@ async fn run(
             channels,
             convert,
             server_code,
+            listeners,
             log_format: _,
             #[cfg(feature = "test-support")]
             test_hold_start,
@@ -1923,6 +1942,8 @@ async fn run(
             let mut flags: Vec<(String, String)> = Vec::new();
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
             flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
+            // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
+            flags.extend(listeners.flags());
             let start = ferrobase::AuthStart { flags, set, env_file, config, no_config: false };
             // One registry and one set of layers for the whole start: the keys of serve, of server code and of auth.
             let registry = ferrobase::serve_settings::registry()?;
@@ -1969,6 +1990,7 @@ async fn run(
                 delivery,
                 native,
                 harness: None,
+                js_listener_defaults: false,
                 allow_acl,
                 seed: None,
                 seed_on_start: None,
@@ -1986,14 +2008,17 @@ async fn run(
                     without_rust: Vec::new(),
                     hold_seed: false,
                     listen_limit: test_listen_limit,
+                    listeners: None,
                 },
                 ..read.settings
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, routes } => {
+        Command::TestServer { app, prebuilt, env, routes, listeners } => {
             let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
-            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code }).await.map(done)
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code, listeners })
+                .await
+                .map(done)
         }
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
@@ -2034,6 +2059,7 @@ async fn run(
                 tls,
                 tls_port,
                 routes,
+                listeners,
                 seed,
                 env,
                 ..
@@ -2041,8 +2067,17 @@ async fn run(
             let (Some(app), Some(data)) = (app, data) else { bail!("--app and --data are required") };
             let mut flags: Vec<(String, String)> = Vec::new();
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
+            // The flags of the listeners are flags of their keys (plan 3c-2, ruling 4): the session resolves them from the
+            // layers, with the env and the `.env` file.
+            flags.extend(listeners.flags());
             let auth = ferrobase::AuthStart { flags, set, env_file, config: None, no_config: true };
-            let settings = ferrobase::Settings { auth, allow_acl, server_code: routes.settings()?, ..ferrobase::Settings::default() };
+            let settings = ferrobase::Settings {
+                auth,
+                allow_acl,
+                server_code: routes.settings()?,
+                js_listener_defaults: true,
+                ..ferrobase::Settings::default()
+            };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,

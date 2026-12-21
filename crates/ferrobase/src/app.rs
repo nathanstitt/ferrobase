@@ -284,6 +284,14 @@ pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>, rust: &Ru
     installed_set(dir, read, rust, &[], None).await
 }
 
+/// True when a JS package of `packages` has a `listen` grant: its bundle can define a JS listener, so the pool starts with
+/// the idle runtime that a listener frame needs (see `ServerCodeSettings::pool`). A Rust package does not count: its
+/// listeners run no JS call.
+#[must_use]
+pub fn can_define_listeners(packages: &[Package]) -> bool {
+    packages.iter().any(|package| package.rust().is_none() && !package.grants.listen.is_empty())
+}
+
 /// The error of a local operator package whose directory is gone or holds another package (ruling 4 of plan 4c).
 fn source_gone(name: &str, path: &str, why: &str) -> anyhow::Error {
     anyhow::anyhow!(

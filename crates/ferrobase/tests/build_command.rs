@@ -1289,3 +1289,26 @@ fn a_server_only_change_keeps_the_client_build_id() {
     assert_ne!(after_client.1, base.1, "a client file changed: the client id changes");
     assert_ne!(after_client.0, base.0, "a client file changed: the build id changes");
 }
+
+/// The check load of the server code reads `--runtime-load-limit-ms`, as `serve` does: a limit of 1 ms refuses server
+/// code that runs a loop at load, and the twin with a limit of one hour builds it. The default stays 5 s (no flag).
+#[test]
+fn the_check_load_of_the_server_code_reads_the_runtime_load_limit() {
+    let app = example_copy();
+    write(
+        app.path(),
+        "packages/notes/server/index.ts",
+        "let sum = 0\nfor (let i = 0; i < 2000000; i++) sum += i\nexport const total = sum\n",
+    );
+    let out = tempfile::tempdir().unwrap();
+    let output = build(app.path(), &out.path().join("web"), &["--json", "--runtime-load-limit-ms", "1"]);
+    assert_eq!(output.status.code(), Some(1), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+    let result = json(&output);
+    assert_eq!(result["error"]["code"], "server_code_invalid", "{result}");
+    let message = result["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("time limit of 1 ms"), "{message}");
+    assert!(!out.path().join("web").exists(), "a failed build writes no output");
+
+    let output = build(app.path(), &out.path().join("web"), &["--json", "--runtime-load-limit-ms", "3600000"]);
+    assert_eq!(output.status.code(), Some(0), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+}

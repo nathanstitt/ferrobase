@@ -108,6 +108,8 @@ pub struct Instance {
     control: backend::Control,
     hub: Arc<Hub>,
     rust: Arc<rust_runtime::RustRunning>,
+    /// The JS listeners (plan 3c-2): they stop after the sync sockets and before the Rust packages.
+    js_listeners: crate::listener_service::JsListeners,
     mailer: Arc<mail_service::MailService>,
     push: Arc<push_service::PushService>,
     /// The convert service of the instance (with `Supervised`, a clone of the one of the shard), kept for the stop.
@@ -125,7 +127,7 @@ pub struct Instance {
     /// the log stops.
     org_log: Option<ferrobase_log::OrgDispatch>,
     /// The lock of the data directory. Last, so that it drops last.
-    lock: std::fs::File,
+    lock: crate::DataDirLock,
 }
 
 /// The read-only mode of an instance, apart from the instance (plan 9-1, Task 6). It does not keep the database open:
@@ -304,6 +306,7 @@ impl Instance {
             tls,
             rust,
             listeners,
+            js_listeners,
         } = crate::start(app_dir, data, port, source_maps, prebuilt, settings, parts).await?;
         let listener_port = listener.as_ref().map(tokio::net::TcpListener::local_addr).transpose()?.map(|address| address.port());
         // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
@@ -497,6 +500,7 @@ impl Instance {
             control,
             hub,
             rust,
+            js_listeners,
             mailer,
             push,
             convert,
@@ -694,6 +698,7 @@ impl Instance {
             control,
             hub,
             rust,
+            js_listeners,
             mailer,
             push,
             convert,
@@ -732,6 +737,9 @@ impl Instance {
         if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(close_code, reason)).await.is_err() {
             tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
         }
+        // The JS listeners (spec 8.9): each connection gets the close reply, and a call in flight is cut at the grace time
+        // of the listen layer, which bounds the wait. They use the pool and the database, so they end before both.
+        js_listeners.stop().await;
         // The services of the Rust packages use the database and the pool: they end before both.
         if tokio::time::timeout(backend::STOP_LIMIT, rust.stop()).await.is_err() {
             tracing::warn!(event = "packages_not_stopped", "the services of a Rust package did not end in time; the database closes now");

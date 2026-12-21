@@ -50,7 +50,6 @@ const TypeErrorConstructor = TypeError
 const RangeErrorConstructor = RangeError
 const DOMExceptionConstructor = DOMException
 const Uint8ArrayConstructor = Uint8Array
-const Uint16ArrayConstructor = Uint16Array
 const ArrayBufferIsView = ArrayBuffer.isView
 const ArrayIsArray = Array.isArray
 const TypedArrayPrototype = ReflectGetPrototypeOf(Uint8Array.prototype)
@@ -65,7 +64,6 @@ const StringStartsWith = uncurry(String.prototype.startsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
 const StringToWellFormed = uncurry(String.prototype.toWellFormed)
-const StringCodePointAt = uncurry(String.prototype.codePointAt)
 const StringCharCodeAt = uncurry(String.prototype.charCodeAt)
 const StringPadStart = uncurry(String.prototype.padStart)
 const NumberToString = uncurry(Number.prototype.toString)
@@ -221,7 +219,8 @@ function putText(record, key, value, limit) {
     record[key] = value
 }
 
-function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope) {
+// `connect` is the `onConnect` of a listener (undefined for each other kind); the table entry keeps it beside `run`.
+function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect) {
     const record = {
         __proto__: null,
         kind,
@@ -245,7 +244,8 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     putText(record, 'operation', operation, MAX_OPERATION_UNITS)
     // The key of a data step, `<package>/<file stem>`, is longer than a job name.
     putText(record, 'job', job, kind === 'migrationStep' ? MAX_ADDRESS_UNITS : MAX_JOB_UNITS)
-    putText(record, 'name', cronName, MAX_JOB_UNITS)
+    // The name of a listener, `<package>.<name>`, can be longer than a job name.
+    putText(record, 'name', cronName, kind === 'listener' ? MAX_ADDRESS_UNITS : MAX_JOB_UNITS)
     putText(record, 'spec', cronSpec, MAX_CRON_SPEC_UNITS)
     putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
     putText(record, 'method', method, MAX_OPERATION_UNITS)
@@ -255,8 +255,9 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     const index = P.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
-    MapSet(table, index, { __proto__: null, kind, operation, run, P })
+    MapSet(table, index, { __proto__: null, kind, operation, run, connect, P })
     if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)
+    // A function rule of a channel names its registration by this index (`channelRuleSpec`).
     return index
 }
 
@@ -727,6 +728,53 @@ async function channelsPublish(P, channel, data) {
     await askIn(P, message)
 }
 
+/** The number options of a listener definition, in the order of the payload. */
+const LISTENER_NUMBERS = ObjectFreeze(['port', 'maxLine', 'maxFrame', 'idleMs'])
+
+/** A number option of a listener for Rust: absent, the number, or null for a value that is no number, which Rust refuses. */
+function listenerNumber(fn, definition, key) {
+    const value = ownOption(fn, definition, key)
+    if (value === undefined) return undefined
+    return typeof value === 'number' ? value : null
+}
+
+/**
+ * `listeners.define(name, definition)` (part 3c-2, spec 7): at the load only. Each member of the definition is an own data
+ * property (`ownOption`). The options cross to Rust as the JSON text of the payload (plan 3c-2, ruling 10): `port`, `maxLine`,
+ * `maxFrame`, `idleMs`, `closeReply` and `hasConnect`. A value of the wrong type is sent as null, and Rust refuses it with the
+ * name of the option. Rust checks the name, the handlers and each option, and the `listen` grant of the package. The table
+ * entry keeps `onFrame` as `run` and `onConnect` as `connect`.
+ */
+function listenerDefine(P, name, definition) {
+    const fn = 'listeners.define'
+    if (definition === null || typeof definition !== 'object') throw typeError(fn, 'the definition must be an object')
+    const onFrame = ownOption(fn, definition, 'onFrame')
+    const onConnect = ownOption(fn, definition, 'onConnect')
+    const closeReply = ownOption(fn, definition, 'closeReply')
+    const options = { __proto__: null }
+    // An index loop: a `for...of` would call the iterator of `Array.prototype`, which app code can replace.
+    for (let i = 0; i < LISTENER_NUMBERS.length; i++) {
+        const key = LISTENER_NUMBERS[i]
+        const value = listenerNumber(fn, definition, key)
+        if (value !== undefined) defineValue(options, key, value)
+    }
+    if (closeReply !== undefined) {
+        // A lone surrogate has no UTF-8 form: it is no text that the server can send.
+        defineValue(options, 'closeReply', typeof closeReply === 'string' && !hasLoneSurrogate(closeReply) ? closeReply : null)
+    }
+    defineValue(options, 'hasConnect', onConnect === undefined ? false : typeof onConnect === 'function' ? true : null)
+    const payload = JSONStringify(options)
+    register(P, 'listener', fn, null, null, null, null, onFrame, name, null, payload, null, null, undefined, undefined, null, onConnect)
+}
+
+function listenerApiOf(P) {
+    return ObjectFreeze({
+        define(name, definition) {
+            listenerDefine(P, name, definition)
+        },
+    })
+}
+
 function routesOf(P) {
     return ObjectFreeze({
         get(path, run, options) {
@@ -751,22 +799,15 @@ function routesOf(P) {
 const MAX_JOB_DELAY = 30 * 86_400_000
 const MAX_JOB_KEY_BYTES = 255
 
-/** The bytes of `text` in UTF-8: a lone surrogate counts as the 3 bytes of its replacement. */
-function utf8Bytes(text) {
-    let bytes = 0
-    for (let i = 0; i < text.length; i++) {
-        const unit = StringCharCodeAt(text, i)
-        if (unit < 0x80) bytes += 1
-        else if (unit < 0x800) bytes += 2
-        else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
-            const next = StringCharCodeAt(text, i + 1)
-            if (next >= 0xdc00 && next <= 0xdfff) {
-                bytes += 4
-                i++
-            } else bytes += 3
-        } else bytes += 3
-    }
-    return bytes
+/**
+ * Whether the WHATWG UTF-8 of `text` (`utf8Encode(text)`; a lone surrogate counts as the 3 bytes of its replacement) has
+ * more than `limit` bytes: the size checks of `kv.set`, tokens and job keys. Each code unit is at least one byte, so a
+ * text with more code units than `limit` is over with no count. Else the count is native (`native.utf8Length`): a JS
+ * loop over a long text would use most of the turn limit. The native makes a copy of up to 3 bytes for each code unit,
+ * so the first check keeps a long text from running out of memory before its refusal.
+ */
+function utf8Over(text, limit) {
+    return text.length > limit || native.utf8Length(text) > limit
 }
 
 /**
@@ -787,7 +828,7 @@ async function enqueue(P, name, payload, options) {
         throw typeError('jobs.enqueue', `the delay must be a number of milliseconds from 0 to ${MAX_JOB_DELAY} (30 days)`)
     }
     const key = options === undefined || options.key === undefined ? null : options.key
-    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Bytes(key) > MAX_JOB_KEY_BYTES)) {
+    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES))) {
         throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes`)
     }
     let json
@@ -913,11 +954,11 @@ function kvRequest(name, kind, fields) {
 
 /** A text of at most `MAX_KV_KEY_BYTES` bytes with no lone surrogate. */
 function kvTextOk(text) {
-    return typeof text === 'string' && StringToWellFormed(text) === text && utf8Bytes(text) <= MAX_KV_KEY_BYTES
+    return typeof text === 'string' && !utf8Over(text, MAX_KV_KEY_BYTES) && StringToWellFormed(text) === text
 }
 
 function kvKey(key) {
-    if (typeof key !== 'string' || key.length === 0 || StringToWellFormed(key) !== key || utf8Bytes(key) > MAX_KV_KEY_BYTES) {
+    if (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_KV_KEY_BYTES) || StringToWellFormed(key) !== key) {
         throw new FerrobaseError('invalid_row', `the key of a KV row must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`, { field: 'key' })
     }
     return key
@@ -948,7 +989,7 @@ async function kvSet(P, key, value, options) {
     if (typeof ifAbsent !== 'boolean') throw typeError('kv.set', 'ifAbsent must be true or false')
     const checked = kvKey(key)
     const json = JSONStringify(plainValue(value, 'value'))
-    if (utf8Bytes(json) > MAX_KV_VALUE_BYTES) {
+    if (utf8Over(json, MAX_KV_VALUE_BYTES)) {
         throw new FerrobaseError('invalid_row', `the value of a KV row must be JSON of at most ${MAX_KV_VALUE_BYTES} bytes`, { field: 'value' })
     }
     const fields = { key: checked, value: json, ttl: ttl === null ? null : ttl - (ttl % 1), ifAbsent }
@@ -1043,7 +1084,7 @@ function secretPurpose(name, options) {
 
 function secretSubject(name, options) {
     const subject = ownOption(name, options, 'subject')
-    if (typeof subject !== 'string' || subject.length === 0 || StringToWellFormed(subject) !== subject || utf8Bytes(subject) > MAX_TOKEN_SUBJECT_BYTES) {
+    if (typeof subject !== 'string' || subject.length === 0 || utf8Over(subject, MAX_TOKEN_SUBJECT_BYTES) || StringToWellFormed(subject) !== subject) {
         throw typeError(name, `the subject must be a text of 1 to ${MAX_TOKEN_SUBJECT_BYTES} bytes of UTF-8`)
     }
     return subject
@@ -1075,7 +1116,7 @@ async function tokenSign(P, options) {
         } catch {
             throw typeError(name, 'the data must be JSON')
         }
-        if (typeof data !== 'string' || utf8Bytes(data) > MAX_TOKEN_DATA_BYTES) {
+        if (typeof data !== 'string' || utf8Over(data, MAX_TOKEN_DATA_BYTES)) {
             throw typeError(name, `the data must be JSON of at most ${MAX_TOKEN_DATA_BYTES} bytes`)
         }
     }
@@ -1091,7 +1132,7 @@ async function tokenVerify(P, text, options) {
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
     // A header or query value that is missing reads as `null`: that is a bad token from the client, not a fault of the app.
-    if (typeof text !== 'string' || utf8Bytes(text) > MAX_TOKEN_BYTES || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
+    if (typeof text !== 'string' || utf8Over(text, MAX_TOKEN_BYTES) || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
     const answer = await askIn(P, secretRequest(name, 'token.verify', { text, purpose }))
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }
@@ -1499,7 +1540,10 @@ function askIn(P, message) {
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
 function checkScope(name, view) {
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule')) throw unavailable(name, IN_A_ROUTE)
+    // A listener call has the same two views.
+    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener')) {
+        throw unavailable(name, IN_A_ROUTE)
+    }
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
 }
 
@@ -1968,6 +2012,7 @@ async function runCall(kind, index, input) {
     if (kind === 'rpc') return runRpc(entry, context)
     if (kind === 'channelRule') return runChannelRule(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
+    if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
@@ -2041,6 +2086,7 @@ export function bind() {
         routes: routesOf(P),
         rpc: rpcOf(P),
         channels: channelsOf(P),
+        listeners: listenerApiOf(P),
         kv: kvOf(P),
         files: filesOf(P),
         mail: mailOf(P),
@@ -2124,38 +2170,22 @@ function randomUUID() {
 
 const crypto = { getRandomValues, randomUUID }
 
+/**
+ * The UTF-8 of the string `text`, as WHATWG `TextEncoder.encode` gives it (a lone surrogate is U+FFFD). It is native
+ * (`native.utf8Encode`): a JS loop over a text of some MiB would use most of the turn limit. Each text encode of the
+ * server uses it.
+ */
+function utf8Encode(text) {
+    return new Uint8ArrayConstructor(native.utf8Encode(text))
+}
+
 class TextEncoder {
     get encoding() {
         return 'utf-8'
     }
 
     encode(input = '') {
-        const text = StringConstructor(input)
-        const bytes = new Uint8ArrayConstructor(text.length * 3)
-        let at = 0
-        for (let i = 0; i < text.length; i++) {
-            let point = StringCodePointAt(text, i)
-            if (point > 0xffff) i++
-            if (point >= 0xd800 && point <= 0xdfff) point = 0xfffd
-            if (point < 0x80) {
-                bytes[at++] = point
-            } else if (point < 0x800) {
-                bytes[at++] = 0xc0 | (point >> 6)
-                bytes[at++] = 0x80 | (point & 0x3f)
-            } else if (point < 0x10000) {
-                bytes[at++] = 0xe0 | (point >> 12)
-                bytes[at++] = 0x80 | ((point >> 6) & 0x3f)
-                bytes[at++] = 0x80 | (point & 0x3f)
-            } else {
-                bytes[at++] = 0xf0 | (point >> 18)
-                bytes[at++] = 0x80 | ((point >> 12) & 0x3f)
-                bytes[at++] = 0x80 | ((point >> 6) & 0x3f)
-                bytes[at++] = 0x80 | (point & 0x3f)
-            }
-        }
-        const result = new Uint8ArrayConstructor(at)
-        TypedArraySet(result, new Uint8ArrayConstructor(TypedArrayBuffer(bytes), 0, at))
-        return result
+        return utf8Encode(StringConstructor(input))
     }
 }
 
@@ -2212,83 +2242,15 @@ class TextDecoder {
         return this.#ignoreBOM
     }
 
-    /** The UTF-8 decoder of the Encoding Standard, with no stream state. */
+    /**
+     * The UTF-8 decoder of the Encoding Standard, with no stream state. It is native (`native.utf8Decode`): `Blob.text()`,
+     * `body.text()` and `body.json()` decode the whole body in one turn, and a JS loop over some MiB would use most of
+     * the turn limit. The native gives `null` for bytes that are not valid UTF-8 when the decoder is fatal.
+     */
     decode(input, options) {
         if (options?.stream) throw new TypeErrorConstructor('TextDecoder.decode: the stream option is not supported')
-        const bytes = bytesOf(input)
-        const units = new Uint16ArrayConstructor(4096)
-        let count = 0
-        let text = ''
-        const flush = () => {
-            text += ReflectApply(StringFromCharCode, null, new Uint16ArrayConstructor(TypedArrayBuffer(units), 0, count))
-            count = 0
-        }
-        const push = (point) => {
-            if (count >= 4094) flush()
-            if (point > 0xffff) {
-                point -= 0x10000
-                units[count++] = 0xd800 | (point >> 10)
-                units[count++] = 0xdc00 | (point & 0x3ff)
-            } else {
-                units[count++] = point
-            }
-        }
-        const bad = () => {
-            if (this.#fatal) throw new TypeErrorConstructor('TextDecoder.decode: the input is not valid UTF-8')
-            push(0xfffd)
-        }
-        let point = 0
-        let needed = 0
-        let seen = 0
-        let lower = 0x80
-        let upper = 0xbf
-        for (let i = 0; i < bytes.length; i++) {
-            const byte = bytes[i]
-            if (needed === 0) {
-                if (byte <= 0x7f) {
-                    push(byte)
-                } else if (byte >= 0xc2 && byte <= 0xdf) {
-                    needed = 1
-                    point = byte & 0x1f
-                } else if (byte >= 0xe0 && byte <= 0xef) {
-                    if (byte === 0xe0) lower = 0xa0
-                    if (byte === 0xed) upper = 0x9f
-                    needed = 2
-                    point = byte & 0x0f
-                } else if (byte >= 0xf0 && byte <= 0xf4) {
-                    if (byte === 0xf0) lower = 0x90
-                    if (byte === 0xf4) upper = 0x8f
-                    needed = 3
-                    point = byte & 0x07
-                } else {
-                    bad()
-                }
-                continue
-            }
-            if (byte < lower || byte > upper) {
-                point = 0
-                needed = 0
-                seen = 0
-                lower = 0x80
-                upper = 0xbf
-                bad()
-                i--
-                continue
-            }
-            lower = 0x80
-            upper = 0xbf
-            point = (point << 6) | (byte & 0x3f)
-            seen++
-            if (seen === needed) {
-                push(point)
-                point = 0
-                needed = 0
-                seen = 0
-            }
-        }
-        if (needed !== 0) bad()
-        flush()
-        if (!this.#ignoreBOM && StringCharCodeAt(text, 0) === 0xfeff) return StringSlice(text, 1)
+        const text = native.utf8Decode(bytesOf(input), this.#fatal, this.#ignoreBOM)
+        if (text === null) throw new TypeErrorConstructor('TextDecoder.decode: the input is not valid UTF-8')
         return text
     }
 }

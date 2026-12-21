@@ -1,7 +1,7 @@
 //! The registration table of the load of a server bundle (spec 6.1 and 7.2).
 use std::collections::BTreeMap;
 
-use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, PackageName, Schema};
+use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, PackageGrants, PackageName, Schema};
 use serde_json::Value;
 
 use crate::channels::{
@@ -10,6 +10,7 @@ use crate::channels::{
 };
 use crate::error::RegistryRefusal;
 use crate::error::escape_control;
+use crate::listeners::{ListenerEntry, check_definition, check_grants};
 use crate::registries::{
     Cardinality, Catalogue, MAX_REGISTRY_NAME_BYTES, MAX_REGISTRY_VALUE_BYTES, RegistryDecl, RegistryForm, registry_name_ok,
 };
@@ -73,6 +74,10 @@ pub enum RegistrationKind {
     /// The function of a rule of `channels.define`, registered before the channel: `path` is the name of the channel and
     /// `operation` the use (`subscribe` or `publish`).
     ChannelRule,
+    /// `listeners.define` (part 3c-2): `name` is the name `<package>.<name>`, `payload` the JSON text of the options
+    /// (`port`, `maxLine`, `maxFrame`, `idleMs`, `closeReply`, `hasConnect`), and `function` true when `onFrame` is a
+    /// function (plan 3c-2, ruling 10).
+    Listener,
 }
 
 impl RegistrationKind {
@@ -93,6 +98,7 @@ impl RegistrationKind {
             "rpc" => Some(RegistrationKind::Rpc),
             "channel" => Some(RegistrationKind::Channel),
             "channelRule" => Some(RegistrationKind::ChannelRule),
+            "listener" => Some(RegistrationKind::Listener),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ impl RegistrationKind {
             RegistrationKind::Registry => "registries.provide",
             RegistrationKind::Rpc => "rpc.define",
             RegistrationKind::Channel | RegistrationKind::ChannelRule => "channels.define",
+            RegistrationKind::Listener => "listeners.define",
         }
     }
 
@@ -254,17 +261,20 @@ pub struct Registrations {
     pub functions: BTreeMap<String, FunctionEntry>,
     /// The channels of `channels.define`, by `<package>.<name>`.
     pub channels: BTreeMap<String, ChannelEntry>,
+    /// The listeners of `listeners.define`, by `<package>.<name>`.
+    pub listeners: BTreeMap<String, ListenerEntry>,
 }
 
 impl Registrations {
-    /// Checks the raw table of a load against `schema` and `access`, with no registry. Several hooks for one collection
-    /// and operation are permitted, in the order of their calls (spec 9.5).
+    /// Checks the raw table of a load against `schema` and `access`, with no registry and no grants. Several hooks for
+    /// one collection and operation are permitted, in the order of their calls (spec 9.5). With no grants, each
+    /// `listeners.define` is refused (`capability_missing`): use `check_with` for a table with listeners.
     ///
     /// # Errors
     ///
     /// As for `check_with`.
     pub fn check(raw: Vec<RawRegistration>, schema: &Schema, access: &PackageAccess) -> Result<Registrations, LoadError> {
-        Registrations::check_with(raw, schema, None, &Catalogue::empty(), access)
+        Registrations::check_with(raw, schema, None, &Catalogue::empty(), access, &PackageGrants::default())
     }
 
     /// The index of the job `name` of `package`. A name that two packages share is two jobs: each package finds its own.
@@ -299,13 +309,16 @@ impl Registrations {
     /// function, a job name that is not a text, does not match `[a-z][a-z0-9_.:-]*` or is given twice in one package,
     /// a data step of another package (`migration_step_package`), or `attempts` that is not a whole number from 1 to
     /// [`MAX_JOB_ATTEMPTS`]. Each text of server code in a message has its control characters escaped.
-    /// `LoadError::Registry` for a refused registry entry.
+    /// `LoadError::Registry` for a refused registry entry. `LoadError::Registration` with the code `listener_definition`
+    /// for a refused `listeners.define`, and with the code `capability_missing` for a listener whose package has no
+    /// `listen` grant for it in `grants` (the grants of the bundle that loads; plan 3c-2, ruling 8).
     pub fn check_with(
         raw: Vec<RawRegistration>,
         schema: &Schema,
         map: Option<&StackMap>,
         catalogue: &Catalogue,
         access: &PackageAccess,
+        grants: &PackageGrants,
     ) -> Result<Registrations, LoadError> {
         // A position is escaped already; a mapped one (a path of the map) is escaped here, one time.
         let raw = raw.into_iter().map(|registration| match map.map(|map| map.map_position(&registration.position)) {
@@ -325,9 +338,14 @@ impl Registrations {
             registries: BTreeMap::new(),
             functions: BTreeMap::new(),
             channels: BTreeMap::new(),
+            listeners: BTreeMap::new(),
         };
         for (index, registration) in raw.into_iter().enumerate() {
-            if registration.kind == RegistrationKind::Registry {
+            if registration.kind == RegistrationKind::Listener {
+                let entry = check_definition(&registration, index, &table.listeners)?;
+                table.listeners.insert(entry.name.clone(), entry);
+                table.all.push(registration_of(&registration, index, None));
+            } else if registration.kind == RegistrationKind::Registry {
                 match check_registry(registration, index, catalogue, access)? {
                     CheckedEntry::Given(checked, value) => table.add_registry(checked, value, catalogue)?,
                     // The registration keeps its place, so each index of `all` holds; no registry lists it.
@@ -343,6 +361,11 @@ impl Registrations {
         if let Some((key, _)) = table.migration_steps.iter().find(|(_, (up, _))| *up == usize::MAX) {
             return Err(refuse(format!("the data step `{}` has a `down` and no `up`", shown(key)), ""));
         }
+        // The grants come after the definitions, so that a refused definition names its own fault first.
+        let mut in_order: Vec<&ListenerEntry> = table.listeners.values().collect();
+        in_order.sort_by_key(|entry| entry.index);
+        let position = |index: usize| table.all.get(index).map(|registration| registration.position.clone()).unwrap_or_default();
+        check_grants(in_order.into_iter(), grants, position)?;
         Ok(table)
     }
 
@@ -547,7 +570,7 @@ fn refuse(message: String, position: &str) -> LoadError {
 }
 
 /// As `refuse`, with the stable code `code`.
-fn refuse_with(code: &'static str, message: String, position: &str) -> LoadError {
+pub(crate) fn refuse_with(code: &'static str, message: String, position: &str) -> LoadError {
     LoadError::Registration { code, message, position: position.to_string() }
 }
 
@@ -558,7 +581,7 @@ fn registry_refusal(refusal: RegistryRefusal, message: String, position: &str) -
 }
 
 /// A text of server code for a message: its control characters escaped.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     escape_control(text, usize::MAX)
 }
 
@@ -622,11 +645,12 @@ enum CheckedEntry {
     Dropped(Registration),
 }
 
-/// The registration of a `registries.provide` call.
+/// The registration of a `registries.provide` call or of a `listeners.define` call: the kind of `raw`, with no field of
+/// another kind. A listener has its checked definition in `Registrations::listeners`.
 fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>) -> Registration {
     Registration {
         package: raw.package.clone(),
-        kind: RegistrationKind::Registry,
+        kind: raw.kind,
         collection: None,
         operation: None,
         job: None,

@@ -163,6 +163,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         job: Some("load".to_string()),
         route: None,
         seq: None,
+        listener: None,
     };
     let mut times = Vec::with_capacity(count);
     runtime.block_on(async {
