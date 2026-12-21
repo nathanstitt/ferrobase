@@ -133,7 +133,7 @@ pub struct OpenBody {
     pub data: PathBuf,
     /// The directory of `ferrobase build` that the org serves (ruling 2b).
     pub prebuilt: PathBuf,
-    /// The settings of the supervisor, by key: above each other layer of the org.
+    /// The settings of the supervisor, by key: above each other layer of the org. It must give `http.publicUrl`.
     #[serde(default)]
     pub set: BTreeMap<String, String>,
     /// The env file of the supervisor (mode 0600): the secrets of the org.

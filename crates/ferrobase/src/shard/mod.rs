@@ -57,6 +57,9 @@ use protocol::{Ceilings, OrgReport, ShardReport};
 /// and 23).
 pub const EXIT_STOP_FAILED: u8 = 70;
 
+/// The key of the public URL of an org: the `set` of each open must give it.
+const PUBLIC_URL_KEY: &str = "http.publicUrl";
+
 /// The longest name of an org: a DNS label.
 const MAX_ORG_NAME: usize = 63;
 
@@ -136,13 +139,19 @@ impl OpenRequest {
     /// # Errors
     ///
     /// `invalid_org` for a name that is not a DNS label; `invalid_request` for a path that is not absolute (the shard
-    /// must not read a path from its own working directory).
+    /// must not read a path from its own working directory), and for a `set` with no `http.publicUrl` (the final ruling
+    /// M6: the supervisor owns the host name of each org, and no file of the org may give it).
     pub fn from_body(body: protocol::OpenBody) -> Result<OpenRequest, ShardError> {
         let org = OrgName::parse(&body.org)?;
         for (name, path) in [("appDir", &body.app_dir), ("data", &body.data), ("prebuilt", &body.prebuilt), ("envFile", &body.env_file)] {
             if !path.is_absolute() {
                 return Err(ShardError::invalid_request(format!("{name} is {}, which is not an absolute path", path.display())));
             }
+        }
+        if !body.set.contains_key(PUBLIC_URL_KEY) {
+            return Err(ShardError::invalid_request(format!(
+                "set has no {PUBLIC_URL_KEY}: the supervisor must give the public URL of each org"
+            )));
         }
         Ok(OpenRequest { org, app_dir: body.app_dir, data: body.data, prebuilt: body.prebuilt, set: body.set, env_file: body.env_file })
     }
@@ -993,6 +1002,22 @@ pub struct ShardArgs {
 /// bound are removed.
 pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyhow::Result<u8> {
     let settings = shard_settings_of(&args.set)?;
+    // The Sentry of the shard itself (ruling 16), from its own process environment and `--set` (ruling 7). The lines
+    // with no org go there; each org has its own client from its env file.
+    let (log, dsn) = shard_log_of(&args.set, &crate::ferrobase_environment()?)?;
+    let process = log_routes.process().clone();
+    crate::log_service::bind_process_sentry(&process, dsn, &log);
+    let code = serve_shard(args, settings, log_routes).await;
+    // The close of the client sends each event that waits, within its own deadline. Off the async worker.
+    let closed = ferrobase_log::spawn_blocking(move || process.set_sentry(None)).await;
+    if closed.is_err() {
+        tracing::warn!(event = "shard_sentry_close_failed", "the close of the Sentry client of the shard did not end");
+    }
+    code
+}
+
+/// The part of [`run`] after its settings: the sockets, the ready line and the service.
+async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferrobase_log::LogRoutes) -> anyhow::Result<u8> {
     let paths = [args.config_socket.clone(), args.http_socket.clone(), args.listen_socket.clone()];
     let euid = nix::unistd::geteuid().as_raw();
     let mut dirs = Vec::new();
@@ -1068,15 +1093,57 @@ pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyho
     Ok(if shard.kept_is_over() || shard.has_failed() || stopped.is_err() { EXIT_STOP_FAILED } else { 0 })
 }
 
-/// The settings of the shard from its `--set` values: each key must be a key `shard.*`. The settings of an org come in
-/// its open, never from the command line or the environment of the shard.
+/// The keys of the Sentry of the shard itself that `--set` and the process environment give (ruling 16). The DSN is a
+/// secret: only the process environment gives it (`FERROBASE_LOG_SENTRY_DSN`), as for `serve`.
+const SHARD_LOG_KEYS: [&str; 2] = ["log.sentry.environment", "log.sentry.sampleRate"];
+
+/// The settings of the shard from its `--set` values: each key must be a key `shard.*` or a key of
+/// [`SHARD_LOG_KEYS`]. The settings of an org come in its open, never from the command line or the environment of the
+/// shard.
 fn shard_settings_of(set: &[(String, String)]) -> anyhow::Result<ShardSettings> {
-    if let Some((key, _)) = set.iter().find(|(key, _)| !key.starts_with("shard.")) {
-        bail!("--set {key}: the shard takes only the keys shard.*; the supervisor gives each setting of an org in its open");
+    if set.iter().any(|(key, _)| key == crate::log_service::DSN_KEY) {
+        bail!(
+            "--set {}: the DSN is a secret; give it in the environment variable {} of the shard",
+            crate::log_service::DSN_KEY,
+            ferrobase_config::Registry::env_name(crate::log_service::DSN_KEY)
+        );
+    }
+    if let Some((key, _)) = set.iter().find(|(key, _)| !key.starts_with("shard.") && !SHARD_LOG_KEYS.contains(&key.as_str())) {
+        bail!(
+            "--set {key}: the shard takes only the keys shard.*, log.sentry.environment and log.sentry.sampleRate; the supervisor gives each setting of an org in its open"
+        );
     }
     let registry = crate::serve_settings::registry()?;
-    let layers = ferrobase_config::Layers { set_flags: set.to_vec(), ..ferrobase_config::Layers::default() };
+    let shard_keys = set.iter().filter(|(key, _)| key.starts_with("shard.")).cloned().collect();
+    let layers = ferrobase_config::Layers { set_flags: shard_keys, ..ferrobase_config::Layers::default() };
     ShardSettings::resolve(&layers, &registry)
+}
+
+/// The settings of the Sentry of the shard itself (ruling 16) and its DSN: the keys of [`SHARD_LOG_KEYS`] from `--set`
+/// (`set`), then from the process environment (`env`); the DSN from `env` only. An empty DSN is no DSN. No other value
+/// of the environment is read here: each other key of the log is of an org.
+///
+/// # Errors
+///
+/// A value that the rules of the log refuse; the message names the key and its source, never the value.
+fn shard_log_of(
+    set: &[(String, String)],
+    env: &BTreeMap<String, String>,
+) -> anyhow::Result<(crate::log_settings::LogSettings, Option<zeroize::Zeroizing<String>>)> {
+    let names: Vec<String> = SHARD_LOG_KEYS.iter().map(|key| ferrobase_config::Registry::env_name(key)).collect();
+    let process = env.iter().filter(|(name, _)| names.contains(name)).map(|(name, value)| (name.clone(), value.clone())).collect();
+    let layers = ferrobase_config::Layers {
+        set_flags: set.iter().filter(|(key, _)| SHARD_LOG_KEYS.contains(&key.as_str())).cloned().collect(),
+        env: ferrobase_config::EnvValues::new(process, BTreeMap::new()),
+        ..ferrobase_config::Layers::default()
+    };
+    let registry = crate::serve_settings::registry()?;
+    let log = crate::log_settings::LogSettings::resolve(&layers, &registry)?;
+    let dsn = env
+        .get(&ferrobase_config::Registry::env_name(crate::log_service::DSN_KEY))
+        .filter(|dsn| !dsn.is_empty())
+        .map(|dsn| zeroize::Zeroizing::new(dsn.clone()));
+    Ok((log, dsn))
 }
 
 /// The directory of a socket as the check found it: its path, its device and its inode.

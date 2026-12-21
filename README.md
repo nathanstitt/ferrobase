@@ -4564,7 +4564,7 @@ The routes of the config socket:
 | `POST /shard/close` | `{org, drainMs}` | `{"closed": true}` when the close ended |
 | `GET /shard/orgs` | none | `{orgs: [...]}`: the counters of each org |
 | `GET /shard/stats` | none | the totals of the orgs and the ceilings of the shard |
-| `POST /org/read-only` | `{on}` | `{readOnly, seq}` |
+| `POST /org/read-only` | `{on}` | `{readOnly, seq}`; no `seq` when the mode is off |
 | `POST /org/snapshot` | `{dir}` | `{seq, files}` |
 | `GET /org/events` | none | `{events, dropped}` |
 
@@ -4576,16 +4576,16 @@ The supervisor is trusted. Only the user of the shard can reach the sockets.
 
 The body of `POST /shard/open`:
 
-| Field | Meaning |
-|---|---|
-| `org` | The name of the org: `^[a-z0-9][a-z0-9-]{0,62}$` (a DNS label). |
-| `appDir` | The app directory. Each org of a shard must use the same app directory. The supervisor makes sure of this; the shard does not check it. |
-| `data` | The data directory of the org. It must not be the app directory or the build, and it must not hold, or be inside, the data directory of another org of the shard. |
-| `prebuilt` | The output of `ferrobase build --data <data>` for this org (see "Server JS of each org"). An open with no build is refused (`prebuilt_required`). |
-| `set` | The settings of the supervisor, by key. They are above all other layers of the org. |
-| `envFile` | The env file of the supervisor (mode 0600): the secrets of the org, for example `FERROBASE_SECRET_KEY` and `log.sentry.dsn`. |
+| Field | Required | Meaning |
+|---|---|---|
+| `org` | yes | The name of the org: `^[a-z0-9][a-z0-9-]{0,62}$` (a DNS label). |
+| `appDir` | yes | The app directory. Each org of a shard must use the same app directory. The supervisor makes sure of this; the shard does not check it. |
+| `data` | yes | The data directory of the org. It must not be the app directory or the build, and it must not hold, or be inside, the data directory of another org of the shard. |
+| `prebuilt` | yes | The output of `ferrobase build --data <data>` for this org (see "Server JS of each org"). A path with no build in it is refused with `prebuilt_required`. |
+| `set` | yes | The settings of the supervisor, by key. They are above all other layers of the org. `set` must give `http.publicUrl`, else the open gets `invalid_request`. |
+| `envFile` | yes | The env file of the supervisor (mode 0600): the secrets of the org, for example `FERROBASE_SECRET_KEY` and `log.sentry.dsn`. |
 
-Each path is absolute. The answer comes when the boot of the org ended. If the supervisor goes away, the boot continues to its end. A second open of an org whose boot runs waits for the same boot when its body is equal. A different body gets `already_open`, with the name of the field that differs. An open of an org that is open or closing also gets `already_open`. The open takes the lock of the data directory, so a second process cannot open it (`data_dir_locked`).
+A body with no required field gets `invalid_request`. Each path is absolute. The answer comes when the boot of the org ended. If the supervisor goes away, the boot continues to its end. A second open of an org whose boot runs waits for the same boot when its body is equal. A different body gets `already_open`, with the name of the field that differs. An open of an org that is open or closing also gets `already_open`. The open takes the lock of the data directory, so a second process cannot open it (`data_dir_locked`).
 
 If the boot of an org panics, the open fails with `open_failed`. The shard then quarantines the name of the org and its data directory until the process ends: each later open of the name or of the directory is refused with `open_failed`. The reason: a half-started instance can still have a live writer. The supervisor must open that org in another shard. A panic of one boot does not stop the opens of other orgs.
 
@@ -4609,7 +4609,7 @@ At SIGTERM or SIGINT the shard stops: it stops accepting on its three sockets an
 
 ### Read-only
 
-`POST /org/read-only` with `{"on": true}` turns on the read-only mode of the org. The shard waits for the writes in progress, and runs the hooks of the app that flush state (the document rooms), with a limit of 30 s. Then it answers with `seq`, the sequence number of the last commit. `seq` does not change while the mode is on. If the hooks do not end in their limit, or the writer stopped, the answer is `read_only_failed` and the mode stays off. `{"on": false}` turns the mode off.
+`POST /org/read-only` with `{"on": true}` turns on the read-only mode of the org. The shard waits for the writes in progress, and runs the hooks of the app that flush state (the document rooms), with a limit of 30 s. Then it answers with `seq`, the sequence number of the last commit. `seq` does not change while the mode is on. If the hooks do not end in their limit, or the writer stopped, the answer is `read_only_failed` and the mode stays off. `{"on": false}` turns the mode off. When the mode is off after the request, the answer has no `seq`: it is `{"readOnly": false}`.
 
 While the mode is on:
 
@@ -4635,7 +4635,8 @@ While the mode is on:
 - Each event goes to one poll only, in the order that the org sent it.
 - Delivery is at most once. The shard takes the events out of the queue before it writes the answer. An answer that does not reach the supervisor loses its events.
 - The queue of an org holds at most 1024 events. The shard drops a new event past that cap, logs a `warn` line, and the next answer has `"dropped": true`.
-- After a loss, or when `dropped` is true, the supervisor must read the names of the org again from the org.
+- No route of the shard gives the names that an org holds now. After a lost answer, or when `dropped` is true, the supervisor must make its view of the names of the org again outside the shard (part 9-2).
+- A `claim` is a request from the code of the org, not a fact. The supervisor must verify each claim before it routes a name to the org, for example that the org owns the domain. Else one org can claim a name of another org and get its traffic.
 - The queue stays after the close of the org until a poll takes its last event, so the `release` events of the stop are not lost. A poll of an org that is not open and has no event gets `not_open`.
 
 ### The header and the preamble
@@ -4666,20 +4667,31 @@ A bad line, an unknown org or listener, a closing org or a kind that does not ag
 
 Each key of the registry has a level. These keys are keys of the shard:
 
-- `http.port`, `http.trustedProxy`, `tls.*`, `listeners.bind`, `storage.walCeilingMb`, `storage.readers` and the most idle readers.
+- `http.port`, `http.publicUrl`, `http.trustedProxy`, `tls.*` and `listeners.bind`. The supervisor owns the host name of each org, so `set` must give `http.publicUrl`.
+- `storage.walCeilingMb`, `storage.readers` and `storage.maxIdleReaders`.
 - `log.sentry.dsn`, `log.sentry.environment`, `log.sentry.sampleRate`.
 - `backup.dir`: a path in an org file could name the directory of another org.
 - The size keys `serverCode.writeRuntimes`, `serverCode.sharedThreads`, `serverCode.runtimeMemoryMb`, `serverCode.sharedCallMemoryMb`, `serverCode.sharedThreadMemoryMb`.
-- `fetch.allowCidr`. An org file can give it only to narrow the ranges of the supervisor: each range of the org must be inside a range of the supervisor.
+- `fetch.allowCidr`. An org file can give it only to narrow the ranges of the supervisor. Each range of the org must be inside a range of the supervisor.
 - The keys `shard.*` (see below).
 
-Only the supervisor gives a key of the shard, in `set` or in its env file. A key of the shard in a file of the org (`<data>/.env`, `<data>/ferrobase.toml`, the `package.json` of the app) refuses the open with `shard_level_key`. An admin write of the settings of an org also gets `shard_level_key` for a key of the shard, for a key of `set`, and for a key whose env name the env file gives.
+Only the supervisor gives a key of the shard, in `set` or in its env file. The files of the org are `<data>/.env`, `<data>/ferrobase.toml` and the `package.json` of the app. A key of the shard in a file of the org refuses the open with `shard_level_key`. An admin write of the settings of an org also gets `shard_level_key` for these keys:
 
-The layers of an org are, from the top: `set`, the env file of the supervisor, `<data>/.env`, `<data>/ferrobase.toml`, the `package.json` of the app. The shard never reads the environment of its process for an org: a `FERROBASE_*` value of the process is of the shard. Each operator secret that `serve` reads from the process environment (the master key, the Sentry DSN, the mail, push and S3 keys) comes from the env file in a shard. The `.env` of the data directory can give each secret of the org too.
+- a key of the shard;
+- a key of `set`;
+- a key whose env name the env file gives.
 
-An org file must not point `files.s3.endpoint`, `backup.s3.endpoint` or `mail.smtp.host` at `localhost` or at a literal loopback, private, link-local, shared or unspecified address: the open is refused with `private_target`. The supervisor can give any value. In this version a DNS name that resolves to a private address is not checked.
+The layers of an org are, from the top: `set`, the env file of the supervisor, `<data>/.env`, `<data>/ferrobase.toml`, the `package.json` of the app. The shard never reads the environment of its process for an org. A `FERROBASE_*` value of the process is of the shard. In a shard, each operator secret that `serve` reads from the process environment comes from the env file. These secrets are the master key, the Sentry DSN, and the mail, push and S3 keys. The `.env` of the data directory can give each secret of the org too.
 
-A superuser of an org keeps its rights in the org, with three exceptions: the settings writes above, the package operations (`package_ops_supervised`, see below), and the first-run setup token, which a shard never prints. The supervisor makes the first superuser through the control socket of the data directory of the org.
+An org file must not point `files.s3.endpoint`, `backup.s3.endpoint` or `mail.smtp.host` at `localhost`. It also must not point them at a literal loopback, private, link-local, shared or unspecified address. The open of such an org is refused with `private_target`. The supervisor can give any value. In this version a DNS name that resolves to a private address is not checked.
+
+A superuser of an org keeps its rights in the org, with three exceptions:
+
+- the settings writes above;
+- the package operations (`package_ops_supervised`, see below);
+- the first-run setup token: a shard never prints it.
+
+The supervisor makes the first superuser through the control socket of the data directory of the org.
 
 ### Sizes of each org and the ceilings
 
@@ -4702,18 +4714,20 @@ The ceilings of the shard:
 | `shard.memoryMb` | 8192 | The sum of the memory limits of the orgs, in MiB. An open past it gets `memory_full`. |
 | `shard.maxKeptRuntimes` | 32 | The most runtimes that the engines of all orgs kept aside. Past it, the shard closes each org and exits with code 70. |
 
-The memory check counts limits, not use. With the default sizes an org counts 144 MiB (two runtimes of 64 MiB and one shared call of 16 MiB). Thus with the default `shard.memoryMb` the check stops the opens first, at 56 orgs. To open more orgs, the supervisor sets a higher `shard.memoryMb` (about 79200 for 550 orgs) or smaller sizes. The count of kept runtimes only increases: a kept runtime is never freed, also when its org closes.
+The memory check counts limits, not use. With the default sizes an org counts 144 MiB: two runtimes of 64 MiB and one shared call of 16 MiB. Thus with the default `shard.memoryMb` the check stops the opens first, at 56 orgs. To open more orgs, the supervisor sets a higher `shard.memoryMb` or smaller sizes. For 550 orgs, `shard.memoryMb` is about 79200. The count of kept runtimes only increases. A kept runtime is never freed, also when its org closes.
 
 ### Logs of each org
 
-Each instance has a root span `org` (with the field `org=<name>`), and each task and thread of the org runs in it. The routing layer of the process gives each line to the org of the nearest `org` span: the log database of the org (`<data>/db/logs.sqlite`) and the Sentry client of the org (from the DSN of its env file). On stderr each line of an org starts with `org{org=<name>}`. A line with no `org` span goes to the stderr of the shard. A panic goes to the org of the span of the thread that panics. A line of work that a dependency starts outside the span of the org goes to the stderr of the shard, never to another org.
+Each instance has a root span `org` (with the field `org=<name>`), and each task and thread of the org runs in it. The routing layer of the process gives each line to the org of the nearest `org` span. The line then goes to the log database of the org (`<data>/db/logs.sqlite`) and to the Sentry client of the org (from the DSN of its env file). On stderr each line of an org starts with `org{org=<name>}`. A panic goes to the org of the span of the thread that panics.
+
+A line with no `org` span is a line of the shard itself, for example `org_boot_failed`, `org_stop_failed` or a panic of a task of the shard. It goes to the stderr of the shard and to the Sentry of the shard, never to an org. A line of work that a dependency starts outside the span of the org is also a line of the shard. The Sentry of the shard is off by default. To turn it on, give `FERROBASE_LOG_SENTRY_DSN` in the environment of the shard process. The DSN is a secret: `--set log.sentry.dsn` is refused. `--set log.sentry.environment=<name>` and `--set log.sentry.sampleRate=<rate>` (or their env names) set the other values of the Sentry of the shard.
 
 ### Server JS of each org
 
 Orgs of one shard can have different server JS, with these four conditions:
 
-1. A shard serves one app directory (the app shell and its base package set). Orgs differ only by their operator packages: the rows of `_packages`, their npm store and their grants, all in the data directory of the org.
-2. A shard never builds. The supervisor builds each org with `ferrobase build --app <app> --out <build> --data <data> --set <key>=<value> --env-file <file>`, with the same `set` and env file as the open (see "Build for production"). `build.json` records the inputs of the build. The open compares them with the org and refuses a build with other inputs, or none, with `prebuilt_mismatch`. Orgs with equal inputs can share one build directory. A shared build saves disk, not memory: each runtime reads the bundle.
+1. A shard serves one app directory (the app shell and its base package set). Orgs differ only by their operator packages. These are the rows of `_packages`, their npm store and their grants, all in the data directory of the org.
+2. A shard never builds. The supervisor builds each org with `ferrobase build --app <app> --out <build> --data <data> --set <key>=<value> --env-file <file>` (see "Build for production"). The build uses the same `set` and env file as the open. `build.json` records the inputs of the build. The open compares them with the org and refuses a build with other inputs, or none, with `prebuilt_mismatch`. Orgs with equal inputs can share one build directory. A shared build saves disk, not memory: each runtime reads the bundle.
 3. A package operation from inside an org (`install`, `upgrade`, `downgrade`, `uninstall`, `grant`, `revoke`) is refused with `package_ops_supervised`. The supervisor closes the org, runs `ferrobase package install … --data <data>` with no server, builds, and opens the org again. The org is offline during this time.
 4. Each org has the small fixed sizes above.
 

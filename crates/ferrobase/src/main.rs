@@ -378,7 +378,8 @@ enum Command {
     /// the mode 0700 and belong to the user of the shard; each socket gets the mode 0600. When the three sockets accept,
     /// stdout has one ready line, `{"event":"ready","configSocket":…,"httpSocket":…,"listenSocket":…}`. SIGTERM and SIGINT
     /// close each org in order, then exit 0. Exit 70: the stop of an org failed, the writer of an org died, or the kept
-    /// runtimes of all orgs passed shard.maxKeptRuntimes. Exit 1: a failure at start.
+    /// runtimes of all orgs passed shard.maxKeptRuntimes. Exit 1: a failure at start. The lines of the shard itself (with
+    /// no org) go to stderr, and to the Sentry of the shard when FERROBASE_LOG_SENTRY_DSN is in its environment.
     Shard {
         /// The path of the config socket.
         #[arg(long, value_name = "PATH")]
@@ -389,7 +390,8 @@ enum Command {
         /// The path of the listener socket.
         #[arg(long, value_name = "PATH")]
         listen_socket: PathBuf,
-        /// A setting of the shard: a key shard.* (shard.maxOrgs, shard.maxKeptRuntimes, shard.memoryMb, shard.org.*).
+        /// A setting of the shard: a key shard.* (shard.maxOrgs, shard.maxKeptRuntimes, shard.memoryMb, shard.org.*), or
+        /// log.sentry.environment or log.sentry.sampleRate of the Sentry of the shard.
         #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
         set: Vec<(String, String)>,
         /// Each boot of an org logs `org_boot_held` and waits for a line on stdin.

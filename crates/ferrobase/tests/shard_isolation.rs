@@ -620,10 +620,18 @@ fn kept_runtimes_count_in_their_own_org() {
     });
 }
 
-/// I7: a `warn` line that a route of one org logs goes to the log database and the Sentry server of that org only.
+/// I7: a `warn` line that a route of one org logs goes to the log database and the Sentry server of that org only:
+/// not to the other org, and not to the Sentry of the shard itself (plan ruling 16, the final ruling I1). The twin: a
+/// line of the shard (with no org) goes to the Sentry of the shard, and to the Sentry of no org. The process delivery
+/// of this binary gets the client of the shard from `bind_process_sentry`, as `ferrobase shard` gives it
+/// (`tests/shard_open.rs` tests that wiring).
 #[test]
 fn log_lines_and_sentry_events_stay_in_their_org() {
     let (acme, beta) = (Org::new("acme"), Org::new("beta"));
+    let shard_sentry = SentryServer::start();
+    let process = process_log_routes().process();
+    let dsn = zeroize::Zeroizing::new(shard_sentry.dsn("shardkey"));
+    ferrobase::log_service::bind_process_sentry(process, Some(dsn), &ferrobase::log_settings::LogSettings::default());
     run(async {
         let scene = Scene::start();
         scene.open_all(&[&acme, &beta]).await;
@@ -632,15 +640,24 @@ fn log_lines_and_sentry_events_stay_in_their_org() {
             let body = json!({"marker": format!("log-line-of-{}", org.name)});
             assert_eq!(call(&mut conn, org.name, "POST", "/api/isolation/warn", Some(&body)).await["ok"], true);
         }
+        // The thread of the test runs the work of no org: this line is of the shard.
+        tracing::warn!(target: "ferrobase::test", context = "log-line-of-the-shard", "a line of the shard");
         // The close of each org closes its Sentry client, which sends each event that waits.
         scene.stop().await;
     });
+    // The close of the client of the shard sends each event that waits.
+    process.set_sentry(None);
+    let shard_marker = "log-line-of-the-shard";
+    let shard_events = |marker: &str| shard_sentry.events().into_iter().filter(|event| event.to_string().contains(marker)).count();
+    assert_eq!(shard_events(shard_marker), 1, "the line of the shard is in the Sentry of the shard");
     for (own, other) in [(&acme, &beta), (&beta, &acme)] {
         let marker = format!("log-line-of-{}", own.name);
         assert!(!own.lines_with(&marker).is_empty(), "the line {marker} is in the log database of {}", own.name);
         assert!(other.lines_with(&marker).is_empty(), "the line {marker} is in the log database of {}", other.name);
         assert_eq!(own.events_with(&marker).len(), 1, "the event {marker} is in the Sentry of {}", own.name);
         assert!(other.events_with(&marker).is_empty(), "the event {marker} is in the Sentry of {}", other.name);
+        assert_eq!(shard_events(&marker), 0, "the event {marker} of {} is in the Sentry of the shard", own.name);
+        assert!(own.events_with(shard_marker).is_empty(), "the line of the shard is in the Sentry of {}", own.name);
     }
 }
 

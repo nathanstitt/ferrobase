@@ -327,14 +327,15 @@ impl AuthSettings {
         Self::from_raw(&raw, provider_secrets(&layers.env)?)
     }
 
-    /// The `KeySpec` of each key of [`Self::KEYS`]. `http.trustedProxy` is a key of the shard (plan 9-1, ruling 8): the
-    /// supervisor is the proxy of each org of a shard. Each other key is of the org.
+    /// The `KeySpec` of each key of [`Self::KEYS`]. `http.trustedProxy` and `http.publicUrl` are keys of the shard (plan
+    /// 9-1, ruling 8 and the final ruling M6): the supervisor is the proxy of each org of a shard, and it owns the host
+    /// name of each org. Each other key is of the org.
     pub fn key_specs() -> impl Iterator<Item = KeySpec> {
         Self::KEYS.iter().map(|setting| KeySpec {
             key: setting.key,
             place: if setting.from_package_json { Place::Start } else { Place::Deployment },
             repeat: setting.key == "http.trustedProxy",
-            level: if setting.key == "http.trustedProxy" { Level::Shard } else { Level::Org },
+            level: if matches!(setting.key, "http.trustedProxy" | "http.publicUrl") { Level::Shard } else { Level::Org },
         })
     }
 

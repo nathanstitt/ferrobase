@@ -19,6 +19,7 @@ use std::{
 };
 
 use common::{PUBLIC_URL, example_copy, exit_output, ferrobase, in_process::prebuilt_of, private_dir, start_app, wait_guarded};
+use ferrobase_log::test_support::SentryServer;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
@@ -122,12 +123,27 @@ impl ShardChild {
         ShardChild::start_in(sockets, paths, more)
     }
 
+    /// Starts `ferrobase shard` with the arguments `more` and the variables `env` in its environment, and waits for its
+    /// ready line.
+    fn start_with_env(more: &[&str], env: &[(&str, &str)]) -> ShardChild {
+        let sockets = private_dir();
+        let paths = socket_paths(sockets.path());
+        ShardChild::start_full(sockets, paths, more, env)
+    }
+
     /// Starts `ferrobase shard` with the sockets `paths` in `sockets` and the arguments `more`, and waits for its ready
     /// line.
     fn start_in(sockets: tempfile::TempDir, paths: [PathBuf; 3], more: &[&str]) -> ShardChild {
+        ShardChild::start_full(sockets, paths, more, &[])
+    }
+
+    /// As [`ShardChild::start_in`], with the variables `env` in the environment of the shard.
+    fn start_full(sockets: tempfile::TempDir, paths: [PathBuf; 3], more: &[&str], env: &[(&str, &str)]) -> ShardChild {
         let args = shard_args(&paths, more);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut child = ferrobase(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut command = ferrobase(&args);
+        command.envs(env.iter().copied());
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = Lines::read(child.stderr.take().unwrap());
         let stdin = child.stdin.take();
         let mut line = String::new();
@@ -165,6 +181,19 @@ impl ShardChild {
         let status = head.split(' ').nth(1)?.parse().ok()?;
         let value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{method} {path}: not JSON: {text}"));
         Some((status, value))
+    }
+
+    /// The status of a `GET` of `path` of the org `org` on the HTTP socket, which must be answered.
+    fn org_get(&self, org: &str, path: &str) -> u16 {
+        let mut stream = UnixStream::connect(&self.paths[1]).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let head = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\nferrobase-org: {org}\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let text = String::from_utf8_lossy(&answer).into_owned();
+        let status = text.split(' ').nth(1).and_then(|code| code.parse().ok());
+        status.unwrap_or_else(|| panic!("GET {path} of {org}: no answer: {text}\n{}", self.stderr.text()))
     }
 
     /// A request on the config socket that must be answered.
@@ -228,9 +257,14 @@ impl Org {
 
     /// The org `name` on the data directory `data`.
     fn on(name: &str, data: tempfile::TempDir) -> Org {
+        Org::with_env(name, data, "")
+    }
+
+    /// The org `name` on the data directory `data`, with the lines `env` in the env file of its supervisor.
+    fn with_env(name: &str, data: tempfile::TempDir, env_text: &str) -> Org {
         let supervisor = private_dir();
         let env = supervisor.path().join("supervisor.env");
-        std::fs::write(&env, "").unwrap();
+        std::fs::write(&env, env_text).unwrap();
         std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
         Org { name: name.to_string(), data, supervisor }
     }
@@ -333,6 +367,7 @@ fn the_second_open_of_a_data_dir_is_locked() {
     let (status, answer) = shard.request("POST", "/shard/open", Some(&twin_body));
     assert_eq!((status, code_of(&answer)), (409, "data_dir_locked"), "{answer}");
     assert_eq!(shard.org_names(), ["acme"], "the first org keeps its slot");
+    assert_eq!(shard.org_get("acme", "/api/auth/config"), 200, "the first org keeps serving");
     // A data directory that a `serve` child holds.
     let held = private_dir();
     let server = start_app(shared().app.path(), held.path());
@@ -487,6 +522,40 @@ fn a_panic_in_a_boot_quarantines_the_org_and_its_data() {
     assert_eq!(shard.org_names(), ["beta"]);
 }
 
+/// The events of `sentry` whose field `event` is `name`.
+fn events_named(sentry: &SentryServer, name: &str) -> Vec<Value> {
+    sentry.events().into_iter().filter(|event| event["contexts"]["fields"]["event"] == name).collect()
+}
+
+/// True for the panic event of the panic hook.
+fn is_panic(event: &Value) -> bool {
+    event["exception"]["values"][0]["type"] == "panic"
+}
+
+/// Plan ruling 16 and the final ruling I1: a line of the shard itself (with no org) goes to the Sentry of the shard,
+/// whose DSN is in the process environment of the shard and whose environment is its `--set`. A boot that panics gives
+/// the panic and `org_boot_failed`: both reach the Sentry of the shard, and neither reaches the Sentry of the open org
+/// `beta` (its DSN is in its env file). The twin of the routing (a line of an org reaches only the Sentry of its org) is
+/// I7 of `tests/shard_isolation.rs`.
+#[test]
+fn a_line_of_the_shard_goes_to_the_sentry_of_the_shard() {
+    let (shard_sentry, beta_sentry) = (SentryServer::start(), SentryServer::start());
+    let dsn = shard_sentry.dsn("shardkey");
+    let args = ["--test-panic-boot", "acme", "--set", "log.sentry.environment=shard-env"];
+    let mut shard = ShardChild::start_with_env(&args, &[("FERROBASE_LOG_SENTRY_DSN", &dsn)]);
+    let beta = Org::with_env("beta", private_dir(), &format!("FERROBASE_LOG_SENTRY_DSN={}\n", beta_sentry.dsn("betakey")));
+    assert_eq!(shard.open(&beta).0, 200, "{}", shard.stderr.text());
+    assert_eq!(shard.open(&Org::new("acme")).0, 500, "{}", shard.stderr.text());
+    // The stop closes each client, which sends each event that waits.
+    assert_eq!(shard.terminate().code(), Some(0), "{}", shard.stderr.text());
+    let failed = events_named(&shard_sentry, "org_boot_failed");
+    assert_eq!(failed.len(), 1, "org_boot_failed is in the Sentry of the shard: {:?}", shard_sentry.events());
+    assert_eq!(failed[0]["environment"], "shard-env", "the environment of --set: {}", failed[0]);
+    assert_eq!(shard_sentry.events().iter().filter(|event| is_panic(event)).count(), 1, "the panic is in the Sentry of the shard");
+    assert!(events_named(&beta_sentry, "org_boot_failed").is_empty(), "org_boot_failed is in the Sentry of beta");
+    assert!(!beta_sentry.events().iter().any(is_panic), "the panic of the boot of acme is in the Sentry of beta");
+}
+
 /// Ruling 9 and the Task 5 ruling I1: a second open of an org whose boot runs joins it only when its request is equal
 /// (the twin is O2); another data directory is `already_open`, named in the message, and the first open still opens.
 #[test]
@@ -576,6 +645,12 @@ fn the_start_refuses_bad_arguments_and_socket_paths() {
     std::fs::write(&plain, "").unwrap();
     let cases: Vec<([PathBuf; 3], Vec<&str>, &str)> = vec![
         (good.clone(), vec!["--set", "http.port=8080"], "the shard takes only the keys shard.*"),
+        (
+            good.clone(),
+            vec!["--set", "log.sentry.dsn=http://k@127.0.0.1:1/1"],
+            "give it in the environment variable FERROBASE_LOG_SENTRY_DSN",
+        ),
+        (good.clone(), vec!["--set", "log.sentry.sampleRate=2"], "log.sentry.sampleRate"),
         ([good[0].clone(), good[0].clone(), good[2].clone()], vec![], "is given for two sockets"),
         ([PathBuf::from("config.sock"), good[1].clone(), good[2].clone()], vec![], "is not absolute"),
         ([link.join("s"), good[1].clone(), good[2].clone()], vec![], "cannot be read as a directory that is not a link"),
@@ -594,7 +669,7 @@ fn the_start_refuses_bad_arguments_and_socket_paths() {
 }
 
 /// The refusals of the body of an open (review I5): a relative path, a body that is not JSON, and an unknown field are
-/// `invalid_request`; a data directory that is the app directory, or that holds or is inside the data directory of an
+/// `invalid_request`, as is a `set` with no `http.publicUrl`; a data directory that is the app directory, or that holds or is inside the data directory of an
 /// open org, is refused. The twins: O1 opens orgs on sibling data directories with a valid body.
 #[test]
 fn the_open_refuses_a_bad_body_and_a_nested_data_directory() {
@@ -608,7 +683,10 @@ fn the_open_refuses_a_bad_body_and_a_nested_data_directory() {
     relative["envFile"] = json!("supervisor.env");
     let mut unknown = beta.body();
     unknown["extra"] = json!(1);
-    for (what, body) in [("a relative path", relative), ("an unknown field", unknown)] {
+    // The final ruling M6: the supervisor owns the public URL of each org. The twin: each other open gives it.
+    let mut no_url = beta.body();
+    no_url["set"] = json!({});
+    for (what, body) in [("a relative path", relative), ("an unknown field", unknown), ("no http.publicUrl in set", no_url)] {
         let (status, answer) = shard.request("POST", "/shard/open", Some(&body));
         assert_eq!((status, code_of(&answer)), (400, "invalid_request"), "{what}: {answer}");
     }

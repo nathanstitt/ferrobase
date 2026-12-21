@@ -84,6 +84,16 @@ fn refresh(delivery: &Delivery, read: impl FnOnce() -> DsnRead, parts: &ClientPa
     State { digest: Some(digest), bound }
 }
 
+/// Binds the Sentry client of the process delivery of a shard (plan 9-1, ruling 16): the lines with no org (a boot that
+/// panicked, a stop that failed, a panic of a task of the shard) go to the Sentry of the shard. `dsn` is the value of
+/// `FERROBASE_LOG_SENTRY_DSN` in the process environment of the shard; `None` leaves Sentry off. A DSN that is refused
+/// and a transport that cannot be built are one `warn` line, as in `serve`. No watch: the process environment does not
+/// change.
+pub fn bind_process_sentry(delivery: &Delivery, dsn: Option<zeroize::Zeroizing<String>>, settings: &LogSettings) {
+    let parts = ClientParts { environment: settings.sentry_environment.clone(), sample_rate: settings.sentry_sample_rate };
+    let _ = refresh(delivery, || Ok(dsn), &parts, State::default());
+}
+
 /// True once the stop began. A refresh runs while it holds the lock, so a stop waits for a refresh in progress, and a
 /// refresh after the stop does nothing: no client is bound or closed after `stop_delivery`, and no secret is read
 /// after the database closed.

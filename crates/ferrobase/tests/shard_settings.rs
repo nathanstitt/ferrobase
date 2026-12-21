@@ -40,6 +40,7 @@ const SHARD_KEYS: &[&str] = &[
     "convert.workers",
     "fetch.allowCidr",
     "http.port",
+    "http.publicUrl",
     "http.trustedProxy",
     "listeners.bind",
     "log.sentry.dsn",
@@ -236,8 +237,13 @@ fn the_default_cap_is_the_measured_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shard_level_key_in_org_files_refuses_the_open() {
     type Write = fn(&Path, &Path);
-    let cases: [(&str, &str, Write); 5] = [
+    let cases: [(&str, &str, Write); 7] = [
         ("http.port", ".env", |_, data| private_file(&data.join(".env"), "FERROBASE_HTTP_PORT=9137\n")),
+        // The final ruling M6: the supervisor owns the public URL of each org (the twin: S2's twin gives it in `set`).
+        ("http.publicUrl", ".env", |_, data| private_file(&data.join(".env"), "FERROBASE_HTTP_PUBLIC_URL=https://o9137.example.com\n")),
+        ("http.publicUrl", "ferrobase.toml", |_, data| {
+            private_file(&data.join("ferrobase.toml"), "[http]\npublicUrl = \"https://o9137.example.com\"\n");
+        }),
         ("serverCode.writeRuntimes", "ferrobase.toml", |_, data| {
             private_file(&data.join("ferrobase.toml"), "[serverCode]\nwriteRuntimes = 9137\n");
         }),
