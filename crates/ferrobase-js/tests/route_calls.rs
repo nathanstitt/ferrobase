@@ -1055,41 +1055,76 @@ fn a_fault_of_the_recheck_of_a_route_is_503_server_busy() {
     assert_eq!(server.count_notes_of(&alice_id()), 1, "a caller that is there writes");
 }
 
-/// The four text encodes of a route body (owner decision of 2026-12-21): `new Response(text)`, `Response.json(text)`,
-/// `new Response(new Blob([text]))` and `new Response(new TextEncoder().encode(text))`.
-const ENCODES: [&str; 4] = ["text", "json", "blob", "encoder"];
+/// The text encodes of a body (owner decision of 2026-12-21): `new Response(text)`, `Response.json(text)`,
+/// `new Response(new Blob([text]))`, `new Response(new TextEncoder().encode(text))`, the body of
+/// `new Request(.., { body: text })`, and the body of `new Response(new URLSearchParams({ t: text }))`.
+const ENCODES: [&str; 6] = ["text", "json", "blob", "encoder", "request", "form"];
 
 /// The routes of RE1 to RE4: `make(how, text)` gives the response of one encode of `text`.
 const ENCODE_ROUTES: &str = "const make = (how, text) => {
     if (how === 'text') return new Response(text)
     if (how === 'json') return Response.json(text)
     if (how === 'blob') return new Response(new Blob([text]))
+    if (how === 'request') return new Request('https://example.com/', { method: 'POST', body: text }).arrayBuffer().then((bytes) => new Response(bytes))
+    if (how === 'form') return new Response(new URLSearchParams({ t: text }))
     return new Response(new TextEncoder().encode(text))
 }
 routes.get('/sized/:how/:count', async (request, ctx) => make(ctx.params.how, '\\u00e9'.repeat(Number(ctx.params.count))))
 routes.get('/big', async () => new Response('a'.repeat(16 * 1024 * 1024)))
 ";
 
-/// The code units of RE1: one to four bytes for each character; a lone high, a lone low, two highs before a low, a low
-/// before a high, and a lone high at the end.
-const UNITS: [u16; 13] = [0x41, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x78, 0xdc00, 0xd800, 0xd83d, 0xde00, 0xdc00, 0xd800];
+/// The code units of RE1: U+0000 and the control character U+001F; one to four bytes for each character; a lone high, a
+/// lone low, two highs before a low, a low before a high, and a lone high at the end.
+const UNITS: [u16; 15] = [0x0, 0x1f, 0x41, 0xe9, 0x20ac, 0xd83d, 0xde00, 0xd800, 0x78, 0xdc00, 0xd800, 0xd83d, 0xde00, 0xdc00, 0xd800];
 
 /// The WHATWG UTF-8 of the code units `units` (`TextEncoder.encode`): a lone surrogate is U+FFFD, a pair one character.
 fn whatwg_utf8(units: &[u16]) -> Vec<u8> {
     char::decode_utf16(units.iter().copied()).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>().into_bytes()
 }
 
-/// The UTF-8 of `JSON.stringify` of the text of `units`: a lone surrogate is the escape `\udxxx`, in lower case.
+/// The UTF-8 of `JSON.stringify` of the text of `units`: a lone surrogate and a control character with no short escape
+/// are the escape `\uxxxx`, in lower case.
 fn json_utf8(units: &[u16]) -> Vec<u8> {
     let mut text = String::from("\"");
     for unit in char::decode_utf16(units.iter().copied()) {
         match unit {
+            Ok('"') => text.push_str("\\\""),
+            Ok('\\') => text.push_str("\\\\"),
+            Ok('\u{8}') => text.push_str("\\b"),
+            Ok('\t') => text.push_str("\\t"),
+            Ok('\n') => text.push_str("\\n"),
+            Ok('\u{c}') => text.push_str("\\f"),
+            Ok('\r') => text.push_str("\\r"),
+            Ok(control) if control < ' ' => text.push_str(&format!("\\u{:04x}", u32::from(control))),
             Ok(character) => text.push(character),
             Err(lone) => text.push_str(&format!("\\u{:04x}", lone.unpaired_surrogate())),
         }
     }
     text.push('"');
     text.into_bytes()
+}
+
+/// The body of `URLSearchParams({ t: text })` for the code units `units`: `t=` and the WHATWG
+/// `application/x-www-form-urlencoded` bytes of the UTF-8 of the text.
+fn form_utf8(units: &[u16]) -> Vec<u8> {
+    let mut body = b"t=".to_vec();
+    for byte in whatwg_utf8(units) {
+        match byte {
+            b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => body.push(byte),
+            b' ' => body.push(b'+'),
+            _ => body.extend_from_slice(format!("%{byte:02X}").as_bytes()),
+        }
+    }
+    body
+}
+
+/// The expected body of the encode `how` of the code units `units`.
+fn expected_of(how: &str, units: &[u16]) -> Vec<u8> {
+    match how {
+        "json" => json_utf8(units),
+        "form" => form_utf8(units),
+        _ => whatwg_utf8(units),
+    }
 }
 
 /// The settings of a route call with a call memory of `call` bytes.
@@ -1109,8 +1144,9 @@ fn body_of(server: &Server, path: &str) -> Vec<u8> {
     bytes
 }
 
-/// RE1: each text encode of a route body gives the bytes of WHATWG `TextEncoder.encode`; `Response.json` gives those of
-/// `JSON.stringify`, which escapes each lone surrogate.
+/// RE1: each text encode of a body gives the bytes of WHATWG `TextEncoder.encode`; `Response.json` gives those of
+/// `JSON.stringify`, which escapes each lone surrogate and control character; `URLSearchParams` gives the form bytes
+/// of that UTF-8.
 #[test]
 fn each_text_encode_of_a_body_gives_the_whatwg_bytes() {
     let units: Vec<String> = UNITS.iter().map(u16::to_string).collect();
@@ -1119,8 +1155,7 @@ fn each_text_encode_of_a_body_gives_the_whatwg_bytes() {
         units.join(", ")
     ));
     for how in ENCODES {
-        let expected = if how == "json" { json_utf8(&UNITS) } else { whatwg_utf8(&UNITS) };
-        assert_eq!(body_of(&server, &format!("/exact/{how}")), expected, "{how}");
+        assert_eq!(body_of(&server, &format!("/exact/{how}")), expected_of(how, &UNITS), "{how}");
     }
 }
 
@@ -1145,9 +1180,7 @@ fn no_text_encode_runs_a_js_loop_over_the_text() {
         if polls > base + 4 {
             over.push(format!("{how}: {polls} polls; one character: {base}"));
         }
-        let text = "\u{e9}".repeat(half_mib);
-        let expected = if how == "json" { format!("\"{text}\"").into_bytes() } else { text.into_bytes() };
-        assert!(bytes == expected, "{how}: the bytes differ");
+        assert!(bytes == expected_of(how, &vec![0xe9; half_mib]), "{how}: the bytes differ");
     }
     assert!(over.is_empty(), "{over:?}");
 }
@@ -1163,11 +1196,11 @@ fn a_16_mib_text_response_ends_in_the_default_turn_limit() {
 
 /// RE4: the encode of `new Response(text)` is synchronous. A wide text of 8 MiB (4 Mi times `€`) fits in a call memory
 /// of 16 MiB, but its 12 MiB WTF-8 copy does not. The route catches the error of the encode and answers `caught`, but
-/// the call still ends out of memory (a 500 and `route_failed` that names it), as an out-of-memory rejection of an
-/// async encode does. The engine makes each `InternalError` (its out-of-memory error too) an error that no `catch`
-/// gets, and `native.utf8Encode` keeps that error (it does not throw a new one). The row of `kv` proves that the text
-/// was made before the encode, so the memory ran out in the encode, not in `repeat`. The twin with 128 MiB answers the
-/// exact bytes.
+/// the call still ends out of memory (a 500 and `route_failed` that names it). The engine makes each `InternalError`
+/// (its out-of-memory error too) an error that no `catch` gets, and `native.utf8Encode` keeps that error (it does not
+/// throw a new one). The async route function does not reject its promise on such an error: the error leaves through
+/// the pending job, and the call ends through its job error. The row of `kv` proves that the text was made before the
+/// encode, so the memory ran out in the encode, not in `repeat`. The twin with 128 MiB answers the exact bytes.
 #[test]
 fn a_caught_out_of_memory_of_a_sync_encode_still_ends_the_call() {
     let count = 4 * 1024 * 1024;

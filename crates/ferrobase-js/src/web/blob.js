@@ -4,8 +4,10 @@ const TextDecoderDecode = uncurry(TextDecoder.prototype.decode)
 const MathMax = Math.max
 const MathMin = Math.min
 
-/** The text decoder of the bodies of this script: an instance of the class of the module. A text encode of a body is
- * `utf8Encode` of the module. */
+/**
+ * The text decoder of the bodies of this script: an instance of the class of the module. A text encode of a body is
+ * `utf8Encode` of the module.
+ */
 const bodyDecoder = new TextDecoder()
 
 /** The state of each `Blob`, by blob: `{ bytes, type }`. `bytes` is never changed, so a slice or a clone shares it. */
