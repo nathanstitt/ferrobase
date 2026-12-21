@@ -826,7 +826,7 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
     let data = common.data.clone();
     let registry = crate::serve_settings::registry()?;
     let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
-    tokio::task::spawn_blocking(move || reset_blocking(&data, &inputs))
+    ferrobase_log::spawn_blocking(move || reset_blocking(&data, &inputs))
         .await
         .map_err(|_| anyhow::anyhow!("the work of reset-secrets stopped before its end"))?
 }
@@ -957,7 +957,7 @@ type DirectAuth = (Arc<Auth>, Arc<UserChanges>);
 /// step reads or writes files and the database, so the work runs on the blocking pool (as `reset_directly` does).
 async fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
     let (data, inputs) = (data.to_path_buf(), inputs.clone());
-    tokio::task::spawn_blocking(move || open_direct_blocking(&data, &inputs))
+    ferrobase_log::spawn_blocking(move || open_direct_blocking(&data, &inputs))
         .await
         .map_err(|_| anyhow::anyhow!("the open of the direct path stopped before its end"))?
 }

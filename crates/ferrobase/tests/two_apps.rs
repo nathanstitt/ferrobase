@@ -88,7 +88,7 @@ fn note(id: &str) -> Value {
 
 /// A JSON request to a public route of the fixture, off the runtime of the test (`ureq` blocks).
 async fn call(url: String, body: Option<Value>) -> Value {
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         let answer = match body {
             Some(body) => ureq::post(&url).set("content-type", "application/json").send_string(&body.to_string()),
             None => ureq::get(&url).call(),
@@ -344,7 +344,7 @@ fn the_pools_differ() {
 
 /// The status and the JSON body of a `GET` of `url` with the bearer `token`, off the runtime of the test.
 async fn bearer_get(url: String, token: String) -> (u16, Value) {
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         let response = match ureq::get(&url).set("authorization", &format!("Bearer {token}")).call() {
             Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => response,

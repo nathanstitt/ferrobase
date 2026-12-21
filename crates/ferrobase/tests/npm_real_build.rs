@@ -124,7 +124,7 @@ async fn a_package_that_uses_real_packages_builds_and_runs() {
     assert_eq!((code, json["state"].as_str()), (Some(0), Some("done")), "{json}\nstderr: {stderr}");
     let server = start_app(&fixture.app, fixture.data.path());
     let url = format!("{}/api/realuse/state", server.url);
-    let (status, body) = tokio::task::spawn_blocking(move || get(&url)).await.unwrap();
+    let (status, body) = ferrobase_log::spawn_blocking(move || get(&url)).await.unwrap();
     assert_eq!(status, 200, "{body}");
     let answer: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(answer, serde_json::json!({"n": 1, "nanoid": "function"}), "{body}");

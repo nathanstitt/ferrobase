@@ -408,7 +408,7 @@ async fn serve_text(text: String) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let address = tcp.local_addr().expect("the address");
     let router = Router::new().fallback(get(move || async move { text }));
-    (address, tokio::spawn(async move { drop(axum::serve(tcp, router).await) }))
+    (address, ferrobase_spawn::spawn(async move { drop(axum::serve(tcp, router).await) }))
 }
 
 #[tokio::test]
@@ -652,7 +652,7 @@ async fn failed_steps_and_knobs() {
         let (account, _) = new_account(&server).await;
 
         let hold = server.hold(Step::NewOrder);
-        let pending = tokio::spawn({
+        let pending = ferrobase_spawn::spawn({
             let account = account.clone();
             async move { account.new_order(&NewOrder::new(&[Identifier::Dns("a.example".to_owned())])).await.map(|_| ()) }
         });

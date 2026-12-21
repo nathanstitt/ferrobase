@@ -13,8 +13,6 @@ enum Class {
     Nature,
     /// Only a test build has it (`#[cfg(test)]` or `#[cfg(feature = "test-support")]`).
     TestOnly,
-    /// Org-shaped state that a later task or plan removes.
-    Open,
 }
 
 /// One process-wide item that is permitted, and why.
@@ -171,14 +169,14 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         path: "crates/ferrobase-log/src/sentry.rs",
         item: "INSTALLED",
-        class: Class::Open,
-        reason: "Plan 9-1, Task 4: each org gets its own Sentry hub, so the one panic hook changes.",
+        class: Class::Nature,
+        reason: "Plan 9-1, ruling 17: the one panic hook of the process holds no org; it logs each panic in the span scope of the thread that panics, and the routing layer gives it to the org of the nearest org span, else to the process.",
     },
     Allowed {
         path: "crates/ferrobase-log/src/sentry.rs",
         item: "set_hook",
-        class: Class::Open,
-        reason: "Plan 9-1, Task 4: each org gets its own Sentry hub, so the one panic hook changes.",
+        class: Class::Nature,
+        reason: "Plan 9-1, ruling 17: the one panic hook of the process holds no org; it logs each panic in the span scope of the thread that panics, and the routing layer gives it to the org of the nearest org span, else to the process.",
     },
     Allowed {
         path: "crates/ferrobase-migrate/src/sql.rs",
@@ -238,8 +236,8 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         path: "crates/ferrobase/src/main.rs",
         item: "init",
-        class: Class::Open,
-        reason: "Plan 9-1, Task 4: the one global tracing subscriber with its one Delivery is org-shaped.",
+        class: Class::Nature,
+        reason: "Plan 9-1, ruling 16 (Task 4a): the process has one subscriber; in a shard its routing layer gives each line to the org of its nearest org span, and its table of orgs is a field of a value.",
     },
     Allowed {
         path: "crates/ferrobase/src/main.rs",
@@ -340,8 +338,8 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         path: "crates/ferrobase/src/test_main.rs",
         item: "init",
-        class: Class::Open,
-        reason: "Plan 9-1, Task 4: the one global tracing subscriber of the test binary is org-shaped.",
+        class: Class::Nature,
+        reason: "Plan 9-1, ruling 16 (Task 4a): the test binary has one subscriber; the routing of lines to orgs is in the routing layer, whose table of orgs is a field of a value.",
     },
 ];
 

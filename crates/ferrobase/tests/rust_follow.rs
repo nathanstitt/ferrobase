@@ -38,7 +38,7 @@ fn start(app: &Path, data: &Path) -> Server {
 /// when it hangs for `HANG_GUARD`.
 async fn call(server: &Server, method: &'static str, path: String, body: Option<Value>) -> (u16, Value) {
     let url = format!("{}{path}", server.url);
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new().timeout(HANG_GUARD).build();
         let request = agent.request(method, &url);
         let sent = match body {

@@ -1544,6 +1544,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         cache,
         watch,
         schema_version,
+        // `write_manifest` reads it from `options`.
+        inputs: _,
     } = options;
     let minify = *minify;
     let app_argument = app_argument.as_str();

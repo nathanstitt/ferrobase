@@ -65,7 +65,7 @@ async fn change_password(auth: &TestAuth, user: &TestUser, new: &str) {
 /// `ops::user_set_disabled` of `user`, as the CLI.
 async fn set_disabled(auth: &TestAuth, user: &str, disabled: bool) {
     let (service, user) = (auth.auth().clone(), user.to_string());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         ferrobase_auth::ops::user_set_disabled(&service, &ferrobase_auth::Actor::Cli { uid: 0 }, &user, disabled)
     })
     .await
@@ -77,7 +77,7 @@ async fn set_disabled(auth: &TestAuth, user: &str, disabled: bool) {
 /// alone (one condition of the validation read at a time).
 async fn system_sql(auth: &TestAuth, sql: Vec<(&'static str, Vec<String>)>) {
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             for (statement, values) in sql {
                 tx.execute(statement, rusqlite::params_from_iter(values))?;
@@ -127,7 +127,7 @@ async fn eight_requests_run_one_hash() {
     let mut calls = JoinSet::new();
     for _ in 0..8 {
         let (service, name, password) = (auth.auth().clone(), member.email.clone(), member.password.clone());
-        calls.spawn(async move { service.verify_basic(&name, &password, BasicProtocol::Dav, ip(1)).await });
+        ferrobase_spawn::spawn_in(&mut calls, async move { service.verify_basic(&name, &password, BasicProtocol::Dav, ip(1)).await });
     }
     tokio::time::timeout(HANG_GUARD, hold.reached()).await.expect("the first hash reaches the gate");
     tokio::time::timeout(HANG_GUARD, async {
@@ -155,7 +155,7 @@ async fn eight_requests_run_one_hash() {
     let mut calls = JoinSet::new();
     for _ in 0..8 {
         let (service, name, password) = (auth.auth().clone(), member.email.clone(), app.clone());
-        calls.spawn(async move { service.verify_basic(&name, &password, BasicProtocol::Dav, ip(1)).await });
+        ferrobase_spawn::spawn_in(&mut calls, async move { service.verify_basic(&name, &password, BasicProtocol::Dav, ip(1)).await });
     }
     while let Some(joined) = calls.join_next().await {
         assert_eq!(method(&joined.expect("the call ends")), Ok(BasicMethod::AppPassword { id: id.clone() }));
@@ -243,7 +243,7 @@ async fn each_credential_change_ends_the_entry_at_once() {
     filled(&auth, &frank.email, &app, ip(20)).await;
     let (reached, release) = auth.auth().hold_user_change_end();
     set_disabled(&auth, &frank.id, true).await;
-    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
     assert!(held.is_ok(), "the worker holds on the effect of the disable");
     // The disable revoked the secret at its commit: this write makes it live again.
     system_sql(&auth, vec![("UPDATE _api_tokens SET revoked_at = NULL WHERE id = ?1", vec![id])]).await;
@@ -395,7 +395,7 @@ async fn a_dropped_flight_frees_its_waiters() {
     let before = hashes(&auth);
     let call = || {
         let (service, name, password) = (auth.auth().clone(), member.email.clone(), member.password.clone());
-        tokio::spawn(async move { service.verify_basic(&name, &password, BasicProtocol::Dav, ip(1)).await })
+        ferrobase_spawn::spawn(async move { service.verify_basic(&name, &password, BasicProtocol::Dav, ip(1)).await })
     };
     let flight = call();
     tokio::time::timeout(HANG_GUARD, hold.reached()).await.expect("the flight's hash reaches the gate");

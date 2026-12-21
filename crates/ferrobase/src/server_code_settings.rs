@@ -9,7 +9,7 @@
 use std::{collections::BTreeMap, num::NonZero, sync::Arc, time::Duration};
 
 use anyhow::bail;
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
 use ferrobase_data::HookLimits;
 use ferrobase_js::{EgressSettings, JobSettings, PoolSettings, RuntimeSettings};
 use ipnet::IpNet;
@@ -143,20 +143,27 @@ const ROUTE_FLAGS: [(&str, &str); 8] = [
     ("fetch.connections", "--fetch-connections"),
 ];
 
-/// The key of a server code setting that is not repeated: a deployment value, so a flag, the env or the file.
+/// The key of a server code setting that is not repeated: a deployment value, so a flag, the env or the file. A key of
+/// the org.
 const fn code_key(key: &'static str) -> KeySpec {
-    KeySpec { key, place: Place::Deployment, repeat: false }
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Org }
+}
+
+/// The key of a size of the pool (plan 9-1, ruling 11): a key of the shard, as the shard gives each org its sizes.
+const fn size_key(key: &'static str) -> KeySpec {
+    KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
 }
 
 impl ServerCodeSettings {
     /// The 26 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
-    /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value.
+    /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool are keys
+    /// of the shard.
     pub const KEYS: &'static [KeySpec] = &[
-        code_key("serverCode.writeRuntimes"),
-        code_key("serverCode.sharedThreads"),
-        code_key("serverCode.runtimeMemoryMb"),
-        code_key("serverCode.sharedCallMemoryMb"),
-        code_key("serverCode.sharedThreadMemoryMb"),
+        size_key("serverCode.writeRuntimes"),
+        size_key("serverCode.sharedThreads"),
+        size_key("serverCode.runtimeMemoryMb"),
+        size_key("serverCode.sharedCallMemoryMb"),
+        size_key("serverCode.sharedThreadMemoryMb"),
         code_key("serverCode.sharedTurnLimitMs"),
         code_key("serverCode.sharedIdleRuntimes"),
         code_key("serverCode.serverSessions"),
@@ -183,7 +190,9 @@ impl ServerCodeSettings {
         code_key("routes.bodyLimitMb"),
         code_key("routes.streamLimitMb"),
         code_key("routes.streamLimitMs"),
-        KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true },
+        // A key of the shard: the ranges open hosts of the shard to the server code of an org. An org may only narrow
+        // them (`shard_settings::org_start`).
+        KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true, level: Level::Shard },
         code_key("fetch.calls"),
         code_key("fetch.connections"),
     ];
@@ -493,7 +502,7 @@ impl RouteFlags {
 
 /// The ranges of a key of a list kind from the layers (a list, or one text with the ranges between commas); `None`
 /// when no layer has the key. Each range has the rule of `--fetch-allow-cidr`.
-fn ranges_from(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(Vec<IpNet>, Source)>> {
+pub(crate) fn ranges_from(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(Vec<IpNet>, Source)>> {
     let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
     let Raw::Texts(texts) = raw else { bail!("the setting {key} ({}): must be a list of texts", source.describe(key)) };
     let parse = cidr();

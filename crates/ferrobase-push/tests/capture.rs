@@ -222,7 +222,7 @@ fn c5_a_file_that_is_not_regular_is_refused() {
     // With no reader a blocking open would wait for ever: the open must return, and refuse.
     let (sender, receiver) = std::sync::mpsc::channel();
     let data = dir.path().to_owned();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let _ = sender.send(Capture::open(&data).is_err());
     });
     let refused = receiver.recv_timeout(HANG_GUARD).expect("the open of a FIFO returned");

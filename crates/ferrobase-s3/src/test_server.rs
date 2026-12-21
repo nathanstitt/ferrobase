@@ -176,7 +176,7 @@ impl S3Server {
             stall_dropped: Arc::new(watch::Sender::new(0)),
         });
         let router = Router::new().fallback(handle).with_state(Arc::clone(&shared));
-        let task = tokio::spawn(async move {
+        let task = ferrobase_spawn::spawn(async move {
             // The server ends only when the task is aborted; an accept error of a test machine is not an event of a test.
             let _ = axum::serve(listener, router).await;
         });

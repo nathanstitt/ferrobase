@@ -40,6 +40,9 @@ pub struct BuildArgs {
     pub app: PathBuf,
     /// The output directory.
     pub out: PathBuf,
+    /// `--data`: build the package set of a data directory with the options of the build of `serve` (see
+    /// [`data_options`]); `source_maps`, `minify` and `react_compiler` are then not read.
+    pub data: Option<DataBuild>,
     /// The directory for the source maps; none means no source maps.
     pub source_maps: Option<PathBuf>,
     /// Minify the JavaScript and the CSS.
@@ -54,6 +57,32 @@ pub struct BuildArgs {
     pub react_compiler: bool,
     /// The React Compiler cache directory (`--cache`); none means no cache.
     pub cache: Option<PathBuf>,
+}
+
+/// The data directory of `ferrobase build --data` and the layers of its org, as the open of the org in a shard gets them
+/// (plan 9-1, ruling 7).
+#[derive(Clone)]
+pub struct DataBuild {
+    /// The data directory.
+    pub dir: PathBuf,
+    /// The settings of the supervisor (`--set <key>=<value>`), above all other layers.
+    pub set: std::collections::BTreeMap<String, String>,
+    /// The env file of the supervisor (`--env-file`); none: no values. The environment of the process is never read.
+    pub env_file: Option<PathBuf>,
+    /// `--allow-acl`: an access control list on the data directory does not refuse the build, as for `serve`.
+    pub allow_acl: bool,
+}
+
+/// The keys of `set` only: a value can be a secret.
+impl std::fmt::Debug for DataBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataBuild")
+            .field("dir", &self.dir)
+            .field("set", &self.set.keys().collect::<Vec<_>>())
+            .field("env_file", &self.env_file)
+            .field("allow_acl", &self.allow_acl)
+            .finish()
+    }
 }
 
 /// What a build did.
@@ -248,7 +277,9 @@ impl Interrupt {
         let mut term = signal(SignalKind::terminate())?;
         let (sender, received) = tokio::sync::watch::channel(None);
         let (counter, count) = tokio::sync::watch::channel(0_u32);
-        tokio::spawn(async move {
+        // The signals of the whole process: a detached task, with no span of its caller (the rule of
+        // `ferrobase_log::spawn`). The task lives as long as the process: its handle is dropped, which does not stop it.
+        drop(ferrobase_log::spawn_detached(async move {
             // The process keeps the handlers: each later signal is counted, and a command can act on it.
             loop {
                 let name = tokio::select! {
@@ -258,7 +289,7 @@ impl Interrupt {
                 sender.send_if_modified(|first| first.is_none() && first.replace(name).is_none());
                 counter.send_modify(|count| *count = count.saturating_add(1));
             }
-        });
+        }));
         Ok(Self { received, count })
     }
 
@@ -364,7 +395,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
         None => None,
     };
     let time_limit = limits.time;
-    let mut task = tokio::spawn(task);
+    let mut task = ferrobase_log::spawn(task);
     enum Stopped {
         Time,
         Memory,
@@ -457,17 +488,29 @@ pub(crate) async fn run_limited<T: Send + 'static>(
 /// The steps: the schemas, the server code, the web app.
 async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
-    // A build checks the schemas and writes no schema version; the manager roles are a setting of `serve`.
-    let rust = crate::rust_packages::compiled_in().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
-    // A build has no data directory, so no operator rows: an operator package is built at the start that loads it.
-    let app = App::load(&args.app, &[], rust).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    // With `--data`, the lock of the data directory is held to the end of the steps: no server starts on it, and no
+    // operation changes its set, while the set is built.
+    let (app, loaded) = match &args.data {
+        Some(data) => {
+            let (app, loaded) = load_with_data(&args.app, &args.out, data).await?;
+            (app, Some(loaded))
+        }
+        None => {
+            // A build with no data directory writes no schema version; the manager roles are a setting of `serve`.
+            let rust = crate::rust_packages::compiled_in().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
+            // No data directory, so no operator rows: an operator package is built at the start that loads it.
+            (App::load(&args.app, &[], rust).await.map_err(|e| failure_of(&e, "app_invalid"))?, None)
+        }
+    };
+    // The app argument of the bundles: `serve` gives the directory of the loaded app, so a build of `--data` does too.
+    let app_argument = if args.data.is_some() { app.dir.clone() } else { args.app.clone() };
     // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).
     let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let server_bundle = check_server_code(&app, &fields_modules, &args.app).await?;
+    let server_bundle = check_server_code(&app, &fields_modules, &app_argument).await?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
     // holds no template) does not change (plan 1e-3, ruling 5).
     crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
@@ -475,13 +518,13 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     tracing::info!("building the web app");
     let stale_types = crate::types_command::stale_declaration_warnings(&app, &args.app).map_err(|e| failure_of(&e, "app_invalid"))?;
     crate::backend::set_watch_packages(&watch, &app);
-    let options = BuildOptions {
+    let mut options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
         server_fields_modules: fields_modules,
-        app_argument: args.app.to_string_lossy().into_owned(),
+        app_argument: app_argument.to_string_lossy().into_owned(),
         // The one build of the server code: the output gets the modules that the check loaded.
         server_bundle: Some(server_bundle),
         react_compiler: react_compiler_option(args.react_compiler),
@@ -492,11 +535,101 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
         // server does not close it for one; it still closes it for its build id (a page of another client build id, and
         // any field-less socket when the generation changes). `serve` builds its own output with the define.
         schema_version: None,
+        inputs: None,
     };
+    if let Some(loaded) = &loaded {
+        data_options(&mut options, &app, loaded)?;
+    }
     let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
     output.warnings.extend(stale_types);
-
+    // The lock of the data directory goes after the output is in place.
+    drop(loaded);
     Ok(output)
+}
+
+/// What a build of `--data` read from the data directory, beside the app.
+struct DataLoaded {
+    /// The lock of the data directory, held to the end of the steps: no server starts on it, and no operation changes
+    /// its set, while the set is built.
+    _lock: std::fs::File,
+    /// The manager roles of the layers of the org.
+    manager_roles: Vec<String>,
+    /// The public env values of the layers of the org ([`crate::public_env`]).
+    public_env: ferrobase_build::BuildEnv,
+    /// The data directory, whose npm lock the inputs record.
+    data: PathBuf,
+}
+
+/// The app of `--data`: the app `app_dir` with the operator packages that `_packages` of the data directory names and the
+/// manager roles of the layers of the org, as the open of the org loads it (`App::load_in`). The layers are those of an
+/// open in a shard ([`crate::shard_settings::build_layers`]): the `set` and the env file of the supervisor,
+/// `<data>/.env`, `<data>/ferrobase.toml` and the app's `package.json`; the environment of the process is not read.
+/// Before the load, the npm store is filled from the lockfile of the database and the module tree is made again, as a
+/// start does. A data directory with no database has no operator rows: its set is the base set of the app.
+///
+/// # Errors
+/// `data_dir_locked` when a server holds the directory; the refusals of the layers (`shard_level_key`,
+/// `private_target`, a setting that does not read); `package_store_missing` and the other failures of the npm store;
+/// the failures of the load of the app.
+async fn load_with_data(app_dir: &std::path::Path, out: &std::path::Path, data: &DataBuild) -> Result<(App, DataLoaded), BuildFailure> {
+    let dir = data.dir.as_path();
+    let read = crate::seed_run::off_the_workers(|| -> anyhow::Result<_> {
+        crate::check_data_dir(dir, data.allow_acl)?;
+        let lock = crate::lock_data_dir(dir)?;
+        let (layers, registry) = crate::shard_settings::build_layers(&data.set, data.env_file.as_deref(), dir, app_dir, out)?;
+        Ok((lock, layers, registry))
+    });
+    let (lock, layers, registry) = read.map_err(|e| refusal_failure(&e, "data_dir_invalid"))?;
+    // The manager roles only: auth needs a public URL to load, and the build makes no link.
+    let mut auth_layers = layers.clone();
+    if !data.set.contains_key("http.publicUrl") {
+        auth_layers.flags.push(("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string()));
+    }
+    let (auth, env_values) = crate::load_auth_settings(auth_layers, &registry).map_err(|e| refusal_failure(&e, "invalid_config"))?;
+    let server_code = crate::serve_settings::server_code_of(crate::ServerCodeFlags::default(), &layers, &registry)
+        .map_err(|e| refusal_failure(&e, "invalid_config"))?;
+    let npm = || crate::npm_source::settings_of(dir, &layers, &registry, &env_values, server_code.fetch_allow_cidr.clone());
+    let refilled = crate::npm_source::refill_store(dir, app_dir, npm).await.map_err(|e| failure_of(&e, "package_store_missing"))?;
+    if !refilled.fetched.is_empty() {
+        tracing::info!(count = refilled.fetched.len(), "npm_store_refilled: the store had no entry of {}", refilled.fetched.join(", "));
+    }
+    let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(dir))
+        .map_err(|e| failure_of(&e, "data_dir_invalid"))?;
+    let rust = crate::rust_packages::available().map_err(|e| failure_of(&anyhow::Error::new(e), "app_invalid"))?;
+    let app = App::load_in(app_dir, dir, &auth.manager_roles, rust, &operator).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    let public_env = crate::public_env(&layers);
+    Ok((app, DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env, data: data.dir.clone() }))
+}
+
+/// The failure for an error of the data directory: the code of a [`crate::StartRefusal`] in its chain (such as
+/// `data_dir_locked`), else as [`failure_of`].
+fn refusal_failure(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
+    match error.chain().find_map(|cause| cause.downcast_ref::<crate::StartRefusal>()) {
+        Some(refusal) => BuildFailure::one(Diagnostic::new(refusal.code, refusal.message.clone())),
+        None => failure_of(error, fallback_code),
+    }
+}
+
+/// The options of a build of `--data`: those of the build that `serve` makes into `<data>/build` (`crate::build_web`), so
+/// that the build id is the same for the same values. No minify, no source maps, React Compiler as the app sets it, the
+/// schema version of the app as a define, and the public env values of the layers of the org ([`DataLoaded::public_env`]:
+/// the env file of the supervisor, then `<data>/.env`; never the environment of the process). The build also reads the
+/// `.env` files of the app, as each build does. The cache stays the one of `--cache`, which changes no output.
+/// `build.json` gets the inputs of the set ([`crate::prebuilt_inputs`]), which the open of the org compares.
+///
+/// # Errors
+/// A schema version that cannot be computed, or a package directory that cannot be read.
+fn data_options(options: &mut BuildOptions, app: &App, loaded: &DataLoaded) -> Result<(), BuildFailure> {
+    options.minify = false;
+    options.source_maps = SourceMaps::None;
+    options.react_compiler = ferrobase_build::ReactCompiler::FromApp;
+    options.env = loaded.public_env.clone();
+    options.schema_version = Some(crate::backend::schema_version_of(app).map_err(|e| failure_of(&e, "app_invalid"))?);
+    let beside =
+        crate::prebuilt_inputs::Beside { manager_roles: &loaded.manager_roles, public_env: &loaded.public_env, data: &loaded.data };
+    let inputs = crate::seed_run::off_the_workers(|| crate::prebuilt_inputs::of_app(app, &beside));
+    options.inputs = Some(inputs.map_err(|e| failure_of(&e, "app_invalid"))?);
+    Ok(())
 }
 
 /// The React Compiler option of a build command: the app's setting, or off (`--no-react-compiler`).
@@ -629,6 +762,7 @@ mod tests {
             let args = BuildArgs {
                 app: PathBuf::from("/nonexistent-app-directory"),
                 out: PathBuf::from("/nonexistent-out-directory/web"),
+                data: None,
                 source_maps: None,
                 minify: true,
                 max_memory_mb: None,

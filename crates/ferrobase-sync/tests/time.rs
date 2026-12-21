@@ -44,7 +44,7 @@ async fn let_tasks_run() {
 #[tokio::test]
 async fn sleep_ends_when_the_clock_passes() {
     let clock = TestClock::at(START);
-    let sleeper = tokio::spawn(clock.sleep_until(START + 10_000));
+    let sleeper = ferrobase_spawn::spawn(clock.sleep_until(START + 10_000));
     guarded("the sleeper registers", clock.sleeping(1)).await;
     clock.advance(ms(9_999));
     let_tasks_run().await;
@@ -56,7 +56,8 @@ async fn sleep_ends_when_the_clock_passes() {
 #[tokio::test]
 async fn sleepers_wake_in_time_order() {
     let clock = TestClock::at(START);
-    let sleepers: Vec<_> = [1_000, 2_000, 3_000].into_iter().map(|after| tokio::spawn(clock.sleep_until(START + after))).collect();
+    let sleepers: Vec<_> =
+        [1_000, 2_000, 3_000].into_iter().map(|after| ferrobase_spawn::spawn(clock.sleep_until(START + after))).collect();
     guarded("three sleepers register", clock.sleeping(3)).await;
     clock.advance(ms(2_000));
     let mut sleepers = sleepers.into_iter();
@@ -117,7 +118,7 @@ async fn every_runs_once_for_each_period() {
 #[tokio::test]
 async fn until_gives_none_at_the_time() {
     let clock = TestClock::at(START);
-    let waiting = tokio::spawn({
+    let waiting = ferrobase_spawn::spawn({
         let clock = clock.clone();
         async move { until(&clock, START + 10_000, std::future::pending::<()>()).await }
     });
@@ -131,7 +132,7 @@ async fn until_gives_none_at_the_time() {
 #[tokio::test]
 async fn timer_clock_goes_back() {
     let clock = TestClock::at(START);
-    let sleeper = tokio::spawn(clock.sleep_until(START + HOUR));
+    let sleeper = ferrobase_spawn::spawn(clock.sleep_until(START + HOUR));
     let count = Arc::new(AtomicUsize::new(0));
     let (sender, mut runs) = mpsc::unbounded_channel();
     let task = every("count", Arc::new(clock.clone()), ms(HOUR), counting_work(&count, sender)).expect("a period above 0");
@@ -223,7 +224,7 @@ fn wall() -> (TestClock, WallTimer<TestClock>) {
 #[tokio::test(start_paused = true)]
 async fn a_relative_wait_is_not_stretched_when_the_wall_clock_goes_back() {
     let (clock, timer) = wall();
-    let waiting = tokio::spawn(timer.sleep(Duration::from_secs(10)));
+    let waiting = ferrobase_spawn::spawn(timer.sleep(Duration::from_secs(10)));
     tokio::task::yield_now().await;
     clock.set(START - 2 * HOUR);
     tokio::time::advance(Duration::from_millis(9_999)).await;
@@ -236,7 +237,7 @@ async fn a_relative_wait_is_not_stretched_when_the_wall_clock_goes_back() {
 #[tokio::test(start_paused = true)]
 async fn a_jump_forward_ends_an_absolute_wait_at_the_next_step() {
     let (clock, timer) = wall();
-    let waiting = tokio::spawn(timer.sleep_until(START + 10 * 60_000));
+    let waiting = ferrobase_spawn::spawn(timer.sleep_until(START + 10 * 60_000));
     tokio::task::yield_now().await;
     // The wall clock jumps past the time (a suspend, or a set of the clock): the wait ends at its next step,
     // which comes after at most 60 s of tokio's time.
@@ -245,7 +246,7 @@ async fn a_jump_forward_ends_an_absolute_wait_at_the_next_step() {
     guarded("an absolute wait ends at the step after the jump", waiting).await.expect("the task");
     // The positive control: with no jump, an absolute wait of 10 minutes does not end after 60 s.
     let (_clock, timer) = wall();
-    let waiting = tokio::spawn(timer.sleep_until(START + 10 * 60_000));
+    let waiting = ferrobase_spawn::spawn(timer.sleep_until(START + 10 * 60_000));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(60)).await;
     tokio::task::yield_now().await;

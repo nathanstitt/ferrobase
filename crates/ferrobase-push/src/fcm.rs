@@ -304,7 +304,7 @@ impl Fcm {
     async fn read_account(&self) -> (u64, Result<ServiceAccount, PushError>) {
         let secret = Arc::clone(&self.secret);
         // The read can block, and the key check is work for the CPU: both leave the async thread.
-        let read = tokio::task::spawn_blocking(move || match secret.read() {
+        let read = ferrobase_spawn::spawn_blocking(move || match secret.read() {
             Ok(json) => {
                 let digest = digest_of(json.as_ref().map(|text| text.as_str()));
                 (digest, json.ok_or(PushError::NotConfigured).and_then(|json| ServiceAccount::parse(&json)))

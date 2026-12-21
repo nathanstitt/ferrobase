@@ -133,7 +133,7 @@ fn mapped_columns(mapping: &Mapping, input: &Value) -> Option<(BTreeSet<String>,
 async fn columns_of(state: &DavState, address: &str) -> Option<BTreeSet<String>> {
     let data = state.cx.system()?;
     let address = address.to_string();
-    let def = tokio::task::spawn_blocking(move || data.collection_def(&address)).await.ok()?.ok()??;
+    let def = ferrobase_spawn::spawn_blocking(move || data.collection_def(&address)).await.ok()?.ok()??;
     Some(def.fields.into_keys().collect())
 }
 

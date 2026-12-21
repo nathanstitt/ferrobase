@@ -4,18 +4,18 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
-use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
 use ferrobase_data::seed::SeedStart;
 use ferrobase_js::seed::SeedEnv;
 
 use crate::serve_settings::scalar;
 
 /// The keys `seed.clock`, `seed.env` and `seed.limitMs` (rulings 13, 18, 46). `serve_settings::registry()` and
-/// `dev_registry()` add them.
+/// `dev_registry()` add them. Each is a key of the org.
 pub const KEYS: &[KeySpec] = &[
-    KeySpec { key: "seed.clock", place: Place::Start, repeat: false },
-    KeySpec { key: "seed.env", place: Place::Start, repeat: false },
-    KeySpec { key: "seed.limitMs", place: Place::Start, repeat: false },
+    KeySpec { key: "seed.clock", place: Place::Start, repeat: false, level: Level::Org },
+    KeySpec { key: "seed.env", place: Place::Start, repeat: false, level: Level::Org },
+    KeySpec { key: "seed.limitMs", place: Place::Start, repeat: false, level: Level::Org },
 ];
 
 /// The default call limit and turn limit of a seed, in ms (ruling 46).
@@ -33,7 +33,7 @@ pub fn seed_start_of(layers: &Layers, registry: &Registry) -> anyhow::Result<See
     match text.as_str() {
         "fixed" => Ok(SeedStart::Fixed),
         "today" => Ok(SeedStart::Today),
-        _ => Err(anyhow!("invalid_config: the setting seed.clock ({}): must be fixed or today", source.describe("seed.clock"))),
+        _ => Err(crate::invalid_config(format!("the setting seed.clock ({}): must be fixed or today", source.describe("seed.clock")))),
     }
 }
 
@@ -68,7 +68,7 @@ pub fn seed_limit_of(flag: Option<u64>, layers: &Layers, registry: &Registry) ->
     };
     match value {
         Some(ms) if (1..=MAX_LIMIT_MS).contains(&ms) => Ok(Duration::from_millis(ms)),
-        _ => Err(anyhow!("invalid_config: the seed limit ({from}) must be a whole number of ms from 1 to {MAX_LIMIT_MS}")),
+        _ => Err(crate::invalid_config(format!("the seed limit ({from}) must be a whole number of ms from 1 to {MAX_LIMIT_MS}"))),
     }
 }
 
@@ -79,7 +79,7 @@ fn text_of(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Op
         Some((Raw::Json(serde_json::Value::String(text)), source)) => Ok(Some((text, source))),
         Some((Raw::Json(serde_json::Value::Number(number)), source)) => Ok(Some((number.to_string(), source))),
         Some((Raw::Json(_), source)) => {
-            Err(anyhow!("invalid_config: the setting {key} ({}): must be a text or a number", source.describe(key)))
+            Err(crate::invalid_config(format!("the setting {key} ({}): must be a text or a number", source.describe(key))))
         }
         _ => scalar(layers, registry, key),
     }

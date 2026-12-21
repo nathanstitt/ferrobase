@@ -60,6 +60,8 @@ pub enum PutError {
     NoSpace,
     /// The disk or the database failed.
     Storage(String),
+    /// The app is in read-only mode (plan 9-1, ruling 14): no row was made.
+    ReadOnly,
 }
 
 /// A local copy of the bytes of a blob, for a decode. The temp file goes with the value.
@@ -226,6 +228,9 @@ pub struct Files {
 const DEFAULT_UPLOAD_SLOTS: usize = 64;
 
 fn storage_error(error: &DbError) -> PutError {
+    if error.code == "read_only" {
+        return PutError::ReadOnly;
+    }
     PutError::Storage(format!("the file store failed ({})", error.code))
 }
 
@@ -354,7 +359,7 @@ impl Files {
     /// Runs a database op on a blocking thread.
     pub(super) async fn run(&self, op: FilesOp) -> Result<FilesAnswer, DbError> {
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || database.files(op)).await.map_err(|_| db_failed("database"))?
+        ferrobase_spawn::spawn_blocking(move || database.files(op)).await.map_err(|_| db_failed("database"))?
     }
 
     /// Stores an upload: streams `body` to a temp file with its SHA-256, then makes the blob and the row.
@@ -395,7 +400,7 @@ impl Files {
     async fn start_hash(&self, hash: String) -> Result<PendingGuard, DbError> {
         let database = self.database.clone();
         let pending = self.pending.clone();
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             // The hash is pending before its intent, so that no sweep deletes the blob between the rename and the row.
             let guard = PendingGuard::new(&pending, hash.clone());
             database.files(FilesOp::Intent { hash })?;

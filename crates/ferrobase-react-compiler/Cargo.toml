@@ -35,6 +35,8 @@ sha2 = { workspace = true }
 # The walk of a large app (examples/corpus.rs) and the trees of its tests.
 walkdir = { workspace = true }
 tempfile = { workspace = true }
+# The threads of the tests and of examples/corpus.rs (the lint `disallowed_methods` refuses a plain spawn).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 
 # The local run on a large app. `cargo test` also runs its unit tests.
 [[example]]

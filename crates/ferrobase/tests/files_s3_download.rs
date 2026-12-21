@@ -391,7 +391,7 @@ async fn a_full_set_of_streams_is_503() {
 
     let held = server.hold("GET");
     let router = scene.router.clone();
-    let first = tokio::spawn({
+    let first = ferrobase_log::spawn({
         let request = request("GET", Some(&a), &path, &[]);
         async move { send_to(&router, request).await }
     });

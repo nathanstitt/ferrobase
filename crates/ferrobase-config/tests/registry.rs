@@ -1,9 +1,9 @@
 //! The registry of keys: the env names, the rules of the key set and the lists.
 
-use ferrobase_config::{KeySpec, Place, Registry};
+use ferrobase_config::{KeySpec, Level, Place, Registry};
 
 const fn start(key: &'static str) -> KeySpec {
-    KeySpec { key, place: Place::Start, repeat: false }
+    KeySpec { key, place: Place::Start, repeat: false, level: Level::Org }
 }
 
 #[test]
@@ -91,9 +91,9 @@ fn r9_an_error_shows_its_message() {
 #[test]
 fn a_repeated_secret_key_is_listed_apart() {
     let keys = [
-        KeySpec { key: "a.token", place: Place::Secret, repeat: false },
-        KeySpec { key: "a.tokens", place: Place::Secret, repeat: true },
-        KeySpec { key: "a.list", place: Place::Deployment, repeat: true },
+        KeySpec { key: "a.token", place: Place::Secret, repeat: false, level: Level::Org },
+        KeySpec { key: "a.tokens", place: Place::Secret, repeat: true, level: Level::Org },
+        KeySpec { key: "a.list", place: Place::Deployment, repeat: true, level: Level::Shard },
     ];
     let registry = Registry::new(keys).unwrap();
     assert_eq!(registry.repeat_secret_keys().collect::<Vec<_>>(), vec!["a.tokens"]);

@@ -490,18 +490,18 @@ async fn invite_checks_run_inside_the_write() {
             let (reached, release) = auth.auth().hold_admin_write();
             let acting = {
                 let (service, actor, id) = (auth.auth().clone(), actor.clone(), id.clone());
-                std::thread::spawn(move || op(&service, &actor, &id))
+                ferrobase_spawn::spawn_thread(move || op(&service, &actor, &id))
             };
-            tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
+            ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
             if demote {
                 let (service, admin_id, cli) = (auth.auth().clone(), admin.id.clone(), cli.clone());
-                tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_role(&service, &cli, &admin_id, "member"))
+                ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_role(&service, &cli, &admin_id, "member"))
                     .await
                     .expect("the change ends")
                     .expect("a demotion");
             }
             release.send(()).expect("the op waits");
-            let result = tokio::task::spawn_blocking(move || acting.join().expect("the op ends")).await.expect("the wait ends");
+            let result = ferrobase_spawn::spawn_blocking(move || acting.join().expect("the op ends")).await.expect("the wait ends");
             if demote {
                 let error = result.expect_err(what);
                 assert_eq!(error.code, "forbidden", "{what}: {error:?}");
@@ -554,7 +554,7 @@ async fn invite_accept_refuses_a_disabled_user() {
     let gone = accept(&auth, &invite_token).await;
     assert_eq!((gone.status, code(&gone).as_str()), (400, "invalid_token"), "{gone:?}");
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             for (hash, kind, user, sent_to, created_by, created_at, expires_at) in &rows {
                 tx.execute(

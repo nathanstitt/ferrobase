@@ -136,7 +136,7 @@ pub fn every(
     }
     // The first period starts at the call, not when the task first runs.
     let first = timer.sleep(period);
-    Ok(Every(tokio::spawn(async move {
+    Ok(Every(ferrobase_spawn::spawn(async move {
         let mut next = first;
         loop {
             next.await;

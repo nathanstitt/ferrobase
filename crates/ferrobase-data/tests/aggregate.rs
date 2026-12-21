@@ -761,7 +761,7 @@ fn the_groups_are_the_state_at_their_seq_while_a_writer_commits() {
     let request = query(&[], vec![count(), measure(AggregateFn::Sum, Some("size"), "size")]);
     let by_project = query(&["project"], vec![count()]);
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
+        let writer = ferrobase_spawn::spawn_scoped(scope, || {
             let mut k = 0_u64;
             while !stop.load(Ordering::Relaxed) && k < 5_000 {
                 k += 1;

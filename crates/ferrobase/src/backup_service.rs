@@ -223,7 +223,7 @@ impl BackupService {
         // The set runs in a task of its own that holds the guard: a caller that is dropped (a closed control connection, an
         // aborted schedule) does not drop the set in the middle, and the mutex stays held until the set and its blocking
         // copy have ended. The stop waits for the mutex.
-        let task = tokio::spawn(async move {
+        let task = ferrobase_log::spawn(async move {
             let _guard = guard;
             let done = service.run_locked(kind).await;
             service.runs.send_modify(|count| *count += 1);
@@ -276,7 +276,7 @@ impl BackupService {
                 // The rule of `backup.dir` at each run (a link may have appeared since the start); the checked path is the
                 // path that is opened.
                 let dir = checked_dir(dir, &self.data).map_err(|_| BackupError::UnsafeTarget)?;
-                let opening = tokio::task::spawn_blocking(move || LocalTarget::open(&dir));
+                let opening = ferrobase_log::spawn_blocking(move || LocalTarget::open(&dir));
                 Ok(Opened::Local(opening.await.map_err(|_| BackupError::Internal)??))
             }
         }
@@ -286,7 +286,7 @@ impl BackupService {
     /// is not the database id: a data step, an unclean stop and `ferrobase data new-id` keep it.
     async fn owner_id(&self) -> Result<String, BackupError> {
         let database = self.database.clone();
-        let made = tokio::task::spawn_blocking(move || database.with_writer(|conn| ferrobase_data::ensure_backup_owner_id(conn)))
+        let made = ferrobase_log::spawn_blocking(move || database.with_writer(|conn| ferrobase_data::ensure_backup_owner_id(conn)))
             .await
             .map_err(|_| BackupError::Internal)?;
         match made {
@@ -299,7 +299,7 @@ impl BackupService {
     /// The backup owner id of the database, read and never made (for a list): `None` before the first set.
     async fn read_owner_id(&self) -> Result<Option<String>, BackupError> {
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || database.backup_owner_id().map_err(|_| BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR)))
+        ferrobase_log::spawn_blocking(move || database.backup_owner_id().map_err(|_| BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR)))
             .await
             .map_err(|_| BackupError::Internal)?
     }
@@ -307,7 +307,7 @@ impl BackupService {
     /// The connection of the copy (its own, read only).
     async fn source_connection(&self) -> Result<rusqlite::Connection, BackupError> {
         let file = database_file(&self.data.join("db"));
-        tokio::task::spawn_blocking(move || open_source(&file)).await.map_err(|_| BackupError::Internal)?
+        ferrobase_log::spawn_blocking(move || open_source(&file)).await.map_err(|_| BackupError::Internal)?
     }
 
     async fn run_locked(&self, kind: Kind) -> Result<Value, BackupError> {
@@ -414,16 +414,15 @@ fn private_dir(dir: &Path) -> anyhow::Result<()> {
 /// One HEAD of the bucket on a runtime of its own: a refusal stops the start, an outage does not.
 fn probe(target: &S3Target, config: &S3Config) -> anyhow::Result<()> {
     let probed = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| anyhow!("cannot start the probe of the backup target"))?;
-                Ok::<_, anyhow::Error>(runtime.block_on(target.probe()))
-            })
-            .join()
-            .map_err(|_| anyhow!("the probe of the backup target panicked"))?
+        ferrobase_log::spawn_scoped(scope, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| anyhow!("cannot start the probe of the backup target"))?;
+            Ok::<_, anyhow::Error>(runtime.block_on(target.probe()))
+        })
+        .join()
+        .map_err(|_| anyhow!("the probe of the backup target panicked"))?
     })?;
     let Err(error) = probed else { return Ok(()) };
     let (bucket, endpoint) = (config.bucket(), config.endpoint().as_str());
@@ -487,7 +486,7 @@ pub fn start_schedule(service: &Arc<BackupService>, clock: Arc<dyn Clock>) -> Ba
         return BackupGuard { handle: None, service: service.clone() };
     }
     let task_service = service.clone();
-    let handle = tokio::spawn(async move {
+    let handle = ferrobase_log::spawn(async move {
         let service = task_service;
         while let Some(at) = service.schedule.as_ref().and_then(|spec| spec.next_after(clock.now_ms())) {
             // A wait can end before its time (the contract of `Clock::sleep_until`: the wall clock can step back).

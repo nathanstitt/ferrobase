@@ -166,7 +166,7 @@ async fn missed_files_of_new_directories() -> Vec<PathBuf> {
         let threads: Vec<_> = (0..THREADS)
             .map(|thread| {
                 let root = dir.root.clone();
-                std::thread::spawn(move || (0..DIRECTORIES).map(|i| make(&root, thread, i)).collect::<Vec<_>>())
+                ferrobase_log::spawn_thread(move || (0..DIRECTORIES).map(|i| make(&root, thread, i)).collect::<Vec<_>>())
             })
             .collect();
         threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
@@ -255,7 +255,7 @@ async fn a_cancelled_next_loses_no_change() {
     let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
     let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
     let root = dir.root.clone();
-    let writer = std::thread::spawn(move || {
+    let writer = ferrobase_log::spawn_thread(move || {
         (0..FILES)
             .map(|i| {
                 let path = root.join(format!("c{i}.ts"));

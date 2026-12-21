@@ -24,6 +24,7 @@ ferrobase-data = { path = "../ferrobase-data" }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 url.workspace = true
 rustls-pki-types.workspace = true
 zeroize.workspace = true

@@ -185,7 +185,7 @@ fn start_logged(data: &Path) -> Logged {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (send, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in BufReader::new(stderr).lines() {
             let Ok(line) = line else { break };
             if send.send(line).is_err() {
@@ -442,7 +442,7 @@ fn new_key() -> String {
 /// nothing; no key, or no secret, is refused by the name of its env variable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_s3_target() {
-    let deployment = tokio::task::spawn_blocking(|| deployment("l5")).await.unwrap();
+    let deployment = ferrobase_log::spawn_blocking(|| deployment("l5")).await.unwrap();
     let s3 = S3Server::start(Arc::new(ferrobase_data::SystemClock), BUCKET, "us-east-1", KEY_ID, S3_SECRET).await;
     let key = new_key();
     let other_key = new_key();
@@ -450,7 +450,7 @@ async fn an_s3_target() {
     let data = deployment.data().to_path_buf();
     let secrets = [key.as_str(), other_key.as_str()];
     // The child runs on a blocking thread: the S3 server of the test is served by this runtime.
-    let run = |mut command: Command| async move { tokio::task::spawn_blocking(move || exit_output(&mut command)).await.unwrap() };
+    let run = |mut command: Command| async move { ferrobase_log::spawn_blocking(move || exit_output(&mut command)).await.unwrap() };
 
     let mut now = now_command(&data);
     s3_env(&mut now, &s3, Some(&key), Some(S3_SECRET));

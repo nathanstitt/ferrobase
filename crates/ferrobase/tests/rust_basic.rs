@@ -234,7 +234,7 @@ async fn basic_over_plain_http_from_a_remote_peer_is_refused() {
     })
     .await;
     let data = h.data.clone();
-    tokio::task::spawn_blocking({
+    ferrobase_log::spawn_blocking({
         let data = data.clone();
         move || {
             common::token_for(&data, "alice");

@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
-use ferrobase_config::{FileRule, KeySpec, Layers, MAX_CONFIG_BYTES, Place, Raw, Registry, Source, read_checked_file};
+use ferrobase_config::{FileRule, KeySpec, Layers, Level, MAX_CONFIG_BYTES, Place, Raw, Registry, Source, read_checked_file};
 use ferrobase_tls::{acme::ChallengeKind, error::TlsError, service::FileSource};
 use url::{Host, Url};
 
@@ -13,8 +13,9 @@ use crate::{
     serve_settings::{scalar, whole},
 };
 
+/// A key of TLS: of the shard (plan 9-1, ruling 8), as TLS ends in front of the orgs of a shard.
 const fn tls_key(key: &'static str, repeat: bool) -> KeySpec {
-    KeySpec { key, place: Place::Deployment, repeat }
+    KeySpec { key, place: Place::Deployment, repeat, level: Level::Shard }
 }
 
 /// The mode (`tls.mode`).

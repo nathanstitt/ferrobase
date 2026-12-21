@@ -76,7 +76,7 @@ fn rows_of(auth: &TestAuth, user: &str) -> i64 {
 async fn delete_row(auth: &TestAuth, id: &str) {
     let op = Op::Delete { collection: CollectionName::parse("app_passwords").expect("name"), id: id.to_string().into() };
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
+    ferrobase_spawn::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
         .await
         .expect("the write ends")
         .expect("the delete");
@@ -288,7 +288,7 @@ async fn an_app_password_is_not_an_api_token() {
     // A text of the form of a token with the id of the app password.
     let service = auth.auth().clone();
     let forged = format!("fb_pat_{app}_{}", "A".repeat(43));
-    let checked = tokio::task::spawn_blocking(move || service.api_token_check(&forged)).await.expect("the check ends");
+    let checked = ferrobase_spawn::spawn_blocking(move || service.api_token_check(&forged)).await.expect("the check ends");
     assert!(matches!(checked, Err(AuthRefusal::InvalidToken)), "{checked:?}");
     // A secret row of the kind `app_password` whose id and hash a token text matches is no API token; the twin of the
     // kind `personal` is.
@@ -299,7 +299,7 @@ async fn an_app_password_is_not_an_api_token() {
         .collect();
     let rows = texts.clone();
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             for (text, kind) in &rows {
                 let id = &text["fb_pat_".len().."fb_pat_".len() + 12];
@@ -316,7 +316,7 @@ async fn an_app_password_is_not_an_api_token() {
     .expect("the rows");
     for (text, kind) in texts {
         let service = auth.auth().clone();
-        let checked = tokio::task::spawn_blocking(move || service.api_token_check(&text)).await.expect("the check ends");
+        let checked = ferrobase_spawn::spawn_blocking(move || service.api_token_check(&text)).await.expect("the check ends");
         match kind {
             "personal" => assert!(checked.is_ok(), "the twin of the kind personal: {checked:?}"),
             _ => assert!(matches!(checked, Err(AuthRefusal::InvalidToken)), "{kind}: {checked:?}"),
@@ -331,7 +331,8 @@ async fn an_app_password_is_not_an_api_token() {
     };
     for (session, live) in [(app.clone(), false), (token_id.clone(), true)] {
         let (service, caller) = (auth.auth().clone(), caller(&session));
-        let actor = tokio::task::spawn_blocking(move || service.api_token_actor(&caller)).await.expect("the read ends").expect("the read");
+        let actor =
+            ferrobase_spawn::spawn_blocking(move || service.api_token_actor(&caller)).await.expect("the read ends").expect("the read");
         assert_eq!(actor.is_some(), live, "the actor of {session}");
     }
 
@@ -374,7 +375,7 @@ async fn step_up_and_session_kind_are_needed() {
         let caller = Caller { user: UserId::from(user.id.clone()), session: fresh.session.clone(), kind, scopes: None };
         let service = auth.auth().clone();
         let args = serde_json::from_value(json!({"name": "a tablet"})).expect("the body");
-        let made = tokio::task::spawn_blocking(move || service.app_password_create(&caller, args)).await.expect("the create ends");
+        let made = ferrobase_spawn::spawn_blocking(move || service.app_password_create(&caller, args)).await.expect("the create ends");
         match made {
             Ok(_) => assert!(allowed, "{kind:?} made an app password"),
             Err(error) => assert!(!allowed && error.code == "not_allowed", "{kind:?}: {error:?}"),
@@ -419,7 +420,7 @@ async fn an_app_password_id_is_no_actor_of_an_admin_call() {
             send_mail: false,
         };
         let service = auth.auth().clone();
-        let invited = tokio::task::spawn_blocking(move || service.invite(&actor, args)).await.expect("the invite ends");
+        let invited = ferrobase_spawn::spawn_blocking(move || service.invite(&actor, args)).await.expect("the invite ends");
         if live {
             assert!(invited.is_ok(), "the twin of the kind personal: {:?}", invited.err());
             assert_eq!(written(id), (1, 1), "the twin wrote the user and its invite token");

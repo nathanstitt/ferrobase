@@ -232,7 +232,7 @@ impl TestProvider {
             github_tokens: Mutex::default(),
         });
         let app = Router::new().fallback(answer).with_state(state.clone());
-        let task = tokio::spawn(async move {
+        let task = ferrobase_spawn::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         TestProvider { address, state, task }

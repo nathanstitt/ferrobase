@@ -105,7 +105,7 @@ impl Server {
     /// `call_registry` of `test.greeters` on a task of the runtime.
     fn spawn_greet(&self, input: Value) -> tokio::task::JoinHandle<Vec<EntryOutcome>> {
         let pool = self.pool.clone();
-        self.runtime.spawn(async move {
+        ferrobase_log::spawn_on(self.runtime.handle(), async move {
             let answers = pool.call_registry("test.greeters", &input, None).await.unwrap();
             answers.into_iter().map(|answer| answer.outcome).collect()
         })

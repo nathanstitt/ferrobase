@@ -102,7 +102,7 @@ pub fn help_values_now(app: &App, config: &PackageConfig) -> HelpValues {
 /// blocking thread.
 pub async fn help_values_for(app: &App, config: &Arc<PackageConfig>) -> HelpValues {
     let (app, config) = (app.clone(), config.clone());
-    let joined = tokio::task::spawn_blocking(move || help_values_now(&app, &config)).await;
+    let joined = ferrobase_log::spawn_blocking(move || help_values_now(&app, &config)).await;
     joined.unwrap_or_else(|error| {
         tracing::warn!(code = "help_values_unavailable", %error, "help_values_unavailable: the help values could not be read");
         HelpValues::default()

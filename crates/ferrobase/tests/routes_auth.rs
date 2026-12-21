@@ -41,7 +41,7 @@ async fn guard<T>(what: &str, future: impl Future<Output = T>) -> T {
 /// The compiled schema of the package `app` of the fixture copy `app`, as JSON text.
 async fn compiled_schema(app: &std::path::Path) -> String {
     let script = ferrobase_build::build_schema_bundle(app, "demo").await.unwrap_or_else(|error| panic!("{error}"));
-    tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
+    ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
         .await
         .unwrap()
         .unwrap_or_else(|error| panic!("the schema does not evaluate: {error}"))
@@ -76,7 +76,7 @@ impl Scene {
         };
         let timer = Arc::new(FrozenTimer::new());
         let schema = Arc::new(schema);
-        let pool = tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
+        let pool = ferrobase_log::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
@@ -93,7 +93,7 @@ impl Scene {
             Arc::new(auth.clock().clone()),
         ));
         let app_router = router(service).into_make_service_with_connect_info::<SocketAddr>();
-        tokio::spawn(axum::serve(ferrobase_sync::server::listener(listener), app_router).into_future());
+        ferrobase_log::spawn(axum::serve(ferrobase_sync::server::listener(listener), app_router).into_future());
         Scene { auth, base, client: ferrobase_client_tls::builder().unwrap().build().unwrap(), _pool: pool, _app: app }
     }
 
@@ -126,7 +126,7 @@ impl Scene {
     /// A system write of `sql` with the text `id`: no auth function runs.
     async fn system_sql(&self, sql: &'static str, id: &str) {
         let (database, id) = (self.auth.database().clone(), id.to_string());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             database.system_write(Vec::new(), move |tx| {
                 tx.execute(sql, [&id])?;
                 Ok::<(), WriteError>(())
@@ -199,7 +199,7 @@ impl Scene {
             .collect();
         let op = Op::Insert { collection: CollectionName::parse(collection).unwrap(), row };
         let database = self.auth.database().clone();
-        tokio::task::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(()))).await.unwrap().unwrap();
+        ferrobase_log::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(()))).await.unwrap().unwrap();
     }
 
     /// A member with a session, and the rows that the rules of `proved` and `kinds` show or hide.
@@ -299,7 +299,7 @@ async fn a_disabled_user_is_403_user_disabled() {
     assert_eq!(scene.get("/me", &token).await.0, 200, "the positive control");
     scene.auth.auth().fail_next_user_change();
     let (database, id) = (scene.auth.database().clone(), user.id.clone());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&id])?;
             Ok::<(), WriteError>(())

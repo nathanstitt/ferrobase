@@ -132,7 +132,7 @@ fn copy(
 ) -> Result<DbCopy, BackupError> {
     let dest = dest.to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let result = copy_database(&source, &dest, &cancel, &*pacer, hooks.as_deref());
         let _ = tx.send(result);
     });

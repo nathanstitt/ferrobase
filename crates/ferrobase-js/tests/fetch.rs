@@ -125,7 +125,7 @@ impl Server {
     fn job(&self, runtime: &tokio::runtime::Runtime, name: &str) -> Receiver<Result<String, CallError>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, name) = (self.pool.clone(), name.to_string());
-        runtime.spawn(async move {
+        ferrobase_log::spawn_on(runtime.handle(), async move {
             let _ = sender.send(pool.run_for_tests(&name, "null").await);
         });
         receiver
@@ -345,7 +345,7 @@ fn serve(runtime: &tokio::runtime::Runtime) -> (u16, Arc<Site>) {
     let app = Router::new().fallback(handle).with_state(site.clone());
     let _entered = runtime.enter();
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-    runtime.spawn(async move {
+    ferrobase_log::spawn_on(runtime.handle(), async move {
         let _ = axum::serve(listener, app).await;
     });
     (port, site)

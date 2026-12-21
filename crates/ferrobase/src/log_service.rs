@@ -84,6 +84,16 @@ fn refresh(delivery: &Delivery, read: impl FnOnce() -> DsnRead, parts: &ClientPa
     State { digest: Some(digest), bound }
 }
 
+/// Binds the Sentry client of the process delivery of a shard (plan 9-1, ruling 16): the lines with no org (a boot that
+/// panicked, a stop that failed, a panic of a task of the shard) go to the Sentry of the shard. `dsn` is the value of
+/// `FERROBASE_LOG_SENTRY_DSN` in the process environment of the shard; `None` leaves Sentry off. A DSN that is refused
+/// and a transport that cannot be built are one `warn` line, as in `serve`. No watch: the process environment does not
+/// change.
+pub fn bind_process_sentry(delivery: &Delivery, dsn: Option<zeroize::Zeroizing<String>>, settings: &LogSettings) {
+    let parts = ClientParts { environment: settings.sentry_environment.clone(), sample_rate: settings.sentry_sample_rate };
+    let _ = refresh(delivery, || Ok(dsn), &parts, State::default());
+}
+
 /// True once the stop began. A refresh runs while it holds the lock, so a stop waits for a refresh in progress, and a
 /// refresh after the stop does nothing: no client is bound or closed after `stop_delivery`, and no secret is read
 /// after the database closed.
@@ -139,11 +149,11 @@ pub fn start_sentry(delivery: &Delivery, auth: &Arc<Auth>, settings: &LogSetting
     let delivery = delivery.clone();
     let gate: Gate = Arc::default();
     let task_gate = Arc::clone(&gate);
-    let task = tokio::spawn(async move {
+    let task = ferrobase_log::spawn(async move {
         let mut state = first;
         while changes.changed().await.is_ok() {
             let (delivery, weak, parts, gate) = (delivery.clone(), weak.clone(), parts.clone(), Arc::clone(&task_gate));
-            let next = tokio::task::spawn_blocking(move || {
+            let next = ferrobase_log::spawn_blocking(move || {
                 let auth = Weak::upgrade(&weak)?;
                 gated(&gate, || {
                     let next = refresh(&delivery, || read_dsn(&auth), &parts, state);
@@ -208,7 +218,7 @@ impl LogGuard {
     /// The blocking task failed.
     pub async fn flush(&self) -> anyhow::Result<()> {
         let delivery = self.delivery.clone();
-        tokio::task::spawn_blocking(move || delivery.flush()).await.context("the flush of the log did not end")
+        ferrobase_log::spawn_blocking(move || delivery.flush()).await.context("the flush of the log did not end")
     }
 
     /// The orderly stop, off the async worker. Call it after the last line of the stop is logged.
@@ -218,7 +228,7 @@ impl LogGuard {
     /// The blocking task failed.
     pub async fn stop(mut self) -> anyhow::Result<()> {
         let (delivery, watch) = (self.delivery.clone(), self.watch.take());
-        tokio::task::spawn_blocking(move || stop_delivery(&delivery, watch)).await.context("the stop of the log did not end")?;
+        ferrobase_log::spawn_blocking(move || stop_delivery(&delivery, watch)).await.context("the stop of the log did not end")?;
         self.stopped = true;
         Ok(())
     }
@@ -232,7 +242,7 @@ impl Drop for LogGuard {
         let (delivery, watch) = (self.delivery.clone(), self.watch.take());
         // A plain thread: the drop may run on an async worker, and the stop must end before the lock is released. If
         // the thread cannot start, its closure (and the watch in it) is lost: the delivery stops here without the watch.
-        match std::thread::Builder::new().name("ferrobase-log-stop".to_owned()).spawn(move || stop_delivery(&delivery, watch)) {
+        match ferrobase_log::thread("ferrobase-log-stop").spawn(move || stop_delivery(&delivery, watch)) {
             Ok(thread) => {
                 let _ = thread.join();
             }
@@ -279,7 +289,7 @@ mod tests {
         let (release, released) = mpsc::channel::<()>();
         let running = {
             let (gate, order) = (Arc::clone(&gate), Arc::clone(&order));
-            std::thread::spawn(move || {
+            ferrobase_log::spawn_thread(move || {
                 gated(&gate, || {
                     inside.send(()).unwrap();
                     released.recv().unwrap();
@@ -290,7 +300,7 @@ mod tests {
         entered.recv().unwrap();
         let closing = {
             let (gate, order) = (Arc::clone(&gate), Arc::clone(&order));
-            std::thread::spawn(move || {
+            ferrobase_log::spawn_thread(move || {
                 close_gate(&gate);
                 order.lock().unwrap().push("gate closed");
             })

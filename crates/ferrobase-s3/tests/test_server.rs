@@ -205,7 +205,7 @@ async fn held_and_failed_requests() {
     let hold = scene.server.hold("PUT");
     let url = scene.put_url("k4");
     let client = scene.client.clone();
-    let task = tokio::spawn(async move { client.put(url).body("abc").send().await.map(|answer| answer.status()) });
+    let task = ferrobase_spawn::spawn(async move { client.put(url).body("abc").send().await.map(|answer| answer.status()) });
 
     tokio::time::timeout(HANG_GUARD, hold.reached()).await.expect("the request reaches the hold");
     assert_eq!(scene.server.count("PUT"), 1);

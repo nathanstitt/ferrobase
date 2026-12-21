@@ -297,7 +297,7 @@ impl DevNative {
     pub async fn change(&self, changes: &[FileChange]) -> NativeTask {
         let core = self.core.clone();
         let changes = changes.to_vec();
-        joined(tokio::spawn(async move { core.change(&changes).await })).await
+        joined(ferrobase_spawn::spawn(async move { core.change(&changes).await })).await
     }
 
     /// Reads the routes again and builds everything in the same engine. Each registered client gets a reload.
@@ -307,7 +307,7 @@ impl DevNative {
     /// A route error of the route scan, and `BuildError::Bundler` when the engine is closed.
     pub async fn full_build(&self) -> Result<NativeTask, BuildError> {
         let core = self.core.clone();
-        joined(tokio::spawn(async move { core.full_build().await })).await
+        joined(ferrobase_spawn::spawn(async move { core.full_build().await })).await
     }
 
     /// The lowered text of the last good build. The lowering step runs one time for one build: a second call, also one
@@ -319,7 +319,7 @@ impl DevNative {
     /// [`BundleError::Lower`] when the lowering step fails.
     pub async fn bundle(&self) -> Result<Arc<NativeDevBundle>, BundleError> {
         let core = self.core.clone();
-        joined(tokio::spawn(async move { core.bundle(None).await })).await
+        joined(ferrobase_spawn::spawn(async move { core.bundle(None).await })).await
     }
 
     /// As [`Self::bundle`], and registers the client `client` in the same step: no task runs between the two, so the
@@ -331,7 +331,7 @@ impl DevNative {
     pub async fn bundle_for(&self, client: &str) -> Result<Arc<NativeDevBundle>, BundleError> {
         let core = self.core.clone();
         let client = client.to_string();
-        joined(tokio::spawn(async move { core.bundle(Some(&client)).await })).await
+        joined(ferrobase_spawn::spawn(async move { core.bundle(Some(&client)).await })).await
     }
 
     /// Holds the next bundle request after it took its build: the first value gets the build number, and the request
@@ -677,7 +677,7 @@ impl Core {
         {
             return Ok(bundle.clone());
         }
-        let (text, map) = joined(tokio::task::spawn_blocking(move || lower_mapped(&output.chunk, output.map.as_deref()))).await?;
+        let (text, map) = joined(ferrobase_spawn::spawn_blocking(move || lower_mapped(&output.chunk, output.map.as_deref()))).await?;
         self.lowerings.fetch_add(1, Ordering::SeqCst);
         let bundle = Arc::new(NativeDevBundle { build: number, build_text: Arc::from(text), map: map.map(Arc::from) });
         // A request that took an older build (it waited while a newer one was lowered) keeps the newer text.
@@ -736,7 +736,8 @@ impl Core {
         // request never lowers a build that the step refuses, and the last good build stays.
         if let Ok(output) = &task.build {
             let chunk = output.chunk.clone();
-            if let Err(error) = joined(tokio::task::spawn_blocking(move || swc::hermes_dev_check(&chunk, swc::HermesText::Chunk))).await {
+            if let Err(error) = joined(ferrobase_spawn::spawn_blocking(move || swc::hermes_dev_check(&chunk, swc::HermesText::Chunk))).await
+            {
                 task.build = Err(error.diagnostics());
             }
         }

@@ -74,7 +74,7 @@ impl Probes {
 /// One write for the caller, then a detached watcher that tells the test when the call is over.
 async fn watch_note(call: RustCall, probes: Arc<Probes>, note: Note) -> Result<Made, RustRpcError> {
     let watcher = call.clone();
-    tokio::spawn(async move {
+    ferrobase_spawn::spawn(async move {
         watcher.over().await;
         probes.over_seen.add_permits(1);
     });
@@ -86,7 +86,7 @@ async fn watch_note(call: RustCall, probes: Arc<Probes>, note: Note) -> Result<M
 /// be refused.
 async fn late_note(call: RustCall, probes: Arc<Probes>, note: Note) -> Result<(), RustRpcError> {
     let late = call.clone();
-    tokio::spawn(async move {
+    ferrobase_spawn::spawn(async move {
         late.over().await;
         let code = match insert_for_caller(&late, &note.id, &note.title).await {
             Ok(()) => "ok".to_string(),

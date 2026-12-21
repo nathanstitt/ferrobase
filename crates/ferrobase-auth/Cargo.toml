@@ -43,6 +43,7 @@ serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
 tokio.workspace = true
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 # The password hash (spec 13), and NFKC of names and passwords (spec 5.3).
 argon2.workspace = true
 unicode-normalization.workspace = true

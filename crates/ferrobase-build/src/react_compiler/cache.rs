@@ -78,7 +78,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 18;
+pub(crate) const STEP_VERSION: u32 = 19;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -813,14 +813,14 @@ mod tests {
         let seen = std::thread::scope(|scope| {
             for writer in [&one, &two] {
                 let (start, entry) = (&start, &entry);
-                scope.spawn(move || {
+                ferrobase_spawn::spawn_scoped(scope, move || {
                     start.wait();
                     for _ in 0..50 {
                         writer.put(entry);
                     }
                 });
             }
-            let read = scope.spawn(|| {
+            let read = ferrobase_spawn::spawn_scoped(scope, || {
                 start.wait();
                 (0..200).map(|_| reader.get(&k)).collect::<Vec<_>>()
             });

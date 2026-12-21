@@ -1137,7 +1137,7 @@ fn probe_warning() {
 #[test]
 fn a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first() {
     let ((), warned) = warnings(|| {
-        std::thread::spawn(probe_warning).join().unwrap();
+        ferrobase_log::spawn_thread(probe_warning).join().unwrap();
         probe_warning();
     });
     assert_eq!(warned.len(), 1, "{warned:?}");

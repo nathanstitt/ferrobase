@@ -623,7 +623,7 @@ async fn a_call_that_ends_during_a_put_stores_nothing() {
         "
     ));
     let pool = server.pool.clone();
-    let running = tokio::spawn(async move { pool.run_for_tests("j", "{}").await });
+    let running = ferrobase_log::spawn(async move { pool.run_for_tests("j", "{}").await });
     support::seen(&server.pool, r#"{"op":"files.put","h":2,"name":null,"type":null,"body":1}"#);
     support::seen(&server.pool, "wait:never");
     server.pool.end_limits_for_tests();

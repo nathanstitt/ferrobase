@@ -308,6 +308,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test needs plain threads: one with a context that it carries itself, one with none")]
     fn an_event_of_a_spawned_thread_with_a_trace_context_is_captured() {
         let (logs, ()) = capture(|| {
             let span = tracing::info_span!("call", id = 7, outcome = tracing::field::Empty);

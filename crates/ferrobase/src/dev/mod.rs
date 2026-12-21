@@ -163,7 +163,8 @@ where
     // axum gives the peer address (`ConnectInfo<SocketAddr>`, for the guard) of a `TapIo` listener of any kind, and of
     // no other listener of ours: the tap does nothing more.
     let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
-    // The guard reads the peer of each connection (spec 13 of 5e).
+    // The guard reads the peer of each connection (spec 13 of 5e). An unread request body is read after the answer.
+    let router = ferrobase_tls::linger::lingering(router);
     let serve = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>());
     (Box::pin(std::future::IntoFuture::into_future(serve)), on_closed)
 }
@@ -279,7 +280,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
     let threads = BackendThreads::default();
-    tokio::spawn(exit_at_second_signal(interrupt.clone(), database.clone(), threads.clone()));
+    ferrobase_log::spawn(exit_at_second_signal(interrupt.clone(), database.clone(), threads.clone()));
     let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
     let (watcher, watch) = WatcherSource::start(&WatchRoots::of(&app, &data)?, watch_poll)?;
     let source: Box<dyn ChangeSource> = Box::new(watcher);
@@ -359,7 +360,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
             tracing::info!("the LAN listener {lan_addr} (TLS) answers only the same devices, also a browser on them");
         }
     }
-    tokio::spawn(print_events(events));
+    ferrobase_log::spawn(print_events(events));
     let (stop_listener, stop) = watch::channel(false);
     let mut served: Vec<Served> = Vec::new();
     let mut closed: Vec<oneshot::Receiver<()>> = Vec::new();
@@ -435,7 +436,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let router = axum::Router::new().route("/", get(|| async { "ok" }));
         let (served, _closed) = serve_until_stop(tcp, addr, stopped, router);
-        tokio::spawn(served);
+        ferrobase_log::spawn(served);
         (addr.port(), stop)
     }
 

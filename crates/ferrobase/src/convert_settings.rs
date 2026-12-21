@@ -4,21 +4,27 @@
 use std::time::Duration;
 
 use anyhow::Context as _;
-use ferrobase_config::{KeySpec, Layers, Place, Registry};
+use ferrobase_config::{KeySpec, Layers, Level, Place, Registry};
 use ferrobase_convert::service::{Convert, ConvertSettings, WorkerCommand};
 
 use crate::serve_settings::{boolean, whole};
 
 /// `convert.workers`, `convert.waitMs`, `convert.memoryMb`, `convert.cpuMs`, `convert.timeoutMs`,
-/// `convert.requireLandlock`.
+/// `convert.requireLandlock`. Each is a key of the shard: the process has one convert service, and its places, limits
+/// and sandbox are the same for each org.
 pub(crate) const KEYS: [KeySpec; 6] = [
-    KeySpec { key: "convert.workers", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.waitMs", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.memoryMb", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.cpuMs", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.timeoutMs", place: Place::Deployment, repeat: false },
-    KeySpec { key: "convert.requireLandlock", place: Place::Deployment, repeat: false },
+    KeySpec { key: "convert.workers", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.waitMs", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.memoryMb", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.cpuMs", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.timeoutMs", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.requireLandlock", place: Place::Deployment, repeat: false, level: Level::Shard },
 ];
+
+/// True for a key of [`KEYS`].
+pub(crate) fn is_key(key: &str) -> bool {
+    KEYS.iter().any(|spec| spec.key == key)
+}
 
 /// The flag of each key of [`KEYS`].
 pub(crate) const FLAGS: [(&str, &str); 6] = [
@@ -88,35 +94,112 @@ impl ConvertGiven {
 /// # Errors
 /// The path of the running binary is not known. There is no other path to try: a worker must be this very binary.
 pub(crate) fn service_of(settings: ConvertSettings) -> anyhow::Result<Convert> {
-    let command = WorkerCommand::current_binary()
-        .context("cannot start: the path of this program is not known, so the convert workers cannot be started")?;
-    Ok(Convert::new(settings, command))
+    Ok(Convert::new(settings, worker_command()?))
+}
+
+/// The command of a convert worker: this binary with the argument `convert-worker`.
+///
+/// # Errors
+/// The path of the running binary is not known. There is no other path to try: a worker must be this very binary.
+pub fn worker_command() -> anyhow::Result<WorkerCommand> {
+    WorkerCommand::current_binary().context("cannot start: the path of this program is not known, so the convert workers cannot be started")
 }
 
 /// The test route `GET /_test/convert` (feature `test-support`): the settings that the one service of the app was made
-/// with.
+/// with. The routes of [`place_test_router`] come with it.
 #[cfg(feature = "test-support")]
 pub(crate) fn test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
-    axum::Router::new().route(
-        "/_test/convert",
-        axum::routing::get(move || {
-            let body = match convert.upgrade() {
-                Some(convert) => {
-                    let settings = convert.settings();
-                    serde_json::json!({
-                        "workers": settings.workers,
-                        "waitMs": u64::try_from(settings.wait.as_millis()).unwrap_or(u64::MAX),
-                        "memoryMb": settings.memory_mb,
-                        "cpuMs": settings.cpu_ms,
-                        "timeoutMs": u64::try_from(settings.timeout.as_millis()).unwrap_or(u64::MAX),
-                        "requireLandlock": settings.require_landlock,
-                    })
+    let places = place_test_router(convert.clone());
+    axum::Router::new()
+        .route(
+            "/_test/convert",
+            axum::routing::get(move || {
+                let body = match convert.upgrade() {
+                    Some(convert) => {
+                        let settings = convert.settings();
+                        serde_json::json!({
+                            "workers": settings.workers,
+                            "waitMs": u64::try_from(settings.wait.as_millis()).unwrap_or(u64::MAX),
+                            "memoryMb": settings.memory_mb,
+                            "cpuMs": settings.cpu_ms,
+                            "timeoutMs": u64::try_from(settings.timeout.as_millis()).unwrap_or(u64::MAX),
+                            "requireLandlock": settings.require_landlock,
+                        })
+                    }
+                    None => serde_json::json!({ "error": "the server stops" }),
+                };
+                async move { axum::Json(body) }
+            }),
+        )
+        .merge(places)
+}
+
+/// The test routes of the places of the service (feature `test-support`), for a test that holds places in the request
+/// span of an app (`tests/shard_convert.rs`):
+///
+/// - `POST /_test/convert/gate`: one `test.gate` call; the answer comes when the gate opens: `{"ok":true}`, or the code
+///   of the failure (`server_busy` when no place was free).
+/// - `GET /_test/convert/running/above/{count}`: waits until more than `count` workers of the service run, then gives
+///   the count. A test reads the count (`running`) before a call, then waits for the call to start its worker.
+/// - `GET /_test/convert/running`: the count of workers that run now.
+/// - `POST /_test/convert/open-gate`: opens the gate of the service.
+#[cfg(feature = "test-support")]
+fn place_test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
+    use std::sync::Arc;
+    let stopped = || serde_json::json!({ "error": "the server stops" });
+    let gate = convert.clone();
+    let now = convert.clone();
+    let above = convert.clone();
+    let open = convert;
+    let running_above = move |convert: Option<Arc<Convert>>, count: usize| async move {
+        let Some(convert) = convert else { return axum::Json(stopped()) };
+        let mut running = convert.running_workers();
+        // The sender is a field of the service, which this request holds, so the wait ends only when a worker starts.
+        let seen = running.wait_for(|running| *running > count).await.map(|running| *running);
+        axum::Json(seen.map_or_else(|_| stopped(), |running| serde_json::json!({ "running": running })))
+    };
+    axum::Router::new()
+        .route(
+            "/_test/convert/gate",
+            axum::routing::post(move || {
+                let convert = gate.upgrade();
+                async move {
+                    let Some(convert) = convert else { return axum::Json(stopped()) };
+                    let body = match convert.run_test_op(ferrobase_convert::request::Op::TestGate).await {
+                        Ok(_) => serde_json::json!({ "ok": true }),
+                        Err(cause) => serde_json::json!({ "code": ferrobase_convert::service::ConvertError::from(cause).code() }),
+                    };
+                    axum::Json(body)
                 }
-                None => serde_json::json!({ "error": "the server stops" }),
-            };
-            async move { axum::Json(body) }
-        }),
-    )
+            }),
+        )
+        .route(
+            "/_test/convert/running",
+            axum::routing::get(move || {
+                let body = match now.upgrade() {
+                    Some(convert) => serde_json::json!({ "running": *convert.running_workers().borrow() }),
+                    None => stopped(),
+                };
+                async move { axum::Json(body) }
+            }),
+        )
+        .route(
+            "/_test/convert/running/above/{count}",
+            axum::routing::get(move |axum::extract::Path(count): axum::extract::Path<usize>| running_above(above.upgrade(), count)),
+        )
+        .route(
+            "/_test/convert/open-gate",
+            axum::routing::post(move || {
+                let body = match open.upgrade() {
+                    Some(convert) => {
+                        convert.open_gate();
+                        serde_json::json!({ "ok": true })
+                    }
+                    None => stopped(),
+                };
+                async move { axum::Json(body) }
+            }),
+        )
 }
 
 /// The value of each key of [`KEYS`]: the flag if given, else the layers, else the default.

@@ -111,7 +111,7 @@ impl Fixture {
     /// [`Fixture::op`] on a blocking thread, for a test that keeps a socket open meanwhile.
     async fn op_async(self: &Arc<Self>, args: &[&str]) -> Run {
         let (fixture, args) = (self.clone(), args.iter().map(ToString::to_string).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
+        ferrobase_log::spawn_blocking(move || fixture.op(&args.iter().map(String::as_str).collect::<Vec<_>>())).await.unwrap()
     }
 
     /// Starts `ferrobase serve --native ios` with `env`.
@@ -160,7 +160,7 @@ impl Fixture {
     /// The token of the test user `ann`, made on a blocking thread.
     async fn token(&self) -> String {
         let data = self.data().to_path_buf();
-        tokio::task::spawn_blocking(move || token_for(&data, "ann")).await.unwrap()
+        ferrobase_log::spawn_blocking(move || token_for(&data, "ann")).await.unwrap()
     }
 
     /// The bytes of the index of the update store.
@@ -226,7 +226,7 @@ impl Serving {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (sent, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
                 if sent.send(line).is_err() {
@@ -321,7 +321,7 @@ async fn schema_version(port: u16, token: &str) -> String {
 
 /// The status and the JSON body of a `GET` of `url`, on a blocking thread.
 async fn get_json(url: String) -> (u16, Value) {
-    tokio::task::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         let (status, response) = match ureq::get(&url).call() {
             Ok(response) => (response.status(), response),
             Err(ureq::Error::Status(code, response)) => (code, response),
@@ -362,7 +362,7 @@ async fn an_operation_releases_a_new_update() {
     let mut native = ready(serving.port(), &token, json!({"platform": "ios", "build": old, "schemaVersion": version})).await;
     assert_eq!(manifest_id(&serving, "ios", &fingerprint, bytecode).await, old);
 
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
     });
@@ -437,7 +437,7 @@ async fn a_partial_release_names_the_error_of_the_store() {
     let mut ios = ready(serving.port(), &token, json!({"platform": "ios", "build": ios_old, "schemaVersion": version})).await;
     let mut android = ready(serving.port(), &token, json!({"platform": "android", "build": android_old, "schemaVersion": version})).await;
 
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
     });
@@ -479,7 +479,7 @@ async fn a_native_socket_that_joins_before_the_reload_is_closed_after_it() {
     let mut serving = fixture.serve_native(&[("FERROBASE_TEST_OP_FAULT", "publish-gate")]);
     let (old, _) = serving.ios_update();
     let token = fixture.token().await;
-    let install = tokio::spawn({
+    let install = ferrobase_log::spawn({
         let fixture = fixture.clone();
         async move { fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await }
     });

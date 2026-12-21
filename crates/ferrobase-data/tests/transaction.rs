@@ -238,7 +238,7 @@ fn stored_note(fx: &Fx, id: &str) -> Option<Row> {
 fn write_on_a_thread(fx: &Fx, ops: Vec<Op>) -> mpsc::Receiver<Result<u64, WriteError>> {
     let (sent, result) = mpsc::channel();
     let db = fx.db.clone();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let _ = sent.send(db.write_as(&Authority::Full, ops));
     });
     result
@@ -321,7 +321,7 @@ fn a_reader_during_the_transaction_sees_the_state_before_it_and_the_new_state_af
     let open = Arc::new(Barrier::new(2));
     let (seen, result) = mpsc::channel();
     let (db, gate) = (fx.db.clone(), open.clone());
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_spawn::spawn_thread(move || {
         gate.wait();
         let _ = seen.send(db.get_record(&Authority::Full, &name("notes"), &test_id("a").into()).unwrap());
     });
@@ -354,7 +354,7 @@ fn a_dropped_handle_rolls_back_and_the_writer_serves_the_next_write() {
 fn a_panic_of_the_owner_rolls_back_and_the_writer_serves_the_next_write() {
     let fx = open();
     let tx = begin(&fx, "panics");
-    let owner = std::thread::spawn(move || {
+    let owner = ferrobase_spawn::spawn_thread(move || {
         written(tx.request(full_write(vec![note("a", "one")])));
         panic!("the owner of the transaction fails");
     });

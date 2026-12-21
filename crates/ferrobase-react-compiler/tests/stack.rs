@@ -21,7 +21,7 @@ fn nested(depth: usize) -> String {
 /// The child: compile at `depth` on a thread with the default stack, and exit 0 when it returns.
 fn child(depth: usize) {
     let source = nested(depth);
-    let worker = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+    let worker = ferrobase_spawn::thread("stack").stack_size(STACK).spawn(move || {
         let options = Options { jsx_in_js: true, outlining: Outlining::On };
         let _ = compile(&Input { name: "app/deep.tsx", source: &source, map: false, options });
     });

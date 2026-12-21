@@ -48,11 +48,28 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+/// The readers that the open makes, by default ([`Readers::open`]).
 const READERS: usize = 4;
 
-/// The most idle readers that the pool keeps. A read when the pool is empty opens one more reader; when
-/// it ends and the pool holds this many already, the reader is closed.
+/// The most idle readers that the pool keeps, by default ([`Readers::max_idle`]). A read when the pool is empty opens
+/// one more reader; when it ends and the pool holds this many already, the reader is closed.
 const MAX_IDLE_READERS: usize = 8;
+
+/// The sizes of the pool of readers (plan 9-1, ruling 11): an org of a shard has a small one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Readers {
+    /// The readers that the open makes (4 by default).
+    pub open: usize,
+    /// The most idle readers that the pool keeps (8 by default). A read when the pool is empty opens one more reader;
+    /// when it ends and the pool holds this many already, the reader is closed.
+    pub max_idle: usize,
+}
+
+impl Default for Readers {
+    fn default() -> Self {
+        Readers { open: READERS, max_idle: MAX_IDLE_READERS }
+    }
+}
 
 /// The most rows of a snapshot (the default of [`RowLimits::snapshot_rows`]): `Database::query` and
 /// `Database::query_ordered` refuse a larger result,
@@ -260,6 +277,8 @@ pub struct Options {
     /// The size of the WAL file above which the writer stops the reads that run ([`DEFAULT_WAL_CEILING`]; spec
     /// section 8.10). It is also SQLite's `journal_size_limit`.
     pub wal_ceiling: u64,
+    /// The sizes of the pool of readers ([`Readers::default`]: 4 at the open, 8 idle at most).
+    pub readers: Readers,
     /// The most rows of a snapshot and the most entries of a delta ([`RowLimits::default`]).
     pub row_limits: RowLimits,
     /// The time limits of the hooks of a session and the hook depth ([`HookLimits::default`]).
@@ -404,6 +423,7 @@ impl Default for Options {
             clock: Arc::new(SystemClock),
             durability: Durability::Normal,
             wal_ceiling: DEFAULT_WAL_CEILING,
+            readers: Readers::default(),
             row_limits: RowLimits::default(),
             on_user_changes: Box::new(|_| {}),
             packages: None,
@@ -923,6 +943,10 @@ pub enum WriteError {
         /// The app's code that the first refusal had (`rejected`).
         reason: Option<String>,
     },
+    /// The app is in read-only mode (plan 9-1, ruling 14): the writer did not run the write. It is not stored with the
+    /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
+    #[error("{}", crate::read_only::READ_ONLY_MESSAGE)]
+    ReadOnly,
 }
 
 impl WriteError {
@@ -946,6 +970,7 @@ impl WriteError {
             WriteError::Storage(_) => "storage",
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
+            WriteError::ReadOnly => "read_only",
         }
     }
 
@@ -973,8 +998,8 @@ impl WriteError {
     }
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
-    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout` and `server_busy` can pass on a
-    /// retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
+    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy` and `read_only` can
+    /// pass on a retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
     pub(crate) fn is_decided(&self) -> bool {
         !matches!(
             self,
@@ -982,6 +1007,7 @@ impl WriteError {
                 | WriteError::ServerError(_)
                 | WriteError::HookTimeout { .. }
                 | WriteError::Busy
+                | WriteError::ReadOnly
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
         )
@@ -1119,6 +1145,16 @@ pub enum WriterError {
     /// that only it can give.
     #[error("the database writer was called from the writer thread; the call would wait for itself")]
     OnWriterThread,
+    /// The app is in read-only mode (plan 9-1, ruling 14): the writer did not run the closure.
+    #[error("the app is read-only now; the writer did not run the closure")]
+    ReadOnly,
+    /// The sequence number of the last commit cannot be read ([`Database::enter_read_only`]).
+    #[error("the sequence number cannot be read: {0}")]
+    Seq(#[source] QueryError),
+    /// The hooks of the read-only mode did not end in the limit of the enter ([`Database::enter_read_only_within`]): the
+    /// enter undid its hold.
+    #[error("the hooks of the read-only mode did not end in their limit")]
+    HooksLimit,
 }
 
 /// What the database serves after an operation commits ([`Database::operation`]): the schema and the record layer of
@@ -3349,6 +3385,129 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<(), WatchError>>,
     },
+    /// Turns the read-only mode on (`Database::enter_read_only`). The writer takes it after the command before it, so the
+    /// batch in progress has ended; then it answers with the sequence number of the last commit.
+    EnterReadOnly {
+        reply: tokio::sync::oneshot::Sender<Result<u64, WriterError>>,
+    },
+}
+
+impl WriterCommand {
+    /// True for a command that writes the database: the writer refuses it while the read-only mode is on. An empty batch
+    /// with no key and no `also` step only reads the sequence number (an `also` step can write private tables with no op).
+    /// The guard is set once at the start, and the stop must run.
+    fn writes(&self) -> bool {
+        match self {
+            WriterCommand::Write(write) => !(write.ops.is_empty() && write.key.is_none() && write.also.is_none()),
+            WriterCommand::Transaction(_)
+            | WriterCommand::Sql(_)
+            | WriterCommand::Run { .. }
+            | WriterCommand::Operation { .. }
+            | WriterCommand::Trim { .. }
+            | WriterCommand::Jobs { .. }
+            | WriterCommand::StoreRefusal { .. }
+            | WriterCommand::System { .. }
+            | WriterCommand::Enqueue { .. }
+            | WriterCommand::Kv { .. }
+            | WriterCommand::Code { .. }
+            | WriterCommand::Cron { .. }
+            | WriterCommand::Files { .. }
+            | WriterCommand::Watch { .. } => true,
+            WriterCommand::Guard { .. } | WriterCommand::Shutdown { .. } | WriterCommand::EnterReadOnly { .. } => false,
+            #[cfg(any(test, feature = "test-support"))]
+            WriterCommand::StopUnclean | WriterCommand::PanicForTests => false,
+        }
+    }
+
+    /// The name of the command, for the hold of a test (`Database::hold_next_write_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    fn kind(&self) -> &'static str {
+        match self {
+            WriterCommand::Write(_) => "write",
+            WriterCommand::Transaction(_) => "transaction",
+            WriterCommand::Sql(_) => "sql",
+            WriterCommand::Run { .. } => "run",
+            WriterCommand::Operation { .. } => "operation",
+            WriterCommand::Trim { .. } => "trim",
+            WriterCommand::Jobs { .. } => "jobs",
+            WriterCommand::StoreRefusal { .. } => "store_refusal",
+            WriterCommand::System { .. } => "system",
+            WriterCommand::Enqueue { .. } => "enqueue",
+            WriterCommand::Kv { .. } => "kv",
+            WriterCommand::Code { .. } => "code",
+            WriterCommand::Cron { .. } => "cron",
+            WriterCommand::Files { .. } => "files",
+            WriterCommand::Watch { .. } => "watch",
+            WriterCommand::Guard { .. } => "guard",
+            WriterCommand::Shutdown { .. } => "shutdown",
+            WriterCommand::EnterReadOnly { .. } => "enter_read_only",
+            WriterCommand::StopUnclean => "stop_unclean",
+            WriterCommand::PanicForTests => "panic",
+        }
+    }
+
+    /// The read-only rule of the writer: a command of [`WriterCommand::writes`] gets the answer `read_only` and gives
+    /// `None` (nothing of it runs); each other command comes back to run.
+    fn refuse_read_only(self) -> Option<WriterCommand> {
+        if !self.writes() {
+            return Some(self);
+        }
+        let read_only = || DbError::from(&WriteError::ReadOnly);
+        match self {
+            WriterCommand::Write(write) => {
+                let WriteCommand { session, reply, .. } = *write;
+                drop(session);
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Transaction(command) => {
+                let TransactionCommand { session, begun, .. } = *command;
+                drop(session);
+                let _ = begun.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Sql(command) => {
+                let _ = command.reply.send(Err(read_only()));
+            }
+            WriterCommand::Run { done, .. } | WriterCommand::Operation { done, .. } => {
+                let _ = done.send(Err(WriterError::ReadOnly));
+            }
+            WriterCommand::Trim { reply, .. } => {
+                let _ = reply.send(Err(WriterError::ReadOnly));
+            }
+            WriterCommand::Jobs { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::StoreRefusal { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::System { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Enqueue { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Kv { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Code { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Cron { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Files { reply, .. } => {
+                let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Watch { reply, .. } => {
+                let _ = reply.send(Err(WatchError::ReadOnly));
+            }
+            command @ (WriterCommand::Guard { .. } | WriterCommand::Shutdown { .. } | WriterCommand::EnterReadOnly { .. }) => {
+                return Some(command);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            command @ (WriterCommand::StopUnclean | WriterCommand::PanicForTests) => return Some(command),
+        }
+        None
+    }
 }
 
 /// The small write transaction of a write on the tables of files, as `cron_alone`.
@@ -3527,6 +3686,8 @@ pub struct Database {
     /// The id of the writer thread: a call of the writer from it would wait for itself.
     writer_thread_id: std::thread::ThreadId,
     readers: Mutex<Vec<Reader>>,
+    /// The sizes of the pool of readers (`Options::readers`).
+    reader_sizes: Readers,
     /// The guard of the auth tables, once the auth crate gave it: each reader gets it before its next use.
     guard: OnceLock<AuthGuard>,
     /// Set by [`Database::user_changes_again`]; the writer reads it at its next write path.
@@ -3557,6 +3718,8 @@ pub struct Database {
     pub(crate) next_job: Arc<AtomicU64>,
     /// The owner role of the writer's function `ferrobase_owner_role()` (`Database::set_owner_role`).
     owner_role: OwnerRole,
+    /// The read-only mode of the app (plan 9-1, ruling 14); the writer thread holds the same value.
+    read_only: crate::ReadOnly,
 }
 
 /// See `Database::use_state`.
@@ -3997,6 +4160,8 @@ struct WriterSide {
     watched: WatchSet,
     /// The fallback count of the job ids: `Database::next_job`.
     next_job: Arc<AtomicU64>,
+    /// The read-only mode of the app (`Database::read_only`): the writer turns it on, and refuses each write while it is on.
+    read_only: crate::ReadOnly,
 }
 
 fn writer_loop(
@@ -4008,7 +4173,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only } = side;
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -4019,6 +4184,7 @@ fn writer_loop(
         clock,
         durability: _,
         wal_ceiling: _,
+        readers: _,
         row_limits: _,
         hook_limits,
         hook_timer,
@@ -4037,6 +4203,7 @@ fn writer_loop(
             clock,
             durability: _,
             wal_ceiling: _,
+            readers: _,
             row_limits: _,
             hook_limits,
             hook_timer,
@@ -4077,7 +4244,30 @@ fn writer_loop(
     // The number of the generation of the writer (`Served::stamp`).
     let mut stamp = served.stamp.load(std::sync::atomic::Ordering::SeqCst);
     while let Ok(command) = commands.recv() {
+        // The read-only mode (plan 9-1, ruling 14): the one check of each write of the app, at the one place that commits.
+        let command = if read_only.is_on() {
+            match command.refuse_read_only() {
+                Some(command) => command,
+                None => {
+                    tracing::debug!("a write was refused: the app is read-only");
+                    continue;
+                }
+            }
+        } else {
+            command
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if command.writes() {
+            read_only.hold_if_armed(command.kind());
+        }
         match command {
+            WriterCommand::EnterReadOnly { reply } => {
+                // Each command before this one has ended, so no batch is in progress: from here on each write is refused.
+                read_only.turn_on();
+                let answer = read_seq(&conn).map_err(WriterError::Seq);
+                tracing::info!(seq = ?answer.as_ref().ok(), "the app is read-only now");
+                let _ = reply.send(answer);
+            }
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
             WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() && write.also.is_none() => {
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
@@ -5684,7 +5874,7 @@ impl Database {
         let served =
             Arc::new(Served { current: RwLock::new((schema, options.packages.clone())), stamp: std::sync::atomic::AtomicU64::new(0) });
         let writer_served = served.clone();
-        let (durability, wal_ceiling, rows) = (options.durability, options.wal_ceiling, options.row_limits);
+        let (durability, wal_ceiling, rows, reader_sizes) = (options.durability, options.wal_ceiling, options.row_limits, options.readers);
         let again = Arc::new(AtomicBool::new(false));
         let writer_again = again.clone();
         let (timer, limits, clock) = (options.hook_timer.clone(), options.hook_limits, options.clock.clone());
@@ -5701,8 +5891,10 @@ impl Database {
         let writer_next_job = next_job.clone();
         let owner_role = OwnerRole::default();
         let writer_owner_role = owner_role.clone();
-        let writer_thread = std::thread::Builder::new()
-            .name("ferrobase-writer".into())
+        let read_only = crate::ReadOnly::default();
+        let writer_read_only = read_only.clone();
+        // The writer of this database runs in the span of its open: a line of a write goes to the org of the database.
+        let writer_thread = ferrobase_spawn::thread("ferrobase-writer")
             .spawn(move || {
                 let scope = ScopeFlag::default();
                 let opened = open_writer_connection(&data_dir, &scope, &writer_owner_role).and_then(|mut conn| {
@@ -5740,6 +5932,7 @@ impl Database {
                                 commit_wake: writer_commit_wake,
                                 watched,
                                 next_job: writer_next_job,
+                                read_only: writer_read_only,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -5765,7 +5958,7 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
-        let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
+        let readers = (0..reader_sizes.open).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
         Ok(Database {
             dir: dir.to_path_buf(),
             served,
@@ -5773,6 +5966,7 @@ impl Database {
             writer_thread_id,
             writer_thread: Mutex::new(Some(writer_thread)),
             readers: Mutex::new(readers),
+            reader_sizes,
             guard: OnceLock::new(),
             again,
             use_state: Mutex::default(),
@@ -5788,6 +5982,7 @@ impl Database {
             commit_wake,
             next_job,
             owner_role,
+            read_only,
         })
     }
 
@@ -5797,6 +5992,102 @@ impl Database {
     /// next write. The auth service sets it from `auth.firstRole` when it opens.
     pub fn set_owner_role(&self, role: Option<String>) {
         self.owner_role.set(role);
+    }
+
+    /// The read-only mode of this app (plan 9-1, ruling 14). A clone shares the mode.
+    #[must_use]
+    pub fn read_only(&self) -> crate::ReadOnly {
+        self.read_only.clone()
+    }
+
+    /// The sizes of the pool of readers of this database (`Options::readers`).
+    #[must_use]
+    pub fn readers(&self) -> Readers {
+        self.reader_sizes
+    }
+
+    /// The readers that the pool holds idle now.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn idle_readers_for_tests(&self) -> usize {
+        self.readers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    /// Turns the read-only mode on, in two steps (`crate::read_only`). First no job run or scheduled fire starts, and the
+    /// hooks of [`crate::ReadOnly::on_enter`] run, one after the other: their writes pass. Then the writer takes the
+    /// command of the enter after the commands before it, so a batch that began before it commits; from then on the
+    /// writer refuses each write with `read_only`. A second call when the mode is on runs the same steps.
+    ///
+    /// Returns the sequence number of the last commit, which includes the writes of the hooks: it does not move while the
+    /// mode is on.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterError::Stopped`] when the writer has stopped, and [`WriterError::Seq`] when the sequence number cannot be
+    /// read (the mode is on then).
+    pub async fn enter_read_only(&self) -> Result<u64, WriterError> {
+        self.enter_read_only_within(Box::pin(std::future::pending()), crate::read_only::PastLimit::Fail).await
+    }
+
+    /// [`Database::enter_read_only`], with `limit` as the end of the time of the hooks (plan 9-1, Task 6). With
+    /// [`PastLimit::Fail`](crate::read_only::PastLimit::Fail), an enter whose hooks do not end before `limit` fails; with
+    /// [`PastLimit::TurnOn`](crate::read_only::PastLimit::TurnOn) (the close of an org), the hooks that still run are
+    /// dropped, their flush is lost (a line at `warn`), and the mode turns on. An enter that fails before its command
+    /// reaches the writer, or whose future is dropped before then, undoes its hold: the mode is then as it was before the
+    /// enter (off, or on from an earlier enter). After the command reaches the writer, the writer turns the mode on also
+    /// when the caller is gone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::enter_read_only`]; [`WriterError::HooksLimit`] when the hooks did not end before `limit` with
+    /// `PastLimit::Fail`.
+    pub async fn enter_read_only_within(
+        &self,
+        limit: crate::read_only::BoxFuture<'static, ()>,
+        past_limit: crate::read_only::PastLimit,
+    ) -> Result<u64, WriterError> {
+        self.not_on_writer()?;
+        let undo = crate::read_only::UndoHold::hold(&self.read_only);
+        {
+            // The limit is dropped with this block: after the hooks, it is no wait of its clock any more.
+            let hooks = self.read_only.run_hooks();
+            tokio::pin!(hooks);
+            tokio::select! {
+                () = &mut hooks => {}
+                () = limit => match past_limit {
+                    crate::read_only::PastLimit::Fail => {
+                        tracing::warn!(event = "read_only_hooks_limit", "the hooks of the read-only mode did not end in their limit; the enter fails");
+                        return Err(WriterError::HooksLimit);
+                    }
+                    crate::read_only::PastLimit::TurnOn => {
+                        tracing::warn!(
+                            event = "read_only_hooks_limit",
+                            "the hooks of the read-only mode did not end in their limit; their flush is lost and the mode turns on"
+                        );
+                    }
+                },
+            }
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.writer.send(WriterCommand::EnterReadOnly { reply }).map_err(|_| WriterError::Stopped)?;
+        undo.keep();
+        answer.await.map_err(|_| WriterError::Stopped)?
+    }
+
+    /// Turns the read-only mode off: the next write command runs again, and the job runner and the scheduler go on.
+    pub fn leave_read_only(&self) {
+        self.read_only.release();
+        tracing::info!("the app takes writes again");
+    }
+
+    /// Holds the next write command on the writer thread, before it runs: the first receiver ends when the writer holds
+    /// it, and the writer goes on when the test sends on (or drops) the sender. The commands after it wait in the queue.
+    /// `kind` names the command: `write` (a batch), `transaction`, `sql`, `system`, `enqueue`, `jobs`, and so on
+    /// (`WriterCommand::kind`).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn hold_next_write_for_tests(&self, kind: &'static str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        self.read_only.arm_hold(kind)
     }
 
     /// The row limits of the reads of this database (`Options::row_limits`).
@@ -6750,7 +7041,7 @@ impl Database {
         }
         let mut readers = self.readers.lock().map_err(storage)?;
         // A burst opens readers beyond the bound; they close here, so the pool does not keep them.
-        if readers.len() < MAX_IDLE_READERS {
+        if readers.len() < self.reader_sizes.max_idle {
             readers.push(reader);
         }
         drop(readers);
@@ -8297,7 +8588,7 @@ mod tests {
         let all_open = std::sync::Barrier::new(BURST);
         std::thread::scope(|scope| {
             for _ in 0..BURST {
-                scope.spawn(|| {
+                ferrobase_spawn::spawn_scoped(scope, || {
                     db.with_reader(|conn| {
                         all_open.wait();
                         read_seq(conn)
@@ -8309,6 +8600,34 @@ mod tests {
         let idle = db.readers.lock().unwrap().len();
         assert!((1..=MAX_IDLE_READERS).contains(&idle), "{idle} idle readers");
         assert_eq!(db.seq().unwrap(), 0, "a kept reader still works");
+    }
+
+    /// Plan 9-1, ruling 11: `Options::readers` sizes the pool of readers. The open makes `open` readers, and after a
+    /// burst the pool keeps `max_idle` of them.
+    #[test]
+    fn the_readers_of_the_options_size_the_pool() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const BURST: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let readers = Readers { open: 3, max_idle: 5 };
+        let db = Database::open(dir.path(), schema, Options { readers, ..Options::default() }).unwrap();
+        assert_eq!(db.readers(), readers);
+        assert_eq!(db.readers.lock().unwrap().len(), 3, "the open makes `open` readers");
+        let all_open = std::sync::Barrier::new(BURST);
+        std::thread::scope(|scope| {
+            for _ in 0..BURST {
+                ferrobase_spawn::spawn_scoped(scope, || {
+                    db.with_reader(|conn| {
+                        all_open.wait();
+                        read_seq(conn)
+                    })
+                    .unwrap()
+                });
+            }
+        });
+        assert_eq!(db.readers.lock().unwrap().len(), 5, "the pool keeps `max_idle` readers after the burst");
     }
 
     /// Review of Task 21, item 3: a writer thread that panicked makes `shutdown` fail with `WriterPanicked`, so a
@@ -8340,7 +8659,7 @@ mod tests {
         let (release, released) = mpsc::channel::<()>();
         let (db, order) = (&db, &order);
         std::thread::scope(|scope| {
-            scope.spawn(move || {
+            ferrobase_spawn::spawn_scoped(scope, move || {
                 db.with_reader(|conn| {
                     started.send(()).unwrap();
                     released.recv().unwrap();
@@ -8350,7 +8669,7 @@ mod tests {
                 .unwrap();
             });
             has_started.recv().unwrap();
-            scope.spawn(|| {
+            ferrobase_spawn::spawn_scoped(scope, || {
                 db.shutdown().unwrap();
                 assert_eq!(db.lock_use().in_use, 0, "shutdown returned while a query held a reader");
                 order.lock().unwrap().push("shutdown returned");

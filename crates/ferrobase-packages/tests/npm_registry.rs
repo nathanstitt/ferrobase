@@ -205,7 +205,7 @@ async fn status_fetches() {
     // A held path answers only after the release.
     let gate = fake.hold("/debug");
     let held = registry.clone();
-    let task = tokio::spawn(async move { held.packument(&name("debug")).await });
+    let task = ferrobase_spawn::spawn(async move { held.packument(&name("debug")).await });
     gate.reached().await;
     assert!(!task.is_finished());
     gate.release();

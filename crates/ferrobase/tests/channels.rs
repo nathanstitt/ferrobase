@@ -238,7 +238,7 @@ impl Scene {
     async fn at_gate(&self, name: &str) {
         let pool = self.built.pool.clone();
         let text = format!("wait:{name}");
-        let waited = guard("a call at its gate", tokio::task::spawn_blocking(move || pool.wait_for_requests_for_tests(&text, 1))).await;
+        let waited = guard("a call at its gate", ferrobase_log::spawn_blocking(move || pool.wait_for_requests_for_tests(&text, 1))).await;
         waited.unwrap_or_else(|error| panic!("the wait for a request failed: {error}"));
     }
 
@@ -267,7 +267,7 @@ impl Scene {
     /// The generation of the pool changes to `bundle`.
     async fn swap_to(&self, bundle: ferrobase_js::Bundle) {
         let pool = self.built.pool.clone();
-        let swapped = guard("the swap", tokio::task::spawn_blocking(move || pool.swap(bundle))).await;
+        let swapped = guard("the swap", ferrobase_log::spawn_blocking(move || pool.swap(bundle))).await;
         swapped.unwrap_or_else(|error| panic!("the swap task failed: {error}")).unwrap_or_else(|error| panic!("the swap failed: {error}"));
     }
 
@@ -380,7 +380,8 @@ async fn a_rule_that_cannot_run_refuses() {
     let (answer, _) = call_result(&mut holder, "c1").await;
     assert_eq!(answer["value"], "held", "{answer}");
     let pool = scene.built.pool.clone();
-    let freed = guard("the free place", tokio::task::spawn_blocking(move || pool.wait_for_counts(|counts| counts.shared_calls == 0))).await;
+    let freed =
+        guard("the free place", ferrobase_log::spawn_blocking(move || pool.wait_for_counts(|counts| counts.shared_calls == 0))).await;
     freed.unwrap_or_else(|error| panic!("the wait for the counts failed: {error}"));
     assert_eq!(subscribe(&mut alice, "h2", &mine).await, "chready");
 }
@@ -502,7 +503,7 @@ impl AuthScene {
         let settings = pool_settings(4);
         let timer = Arc::new(ferrobase_data::FrozenTimer::new());
         let schema = Arc::new(schema);
-        let started = tokio::task::spawn_blocking(move || ferrobase_js::Pool::start_with_timer(bundle, schema, settings, timer)).await;
+        let started = ferrobase_log::spawn_blocking(move || ferrobase_js::Pool::start_with_timer(bundle, schema, settings, timer)).await;
         let pool = started.unwrap_or_else(|error| panic!("{error}")).unwrap_or_else(|error| panic!("the pool did not start: {error}"));
         pool.attach(auth.database().clone());
         pool.hold_limits_for_tests();

@@ -107,7 +107,7 @@ fn user_text(auth: &TestAuth, sql: &'static str, user: &str) -> Option<String> {
 /// A TOTP enrolment, a recovery code and a pending step of `user`, written in the auth scope.
 async fn second_factor_rows(auth: &TestAuth, user: &str) {
     let (database, user, now) = (auth.database().clone(), user.to_string(), auth.clock().now_ms());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute(
                 "INSERT INTO _totp (user, secret, last_step, confirmed_at) VALUES (?1, x'00', 0, ?2)",
@@ -196,7 +196,7 @@ async fn reset_request_answers_equal() {
     // The answer is here while the lookup is held.
     assert_eq!(known.status, 202, "{known:?}");
     assert_eq!(known.json(), json!({}));
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the lookup was reached");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the lookup was reached");
     release.send(()).expect("the lookup waits");
     let unknown = reset_request(&auth, "nobody@example.com").await;
     assert_eq!((unknown.status, &unknown.body), (known.status, &known.body), "equal answers");
@@ -446,7 +446,7 @@ fn token_rows(auth: &TestAuth, user: &str, kind: &str) -> Vec<RawToken> {
 async fn put_token_rows(auth: &TestAuth, rows: Vec<RawToken>) {
     assert!(!rows.is_empty(), "rows to put back");
     let database = auth.database().clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             for (hash, kind, user, sent_to, new_email, created_by, created_at, expires_at) in &rows {
                 tx.execute(
@@ -775,7 +775,7 @@ async fn each_role_change_path_ends_mail_tokens_and_the_otp_code() {
             }
             "system write" => {
                 let (database, id) = (auth.database().clone(), user.id.clone());
-                tokio::task::spawn_blocking(move || {
+                ferrobase_spawn::spawn_blocking(move || {
                     database.system_write(Vec::new(), move |tx| {
                         tx.execute("UPDATE users SET role = 'guest' WHERE id = ?1", [&id])?;
                         Ok::<(), WriteError>(())
@@ -789,7 +789,7 @@ async fn each_role_change_path_ends_mail_tokens_and_the_otp_code() {
                 let (database, id) = (auth.database().clone(), user.id.clone());
                 let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
                 let params = [ferrobase_data::SqlValue::Text(id)];
-                tokio::task::spawn_blocking(move || database.sql(origin, "UPDATE users SET role = 'guest' WHERE id = ?", &params))
+                ferrobase_spawn::spawn_blocking(move || database.sql(origin, "UPDATE users SET role = 'guest' WHERE id = ?", &params))
                     .await
                     .expect("the statement ends")
                     .expect("the raw statement");
@@ -859,7 +859,7 @@ async fn a_hanging_mailer_fills_a_capped_queue() {
         auth.auth().send_test_mail(&format!("worker{n}@example.test"));
     }
     let reached = hold.reached;
-    let reached = tokio::task::spawn_blocking(move || {
+    let reached = ferrobase_spawn::spawn_blocking(move || {
         for _ in 0..MAIL_WORKERS {
             reached.recv().expect("a worker reached the mailer");
         }
@@ -898,7 +898,7 @@ async fn queued_mails_are_dropped_at_shutdown() {
         auth.auth().send_test_mail(&format!("held{n}@example.test"));
     }
     let reached = hold.reached;
-    let reached = tokio::task::spawn_blocking(move || {
+    let reached = ferrobase_spawn::spawn_blocking(move || {
         for _ in 0..MAIL_WORKERS {
             reached.recv().expect("a worker reached the mailer");
         }
@@ -934,7 +934,7 @@ async fn throttled_resets_take_no_queue_place() {
         auth.auth().send_test_mail(&format!("worker{n}@example.test"));
     }
     let reached = hold.reached;
-    let reached = tokio::task::spawn_blocking(move || {
+    let reached = ferrobase_spawn::spawn_blocking(move || {
         for _ in 0..MAIL_WORKERS {
             reached.recv().expect("a worker reached the mailer");
         }

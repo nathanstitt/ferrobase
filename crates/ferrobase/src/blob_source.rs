@@ -48,7 +48,7 @@ impl BlobSource for FilesBlobSource {
         let (store, hash) = (self.store.clone(), hash.to_string());
         // Two chunks in flight: the task reads ahead by one chunk, not by the blob.
         let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
-        self.handle.spawn(async move { pump(store.as_ref(), &hash, &sender).await });
+        ferrobase_log::spawn_on(&self.handle, async move { pump(store.as_ref(), &hash, &sender).await });
         loop {
             match receiver.blocking_recv() {
                 Some(Message::Chunk(chunk)) => sink(&chunk)?,

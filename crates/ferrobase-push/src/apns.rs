@@ -284,7 +284,7 @@ impl Apns {
     /// The value of the secret, read on a blocking thread.
     async fn read(&self) -> Result<Option<Zeroizing<String>>, PushError> {
         let secret = Arc::clone(&self.secret);
-        tokio::task::spawn_blocking(move || secret.read()).await.map_err(|_| PushError::Secret)?
+        ferrobase_spawn::spawn_blocking(move || secret.read()).await.map_err(|_| PushError::Secret)?
     }
 }
 

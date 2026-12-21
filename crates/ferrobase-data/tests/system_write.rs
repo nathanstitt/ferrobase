@@ -150,7 +150,7 @@ fn a_call_from_the_writer_thread_is_an_error_at_once() {
     let inner = db.clone();
     let (sent, got) = std::sync::mpsc::channel();
     let outer = db.clone();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let answer = outer.with_writer(move |_| {
             let again = inner.with_writer(|_| ()).map_err(|error| error.to_string());
             let system = inner.system_write(Vec::new(), |_| Ok(())).map(|_| ()).map_err(|error| error.to_string());

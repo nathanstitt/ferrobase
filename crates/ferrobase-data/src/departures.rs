@@ -128,12 +128,15 @@ pub enum WatchError {
     /// A failure of the database.
     #[error("storage: {0}")]
     Storage(String),
+    /// The app is in read-only mode (plan 9-1, ruling 14): the writer did not store the watches.
+    #[error("the app is read-only now; try again later")]
+    ReadOnly,
 }
 
 impl WatchError {
     /// The stable code of the refusal: `collection_not_addressable` (a collection that the package may not address,
     /// whether it exists or not), `unknown_collection`, `watch_column`, `watch_retention`, `watch_duplicate`,
-    /// `watch_taken`, `server_busy` (the writer has stopped) or `storage`.
+    /// `watch_taken`, `server_busy` (the writer has stopped), `read_only` or `storage`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -145,6 +148,7 @@ impl WatchError {
             WatchError::Taken { .. } => "watch_taken",
             WatchError::Busy => "server_busy",
             WatchError::Storage(_) => "storage",
+            WatchError::ReadOnly => "read_only",
         }
     }
 }

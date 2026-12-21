@@ -245,9 +245,14 @@ fn timer(
         Box::pin(async move {
             let Some(auth) = weak.upgrade() else { return };
             let reports = auth.reports.clone();
-            let outcome = tokio::task::spawn_blocking(move || run(&auth)).await;
+            let outcome = ferrobase_spawn::spawn_blocking(move || run(&auth)).await;
             let report = match outcome {
                 Ok(Ok(report)) => report,
+                // The read-only mode refuses each write of a timer while it lasts: no fault, so no warning each period.
+                Ok(Err(error)) if error.code == "read_only" => {
+                    tracing::debug!(task, "a timer of auth did not write: the app is read-only; it runs again at its next period");
+                    TimerReport::Failed { task, code: error.code }
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(task, code = error.code, message = %error.message, "a timer of auth failed; it runs again at its next period");
                     TimerReport::Failed { task, code: error.code }

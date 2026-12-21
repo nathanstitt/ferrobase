@@ -210,7 +210,7 @@ impl Server {
         let runtime = tokio_runtime();
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, name_text, payload) = (self.pool.clone(), name.to_string(), payload());
-        runtime.spawn(async move {
+        ferrobase_log::spawn_on(runtime.handle(), async move {
             let _ = sender.send(pool.run_for_tests(&name_text, &payload).await);
         });
         within_guard(&receiver, &format!("the end of the job {name}")).map(|text| serde_json::from_str(&text).unwrap_or(Json::String(text)))

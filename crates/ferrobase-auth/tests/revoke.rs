@@ -64,7 +64,7 @@ impl Scene {
         let set: Row = [("name".to_string(), DataValue::Text(format!("marker {}", self.auth.clock().now_ms())))].into_iter().collect();
         let op = Op::Update { collection: users, id: self.b_user.id.clone().into(), set };
         let database = self.auth.database().clone();
-        let (seq, ()) = tokio::task::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
+        let (seq, ()) = ferrobase_spawn::spawn_blocking(move || database.system_write(vec![op], |_| Ok::<(), WriteError>(())))
             .await
             .expect("the write ends")
             .expect("the marker");
@@ -367,7 +367,7 @@ async fn the_sockets_close_before_the_end_is_written() {
     let mut scene = Scene::start(SettingsPatch::default()).await;
     let (reached, release) = scene.auth.auth().hold_user_change_end();
     system_sql(&scene.auth, "UPDATE users SET disabled = 1 WHERE id = ?1", &scene.a.id).await;
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
     assert_eq!(scene.a1.client.close_before_pong().await, Some(4003), "closed while the write is held");
     release.send(()).expect("the release");
     scene.auth.user_changes_settled().await;
@@ -448,7 +448,7 @@ async fn users_commit_closes_sockets() {
 /// A system write of `sql` with the user id `id`: no auth function runs.
 async fn system_sql(auth: &TestAuth, sql: &'static str, id: &str) {
     let (database, id) = (auth.database().clone(), id.to_string());
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         database.system_write(Vec::new(), move |tx| {
             tx.execute(sql, [&id])?;
             Ok::<(), WriteError>(())
@@ -514,7 +514,7 @@ async fn hello_races_revoke() {
     for _ in 0..1000 {
         let service = auth.auth().clone();
         let (id, actor_now) = (user.id.clone(), actor.clone());
-        let answer = tokio::task::spawn_blocking(move || ferrobase_auth::ops::session_token(&service, &actor_now, &id, false))
+        let answer = ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::session_token(&service, &actor_now, &id, false))
             .await
             .expect("the task ends")
             .expect("a session");
@@ -525,7 +525,7 @@ async fn hello_races_revoke() {
         // The socket is open before the race: only the `hello` and the end race.
         let mut client = Client::connect_raw(auth.port()).await;
         let hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": answer.access_token});
-        let end = tokio::task::spawn_blocking(move || service.end_sessions(Which::One(&ending), "sign_out", &actor_now, None));
+        let end = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&ending), "sign_out", &actor_now, None));
         let (first, ended) = tokio::join!(
             async {
                 client.send(hello).await;
@@ -571,7 +571,7 @@ async fn a_revoke_between_the_read_and_the_join_refuses_the_hello() {
     auth.hub().until("a hello at the join", |hub| hub.hellos_at_join() == 1).await;
     let service = auth.auth().clone();
     let session = signed.session.clone();
-    let ended = tokio::task::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
+    let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
         .await
         .expect("the task ends")
         .expect("the end");

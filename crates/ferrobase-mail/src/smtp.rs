@@ -23,7 +23,6 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use rustls_pki_types::CertificateDer;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Semaphore, watch};
-use tracing::instrument::WithSubscriber;
 use zeroize::Zeroizing;
 
 type Transport = AsyncSmtpTransport<Tokio1Executor>;
@@ -330,10 +329,11 @@ impl SmtpSender {
     /// # Errors
     /// See `SendError`.
     pub async fn send(&self, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
-        let work = run(self.inner.clone(), lane, message).with_current_subscriber();
+        let work = run(self.inner.clone(), lane, message);
         // A caller that is dropped (a cancelled call) ends its send: the task and its connection go with it, so the
-        // permit of the caller is never free while its send still runs.
-        let mut task = AbortOnDrop(self.handle.spawn(work));
+        // permit of the caller is never free while its send still runs. The task keeps the span and the dispatch of
+        // the caller.
+        let mut task = AbortOnDrop(ferrobase_spawn::spawn_on(&self.handle, work));
         (&mut task.0).await.map_err(|_| SendError::Closed)?
     }
 
@@ -347,7 +347,7 @@ impl SmtpSender {
         let work = async move {
             let _ = answer.send(run(inner, lane, message).await);
         };
-        self.handle.spawn(work.with_current_subscriber());
+        ferrobase_spawn::spawn_on(&self.handle, work);
         // A task that the runtime dropped drops the sender too: the channel closes.
         receive.recv().map_err(|_| SendError::Closed)?
     }
@@ -421,7 +421,7 @@ impl Inner {
         let password = match &self.config.username {
             Some(_) => {
                 let credentials = self.credentials.clone();
-                let read = tokio::task::spawn_blocking(move || credentials.password()).await.map_err(|_| SendError::Closed)??;
+                let read = ferrobase_spawn::spawn_blocking(move || credentials.password()).await.map_err(|_| SendError::Closed)??;
                 Some(read.ok_or(SendError::Credentials)?)
             }
             None => None,

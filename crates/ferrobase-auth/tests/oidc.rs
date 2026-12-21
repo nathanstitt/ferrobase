@@ -246,7 +246,7 @@ async fn provider_http_rules() {
     assert_eq!(refused.code, "provider_error");
     // A provider that never answers.
     let waits = clock.waits();
-    let hang = tokio::spawn({
+    let hang = ferrobase_spawn::spawn({
         let url = format!("{base}/hang");
         async move { http.get_json(&url).await }
     });

@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn serve() -> MemoryConnector {
     let (connector, listener) = listener();
     let app = Router::new().route("/", get(|| async { "ok" }));
-    tokio::spawn(axum::serve(listener, app).into_future());
+    ferrobase_spawn::spawn(axum::serve(listener, app).into_future());
     connector
 }
 

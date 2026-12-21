@@ -1179,7 +1179,7 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
     let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
     runtime.block_on(async {
         let (free, busy) = std::sync::mpsc::channel::<()>();
-        let keeper = tokio::task::spawn_blocking(move || {
+        let keeper = ferrobase_log::spawn_blocking(move || {
             let _ = busy.recv();
         });
         let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
@@ -1196,7 +1196,7 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
             panic!("the runner did not get the place in {HANG_GUARD:?}");
         }
         // The task frees the blocking thread at the first wait of the test.
-        let freer = tokio::spawn(async move { free.send(()) });
+        let freer = ferrobase_log::spawn(async move { free.send(()) });
         enqueue_with_the_runner_held(&server, "first").await;
         if tokio::time::timeout(HANG_GUARD, server.jobs.held_places_for_tests(1)).await.is_err() {
             panic!("the runner did not stop at the hold in {HANG_GUARD:?}");

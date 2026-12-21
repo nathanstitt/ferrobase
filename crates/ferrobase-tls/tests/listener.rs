@@ -173,7 +173,7 @@ async fn serve(resolver: CertResolver, limits: ListenerLimits) -> Served {
     let (handshakes, started, waiting) = (listener.handshakes(), listener.started_watch(), listener.waiting_watch());
     let router = Router::new().route("/peer", get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }));
     let listener = listener.tap_io(keep_socket as fn(&mut TlsIo));
-    tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
+    ferrobase_spawn::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
     Served { addr, handshakes, started, waiting }
 }
 
@@ -412,7 +412,7 @@ async fn serve_capped(resolver: CertResolver, max_open: usize, max_per_peer: usi
     let (handshakes, started, waiting, cap) = (listener.handshakes(), listener.started_watch(), listener.waiting_watch(), listener.cap());
     let router = Router::new().route("/peer", get(|| async { "ok" }));
     let listener = listener.tap_io(keep_socket as fn(&mut TlsIo));
-    tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
+    ferrobase_spawn::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
     (Served { addr, handshakes, started, waiting }, cap)
 }
 
@@ -461,7 +461,7 @@ async fn the_queue_is_bounded() {
     started(&served, 2).await;
     // The third client sends a full `ClientHello`; the server takes it only when a place is free.
     let addr = served.addr;
-    let third = tokio::spawn(async move { connect(addr, dns("a.example"), &[b"http/1.1"]).await });
+    let third = ferrobase_spawn::spawn(async move { connect(addr, dns("a.example"), &[b"http/1.1"]).await });
     // The accept loop parks on the full queue: an event of the listener, so the next reads need no wait. Without the
     // bound the loop never parks, and this wait ends only at `HANG_GUARD`.
     let mut waiting = served.waiting.clone();

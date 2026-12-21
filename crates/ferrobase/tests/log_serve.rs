@@ -58,7 +58,7 @@ fn start_logged(command: &mut Command) -> (Server, Stderr) {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (send, lines) = channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in BufReader::new(stderr).lines() {
             let Ok(line) = line else { break };
             if send.send(line).is_err() {

@@ -120,7 +120,7 @@ impl axum::serve::Listener for TlsListener {
                 handshakes: self.handshakes.clone(),
                 handshake_limit: self.handshake_limit,
             };
-            tokio::spawn(accept_loop(tcp, accepting, self.sender.clone()));
+            ferrobase_log::spawn(accept_loop(tcp, accepting, self.sender.clone()));
         }
         match self.ready.recv().await {
             Some(ready) => ready,
@@ -172,7 +172,7 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
         }
         let acceptor = acceptor.clone();
         handshakes.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(async move {
+        ferrobase_log::spawn(async move {
             match tokio::time::timeout(handshake_limit, acceptor.accept(stream)).await {
                 Ok(Ok(tls)) => {
                     permit.send((tls, peer));
@@ -238,7 +238,7 @@ mod tests {
     async fn silent_connections_of_an_unlisted_peer_do_not_block_a_listed_client() {
         let (mut listener, port, ca) = listener("[::]:0", Some(vec!["::1".parse().unwrap()])).await;
         let handshakes = listener.handshakes.clone();
-        let server = tokio::spawn(async move { listener.accept().await.1 });
+        let server = ferrobase_log::spawn(async move { listener.accept().await.1 });
         let mut silent = Vec::new();
         for _ in 0..READY_QUEUE {
             silent.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
@@ -269,7 +269,7 @@ mod tests {
         let (mut listener, port, _) = listener("127.0.0.1:0", None).await;
         listener.handshake_limit = limit;
         let handshakes = listener.handshakes.clone();
-        let server = tokio::spawn(async move {
+        let server = ferrobase_log::spawn(async move {
             let _ = listener.accept().await;
         });
         let silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

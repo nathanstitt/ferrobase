@@ -215,7 +215,7 @@ async fn run_loads(inner: Arc<Inner>) {
     loop {
         let number = inner.shared().started;
         let worker = Arc::clone(&inner);
-        if let Err(error) = tokio::task::spawn_blocking(move || worker.load_now()).await {
+        if let Err(error) = ferrobase_log::spawn_blocking(move || worker.load_now()).await {
             let mut shared = inner.shared();
             shared.served = None;
             shared.file_at_load = None;
@@ -538,7 +538,7 @@ impl OtaService {
             } else {
                 shared.running = true;
                 shared.started += 1;
-                tokio::spawn(run_loads(Arc::clone(inner)));
+                ferrobase_log::spawn(run_loads(Arc::clone(inner)));
                 shared.started
             }
         };
@@ -995,8 +995,8 @@ mod tests {
         let path = format!("/ota/v1/production/hbc-99/android/{}/manifest.json", "0".repeat(20));
         let first = Arc::clone(&service);
         let first_path = path.clone();
-        let request = tokio::spawn(async move { first.respond(&Method::GET, &first_path, &HeaderMap::new()).await.status() });
-        tokio::task::spawn_blocking(move || held.recv().unwrap()).await.unwrap();
+        let request = ferrobase_log::spawn(async move { first.respond(&Method::GET, &first_path, &HeaderMap::new()).await.status() });
+        ferrobase_log::spawn_blocking(move || held.recv().unwrap()).await.unwrap();
         request.abort();
         assert!(request.await.is_err(), "the request was dropped while its load ran");
         release.send(()).unwrap();
@@ -1016,7 +1016,7 @@ mod tests {
         let (release, release_receiver) = std::sync::mpsc::channel();
         LOAD_HOLD.lock().unwrap().push((data.path().join("ota"), held_sender, release_receiver));
         let inner = Arc::clone(&service.inner);
-        let load = std::thread::spawn(move || inner.load_now());
+        let load = ferrobase_log::spawn_thread(move || inner.load_now());
         held.recv().unwrap();
         // A change while the load waits for its lock.
         write_index(data.path(), 2);

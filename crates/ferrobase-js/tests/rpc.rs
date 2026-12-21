@@ -164,7 +164,7 @@ impl Server {
         let found = self.pool.find_function(name);
         assert!(found.is_some(), "the pool finds no function {name}");
         let (pool, found) = (self.pool.clone(), found.unwrap_or_else(|| panic!("no function {name}")));
-        self.runtime.spawn(async move { pool.rpc(found, request(args, identity), limits()).await })
+        ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.rpc(found, request(args, identity), limits()).await })
     }
 
     /// Waits until a call waits at the gate `name`.

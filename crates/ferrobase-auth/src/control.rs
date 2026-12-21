@@ -838,7 +838,7 @@ pub async fn serve_with(auth: Arc<Auth>, data: &Path, dirs: &[PathBuf], shutdown
                     };
                     if let Ok(stream) = taken {
                         let (auth, closed) = (auth.clone(), closed.clone());
-                        tokio::spawn(async move {
+                        ferrobase_spawn::spawn(async move {
                             let _permit = permit;
                             refuse_busy(&auth, stream).await;
                             // The end of a busy answer frees a descriptor and a place: it wakes the loop too.
@@ -874,7 +874,7 @@ pub async fn serve_with(auth: Arc<Auth>, data: &Path, dirs: &[PathBuf], shutdown
             }
         };
         let (auth, demand, closed) = (auth.clone(), demand.clone(), closed.clone());
-        tokio::spawn(async move {
+        ferrobase_spawn::spawn(async move {
             let _permit = permit;
             connection(&auth, stream, own, &demand).await;
             closed.notify_one();

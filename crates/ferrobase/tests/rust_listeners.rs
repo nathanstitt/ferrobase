@@ -104,7 +104,7 @@ fn start(app: &Path, data: &Path, binds: &[&str], env: &[(&str, &str)]) -> Logge
 fn start_command(mut command: std::process::Command) -> Logged {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let log = std::thread::spawn(move || {
+    let log = ferrobase_log::spawn_thread(move || {
         let mut text = String::new();
         stderr.read_to_string(&mut text).unwrap();
         text
@@ -181,7 +181,7 @@ fn a_listener_bound_before_the_runtime_accepts() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let accepted = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(socket).unwrap();
-        let client = tokio::task::spawn_blocking(move || TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let client = ferrobase_log::spawn_blocking(move || TcpStream::connect(("127.0.0.1", port)).is_ok());
         let accepted = listener.accept().await.is_ok();
         (accepted, client.await.unwrap())
     });

@@ -379,7 +379,7 @@ fn copy_database(data: &Path, to: &Path) -> rusqlite::Connection {
 /// The compiled schema of the package `notes` of `app`.
 async fn schema_of(app: &Path) -> Arc<Schema> {
     let script = ferrobase_build::build_schema_bundle(app, "notes").await.unwrap_or_else(|error| panic!("{error}"));
-    let json = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
+    let json = ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
         .await
         .unwrap()
         .unwrap_or_else(|error| panic!("the schema does not evaluate: {error}"));
@@ -411,7 +411,7 @@ async fn a_stored_step_runs_like_the_file() {
     let by_module = copy_database(data.path(), &scratch.path().join("by-module.sqlite"));
     let before = dump(&by_file);
     assert_eq!(before, dump(&by_module));
-    let (after_file, after_module) = tokio::task::spawn_blocking(move || {
+    let (after_file, after_module) = ferrobase_log::spawn_blocking(move || {
         let notes = PackageName::parse("notes").unwrap();
         let limit = Duration::from_secs(3600);
         let mut steps = PoolDataSteps { pool: pool_of(with_file, schema.clone()), limit };

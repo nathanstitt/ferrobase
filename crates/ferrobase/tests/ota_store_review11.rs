@@ -241,7 +241,7 @@ fn imports_from_16_threads_and_8_processes_copy_once() {
         let threads: Vec<_> = (0..16)
             .map(|_| {
                 let (b, data) = (b.clone(), data.clone());
-                scope.spawn(move || import(&open_store(&data), &b).0)
+                ferrobase_log::spawn_scoped(scope, move || import(&open_store(&data), &b).0)
             })
             .collect();
         threads.into_iter().map(|t| t.join().unwrap()).collect()

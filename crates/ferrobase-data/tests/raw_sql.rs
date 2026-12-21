@@ -573,7 +573,7 @@ fn a_read_only_statement_runs_on_a_reader_and_makes_no_commit() {
     assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("n2", "two")] }), TxReply::Written(_)));
     let db = fx.db.clone();
     let (sent, answer) = mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let _ = sent.send(db.sql(origin(), "SELECT count(*) AS n FROM demo_notes WHERE title != ?", &[SqlValue::Text("x".into())]));
     });
     let rows = answer.recv_timeout(HANG_GUARD).expect("the read does not wait for the writer").unwrap();
@@ -604,7 +604,7 @@ const FOR_EVER: &str =
 /// Runs `work` on another thread and waits for its answer; a hang fails the test.
 fn answer_of<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sent, answer) = mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_spawn::spawn_thread(move || {
         let _ = sent.send(work());
     });
     answer.recv_timeout(HANG_GUARD).expect("the statement was not stopped")
@@ -1136,7 +1136,7 @@ fn many_statements_in_one_text_are_refused_with_no_recursion() {
     }
     let fx = open();
     let db = fx.db.clone();
-    let codes = std::thread::Builder::new()
+    let codes = ferrobase_spawn::thread("small-stack")
         .stack_size(SMALL_STACK)
         .spawn(move || {
             [7_000, 1_000_000].map(|count| db.sql(origin(), &"SELECT 1;".repeat(count), &[]).map(|_| ()).unwrap_err().code).to_vec()

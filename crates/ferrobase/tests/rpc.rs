@@ -91,7 +91,8 @@ impl Scene {
 
     async fn at_request(&self, text: String) {
         let pool = self.built.pool.clone();
-        let waited = guard("a call at its request", tokio::task::spawn_blocking(move || pool.wait_for_requests_for_tests(&text, 1))).await;
+        let waited =
+            guard("a call at its request", ferrobase_log::spawn_blocking(move || pool.wait_for_requests_for_tests(&text, 1))).await;
         waited.unwrap_or_else(|error| panic!("the wait for a request failed: {error}"));
     }
 
@@ -105,7 +106,7 @@ impl Scene {
         server_code::package_server::write_server(self.built.app.path(), "notes", "rpc.ts", text);
         let bundle = server_code::built_bundle(self.built.app.path()).await;
         let pool = self.built.pool.clone();
-        guard("the swap", async { tokio::task::spawn_blocking(move || pool.swap(bundle)).await.unwrap() }).await.unwrap();
+        guard("the swap", async { ferrobase_log::spawn_blocking(move || pool.swap(bundle)).await.unwrap() }).await.unwrap();
     }
 
     /// The number of rows of `notes_notes` with the title `title`.

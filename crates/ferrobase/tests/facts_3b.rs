@@ -21,7 +21,7 @@ const HANG_GUARD: Duration = Duration::from_secs(30);
 async fn serve(router: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    ferrobase_log::spawn(async move { axum::serve(listener, router).await.unwrap() });
     base
 }
 
@@ -143,7 +143,7 @@ async fn a_forwarded_request_keeps_its_path_and_peer() {
         .fallback(move |request: Request| async move { inner.oneshot(request).await });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, outer.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    ferrobase_log::spawn(async move { axum::serve(listener, outer.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
     let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
     for path in ["/api/pkg/a/b", "/.well-known/pkg/deep/er"] {
         let answer = tokio::time::timeout(HANG_GUARD, client.get(format!("{base}{path}")).send()).await.unwrap().unwrap();

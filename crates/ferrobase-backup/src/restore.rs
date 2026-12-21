@@ -293,7 +293,7 @@ pub async fn restore_with_hooks(
 
 /// Runs blocking work on a blocking thread. A panic of the work is `Internal`, with the text of the panic in the log.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, BackupError> + Send + 'static) -> Result<T, BackupError> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| BackupError::Internal)?
+    ferrobase_spawn::spawn_blocking(work).await.map_err(|_| BackupError::Internal)?
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {

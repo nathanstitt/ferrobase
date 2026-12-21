@@ -101,7 +101,7 @@ impl Walks {
         if inner.tasks.contains_key(key) {
             return false;
         }
-        inner.tasks.insert(key.to_string(), tokio::spawn(work));
+        inner.tasks.insert(key.to_string(), ferrobase_spawn::spawn(work));
         true
     }
 
@@ -167,7 +167,7 @@ pub fn spawn(state: &DavState, entry: FileEntry, walk: WalkRow) {
 /// A walk whose entry the mapping no longer has is dropped, with a `warn` line.
 pub async fn resume(state: Arc<DavState>) {
     let db = state.cx.db().clone();
-    let read = tokio::task::spawn_blocking(move || {
+    let read = ferrobase_spawn::spawn_blocking(move || {
         db.read(|conn| {
             let mut statement = conn.prepare("SELECT id, user, entry, root, mark, staged FROM _dav_walks ORDER BY id")?;
             let rows = statement.query_map([], |row| {
@@ -207,7 +207,7 @@ pub async fn resume(state: Arc<DavState>) {
             None => {
                 tracing::warn!(event = "dav_walk_dropped", walk = %walk.id, "the entry of a walk is gone: the walk is dropped");
                 let db = state.cx.db().clone();
-                let _ = tokio::task::spawn_blocking(move || db.write(move |tx| finish(tx, &walk.id))).await;
+                let _ = ferrobase_spawn::spawn_blocking(move || db.write(move |tx| finish(tx, &walk.id))).await;
             }
         }
     }
@@ -257,9 +257,10 @@ impl From<ferrobase_data::QueryError> for Fault {
     }
 }
 
-/// True for an error of a row write that is a fault of the server, not of the row: the step runs again.
+/// True for an error of a row write that is a fault of the server, not of the row: the step runs again. The read-only
+/// mode is one too: it ends, and the row is not refused.
 fn is_fault(error: &DataError) -> bool {
-    matches!(error, DataError::Busy | DataError::Storage(_))
+    matches!(error, DataError::Busy | DataError::Storage(_) | DataError::ReadOnly)
 }
 
 /// Runs the steps of `walk` until it is done or the server stops it. A step that faults runs again after a growing wait;
@@ -271,7 +272,7 @@ pub(crate) async fn run(cx: Arc<PackageContext>, entry: FileEntry, walk: WalkRow
         Ok(Some(data)) => data,
         Ok(None) => {
             let (db, id) = (cx.db().clone(), walk.id.clone());
-            let _ = tokio::task::spawn_blocking(move || db.write(move |tx| finish(tx, &id))).await;
+            let _ = ferrobase_spawn::spawn_blocking(move || db.write(move |tx| finish(tx, &id))).await;
             return;
         }
         Err(()) => return,
@@ -284,7 +285,7 @@ pub(crate) async fn run(cx: Arc<PackageContext>, entry: FileEntry, walk: WalkRow
         }
         steps = steps.saturating_add(1);
         let step = walker.clone();
-        match tokio::task::spawn_blocking(move || step.step()).await {
+        match ferrobase_spawn::spawn_blocking(move || step.step()).await {
             Ok(Ok(Step::More)) => faults = 0,
             Ok(Ok(Step::Done)) => return,
             Ok(Err(Fault(cause))) => {
@@ -312,7 +313,7 @@ pub(crate) async fn user_handle(cx: &Arc<PackageContext>, walk: &str, user: &str
         return Err(());
     };
     let id = user.to_string();
-    let Ok(Ok(row)) = tokio::task::spawn_blocking(move || system.get("users", &id)).await else {
+    let Ok(Ok(row)) = ferrobase_spawn::spawn_blocking(move || system.get("users", &id)).await else {
         unread();
         return Err(());
     };

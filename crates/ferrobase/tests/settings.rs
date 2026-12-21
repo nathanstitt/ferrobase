@@ -701,7 +701,7 @@ fn spawn_serve(app: &Path, data: &Path, more: &[&str], rust_log: &str) -> (Serve
 /// stderr, so that a full pipe never holds the server. `HANG_GUARD` is a failure path only.
 fn line_where(stderr: BufReader<std::process::ChildStderr>, found: impl Fn(&str) -> bool + Send + 'static) -> String {
     let (sent, got) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut read = Vec::new();
         let mut lines = stderr.lines();
         while let Some(Ok(line)) = lines.next() {
@@ -861,7 +861,7 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
     };
     let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = runtime.spawn(async move {
+    let server = ferrobase_log::spawn_on(runtime.handle(), async move {
         let serve = ferrobase::Serve {
             app_dir: &app_dir,
             data: &data_dir,
@@ -888,9 +888,9 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
         let url = tokio::time::timeout(HANG_GUARD, url).await.expect("the server is ready").unwrap();
         let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         let (mut alice, _) = connect_as(port, data.path(), "alice", None).await;
-        let write = tokio::spawn(async move { alice.write("w1", note("n1", "loop")).await });
+        let write = ferrobase_log::spawn(async move { alice.write("w1", note("n1", "loop")).await });
         // The hook logs before its loop: the writer has set the deadline of the hook from the timer.
-        let ran = tokio::task::spawn_blocking(move || hook_ran.recv_timeout(HANG_GUARD)).await.unwrap();
+        let ran = ferrobase_log::spawn_blocking(move || hook_ran.recv_timeout(HANG_GUARD)).await.unwrap();
         assert!(ran.is_ok(), "the hook did not run in {HANG_GUARD:?}");
         *timer.offset.lock().unwrap() += Duration::from_millis(20);
         let ended = tokio::time::timeout(HANG_GUARD, write).await;

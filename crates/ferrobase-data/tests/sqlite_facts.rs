@@ -911,7 +911,7 @@ fn an_interrupt_stops_a_statement_that_runs_and_the_connection_reads_again() {
             false
         }),
     );
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_spawn::spawn_thread(move || {
         reader.execute_batch("BEGIN").expect("begin");
         let result = reader.query_row(FOR_EVER, [], |r| r.get::<_, i64>(0));
         (reader, result)

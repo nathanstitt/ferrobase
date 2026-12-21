@@ -420,7 +420,7 @@ async fn a_run_can_run_in_a_task() {
     let app = App::plain();
     let files = app.css_files();
     let root = app.root.clone();
-    let sheet = tokio::spawn(async move { DevStyles::default().run(&root, &files).await }).await.unwrap();
+    let sheet = ferrobase_spawn::spawn(async move { DevStyles::default().run(&root, &files).await }).await.unwrap();
     changed(sheet);
 }
 

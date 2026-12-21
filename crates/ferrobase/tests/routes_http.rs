@@ -97,7 +97,7 @@ async fn serve_with(pool: PoolSettings, edit: impl FnOnce(RouteSettings) -> Rout
         built.clock.clone(),
     ));
     let app = router(service.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    tokio::spawn(axum::serve(ferrobase_sync::server::listener(listener), app).into_future());
+    ferrobase_log::spawn(axum::serve(ferrobase_sync::server::listener(listener), app).into_future());
     Served { built, base, addr, service, client: ferrobase_client_tls::builder().unwrap().build().unwrap() }
 }
 
@@ -442,7 +442,7 @@ impl Served {
 
     /// The text that the server sends on `socket` until it closes, read on a task.
     fn read_to_close(mut socket: tokio::net::TcpStream) -> tokio::task::JoinHandle<String> {
-        tokio::spawn(async move {
+        ferrobase_log::spawn(async move {
             let mut out = Vec::new();
             let _ = socket.read_to_end(&mut out).await;
             String::from_utf8_lossy(&out).into_owned()

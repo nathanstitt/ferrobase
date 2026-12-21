@@ -125,7 +125,7 @@ impl Server {
     fn job_run(&self, runtime: &tokio::runtime::Runtime, job: &str, name: &str, payload: &str) -> Receiver<Result<String, CallError>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, job, name, payload) = (self.pool.clone(), job.to_string(), name.to_string(), payload.to_string());
-        runtime.spawn(async move {
+        ferrobase_log::spawn_on(runtime.handle(), async move {
             let _ = sender.send(pool.run_job_for_tests(&job, &name, &payload).await);
         });
         receiver
@@ -155,7 +155,7 @@ impl Server {
         let (sender, receiver) = std::sync::mpsc::channel();
         let what = format!("the end of the call of {name}");
         let (pool, name, payload) = (self.pool.clone(), name.to_string(), payload.to_string());
-        runtime.spawn(async move {
+        ferrobase_log::spawn_on(runtime.handle(), async move {
             let _ = sender.send(pool.run_for_tests(&name, &payload).await);
         });
         within_guard(&receiver, &what)

@@ -43,6 +43,7 @@ ferrobase-convert.workspace = true
 url = { workspace = true }
 ipnet = { workspace = true }
 tokio = { workspace = true }
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 futures-util = { workspace = true }
 # The solver of package versions (plan 4g, Task 8).
 pubgrub = { workspace = true }

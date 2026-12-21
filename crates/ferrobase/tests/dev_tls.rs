@@ -188,7 +188,7 @@ async fn the_server_config_has_tls_1_2_and_1_3_only() {
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = tcp.local_addr().unwrap().port();
     let mut listener = TlsListener::new(tcp, certificate, ferrobase::dev::guard::Lists::loopback(port, false)).unwrap();
-    let server = tokio::spawn(async move {
+    let server = ferrobase_log::spawn(async move {
         loop {
             let (stream, _) = axum::serve::Listener::accept(&mut listener).await;
             drop(stream);

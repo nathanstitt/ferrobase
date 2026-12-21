@@ -142,7 +142,7 @@ pub(super) async fn debug_fingerprints(app: &Path, platforms: &[ClientPlatform])
     for platform in platforms.iter().copied() {
         let Some(native) = platform.native() else { continue };
         let app = app.to_path_buf();
-        let computed = tokio::task::spawn_blocking(move || ferrobase_build::debug_fingerprint(&app, native, BYTECODE_VERSION)).await;
+        let computed = ferrobase_log::spawn_blocking(move || ferrobase_build::debug_fingerprint(&app, native, BYTECODE_VERSION)).await;
         match computed {
             Ok(Ok(fingerprint)) => {
                 found.insert(platform, fingerprint.value);
@@ -342,7 +342,7 @@ impl NativeRoutes {
             None => None,
         };
         // Reading a map of many megabytes is work for a thread of its own, not for the loop.
-        let work = tokio::task::spawn_blocking(move || {
+        let work = ferrobase_log::spawn_blocking(move || {
             symbolicate(request.stack, |file| maps.lock().unwrap_or_else(PoisonError::into_inner).for_frame(peer, file))
         });
         let answer = match work.await {
@@ -1009,7 +1009,7 @@ impl DevSession {
         if !worker.natives.is_empty() {
             let (jobs, receiver) = mpsc::unbounded_channel();
             self.natives.jobs = Some(jobs);
-            self.natives.worker = Some(tokio::spawn(worker.run(receiver)));
+            self.natives.worker = Some(ferrobase_log::spawn(worker.run(receiver)));
         }
         Ok(())
     }

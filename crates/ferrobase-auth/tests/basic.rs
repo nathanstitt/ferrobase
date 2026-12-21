@@ -377,7 +377,7 @@ async fn a_full_queue_is_busy() {
         // the flight of the first and takes no place in the queue (Task 5).
         let name = if n < 2 { "twice@example.test".to_string() } else { format!("nobody{n}@example.test") };
         let (service, done_tx) = (auth.auth().clone(), done_tx.clone());
-        tokio::spawn(async move {
+        ferrobase_spawn::spawn(async move {
             let password = format!("{WRONG} {n}");
             let _ = done_tx.send(service.verify_basic(&name, &password, BasicProtocol::Dav, ip(n + 1)).await);
         });
@@ -456,7 +456,7 @@ async fn a_live_secret_with_no_row_is_refused() {
     let (id, password) = app_password(&auth, &alice, None).await;
     let database = auth.database().clone();
     let row = id.clone();
-    tokio::task::spawn_blocking(move || {
+    ferrobase_spawn::spawn_blocking(move || {
         let delete = ferrobase_data::Op::Delete {
             collection: ferrobase_data::CollectionName::parse("app_passwords").expect("the name"),
             id: row.clone().into(),
@@ -510,13 +510,13 @@ async fn a_revoked_secret_with_its_row_is_refused() {
     let (id, password) = app_password(&auth, &alice, None).await;
     let set_disabled = |disabled: bool| {
         let (service, user) = (auth.auth().clone(), alice.id.clone());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_spawn::spawn_blocking(move || {
             ferrobase_auth::ops::user_set_disabled(&service, &ferrobase_auth::Actor::Cli { uid: 0 }, &user, disabled)
         })
     };
     let (reached, release) = auth.auth().hold_user_change_end();
     set_disabled(true).await.expect("the disable ends").expect("the disable");
-    let held = tokio::task::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
     assert!(held.is_ok(), "the worker holds on the effect of the disable");
     set_disabled(false).await.expect("the enable ends").expect("the enable");
     assert_eq!(row_count(&auth, &id), 1, "the row of the app password is still there");

@@ -192,7 +192,7 @@ async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow
     }
     let data = common.data.clone();
     // A read that makes no file: `config show` and `secret list` write nothing (spec ruling 38).
-    let operator = tokio::task::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
+    let operator = ferrobase_log::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
     for row in operator.iter().filter(|row| !added.contains(&row.name)) {
         let manifest: ferrobase_packages::manifest::CompiledManifest =
             anyhow::Context::with_context(serde_json::from_str(&row.manifest), || {
@@ -548,6 +548,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "retention.tombstoneDays" => plain(days(serve.retention.tombstones)),
         "retention.writeKeyDays" => plain(days(serve.retention.write_keys)),
         "storage.walCeilingMb" => plain(json!(serve.storage.wal_ceiling / (1024 * 1024))),
+        "storage.readers" => plain(json!(serve.storage.readers.open)),
+        "storage.maxIdleReaders" => plain(json!(serve.storage.readers.max_idle)),
         "rpc.maxInFlight" => plain(json!(serve.max_calls_in_flight)),
         "channels.maxSubscriptions" => plain(json!(serve.channels.max_subscriptions)),
         "channels.maxMessageBytes" => plain(json!(serve.channels.max_message_bytes)),
@@ -559,6 +561,15 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "convert.cpuMs" => plain(json!(serve.convert.cpu_ms)),
         "convert.timeoutMs" => plain(millis(serve.convert.timeout)),
         "convert.requireLandlock" => plain(json!(serve.convert.require_landlock)),
+        "shard.maxOrgs" => plain(json!(crate::shard_settings::DEFAULT_MAX_ORGS)),
+        "shard.maxKeptRuntimes" => plain(json!(crate::shard_settings::DEFAULT_MAX_KEPT_RUNTIMES)),
+        "shard.memoryMb" => plain(json!(crate::shard_settings::DEFAULT_MEMORY_MB)),
+        "shard.org.writeRuntimes" => plain(json!(crate::shard_settings::OrgSizes::default().write_runtimes)),
+        "shard.org.sharedThreads" => plain(json!(crate::shard_settings::OrgSizes::default().shared_threads)),
+        "shard.org.runtimeMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().runtime_memory_mb)),
+        "shard.org.sharedCallMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().shared_call_memory_mb)),
+        "shard.org.sharedThreadMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().shared_thread_memory_mb)),
+        "shard.org.readers" => plain(json!(crate::shard_settings::OrgSizes::default().readers)),
         "serverCode.writeRuntimes" => derived(json!(code.write_runtimes)),
         "serverCode.sharedThreads" => derived(json!(code.shared_threads)),
         "serverCode.serverSessions" => derived(json!(code.server_sessions)),

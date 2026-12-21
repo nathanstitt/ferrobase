@@ -475,7 +475,7 @@ async fn a_dropped_request_keeps_the_name_whole() {
     });
     let run = fixture.run_with(store.clone(), &[]).await;
     let tls = run.tls.clone();
-    let request = tokio::spawn(async move { tls.request_name(NAME, PACKAGE).await.map(|_| ()) });
+    let request = ferrobase_spawn::spawn(async move { tls.request_name(NAME, PACKAGE).await.map(|_| ()) });
     guard(store.entered.notified()).await;
     request.abort();
     assert!(guard(request).await.is_err_and(|error| error.is_cancelled()), "the caller is gone");

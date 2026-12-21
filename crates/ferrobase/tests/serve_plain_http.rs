@@ -32,7 +32,7 @@ fn private_dir() -> tempfile::TempDir {
 fn ready_and_stderr(command: &mut Command) -> (serde_json::Value, String) {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_log::spawn_thread(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text

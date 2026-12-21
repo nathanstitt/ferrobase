@@ -161,7 +161,7 @@ fn waiting_sessions_get_a_runtime_in_arrival_order() {
         let (waiter, grants) = (pool.clone(), grants.clone());
         let (release, released) = std::sync::mpsc::channel::<()>();
         releases.push(release);
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             let lease = waiter.lease();
             let _ = grants.send((number, lease.is_ok()));
             // The lease is held until the test releases it, so that each grant comes from one release.

@@ -179,7 +179,7 @@ impl FakeRegistry {
             private,
             inner: Mutex::new(Inner::default()),
         });
-        let registry = FakeRegistry { port, state: state.clone(), task: tokio::spawn(serve(listener, state)) };
+        let registry = FakeRegistry { port, state: state.clone(), task: ferrobase_spawn::spawn(serve(listener, state)) };
         for package in packages {
             registry.publish(package);
         }

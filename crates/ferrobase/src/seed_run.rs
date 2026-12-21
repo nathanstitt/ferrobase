@@ -319,7 +319,7 @@ async fn in_place(
     let report = drive.run().await;
     drop(drive);
     // The drop of a pool joins its threads: not on an async worker thread.
-    tokio::task::spawn_blocking(move || drop(pool)).await.context("the seed pool did not end")?;
+    ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the seed pool did not end")?;
     report
 }
 
@@ -341,7 +341,7 @@ struct Drive<'a> {
 
 /// Runs `work` on a blocking thread.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
-    tokio::task::spawn_blocking(work).await.context("a blocking step of the seed run did not end")
+    ferrobase_log::spawn_blocking(work).await.context("a blocking step of the seed run did not end")
 }
 
 impl Drive<'_> {
@@ -714,7 +714,7 @@ async fn auth_blocking<T: Send + 'static>(
     work: impl FnOnce(&Auth) -> Result<T, SeedServiceError> + Send + 'static,
 ) -> Result<T, SeedServiceError> {
     let auth = auth.clone();
-    tokio::task::spawn_blocking(move || work(&auth)).await.map_err(|error| storage(&error))?
+    ferrobase_log::spawn_blocking(move || work(&auth)).await.map_err(|error| storage(&error))?
 }
 
 /// The user `id`, or `None` when there is none.
@@ -752,7 +752,7 @@ async fn mark_user(
 ) -> Result<(), SeedServiceError> {
     let (database, package, env, id, number) =
         (database.clone(), package.as_str().to_string(), run.env.as_str().to_string(), id.to_string(), run.run);
-    tokio::task::spawn_blocking(move || database.mark_seeded(&package, &env, "users", &id, number))
+    ferrobase_log::spawn_blocking(move || database.mark_seeded(&package, &env, "users", &id, number))
         .await
         .map_err(|error| storage(&error))?
         .map_err(|error| storage(&error))
@@ -793,7 +793,7 @@ async fn create_user_of(
             let owner_id = found.id.clone();
             let owners = {
                 let database = database.clone();
-                tokio::task::spawn_blocking(move || database.seeded_owners("users", &owner_id))
+                ferrobase_log::spawn_blocking(move || database.seeded_owners("users", &owner_id))
                     .await
                     .map_err(|error| storage(&error))?
                     .map_err(|error| storage(&error))?
@@ -842,7 +842,7 @@ async fn users_of(
         for user in page.users {
             let id = user.id.clone();
             let database = database.clone();
-            let owners = tokio::task::spawn_blocking(move || database.seeded_owners("users", &id))
+            let owners = ferrobase_log::spawn_blocking(move || database.seeded_owners("users", &id))
                 .await
                 .map_err(|error| storage(&error))?
                 .map_err(|error| storage(&error))?;
@@ -885,7 +885,7 @@ async fn delete_user_of(
     let Some(view) = find_by_email(auth, &email).await? else { return Ok(false) };
     let id = view.id.clone();
     let (db, owner_id) = (database.clone(), id.clone());
-    let owners = tokio::task::spawn_blocking(move || db.seeded_owners("users", &owner_id))
+    let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
         .await
         .map_err(|error| storage(&error))?
         .map_err(|error| storage(&error))?;
@@ -905,7 +905,7 @@ async fn delete_user_of(
     let to_delete = id.clone();
     auth_blocking(auth, move |auth| ops::user_delete(auth, &Actor::System, &to_delete).map_err(|error| refusal(&error))).await?;
     let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
-    tokio::task::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
+    ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
         .await
         .map_err(|error| storage(&error))?
         .map_err(|error| storage(&error))?;
@@ -1003,9 +1003,9 @@ impl SeedServices for AuthSeedServices {
 
     fn asset(&self, package: ferrobase_data::PackageName, path: String) -> SeedFuture<Result<Bytes, SeedServiceError>> {
         let root = self.assets.get(package.as_str()).cloned();
-        Box::pin(
-            async move { tokio::task::spawn_blocking(move || read_asset(root.as_deref(), &path)).await.map_err(|error| storage(&error))? },
-        )
+        Box::pin(async move {
+            ferrobase_log::spawn_blocking(move || read_asset(root.as_deref(), &path)).await.map_err(|error| storage(&error))?
+        })
     }
 }
 

@@ -13,6 +13,17 @@ pub enum Place {
     Secret,
 }
 
+/// The level of a key when one process serves many orgs (plan 9-1, ruling 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// A key of the process: its port, its TLS, its listeners, its disk, its Sentry and the sizes of server code. In a
+    /// shard, only the supervisor sets it; an org must not set it in its own files or with an admin write
+    /// (`shard_level_key`).
+    Shard,
+    /// A key of one org: the org may set it in its own files.
+    Org,
+}
+
 /// One key of the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeySpec {
@@ -22,6 +33,8 @@ pub struct KeySpec {
     pub place: Place,
     /// True when the key holds a list that the flag or the env gives one item at a time.
     pub repeat: bool,
+    /// The level of the key in a shard. Each key has one: a new key must choose it.
+    pub level: Level,
 }
 
 /// One key of a package (ruling 12): a setting or a secret.
@@ -44,6 +57,8 @@ pub struct KeyInfo<'a> {
     pub repeat: bool,
     /// The package of a key `pkg.<package>.<key>`; `None` for a core key.
     pub package: Option<&'a str>,
+    /// The level of the key in a shard. The key of a package is always of the org.
+    pub level: Level,
 }
 
 /// What the registry keeps for a key.
@@ -52,6 +67,7 @@ struct Entry {
     place: Place,
     repeat: bool,
     package: Option<String>,
+    level: Level,
 }
 
 /// A registry that the rules refuse, or a value that does not fit its key.
@@ -131,7 +147,7 @@ impl Registry {
             registry.by_env.insert(env, spec.key.to_string());
             let section = spec.key.split('.').next().unwrap_or(spec.key);
             sections.entry(format!("{}_", Registry::env_name(section))).or_insert(section);
-            registry.keys.insert(spec.key.to_string(), Entry { place: spec.place, repeat: spec.repeat, package: None });
+            registry.keys.insert(spec.key.to_string(), Entry { place: spec.place, repeat: spec.repeat, package: None, level: spec.level });
         }
         for (prefix, section) in &sections {
             if let Some((_, other)) =
@@ -218,7 +234,7 @@ impl Registry {
         }
         for (env, (full, secret)) in added {
             let place = if secret { Place::Secret } else { Place::Start };
-            self.keys.insert(full.clone(), Entry { place, repeat: false, package: Some(package.to_string()) });
+            self.keys.insert(full.clone(), Entry { place, repeat: false, package: Some(package.to_string()), level: Level::Org });
             self.by_env.insert(env, full);
         }
         self.packages.insert(package.to_string());
@@ -274,7 +290,7 @@ impl Registry {
 }
 
 fn info<'a>(key: &'a str, entry: &'a Entry) -> KeyInfo<'a> {
-    KeyInfo { key, place: entry.place, repeat: entry.repeat, package: entry.package.as_deref() }
+    KeyInfo { key, place: entry.place, repeat: entry.repeat, package: entry.package.as_deref(), level: entry.level }
 }
 
 /// The error of a refused registry.
@@ -353,9 +369,9 @@ fn words(part: &str) -> Vec<String> {
 #[must_use]
 pub fn test_keys() -> Vec<KeySpec> {
     vec![
-        KeySpec { key: "probe.number", place: Place::Start, repeat: false },
-        KeySpec { key: "probe.list", place: Place::Start, repeat: true },
-        KeySpec { key: "probe.host", place: Place::Deployment, repeat: false },
-        KeySpec { key: "probe.secret", place: Place::Secret, repeat: false },
+        KeySpec { key: "probe.number", place: Place::Start, repeat: false, level: Level::Org },
+        KeySpec { key: "probe.list", place: Place::Start, repeat: true, level: Level::Org },
+        KeySpec { key: "probe.host", place: Place::Deployment, repeat: false, level: Level::Org },
+        KeySpec { key: "probe.secret", place: Place::Secret, repeat: false, level: Level::Org },
     ]
 }

@@ -47,7 +47,7 @@ fn run<T>(parts: DeliveryParts, work: impl FnOnce() -> T) -> T {
 fn reach(transport: &Arc<RecordingTransport>, n: usize) {
     let (done, wait) = mpsc::channel();
     let transport = Arc::clone(transport);
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_log::spawn_thread(move || {
         transport.reach(n);
         let _ = done.send(());
     });
@@ -257,7 +257,7 @@ fn s7_no_env_and_our_options() {
 fn logger_thread(dispatch: &tracing::Dispatch) -> (mpsc::Sender<&'static str>, std::thread::JoinHandle<()>) {
     let (send, receive) = mpsc::channel::<&'static str>();
     let dispatch = dispatch.clone();
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_log::spawn_thread(move || {
         tracing::dispatcher::with_default(&dispatch, || {
             while let Ok(marker) = receive.recv_timeout(HANG_GUARD) {
                 tracing::warn!("{marker}");
@@ -300,8 +300,7 @@ fn s9_the_transport_thread_is_not_captured() {
         let transport = RecordingTransport::new();
         let (_delivery, parts) = delivery_with(&transport);
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(parts));
-        std::thread::Builder::new()
-            .name(name.to_owned())
+        ferrobase_log::thread(name)
             .spawn(move || tracing::dispatcher::with_default(&dispatch, || tracing::warn!("loop-s9")))
             .expect("a thread")
             .join()
@@ -575,7 +574,7 @@ fn s21_the_drop_report_of_the_writer_reaches_sentry() {
         let hold = delivery.hold_writer();
         tracing::info!("s21-marker");
         let (reached, wait) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
+        let thread = ferrobase_log::spawn_thread(move || {
             hold.reached();
             let _ = reached.send(hold);
         });

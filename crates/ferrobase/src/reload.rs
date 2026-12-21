@@ -170,7 +170,7 @@ impl Reloader {
                 if candidate.schema_version == running {
                     let build_id = candidate.build_id.clone();
                     let target = self.target.clone();
-                    match tokio::task::spawn_blocking(move || target.install(candidate)).await {
+                    match ferrobase_log::spawn_blocking(move || target.install(candidate)).await {
                         Ok(installed) => installed.map(|()| build_id),
                         Err(error) => Err(Refusal { code: "install", detail: format!("the swap did not end: {error}") }),
                     }
@@ -249,23 +249,20 @@ impl Reloader {
             return;
         }
         let this = self.clone();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
-            async move {
-                loop {
-                    this.reload().await;
-                    let mut requests = this.requests.lock().unwrap_or_else(PoisonError::into_inner);
-                    if requests.pending {
-                        requests.pending = false;
-                        continue;
-                    }
-                    requests.running = false;
-                    this.idle.send_replace(true);
-                    break;
+        // The reload keeps the span and the dispatch of the caller.
+        ferrobase_log::spawn(async move {
+            loop {
+                this.reload().await;
+                let mut requests = this.requests.lock().unwrap_or_else(PoisonError::into_inner);
+                if requests.pending {
+                    requests.pending = false;
+                    continue;
                 }
-            },
-            dispatch,
-        ));
+                requests.running = false;
+                this.idle.send_replace(true);
+                break;
+            }
+        });
     }
 
     /// Resolves when no reload runs or waits.
@@ -306,6 +303,8 @@ pub(crate) struct ServeSource {
     /// The start-time settings of auth (1c): the manager roles of the core rules, and the policy of the HTML answers of
     /// the new site (its inline scripts can differ).
     pub(crate) auth: ferrobase_auth::settings::AuthSettings,
+    /// The public values of the build of the start ([`crate::public_env`]): a reload builds with the same ones.
+    pub(crate) public_env: ferrobase_build::BuildEnv,
 }
 
 /// The name and the version of each package of the base set of `app`, in the order of the base set.
@@ -378,7 +377,7 @@ impl ServeSource {
                 let fields_modules = crate::types_command::fields_modules(&app).map_err(|error| Refusal::new("app", &error))?;
                 // The cache of the start: the reload build reads and writes it, as the build of the start does.
                 let cache = self.data.join("cache");
-                if let Err(error) = crate::build_web(&app, fields_modules, &out, false, maps, cache).await {
+                if let Err(error) = crate::build_web(&app, fields_modules, &out, false, maps, cache, self.public_env.clone()).await {
                     remove_dir(Some(&out));
                     return Err(Refusal::new("build", &error));
                 }
@@ -564,7 +563,7 @@ mod tests {
         let source = Gated { calls: calls.clone(), entered, gate: gate.clone() };
         let reloader = Arc::new(Reloader::new(Box::new(source), Arc::new(NoTarget), "v".to_string()));
         reloader.request();
-        let first = tokio::task::spawn_blocking(move || {
+        let first = ferrobase_log::spawn_blocking(move || {
             let first = enters.recv_timeout(ferrobase_sync::test_support::HANG_GUARD);
             (first, enters)
         })

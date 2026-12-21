@@ -3,7 +3,7 @@
 //! query can then read a state that is only partly ahead of the commit that it handles, which the
 //! tests on a current-thread runtime never produce. After the last commit, each model client must hold
 //! the rows of a new snapshot.
-use std::{collections::BTreeSet, sync::Arc, thread};
+use std::{collections::BTreeSet, sync::Arc};
 
 use ferrobase_data::{Database, Op, Row, User, Value as Data};
 use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, start_with_commit_buffer, test_id};
@@ -196,11 +196,11 @@ async fn under_concurrent_commits_every_client_ends_with_the_rows_of_a_new_snaps
             held.apply(&answer);
             assert_eq!(answer["t"], "snapshot", "{answer}");
         }
-        readers.push(tokio::spawn(follow(client, held, last)));
+        readers.push(ferrobase_spawn::spawn(follow(client, held, last)));
     }
 
     let database = server.database.clone();
-    let writer = thread::spawn(move || write_all(&database, 0x5eed, state, &deletes));
+    let writer = ferrobase_spawn::spawn_thread(move || write_all(&database, 0x5eed, state, &deletes));
     let mut models = Vec::new();
     for reader in readers {
         models.push(reader.await.unwrap());

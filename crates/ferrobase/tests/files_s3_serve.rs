@@ -54,7 +54,7 @@ fn start_logged(command: &mut Command) -> (Server, Stderr) {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (send, lines) = channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for line in BufReader::new(stderr).lines() {
             let Ok(line) = line else { break };
             if send.send(line).is_err() {
@@ -289,7 +289,7 @@ async fn a_stalled_store_does_not_hold_the_stop() {
     let token = token_for(data.path(), "e6");
     let hold = s3.hold("PUT");
     let url = server.url.clone();
-    let stalled = std::thread::spawn(move || {
+    let stalled = ferrobase_log::spawn_thread(move || {
         // The answer is an error when the server stops.
         let _ = ureq::post(&format!("{url}/api/files"))
             .set("authorization", &format!("Bearer {token}"))
@@ -323,7 +323,7 @@ async fn a_stalled_download_does_not_hold_the_stop() {
     let dropped = s3.stalled_bodies_dropped();
     let (started, first) = channel();
     let (url, bearer) = (server.url.clone(), token.clone());
-    let reader = std::thread::spawn(move || {
+    let reader = ferrobase_log::spawn_thread(move || {
         let Ok(response) = ureq::get(&format!("{url}/api/files/{id}")).set("authorization", &format!("Bearer {bearer}")).call() else {
             return;
         };
@@ -508,7 +508,7 @@ async fn a_stalled_bucket_does_not_hold_the_start_sweep() {
     let _second = s3.hold("DELETE");
     let mut sweep = {
         let (files, clock) = (files.clone(), clock.clone());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             ferrobase::store_service::sweep_at_start(&files, &clock, Some(ferrobase::store_service::START_SWEEP_LIMIT))
         })
     };
@@ -606,7 +606,7 @@ async fn a_connect_error_stops_the_start_sweep() {
     }
     let sweep = {
         let (files, clock) = (files.clone(), clock.clone());
-        tokio::task::spawn_blocking(move || {
+        ferrobase_log::spawn_blocking(move || {
             ferrobase::store_service::sweep_at_start(&files, &clock, Some(ferrobase::store_service::START_SWEEP_LIMIT))
         })
     };
@@ -682,8 +682,8 @@ async fn an_s3_store_gives_its_blobs() {
 /// runtime context. Gives the answer and the bytes of each read.
 async fn on_plain_thread(source: ferrobase::blob_source::FilesBlobSource, hashes: Vec<String>) -> Vec<(Result<bool, String>, Vec<u8>)> {
     use ferrobase_backup::target::BlobSource as _;
-    tokio::task::spawn_blocking(move || {
-        std::thread::spawn(move || {
+    ferrobase_log::spawn_blocking(move || {
+        ferrobase_log::spawn_thread(move || {
             hashes
                 .iter()
                 .map(|hash| {

@@ -150,13 +150,13 @@ fn job_rows(built: &Built) -> i64 {
 /// Blocks on the blocking pool until `done` is true for the counts of `pool`.
 async fn counts(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
     let pool = pool.clone();
-    tokio::task::spawn_blocking(move || pool.wait_for_counts(done)).await.unwrap();
+    ferrobase_log::spawn_blocking(move || pool.wait_for_counts(done)).await.unwrap();
 }
 
 /// Blocks on the blocking pool until a call made the request `text` `count` times in all.
 async fn requested(pool: &Arc<Pool>, text: &'static str, count: usize) {
     let pool = pool.clone();
-    tokio::task::spawn_blocking(move || pool.wait_for_requests_for_tests(text, count)).await.unwrap();
+    ferrobase_log::spawn_blocking(move || pool.wait_for_requests_for_tests(text, count)).await.unwrap();
 }
 
 /// The number of requests `text` that the calls made so far.
@@ -745,7 +745,7 @@ fn f11_a_native_loop_in_a_job() {
         // The sender is never dropped, so the watchdog wakes only at its limit.
         let (keep, never) = std::sync::mpsc::channel::<()>();
         std::mem::forget(keep);
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             if never.recv_timeout(WATCHDOG).is_err() {
                 println!("WATCHDOG: a step of the child did not return");
                 std::process::exit(3);

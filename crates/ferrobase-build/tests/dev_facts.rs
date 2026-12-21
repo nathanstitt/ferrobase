@@ -1225,7 +1225,7 @@ async fn u3_a_client_removed_while_its_lazy_compile_runs_holds_nothing() {
     dev.register_client("c1").await;
     let gate = dev.hold_lazy_ends().await;
     let id = id_of(&app, "app/index.tsx");
-    let call = tokio::spawn({
+    let call = ferrobase_spawn::spawn({
         let dev = dev.clone();
         async move { dev.lazy(&id, "c1").await }
     });

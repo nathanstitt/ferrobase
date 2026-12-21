@@ -307,7 +307,7 @@ async fn connections_are_bounded() {
     let tasks: Vec<_> = (0..3)
         .map(|_| {
             let sender = sender.clone();
-            tokio::spawn(async move { sender.send(Lane::Auth, message("Hi")).await })
+            ferrobase_log::spawn(async move { sender.send(Lane::Auth, message("Hi")).await })
         })
         .collect();
     guarded("two sessions", sink.sessions_reach(2)).await;
@@ -331,7 +331,7 @@ async fn app_mail_leaves_a_connection_for_auth() {
     let mut tasks = Vec::new();
     for lane in [Lane::App, Lane::App] {
         let sender = sender.clone();
-        tasks.push(tokio::spawn(async move { sender.send(lane, message("Hi")).await }));
+        tasks.push(ferrobase_log::spawn(async move { sender.send(lane, message("Hi")).await }));
     }
     guarded("one session", sink.sessions_reach(1)).await;
     let mut waiting = sender.waiting();
@@ -339,7 +339,7 @@ async fn app_mail_leaves_a_connection_for_auth() {
     assert_eq!(sink.max_sessions(), 1);
     let auth = {
         let sender = sender.clone();
-        tokio::spawn(async move { sender.send(Lane::Auth, message("Hi")).await })
+        ferrobase_log::spawn(async move { sender.send(Lane::Auth, message("Hi")).await })
     };
     tasks.push(auth);
     guarded("two sessions", sink.sessions_reach(2)).await;
@@ -395,7 +395,7 @@ async fn a_cancelled_send_closes_its_connection() {
     sink.hold();
     let caller = {
         let sender = sender.clone();
-        tokio::spawn(async move { sender.send(Lane::Auth, message("Hi")).await })
+        ferrobase_log::spawn(async move { sender.send(Lane::Auth, message("Hi")).await })
     };
     guarded("one session", sink.sessions_reach(1)).await;
     caller.abort();
@@ -421,7 +421,7 @@ async fn a_timed_out_send_is_not_reused() {
     sink.hold();
     let first = {
         let sender = sender.clone();
-        tokio::spawn(async move { sender.send(Lane::Auth, message("first-marker")).await })
+        ferrobase_log::spawn(async move { sender.send(Lane::Auth, message("first-marker")).await })
     };
     guarded("the first mail at the gate", sink.held_reach(1)).await;
     cut.notify_one();
@@ -444,13 +444,13 @@ async fn the_sender_drops_on_a_plain_thread() {
     let ca = make_ca();
     let sink = SmtpSink::start(ca.localhost(Some(("u", "pw")))).await.unwrap();
     let cfg = config(sink.port(), Security::StartTls, ca.roots());
-    let thread = std::thread::spawn(move || {
+    let thread = ferrobase_log::spawn_thread(move || {
         let sender = SmtpSender::start(cfg, TestCredentials::new(Some("pw"))).unwrap();
         let sent = sender.send_blocking(Lane::Auth, message("Hi"));
         drop(sender);
         sent
     });
-    let joined = guarded("thread", tokio::task::spawn_blocking(move || thread.join())).await.unwrap();
+    let joined = guarded("thread", ferrobase_log::spawn_blocking(move || thread.join())).await.unwrap();
     assert_eq!(joined.expect("the thread did not panic"), Ok(Delivered { code: 250 }));
 }
 
@@ -487,13 +487,13 @@ async fn send_blocking_off_and_on_a_blocking_thread() {
 
     let (done, answer) = tokio::sync::oneshot::channel();
     let thread_sender = sender.clone();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let _ = done.send(thread_sender.send_blocking(Lane::Auth, message("Hi")));
     });
     assert_eq!(guarded("thread", answer).await.unwrap(), Ok(Delivered { code: 250 }));
 
     let blocking_sender = sender.clone();
-    let blocking = tokio::task::spawn_blocking(move || blocking_sender.send_blocking(Lane::App, message("Hi")));
+    let blocking = ferrobase_log::spawn_blocking(move || blocking_sender.send_blocking(Lane::App, message("Hi")));
     assert_eq!(guarded("blocking", blocking).await.unwrap(), Ok(Delivered { code: 250 }));
 }
 

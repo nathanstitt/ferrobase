@@ -106,7 +106,7 @@ mod tests {
         std::thread::scope(|scope| {
             for bytes in &inputs {
                 let (dir, inputs) = (data.path(), &inputs);
-                scope.spawn(move || {
+                ferrobase_log::spawn_scoped(scope, move || {
                     for _ in 0..100 {
                         let compiler = install_bytes(dir, bytes).unwrap();
                         let found = std::fs::read(&compiler.path).unwrap();

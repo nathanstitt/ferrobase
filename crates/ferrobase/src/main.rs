@@ -41,6 +41,25 @@ enum Command {
         /// The output directory: absent, empty, or an earlier Ferrobase build.
         #[arg(long)]
         out: PathBuf,
+        /// Build the package set of this data directory (the base set of the app and the operator packages of its
+        /// database) for an org of a shard, as `serve` builds it into <data>/build: with the same options and, for the
+        /// same values, the same build id. The settings are those of the open of the org: --set, --env-file,
+        /// <data>/.env, <data>/ferrobase.toml and the app's package.json, never the environment of this process; they
+        /// give the manager roles and the public env values (FERROBASE_PUBLIC_*). build.json records the inputs of the
+        /// set, and the open of the org refuses a build of other inputs (prebuilt_mismatch). No server may hold the data
+        /// directory: the build holds its lock. As a start, the build fills the npm store from the lockfile of the
+        /// database and makes the directory private.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["source_maps", "no_minify", "no_react_compiler"])]
+        data: Option<PathBuf>,
+        /// With --data: a setting of the supervisor, as the `set` of the open of the org. Any number of times.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set, requires = "data")]
+        set: Vec<(String, String)>,
+        /// With --data: the env file of the supervisor (mode 0600), as the `envFile` of the open of the org.
+        #[arg(long, value_name = "FILE", requires = "data")]
+        env_file: Option<PathBuf>,
+        /// With --data: build also when the data directory has an extended ACL (macOS), as for `serve`.
+        #[arg(long, requires = "data")]
+        allow_acl: bool,
         /// Write the source maps to this directory (they are not in --out, and the files have no
         /// sourceMappingURL comment). Without it, no source maps are written.
         #[arg(long, value_name = "DIR")]
@@ -350,6 +369,47 @@ enum Command {
         command: Option<DevCommand>,
         #[command(flatten)]
         run: DevRunArgs,
+    },
+    /// Serve many orgs in one process, for a supervisor (plan 9-1). The shard holds no list of orgs: the supervisor opens
+    /// and closes each org over the config socket (HTTP/1.1 over a Unix socket: POST /shard/open, POST /shard/close,
+    /// GET /shard/orgs, GET /shard/stats, POST /org/read-only, POST /org/snapshot, GET /org/events). The HTTP socket takes
+    /// the requests of the orgs (one Ferrobase-Org header each); the listener socket takes the connections of the
+    /// listeners of their Rust packages (a FERROBASE-ORG first line each). The directory of each socket must exist with
+    /// the mode 0700 and belong to the user of the shard; each socket gets the mode 0600. When the three sockets accept,
+    /// stdout has one ready line, `{"event":"ready","configSocket":…,"httpSocket":…,"listenSocket":…}`. SIGTERM and SIGINT
+    /// close each org in order, then exit 0. Exit 70: the stop of an org failed, the writer of an org died, or the kept
+    /// runtimes of all orgs passed shard.maxKeptRuntimes. Exit 1: a failure at start. The lines of the shard itself (with
+    /// no org) go to stderr, and to the Sentry of the shard when FERROBASE_LOG_SENTRY_DSN is in its environment.
+    Shard {
+        /// The path of the config socket.
+        #[arg(long, value_name = "PATH")]
+        config_socket: PathBuf,
+        /// The path of the HTTP socket.
+        #[arg(long, value_name = "PATH")]
+        http_socket: PathBuf,
+        /// The path of the listener socket.
+        #[arg(long, value_name = "PATH")]
+        listen_socket: PathBuf,
+        /// A setting of the shard: a key shard.* (shard.maxOrgs, shard.maxKeptRuntimes, shard.memoryMb, shard.org.*), or
+        /// log.sentry.environment or log.sentry.sampleRate of the Sentry of the shard.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// Each boot of an org logs `org_boot_held` and waits for a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_boot: bool,
+        /// After each open, the engine of the org counts this many kept runtimes.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true, default_value_t = 0)]
+        test_kept_at_open: usize,
+        /// Each boot of the org of this name panics.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true, value_name = "ORG")]
+        test_panic_boot: Option<String>,
+        /// Each close of the org of this name panics after its instance closed.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true, value_name = "ORG")]
+        test_panic_close: Option<String>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -1332,7 +1392,9 @@ impl Command {
         match self {
             Command::Dev { command: Some(_), .. } => "warn",
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
-            Command::Migrate { .. }
+            // `shard` never reads it: its subscriber is its log routes (`ferrobase_log::LogRoutes`).
+            Command::Shard { .. }
+            | Command::Migrate { .. }
             | Command::Package { .. }
             | Command::Schema { .. }
             | Command::Data { .. }
@@ -1630,7 +1692,17 @@ fn main() -> ExitCode {
         eprintln!("error: {text}");
         return ExitCode::from(2);
     }
-    let delivery = init_tracing(cli.command.default_log_filter(), cli.command.log_format(), matches!(cli.command, Command::Serve { .. }));
+    // A shard has one subscriber, its log routes (plan 9-1, ruling 16): each line of an org goes to the delivery of the
+    // org, each other line to stderr. Each other command has the subscriber of `init_tracing`.
+    let routes = matches!(cli.command, Command::Shard { .. }).then(|| ferrobase_log::LogRoutes::new(true));
+    let delivery = match &routes {
+        Some(routes) => {
+            use tracing_subscriber::util::SubscriberInitExt as _;
+            routes.dispatch().clone().init();
+            None
+        }
+        None => init_tracing(cli.command.default_log_filter(), cli.command.log_format(), matches!(cli.command, Command::Serve { .. })),
+    };
     for warning in lan.iter().flat_map(ferrobase::dev::lan::Lan::warnings) {
         tracing::warn!("{warning}");
     }
@@ -1639,13 +1711,14 @@ fn main() -> ExitCode {
         tracing::warn!(error = %error, "the first step could not catch SIGHUP");
     }
     if !matches!(cli.command, Command::Serve { .. } | Command::TestServer { .. }) {
-        runtime.spawn(ferrobase::ignore_hangups());
+        // A task of the whole process: a detached task, with no span of its caller (the rule of `ferrobase_log::spawn`).
+        ferrobase_log::spawn_detached_on(runtime.handle(), ferrobase::ignore_hangups());
     }
     let json = cli.command.json();
     // A panic of the command (the hook printed it already) must not unwind through the drop of the runtime: that drop
     // waits with no limit for each blocking task, and `serve` has one (the wait on the end of the writer) that only a
     // closed database ends. The runtime then ends as after a command, below.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command, lan, delivery))));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command, lan, delivery, routes))));
     // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it; this gives
     // it a short time and then ends the process.
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
@@ -1675,13 +1748,59 @@ async fn run(
     command: Command,
     lan: Option<ferrobase::dev::lan::Lan>,
     delivery: Option<ferrobase_log::layer::Delivery>,
+    routes: Option<ferrobase_log::LogRoutes>,
 ) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
-        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
+        Command::Shard {
+            config_socket,
+            http_socket,
+            listen_socket,
+            set,
+            #[cfg(feature = "test-support")]
+            test_hold_boot,
+            #[cfg(feature = "test-support")]
+            test_kept_at_open,
+            #[cfg(feature = "test-support")]
+            test_panic_boot,
+            #[cfg(feature = "test-support")]
+            test_panic_close,
+        } => {
+            let Some(routes) = routes else { bail!("the shard started with no log routes") };
+            #[cfg(feature = "test-support")]
+            let seams = ferrobase::shard::ShardSeams {
+                hold_boots: test_hold_boot,
+                kept_at_open: test_kept_at_open,
+                panic_boot: test_panic_boot,
+                panic_close: test_panic_close,
+                ..ferrobase::shard::ShardSeams::default()
+            };
+            #[cfg(not(feature = "test-support"))]
+            let seams = ferrobase::shard::ShardSeams::default();
+            let args = ferrobase::shard::ShardArgs { config_socket, http_socket, listen_socket, set, seams };
+            let code = ferrobase::shard::run(args, routes).await?;
+            Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
+        }
+        Command::Build {
+            app,
+            out,
+            data,
+            set,
+            env_file,
+            allow_acl,
+            source_maps,
+            no_minify,
+            max_memory,
+            time_limit,
+            json,
+            no_react_compiler,
+            cache,
+        } => {
+            let data = data.map(|dir| ferrobase::build_command::DataBuild { dir, set: set.into_iter().collect(), env_file, allow_acl });
             let args = ferrobase::build_command::BuildArgs {
                 app,
                 out,
+                data,
                 source_maps,
                 minify: !no_minify,
                 max_memory_mb: max_memory,

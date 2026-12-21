@@ -16,6 +16,7 @@ thiserror.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 axum.workspace = true
 tokio.workspace = true
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

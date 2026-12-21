@@ -134,7 +134,7 @@ impl Process {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let (send, lines) = mpsc::channel();
         let pipe = child.stderr.take().unwrap();
-        std::thread::spawn(move || {
+        ferrobase_log::spawn_thread(move || {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                 if send.send(line).is_err() {
                     break;
@@ -142,7 +142,7 @@ impl Process {
             }
         });
         let mut out = child.stdout.take().unwrap();
-        let stdout = std::thread::spawn(move || {
+        let stdout = ferrobase_log::spawn_thread(move || {
             let mut text = String::new();
             out.read_to_string(&mut text).unwrap();
             text

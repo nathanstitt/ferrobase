@@ -323,7 +323,7 @@ pub(crate) async fn plan_npm(
     other: &OtherChanges,
 ) -> Result<Option<NpmPlan>, PlanRefusal> {
     let (source, request, installed, rust, other) = (source.clone(), request.clone(), installed.to_vec(), rust.clone(), other.clone());
-    tokio::task::spawn_blocking(move || plan_blocking(&source, &request, &installed, &rust, &other))
+    ferrobase_log::spawn_blocking(move || plan_blocking(&source, &request, &installed, &rust, &other))
         .await
         .map_err(|error| refusal("plan_internal_error", format!("the npm plan did not finish: {error}")))?
 }
@@ -396,7 +396,7 @@ pub(crate) async fn fetch_npm(source: &NpmSource, plan: &NpmPlan) -> Result<(), 
         }
         Ok(())
     };
-    tokio::task::spawn_blocking(fetch).await.map_err(|error| OpRefused::new("storage", format!("the fetch did not finish: {error}")))?
+    ferrobase_log::spawn_blocking(fetch).await.map_err(|error| OpRefused::new("storage", format!("the fetch did not finish: {error}")))?
 }
 
 /// Step 3: the module tree of the new set and the links in `sources/`. Gives the package and the link of each new npm
@@ -411,7 +411,7 @@ pub(crate) async fn build_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Res
         modules.materialize(source.store(), &plan.rows, source.app())?;
         link_roots(&modules, &plan)
     };
-    tokio::task::spawn_blocking(build).await?
+    ferrobase_log::spawn_blocking(build).await?
 }
 
 /// The lock rows that the hold writes: the rows of the plan, or `locked` when the operation has no npm plan.

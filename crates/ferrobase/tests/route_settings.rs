@@ -81,7 +81,7 @@ fn serve_with_log(app: &Path, data: &Path, more: &[&str]) -> (Server, Value, Vec
 /// never holds the server.
 fn settings_event(stderr: BufReader<std::process::ChildStderr>) -> (Value, Vec<String>) {
     let (sent, got) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         let mut lines = stderr.lines();
         let mut before = Vec::new();
         while let Some(Ok(line)) = lines.next() {
@@ -308,7 +308,7 @@ fn site() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (taken, connections) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    ferrobase_log::spawn_thread(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let _ = taken.send(());

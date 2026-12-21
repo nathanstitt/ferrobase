@@ -659,6 +659,15 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::seed", Bound::NoRows),
     ("database::Database::open_connections", Bound::NoRows),
     ("database::Database::shutdown", Bound::NoRows),
+    // Plan 9-1, Task 2: the read-only mode reads and writes no row; it only makes the writer refuse writes.
+    ("database::Database::read_only", Bound::NoRows),
+    ("database::Database::enter_read_only", Bound::NoRows),
+    ("database::Database::enter_read_only_within", Bound::NoRows),
+    // Plan 9-1, Task 3: the sizes of the pool of readers, and its idle count for the tests; no row.
+    ("database::Database::readers", Bound::NoRows),
+    ("database::Database::idle_readers_for_tests", Bound::NoRows),
+    ("database::Database::leave_read_only", Bound::NoRows),
+    ("database::Database::hold_next_write_for_tests", Bound::NoRows),
     (
         "connection::open",
         Bound::Unruled("opens a raw connection for the migration commands and the writer and readers; not for serving clients"),

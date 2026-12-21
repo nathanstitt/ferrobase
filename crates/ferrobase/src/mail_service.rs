@@ -242,7 +242,7 @@ async fn content_of(templates: &Arc<Templates>, content: AppMailContent) -> Resu
                 return Err(refusal("not_found", TemplateError::NotFound(name).to_string()));
             }
             let templates = templates.clone();
-            let rendered = tokio::task::spawn_blocking(move || templates.render(&name, &data))
+            let rendered = ferrobase_log::spawn_blocking(move || templates.render(&name, &data))
                 .await
                 .map_err(|_| failed_mail("render", "the mail template did not render"))?;
             match rendered {
@@ -270,7 +270,7 @@ async fn dispatch(transport: &Transport, to: Address, reply_to: Option<Address>,
                 reply_to: reply_to.map(|address| address.to_string()),
             };
             // A write of the capture file blocks, so it runs on a blocking thread.
-            let written = tokio::task::spawn_blocking(move || capture.send(mail)).await;
+            let written = ferrobase_log::spawn_blocking(move || capture.send(mail)).await;
             match written {
                 Ok(Ok(())) => Ok(AppMailSent { transport: "capture", code: None }),
                 Ok(Err(_)) | Err(_) => Err(failed_mail("capture", "the mail could not be captured")),

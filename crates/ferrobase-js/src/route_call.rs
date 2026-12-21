@@ -278,7 +278,7 @@ impl RouteChannels {
 fn pumped(body: RouteBody) -> Incoming {
     let RouteBody { chunks: mut source, limit } = body;
     let (sender, receiver) = mpsc::channel(OUTGOING_CHUNKS);
-    let pump = tokio::spawn(async move {
+    let pump = ferrobase_log::spawn(async move {
         while let Some(item) = source.recv().await {
             let item = item.map_err(|end| match end {
                 BodyEnd::TooLarge => StreamError::TooLarge { limit },
@@ -364,7 +364,7 @@ pub(crate) fn respond(text: &str, bytes: Option<Bytes>, streams: &StreamTable, h
             };
             let Some(source) = streams.take_body(stream) else { return refuse("the stream of the answer is gone") };
             let (sender, receiver) = mpsc::channel(OUTGOING_CHUNKS);
-            tokio::spawn(async move {
+            ferrobase_log::spawn(async move {
                 let mut source = source;
                 while let Some(item) = source.next().await {
                     let cut = item.is_err();
@@ -429,6 +429,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
         "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),
+        "read_only" => with_wait(503, app(503), READ_ONLY_RETRY_AFTER_SECONDS),
         _ => server_error(),
     }
 }
@@ -436,10 +437,17 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
 /// How long a client waits before it sends again a request that got a 503 or a 429.
 const RETRY_AFTER_SECONDS: u64 = 1;
 
+/// How long a client waits before it sends again a request that got `read_only` (plan 9-1, ruling 14).
+pub const READ_ONLY_RETRY_AFTER_SECONDS: u64 = ferrobase_data::READ_ONLY_RETRY_AFTER_SECONDS;
+
 fn with_retry_after(status: u16, answer: RouteResponse) -> RouteResponse {
+    with_wait(status, answer, RETRY_AFTER_SECONDS)
+}
+
+fn with_wait(status: u16, answer: RouteResponse, seconds: u64) -> RouteResponse {
     match answer {
         RouteResponse::Error { code, message, field, reason, .. } => {
-            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(RETRY_AFTER_SECONDS) }
+            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(seconds) }
         }
         head @ RouteResponse::Head { .. } => head,
     }
@@ -548,8 +556,7 @@ impl Pool {
         let Some(package) = place.registrations().package_of(entry.index).cloned() else {
             return busy("server_error", "the route has no package in the table of its generation");
         };
-        let span =
-            route_span(&package, &method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), place.build_id());
+        let span = route_span(&package, &method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), &place);
         let input = json!({
             "request": { "method": method, "url": url, "headers": headers, "body": body.as_ref().map(|_| 1) },
             "params": matched.params,
@@ -569,7 +576,7 @@ impl Pool {
         let trace = span.in_scope(TraceContext::capture);
         let started = Instant::now();
         let task_span = span.clone();
-        let mut task = tokio::spawn(async move {
+        let mut task = ferrobase_log::spawn(async move {
             trace
                 .instrument(async {
                     let result = place.run(call).await;

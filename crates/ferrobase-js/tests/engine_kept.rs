@@ -169,7 +169,7 @@ fn beyond_the_bound_the_engine_wakes_kept_runtimes_full_and_keeps_the_runtime() 
         let woken = Arc::new(AtomicBool::new(false));
         let task = {
             let (woken, counts) = (woken.clone(), counts.clone());
-            tokio.spawn(async move {
+            ferrobase_log::spawn_on(tokio.handle(), async move {
                 counts.full().await;
                 woken.store(true, Ordering::SeqCst);
                 println!("full");

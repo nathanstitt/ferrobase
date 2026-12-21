@@ -878,7 +878,7 @@ async fn a_bundle_request_that_lowers_holds_no_native_task() {
     let (reached, release) = h.native_hooks.hold_next_bundle(Platform::Ios).await;
     let url = format!("http://127.0.0.1:{}/index.bundle?platform=ios", h.port);
     // The bundle is over the 10 MB of ureq's `into_string`: the whole body is read from its reader.
-    let request = tokio::task::spawn_blocking(move || {
+    let request = ferrobase_log::spawn_blocking(move || {
         let answer = ureq::get(&url).call().unwrap();
         let status = answer.status();
         let mut text = String::new();

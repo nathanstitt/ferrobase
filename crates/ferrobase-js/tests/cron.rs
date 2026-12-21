@@ -570,3 +570,24 @@ async fn a_failed_fire_is_tried_again_after_a_second_on_the_clock() {
     assert_eq!(disk.runs().len(), 1, "the retry enqueued the run");
     assert_eq!(stack.cron.failures_for_tests(), 1);
 }
+
+/// Plan 9-1, Task 2 (ruling 14): in read-only mode the scheduler fires nothing: a schedule that comes due waits, with no
+/// failure and no job row, and fires once after the leave. Mutation: no wait of the scheduler in the mode → it never
+/// waits (the hang guard), and its refused fire counts no failure but plans no fire either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_due_in_read_only_mode_fires_after_the_leave() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('five', '*/5 * * * *', 'tick')\n");
+    let stack = disk.start(&code);
+    stack.idle().await;
+    tokio::time::timeout(HANG_GUARD, disk.db.enter_read_only()).await.expect("the enter ends").unwrap();
+    disk.advance(Duration::from_secs(5 * 60));
+    tokio::time::timeout(HANG_GUARD, stack.cron.read_only_waits_for_tests(1)).await.expect("the scheduler waits for the mode");
+    let jobs: i64 = disk.db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs", [], |row| row.get(0))).unwrap();
+    assert_eq!(jobs, 0, "no fire in the mode");
+    assert_eq!(stack.planned().await, [("five".to_string(), START_MS + 5 * MINUTE)], "the due run is still planned");
+    assert_eq!(stack.cron.failures_for_tests(), 0, "the mode is no failure");
+    disk.db.leave_read_only();
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 1, "the due run fires after the leave");
+}
