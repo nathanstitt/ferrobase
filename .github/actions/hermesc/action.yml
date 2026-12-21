@@ -1,0 +1,18 @@
+name: hermesc
+description: >-
+    Puts the Hermes compiler and VM of the job `hermesc` (an artifact of this run) in target/hermesc, and writes the
+    stamp that crates/ferrobase/build.rs watches. The compiler is built once for each platform and run, never in
+    the job that uses it.
+runs:
+    using: composite
+    steps:
+        - uses: actions/download-artifact@v4
+          with:
+              name: hermesc-${{ runner.os }}-${{ runner.arch }}
+              path: target/hermesc
+        # An artifact does not keep the mode bits. With the compiler and the VM present, the script only checks that
+        # the compiler writes bytecode version 99 and that the VM runs, and writes the stamp.
+        - shell: bash
+          run: |
+              chmod 0755 target/hermesc/hermesc target/hermesc/hermes
+              tools/build-hermesc.sh
