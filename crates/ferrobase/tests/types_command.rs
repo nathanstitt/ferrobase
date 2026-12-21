@@ -5,7 +5,7 @@
 mod common;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Output,
 };
@@ -165,6 +165,10 @@ fn types_writes_the_two_files_of_the_spec() {
     assert_eq!(read(Path::new(EXAMPLE), ENV), EXAMPLE_ENV);
     assert_eq!(read(Path::new(EXAMPLE), FIELDS), EXAMPLE_FIELDS);
     let app = example_without_types();
+    let server = app.path().join("packages/notes/server");
+    let names_before: BTreeSet<String> = tree(&server).into_keys().map(|p| p.display().to_string()).collect();
+    assert!(!names_before.is_empty());
+    assert!(!names_before.contains("ferrobase-env.d.ts") && !names_before.contains("ferrobase-fields.ts"));
     let output = types(app.path());
     assert_eq!(read(app.path(), FIELDS), EXAMPLE_FIELDS);
     assert_eq!(read(app.path(), ENV), EXAMPLE_ENV);
@@ -175,16 +179,10 @@ fn types_writes_the_two_files_of_the_spec() {
         stderr(&output)
     );
     // No temporary file stays beside them.
-    let names: Vec<String> = std::fs::read_dir(app.path().join("packages/notes/server"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    let mut sorted = names.clone();
-    sorted.sort();
-    assert_eq!(
-        sorted,
-        ["ferrobase-env.d.ts", "ferrobase-fields.ts", "index.ts", "routes-auth.test.ts", "routes.test.ts", "routes.ts", "tsconfig.json"]
-    );
+    let mut expected = names_before;
+    expected.extend(["ferrobase-env.d.ts".to_string(), "ferrobase-fields.ts".to_string()]);
+    let names_after: BTreeSet<String> = tree(&server).into_keys().map(|p| p.display().to_string()).collect();
+    assert_eq!(names_after, expected);
     // The third generated file is the `tsconfig.json` of the package (plan 4a-2, ruling 15): committed in the example, and
     // written again when it is gone.
     assert_eq!(read(Path::new(EXAMPLE), TSCONFIG_FILE), EXAMPLE_TSCONFIG);
