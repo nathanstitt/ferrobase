@@ -1,8 +1,6 @@
 //! The settings of channels (spec 2d section 19): `channels.maxSubscriptions`, `channels.maxMessageBytes`,
 //! `channels.publishPerSecond` and `channels.queueMessages`. Each is a deployment key with a flag of `serve`; the values go
 //! into the `Limits` of the hub, and `ready.limits` tells a client the first two.
-use std::collections::BTreeMap;
-
 use anyhow::Context as _;
 use ferrobase_config::{KeySpec, Layers, Level, Place, Registry};
 use ferrobase_sync::limits::{CHANNEL_MESSAGE_BYTES, CHANNEL_PUBLISH_PER_SECOND, CHANNEL_QUEUE, MAX_CHANNELS};
@@ -98,12 +96,6 @@ impl ChannelFlags {
 }
 
 impl ChannelSettings {
-    /// The named flag of each key, by key, for the messages of the layers.
-    #[must_use]
-    pub fn flag_names() -> BTreeMap<String, String> {
-        FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string())).collect()
-    }
-
     /// The value of each key: the flag if given, else the layers, else the default.
     ///
     /// # Errors
