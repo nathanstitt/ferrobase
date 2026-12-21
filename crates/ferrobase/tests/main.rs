@@ -19,6 +19,7 @@ mod fonts;
 mod generate_app;
 #[path = "common/key_routes.rs"]
 mod key_routes;
+mod log_lines;
 #[path = "../../ferrobase-build/tests/support/native_app.rs"]
 #[allow(dead_code, reason = "this binary uses a part of the native app helpers")]
 mod native_app;

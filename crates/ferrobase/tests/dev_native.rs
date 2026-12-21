@@ -3,7 +3,7 @@
 //! secret. The app is a copy of `e2e-native/fixture`. Each test drives a `ChannelSource` and waits on the events of the
 //! session, the hooks of `ferrobase::test_hooks`, frames and HTTP answers, never on time.
 use crate::dev;
-use crate::own_process;
+use crate::log_lines::{test_log, test_log_all};
 
 use axum::{
     body::Body,
@@ -16,7 +16,6 @@ use ferrobase::dev::frames::ClientPlatform;
 use ferrobase::dev::native_sockets::RELOAD_FRAME;
 use ferrobase::dev::rules::Action;
 use ferrobase::test_hooks::file_reads;
-use ferrobase::test_log::Capture;
 use ferrobase_build::Platform;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::StreamExt;
@@ -537,12 +536,8 @@ async fn the_secret_is_only_in_the_head_line() {
             }
         }
     }
-    // The capture is the global subscriber of the process.
-    if !own_process::is_child("dev_native::the_secret_is_only_in_the_head_line") {
-        return;
-    }
     // Every level, `TRACE` included (Review 16, item 6).
-    let capture = Capture::start_all();
+    let capture = test_log_all("dev_native::the_secret_is_only_in_the_head_line");
     // Fast Refresh is on, so the change below gives the phone a patch and the session keeps its map.
     let mut h = Harness::start_native(&[Platform::Ios], &[], |options| options.fast_refresh = true).await;
     h.web_only = true;
@@ -598,13 +593,15 @@ async fn the_secret_is_only_in_the_head_line() {
     assert!(lines.iter().any(|line| line.contains("\"event\":\"log\"")), "no log event");
     assert!(lines.iter().any(|line| line.contains("\"event\":\"bundle\"")), "no bundle event");
     let log = capture.text();
-    assert!(log.contains(" DEBUG ") || log.contains(" TRACE "), "the capture has no line below INFO: {log:.300}");
+    // A line starts with its level (the lines of the tests have no time).
+    let below_info = log.lines().any(|line| line.starts_with("DEBUG ") || line.starts_with("TRACE "));
+    assert!(below_info, "the capture has no line below INFO: {log:.300}");
     for (what, texts) in [
         ("an event", lines),
         ("a frame", frames.iter().map(Value::to_string).collect()),
         ("an answer", answers),
         ("a kept map", kept),
-        ("the log", vec![capture.text()]),
+        ("the log", vec![capture.all_text()]),
     ] {
         for text in texts {
             assert!(!text.contains(&secret), "{what} has the secret: {text:.300}");
@@ -654,11 +651,7 @@ async fn after_a_failed_later_build_a_phone_gets_the_last_good_bundle_and_ready_
 /// warnings (`dev=false`, `minify=true`), and Android one for `bytecode=hermes`.
 #[tokio::test]
 async fn a_production_form_query_gives_one_warning_for_each_platform_and_value() {
-    // The capture is the global subscriber of the process.
-    if !own_process::is_child("dev_native::a_production_form_query_gives_one_warning_for_each_platform_and_value") {
-        return;
-    }
-    let capture = Capture::start();
+    let capture = test_log("dev_native::a_production_form_query_gives_one_warning_for_each_platform_and_value");
     let h = native().await;
     let plain = h.bundle("ios").await.1;
     let plain = plain.split_once('\n').unwrap().1.to_string();

@@ -29,6 +29,8 @@ fn scoped_subscriber(ready: mpsc::Sender<()>, release: mpsc::Receiver<()>) -> Jo
 /// span exists").
 #[tokio::test(flavor = "current_thread")]
 async fn a_capture_that_starts_during_a_rolldown_build_does_not_break_its_spans() {
+    // Its own process: the test is about the first install of the global subscriber of `ferrobase::test_log`, and the
+    // process of the other tests has the log of the tests (`crate::log_lines`) as its global subscriber.
     if !own_process::is_child("test_log_dispatch::a_capture_that_starts_during_a_rolldown_build_does_not_break_its_spans") {
         return;
     }

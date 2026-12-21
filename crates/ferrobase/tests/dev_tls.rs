@@ -3,7 +3,7 @@
 //! whose only root is the CA of a temporary directory. No test uses a trust store of the system or of the user. Each
 //! wait is on a handshake, an HTTP answer, a frame or an event; `HANG_GUARD` is a failure, not a wait.
 use crate::dev;
-use crate::own_process;
+use crate::log_lines::test_log_all;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
@@ -15,7 +15,6 @@ use ferrobase::dev::{
     events::Event,
     tls::{CA_PATH, TlsListener, prepare, server_config},
 };
-use ferrobase::test_log::Capture;
 use ferrobase_build::Platform;
 use ferrobase_sync::test_support::HANG_GUARD;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
@@ -425,11 +424,7 @@ fn key_files(dir: &Path) -> BTreeSet<String> {
 /// S16: the server key of `--tls` is in no file, and no key is in an answer, an event line or a log line.
 #[tokio::test]
 async fn no_key_leaves_the_process() {
-    // The capture is the global subscriber of the process.
-    if !own_process::is_child("dev_tls::no_key_leaves_the_process") {
-        return;
-    }
-    let capture = Capture::start_all();
+    let capture = test_log_all("dev_tls::no_key_leaves_the_process");
     let (mut h, ca) = start(true).await;
     let before = (key_files(&h.app), key_files(&h.data));
     let port = h.tls_port.unwrap();
@@ -450,7 +445,7 @@ async fn no_key_leaves_the_process() {
             bundles += 1;
         }
     }
-    texts.push(capture.text());
+    texts.push(capture.all_text());
     for text in &texts {
         assert!(!text.contains("PRIVATE KEY"), "{text:.300}");
         assert!(!text.contains(&ca.ca_key_text), "the CA key: {text:.300}");

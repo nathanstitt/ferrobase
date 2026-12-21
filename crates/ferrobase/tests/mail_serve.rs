@@ -6,7 +6,7 @@
 //! exit); `HANG_GUARD` ends a wait on a failure path only. Each sink holds its port while a child uses it.
 use crate::common;
 use crate::key_routes;
-use crate::own_process;
+use crate::log_lines::test_log;
 
 use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read as _};
@@ -23,7 +23,6 @@ use ferrobase_mail::sink::{SinkOptions, SmtpSink};
 use ferrobase_mail::smtp::Security;
 use ferrobase_mail::templates::Templates;
 use ferrobase_sync::test_support::HANG_GUARD;
-use ferrobase_testlog::Capturing;
 use zeroize::Zeroizing;
 
 async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
@@ -173,17 +172,12 @@ fn service(settings: &MailSettings, credentials: &Arc<AuthCredentials>) -> Arc<M
 }
 
 /// V4: a refusal of the server is one warning with the kind and the code, one event `mail.failed` with the kind, and no
-/// address anywhere. The warning comes from a thread of the mail queue, which no scoped subscriber reaches, so the
-/// capture is the default of the process, and the test runs in a process of its own (`own_process`). V4 counts only
-/// the warnings with its own marker: the reply code 551, which no other test here gives.
+/// address anywhere. The warning comes from a thread of the mail queue, which the server starts in the span of the test,
+/// so the line is in the log of the test (`crate::log_lines`). V4 counts only the warnings with its own marker too: the
+/// reply code 551, which no other test here gives.
 #[tokio::test]
 async fn a_refusal_is_one_warning_and_mail_failed() {
-    if !own_process::is_child("mail_serve::a_refusal_is_one_warning_and_mail_failed") {
-        return;
-    }
-    let log = Capturing::start();
-    // This test is the one in its process that sets the default of the process; a second set is a failure.
-    tracing::dispatcher::set_global_default(log.dispatch().clone()).expect("no other default of the process");
+    let log = test_log("mail_serve::a_refusal_is_one_warning_and_mail_failed");
     let sink = SmtpSink::start(SinkOptions { refuse_rcpt: Some(551), ..SinkOptions::default() }).await.unwrap();
     let credentials = AuthCredentials::new("probe.secret");
     let service = service(&smtp_settings(sink.port(), None), &credentials);
@@ -193,18 +187,15 @@ async fn a_refusal_is_one_warning_and_mail_failed() {
     let failed: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.failed").collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].detail["kind"], "password_changed");
-    let events = log.all();
-    let warnings: Vec<_> =
-        events.iter().filter(|event| event.message == "a mail was not sent" && format!("{:?}", event.fields).contains("551")).collect();
-    assert_eq!(warnings.len(), 1, "{events:?}");
-    assert_eq!(warnings[0].level, tracing::Level::WARN);
+    let text = log.text();
+    let warnings: Vec<&str> = text.lines().filter(|line| line.contains("a mail was not sent") && line.contains("551")).collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(warnings[0].starts_with(" WARN ") || warnings[0].starts_with("WARN "), "{}", warnings[0]);
     // The kind has the same name as in the event row, and the transport is there (ruling 16).
-    assert_eq!(warnings[0].field("kind"), Some("password_changed"), "{:?}", warnings[0].fields);
-    assert_eq!(warnings[0].field("transport"), Some("smtp"), "{:?}", warnings[0].fields);
-    for event in &events {
-        let text = format!("{} {} {:?} {:?}", event.target, event.message, event.fields, event.spans);
-        assert!(!text.contains("ann@b.example"), "an address is in a log record: {text}");
-    }
+    assert!(warnings[0].contains("kind=\"password_changed\""), "{}", warnings[0]);
+    assert!(warnings[0].contains("transport=\"smtp\""), "{}", warnings[0]);
+    // An address is in no line of the process.
+    assert!(!log.all_text().contains("ann@b.example"), "an address is in a log line");
     assert!(!format!("{:?}", auth.events()).contains("ann@b.example"), "an address is in an event");
 }
 
