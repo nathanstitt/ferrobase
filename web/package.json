@@ -1,0 +1,22 @@
+{
+    "name": "ferrobase-website",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "astro dev",
+        "build": "astro build && node scripts/check-links.mjs && node scripts/build-search.mjs",
+        "preview": "astro preview",
+        "check": "astro check"
+    },
+    "dependencies": {
+        "astro": "^6.3.3",
+        "github-slugger": "^2.0.0"
+    },
+    "devDependencies": {
+        "@astrojs/check": "^0.9.9",
+        "@types/node": "^26.0.0",
+        "pagefind": "^1.5.2",
+        "typescript": "^6.0.3"
+    },
+    "packageManager": "pnpm@12.9.1"
+}

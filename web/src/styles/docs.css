@@ -1,0 +1,332 @@
+/* Imported after global.css for docs pages. */
+
+.docs-shell {
+    display: grid;
+    grid-template-columns: 260px minmax(0, 720px) 200px;
+    gap: 48px;
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 88px var(--gutter) 96px;
+    align-items: start;
+}
+
+.docs-article {
+    font-size: 1.05rem;
+    line-height: 1.7;
+    color: var(--text);
+}
+
+.docs-article h1 {
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: 2.5rem;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    margin: 0 0 24px;
+}
+
+.docs-article h2 {
+    font-family: var(--font-display);
+    font-weight: 600;
+    font-size: 1.5rem;
+    letter-spacing: -0.02em;
+    margin: 56px 0 16px;
+    scroll-margin-top: 96px;
+    position: relative;
+}
+
+.docs-article h3 {
+    font-family: var(--font-display);
+    font-weight: 600;
+    font-size: 1.15rem;
+    margin: 40px 0 12px;
+    scroll-margin-top: 96px;
+    position: relative;
+}
+
+.docs-article h2::before,
+.docs-article h3::before {
+    content: "#";
+    position: absolute;
+    left: -1.2em;
+    color: var(--text-dim);
+    opacity: 0;
+    transition: opacity 0.2s;
+    font-weight: 400;
+}
+
+.docs-article h2:hover::before,
+.docs-article h3:hover::before {
+    opacity: 0.6;
+}
+
+.docs-article p {
+    margin: 0 0 20px;
+}
+
+.docs-article ul,
+.docs-article ol {
+    margin: 0 0 20px 24px;
+}
+
+.docs-article li {
+    margin-bottom: 6px;
+}
+
+.docs-article a {
+    color: var(--text);
+    border-bottom: 1px solid var(--border-light);
+    transition:
+        color 0.15s,
+        border-color 0.15s;
+}
+
+.docs-article a:hover {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+}
+
+.docs-article :not(pre) > code {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: var(--surface-raised);
+    color: var(--accent-hover);
+}
+
+.docs-article pre {
+    margin: 24px 0;
+    padding: 20px 24px;
+
+    overflow-x: auto;
+    font-size: 0.92rem;
+
+    background: #241a16;
+    color: #f3ebe6;
+    border: 1px solid #4a3830;
+    border-radius: 6px;
+}
+
+.docs-article blockquote {
+    margin: 24px 0;
+    padding: 0 0 0 20px;
+    border-left: 2px solid var(--border-light);
+    color: var(--text-muted);
+    font-style: italic;
+}
+
+.docs-article img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 24px 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+}
+
+.docs-article table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 24px 0;
+    font-size: 0.95rem;
+}
+
+.docs-article th {
+    text-align: left;
+    padding: 10px 12px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    border-bottom: 1px solid var(--border);
+}
+
+.docs-article td {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+}
+
+.docs-article kbd {
+    display: inline-block;
+    padding: 2px 6px;
+    font-family: var(--font-mono);
+    font-size: 0.78em;
+    line-height: 1;
+    color: var(--text);
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    letter-spacing: 0.02em;
+}
+
+.docs-article hr {
+    margin: 48px 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+}
+
+.docs-toc {
+    position: sticky;
+    top: 96px;
+    font-size: 0.88rem;
+    color: var(--text-muted);
+    max-height: calc(100vh - 120px);
+    overflow-y: auto;
+}
+
+.docs-sidebar {
+    position: sticky;
+    top: 88px;
+    max-height: calc(100vh - 88px);
+    overflow-y: auto;
+}
+
+/* Code block chrome: filename + language pill + copy button */
+.docs-article pre.astro-code {
+    position: relative;
+    padding-top: 48px;
+}
+
+.docs-codeblock-chrome {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    padding: 8px 16px;
+    gap: 10px;
+    border-bottom: 1px solid #4a3830;
+    background: rgba(0, 0, 0, 0.2);
+    border-top-left-radius: var(--radius);
+    border-top-right-radius: var(--radius);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+}
+
+.docs-codeblock-lang {
+    margin-left: auto;
+    color: #c0aca1;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+
+.docs-codeblock-copy {
+    color: #c0aca1;
+    border: 1px solid #4a3830;
+    border-radius: 3px;
+    padding: 2px 8px;
+    font-family: inherit;
+    font-size: inherit;
+    background: transparent;
+    transition:
+        color 0.15s,
+        border-color 0.15s;
+}
+
+.docs-codeblock-copy:hover {
+    color: #f3ebe6;
+    border-color: var(--border-light);
+}
+
+@media (max-width: 1023px) {
+    .docs-shell {
+        grid-template-columns: 220px minmax(0, 1fr);
+    }
+    .docs-toc {
+        display: none;
+    }
+}
+
+.docs-palette-result {
+    display: block;
+    padding: 12px 18px;
+    border-left: 2px solid transparent;
+}
+
+.docs-palette-result:hover,
+.docs-palette-result.active {
+    background: var(--surface-hover);
+    border-left-color: var(--accent);
+}
+
+.docs-palette-result-title {
+    display: block;
+    color: var(--text);
+    font-weight: 500;
+}
+
+.docs-palette-result-excerpt {
+    display: block;
+    margin-top: 4px;
+    color: var(--text-muted);
+    font-size: 0.88rem;
+}
+
+.docs-palette-result-excerpt mark {
+    background: rgba(168, 67, 31, 0.2);
+    color: var(--text);
+    padding: 0 2px;
+    border-radius: 2px;
+}
+
+.docs-palette-placeholder,
+.docs-palette-empty {
+    padding: 18px;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+}
+
+.docs-sidebar-toggle {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
+    font-family: var(--font-body);
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
+@media (max-width: 767px) {
+    .docs-shell {
+        grid-template-columns: minmax(0, 1fr);
+        padding-top: 96px;
+    }
+
+    .docs-sidebar-toggle {
+        display: inline-flex;
+        margin-bottom: 24px;
+    }
+
+    .docs-sidebar {
+        display: none;
+    }
+
+    .docs-sidebar-toggle[aria-expanded="true"] { position: fixed; top: 16px; left: 24px; z-index: 201; background: var(--paper); }
+
+    .docs-sidebar.open {
+        width: 100%;
+        display: block;
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        max-height: none;
+        z-index: 200;
+        padding: 72px 24px 24px;
+        background: var(--paper);
+        overflow-y: auto;
+    }
+}
+
+/* Wide reference tables scroll inside the prose column on small screens. */
+.docs-article table { display: block; max-width: 100%; overflow-x: auto; }
+.docs-article { min-width: 0; overflow-wrap: anywhere; }

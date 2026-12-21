@@ -1,0 +1,4 @@
+# The website is a standalone pnpm project.
+allowBuilds:
+  esbuild: true
+  sharp: false # the site processes no images

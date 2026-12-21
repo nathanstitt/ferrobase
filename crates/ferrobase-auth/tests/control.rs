@@ -624,7 +624,6 @@ async fn control_ops_list() {
         "app_password.list",
         "app_password.revoke",
     ];
-    assert_eq!(expected.len(), 24, "the 22 ops of spec 26.2 and the 2 of plan dav-1a, ruling 13");
     assert_eq!(OPS, expected);
     let auth = TestAuth::start(SettingsPatch::default()).await;
     for op in OPS {

@@ -1,0 +1,62 @@
+---
+import { Code } from 'astro:components'
+import type { ComponentProps } from 'astro/types'
+import shikiTheme from '../shiki-theme.json'
+
+const theme = shikiTheme as ComponentProps<typeof Code>['theme']
+const schema = `import { bool, collection, defineSchema, eq, or,
+    relation, text, user } from '@ferrobase/client/schema'
+
+export default defineSchema({
+    notes: collection({
+        fields: {
+            title: text({ required: true }),
+            private: bool({ required: true }),
+            owner: relation('users', { required: true }),
+        },
+        rules: {
+            read: (note) => or(
+                eq(note.private, false),
+                eq(note.owner, user.id),
+            ),
+            create: (note) => eq(note.owner, user.id),
+        },
+        search: { fields: ['title'] },
+    }),
+})`
+
+const server = `import { hooks, reject } from 'ferrobase:server'
+
+hooks.before('notes/notes', 'create', ({ record }) => {
+    record.title = record.title.trim()
+    if (!record.title) {
+        throw reject('title_required', 'A note needs a title',
+            { field: 'title' })
+    }
+})`
+---
+<section id="code" class="section">
+    <div class="container">
+        <span class="badge">Code</span>
+        <h2>Declare the data. Add the logic.</h2>
+        <div class="columns">
+            <div>
+                <h3>schema.ts</h3>
+                <p>Fields, relations, rules and search are in one file. The client takes its types from the same file.</p>
+                <Code code={schema} lang="ts" theme={theme} />
+            </div>
+            <div>
+                <h3>server/index.ts</h3>
+                <p>A hook checks or changes a write before the server stores it.</p>
+                <Code code={server} lang="ts" theme={theme} />
+            </div>
+        </div>
+    </div>
+</section>
+<style>
+    h2 { margin: 16px 0 48px; }
+    .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px; }
+    h3 { font-family: var(--font-mono); font-size: 1rem; font-weight: 500; color: var(--accent); }
+    p { color: var(--text-muted); font-size: .95rem; margin: 8px 0 20px; }
+    @media (max-width: 900px) { .columns { grid-template-columns: minmax(0, 1fr); } }
+</style>

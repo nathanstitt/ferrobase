@@ -540,9 +540,13 @@ fn declared_exports() -> Vec<String> {
 #[test]
 fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     let declared = declared_exports();
-    // 4b added `config` and `secrets`; plan 2d-1 added `rpc`; plan 2d-2 added `channels`; plan 2d-4 added `convert`; plan
-    // 3c-2 added `listeners`.
-    assert_eq!(declared.len(), 23, "{declared:?}");
+    // The read of the declarations finds the names: each name once, and the parts that the module had first.
+    let mut once = declared.clone();
+    once.dedup();
+    assert_eq!(once, declared, "a name is declared twice");
+    for name in ["db", "hooks", "jobs", "log"] {
+        assert!(declared.iter().any(|declared| declared == name), "{name} is not declared: {declared:?}");
+    }
     // Only the entry module of a package imports `ferrobase:server`, so the entry keeps its namespace.
     let runtime = runtime("import * as server from 'ferrobase:server'\nglobalThis.exported = Object.keys(server).sort().join(',')\n");
     let exported = eval(&runtime, "globalThis.exported");

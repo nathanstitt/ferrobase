@@ -44,7 +44,7 @@ pub const LIMIT_KEYS: &[KeySpec] = &[
 ];
 
 /// The flag of each key of the listeners (plan 3c-2, ruling 4).
-pub const FLAGS: [(&str, &str); 8] = [
+pub const FLAGS: &[(&str, &str)] = &[
     ("listeners.bind", "--listen"),
     ("listeners.maxConnections", "--listeners-max-connections"),
     ("listeners.maxConnectionsPerAddress", "--listeners-max-connections-per-address"),
