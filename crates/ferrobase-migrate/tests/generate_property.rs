@@ -24,7 +24,7 @@
 //!
 //! The second property starts from tables made by hand-written DDL (`property::hand`): the
 //! migration from hand-written A to canonical A must be `Ok(None)`, and the same properties hold.
-mod property;
+use crate::property;
 
 use std::{
     cell::RefCell,

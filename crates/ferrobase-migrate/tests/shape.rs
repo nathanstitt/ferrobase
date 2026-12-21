@@ -1,5 +1,5 @@
 //! The canonical DDL, the wanted shape, and `read_shape` of databases made by the canonical DDL and by hand.
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 

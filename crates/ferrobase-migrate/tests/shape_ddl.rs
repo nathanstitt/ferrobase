@@ -1,5 +1,5 @@
 //! `create_from_shape`: the DDL that the down of a migration writes from a shape reads back as the same shape.
-mod support;
+use crate::support;
 
 use ferrobase_migrate::{DdlError, Shape, create_from_shape, create_statements, read_shape, wanted_shape};
 use proptest::prelude::*;

@@ -1,10 +1,8 @@
 //! `compare`: one test for each kind of difference and each column change, with the exact sentence
 //! that a developer sees, and the order of the list.
-#[expect(dead_code, reason = "this file uses only the fixture of the support module, not its strategy")]
-mod support;
-
 use ferrobase_migrate::{ColumnChange, Difference, Shape, compare, create_statements, read_shape, wanted_shape};
-use support::things;
+
+use crate::support::things;
 
 /// The canonical SQL of `demo_things` with each `(from, to)` replaced; each `from` must occur.
 fn edited(edits: &[(&str, &str)]) -> String {
