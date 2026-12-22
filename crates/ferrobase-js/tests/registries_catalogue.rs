@@ -48,6 +48,32 @@ fn a_registry_name_has_dotted_lower_case_parts() {
     }
 }
 
+/// RN1 (plan mail-2, ruling 42): a part may hold `A-Z` after its first letter. Each name that passes has a twin that is
+/// refused, and the refusal text names the new form.
+#[test]
+fn a_name_may_have_capitals_after_the_first_letter() {
+    let too_long = format!("mailproto.{}", "beforeSend".repeat(6));
+    assert_eq!(too_long.len(), 70);
+    let longest = &too_long[..64];
+    let cases = [
+        ("mailproto.beforeSend", "mail.BeforeSend"),
+        ("a.bC9", "Mail.x"),
+        ("aB.cD", "mail..x"),
+        ("mail.x", "mail."),
+        (longest, too_long.as_str()),
+    ];
+    for (good, bad) in cases {
+        assert!(registry_name_ok(good), "{good}");
+        let leaked: &'static str = Box::leak(good.to_string().into_boxed_str());
+        assert!(Catalogue::new(&[decl(leaked, RegistryForm::Data, Duration::ZERO)]).is_ok(), "{good}");
+        assert!(!registry_name_ok(bad), "{bad}");
+        let leaked: &'static str = Box::leak(bad.to_string().into_boxed_str());
+        let error = Catalogue::new(&[decl(leaked, RegistryForm::Data, Duration::ZERO)]).unwrap_err();
+        assert_eq!(error, CatalogueError::Name(bad.to_string()));
+        assert!(error.to_string().contains("[a-z][a-zA-Z0-9]*"), "{error}");
+    }
+}
+
 /// C3.
 #[test]
 fn a_name_is_declared_one_time_and_each_limit_is_in_its_range() {
