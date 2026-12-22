@@ -801,23 +801,11 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<DataDirLock> {
 }
 
 /// The lock of a data directory from [`lock_data_dir`]: an exclusive flock(2) of `<data>/lock`, which its drop unlocks
-/// before the close.
-///
-/// A close alone is not sufficient. A flock belongs to the open file description, and a child that another thread
-/// spawns (`posix_spawn` or fork) gets a copy of the descriptor until its exec closes it (`FD_CLOEXEC`). If the last
-/// close of this process comes in that window, the copy keeps the lock, and the next lock of the directory fails with
-/// "in use". An unlock through any descriptor of the description ends the lock at once, also for the copies.
+/// before the close ([`ferrobase_log::spawn::FileLock`] says why a close alone is not sufficient).
 #[derive(Debug)]
 pub(crate) struct DataDirLock {
-    file: std::fs::File,
-}
-
-impl Drop for DataDirLock {
-    fn drop(&mut self) {
-        if let Err(error) = self.file.unlock() {
-            tracing::warn!(error = %error, "the lock of the data directory was not unlocked before its close");
-        }
-    }
+    #[cfg_attr(not(test), expect(dead_code, reason = "a guard: only its drop uses it; a test reads it to copy the descriptor"))]
+    file: ferrobase_log::spawn::FileLock,
 }
 
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
@@ -842,7 +830,7 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
         }
     }
     // Before the check of the marker: its refusal drops the lock, and the drop unlocks.
-    let lock = DataDirLock { file };
+    let lock = DataDirLock { file: ferrobase_log::spawn::FileLock::held(file) };
     // After the lock: a restore that runs holds it, and its marker is then not a fault.
     if let Some(cut) = ferrobase_data::restore_marker::cut_restore(data).filter(|_| refuse_cut_restore) {
         bail!(
@@ -2255,31 +2243,16 @@ mod tests {
     }
 
     /// A child that holds a copy of the descriptor of the lock does not keep the lock after the drop. A child that
-    /// another thread spawns holds such a copy until its exec; here the copy is its stdin, so it stays until the kill.
+    /// another thread spawns holds such a copy until its exec; here the copy stays until the kill.
     #[test]
     fn a_child_with_a_copy_of_the_descriptor_does_not_keep_the_lock() {
         use std::os::unix::fs::PermissionsExt as _;
-
-        /// Kills and waits for the child also when the test panics, so that no `sleep` stays.
-        struct Reaped(std::process::Child);
-        impl Drop for Reaped {
-            fn drop(&mut self) {
-                // The child can be gone already; the kill then fails, and the wait still reaps it.
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = dir.path().join("data");
         let lock = super::lock_data_dir(&data).unwrap();
-        let copy = lock.file.try_clone().unwrap();
-        let child = {
-            let mut command = std::process::Command::new("/bin/sleep");
-            command.arg("600").stdin(copy).stdout(std::process::Stdio::null());
-            Reaped(command.spawn().unwrap())
-        };
+        let child = ferrobase_testlog::ChildWithCopy::start(&lock.file);
         drop(lock);
         let again = super::lock_data_dir(&data).map(drop).map_err(|error| error.to_string());
         drop(child);
