@@ -511,6 +511,24 @@ async fn rule_addresses_are_server_only() {
     passed(bob.update(IDENTITIES, &own, row(&[("display_name", text("Bob"))]), None), "bob renames his identity");
 }
 
+/// Task S5 (S2 report, concern 4): a guest with a `member` row of a mailbox makes no identity of it and changes no
+/// identity of it. The twins: bob, a member, makes one and changes it.
+#[tokio::test]
+async fn a_guest_member_makes_no_identity() {
+    let fx = fixture().await;
+    let identity = |id: &str, user: &str| {
+        row(&[("id", text(id)), ("user", text(user)), ("address", text(&fx.address_support)), ("mailbox", text(&fx.support))])
+    };
+    let eve = fx.user(&fx.eve);
+    refused(eve.insert(IDENTITIES, identity(&test_id("id-eve"), &fx.eve)), "eve, a guest with a member row, makes an identity");
+    passed(fx.user(&fx.bob).insert(IDENTITIES, identity(&test_id("id-bob"), &fx.bob)), "bob, a member, makes an identity");
+
+    let made = test_id("id-eve-made");
+    fx.system().insert(IDENTITIES, identity(&made, &fx.eve)).expect("an identity of eve that the server wrote");
+    refused(eve.update(IDENTITIES, &made, row(&[("display_name", text("Eve"))]), None), "eve, a guest, changes the identity");
+    passed(fx.user(&fx.bob).update(IDENTITIES, &test_id("id-bob"), row(&[("display_name", text("Bob"))]), None), "bob changes his");
+}
+
 /// R10: the folders are the mailbox's. A writer (`bob`, a member through `team`) makes, renames and deletes a folder with
 /// no special name; another writer (`ann`) renames it too; a special folder is the server's; a user who is not a member
 /// makes no folder there. A user sets `notify` and a default identity of their own; only a manager sets `email_name`;

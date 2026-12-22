@@ -247,12 +247,12 @@ const profiles = collection({
     },
 })
 
-/** The user writes for themself, the address belongs to `mailbox`, and the user is an owner or a member of it. */
+/** The user writes for themself, the address belongs to `mailbox`, and the user is a writer of it (not a guest). [7] */
 function ownIdentity(row: { user: Operand; address: Operand; mailbox: Operand }) {
     return and(
         eq(row.user, user.id),
         exists(addresses, (a) => and(eq(a.id, row.address), eq(a.mailbox, row.mailbox))),
-        or(memberOf(row.mailbox, 'owner'), memberOf(row.mailbox, 'member'))
+        writer(row.mailbox)
     )
 }
 
@@ -367,6 +367,8 @@ const messages = collection({
         { fields: ['thread', 'date'] },
         { fields: ['mailbox', 'received_at'] },
         { fields: ['raw'] },
+        // The sweep of orphan drafts reads the drafts of the org in pages by id at each run, not each message.
+        { fields: ['direction', 'id'] },
     ],
     search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },
     rules: {

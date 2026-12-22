@@ -142,6 +142,12 @@ impl Fx {
             .collect()
     }
 
+    /// The special of each special folder of `mailbox`.
+    fn specials(&self, mailbox: &str) -> BTreeSet<String> {
+        let filter = Expr::And(vec![eq("mailbox", mailbox), Expr::Not(Box::new(Expr::IsNull(Box::new(Expr::Field("special".into())))))]);
+        self.rows(FOLDERS, filter).iter().map(|row| text_of(row, "special").to_string()).collect()
+    }
+
     fn remove_bob_from_team(&self) {
         let collection = CollectionName::parse("group_members").expect("a core collection");
         self.core_write(Op::Delete { collection, id: self.team_bob.clone().into() });
@@ -198,23 +204,35 @@ async fn profiles_and_mailboxes() {
         assert_eq!(text_of(&profile[0], "inbox"), mailbox, "the inbox of the profile is the personal mailbox");
         let owners = fx.rows(MEMBERS, Expr::And(vec![eq("mailbox", &mailbox), eq("user", user), eq("role", "owner")]));
         assert_eq!(owners.len(), 1, "the owner row of {user}");
-        let specials: BTreeSet<String> = fx
-            .rows(FOLDERS, Expr::And(vec![eq("mailbox", &mailbox), eq("user", user)]))
-            .iter()
-            .filter_map(|row| match row.get("special") {
-                Some(Value::Text(special)) => Some(special.clone()),
-                _ => None,
-            })
-            .collect();
-        let all: BTreeSet<String> = SpecialFolder::ALL.iter().map(|special| special.as_str().to_string()).collect();
-        assert!(!all.is_empty());
-        assert_eq!(specials, all, "the six special folders of {user}");
+        assert_eq!(fx.specials(&mailbox), all_specials(), "the six special folders of {user}");
     }
     assert!(fx.rows(PROFILES, eq("user", &fx.eve)).is_empty(), "a guest gets no profile");
     assert!(fx.rows(MAILBOXES, eq("owner", &fx.eve)).is_empty(), "a guest gets no mailbox");
 
     let again = fx.run(ReconcileReason::Hourly).await;
     assert_eq!((again.profiles, again.mailboxes, again.added, again.removed, again.moved), (0, 0, 0, 0, 0), "{again:?}");
+}
+
+/// Each special of a folder row, one time.
+fn all_specials() -> BTreeSet<String> {
+    let all: BTreeSet<String> = SpecialFolder::ALL.iter().map(|special| special.as_str().to_string()).collect();
+    assert!(!all.is_empty());
+    all
+}
+
+/// FS2 (task S5): a new shared mailbox gets its six special folders at the next run, one row for each special, and a
+/// second run makes no more. The twin: before the run, it has none.
+#[tokio::test]
+async fn a_new_shared_mailbox_gets_its_folders() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let support = test_id("box-support");
+    fx.insert(MAILBOXES, &[("id", text(&support)), ("kind", text("shared")), ("name", text("support"))]);
+    assert!(fx.rows(FOLDERS, eq("mailbox", &support)).is_empty(), "the twin: no folder before the run");
+    fx.run(ReconcileReason::Changes).await;
+    assert_eq!(fx.specials(&support), all_specials(), "the six special folders of support");
+    fx.run(ReconcileReason::Hourly).await;
+    assert_eq!(fx.rows(FOLDERS, eq("mailbox", &support)).len(), 6, "a second run makes no more folders");
 }
 
 /// C2: the coverage gives `ann.lee@a.test`, `bob@a.test`, `bob2@a.test` and `bob@b.test` (`rule`), nothing on `c.test`

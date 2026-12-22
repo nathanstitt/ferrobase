@@ -1,7 +1,10 @@
 //! The reconciler (spec 11.3 and 20.4; plan rulings 10, 11, 28 and 29): it makes the profile and the personal mailbox of
 //! each user who is not a guest, it makes and removes the `rule` addresses of the coverage of each domain, it keeps the
 //! old address of a user whose `email_name` changed as a `manual` address, and it logs each shared mailbox with no owner.
-//! At the route `POST /api/mailproto/reconcile` it also computes the counters of each mailbox again.
+//! It makes the six special folders of each mailbox, personal and shared, and it deletes the orphan drafts (a draft whose
+//! author is not a writer of its mailbox, or has no author). Each run does these steps: the start, the hourly run, a
+//! follow batch and the route. At the route `POST /api/mailproto/reconcile` it also computes the counters of each
+//! mailbox again.
 //!
 //! At most one run is in progress for an instance at one time. A request that comes during a run waits for one more run,
 //! which starts after the run in progress ends; each request that comes during that same run waits for that run too, so
@@ -24,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ferrobase_data::{Row, Value};
+use ferrobase_data::{Expr, Row, Value};
 use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
 use ferrobase_packages::rust_package::PackageError;
 use tokio::sync::{Mutex, watch};
@@ -32,12 +35,13 @@ use tokio::sync::{Mutex, watch};
 use crate::folders::ensure_special;
 use crate::ids::{ClockIds, RowIds};
 use crate::instance::MailInstance;
-use crate::members::group_users;
-use crate::model::MemberRole;
+use crate::members::{group_users, mailbox_users};
+use crate::model::{Direction, MemberRole, SpecialFolder};
 use crate::rows::{
-    ADDRESSES, DOMAIN_GROUPS, DOMAINS, MAILBOXES, MEMBERS, MESSAGES, PROFILES, USERS, each_page, eq, every_row, find_all, int, text,
+    ADDRESSES, DOMAIN_GROUPS, DOMAINS, FOLDERS, MAILBOXES, MEMBERS, MESSAGES, PROFILES, USERS, each_page, eq, every_row, field, find_all,
+    int, text,
 };
-use crate::store::deliver::{MAX_RETRIES, row_of, version_of};
+use crate::store::deliver::{MAX_RETRIES, StoreError, delete_message, row_of, version_of};
 
 /// Why a run starts. Each reason runs the same steps; only [`ReconcileReason::Route`] computes the counters of each
 /// mailbox again.
@@ -73,6 +77,8 @@ pub struct ReconcileCount {
     pub moved: usize,
     /// The mailboxes whose `used_bytes` or `message_count` the run corrected.
     pub counters: usize,
+    /// The orphan drafts that the run deleted (see [`sweep_drafts`]).
+    pub drafts: usize,
 }
 
 /// The highest number that [`email_name`] appends to a taken name: past it the user gets no profile.
@@ -325,8 +331,12 @@ fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileC
     let mut world = World::read(&data).map_err(failed)?;
     world.profiles(&data, &ids, &mut count);
     step()?;
+    specials(&data, &ids).map_err(failed)?;
+    step()?;
     world.coverage(&data, &ids, &mut count).map_err(failed)?;
     shared_with_no_owner(&data).map_err(failed)?;
+    step()?;
+    count.drafts = sweep_drafts(&data).map_err(failed)?;
     if counters_wanted {
         step()?;
         count.counters = counters(&data).map_err(failed)?;
@@ -437,7 +447,7 @@ impl World {
     }
 
     /// The profile and the personal mailbox of the user at `index`, made when they do not exist. The mailbox gets its
-    /// `owner` member row and the six special folders.
+    /// `owner` member row; the next step of the run ([`specials`]) makes its six special folders.
     fn profile_of(
         &mut self,
         data: &PackageData,
@@ -507,7 +517,6 @@ impl World {
             self.personal.insert(user_id.clone(), mailbox.clone());
             count.mailboxes += 1;
         }
-        ensure_special(data, ids, &mailbox).map_err(code)?;
         Ok(())
     }
 
@@ -690,6 +699,87 @@ fn shared_with_no_owner(data: &PackageData) -> Result<(), DataError> {
         }
     }
     Ok(())
+}
+
+/// Makes the six special folders of each mailbox that does not have them all, personal and shared (task S5): a new
+/// shared mailbox gets them at the next run. A mailbox that fails is logged with its id, and the step goes on.
+fn specials(data: &PackageData, ids: &dyn RowIds) -> Result<(), DataError> {
+    let mut held: BTreeMap<String, usize> = BTreeMap::new();
+    for folder in find_all(data, FOLDERS, Expr::Not(Box::new(Expr::IsNull(field("special")))))? {
+        if let Some(mailbox) = text(&folder, "mailbox") {
+            *held.entry(mailbox.to_string()).or_default() += 1;
+        }
+    }
+    for mailbox in find_all(data, MAILBOXES, every_row())? {
+        let Some(id) = text(&mailbox, "id") else { continue };
+        if held.get(id).copied().unwrap_or(0) >= SpecialFolder::ALL.len() {
+            continue;
+        }
+        if let Err(error) = ensure_special(data, ids, id) {
+            tracing::warn!(event = "mail_specials_failed", code = error.code(), id, "the special folders of a mailbox failed");
+        }
+    }
+    Ok(())
+}
+
+/// A draft that the sweep read: its id, its mailbox and its author.
+struct Draft {
+    id: String,
+    mailbox: String,
+    author: Option<String>,
+}
+
+/// The sweep of orphan drafts (task S5; ruling F3 of the S2 review): it deletes each draft whose author is not a writer
+/// (an `owner` or a `member`, not a guest) of its mailbox, and each draft with no author (`sent_by` null: the user was
+/// deleted). The read rules already hide such a draft from everyone; the sweep frees its quota. It deletes through
+/// [`delete_message`], so the counters go down in the same write. It gives the number of drafts that it deleted.
+///
+/// Security T-S5: only a row whose `direction` is `draft` is deleted. The read filters on it, and each row is checked
+/// again. The drafts are read first and the writers after, so an author who is a writer at the second read keeps the
+/// draft. A draft that fails is logged with its id, and the sweep goes on.
+///
+/// `data` is the `system()` handle of the run: the deletes are derived from the member rows, which were already
+/// validated, and no user acts, so no user rule applies.
+fn sweep_drafts(data: &PackageData) -> Result<usize, DataError> {
+    let draft = Direction::Draft.as_str();
+    let mut drafts = Vec::new();
+    each_page(data, MESSAGES, &eq("direction", draft), MESSAGE_READ, &mut |page| {
+        for message in &page {
+            if text(message, "direction") != Some(draft) {
+                continue;
+            }
+            if let (Some(id), Some(mailbox)) = (text(message, "id"), text(message, "mailbox")) {
+                let author = text(message, "sent_by").map(str::to_string);
+                drafts.push(Draft { id: id.to_string(), mailbox: mailbox.to_string(), author });
+            }
+        }
+        Ok(true)
+    })?;
+    let mut writers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut deleted = 0;
+    for draft in drafts {
+        if !writers.contains_key(&draft.mailbox) {
+            let of_mailbox = mailbox_users(data, &draft.mailbox)?
+                .into_iter()
+                .filter(|(_, role)| matches!(role, MemberRole::Owner | MemberRole::Member))
+                .map(|(user, _)| user)
+                .collect();
+            writers.insert(draft.mailbox.clone(), of_mailbox);
+        }
+        let is_writer = |author: &String| writers.get(&draft.mailbox).is_some_and(|users| users.contains(author));
+        if draft.author.as_ref().is_some_and(is_writer) {
+            continue;
+        }
+        match delete_message(data, &draft.id) {
+            Ok(()) => deleted += 1,
+            // Another writer deleted it first.
+            Err(StoreError::Data(DataError::NotFound)) => {}
+            Err(error) => {
+                tracing::warn!(event = "mail_draft_sweep_failed", code = %error, id = draft.id.as_str(), "an orphan draft was not deleted");
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 /// Computes `used_bytes` and `message_count` of each mailbox again from its messages, and writes the ones that differ with

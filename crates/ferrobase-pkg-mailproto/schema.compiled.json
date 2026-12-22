@@ -1305,84 +1305,95 @@
               }
             },
             {
-              "_or": [
+              "_and": [
                 {
-                  "_or": [
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "user": {
-                            "_user": "id"
-                          },
-                          "role": "owner"
-                        }
-                      }
-                    },
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "role": "owner"
-                        },
-                        "_through": {
-                          "_collection": "ferrobase/group_members",
-                          "_on": {
-                            "group_id": {
-                              "_other": "group_id"
-                            },
-                            "user": {
-                              "_user": "id"
-                            }
-                          }
-                        }
-                      }
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
                     }
-                  ]
+                  }
                 },
                 {
                   "_or": [
                     {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "user": {
-                            "_user": "id"
-                          },
-                          "role": "member"
-                        }
-                      }
-                    },
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "role": "member"
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "owner"
+                            }
+                          }
                         },
-                        "_through": {
-                          "_collection": "ferrobase/group_members",
-                          "_on": {
-                            "group_id": {
-                              "_other": "group_id"
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "owner"
                             },
-                            "user": {
-                              "_user": "id"
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
                             }
                           }
                         }
-                      }
+                      ]
+                    },
+                    {
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "member"
+                            }
+                          }
+                        },
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "member"
+                            },
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
                     }
                   ]
                 }
@@ -1413,84 +1424,95 @@
               }
             },
             {
-              "_or": [
+              "_and": [
                 {
-                  "_or": [
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "user": {
-                            "_user": "id"
-                          },
-                          "role": "owner"
-                        }
-                      }
-                    },
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "role": "owner"
-                        },
-                        "_through": {
-                          "_collection": "ferrobase/group_members",
-                          "_on": {
-                            "group_id": {
-                              "_other": "group_id"
-                            },
-                            "user": {
-                              "_user": "id"
-                            }
-                          }
-                        }
-                      }
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
                     }
-                  ]
+                  }
                 },
                 {
                   "_or": [
                     {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "user": {
-                            "_user": "id"
-                          },
-                          "role": "member"
-                        }
-                      }
-                    },
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "role": "member"
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "owner"
+                            }
+                          }
                         },
-                        "_through": {
-                          "_collection": "ferrobase/group_members",
-                          "_on": {
-                            "group_id": {
-                              "_other": "group_id"
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "owner"
                             },
-                            "user": {
-                              "_user": "id"
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
                             }
                           }
                         }
-                      }
+                      ]
+                    },
+                    {
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "member"
+                            }
+                          }
+                        },
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "member"
+                            },
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
                     }
                   ]
                 }
@@ -2225,6 +2247,13 @@
         {
           "fields": [
             "raw"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
+            "direction",
+            "id"
           ],
           "unique": false
         }

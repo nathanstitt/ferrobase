@@ -468,7 +468,7 @@ fn assert_one_set(fx: &Fx, mailbox: &str, ids: &SpecialIds) {
     assert_eq!(stored, by_special(ids));
 }
 
-/// T7: the special folders are made one time. Two calls give the same ids; two threads at one time give one set; a call
+/// T7 and FS1: the special folders are made one time for each mailbox. Two calls give the same ids; two threads at one time give one set; a call
 /// whose read is older than another call's write reads that call's rows; a user folder that holds a special's name does
 /// not stop the special.
 #[tokio::test]
@@ -500,6 +500,11 @@ async fn special_folders_once() {
     let answers: Vec<SpecialIds> = race.into_iter().map(|thread| thread.join().expect("the thread").expect("ensure_special")).collect();
     assert_eq!(answers[0], answers[1], "one set");
     assert_one_set(&fx, &fx.sales, &answers[0]);
+    // FS1: the set is of the mailbox (unique on (mailbox, special)): sales has its own six rows, and ann's set stays.
+    let ann_ids: BTreeSet<String> = by_special(&first).into_values().collect();
+    let sales_ids: BTreeSet<String> = by_special(&answers[0]).into_values().collect();
+    assert!(ann_ids.is_disjoint(&sales_ids), "each mailbox has its own special folders");
+    assert_one_set(&fx, &fx.ann_box, &first);
 
     let junk = test_id("ann-junk");
     let fields = [("id", text(&junk)), ("mailbox", text(&fx.support)), ("name", text("Junk"))];
