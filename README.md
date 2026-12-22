@@ -2252,6 +2252,30 @@ export default defineSchema({ projects, members, tasks })
 
 The other collection can be a collection of the same package, or `core.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
 
+An `exists` can have one join step, `through`: the row of the other collection must also have a row of the join collection that meets the second condition. Here a user reads a mail of a box when the user has an access row of the box, or when an access row of the box names a group of the user:
+
+<!-- test: readme-rules -->
+```ts
+const boxes = collection({ fields: { name: text({ required: true }) }, rules: { read: () => and() } })
+const access = collection({
+    fields: { box: relation('boxes', { required: true }), user: relation('users'), group_id: relation('user_groups') },
+})
+const mail = collection({
+    fields: { box: relation('boxes', { required: true }), subject: text() },
+    rules: {
+        read: (row) =>
+            or(
+                exists(access, (a) => and(eq(a.box, row.box), eq(a.user, user.id))),
+                exists(access, (a) => eq(a.box, row.box), {
+                    through: [core.group_members, (g, a) => and(eq(g.group_id, a.group_id), eq(g.user, user.id))],
+                })
+            ),
+    },
+})
+```
+
+The condition of the step compares a field of the join collection (the first argument) with a field of the other collection (the second argument), a field of the row, a user value or a literal. At least one pair compares a field of the other collection, so that the step is never a cross product. A pair is null-safe, as a pair of `exists`: null matches null. So give one side of each pair of the step a field that cannot be null (`required`), as `group_members.group_id` is: then an access row with no group (`group_id` null) never matches a group. The join collection is a dependency of the rule, as the other collection is: a change of a row of `group_members` queries the subscriptions of `mail` again, so a user that the change removes from a group loses the mail of that group at the commit of the change.
+
 `fieldRules` gives one field its own read rule and write rule:
 
 <!-- test: readme-rules -->
@@ -2274,8 +2298,9 @@ A field that a field read rule names decides who can read the protected field, s
 
 Limits:
 
-- `exists` is one level deep: there is no `exists` inside an `exists`.
-- The condition of an `exists` is equalities joined by `and`, at most 8 of them. A rule has at most 4 `exists`.
+- `exists` is one level deep: there is no `exists` inside an `exists` or inside its join step.
+- The condition of an `exists` is equalities joined by `and`, at most 8 of them; so is the condition of its join step. A rule has at most 8 `exists`, and an `exists` with `through` counts 2. The limit bounds the tables that one rule reads for each row.
+- An `exists` has at most one join step. The join collection is not the rule's own collection.
 - `exists` is not allowed in a field rule or in a client filter.
 - `inList` takes at most 100 values. `inArray` in a live query filter has the same limit.
 - A subscription holds at most 10 000 rows, for every collection. A larger result is refused with `too_many_rows`; narrow the filter, or use `orderBy` and `limit` (see "Ordered and limited queries"). Any user who can add rows that another user can see can push that user's unfiltered subscription over 10 000 rows, so an app with a large collection must subscribe with a filter or a limit.

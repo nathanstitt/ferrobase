@@ -1255,7 +1255,7 @@ fn check_exists_targets(
     only: impl Fn(&CollectionName) -> bool,
 ) -> Result<(), SchemaError> {
     for (rule_name, rule) in collection.rules.named() {
-        rule.check_targets(|target| collections.get(target).map(|c| &c.fields), &only).map_err(|message| SchemaError::Invalid {
+        rule.check_targets(name, |target| collections.get(target).map(|c| &c.fields), &only).map_err(|message| SchemaError::Invalid {
             collection: name.to_string(),
             field: None,
             message: format!("rule \"{rule_name}\": {message}"),

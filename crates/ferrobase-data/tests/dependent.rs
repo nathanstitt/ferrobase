@@ -3,13 +3,16 @@
 use std::{
     collections::BTreeSet,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Expr, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema, Snapshot, User,
-    Value, test_id,
+    Authority, CollectionName, Commit, Database, Expr, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema,
+    Snapshot, User, Value, test_id,
 };
 use proptest::{
     prelude::*,
@@ -641,4 +644,168 @@ fn a_dependent_query_searches_the_index_of_the_dependency() {
     let index = format!("SEARCH o0 USING INDEX {}", ferrobase_data::index_name("dep_members", &["project".to_string()]));
     assert!(details.iter().any(|detail| detail.starts_with(&index)), "{details:#?}");
     assert!(!details.iter().any(|detail| detail.starts_with("SCAN o0")), "{details:#?}");
+}
+
+// ---- A join step (`_through`; Task 1e of plan mail-2): the join collection is a dependency ----
+
+/// The membership of ruling 8 of plan mail-2 on `notes`: a direct `members` row of the note's mailbox for the user, or a
+/// `members` row of the mailbox whose group has the user (a join step through `group_members`).
+const GROUP_SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "mailboxes": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} } },
+        "user_groups": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} } },
+        "group_members": {
+            "fields": {
+                "group_id": { "type": "relation", "target": "user_groups", "onDelete": "cascade", "required": true },
+                "user": { "type": "text", "required": true }
+            },
+            "indexes": [], "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "members": {
+            "fields": {
+                "mailbox": { "type": "relation", "target": "mailboxes", "onDelete": "cascade", "required": true },
+                "user": { "type": "text", "required": false },
+                "group_id": { "type": "relation", "target": "user_groups", "onDelete": "cascade", "required": false }
+            },
+            "indexes": [], "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "notes": {
+            "fields": {
+                "mailbox": { "type": "relation", "target": "mailboxes", "onDelete": "cascade", "required": true },
+                "title": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "_or": [
+                    { "_exists": { "_collection": "members", "_on": { "mailbox": { "_field": "mailbox" }, "user": { "_user": "id" } } } },
+                    { "_exists": { "_collection": "members", "_on": { "mailbox": { "_field": "mailbox" } },
+                        "_through": { "_collection": "group_members", "_on": { "group_id": { "_other": "group_id" }, "user": { "_user": "id" } } } } }
+                ] },
+                "create": {}, "update": {}, "delete": {}
+            }
+        }
+    }
+}"#;
+
+fn group_schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("grp").unwrap(), GROUP_SCHEMA).unwrap()
+}
+
+fn grp(short: &str) -> CollectionName {
+    CollectionName::parse(&format!("grp/{short}")).unwrap()
+}
+
+/// A database of the group schema whose commits go to the returned list.
+///
+/// Rows: mailboxes b1 and b2; group g1 with alice (gm1) and g2 with bob (gm2); members m1 (b1 by group g1) and m2 (b2
+/// by group g2); notes n1 and n2 in b1, n3 in b2. Alice reads n1 and n2 by her group only: she has no direct row.
+fn open_groups(dir: &Path) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+    let commits: Arc<Mutex<Vec<Arc<Commit>>>> = Arc::default();
+    let sink = commits.clone();
+    let on_commit = Box::new(move |commit: Arc<Commit>| sink.lock().unwrap().push(commit));
+    let db = Database::open(&dir.join("data"), group_schema(), Options { on_commit, ..Options::default() }).unwrap();
+    let ddl = support::ddl(&group_schema());
+    let id = test_id;
+    db.with_writer(move |conn| {
+        conn.execute_batch(&ddl).unwrap();
+        for mailbox in ["b1", "b2"] {
+            conn.execute("INSERT INTO grp_mailboxes (id) VALUES (?)", [id(mailbox)]).unwrap();
+        }
+        for group in ["g1", "g2"] {
+            conn.execute("INSERT INTO grp_user_groups (id) VALUES (?)", [id(group)]).unwrap();
+        }
+        for (row, group, user) in [("gm1", "g1", "alice"), ("gm2", "g2", "bob")] {
+            conn.execute("INSERT INTO grp_group_members (id, group_id, user) VALUES (?, ?, ?)", [id(row), id(group), id(user)]).unwrap();
+        }
+        for (row, mailbox, group) in [("m1", "b1", "g1"), ("m2", "b2", "g2")] {
+            conn.execute("INSERT INTO grp_members (id, mailbox, group_id) VALUES (?, ?, ?)", [id(row), id(mailbox), id(group)]).unwrap();
+        }
+        for (row, mailbox) in [("n1", "b1"), ("n2", "b1"), ("n3", "b2")] {
+            conn.execute("INSERT INTO grp_notes (id, mailbox, title) VALUES (?, ?, 't')", [id(row), id(mailbox)]).unwrap();
+        }
+    })
+    .unwrap();
+    (db, commits)
+}
+
+/// The ids of the notes that `user` reads, and the seq of the snapshot.
+fn group_notes(db: &Database, user: &User) -> (Vec<String>, u64) {
+    let snapshot = db.query(user, &grp("notes"), None).unwrap();
+    (row_ids(&snapshot), snapshot.seq)
+}
+
+/// Runs `ops` with full authority and gives the commit that they made, and whether the commit makes the sync server
+/// query `notes` again: a collection that the commit changed is a dependency of the read rule of `notes`.
+fn commit(db: &Database, commits: &Mutex<Vec<Arc<Commit>>>, ops: Vec<Op>) -> (Arc<Commit>, bool) {
+    let seq = db.write_as(&Authority::Full, ops).unwrap();
+    let commit = commits.lock().unwrap().last().cloned().expect("a commit");
+    assert_eq!(commit.seq, seq);
+    let schema = db.schema();
+    let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+    assert!(!touched.is_empty());
+    let requery = touched.iter().any(|collection| schema.dependents_of(collection).contains(&grp("notes")));
+    (commit, requery)
+}
+
+/// The twin of each revoke: a change of an unrelated row of the join collection keeps alice's notes.
+fn an_unrelated_change_keeps_the_notes(db: &Database, commits: &Mutex<Vec<Arc<Commit>>>) {
+    let alice = user("alice");
+    assert_eq!(group_notes(db, &alice).0, [test_id("n1"), test_id("n2")]);
+    let row: Row = [("id", text(&test_id("gm3"))), ("group_id", text(&test_id("g2"))), ("user", text(&test_id("carol")))]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    let (commit, requery) = commit(db, commits, vec![Op::Insert { collection: grp("group_members"), row }]);
+    assert!(requery, "a change of the join collection is a dependency change");
+    assert_eq!(group_notes(db, &alice), (vec![test_id("n1"), test_id("n2")], commit.seq));
+}
+
+/// J4: the delete of alice's `group_members` row removes her notes in that commit: the commit makes `notes` query
+/// again, and the query at the commit's seq has none of them.
+#[test]
+fn a_revoked_group_member_loses_the_rows_at_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_groups(dir.path());
+    an_unrelated_change_keeps_the_notes(&db, &commits);
+    let (commit, requery) = commit(&db, &commits, vec![Op::Delete { collection: grp("group_members"), id: test_id("gm1").into() }]);
+    assert!(requery, "the delete of a group member row makes the notes query again");
+    assert_eq!(group_notes(&db, &user("alice")), (vec![], commit.seq));
+    assert_eq!(group_notes(&db, &user("bob")).0, [test_id("n3")], "bob keeps his notes");
+}
+
+/// J4: the delete of the `members` row of the group removes the notes of its mailbox in that commit.
+#[test]
+fn a_deleted_group_membership_of_a_mailbox_loses_the_rows_at_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_groups(dir.path());
+    an_unrelated_change_keeps_the_notes(&db, &commits);
+    let (commit, requery) = commit(&db, &commits, vec![Op::Delete { collection: grp("members"), id: test_id("m1").into() }]);
+    assert!(requery);
+    assert_eq!(group_notes(&db, &user("alice")), (vec![], commit.seq));
+}
+
+/// J4: the delete of the group removes its member rows (cascade), and the notes in that commit.
+#[test]
+fn a_deleted_group_loses_the_rows_at_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_groups(dir.path());
+    an_unrelated_change_keeps_the_notes(&db, &commits);
+    let (commit, requery) = commit(&db, &commits, vec![Op::Delete { collection: grp("user_groups"), id: test_id("g1").into() }]);
+    let removed: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+    assert!(removed.contains(&grp("group_members")) && removed.contains(&grp("members")), "{removed:?}");
+    assert!(requery);
+    assert_eq!(group_notes(&db, &user("alice")), (vec![], commit.seq));
+}
+
+/// J5: the dependencies of the rule name the join collection too.
+#[test]
+fn dependencies_name_the_join() {
+    let schema = group_schema();
+    let rule = schema.collections[&grp("notes")].rules.read.clone().unwrap();
+    assert_eq!(rule.dependencies(), BTreeSet::from([grp("members"), grp("group_members")]));
+    assert_eq!(schema.dependents_of(&grp("group_members")), [grp("notes")]);
+    assert!(schema.dependents_of(&grp("user_groups")).is_empty(), "the group is not read by the rule");
 }

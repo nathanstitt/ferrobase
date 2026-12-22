@@ -29,6 +29,7 @@ import {
     MANAGER_ROLES_MARKER,
     type RuleExpr,
     type AnyRuleExpr,
+    type CollectionDefinition,
     compileFilter,
     session,
     text,
@@ -788,10 +789,12 @@ describe('exists', () => {
         ).toThrow(/collection "notes": the read rule.*exists inside/)
     })
 
-    it('refuses more than 4 exists in one rule', () => {
+    it('refuses more than 8 exists in one rule', () => {
         const one = () => exists(members, (m) => eq(m.user, user.id))
-        expect(() => withMembers(() => and(one(), one(), one(), one()))).not.toThrow()
-        expect(() => withMembers(() => and(one(), one(), or(one(), one()), one()))).toThrow(/collection "notes": the read rule has 5 exists; at most 4/)
+        expect(() => withMembers(() => and(one(), one(), one(), one(), one(), one(), one(), one()))).not.toThrow()
+        expect(() => withMembers(() => and(one(), one(), or(one(), one()), one(), one(), one(), one(), one()))).toThrow(
+            /collection "notes": the read rule has 9 exists \(an exists with through counts 2\); at most 8/
+        )
     })
 
     it('refuses a field of the other collection outside its exists', () => {
@@ -840,6 +843,138 @@ describe('exists', () => {
             return expr
         }
         expect(() => withMembers(read)).toThrow(/collection "notes": the read rule has a part that is not an expression/)
+    })
+})
+
+// Task 1e of plan mail-2 (ruling 49): one join step in exists, and at most 8 counted exists in a rule.
+describe('exists with through (J0 exists_with_through_compiles)', () => {
+    const mailMembers = collection({
+        fields: { mailbox: relation('mailboxes', { required: true }), user: relation('users'), group_id: relation('core/user_groups'), role: text(), meta: json() },
+    })
+    /** `notes` with the given read rule, in a schema with `mail_members`. */
+    const withMailMembers = (read: (note: Record<'mailbox' | 'title', FieldRef<'equality'>>) => RuleExpr) =>
+        defineSchema({
+            mail_members: mailMembers,
+            notes: collection({ fields: { mailbox: relation('mailboxes', { required: true }), title: text() }, rules: { read: read as never } }),
+        })
+    const byGroup = (note: Record<'mailbox', FieldRef<'equality'>>) =>
+        exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), {
+            through: [core.group_members, (g, m) => and(eq(g.group_id, m.group_id), eq(g.user, user.id))],
+        })
+    const direct = (note: Record<'mailbox', FieldRef<'equality'>>) => exists(mailMembers, (m) => and(eq(m.mailbox, note.mailbox), eq(m.user, user.id)))
+    const BY_GROUP = {
+        _exists: {
+            _collection: 'mail_members',
+            _on: { mailbox: { _field: 'mailbox' } },
+            _through: { _collection: 'core/group_members', _on: { group_id: { _other: 'group_id' }, user: { _user: 'id' } } },
+        },
+    }
+
+    it('compiles the mail form of ruling 8 to the JSON of ruling 49', () => {
+        const { compiled } = withMailMembers((note) => or(direct(note), byGroup(note)))
+        expect(compiled.collections.notes?.rules.read).toEqual({
+            _or: [{ _exists: { _collection: 'mail_members', _on: { mailbox: { _field: 'mailbox' }, user: { _user: 'id' } } } }, BY_GROUP],
+        })
+        // A literal and a field of the row are operands of a pair of the step too; the field of the other collection can stand on either side.
+        const step = (value: (note: Record<'title', FieldRef<'equality'>>) => FieldRef<'equality'> | string) =>
+            withMailMembers((note) =>
+                exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), {
+                    through: [core.group_members, (g, m) => and(eq(m.group_id, g.group_id), eq(g.user, value(note)))],
+                })
+            ).compiled.collections.notes?.rules.read
+        const through = (user: unknown) => ({
+            _exists: {
+                _collection: 'mail_members',
+                _on: { mailbox: { _field: 'mailbox' } },
+                _through: { _collection: 'core/group_members', _on: { group_id: { _other: 'group_id' }, user } },
+            },
+        })
+        expect(step((note) => note.title)).toEqual(through({ _field: 'title' }))
+        expect(step(() => 'u1')).toEqual(through('u1'))
+    })
+
+    /** The condition of a join step through `J`, from `mail_members`. */
+    type FieldsOf<T> = T extends CollectionDefinition<infer F, infer _H, infer _U, infer _X> ? F : never
+    type JoinCondition<J> = NonNullable<Parameters<typeof exists<FieldsOf<typeof mailMembers>, FieldsOf<J>>>[2]>['through'][1]
+    /** `notes` whose read rule is a `mail_members` row of the note's mailbox with a join step through `core.group_members`. */
+    const groupStep = (condition: JoinCondition<typeof core.group_members>) =>
+        withMailMembers((note) => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [core.group_members, condition] }))
+
+    it('refuses a step with no pair that names a field of the other collection; the twin passes', () => {
+        expect(() => groupStep((g) => eq(g.user, user.id))).toThrow(
+            /collection "notes": the read rule: exists: the join step has no pair that names a field of the other collection/
+        )
+        expect(() => groupStep((g, m) => eq(g.group_id, m.group_id))).not.toThrow()
+    })
+
+    it('refuses a pair of the step with no field of the join collection, or with two; the twin passes', () => {
+        expect(() => groupStep((g, m) => and(eq(g.group_id, m.group_id), eq(m.user, user.id)))).toThrow(
+            /collection "notes": the read rule: exists: a pair of the join step compares no field of the join collection/
+        )
+        expect(() => groupStep((g, m) => and(eq(g.group_id, m.group_id), eq(g.user, g.group_id)))).toThrow(
+            /collection "notes": the read rule: exists: a pair of the join step compares two fields of the join collection/
+        )
+        expect(() => groupStep((g, m) => and(eq(g.group_id, m.group_id), eq(g.user, user.id)))).not.toThrow()
+    })
+
+    it('refuses an exists inside the condition of a step; the twin passes', () => {
+        const nested = () =>
+            withMailMembers((note) =>
+                exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), {
+                    through: [core.group_members, (g, m) => and(eq(g.group_id, m.group_id), exists(mailMembers, (o) => eq(o.user, user.id)))],
+                })
+            )
+        expect(nested).toThrow(/collection "notes": the read rule: exists: the join step has an exists inside it; exists inside a join step is not allowed/)
+        expect(() => withMailMembers((note) => and(byGroup(note), exists(mailMembers, (o) => eq(o.user, user.id))))).not.toThrow()
+    })
+
+    it("refuses the rule's own collection as the join collection; the twin passes", () => {
+        const groups = collection({ fields: { group_id: relation('core/user_groups') } })
+        // A rule that names its own collection needs its return type: TypeScript cannot infer a cycle.
+        const notes = collection({
+            fields: { mailbox: relation('mailboxes', { required: true }), group_id: relation('core/user_groups') },
+            rules: {
+                read: (note): RuleExpr => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [notes, (j, m) => eq(j.group_id, m.group_id)] }),
+                update: (note): RuleExpr => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [groups, (j, m) => eq(j.group_id, m.group_id)] }),
+            },
+        })
+        expect(() => defineSchema({ mail_members: mailMembers, groups, notes })).toThrow(
+            /collection "notes": the read rule uses exists with a join step on its own collection; the join collection cannot be the rule's own collection/
+        )
+        const twin = collection({
+            fields: { mailbox: relation('mailboxes', { required: true }) },
+            rules: { read: (note): RuleExpr => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [groups, (j, m) => eq(j.group_id, m.group_id)] }) },
+        })
+        expect(defineSchema({ mail_members: mailMembers, groups, notes: twin }).compiled.collections.notes?.rules.read).toEqual({
+            _exists: { _collection: 'mail_members', _on: { mailbox: { _field: 'mailbox' } }, _through: { _collection: 'groups', _on: { group_id: { _other: 'group_id' } } } },
+        })
+    })
+
+    it('refuses a step on a collection that is not in the schema, a json field and a null literal in a step', () => {
+        const stray = collection({ fields: { group_id: text() } })
+        expect(() =>
+            withMailMembers((note) => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [stray, (s, m) => eq(s.group_id, m.group_id)] }))
+        ).toThrow(/collection "notes": the read rule uses exists with a join step on a collection that is not in this schema and is not a core collection/)
+        expect(() => groupStep((g, m) => eq(g.group_id, m.meta as unknown as string))).toThrow(/collection "notes": the read rule compares the json field "meta" of the other collection/)
+        expect(() => groupStep((g, m) => and(eq(g.group_id, m.group_id), eq(g.user, null as unknown as string)))).toThrow(
+            /collection "notes": the read rule uses exists: a pair cannot hold a null literal/
+        )
+        const notADefinition = { through: ['group_members', (g: never) => g] } as unknown as { through: [typeof core.group_members, JoinCondition<typeof core.group_members>] }
+        expect(() => withMailMembers((note) => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), notADefinition))).toThrow(
+            /collection "notes": the read rule.*exists.*join step.*collection definition/
+        )
+    })
+
+    it('counts an exists with through as 2: 4 plain and 2 with through pass, 9 counted are refused', () => {
+        const plain = (note: Record<'mailbox', FieldRef<'equality'>>) => direct(note)
+        expect(() => withMailMembers((note) => and(plain(note), plain(note), plain(note), plain(note), byGroup(note), byGroup(note)))).not.toThrow()
+        expect(() => withMailMembers((note) => and(byGroup(note), byGroup(note), byGroup(note), byGroup(note)))).not.toThrow()
+        expect(() => withMailMembers((note) => and(plain(note), plain(note), plain(note), plain(note), plain(note), byGroup(note), byGroup(note)))).toThrow(
+            /collection "notes": the read rule has 9 exists \(an exists with through counts 2\); at most 8 are allowed/
+        )
+        expect(() => withMailMembers((note) => or(byGroup(note), byGroup(note), byGroup(note), byGroup(note), byGroup(note)))).toThrow(
+            /collection "notes": the read rule has 10 exists/
+        )
     })
 })
 

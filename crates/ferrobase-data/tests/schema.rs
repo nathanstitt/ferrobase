@@ -927,13 +927,13 @@ fn exists_nested_in_exists_or_in_a_comparison_is_refused() {
 }
 
 #[test]
-fn a_rule_has_at_most_4_exists_and_an_exists_has_1_to_8_pairs() {
+fn a_rule_has_at_most_8_exists_and_an_exists_has_1_to_8_pairs() {
     let one = exists_on("members", r#""user":{"_user":"id"}"#);
-    let four = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}}]}}"#);
-    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&four)).is_ok());
-    let five = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}},{{"_not":{one}}}]}}"#);
-    let error = refused_read(&five);
-    assert!(error.contains('5') && error.contains('4'), "{error}");
+    let eight = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}},{one},{one},{one},{one}]}}"#);
+    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&eight)).is_ok());
+    let nine = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}},{one},{one},{one},{one},{{"_not":{one}}}]}}"#);
+    let error = refused_read(&nine);
+    assert!(error.contains(r#"the rule has 9 "_exists""#) && error.contains("at most 8"), "{error}");
     let error = refused_read(&exists_on("members", ""));
     assert!(error.contains(r#""_on" takes 1 to 8 pairs"#), "{error}");
     // A key of `_on` appears once: eight pairs need eight fields of the other collection.
