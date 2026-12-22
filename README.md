@@ -2368,6 +2368,77 @@ The change to three values never allows more. For each row rule, each field rule
 
 A filter on a field with a read rule is outside this claim. Such a filter can match more of the rows that the user can already read, and the value stays hidden. Example: the read rule of `secret` is `ne(row.owner, user.id)`, and `owner` is null. With two values the rule was true, and the user saw `secret`. Now the rule is unknown, `secret` is hidden, and on the server the filter `isNull(row.secret)` keeps the row (the live query does not show it: see "Known limits"). The row rule already lets the user read that row. `a_filter_on_a_masked_field_can_match_more_and_shows_no_value` (`crates/ferrobase-data/tests/expr_differential.rs`) pins this.
 
+## Extra fields of users
+
+The built-in collection `users` has the fields of auth (`name`, `role`, `email`, `username`, `email_verified`, `disabled`, `superuser`). An app can add its own fields to `users`, for example a nickname or an avatar. They are real columns of the table `users`.
+
+To declare the extra fields, write `<app>/users.ts`. It default-exports `extendUsers({ fields, fieldRules })` from `@ferrobase/client/schema`:
+
+```ts
+import { and, eq, extendUsers, file, int, text, user, userOrManager } from '@ferrobase/client/schema'
+
+export default extendUsers({
+    fields: { nickname: text(), level: int({ default: 1 }), avatar: file({ types: ['image/png'], maxBytes: 65536 }) },
+    fieldRules: {
+        nickname: { read: () => and(), write: (row) => eq(row.id, user.id) },
+        level: { read: userOrManager },
+        avatar: { read: () => and(), write: userOrManager },
+    },
+})
+```
+
+`users.ts` can import `@ferrobase/client/schema` and the files of the app directory.
+
+To make the migration, run `ferrobase migrate generate --app <app> --package app --name <what>`. It writes `<app>/migrations/NNNN_<what>.sql`. Commit it with `users.ts`. Then run `ferrobase types --app <app>`. `migrate check` and `migrate down` also take `--package app`. `migrate status` lists `app` when it has a file or a ledger row. The server applies the app's migrations at the next start: the built-in files first, then the app files, then the packages. The ledger owner of an app file is `app`. When `users` and `users.ts` disagree, the start stops and prints the `migrate generate --package app` command to run.
+
+An app file may only add and drop its own columns of `users` (`ALTER TABLE "users" ADD COLUMN` and `ALTER TABLE "users" DROP COLUMN`). Do not write other statements in it. Any other statement, a data step, or a change of another object is refused with `app_file_refused`, and no file is applied.
+
+To remove an extra field, remove it from `users.ts` and run `migrate generate --package app --allow-drop users.<field>`. Without the flag, the command stops with exit code 3. The values of the field are lost. To change the type, the default or `required` of an extra field, drop the field and add a new one: the generator refuses the change and says so. The generator never rebuilds `users`.
+
+**Rules of the extra fields:**
+
+- **Each extra field needs a read rule.** The client builder, the generator and the start refuse a field with no `read`.
+- **A field with no write rule: no client can write it.** This is the opposite of a field of a normal collection. It applies also to a manager and to a superuser. Server code with full authority can write it.
+- A field whose read rule is `and()` is readable by each signed-in user, guests too. Use `userOrManager` (the user of the row, or a manager) or your own rule for a private field. A user who fails the read rule gets the row without the field, as with each field rule (see "Rules").
+- A client can update a row of `users` only when it is the user of the row, or a manager. Then the write rule of each changed field must pass. A write that changes a field of another user is refused by the row rule first, so a field rule never opens the row of another user.
+- **The manager default.** A manager is a user whose role is in `auth.managerRoles`. That setting is empty by default, so with the default `userOrManager` is true only for the user of the row.
+- A client never writes a built-in field of `users`. A write that changes a built-in field is refused whole with `rule_denied`, and no field of it changes. A client cannot insert or delete a user.
+- `exists` cannot read extra fields: `ferrobaseTables.users` has only the built-in fields.
+
+**Refused declarations.** The allowed types are `text`, `int`, `real`, `bool`, `date`, `enumOf`, `json` and `file`. `extendUsers` and the server refuse:
+
+- a `relation` field and a `unique` field;
+- a `search` option;
+- a field that is `required` with no `default`, because Ferrobase makes users with no value for an extra field (so a required `file` field is refused too);
+- a field with the name `id` or the name of a built-in field of `users`;
+- a `fieldRules` key that is not an extra field;
+- a `users.ts` with no field.
+
+Each error names `users.ts` and the field. When a later version of Ferrobase adds a built-in field with the name of one of your extra fields, the start stops with an error that names `users.ts`. Rename the extra field.
+
+**A `file` field on `users`.** It works as a `file` field of any collection (see "Files"). When `migrate generate` drops a file field (`--allow-drop`), its up part frees the files of the field. Its down part adds an empty column back; the files do not come back. The down part of the migration that added a file field frees its files too.
+
+A `file` field with `public: true` on `users` lets anyone who has the file id read the file with no sign-in, whatever the read rule of the field. Do not use `public: true` for a file that only some users may see.
+
+**Read and write in the app.** The default export of `users.ts` has the typed handle `users`: the built-in fields and the extra fields. Subscribe with it, with no `package`:
+
+```ts
+import { connect, ferrobaseCollection } from '@ferrobase/client'
+import { createCollection } from '@tanstack/react-db'
+import appUsers from '../users'
+
+const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: '0616C696365000000000000000' })
+export const users = createCollection(ferrobaseCollection({ connection, collection: appUsers.users }))
+
+users.update('0616C696365000000000000000', (draft) => {
+    draft.nickname = 'Al'
+})
+```
+
+After `ferrobase types`, the `users` of server code (`ferrobase:server`) also has the extra fields.
+
+An app with no `users.ts` keeps the built-in `users`: no migration, no ledger row and the same schema version.
+
 ## Core collections: user groups
 
 The core has two collections for groups of users. A package names them in its relations and its rules.
