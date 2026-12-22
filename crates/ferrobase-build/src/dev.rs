@@ -891,6 +891,9 @@ impl Core {
         }
         #[cfg(feature = "test-support")]
         self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The compile queues a rebuild before it returns, and the rebuild's `build_start` can empty the one-copy backstop
+        // before the files of the compile are judged (below): the hold keeps them.
+        let one_copy = self.state.one_copy.hold();
         let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -907,9 +910,9 @@ impl Core {
             }
         };
         // A lazy compile runs no `build_end`, and the build that the engine queued after it starts the one-copy backstop
-        // empty: the files that the compile recorded are judged now. The route then leaves the build, as after a failed
-        // build with it (below).
-        if let Err(error) = self.state.one_copy.report() {
+        // empty: the files that the compile recorded are judged now, from the hold. The route then leaves the build, as
+        // after a failed build with it (below).
+        if let Err(error) = one_copy.report() {
             let _ = self.engine.ensure_latest_bundle_output().await;
             self.settle(None).await;
             let _ = self.take_task().await;
