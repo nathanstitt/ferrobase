@@ -756,9 +756,13 @@ fn lan_starts_with_sign_in() {
 #[test]
 fn a_lan_address_that_cannot_be_bound_is_a_start_failure() {
     let lan = private_address();
-    // Another socket holds the LAN address on that port; the loopback address is free.
+    // Another socket holds the LAN address on that port. The loopback address on that port is in use too: this test holds
+    // it, or another process of the run already does. Either way the failure must name the LAN address, which `dev` binds
+    // first when the port is given, so no other process can change the result.
     let holder = std::net::TcpListener::bind((lan, 0)).unwrap();
-    let port = holder.local_addr().unwrap().port().to_string();
+    let port_number = holder.local_addr().unwrap().port();
+    let _loopback = std::net::TcpListener::bind(("127.0.0.1", port_number)).ok();
+    let port = port_number.to_string();
     let (_dir, app, data) = dev::copy_native_app(&[]);
     let lan_text = lan.to_string();
     let output = finished(lan_command(&app, &data, &port, &["--lan", &lan_text, "--device", "10.9.9.9"]));
