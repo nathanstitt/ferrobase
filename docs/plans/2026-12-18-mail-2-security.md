@@ -1,0 +1,89 @@
+# mail-2: security checklist
+
+Part of each implementer brief of `docs/plans/2026-12-18-mail-2.md`. Each task review checks the items of its task. "T<n>" is the task; the test id holds the item. Names are those of the owner decision of 2026-12-21 (package `mailproto`, plan ruling 60).
+
+## Threads and races
+
+- [ ] T1e: the join collection is in `RowRule::dependencies()`. If it is missing, a revoked user keeps the live rows. Tests J4 (delete of `group_members`, of `members`, of the group), J5.
+- [ ] T2, T8a: `Mail.made` belongs to one context. A second start (a reload, another org of a shard) never gets the instance of another context (`Arc::ptr_eq`). Test I1.
+- [ ] T6: `ensure_special` after a unique conflict reads the winner's rows; no second set. Test T7.
+- [ ] T7: the duplicate check, the thread lookup and the mailbox read are all inside the retry loop. Else two copies make two threads or two rows. Tests S3, S4.
+- [ ] T7: the counters are written only with the `_version` of the mailbox that the loop read. No read-modify-write without a version. Test S4 (mutation: no version check).
+- [ ] T8a: `backfill_mailbox` reads the membership again before each batch; a member removed during a run gets no new `states` row. Test I5.
+- [ ] T9: one reconcile at a time; a request during a run sets a flag for one more run. Test C7.
+- [ ] T10: two first reads of `/html` leave one attached cache file. Test H6.
+- [ ] T11a: a background call never waits; the org gate and the background pool are apart from the foreground pool. Tests CV4, CV5.
+- [ ] T11a: each org has its own `BackgroundGate`, made one time for each backend; a reload keeps it; two orgs of a shard do not share it. Test CV8.
+- [ ] T12: `Busy` leaves `attachment_text` NULL; the job waits on `background_freed`, not on a timer. Test E7.
+- [ ] T8b: the cursor is written after the summaries. `thread_states` is a recompute, never a delta. Tests F2, F7.
+- [ ] T8b: a stop aborts each task that waits in `Follow::next` (it does not end by itself) and waits for it. Test I2 (8a frame), F2.
+- [ ] All: nextest runs each test in its own process; no test uses a fixed directory or a process-local lock.
+
+## Scope and authority
+
+- [ ] T1c: the marker is filled only in `{"_user": {"role": {"_in": ["$managerRoles"]}}}`; a marker in another place stops the start; no marker is no change. Tests M1-M3; R5.
+- [ ] T1d: no bearer gives 401; a bad bearer 401; two headers 400; an API token without the scope 403; an ended session 401 and `recheck()` fails. The handle never gives the token or `User::server`. Tests B1-B5.
+- [ ] T1e: a join pair is null-safe; each mail join pair has one side that cannot be null (`group_members.group_id`). A direct member row (`group_id` NULL) does not match a group. Test J1.
+- [ ] T1e: join values are bound parameters; no SQL text from a value. Test J2.
+- [ ] T3: an `exists` pair on `mailbox` or `group_id` has one side that cannot be null. Tests R1, R2.
+- [ ] T3: an admin rule is false when `auth.managerRoles` is empty. Test R5.
+- [ ] T3: a member owner cannot move a row to another mailbox (old and new row checks). Test R9.
+- [ ] T3: the last owner: an update needs another owner row; a delete needs `role != owner`. Test R6.
+- [ ] T3: a collection with no write rule denies all clients; each server field has the write rule `or()`. Tests R5, R7.
+- [ ] T3: `source = 'rule'` never from a client; an identity's mailbox equals its address's mailbox, and the user is an owner or member. Test R8.
+- [ ] T3: an app package `mail` and `mailproto` share no table name. Test SC4.
+- [ ] T2: a JS package `mail` beside `mailproto` passes `package check`; a directory `mailproto` is still refused. Test D6.
+- [ ] T9: the exact path `/mail/config-v1.1.xml` hides only itself; other `/mail/` paths go to the app. Test C8.
+- [ ] T6, T7, T8a, T9, T10, T12, T8b: each `system()` call has the comment and a check of the caller before it (review).
+- [ ] T6: a `reader`, a guest and an ex-member cannot send. Test T5.
+- [ ] T9: `POST /api/mailproto/reconcile` checks the bearer, then the manager role. Test C6.
+- [ ] T10: the row is read with `as_user` before `files().open`. No access and no row give the same 404. Test H5.
+- [ ] T10: verdict `virus` blocks `/raw`, `/parts` and `/html`. Test H7.
+- [ ] T10: a `cid` link names a part of the same message only. Test H3.
+- [ ] T12: `mailproto.extract` gets the bytes of one part, its type, name and size. No address. Test E3 (review of the input).
+- [ ] T13: the route `_test/deliver` is under `cfg(feature = "test-support")` and loopback only (review; Q1 uses it).
+
+## Limits on size, time and count
+
+- [ ] T1e: an `exists` with a join counts 2; at most 8 in a rule; at most 8 pairs in `_on` and in `_through._on`. Tests J0, J3.
+- [ ] T4: DNS answers have a limit on records and a time limit (the resolver's). Test N1 (fake), review of `HickoryDns`.
+- [ ] T5: message size before the parse; `max_parts` set on the parser; depth; header block; text bytes; no panic on any offset (checked add, `get(range)`). Tests P2, P5, P6, P7.
+- [ ] T5: `Subject` 1,000 characters, ids 998, `to_text`/`cc_text` 4,000, the last 20 references, `keywords` 32. Test P1.
+- [ ] T7: the duplicate scan reads at most 64 candidates. Test S3.
+- [ ] T7: at most 32 retries, then `Stale`. Test S4 (bound held).
+- [ ] T9: the `email_name` suffix search has an end (review).
+- [ ] T10: the HTML input to the sanitizer has a size limit; it runs on `spawn_blocking`; the output of a decode is a stream. Tests H4, H9.
+- [ ] T10: each header from a mail (`filename*`, `Content-Type`) is encoded; no CR, LF or NUL goes through. Test H4.
+- [ ] T11a: the background call's wall time is `min(extract.timeout, convert.timeoutMs)`; the service kills the worker. Test CV6.
+- [ ] T11a: `convert.backgroundWorkers` is 1 to 64. Test CV7.
+- [ ] T11b: `extract.maxInputBytes` before the call (no call above it); the text is cut at `maxIndexedTextBytes` at a character boundary. Test X5.
+- [ ] T12: queue of 1,024 ids; a full queue loses nothing (the start scan); `rfc822` one level; a registry answer above 1 MiB gives no registry text. Tests E3, E6, E8.
+
+## Durability across restarts
+
+- [ ] T3: `0001_mail.sql` does not change after the merge (review at each later task).
+- [ ] T7: message, states, counters, thread and `extra` rows in one transaction (`batch_also`). Test S10.
+- [ ] T7: `_mailproto_after_commit.user` is `''` for none, so a repeat is ignored. Test S10.
+- [ ] T7: a blob whose copy did not commit stays unattached, and the files trim removes it. Tests S5, S11.
+- [ ] T12: NULL `attachment_text` is the durable work list; `''` is done; a failed part is `''` so that it does not run at each start. Tests E2, E5.
+- [ ] T8b: a restart below the horizon, after `CollectionsChanged`, or after a `database_id` change (a restore) does a full pass. Test F3.
+- [ ] T8b: a write with no `_seq` (fix item A) is not missed. Test F7. Task 8b starts only after fix item A is merged.
+
+## Descriptors and temp files
+
+- [ ] All: production temp directories come from the crate's `private_tempdir` (0700); `tools/check-private-tempdir.sh` passes in CI.
+- [ ] T7: `put_raw(File)` streams into a bounded channel and closes the file on each error path. The temp path never comes from the mail. Test S11.
+- [ ] T10: a client that goes away drops the blob stream. Test H9.
+- [ ] T11a/T11b: mailproto opens no child; the convert worker closes inherited fds (the approved `close_inherited`, unchanged) and has its own 0700 directory. Existing convert tests; review that no new `unsafe` is added.
+- [ ] T2, T8b: a stop ends each listener and each task. Tests D5, I2.
+
+## Fail-closed defaults
+
+- [ ] T2: no `hostname` or `outbound`: inactive, no listener. A bad value stops the start and names the key, never a secret value. Tests D3, D4.
+- [ ] T2: placeholder listeners accept no command and no credential, and never call `start_tls`. Test D5.
+- [ ] T6: a database fault is `Lookup` (451), never `Unknown` (550). Test T8.
+- [ ] T10: an unknown type is an attachment; HTML and SVG are never inline; CSP and `nosniff` are on error answers too. Test H4.
+- [ ] T11a: the deny list adds signals to other processes (`kill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` with another pid; `tkill`, `pidfd_*` always), `ptrace`, `process_vm_*`, `bpf`, `perf_event_open` and the other rare calls of ruling 22, with `EPERM`; `abort()` still works. Tests CV1-CV3 (Linux, CI).
+- [ ] T11a: a name with no number on the architecture stops the worker (exit 3), not a filter with a hole. Test CV1.
+- [ ] T11b, T12: `convert.requireLandlock` stays true. No `cx.convert()` is a `PackageError` at start; there is never a parse of an attachment in the server process. Review; E-tests use the fake only.
+- [ ] All: no log line holds an address, subject, file name, body byte, password or token. Tests B5, E2 (line content), C5.
