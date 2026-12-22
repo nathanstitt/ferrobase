@@ -1741,9 +1741,20 @@ pub(crate) fn id_text(row: &Row) -> RowId {
     }
 }
 
-/// Updates the row, raises its `_version` and sets its `_seq` to the commit's number `seq`.
-fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId, new: &Row, seq: i64) -> Result<(), WriteError> {
-    let fields: Vec<&String> = spec.fields.keys().filter(|f| *f != "id").collect();
+/// Updates the row from its stored form `old` to `new`, raises its `_version` and sets its `_seq` to the commit's number
+/// `seq`. Only the fields whose value in `new` differs from `old` are assigned: the auth guard refuses each `UPDATE` that
+/// names a guarded column of `users` (`superuser`, `email`, ...) outside the auth scope, also with its stored value, and a
+/// client's write of an extra field of `users` runs outside that scope.
+fn update_row(
+    conn: &Connection,
+    name: &CollectionName,
+    spec: &Collection,
+    id: &RowId,
+    old: &Row,
+    new: &Row,
+    seq: i64,
+) -> Result<(), WriteError> {
+    let fields: Vec<&String> = spec.fields.keys().filter(|f| *f != "id" && old.get(*f) != Some(&new[*f])).collect();
     let mut assignments: Vec<String> = fields.iter().map(|f| format!("\"{f}\" = ?")).collect();
     assignments.push("\"_version\" = \"_version\" + 1".into());
     assignments.push(format!("\"{SEQ}\" = ?"));
@@ -2173,7 +2184,7 @@ pub(crate) fn apply(
             check_relations(w.conn, &collection, spec, &new, Some(&old))?;
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
-            layer.finish(update_row(w.conn, &collection, spec, &id, &new, w.batch.seq))?;
+            layer.finish(update_row(w.conn, &collection, spec, &id, &old, &new, w.batch.seq))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
         Op::Delete { collection, id } => {

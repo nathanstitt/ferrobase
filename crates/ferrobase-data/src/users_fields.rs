@@ -2,7 +2,7 @@
 //! into the compiled built-in schema, at the JSON level.
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{CollectionName, FieldType, PackageName, Schema, SchemaError, schema::FORMAT_VERSION};
 
@@ -11,6 +11,12 @@ const FILE: &str = "users.ts";
 
 /// The collection that the extension extends.
 const USERS: &str = "users";
+
+/// The update rule of `users` when the app has an extension: the user of the row, or a manager (the compiled form of
+/// `userOrManager`, the same text as the read rules of the private fields). The marker is filled with
+/// `auth.managerRoles` after the merge, as in each read rule. Create and delete stay `null`: no client makes or removes
+/// a user.
+const UPDATE_RULE: &str = r#"{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}"#;
 
 /// The compiled built-in schema with the extra fields of `users`, and the names of those fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,19 +36,28 @@ pub struct MergedUsers {
 /// `SchemaError::Parse` for a `core` that is not JSON of a compiled schema with `users`; else `SchemaError::Invalid` with
 /// the collection `users`, the field where there is one, and a message that names `users.ts`.
 pub fn merge_user_fields(core: &str, extension: &str) -> Result<MergedUsers, SchemaError> {
-    let extra = extra_fields(core, extension)?;
     let mut merged: Value = serde_json::from_str(core).map_err(SchemaError::Parse)?;
-    let Some(fields) = merged.pointer_mut("/collections/users/fields").and_then(Value::as_object_mut) else {
-        return Err(SchemaError::Invalid {
-            collection: USERS.into(),
-            field: None,
-            message: "the compiled built-in schema has no fields of users".into(),
-        });
+    let extra = extra_fields(&merged, extension)?;
+    let update: Value = serde_json::from_str(UPDATE_RULE).map_err(SchemaError::Parse)?;
+    let no_users = || SchemaError::Invalid {
+        collection: USERS.into(),
+        field: None,
+        message: "the compiled built-in schema has no fields or no rules of users".into(),
     };
+    let users = merged.pointer_mut("/collections/users").and_then(Value::as_object_mut).ok_or_else(no_users)?;
+    let rules = users.get_mut("rules").and_then(Value::as_object_mut).ok_or_else(no_users)?;
+    rules.insert("update".into(), update);
+    let fields = users.get_mut("fields").and_then(Value::as_object_mut).ok_or_else(no_users)?;
     let mut names = BTreeSet::new();
     for (name, field) in extra {
         names.insert(name.clone());
         fields.insert(name, field);
+    }
+    // The update rule opens the row to its user and to a manager; each field that has no write rule of its own is then
+    // closed to every client: each built-in field (also one that a later version adds) and each extra field with no
+    // `write` (owner answer 9).
+    for field in fields.values_mut().filter_map(Value::as_object_mut) {
+        field.entry("write").or_insert_with(|| json!({ "_or": [] }));
     }
     Ok(MergedUsers { compiled: serde_json::to_string(&merged).map_err(SchemaError::Parse)?, fields: names })
 }
@@ -65,7 +80,7 @@ fn describe(error: &dyn std::error::Error) -> String {
 
 /// The fields of the extension, in the order of `users.ts`, after every check: the field parser of the server (as for a
 /// package schema), then the rules of the extension (ruling 3 of the plan of app fields on users).
-fn extra_fields(core: &str, extension: &str) -> Result<Vec<(String, Value)>, SchemaError> {
+fn extra_fields(core: &Value, extension: &str) -> Result<Vec<(String, Value)>, SchemaError> {
     let value: Value =
         serde_json::from_str(extension).map_err(|error| refused(None, format!("the default export is not a compiled schema: {error}")))?;
     let version = value.get("formatVersion");
@@ -111,19 +126,18 @@ fn extra_fields(core: &str, extension: &str) -> Result<Vec<(String, Value)>, Sch
     if rules.read.is_some() || rules.create.is_some() || rules.update.is_some() || rules.delete.is_some() {
         return Err(refused(None, "the extension has a row rule; the row rules of users are Ferrobase's"));
     }
-    let core_value: Value = serde_json::from_str(core).map_err(SchemaError::Parse)?;
-    let builtin: BTreeSet<&str> = core_value
+    let builtin: BTreeSet<&str> = core
         .pointer("/collections/users/fields")
         .and_then(Value::as_object)
         .map(|fields| fields.keys().map(String::as_str).collect())
         .unwrap_or_default();
-    for (name, _) in &declared {
-        let Some(field) = users.fields.get(name) else {
-            return Err(refused(Some(name), "the field is not in the parsed extension"));
-        };
-        if name == "id" || builtin.contains(name.as_str()) {
-            return Err(refused(Some(name), "the name is a built-in field of users; give the extra field another name"));
-        }
+    if let Some((name, _)) = declared.iter().find(|(name, _)| name == "id" || builtin.contains(name.as_str())) {
+        return Err(refused(Some(name), "the name is a built-in field of users; give the extra field another name"));
+    }
+    // `declared` and `users` come from the same text, so the parsed fields with a declared name are the extra fields
+    // (the parser adds `id`, which no declared name is after the check above).
+    let parsed = users.fields.iter().filter(|(name, _)| declared.iter().any(|(declared, _)| declared == *name));
+    for (name, field) in parsed {
         if matches!(field.field_type, FieldType::Relation { .. }) {
             return Err(refused(Some(name), "an extra field of users cannot be a relation"));
         }
@@ -199,16 +213,41 @@ mod tests {
         let fields: Vec<&str> = value["collections"]["users"]["fields"].as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(fields, ["name", "role", "nickname", "level"]);
         assert_eq!(merged.fields, BTreeSet::from(["nickname".to_string(), "level".to_string()]));
+        // The field as `users.ts` declares it, and the write rule that closes it (no `write` declared).
         assert_eq!(
             value["collections"]["users"]["fields"]["level"],
-            json!({"type": "int", "required": true, "default": 0, "read": {"id": {"_eq": {"_user": "id"}}}})
+            json!({"type": "int", "required": true, "default": 0, "read": {"id": {"_eq": {"_user": "id"}}}, "write": {"_or": []}})
         );
-        // The rest of the built-in text is as it was.
-        assert_eq!(value["collections"]["users"]["rules"], json!({"read": {}, "create": null, "update": null, "delete": null}));
+        // The rest of the built-in text is as it was, but for the update rule and the write rules.
+        let mut role = serde_json::from_str::<Value>(&core()).unwrap()["collections"]["users"]["fields"]["role"].clone();
+        role["write"] = json!({"_or": []});
+        assert_eq!(value["collections"]["users"]["fields"]["role"], role);
+        assert_eq!(value["collections"]["users"]["rules"]["read"], json!({}));
+    }
+
+    #[test]
+    fn the_merge_adds_the_update_rule_and_the_nobody_writes() {
+        let mut fields = nickname_and_level();
+        fields["collections"]["users"]["fields"]["nickname"]["write"] = json!({"id": {"_eq": {"_user": "id"}}});
+        let merged = merge_user_fields(&core(), &fields.to_string()).unwrap();
+        let value: Value = serde_json::from_str(&merged.compiled).unwrap();
+        let users = &value["collections"]["users"];
         assert_eq!(
-            value["collections"]["users"]["fields"]["role"],
-            serde_json::from_str::<Value>(&core()).unwrap()["collections"]["users"]["fields"]["role"]
+            users["rules"],
+            json!({
+                "read": {},
+                "create": null,
+                "update": {"_or": [{"id": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_in": ["$managerRoles"]}}}]},
+                "delete": null
+            })
         );
+        let nobody = json!({"_or": []});
+        for name in ["name", "role", "level"] {
+            assert_eq!(users["fields"][name]["write"], nobody, "{name}");
+        }
+        assert_eq!(users["fields"]["nickname"]["write"], json!({"id": {"_eq": {"_user": "id"}}}));
+        let names: BTreeSet<&str> = users["fields"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(names, BTreeSet::from(["name", "role", "nickname", "level"]));
     }
 
     #[test]

@@ -1,0 +1,309 @@
+//! The rules of `users` when the app declares extra fields in `users.ts` (ruling 4 of the plan of app fields on users):
+//! the update rule "the user of the row, or a manager", the write rule of each extra field, no client write of a
+//! built-in field, and the read rules of the extra fields, on a real database with the auth guard on.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use ferrobase_data::{CollectionName, Database, Expr, Op, Options, Row, User, Value, WriteError, test_id};
+use ferrobase_migrate::up;
+use serde_json::json;
+
+/// The compiled extension of `users` that this file's `users.ts` would give: `nickname` and `avatar_color` that the
+/// user of the row writes, `avatar` that the user of the row or a manager writes (a text field: a file field comes in a
+/// later task), `metadata` that the user of the row or a manager reads and no client writes. Each of the others is read
+/// by each user who is no guest.
+const EXTENSION: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "users": {
+            "fields": {
+                "nickname": {"type": "text", "required": false, "read": {"_user": {"role": {"_neq": "guest"}}}, "write": {"id": {"_eq": {"_user": "id"}}}},
+                "avatar_color": {"type": "text", "required": false, "read": {"_user": {"role": {"_neq": "guest"}}}, "write": {"id": {"_eq": {"_user": "id"}}}},
+                "avatar": {
+                    "type": "text",
+                    "required": false,
+                    "read": {"_user": {"role": {"_neq": "guest"}}},
+                    "write": {"_or": [{"id": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_in": ["$managerRoles"]}}}]}
+                },
+                "metadata": {
+                    "type": "json",
+                    "required": false,
+                    "read": {"_or": [{"id": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_in": ["$managerRoles"]}}}]}
+                }
+            },
+            "indexes": [],
+            "rules": {"read": null, "create": null, "update": null, "delete": null}
+        }
+    }
+}"#;
+
+const EXTRA_FIELDS: [&str; 4] = ["nickname", "avatar_color", "avatar", "metadata"];
+
+/// The built-in fields of `users` that no client writes, each with a value that no user has.
+fn builtin_values() -> [(&'static str, Value); 7] {
+    [
+        ("name", Value::Text("x".into())),
+        ("role", Value::Text("owner".into())),
+        ("email", Value::Text("x@example.com".into())),
+        ("username", Value::Text("x".into())),
+        ("email_verified", Value::Bool(true)),
+        ("disabled", Value::Bool(true)),
+        ("superuser", Value::Bool(true)),
+    ]
+}
+
+fn roles(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+fn users() -> CollectionName {
+    CollectionName::parse("users").expect("name")
+}
+
+/// The users of the database: name, role, superuser.
+const PEOPLE: [(&str, &str, bool); 6] = [
+    ("alice", "member", false),
+    ("bob", "member", false),
+    ("gil", "guest", false),
+    ("olga", "owner", false),
+    ("adam", "admin", false),
+    ("sam", "member", true),
+];
+
+/// A database with the built-in schema and the extension (manager roles `owner` and `admin`), the built-in migrations,
+/// the columns of the extra fields, the users of `PEOPLE` with `metadata` `{"k":1}`, and then the auth guard.
+fn database(dir: &Path) -> Database {
+    let schema = ferrobase::core_package::schema_with_users(&roles(&["owner", "admin"]), Some(EXTENSION)).expect("valid");
+    let db = Database::open(dir, schema, Options::default()).expect("open");
+    db.with_writer(|conn| up(conn, &[ferrobase::core_package::migrations()]).map(|_| ())).expect("writer").expect("migrations");
+    db.with_writer(|conn| {
+        // These columns stand for the app's migration file (`migrate generate --package app`).
+        conn.execute_batch(
+            r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT;
+            ALTER TABLE "users" ADD COLUMN "avatar_color" TEXT;
+            ALTER TABLE "users" ADD COLUMN "avatar" TEXT;
+            ALTER TABLE "users" ADD COLUMN "metadata" TEXT CHECK (json_valid("metadata"));"#,
+        )?;
+        let mut insert = conn.prepare("INSERT INTO users (id, name, role, email, username, superuser) VALUES (?, ?, ?, ?, ?, ?)")?;
+        for (name, role, superuser) in PEOPLE {
+            insert.execute(rusqlite::params![test_id(name), name, role, format!("{name}@example.com"), name, superuser])?;
+        }
+        // A stored value in each row, so that a hidden value (null for the reader) is no stored null.
+        conn.execute(r#"UPDATE users SET metadata = '{"k":1}', avatar_color = 'grey'"#, [])?;
+        Ok::<_, rusqlite::Error>(())
+    })
+    .expect("writer")
+    .expect("users");
+    // After the inserts: the guard refuses a write of `email` and `superuser` outside the auth scope, as on a server.
+    ferrobase_auth::schema::install(&db).expect("auth guard");
+    db
+}
+
+fn person(name: &str) -> User {
+    let role = PEOPLE.iter().find(|(person, ..)| *person == name).map_or_else(|| panic!("no person {name}"), |(_, role, _)| *role);
+    ferrobase_data::test_user(test_id(name), role)
+}
+
+fn update(target: &str, set: &[(&str, Value)]) -> Op {
+    let set: Row = set.iter().map(|(field, value)| ((*field).to_string(), value.clone())).collect();
+    Op::Update { collection: users(), id: test_id(target).into(), set }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+/// The stored row of `name`, read with full authority.
+fn stored(db: &Database, name: &str) -> Row {
+    let id = test_id(name);
+    db.with_writer(move |conn| {
+        let mut statement = conn.prepare("SELECT nickname, avatar_color, avatar, metadata, email FROM users WHERE id = ?")?;
+        statement.query_row([id], |row| {
+            let text =
+                |index: usize| -> rusqlite::Result<Value> { Ok(row.get::<_, Option<String>>(index)?.map_or(Value::Null, Value::Text)) };
+            Ok(Row::from([
+                ("nickname".to_string(), text(0)?),
+                ("avatar_color".to_string(), text(1)?),
+                ("avatar".to_string(), text(2)?),
+                ("metadata".to_string(), text(3)?),
+                ("email".to_string(), text(4)?),
+            ]))
+        })
+    })
+    .expect("writer")
+    .expect("row")
+}
+
+fn field_denied(result: Result<u64, WriteError>, expected: &str, case: &str) {
+    match result {
+        Err(WriteError::FieldDenied { field, .. }) => assert_eq!(field, expected, "{case}"),
+        other => panic!("{case}: {other:?}"),
+    }
+}
+
+fn update_denied(result: Result<u64, WriteError>, case: &str) {
+    match result {
+        Err(WriteError::RuleDenied { op, .. }) => assert_eq!(op, "update", "{case}"),
+        other => panic!("{case}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_member_writes_the_own_extra_fields() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = database(dir.path());
+    db.write(&person("alice"), vec![update("alice", &[("nickname", text("Al")), ("avatar_color", text("teal"))])]).expect("written");
+    let row = stored(&db, "alice");
+    assert_eq!((&row["nickname"], &row["avatar_color"]), (&text("Al"), &text("teal")));
+}
+
+#[test]
+fn a_write_with_a_builtin_field_is_refused_whole() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = database(dir.path());
+    let before = stored(&db, "alice");
+    for (field, value) in builtin_values() {
+        let result = db.write(&person("alice"), vec![update("alice", &[("nickname", text("x")), (field, value.clone())])]);
+        field_denied(result, field, &format!("{field} by alice"));
+        // Not `nickname`: its rule is false for olga, and the field rules run in name order.
+        let result = db.write(&person("olga"), vec![update("alice", &[("avatar", text("x")), (field, value)])]);
+        field_denied(result, field, &format!("{field} by olga"));
+    }
+    let after = stored(&db, "alice");
+    assert_eq!((&after["nickname"], &after["avatar"]), (&before["nickname"], &before["avatar"]));
+    assert_eq!(after["nickname"], Value::Null);
+    // Built-in fields with their stored values change nothing and are not assigned, so the guard lets the write through.
+    let email = before["email"].clone();
+    db.write(&person("alice"), vec![update("alice", &[("nickname", text("y")), ("superuser", Value::Bool(false)), ("email", email)])])
+        .expect("written");
+    assert_eq!(stored(&db, "alice")["nickname"], text("y"));
+}
+
+#[test]
+fn a_field_with_no_write_rule_is_refused_for_each_client() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = database(dir.path());
+    let metadata = Value::Json(json!({"k": 2}));
+    for (writer, target) in [("alice", "alice"), ("olga", "olga"), ("olga", "bob"), ("sam", "sam")] {
+        let result = db.write(&person(writer), vec![update(target, &[("metadata", metadata.clone())])]);
+        field_denied(result, "metadata", &format!("metadata of {target} by {writer}"));
+    }
+    // The row rule comes first; the superuser flag gives no bypass.
+    update_denied(db.write(&person("sam"), vec![update("bob", &[("metadata", metadata)])]), "metadata of bob by sam");
+    for name in ["alice", "olga", "bob", "sam"] {
+        assert_eq!(stored(&db, name)["metadata"], text(r#"{"k":1}"#), "{name}");
+    }
+}
+
+#[test]
+fn a_manager_writes_avatar_of_another_user_and_not_avatar_color() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = database(dir.path());
+    db.write(&person("olga"), vec![update("bob", &[("avatar", text("b.png"))])]).expect("written");
+    assert_eq!(stored(&db, "bob")["avatar"], text("b.png"));
+    field_denied(db.write(&person("olga"), vec![update("bob", &[("avatar_color", text("red"))])]), "avatar_color", "avatar_color by olga");
+    assert_eq!(stored(&db, "bob")["avatar_color"], text("grey"));
+    // A manager writes the field of a user with a higher role (owner answer 7).
+    db.write(&person("adam"), vec![update("olga", &[("avatar", text("o.png"))])]).expect("written");
+    assert_eq!(stored(&db, "olga")["avatar"], text("o.png"));
+}
+
+#[test]
+fn a_member_cannot_write_a_field_of_another_user() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = database(dir.path());
+    for field in ["nickname", "avatar"] {
+        update_denied(db.write(&person("alice"), vec![update("bob", &[(field, text("x"))])]), &format!("{field} of bob by alice"));
+        assert_eq!(stored(&db, "bob")[field], Value::Null, "{field}");
+    }
+}
+
+#[test]
+fn no_client_inserts_or_deletes_a_user() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = database(dir.path());
+    for writer in ["alice", "olga", "sam"] {
+        let row: Row = [("id".to_string(), Value::Text(test_id("new"))), ("name".to_string(), text("new"))].into();
+        match db.write(&person(writer), vec![Op::Insert { collection: users(), row }]) {
+            Err(WriteError::RuleDenied { op, .. }) => assert_eq!(op, "create", "an insert by {writer}"),
+            other => panic!("an insert by {writer}: {other:?}"),
+        }
+        match db.write(&person(writer), vec![Op::Delete { collection: users(), id: test_id("bob").into() }]) {
+            Err(WriteError::RuleDenied { op, .. }) => assert_eq!(op, "delete", "a delete by {writer}"),
+            other => panic!("a delete by {writer}: {other:?}"),
+        }
+    }
+    let rows = db.query(&person("olga"), &users(), None).expect("query").rows;
+    assert_eq!(rows.len(), PEOPLE.len());
+}
+
+/// The extra fields of each row that `user` reads, by the row's user name.
+fn visible_extra(db: &Database, user: &User, filter: Option<&Expr>) -> BTreeMap<String, BTreeSet<String>> {
+    let names: BTreeMap<String, &str> = PEOPLE.iter().map(|(name, ..)| (test_id(name), *name)).collect();
+    let rows = db.query(user, &users(), filter).expect("query").rows;
+    rows.into_iter()
+        .map(|row| {
+            let Some(Value::Text(id)) = row.get("id") else { panic!("a row with no id: {row:?}") };
+            let extra = row.keys().filter(|key| EXTRA_FIELDS.contains(&key.as_str())).cloned().collect();
+            (names[id].to_string(), extra)
+        })
+        .collect()
+}
+
+fn set_of(fields: &[&str]) -> BTreeSet<String> {
+    fields.iter().map(|field| (*field).to_string()).collect()
+}
+
+#[test]
+fn a_guest_and_a_member_do_not_read_private_extra_fields() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = database(dir.path());
+    let everyone: BTreeSet<String> = PEOPLE.iter().map(|(name, ..)| (*name).to_string()).collect();
+    let public = set_of(&["nickname", "avatar_color", "avatar"]);
+    let all = set_of(&EXTRA_FIELDS);
+    // A guest reads `metadata` of the own row only, and no other extra field.
+    let seen = visible_extra(&db, &person("gil"), None);
+    assert_eq!(seen.keys().cloned().collect::<BTreeSet<_>>(), everyone);
+    for (name, fields) in &seen {
+        assert_eq!(fields, &if name == "gil" { set_of(&["metadata"]) } else { BTreeSet::new() }, "gil reads {name}");
+    }
+    // A member reads `metadata` of the own row only.
+    let seen = visible_extra(&db, &person("alice"), None);
+    assert_eq!(seen.keys().cloned().collect::<BTreeSet<_>>(), everyone);
+    for (name, fields) in &seen {
+        assert_eq!(fields, if name == "alice" { &all } else { &public }, "alice reads {name}");
+    }
+    // A manager reads each extra field of each row.
+    let seen = visible_extra(&db, &person("olga"), None);
+    assert_eq!(seen.keys().cloned().collect::<BTreeSet<_>>(), everyone);
+    assert!(seen.values().all(|fields| *fields == all), "{seen:?}");
+    // A filter reads no hidden value. No filter reads a json field (`metadata IS NULL` is an invalid expression for each
+    // user), and a guest's filter on a field whose read rule is false for each row of a guest is refused whole.
+    let is_null = |field: &str| Expr::IsNull(Box::new(Expr::Field(field.into())));
+    for reader in ["alice", "olga"] {
+        let refused = db.query(&person(reader), &users(), Some(&is_null("metadata"))).map(|snapshot| snapshot.rows.len());
+        assert!(format!("{refused:?}").contains("JsonOperand"), "a filter on metadata by {reader}: {refused:?}");
+    }
+    let refused = db.query(&person("gil"), &users(), Some(&is_null("avatar_color"))).map(|snapshot| snapshot.rows.len());
+    assert!(format!("{refused:?}").contains("HiddenField"), "a filter on avatar_color by gil: {refused:?}");
+    // The positive control: each stored `avatar_color` is `grey`, and the readers who may read it see each value.
+    for reader in ["alice", "olga"] {
+        let matched = visible_extra(&db, &person(reader), Some(&is_null("avatar_color")));
+        assert!(matched.is_empty(), "{reader} reads each value: {matched:?}");
+    }
+}
+
+#[test]
+fn an_app_with_no_extension_has_the_builtin_text() {
+    let r = roles(&["owner", "admin"]);
+    let (text, fields) = ferrobase::core_package::compiled_schema_with_users(&r, None).expect("valid");
+    assert_eq!(text, ferrobase::core_package::compiled_schema(&r).expect("valid"));
+    assert!(fields.is_empty());
+    let schema = ferrobase::core_package::schema_with_users(&r, None).expect("valid");
+    assert!(schema.collections[&users()].rules.update.is_none());
+    // The positive control: an extension gives the update rule.
+    let schema = ferrobase::core_package::schema_with_users(&r, Some(EXTENSION)).expect("valid");
+    assert!(schema.collections[&users()].rules.update.is_some());
+}

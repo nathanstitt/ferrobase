@@ -5,7 +5,7 @@ use crate::common;
 
 use std::path::Path;
 
-use common::{EXAMPLE, connect_as, example_copy, exit_output, ferrobase, manifest::write_manifest, start_app, token_for};
+use common::{EXAMPLE, connect_as, example_copy, exit_output, ferrobase, manifest::write_manifest, start_app, start_app_with, token_for};
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
@@ -1063,6 +1063,61 @@ fn generate_and_serve_refuse_users_ts_problems() {
             assert!(!data.path().join("db/data.sqlite").exists(), "a refused start writes no database");
         }
     }
+}
+
+/// A client writes its own extra field through the sync path of a server (the auth guard is on) and another client sees
+/// the change; a write of a built-in field of `users` is refused.
+#[tokio::test]
+async fn a_client_writes_its_nickname_and_not_its_role() {
+    let app = example_copy();
+    write_users_ts(
+        app.path(),
+        "import { eq, user } from '@ferrobase/client/schema'\nexport default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and(), write: (row) => eq(row.id, user.id) } } })\n",
+    );
+    migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]).assert_code(0);
+    let data = ferrobase_testlog::private_tempdir();
+    let server = start_app_with(app.path(), data.path(), &["--set", "auth.roles=admin,member,guest", "--set", "auth.managerRoles=admin"]);
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
+    let (mut bob, _) = connect_as(server.port(), data.path(), "bob", None).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    loop {
+        if bob.next().await["t"] == "snapshot" {
+            break;
+        }
+    }
+    let alice_id = test_id("alice");
+    let set = |set: Value| json!([{"op": "update", "collection": "users", "id": alice_id, "set": set}]);
+    let written = alice.write("w1", set(json!({"nickname": "Al"}))).await;
+    assert_eq!(written["ok"], true, "{written}");
+    let change = loop {
+        let message = bob.next().await;
+        if message["t"] == "change" && message["row"]["id"] == alice_id {
+            break message;
+        }
+    };
+    assert_eq!(change["row"]["nickname"], "Al", "{change}");
+    let refused = alice.write("w2", set(json!({"role": "admin"}))).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "rule_denied", "{refused}");
+}
+
+/// The marker of the manager roles is only for `users.ts`: a package schema with it is refused.
+#[test]
+fn a_package_schema_with_the_manager_marker_is_refused() {
+    let app = example_copy();
+    let path = app.path().join("packages/notes/schema.ts");
+    let schema = std::fs::read_to_string(&path).unwrap();
+    let delete = "delete: (note) => or(eq(note.owner, user.id), eq(user.role, 'admin')),";
+    assert!(schema.contains(delete), "{schema}");
+    let schema = schema.replacen("import { and,", "import { inList, and,", 1).replacen(
+        delete,
+        "delete: (note) => or(eq(note.owner, user.id), inList(user.role, ['$managerRoles'])),",
+        1,
+    );
+    std::fs::write(&path, schema).unwrap();
+    let checked = migrate("check", app.path(), &[]);
+    checked.assert_code(1);
+    assert!(checked.stderr.contains("only for users.ts"), "{}", checked.stderr);
 }
 
 // ---- schema print ----

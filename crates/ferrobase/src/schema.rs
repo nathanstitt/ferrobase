@@ -74,6 +74,15 @@ pub(crate) async fn compiled_schemas_with_files(
             },
             (None, None) => continue,
         };
+        // Only the built-in text (with the extra fields of `users.ts`) has the marker filled with the manager roles; in a
+        // package schema it would stay, and its rule would never match a manager.
+        if crate::core_package::has_manager_roles_marker(&compiled) {
+            anyhow::bail!(
+                "{file} has the marker \"{}\", which is only for {}",
+                crate::core_package::MANAGER_ROLES_MARKER,
+                ferrobase_build::USERS_FILE
+            );
+        }
         let part = Schema::from_compiled_with_peers(&package.name, &compiled, &peers_of(package)?)
             .with_context(|| format!("{file} is not valid"))?;
         schema.merge(part).with_context(|| format!("{file} cannot be merged with the schemas before it"))?;

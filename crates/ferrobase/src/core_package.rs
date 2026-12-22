@@ -105,6 +105,13 @@ fn fill(json: &mut Value, roles: &[String]) -> usize {
     }
 }
 
+/// True when the compiled schema `text` holds the marker of the manager roles in a text or a key. Text that is not JSON
+/// holds none here; its parser gives the error.
+#[must_use]
+pub fn has_manager_roles_marker(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|json| marker_at(&json, &mut Vec::new()).is_some())
+}
+
 /// The path of the first text or key that holds the marker, or `None`.
 fn marker_at(json: &Value, path: &mut Vec<String>) -> Option<Vec<String>> {
     match json {
