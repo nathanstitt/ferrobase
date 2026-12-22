@@ -3,7 +3,7 @@ use std::path::Path;
 
 /// A web app with no real dependency: a stand-in `one` package gives the two names that the entry imports.
 fn tiny_web_app(index: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let write = |relative: &str, text: &str| {
         let file = dir.path().join(relative);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -24,7 +24,7 @@ fn tiny_web_app(index: &str) -> tempfile::TempDir {
 #[tokio::test]
 async fn a_missing_export_inside_a_dependency_is_a_warning() {
     let app = tiny_web_app("import { value } from 'thirdparty'\nexport default function Page() { return value }\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();
@@ -41,7 +41,7 @@ async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_n
     ];
     for (index, needle) in cases {
         let app = tiny_web_app(index);
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let error = format!(
             "{:#}",
             ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
@@ -75,7 +75,7 @@ async fn refused_web_build(app: &Path) -> (String, String) {
 
 /// As `refused_web_build`, with the `server` of each compiled manifest.
 async fn refused_web_build_with(app: &Path, server_entries: ferrobase_build::ServerEntries) -> (String, String) {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let watch = ferrobase_build::CompileWatch::default().with_server_entries(server_entries);
     let options = ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() };
     let result = ferrobase_build::build_web(app, out.path(), &options).await;
@@ -105,7 +105,7 @@ async fn a_web_module_that_imports_a_file_of_the_server_directory_is_refused() {
     let app = tiny_web_app("import { known } from '../lib/server'\nexport default function Page() { return known }\n");
     write_file(app.path(), "lib/server.ts", "export const known = 1\n");
     write_file(app.path(), "packages/notes/server/lib/secret.ts", SERVER_SECRET);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();
@@ -127,7 +127,7 @@ async fn a_web_module_that_imports_the_seed_of_a_package_is_refused() {
     // The twin: a file of the app that is named `seed` and belongs to no package is no server code.
     let app = tiny_web_app("import { known } from '../lib/seed'\nexport default function Page() { return known }\n");
     write_file(app.path(), "lib/seed.ts", "export const known = 1\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();
@@ -150,7 +150,7 @@ async fn a_web_module_that_imports_a_seed_at_a_custom_path_is_refused() {
     write_file(app.path(), "packages/notes/lib/start-seed.ts", "import { secret } from './secret'\nexport default secret\n");
     write_file(app.path(), "packages/notes/lib/secret.ts", SERVER_SECRET);
     write_file(app.path(), "packages/notes/lib/client.ts", "export const known = 1\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let watch = ferrobase_build::CompileWatch::default().with_server_entries(starts);
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() })
         .await
@@ -171,7 +171,7 @@ async fn a_web_module_that_imports_a_file_of_the_server_directory_through_a_syml
     assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../lib/linked/lib/secret".to_string()));
 
     // `server/` itself a link to a directory outside the app: its real files are server code.
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     write_file(outside.path(), "lib/secret.ts", SERVER_SECRET);
     let app =
         tiny_web_app("import { secret } from '../packages/notes/server/lib/secret'\nexport default function Page() { return secret }\n");
@@ -202,7 +202,7 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
     write_file(app.path(), "packages/notes/src/main.ts", main);
     write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
     write_file(app.path(), "packages/notes/src/client.ts", "export const known = 1\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let entries = notes_starts("src/main.ts");
     let watch = ferrobase_build::CompileWatch::default().with_server_entries(entries);
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() })

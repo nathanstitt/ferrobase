@@ -20,12 +20,13 @@ use crate::trace::{Outcome, record_end, route_span};
 /// The longest short name of a function, in characters. A short name matches `^[a-z][a-zA-Z0-9]{0,63}$`.
 pub const MAX_FUNCTION_NAME_CHARS: usize = 64;
 
-/// What a function may do (spec 8.1): a `Read` function can be called with a token that may only read.
+/// What a function may do (spec 8.1): a `Read` function can be called with a token that may only read. The answer of any
+/// function carries data, so a token with no `read` scope cannot call one (fix H ruling R3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionScope {
     /// The function is open to a token with the `read` scope.
     Read,
-    /// The function needs a token with the `write` scope. The default.
+    /// The function needs a token with the `read` and `write` scopes. The default.
     Write,
 }
 

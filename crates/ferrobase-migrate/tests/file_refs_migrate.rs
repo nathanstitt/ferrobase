@@ -45,7 +45,7 @@ struct Fx {
 impl Fx {
     /// A database of the data core whose tables the first migration of `schema` makes, through the runner.
     fn new(schema: Schema) -> Fx {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(&dir.path().join("data"), schema.clone(), options()).unwrap();
         let mut fx = Fx { db, dir, files: Vec::new() };
         fx.migrate(schema, &[]);

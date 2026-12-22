@@ -8,7 +8,7 @@ use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::Value;
 
-use crate::common::{self, PUBLIC_URL, Server, auth_json, example_copy, exit_output, ferrobase, private_dir, serve_command};
+use crate::common::{self, PUBLIC_URL, Server, auth_json, example_copy, exit_output, ferrobase, serve_command};
 
 /// The password of each seeded user (`example/packages/drive/seed.ts`).
 pub const SEED_PASSWORD: &str = "seed-password";
@@ -163,7 +163,7 @@ impl DavApp {
     fn seeded_copy(edit: impl FnOnce(&Path)) -> (tempfile::TempDir, tempfile::TempDir, String) {
         let app = example_copy();
         edit(app.path());
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let mut seed = ferrobase(&[
             "seed",
             "--data",

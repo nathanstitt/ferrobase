@@ -775,7 +775,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_public_file_is_served_with_its_bytes_from_disk_at_the_time_of_the_read() {
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         std::fs::create_dir_all(app.path().join("public/.well-known")).unwrap();
         std::fs::write(app.path().join("public/logo.png"), "one").unwrap();
         std::fs::write(app.path().join("public/.well-known/x"), "known").unwrap();
@@ -1000,7 +1000,7 @@ mod tests {
     fn routes_app() -> tempfile::TempDir {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap();
         let fixture = crates.join("ferrobase-build/tests/fixture-routes");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_map(Result::ok) {
             let relative = entry.path().strip_prefix(&fixture).unwrap();
             if relative.components().any(|c| c.as_os_str() == "node_modules") {

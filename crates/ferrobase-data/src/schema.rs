@@ -12,7 +12,7 @@ use crate::{
     database::normalize_value,
     expand::{ExpandError, ExpandPlan},
     expr::{Columns, Expr, ExprError, Sql},
-    names::{CollectionName, NameError, PackageName, short_name_ok},
+    names::{BUILTIN_PACKAGE, CollectionName, NameError, PackageName, short_name_ok},
     order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
@@ -998,14 +998,14 @@ struct References<'a> {
 }
 
 impl References<'_> {
-    /// The collection that `text` names, when `text` has a `/`: `core/<x>` is a core collection, `<package>/<x>` a
-    /// collection of the package itself or of a required peer.
+    /// The collection that `text` names, when `text` has a `/`: `ferrobase/<x>` is a built-in collection, `<package>/<x>`
+    /// a collection of the package itself or of a required peer (`core/<x>` too: `core` is a package name).
     ///
     /// # Errors
     /// The problem as text. A package that is not a required peer is kept in `refusal`.
     fn address(&self, text: &str) -> Result<CollectionName, String> {
-        if let Some(short) = text.strip_prefix("core/") {
-            return CollectionName::new(&PackageName::core(), short).map_err(|e| e.to_string());
+        if let Some(short) = text.strip_prefix(BUILTIN_PACKAGE).and_then(|rest| rest.strip_prefix('/')) {
+            return CollectionName::new(&PackageName::builtin(), short).map_err(|e| e.to_string());
         }
         let name = CollectionName::parse(text).map_err(|e| e.to_string())?;
         let Some(owner) = name.package() else { return Ok(name) };
@@ -1098,7 +1098,7 @@ fn compile_field(
             let target = if target.contains('/') {
                 references.address(&target)
             } else {
-                let owner = if local.contains(&target) { package.clone() } else { PackageName::core() };
+                let owner = if local.contains(&target) { package.clone() } else { PackageName::builtin() };
                 CollectionName::new(&owner, &target).map_err(|e| e.to_string())
             }
             .map_err(|e| format!("the relation target: {e}"))?;
@@ -1270,8 +1270,8 @@ impl Schema {
     /// Whether the target exists is checked by `validate`, on the merged schema.
     ///
     /// The collection of an `exists` is a short name, a collection of this package that must be in this
-    /// compiled schema (it is checked here), or `core/<name>`, a core collection that `validate` checks. In
-    /// the core schema a short name is a core collection.
+    /// compiled schema (it is checked here), or `ferrobase/<name>`, a built-in collection that `validate` checks. In
+    /// the built-in schema a short name is a built-in collection.
     ///
     /// # Errors
     ///
@@ -1316,7 +1316,7 @@ impl Schema {
         let mut collections = BTreeMap::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules, search }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
-                collection: if package.is_core() { short.clone() } else { format!("{package}/{short}") },
+                collection: if package.is_builtin() { short.clone() } else { format!("{package}/{short}") },
                 source,
             })?;
             let invalid =
@@ -1427,7 +1427,7 @@ impl Schema {
         if !optional && peers.is_some_and(|peers| peers.required.contains(owner)) {
             return None;
         }
-        let package = from.package().map_or_else(|| PackageName::core().to_string(), ToString::to_string);
+        let package = from.package().map_or_else(|| PackageName::builtin().to_string(), ToString::to_string);
         let (collection, target, owner) = (from.to_string(), target.to_string(), owner.to_string());
         Some(if optional {
             SchemaError::OptionalPeerReference { package, collection, target, owner }

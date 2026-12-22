@@ -579,7 +579,8 @@ fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Name
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
     let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
-    let Some(packages) = json.get("ferrobase").and_then(|ferrobase| ferrobase.get("packages")) else {
+    // A `ferrobase` that is not an object names no package here; the auth load of the start refuses it.
+    let Ok(Some(packages)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::Packages) else {
         return Ok(Named::default());
     };
     let refuse = |code: &'static str, package: &str, message: String| {
@@ -939,7 +940,7 @@ mod tests {
     /// A change of `auth.managerRoles` changes the core rules, so it gives a new schema version (spec 5.1 of 1c).
     #[tokio::test]
     async fn the_schema_version_has_the_manager_roles() {
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = ferrobase_testlog::private_tempdir();
         let managers = vec!["owner".to_string(), "admin".to_string()];
         // No data directory: no operator rows.
         let none = App::load(dir.path(), &[], RustPackages::default()).await.expect("app");
@@ -949,7 +950,7 @@ mod tests {
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));
         // The hashed core text is the one with the roles filled in.
-        assert_eq!(owners.compiled, [("core".to_string(), compiled_schema(&managers).expect("filled"))]);
+        assert_eq!(owners.compiled, [("ferrobase".to_string(), compiled_schema(&managers).expect("filled"))]);
         assert!(!owners.compiled[0].1.contains(MANAGER_ROLES_MARKER));
     }
 
@@ -957,7 +958,7 @@ mod tests {
     /// file that it imports starts the backend procedure again.
     #[tokio::test]
     async fn a_load_that_fails_names_the_files_that_the_schema_bundles_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap();
         let client = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client").canonicalize().unwrap();
         std::fs::create_dir_all(app.join("node_modules/@ferrobase")).unwrap();

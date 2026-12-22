@@ -42,7 +42,7 @@ fn run_ok(args: &[&str]) {
 fn harness() -> &'static Harness {
     static HARNESS: OnceLock<Harness> = OnceLock::new();
     HARNESS.get_or_init(|| {
-        let root = common::private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         let app = root.path().join("app");
         for entry in std::fs::read_dir(EXAMPLE).unwrap() {
             let entry = entry.unwrap();
@@ -175,7 +175,7 @@ impl Drop for TestServer {
 /// gone after the end of its stdin, and the exit status is 0.
 #[test]
 fn test_server_prints_its_ready_line_and_stops_at_the_end_of_stdin_and_removes_its_data() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let mut server = start_test_server(tmp.path());
     assert_eq!(server.ready["event"], "ready");
     assert!(server.url.starts_with("http://127.0.0.1:"), "{}", server.url);
@@ -192,7 +192,7 @@ fn test_server_prints_its_ready_line_and_stops_at_the_end_of_stdin_and_removes_i
 /// SIGTERM stops it too, with the same clean end.
 #[test]
 fn test_server_stops_at_sigterm_and_removes_its_data() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let mut server = start_test_server(tmp.path());
     let pid = i32::try_from(server.child.id()).unwrap();
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM).unwrap();
@@ -205,7 +205,7 @@ fn test_server_stops_at_sigterm_and_removes_its_data() {
 /// run, and a public route reads its KV row.
 #[test]
 fn the_clock_route_moves_a_delayed_job_to_its_run() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
     assert_eq!(server.post("/api/notes/later/j1")["queued"], true);
     assert_eq!(server.control("/_test/jobs-idle", &json!({})), json!({}), "no job is due: idle at once");
@@ -221,7 +221,7 @@ fn the_clock_route_moves_a_delayed_job_to_its_run() {
 /// Task 16); the difference of two reads is the advance, plus the real time between the reads (below one minute).
 #[test]
 fn date_in_server_code_follows_the_shifted_clock() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
     let first = server.get("/api/notes/now");
     let advance = 3_600_000;
@@ -246,7 +246,7 @@ const NO_CALL_LIMIT: (&str, &str) = ("FERROBASE_SERVER_CODE_CALL_LIMIT_MS", "360
 /// opens its gate, which the test does after it sent `settled`: no time is in the proof.
 #[test]
 fn settled_waits_for_the_after_hook_of_a_write() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let harness = harness();
     let server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[NO_CALL_LIMIT]);
     assert_eq!(server.post("/api/notes/write/w1")["written"], true);
@@ -274,7 +274,7 @@ fn test_server_reads_the_call_limit_of_its_environment() {
     for (env, expected) in
         [(&[("RUST_LOG", "info"), ("FERROBASE_SERVER_CODE_CALL_LIMIT_MS", "1234")][..], "1234"), (&[("RUST_LOG", "info")][..], "10000")]
     {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ferrobase_testlog::private_tempdir();
         let log = tmp.path().join("stderr.log");
         let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
         let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, &[], stderr);
@@ -294,7 +294,7 @@ fn mode_of(path: &Path) -> u32 {
 /// memory file too) 0600. The mode is set, not left to the umask of the machine.
 #[test]
 fn the_temporary_data_directory_and_its_files_are_private() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let mut server = start_test_server(tmp.path());
     // A write makes the WAL and its shared memory file.
     assert_eq!(server.post("/api/notes/write/p1")["written"], true);
@@ -317,8 +317,7 @@ fn the_temporary_data_directory_and_its_files_are_private() {
 /// opens the capture file. (The twin is in `tests/push_serve.rs`: `serve` with the same transport opens none.)
 #[test]
 fn the_push_env_names_are_ignored() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let harness = harness();
     let mut server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[("FERROBASE_PUSH_TRANSPORT", "send")]);
     let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
@@ -334,8 +333,7 @@ fn the_push_env_names_are_ignored() {
 /// twin: `backup now` is `unknown_op`.
 #[test]
 fn the_test_server_has_the_push_ops() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let harness = harness();
     let mut server = start_test_server_on(&harness.app, &harness.web, tmp.path());
     let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
@@ -366,7 +364,7 @@ fn the_test_server_has_the_push_ops() {
 #[test]
 fn the_test_server_gives_tokens_and_codes_a_key() {
     let harness = harness();
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(&harness.app).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
@@ -381,8 +379,8 @@ fn the_test_server_gives_tokens_and_codes_a_key() {
     }
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     key_routes::add_key_routes(app.path());
-    let tmp = tempfile::tempdir().unwrap();
-    let web = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let web = ferrobase_testlog::private_tempdir();
     run_ok(&["build", "--app", app.path().to_str().unwrap(), "--out", web.path().to_str().unwrap()]);
     let mut server = start_test_server_on(app.path(), web.path(), tmp.path());
     key_routes::assert_keys_work(&format!("{}/api/notes", server.url));
@@ -393,7 +391,7 @@ fn the_test_server_gives_tokens_and_codes_a_key() {
 #[test]
 fn the_control_routes_are_not_on_serve() {
     let harness = harness();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
     for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock"] {
         let answer = ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string("{\"advanceMs\":1}");
@@ -542,7 +540,7 @@ fn post_user(server: &TestServer, body: &str) -> (u16, Value) {
 /// role that was asked; a second call makes another user; the superuser flag reaches the user; a role that is not a role name is a 422.
 #[test]
 fn the_user_route_makes_a_user_whose_token_reaches_a_private_route() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
     let whoami = format!("{}/api/notes/whoami", server.url);
     assert_eq!(get_with(&whoami, None).0, 401, "the route is private");
@@ -577,7 +575,7 @@ fn the_user_route_makes_a_user_whose_token_reaches_a_private_route() {
 /// fetch it (final review of 1e-2, finding 2).
 #[test]
 fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
     let (_, member) = post_user(&server, "{\"role\":\"member\"}");
     let token = member["token"].as_str().unwrap().to_string();
@@ -602,7 +600,7 @@ fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
 #[test]
 fn the_user_route_is_not_on_serve() {
     let harness = harness();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
     let answer = ureq::post(&format!("{}/_test/user", server.url))
         .set("Content-Type", "application/json")
@@ -621,7 +619,7 @@ fn the_user_route_is_not_on_serve() {
 #[test]
 fn the_session_route_is_not_on_serve() {
     let harness = harness();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
     let answer = ureq::post(&format!("{}/_test/session", server.url))
         .set("Content-Type", "application/json")
@@ -641,7 +639,7 @@ fn the_session_route_is_not_on_serve() {
 fn seeded_web() -> &'static Path {
     static WEB: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
     &WEB.get_or_init(|| {
-        let root = common::private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         let app = fixture_app();
         let web = root.path().join("web");
         run_ok(&["build", "--app", app.path().to_str().unwrap(), "--out", web.to_str().unwrap()]);
@@ -693,7 +691,7 @@ fn read_log(log: &Path) -> String {
 /// seeded user, whose id is the id that the seed source derives from the email, and its token reads the seeded rows.
 #[test]
 fn a_test_server_serves_the_seed() {
-    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
     let (id, titles) = titles_as(&server, "ann@example.test");
     assert_eq!(id, seed_user_id("ann@example.test"));
@@ -704,7 +702,7 @@ fn a_test_server_serves_the_seed() {
 /// T2: a second test server on the same app reuses the snapshot of the first (and the first made it); the rows are the same.
 #[test]
 fn a_second_test_server_reuses_the_snapshot() {
-    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (first_log, second_log) = (logs.path().join("one.log"), logs.path().join("two.log"));
     let mut first = start_seeded(app.path(), tmp.path(), &[], &first_log);
     let (_, titles) = titles_as(&first, "ann@example.test");
@@ -724,7 +722,7 @@ fn a_second_test_server_reuses_the_snapshot() {
 /// snapshot for each environment.
 #[test]
 fn an_environment_of_its_own() {
-    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let mut test = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
     let (_, titles) = titles_as(&test, "ann@example.test");
     test.end_stdin();
@@ -747,7 +745,7 @@ fn an_environment_of_its_own() {
 /// email of the same user (in another case) is the way in.
 #[test]
 fn the_session_route_takes_an_email_only() {
-    let (app, tmp, logs) = (fixture_app(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
     let (status, refused) = session_of(&server, &seed_user_id("ann@example.test"));
     assert_eq!((status, &refused["error"]["code"]), (422, &json!("invalid_email")), "{refused}");
@@ -760,7 +758,7 @@ fn the_session_route_takes_an_email_only() {
 /// T4: an app with no seed writes no cache, and `/_test/session` of an email that no user has answers 404 `not_found`.
 #[test]
 fn no_seed_no_cache() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
     let (status, answer) = session_of(&server, "nobody@example.test");
     assert_eq!(status, 404, "{answer}");

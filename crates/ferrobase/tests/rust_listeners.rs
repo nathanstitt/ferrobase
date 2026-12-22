@@ -11,7 +11,6 @@ use crate::tls;
 use std::{
     io::{BufRead as _, BufReader, Read as _},
     net::{TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt as _,
     path::Path,
     process::Stdio,
     thread::JoinHandle,
@@ -35,12 +34,6 @@ fn fbtest_app() -> tempfile::TempDir {
     package["ferrobase"]["packages"] = json!(["fbtest"]);
     std::fs::write(file, package.to_string()).unwrap();
     app
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 /// `ferrobase-test serve` of `app` with one `--set listeners.bind=<bind>` for each of `binds`.
@@ -140,7 +133,7 @@ fn held_port() -> (TcpListener, u16) {
 /// The text of a start on the HTTP port `port` that must fail before the database opens: the start applied no migration.
 fn failed_start_on(port: &str, binds: &[&str]) -> String {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_command_on(app.path(), data.path(), port, binds, &[TOKEN_ENV]));
     assert!(!output.status.success(), "{binds:?} must stop the start");
     assert_eq!(table_count(data.path()), 0, "{binds:?}: the database must not be migrated");
@@ -155,7 +148,7 @@ fn failed_start(binds: &[&str]) -> String {
 /// The text of a start with an active package (its secret is set) that must fail after the package started.
 fn failed_start_on_active(port: &str, binds: &[&str]) -> String {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_command_on(app.path(), data.path(), port, binds, &[TOKEN_ENV]));
     assert!(!output.status.success(), "{binds:?} must stop the start");
     String::from_utf8_lossy(&output.stderr).into_owned()
@@ -190,7 +183,7 @@ fn a_listener_bound_before_the_runtime_accepts() {
 #[test]
 fn an_active_package_gets_its_listener() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[BIND_FREE], &[TOKEN_ENV, GREETING_ENV]);
     let port = logged.listener_port("fbtest.greet");
     assert!(port > 0, "{}", logged.ready);
@@ -209,7 +202,7 @@ fn an_active_package_gets_its_listener() {
 #[test]
 fn an_inactive_package_binds_nothing() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[BIND_FREE], &[]);
     assert!(logged.ready.get("listeners").is_none(), "{}", logged.ready);
     let log = logged.stop();
@@ -272,7 +265,7 @@ fn a_bind_that_the_os_refuses_is_listener_bind() {
 #[test]
 fn no_bind_no_listeners() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[], &[TOKEN_ENV]);
     assert!(logged.ready.get("listeners").is_none(), "{}", logged.ready);
     drop(logged.stop());
@@ -306,7 +299,7 @@ fn test_server_binds_the_listener_of_an_active_package() {
 /// The data directory of a files deployment of `a.test` on `127.0.0.1` with a free port: the fixture certificate and key
 /// are made by the test CA of `common/tls.rs`, and `ferrobase.toml` (mode 0600) has the `tls.*` keys.
 fn files_data() -> tempfile::TempDir {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let leaf = tls::test_ca().leaf(&["a.test"], 1);
     let (cert, key) = tls::files(data.path(), &leaf);
     tls::write_private(&data.path().join("ferrobase.toml"), tls::files_toml(&cert, &key, "127.0.0.1".parse().unwrap()).as_bytes());
@@ -347,7 +340,7 @@ fn a_public_address_with_tls_binds() {
 #[test]
 fn the_plain_form_of_a_tls_listener_binds_in_plain_mode() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &["fbtest.secure=127.0.0.1:0/plain"], &[TOKEN_ENV]);
     let port = logged.listener_port("fbtest.secure");
     TcpStream::connect(("127.0.0.1", port)).expect("the plain socket takes a connection");
@@ -362,7 +355,7 @@ fn the_plain_form_of_a_tls_listener_binds_in_plain_mode() {
 #[test]
 fn the_listener_stops_with_the_server() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut logged = start(app.path(), data.path(), &[BIND_FREE], &[TOKEN_ENV, GREETING_ENV]);
     let port = logged.listener_port("fbtest.greet");
     assert_eq!(greeting_of(port), "hi\r\n");

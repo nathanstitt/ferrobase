@@ -428,13 +428,13 @@ async fn the_session_differs_between_two_databases() {
 }
 
 fn open_database(dir: &std::path::Path) -> Database {
-    let schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+    let schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
     Database::open(dir, schema, Options { on_commit: Box::new(|_| {}), ..Options::default() }).unwrap()
 }
 
 #[test]
 fn the_database_id_is_stable_across_two_opens_of_one_directory_and_differs_between_directories() {
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let first = open_database(one.path()).database_id().unwrap();
     assert_eq!(open_database(one.path()).database_id().unwrap(), first);
     assert_ne!(open_database(two.path()).database_id().unwrap(), first);

@@ -30,7 +30,7 @@ fn write(app: &Path, relative: &str, text: &str) {
 
 /// An app in a temporary directory with the files `files` (path relative to the app, text).
 fn app(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     for (relative, text) in files {
         write(dir.path(), relative, text);
     }
@@ -116,7 +116,7 @@ async fn an_app_with_no_server_directory_gives_an_empty_module() {
 /// Risk 7 of the spec: the bundle and its map, with `node_modules` in them, have the same bytes wherever the app is.
 #[tokio::test]
 async fn the_module_has_the_same_bytes_in_two_directories() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let first = root.path().join("a");
     let second = root.path().join("another/place/b");
     copy_tree(&fixture("fixture-server-pure"), &first);
@@ -141,7 +141,7 @@ async fn the_module_has_the_same_bytes_in_two_directories() {
     // A package that the app links from outside it (the client, as the example links it), from two depths.
     let source = "import { eq } from '@ferrobase/client/filter'\nexport const open = eq('done', false)\n";
     let near = app_with_client(&[("packages/notes/server/index.ts", source)]);
-    let far_root = tempfile::tempdir().unwrap();
+    let far_root = ferrobase_testlog::private_tempdir();
     let far = far_root.path().join("one/two/three/app");
     copy_tree(near.path().join("packages/notes/server").as_path(), &far.join("packages/notes/server"));
     std::fs::create_dir_all(far.join("node_modules/@ferrobase")).unwrap();
@@ -485,7 +485,7 @@ async fn an_import_that_would_stay_external_fails_with_its_chain() {
 /// read rule, no schema check and no edge of the graph (a file anywhere on the machine, a schema module).
 #[tokio::test]
 async fn a_data_url_import_fails_with_its_chain() {
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     write(outside.path(), "creds.js", "export const secret = 'MARKER_OUTSIDE'\n");
     let secret = outside.path().join("creds.js");
     let imports = [
@@ -585,8 +585,8 @@ async fn a_tsconfig_above_the_app_does_not_change_the_bytes() {
         ("packages/notes/lib/label.ts", "export const label = 'MARKER_LABEL'\n"),
         ("tsconfig.json", r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["./packages/notes/lib/*"]}}}"#),
     ];
-    let plain = tempfile::tempdir().unwrap();
-    let with_parent = tempfile::tempdir().unwrap();
+    let plain = ferrobase_testlog::private_tempdir();
+    let with_parent = ferrobase_testlog::private_tempdir();
     for root in [plain.path(), with_parent.path()] {
         for (relative, text) in files {
             write(&root.join("app"), relative, text);
@@ -666,7 +666,7 @@ async fn a_builtin_counts_only_in_bundled_code() {
 /// ends that branch.
 #[tokio::test]
 async fn the_addon_file_check_follows_only_links_inside_the_package() {
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     write(outside.path(), "darwin-arm64/addon.node", "not a real addon\n");
     let dir = app(&[
         ("packages/notes/server/index.ts", "import value from 'linked-prebuilds'\nexport const v = value\n"),

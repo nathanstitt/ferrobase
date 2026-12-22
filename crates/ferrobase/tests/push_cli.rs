@@ -5,16 +5,11 @@
 //! the test stops in order (drop = SIGTERM). Each data directory is a private (0700) tempdir. No random input.
 use crate::common;
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Output;
 
 use common::{EXAMPLE, PUBLIC_URL, Server, exit_output, ferrobase, serve_command, start_command, token_for};
 use serde_json::{Value, json};
-
-fn private_dir() -> tempfile::TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
 
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
@@ -59,7 +54,7 @@ fn register(server: &Server, token: &str, device_token: &str) -> String {
 /// L1: list, send, capture, remove; no output shows the device token.
 #[test]
 fn devices_test_captured_remove() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = serve(data.path());
     let token = token_for(data.path(), "push-l1");
     let device_token = "tok-secret-l1-android";
@@ -108,7 +103,7 @@ fn devices_test_captured_remove() {
 /// L2: with no server each command exits 1 with `server_not_running` and makes no file.
 #[test]
 fn no_server() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let commands: [&[&str]; 4] = [
         &["devices", "--user", "a@example.test"],
         &["remove", "01ARZ3NDEKTSV4RRFFQ69G5FAV"],
@@ -131,7 +126,7 @@ fn no_server() {
 /// L3: the one hook serves the backup ops too.
 #[test]
 fn backup_ops_still_work() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let _server = serve(data.path());
     let mut command = ferrobase(&["backup", "now"]);
     command.args(["--data", text(data.path()), "--public-url", PUBLIC_URL, "--json"]);
@@ -143,7 +138,7 @@ fn backup_ops_still_work() {
 /// L4: a user that does not exist is `not_found`.
 #[test]
 fn a_user_that_does_not_exist() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let _server = serve(data.path());
     for args in [&["devices", "--user", "nobody@x.example"][..], &["test", "--user", "nobody@x.example"][..]] {
         let output = push(data.path(), args, true);

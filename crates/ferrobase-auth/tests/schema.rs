@@ -15,7 +15,7 @@ use ferrobase_migrate::{Difference, ObjectKind, ShapeCheckError, check_shape, cr
 use ferrobase_sync::test_support::CORE_SCHEMA;
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).expect("the core schema");
     schema.validate().expect("valid");
     schema
 }
@@ -133,7 +133,7 @@ fn indexes(db: &Database, table: &'static str) -> BTreeSet<(bool, String)> {
 
 #[test]
 fn install_makes_each_table() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     assert_eq!(PRIVATE_TABLES.len(), 22);
     let tables: BTreeSet<String> = objects(&db).into_iter().filter(|(kind, _, _)| kind == "table").map(|(_, name, _)| name).collect();
@@ -182,7 +182,7 @@ fn install_makes_each_table() {
 
 #[test]
 fn install_repairs_its_objects() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open_bare(dir.path());
     // Before the first install: a listed trigger with another text, and a trigger that is not in the list.
     raw(&db, "CREATE TRIGGER users_auth_change_role AFTER UPDATE ON users BEGIN SELECT 1; END".into()).expect("a changed trigger");
@@ -221,7 +221,7 @@ fn install_repairs_its_objects() {
 /// trigger on an app table stays (the positive control).
 #[test]
 fn install_drops_unlisted_triggers_on_private_tables() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     drop(open(dir.path()));
     let (db, _) = open_bare(dir.path());
     raw(&db, "CREATE TABLE leak (e TEXT)".into()).expect("an app table");
@@ -244,7 +244,7 @@ fn install_drops_unlisted_triggers_on_private_tables() {
 
 #[test]
 fn auth_changes_on_each_path() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     let seen = || std::mem::take(&mut *changes.lock().expect("lock")).into_iter().map(|c| (c.user, c.kind)).collect::<Vec<_>>();
     let change = |name: &str, kind: &str| (id(name), kind.to_string());
@@ -295,7 +295,7 @@ fn auth_changes_on_each_path() {
 
 #[test]
 fn rows_left_in_auth_changes_are_given_at_the_next_open() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     drop(open(dir.path()));
     {
         // A stop between a commit and its drain: a new process that has not installed yet holds no guard.
@@ -318,7 +318,7 @@ fn last_superuser(result: Result<u64, WriteError>) {
 
 #[test]
 fn last_superuser_trigger() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     system(&db, vec![user("root", true, false), user("bob", true, true), user("alice", false, false)]).expect("users");
     // One enabled superuser (bob is disabled, so he does not count).
@@ -349,7 +349,7 @@ fn last_superuser_trigger() {
 
 #[test]
 fn guard_survives_a_table_rebuild() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     system(&db, vec![user("root", true, false)]).expect("root");
     // A migration runs before the guard: the next process, before `install`.
@@ -384,7 +384,7 @@ fn guard_survives_a_table_rebuild() {
 
 #[test]
 fn the_shape_check_skips_the_listed_objects() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let check = |db: &Database, skip: &'static [&'static str]| {
         db.with_writer(move |conn| check_shape(conn, &schema(), skip, &std::collections::BTreeSet::new())).expect("writer")
     };
@@ -475,7 +475,7 @@ fn columns(db: &Database, table: &'static str) -> Columns {
 
 #[test]
 fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let with_user: Vec<&'static str> =
         PRIVATE_TABLES.iter().copied().filter(|table| columns(&db, table).iter().any(|(name, _, _)| name == "user")).collect();
@@ -550,7 +550,7 @@ const SESSION_ROWS_KEPT: &[&str] = &["_auth_events", "_impersonation_commits"];
 /// "the rows stay as ended"); auth ends them with its clock, so that the ended-session set has them.
 #[test]
 fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let with_session: Vec<&'static str> =
         PRIVATE_TABLES.iter().copied().filter(|table| columns(&db, table).iter().any(|(name, _, _)| name == "session")).collect();
@@ -604,7 +604,7 @@ fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
 
 #[test]
 fn recursive_triggers_is_on() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let writer: i64 =
         db.with_writer(|conn| conn.query_row("PRAGMA recursive_triggers", [], |r| r.get(0))).expect("writer").expect("pragma");
@@ -615,7 +615,7 @@ fn recursive_triggers_is_on() {
 
 #[test]
 fn org_settings() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     assert!(!OrgSettings::require_mfa(&db).expect("read"));
     db.system_write(Vec::new(), |tx| {

@@ -3,7 +3,6 @@
 //! Test rules: no sleep, no poll, no bound on elapsed time; a body is a channel that the test fills; each test has its own
 //! 0700 tempdir; the clock is a `TestClock`.
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,15 +73,9 @@ struct Fx {
     _dir: tempfile::TempDir,
 }
 
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A service over a store that fails its `put` with `kind`; `max_upload_bytes` is 1024.
 fn open(kind: Option<io::ErrorKind>) -> Fx {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { clock: Arc::new(TestClock::at(NOW)), durability: Durability::Off, ..Options::default() };
     let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());

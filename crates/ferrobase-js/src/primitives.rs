@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::package_config::PackageSecretError;
-use crate::route_call::{CallerGone, RouteIdentity, RouteScope};
+use crate::route_call::{CallerGone, RouteIdentity, RouteScope, RouteScopes, ScopeNeed};
 use crate::tokens::{self, SignRequest};
 use crate::{Lease, Pool, SessionFor};
 
@@ -684,8 +684,9 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
 /// - `global` is refused in a route; `route` and `admin` are refused outside one.
 /// - `route` acts for the caller: the text must name the caller's id, and Rust uses the user of the identity (never the
 ///   role of the text). A route with no caller has no `route` view. A caller whose token cannot write has no write and
-///   no `begin`.
-/// - A transaction that `route` began is bound to the caller: its `tx` requests must name the caller too.
+///   no `begin`; a caller whose token cannot read has no other request (fix H ruling R9: each of them answers data).
+/// - A transaction that `route` began is bound to the caller: its `tx` requests must name the caller too, and each
+///   request that is not a write, a commit or a rollback needs `read` (the scopes of `fresh`, else of the caller).
 /// - `ctx` and `tx` keep their 3a meaning for the requests that carry no authority (`enqueue`, `check`, `kv`); a `ctx`
 ///   request that reads or writes records has no use in a route and is refused.
 ///
@@ -720,8 +721,9 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
                 return Err(unavailable(&name, "ctx.db acts for the caller of the route, and for no other user"));
             }
             let writes = matches!(parsed.request, Request::Begin | Request::Data(TxRequest::Write { .. }));
-            if writes && identity.scopes.is_some_and(|scopes| !scopes.write) {
-                return Err(error("insufficient_scope", format!("{name}: the token of this request may not write")));
+            let needed = if writes { ScopeNeed::Write } else { ScopeNeed::Read };
+            if let Some(scope) = RouteScopes::lacking(identity.scopes, needed) {
+                return Err(error("insufficient_scope", format!("{name}: the token of this request has no scope {scope}")));
             }
             if matches!(parsed.request, Request::Begin) {
                 parsed.bound = Some(identity.user.clone());
@@ -735,6 +737,11 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
         View::Transaction => {
             let CallScope::InTransaction { bound: Some(caller), .. } = scope else { return Ok(()) };
             let caller = fresh.map_or(caller, |fresh| &fresh.user);
+            let ends = matches!(parsed.request, Request::Commit | Request::Rollback | Request::Data(TxRequest::Write { .. }));
+            let scopes = fresh.or(route.caller.as_ref()).and_then(|identity| identity.scopes);
+            if !ends && let Some(scope) = RouteScopes::lacking(scopes, ScopeNeed::Read) {
+                return Err(error("insufficient_scope", format!("{name}: the token of this request has no scope {scope}")));
+            }
             if matches!(parsed.request, Request::Data(TxRequest::Sql { .. })) {
                 return Err(unavailable(&name, "a transaction of ctx.db has no sql: it acts for the caller"));
             }

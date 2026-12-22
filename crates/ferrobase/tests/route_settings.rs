@@ -97,7 +97,7 @@ fn settings_event(stderr: BufReader<std::process::ChildStderr>) -> (Value, Vec<S
 /// The fields of the event of a start with the flags `more`.
 fn started_with(more: &[&str]) -> Value {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (_server, fields) = serve(app.path(), data.path(), more);
     fields
 }
@@ -193,7 +193,7 @@ fn a_value_above_its_largest_value_is_refused_with_its_flag() {
         ("--fetch-connections", ferrobase::MAX_FETCH_CONNECTIONS as u64),
     ];
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (app, data) = (app.path().to_str().unwrap(), data.path().to_str().unwrap());
     for (flag, most) in largest {
         for line in lines_with(app, data, flag, &(most + 1).to_string()) {
@@ -208,7 +208,7 @@ fn a_value_above_its_largest_value_is_refused_with_its_flag() {
 #[test]
 fn a_bad_cidr_refuses_the_start_of_each_command() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (app, data) = (app.path().to_str().unwrap(), data.path().to_str().unwrap());
     for line in lines_with(app, data, "--fetch-allow-cidr", "10.0.0.0/33") {
         let words: Vec<&str> = line.iter().map(String::as_str).collect();
@@ -221,7 +221,7 @@ fn a_bad_cidr_refuses_the_start_of_each_command() {
 #[test]
 fn a_range_of_all_addresses_refuses_the_start_of_each_command() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (app, data) = (app.path().to_str().unwrap(), data.path().to_str().unwrap());
     for all in ["0.0.0.0/0", "::/0"] {
         for line in lines_with(app, data, "--fetch-allow-cidr", all) {
@@ -243,14 +243,14 @@ fn range_warnings(before: &[String]) -> Vec<Value> {
 #[test]
 fn the_start_warns_for_a_range_that_reaches_a_sensitive_address() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (_server, _, before) = serve_with_log(app.path(), data.path(), &["--fetch-allow-cidr", "127.0.0.0/8"]);
     let warnings = range_warnings(&before);
     assert_eq!(warnings.len(), 1, "{before:?}");
     assert_eq!(warnings[0]["level"], "WARN", "{}", warnings[0]);
     assert_eq!(warnings[0]["fields"]["range"], "127.0.0.0/8");
     assert_eq!(warnings[0]["fields"]["reaches"], "loopback");
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (_quiet, _, before) = serve_with_log(app.path(), data.path(), &["--fetch-allow-cidr", "10.0.0.0/8"]);
     assert!(range_warnings(&before).is_empty(), "{before:?}");
 }
@@ -269,13 +269,13 @@ fn post_bytes(url: &str, count: usize) -> (u16, Value) {
 fn route_body_limit_mb_sets_the_limit_of_a_body_on_serve() {
     let app = app_with_routes();
     let count = 1536 * 1024;
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (default, _) = serve(app.path(), data.path(), &[]);
     let (status, body) = post_bytes(&default.url, count);
     assert_eq!(status, 413, "{body}");
     assert_eq!(body["error"]["code"], "too_large", "{body}");
     drop(default);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (raised, _) = serve(app.path(), data.path(), &["--route-body-limit-mb", "2"]);
     assert_eq!(post_bytes(&raised.url, count), (200, json!({ "n": count })));
 }
@@ -325,12 +325,12 @@ fn fetched(url: &str, site: &Site) -> Value {
 fn fetch_allow_cidr_opens_a_range_to_fetch() {
     let app = app_with_routes();
     let site = site();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (closed, _) = serve(app.path(), data.path(), &[]);
     assert_eq!(fetched(&closed.url, &site), json!({ "cause": "egress_refused" }));
     assert!(site.connections.try_recv().is_err(), "the refused fetch made a connection");
     drop(closed);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (open, _) = serve(app.path(), data.path(), &["--fetch-allow-cidr", "127.0.0.0/8"]);
     assert_eq!(fetched(&open.url, &site), json!({ "status": 200, "text": "ok" }));
 }

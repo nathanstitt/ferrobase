@@ -17,7 +17,6 @@ use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::Instrument;
-use tracing::instrument::WithSubscriber;
 
 use crate::trace::{Outcome, record_end};
 use crate::{CallError, Class, Place, Pool, PoolKey, PoolSettings, Registrations, TopCall, TopTarget};
@@ -116,11 +115,9 @@ struct Inner {
     state: watch::Sender<u64>,
     /// Goes up at the end of each run: the runner checks the next due time again (a retry changes it).
     run_ends: watch::Sender<u64>,
-    /// The subscriber of the log of the runner: the one of the caller of `start`.
-    dispatch: tracing::Dispatch,
-    /// The span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the runner and each run
-    /// run in it, so that their lines go to the log of the app.
-    span: tracing::Span,
+    /// The subscriber and the span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the
+    /// runner and each run run in them, so that their lines go to the log of the app.
+    trace: crate::TraceContext,
     /// The hold of the runner after a claim, before it takes the generation of the run (feature `test-support`).
     #[cfg(feature = "test-support")]
     claims: ClaimHold,
@@ -183,8 +180,7 @@ impl Jobs {
             read_only_waits: AtomicU64::new(0),
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
-            dispatch: tracing::dispatcher::get_default(Clone::clone),
-            span: tracing::Span::current(),
+            trace: crate::TraceContext::capture(),
             #[cfg(feature = "test-support")]
             claims: ClaimHold::default(),
             #[cfg(feature = "test-support")]
@@ -192,11 +188,10 @@ impl Jobs {
             #[cfg(feature = "test-support")]
             places: ClaimHold::default(),
         });
-        let runner = ferrobase_log::spawn_on(
-            &handle,
-            run_loop(inner.clone()).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()),
-        )
-        .abort_handle();
+        // The path form: `tracing::Instrument` is in scope and implemented for every type, so `inner.trace.instrument(..)`
+        // would be its by-value method on the context, not the method of `TraceContext`.
+        let runner =
+            ferrobase_log::spawn_on(&handle, crate::TraceContext::instrument(&inner.trace, run_loop(inner.clone()))).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
     }
 
@@ -458,11 +453,10 @@ async fn run_loop(inner: Arc<Inner>) {
                     (place, key) = (next, next_key);
                 }
                 claim.on_pool(key);
+                // The path form, as in `start_with_source`: `tracing::Instrument` is in scope.
                 ferrobase_log::spawn_in(
                     &mut runs,
-                    run_job(inner.clone(), job, place, permit, claim)
-                        .instrument(inner.span.clone())
-                        .with_subscriber(inner.dispatch.clone()),
+                    crate::TraceContext::instrument(&inner.trace, run_job(inner.clone(), job, place, permit, claim)),
                 );
                 continue;
             }

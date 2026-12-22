@@ -577,7 +577,7 @@ fn f20_trigram_finds_a_substring_of_three_characters() {
 
 #[test]
 fn f21_a_read_only_connection_reads_the_index_and_a_colon_is_valid_in_the_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("fts.db");
     let writer = ferrobase_data::connection::open(&path).expect("open");
     let mode: String = writer.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).expect("wal");

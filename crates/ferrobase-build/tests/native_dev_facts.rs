@@ -229,7 +229,7 @@ async fn n2_the_lowered_chunk_compiles_with_hermes() {
     for platform in PLATFORMS {
         let (dev, task) = start(&app, platform).await;
         let lowered = lower(&output(platform, &task).chunk).unwrap();
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let js = work.path().join("bundle.js");
         std::fs::write(&js, &lowered).unwrap();
         let out = work.path().join("bundle.hbc");
@@ -323,7 +323,7 @@ globalThis.fetch = function (url) {
 /// A copy of `tests/fixture-native-dev-plain` with `node_modules` linked to the native fixture's (for the real `react`).
 fn plain_app() -> (tempfile::TempDir, PathBuf) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-native-dev-plain");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(&source).unwrap() {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
@@ -359,7 +359,7 @@ async fn n2_the_plain_fixture_runs_in_the_hermes_vm() {
 /// Runs `script` in the Hermes VM and gives its status, stdout and stderr (a script that may throw).
 fn run_in_vm_raw(script: &str) -> (bool, String, String) {
     let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("bundle.js");
     std::fs::write(&file, script).unwrap();
     let run = std::process::Command::new(&vm).arg(&file).output().unwrap();
@@ -430,7 +430,7 @@ fn n2_a_lowered_patch_adds_no_strict_mode_in_the_hermes_vm() {
 /// packages `packages` (`(path below node_modules, text)`).
 fn plain_app_with_packages(packages: &[(&str, &str)], index: &str) -> (tempfile::TempDir, PathBuf) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-native-dev-plain");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(&source).unwrap() {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
@@ -519,7 +519,7 @@ fn refresh_options(platform: Platform, fast_refresh: bool) -> NativeDevOptions {
 /// A copy of `tests/fixture-native-dev-order`, with its stand-in packages, by its canonical path.
 fn order_app() -> (tempfile::TempDir, PathBuf) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-native-dev-order");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     for entry in walkdir::WalkDir::new(&source) {
         let entry = entry.unwrap();
         let target = dir.path().join(entry.path().strip_prefix(&source).unwrap());

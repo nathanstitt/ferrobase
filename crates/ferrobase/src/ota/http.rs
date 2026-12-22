@@ -962,7 +962,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_native_build_is_stale_only_when_the_store_holds_it_as_an_older_release() {
         let (old, new, unknown) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(data.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         write_lines(data.path(), 1, &[("production", "ios", &old, &[&old])]);
         let service = OtaService::load(data.path(), PlainJs::Refuse);
@@ -984,7 +984,7 @@ mod tests {
     /// that closes its connection) does not stop the load; the next request is answered from the new index.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_that_is_dropped_does_not_stop_its_load() {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         write_index(data.path(), 1);
         let service = OtaService::load(data.path(), PlainJs::Refuse);
         assert_eq!(service.loaded_generation(), Some(1));
@@ -1009,7 +1009,7 @@ mod tests {
     /// two reads cannot give a load the file of one change and the index of another.
     #[test]
     fn a_load_reads_the_generation_file_with_the_index() {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         write_index(data.path(), 1);
         let service = OtaService::load(data.path(), PlainJs::Refuse);
         let (held_sender, held) = std::sync::mpsc::channel();

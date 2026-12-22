@@ -57,7 +57,7 @@ fn schema() -> Schema {
     let other = format!(
         r#"{{"formatVersion": 6, "collections": {{ "things": {{ "fields": {{ "label": {{ "type": "text", "required": false }} }}, "indexes": [], {ALLOW} }} }} }}"#
     );
-    let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("core");
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).expect("core");
     let mut own = Schema::from_compiled(&name("demo"), &demo).expect("demo");
     let items = own.collections.iter_mut().find(|(collection, _)| collection.table() == "demo_items").expect("items").1;
     items.search = Some(SearchIndex { fields: vec!["title".into()], analyzer: Analyzer::Words, prefix_index: true });
@@ -73,7 +73,7 @@ struct Fx {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = schema();
     let db = Database::open(
         &dir.path().join("data"),

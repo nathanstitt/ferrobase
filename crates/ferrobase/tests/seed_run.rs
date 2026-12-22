@@ -26,7 +26,7 @@ fn seed_ran(text: &str) -> Vec<&str> {
 #[test]
 fn two_fresh_runs_give_equal_dumps() {
     let app = fixture_app();
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let report = report_of(&fresh(app.path(), one.path(), "test"));
     assert_eq!(report["seeded"], json!(["demo", "extra"]), "{report}");
     assert_eq!(report["state"], "done", "{report}");
@@ -68,7 +68,7 @@ fn two_fresh_runs_give_equal_dumps() {
 #[test]
 fn the_order_follows_the_peers() {
     let app = fixture_app();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let stderr = stderr_of(&fresh(app.path(), dir.path(), "test"));
     let ran = seed_ran(&stderr);
     assert_eq!(ran.len(), 2, "{stderr}");
@@ -78,7 +78,7 @@ fn the_order_follows_the_peers() {
     std::fs::rename(renamed.path().join("packages/extra"), renamed.path().join("packages/aextra")).unwrap();
     let manifest = renamed.path().join("packages/aextra/manifest.ts");
     std::fs::write(&manifest, std::fs::read_to_string(&manifest).unwrap().replace("name: 'extra'", "name: 'aextra'")).unwrap();
-    let other = tempfile::tempdir().unwrap();
+    let other = ferrobase_testlog::private_tempdir();
     let stderr = stderr_of(&fresh(renamed.path(), other.path(), "test"));
     let ran = seed_ran(&stderr);
     assert_eq!(ran.len(), 2, "{stderr}");
@@ -90,7 +90,7 @@ fn the_order_follows_the_peers() {
 fn a_seed_that_throws() {
     let app = fixture_app();
     std::fs::write(app.path().join(EXTRA_SEED), "export default async () => { throw new Error('broken seed') }\n").unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = fresh(app.path(), dir.path(), "test");
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
@@ -110,7 +110,7 @@ fn a_job_that_fails() {
         hooks.after('demo/notes', 'create', async ({ record }) => { await jobs.enqueue('log', { title: record.title }) })\n\
         jobs.define('log', async () => { throw new Error('job broken') }, { attempts: 1 })\n";
     std::fs::write(app.path().join(DEMO_SERVER), server).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = fresh(app.path(), dir.path(), "test");
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
@@ -123,7 +123,7 @@ fn a_job_that_fails() {
 #[test]
 fn today_dates() {
     let app = fixture_app();
-    let (fixed, today) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (fixed, today) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     report_of(&fresh(app.path(), fixed.path(), "test"));
     let mut command = seed_command(app.path(), today.path(), "test", &["--test-system-now-ms", "1799000123456"]);
     command.env("FERROBASE_SEED_CLOCK", "today");
@@ -145,7 +145,7 @@ fn timers_in_a_fresh_run() {
     let server = text.replace("    const stored", "    await new Promise((resolve) => setTimeout(resolve, 60000))\n    const stored");
     assert_ne!(text, server, "the job awaits a timer");
     std::fs::write(app.path().join(DEMO_SERVER), server).unwrap();
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let report = report_of(&fresh(app.path(), one.path(), "test"));
     assert_eq!(report["state"], "done", "{report}");
     report_of(&fresh(app.path(), two.path(), "test"));
@@ -160,7 +160,7 @@ const DEMO_SEED: &str = "packages/demo/seed.ts";
 /// verifies it in the other direction: a second run sets no password (R10), so `Hasher::verify` accepts the stored hash.
 #[test]
 fn the_spec_seed_password_passes_the_rules() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let args = ["create-user", "--email", "ann@example.test", "--role", "member", "--password-stdin"];
     let weak = common::auth_json(dir.path(), &args, "password\n");
     assert_eq!(weak["error"]["code"], "weak_password", "{weak}");
@@ -181,7 +181,7 @@ fn row(db: &Path, name: &str, id: &str) -> Option<serde_json::Map<String, serde_
 /// A fresh run of the fixture, and the data directory of it.
 fn seeded() -> (tempfile::TempDir, tempfile::TempDir) {
     let app = fixture_app();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path(), "test"));
     (app, dir)
 }
@@ -247,7 +247,7 @@ fn a_failed_rerun_deletes_nothing_and_converges() {
     let report = report_of(&in_place(app.path(), dir.path(), "test"));
     assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(3), Some("done")), "{report}");
 
-    let reference = tempfile::tempdir().unwrap();
+    let reference = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), reference.path(), "test"));
     let reference_db = db_of(reference.path());
     for (name, columns) in [("demo_notes", ["id", "title", "owner"]), ("users", ["id", "email", "name"])] {
@@ -344,7 +344,7 @@ fn an_asset_stays_inside_its_directory() {
             await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
         })\n";
     std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path(), "test"));
     let notes = table(&db_of(dir.path()), "demo_notes");
     let title = notes.iter().map(|note| note["title"].as_str().unwrap()).find(|title| title.contains("seed_asset_path")).unwrap();
@@ -531,7 +531,7 @@ fn a_failed_job_stops_the_run_before_the_next_seed() {
         hooks.after('demo/notes', 'create', async ({ record }) => { await jobs.enqueue('log', { title: record.title }) })\n\
         jobs.define('log', async () => { throw new Error('job broken') }, { attempts: 1 })\n";
     std::fs::write(app.path().join(DEMO_SERVER), server).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = fresh(app.path(), dir.path(), "test");
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
@@ -547,7 +547,7 @@ fn a_failed_job_stops_the_run_before_the_next_seed() {
 #[test]
 fn the_server_code_settings_reach_the_seed_pool() {
     let app = fixture_app();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--test-runtime-memory-mb", "1"]));
     let stderr = stderr_of(&output).to_lowercase();
     assert!(!output.status.success(), "{stderr}");
@@ -562,7 +562,7 @@ fn the_mark_of_a_user_comes_before_the_user() {
     let app = fixture_app();
     let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
     std::fs::write(app.path().join(DEMO_SEED), seed.replace("seed-password", "password")).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = fresh(app.path(), dir.path(), "test");
     assert!(!output.status.success());
     assert!(stderr_of(&output).contains("weak_password"), "{}", stderr_of(&output));
@@ -590,7 +590,7 @@ fn seeded_set(report: &serde_json::Value) -> std::collections::BTreeSet<String> 
 #[test]
 fn the_example_seeds() {
     let app = common::example_copy();
-    let test_dir = tempfile::tempdir().unwrap();
+    let test_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), test_dir.path(), "test"));
     let example: std::collections::BTreeSet<String> = ["calendar", "drive", "notes"].map(String::from).into();
     assert_eq!(seeded_set(&report), example, "{report}");
@@ -604,7 +604,7 @@ fn the_example_seeds() {
     assert_eq!(notes.len(), 3, "{notes:?}");
     assert!(notes.iter().all(|note| note["owner"] == json!(seed_user_id("ann@example.test"))), "{notes:?}");
 
-    let dev_dir = tempfile::tempdir().unwrap();
+    let dev_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), dev_dir.path(), "dev"));
     assert_eq!(seeded_set(&report), example, "{report}");
     assert_eq!(table(&db_of(dev_dir.path()), "notes_notes").len(), 13);
@@ -614,7 +614,7 @@ fn the_example_seeds() {
 #[test]
 fn a_fresh_run_refuses_a_directory_with_a_database() {
     let app = fixture_app();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path(), "test"));
     let before = dump(&db_of(dir.path()));
     let output = fresh(app.path(), dir.path(), "test");
@@ -635,7 +635,7 @@ fn an_asset_that_is_no_regular_file_is_refused() {
             await ctx.put('demo/notes', { id: ctx.id('r'), title: 'asset:' + code })\n\
         })\n";
     std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path(), "test"));
     let titles = column(&table(&db_of(dir.path()), "demo_notes"), "title");
     assert!(titles.contains(&"asset:seed_asset_path".to_string()), "{titles:?}");
@@ -658,7 +658,7 @@ fn converting_seed(seed: &str, word: &str) -> String {
 #[test]
 fn a_seed_converts_in_a_fresh_and_an_in_place_run() {
     let app = fixture_app();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
     let n1 = seed_row_id("demo", "test", "n1").unwrap();
     std::fs::write(app.path().join(DEMO_SEED), converting_seed(&seed, "fresh")).unwrap();

@@ -62,7 +62,7 @@ impl Scene {
         let schema_json = compiled_schema(app.path()).await;
         // Roles of the tests: `admin` is a role that a role change gives.
         let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json).set("auth.roles", "admin,member")).await;
-        let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
             write_runtimes: 2,
@@ -311,7 +311,9 @@ async fn a_disabled_user_is_403_user_disabled() {
     assert_eq!((status, code(&body)), (403, "user_disabled"), "{body}");
 }
 
-/// A5: a token with `read` calls a `GET` route and gets 403 on a `POST` route; a token with `write` only gets the reverse.
+/// A5: a token with `read` calls a `GET` route and gets 403 on a `POST` route. A token with `write` only gets 403 on both:
+/// a route answer carries data, so each route needs `read` (fix H ruling R4), and the refused `POST` writes nothing. The
+/// twin: a token with `read` and `write` calls the `POST` route.
 #[tokio::test]
 async fn an_api_token_with_read_calls_get_and_gets_403_insufficient_scope_on_post() {
     let scene = Scene::start().await;
@@ -324,8 +326,27 @@ async fn an_api_token_with_read_calls_get_and_gets_403_insufficient_scope_on_pos
     let write = scene.auth.api_token(&user, &["write"]).await;
     let (status, body) = scene.get("/me", &write).await;
     assert_eq!((status, code(&body)), (403, "insufficient_scope"), "{body}");
-    assert_eq!(scene.post("/write-post", &write).await.0, 200, "the twin: a token that may write");
+    let (status, body) = scene.post("/write-post", &write).await;
+    assert_eq!((status, code(&body)), (403, "insufficient_scope"), "{body}");
+    assert!(scene.notes().is_empty(), "the refused request wrote nothing");
+    let both = scene.auth.api_token(&user, &["read", "write"]).await;
+    assert_eq!(scene.post("/write-post", &both).await.0, 200, "the twin: a token that may read and write");
     assert_eq!(scene.notes().len(), 1);
+}
+
+/// Fix H: a `POST` route that only reads answers rows. A token with `write` only gets 403 `insufficient_scope` and no
+/// rows. The twin: a token with `read` and `write` gets the titles.
+#[tokio::test]
+async fn a_write_only_token_gets_no_data_from_a_post_route() {
+    let scene = Scene::start().await;
+    let (user, session) = scene.member().await;
+    assert_eq!(scene.post("/write-post", &session).await.0, 200, "the session writes the row");
+    let write = scene.auth.api_token(&user, &["write"]).await;
+    let (status, body) = scene.post("/titles-post", &write).await;
+    assert_eq!((status, code(&body)), (403, "insufficient_scope"), "{body}");
+    let both = scene.auth.api_token(&user, &["read", "write"]).await;
+    let (status, body) = scene.post("/titles-post", &both).await;
+    assert_eq!((status, body.clone()), (200, json!(["by post"])), "{body}");
 }
 
 /// A6: a write of a route call of an impersonation caller has the mark of 1c with the commit's number: also a write of

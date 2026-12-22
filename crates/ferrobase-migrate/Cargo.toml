@@ -21,6 +21,7 @@ proptest.workspace = true
 # The spy of the foreign-key tests is a SQL function.
 rusqlite = { workspace = true, features = ["functions"] }
 tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [[test]]
 name = "integration"

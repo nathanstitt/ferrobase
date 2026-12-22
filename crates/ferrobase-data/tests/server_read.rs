@@ -144,7 +144,7 @@ fn sorted(names: &[&str]) -> Vec<String> {
 
 #[test]
 fn find_with_full_authority_returns_hidden_rows_and_hidden_fields() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let rows = find(&db, &Authority::Full, None).unwrap();
@@ -167,7 +167,7 @@ fn find_with_full_authority_returns_hidden_rows_and_hidden_fields() {
 
 #[test]
 fn find_as_a_user_equals_query_for_that_user() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let filters = [
@@ -195,7 +195,7 @@ fn find_as_a_user_equals_query_for_that_user() {
 
 #[test]
 fn find_reads_exactly_limit_rows_in_the_order_then_id() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     write(&db, ["c", "d", "e", "f"].iter().map(|name| note(name, &alice(), &[])).collect());
     let order = [term("title", Direction::Asc)];
@@ -215,7 +215,7 @@ fn find_reads_exactly_limit_rows_in_the_order_then_id() {
 /// order and do not take places of the limit.
 #[test]
 fn the_limit_and_the_order_apply_after_the_rule() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let private = ("private", Value::Bool(true));
     write(
@@ -237,7 +237,7 @@ fn the_limit_and_the_order_apply_after_the_rule() {
 /// A field that the read rule of a field hides in a row that the user can read orders as null.
 #[test]
 fn an_order_on_a_field_hidden_in_a_row_sorts_it_as_null() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     write(&db, vec![note("a1", &alice(), &[("secret", text("z"))]), note("b1", &bob(), &[("secret", text("a"))])]);
     let order = [OrderTerm { field: "secret".into(), direction: Direction::Asc, nulls: Nulls::Last }];
@@ -251,7 +251,7 @@ fn an_order_on_a_field_hidden_in_a_row_sorts_it_as_null() {
 /// filter on a field that is hidden in a readable row sees null, not the value.
 #[test]
 fn a_filter_cannot_probe_a_hidden_row_or_a_hidden_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let probes = [
@@ -292,7 +292,7 @@ fn a_filter_cannot_probe_a_hidden_row_or_a_hidden_value() {
 /// The rows that the rule refuses do not count: alice reads her one row.
 #[test]
 fn find_with_no_limit_and_10_001_rows_is_too_many_rows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let private = ("private", Value::Bool(true));
     let mut ops: Vec<Op> = (0..=MAX_FIND_ROWS).map(|index| note(&format!("r{index}"), &bob(), std::slice::from_ref(&private))).collect();
@@ -309,7 +309,7 @@ fn find_with_no_limit_and_10_001_rows_is_too_many_rows() {
 
 #[test]
 fn a_limit_of_0_or_10_001_is_invalid_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     assert_eq!(MAX_FIND_ROWS, 10_000);
     for limit in [0, MAX_FIND_ROWS + 1] {
@@ -324,7 +324,7 @@ fn a_limit_of_0_or_10_001_is_invalid_order() {
 
 #[test]
 fn an_order_has_at_most_three_terms_of_known_fields() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let four: Vec<OrderTerm> = ["title", "rank", "label", "other"].iter().map(|field| term(field, Direction::Asc)).collect();
     let error = db.find_records(&Authority::Full, &notes(), None, &four, None).unwrap_err();
@@ -337,7 +337,7 @@ fn an_order_has_at_most_three_terms_of_known_fields() {
 
 #[test]
 fn a_filter_with_a_user_value_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let filter = expr(json!({ "owner": { "_eq": { "_user": "id" } } }));
@@ -351,7 +351,7 @@ fn a_filter_with_a_user_value_is_refused() {
 
 #[test]
 fn an_unknown_collection_an_unknown_field_and_a_json_field_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let other = CollectionName::parse("demo/other").unwrap();
     for authority in [Authority::Full, as_alice()] {
@@ -371,7 +371,7 @@ fn an_unknown_collection_an_unknown_field_and_a_json_field_are_refused() {
 /// Null is refused as a literal, as in a rule: in a comparison and in the list of `in`.
 #[test]
 fn a_null_literal_is_refused_with_the_hint() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let field = || Box::new(Expr::Field("label".into()));
     let null = || Box::new(Expr::Value(Scalar::Null));
@@ -399,7 +399,7 @@ fn a_null_literal_is_refused_with_the_hint() {
 /// (`Expr::eval`) is true, also for a literal of another kind than its field.
 #[test]
 fn the_null_rules_and_the_kinds_are_those_of_the_rules() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     write(&db, vec![note("z", &alice(), &[]), note("y", &alice(), &[("label", text("y")), ("other", text("y")), ("rank", Value::Int(5))])]);
     let no_match_on_z = [
@@ -438,7 +438,7 @@ fn the_null_rules_and_the_kinds_are_those_of_the_rules() {
 
 #[test]
 fn get_as_a_user_who_cannot_read_the_row_is_none() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let b2: RowId = test_id("b2").as_str().into();
@@ -458,7 +458,7 @@ fn get_as_a_user_who_cannot_read_the_row_is_none() {
 
 #[test]
 fn stored_rows_gives_none_for_a_missing_id_and_keeps_the_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let id = |name: &str| (notes(), RowId::from(test_id(name).as_str()));
@@ -476,7 +476,7 @@ fn stored_rows_gives_none_for_a_missing_id_and_keeps_the_order() {
 /// as for a row that does not exist; a row that the user can read is there.
 #[test]
 fn stored_rows_gives_none_for_a_row_that_the_user_cannot_read() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let id = |name: &str| (notes(), RowId::from(test_id(name).as_str()));

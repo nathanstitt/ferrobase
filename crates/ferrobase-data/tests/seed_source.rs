@@ -74,6 +74,18 @@ fn the_stream_is_the_chacha20_keystream() {
     assert_eq!(bytes_of(&source, "notes"), expected);
 }
 
+/// The writer stream is the built-in name `ferrobase`, which no package can have; `core` is a package name now.
+#[test]
+fn the_writer_stream_is_the_builtin_name() {
+    let random = |id: &str| id[id.len() - 16..].to_string();
+    let a = SeedSource::new(SEED_EPOCH_MS, "e");
+    let b = SeedSource::new(SEED_EPOCH_MS, "e");
+    let c = SeedSource::new(SEED_EPOCH_MS, "e");
+    let writer = random(&a.writer_id());
+    assert_eq!(writer, random(&b.new_id("ferrobase")));
+    assert_ne!(writer, random(&c.new_id("core")));
+}
+
 /// D0: two environments give two streams of the same name; the twin is D1.
 #[test]
 fn two_envs_give_two_streams() {
@@ -191,7 +203,7 @@ fn open(dir: &Path, seed: Option<Arc<SeedSource>>) -> Arc<Database> {
 
 /// The id of a job and the id of a file of a database that holds `seed`.
 async fn writer_ids(seed: Option<Arc<SeedSource>>) -> (String, String) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), seed);
     let origin = Origin { request_id: "r".into(), caller: None, depth: 0, chain: Vec::new(), mark: None };
     let job = NewJob { package: "app".into(), name: "j".into(), payload: "{}".into(), key: None, delay_ms: 0 };
@@ -223,7 +235,7 @@ async fn the_writer_ids_of_a_seeded_database() {
 /// D6: a seed with another clock does not open.
 #[test]
 fn a_seeded_database_needs_the_clock_of_its_seed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
     let seed = Some(Arc::new(SeedSource::new(SEED_EPOCH_MS, "test")));
     let options = Options { seed, clock: Arc::new(SystemClock), durability: Durability::Off, ..Options::default() };

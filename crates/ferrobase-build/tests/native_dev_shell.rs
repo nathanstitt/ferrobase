@@ -1378,7 +1378,7 @@ fn copy_app_with_links(from: &std::path::Path, to: &std::path::Path) {
 #[tokio::test]
 async fn uniwinds_native_runtime_takes_a_second_registration() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     std::fs::create_dir(&app).unwrap();
     copy_app_with_links(&fixture, &app);

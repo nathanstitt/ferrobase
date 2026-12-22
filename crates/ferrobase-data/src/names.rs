@@ -108,13 +108,15 @@ pub enum NameError {
     },
 }
 
-const CORE: &str = "core";
+/// The name of the built-in package, whose collections are the built-in tables (`users`, `user_groups`, …). It is
+/// reserved, so no package can have it.
+pub const BUILTIN_PACKAGE: &str = "ferrobase";
 
 /// The longest package name, in bytes (spec 6.1).
 pub const MAX_PACKAGE_NAME_BYTES: usize = 32;
 
-/// The names that no package can have (spec 6.1, ruling 4 of plan 4a-1), sorted: the names of the core, the first
-/// segment of each core path below `/api/`, the first word of each core table whose name starts with `_`, and `sqlite`
+/// The names that no package can have (spec 6.1, ruling 4 of plan 4a-1), sorted: the built-in name [`BUILTIN_PACKAGE`], the
+/// first segment of each core path below `/api/`, the first word of each core table whose name starts with `_`, and `sqlite`
 /// (the first word of the tables that SQLite keeps, `sqlite_master` and `sqlite_sequence`). A test of
 /// the binary (`tests/reserved_names.rs`) fails when a core table or a core path has a word that is not here.
 pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
@@ -125,7 +127,6 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "assets",
     "auth",
     "changes",
-    "core",
     "credentials",
     "cron",
     "departures",
@@ -211,7 +212,8 @@ pub(crate) fn short_name_ok(text: &str) -> bool {
 }
 
 /// The name of a package: `^[a-z][a-z0-9]{0,31}$` (no underscore, so a table name maps back to one
-/// package) and not reserved, or the package `core` of the core collections (only [`PackageName::core`] makes it).
+/// package) and not reserved, or the built-in package [`BUILTIN_PACKAGE`] of the built-in collections (only
+/// [`PackageName::builtin`] makes it).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageName(String);
 
@@ -220,7 +222,8 @@ impl PackageName {
     ///
     /// # Errors
     ///
-    /// `NameError::Package` for a name of another form, `NameError::ReservedPackage` for a reserved name (`core` too).
+    /// `NameError::Package` for a name of another form, `NameError::ReservedPackage` for a reserved name (the built-in
+    /// [`BUILTIN_PACKAGE`] too: only [`PackageName::builtin`] makes it).
     pub fn parse(text: &str) -> Result<PackageName, NameError> {
         if !package_text_ok(text) {
             return Err(NameError::Package(text.to_string()));
@@ -231,16 +234,17 @@ impl PackageName {
         Ok(PackageName(text.to_string()))
     }
 
-    /// The package of the core collections. Its collections have no package part in their address and table.
+    /// The built-in package [`BUILTIN_PACKAGE`], of the built-in collections. Its collections have no package part in
+    /// their address and table.
     #[must_use]
-    pub fn core() -> PackageName {
-        PackageName(CORE.to_string())
+    pub fn builtin() -> PackageName {
+        PackageName(BUILTIN_PACKAGE.to_string())
     }
 
-    /// True for the core package.
+    /// True for the built-in package.
     #[must_use]
-    pub fn is_core(&self) -> bool {
-        self.0 == CORE
+    pub fn is_builtin(&self) -> bool {
+        self.0 == BUILTIN_PACKAGE
     }
 
     /// The text.
@@ -256,10 +260,10 @@ impl fmt::Display for PackageName {
     }
 }
 
-/// The name of a collection: its package (none for core) and its short name.
+/// The name of a collection: its package (none for the built-in package) and its short name.
 ///
 /// Its text form is the address that a client uses: `<package>/<collection>`, or `<collection>` for a
-/// core collection. `Display`, serde and `FromStr` all use that form.
+/// built-in collection. `Display`, serde and `FromStr` all use that form.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CollectionName {
     package: Option<PackageName>,
@@ -267,7 +271,7 @@ pub struct CollectionName {
 }
 
 impl CollectionName {
-    /// The collection `short` of `package`; for the core package, a core collection.
+    /// The collection `short` of `package`; for the built-in package, a built-in collection.
     ///
     /// # Errors
     ///
@@ -276,11 +280,11 @@ impl CollectionName {
         if !short_name_ok(short) {
             return Err(NameError::Collection(short.to_string()));
         }
-        let package = (!package.is_core()).then(|| package.clone());
+        let package = (!package.is_builtin()).then(|| package.clone());
         Ok(CollectionName { package, short: short.to_string() })
     }
 
-    /// Parses an address: `<package>/<collection>`, or `<collection>` for a core collection.
+    /// Parses an address: `<package>/<collection>`, or `<collection>` for a built-in collection.
     ///
     /// # Errors
     ///
@@ -288,12 +292,12 @@ impl CollectionName {
     pub fn parse(address: &str) -> Result<CollectionName, NameError> {
         let parsed = match address.split_once('/') {
             Some((package, short)) => PackageName::parse(package).and_then(|package| CollectionName::new(&package, short)),
-            None => CollectionName::new(&PackageName::core(), address),
+            None => CollectionName::new(&PackageName::builtin(), address),
         };
         parsed.map_err(|source| NameError::Address { address: address.to_string(), source: Box::new(source) })
     }
 
-    /// The package; `None` for a core collection.
+    /// The package; `None` for a built-in collection.
     #[must_use]
     pub fn package(&self) -> Option<&PackageName> {
         self.package.as_ref()
@@ -305,7 +309,7 @@ impl CollectionName {
         &self.short
     }
 
-    /// The name of the collection's table: `<package>_<short>`, or `<short>` for a core collection.
+    /// The name of the collection's table: `<package>_<short>`, or `<short>` for a built-in collection.
     /// It is the only source of a table name in SQL text.
     #[must_use]
     pub fn table(&self) -> String {
@@ -469,7 +473,9 @@ pub fn test_id(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{NameError, PackageName, RESERVED_PACKAGE_NAMES, UlidMaker, first_table_word, is_ulid, job_ulid, new_ulid, test_id};
+    use super::{
+        CollectionName, NameError, PackageName, RESERVED_PACKAGE_NAMES, UlidMaker, first_table_word, is_ulid, job_ulid, new_ulid, test_id,
+    };
 
     /// N1: the form `^[a-z][a-z0-9]{0,31}$`; a name of 32 bytes is the longest.
     #[test]
@@ -486,16 +492,35 @@ mod tests {
     #[test]
     fn reserved_names_are_refused() {
         assert!(!RESERVED_PACKAGE_NAMES.is_empty());
-        assert!(RESERVED_PACKAGE_NAMES.contains(&"core") && RESERVED_PACKAGE_NAMES.contains(&"app"));
+        assert!(RESERVED_PACKAGE_NAMES.contains(&"ferrobase") && RESERVED_PACKAGE_NAMES.contains(&"app"));
+        assert!(!RESERVED_PACKAGE_NAMES.contains(&"core"));
         // `new`: the migration temporary tables are `_new_<table>`.
         assert_eq!(PackageName::parse("new"), Err(NameError::ReservedPackage("new".to_string())));
         assert!(PackageName::parse("news").is_ok());
         for name in RESERVED_PACKAGE_NAMES {
             assert_eq!(PackageName::parse(name), Err(NameError::ReservedPackage((*name).to_string())), "{name}");
         }
-        for twin in ["appx", "filesx", "core2"] {
+        for twin in ["appx", "filesx", "ferrobasex"] {
             assert!(PackageName::parse(twin).is_ok(), "{twin}");
         }
+    }
+
+    /// N2b: `core` is a package name like any other; the built-in package is `ferrobase`, which no package can have.
+    #[test]
+    fn core_is_a_package_name() {
+        let core = PackageName::parse("core").expect("core parses");
+        assert_eq!(core.as_str(), "core");
+        assert!(!core.is_builtin());
+        assert_eq!(PackageName::builtin().as_str(), "ferrobase");
+        assert!(PackageName::builtin().is_builtin());
+        assert_eq!(PackageName::parse("ferrobase"), Err(NameError::ReservedPackage("ferrobase".to_string())));
+        let things = CollectionName::new(&core, "things").expect("things");
+        assert_eq!(things.package(), Some(&core));
+        assert_eq!(things.table(), "core_things");
+        assert_eq!(things.to_string(), "core/things");
+        let users = CollectionName::new(&PackageName::builtin(), "users").expect("users");
+        assert_eq!(users.package(), None);
+        assert_eq!(users.table(), "users");
     }
 
     /// N3: the list is sorted and has no duplicate, so `binary_search` is right.

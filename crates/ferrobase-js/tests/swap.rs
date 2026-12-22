@@ -341,7 +341,7 @@ impl Server {
         };
         let bundle = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "b1");
         let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings.clone(), timer.clone()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let clock = TestClock::at(START_MS);
         let job_settings = JobSettings { concurrency: 1, ..JobSettings::for_pool(&settings) };
         let options = Options {

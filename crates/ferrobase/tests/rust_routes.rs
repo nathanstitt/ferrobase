@@ -32,12 +32,6 @@ fn fbtest_app() -> tempfile::TempDir {
     app
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn config_file(data: &Path, text: &str) {
     let file = data.join("ferrobase.toml");
     std::fs::write(&file, text).unwrap();
@@ -151,7 +145,7 @@ fn listed(data: &Path, env: &[(&str, &str)]) -> Value {
 #[test]
 fn inactive_without_its_secret() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[]);
     assert_inactive(get_json(&logged.server, "/api/fbtest/state"), "/api/fbtest/state");
     assert_inactive(get_json(&logged.server, "/.well-known/fbtest"), "/.well-known/fbtest");
@@ -167,7 +161,7 @@ fn inactive_without_its_secret() {
 #[test]
 fn a_stored_secret_needs_a_restart() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[]);
     assert_inactive(get_json(&logged.server, "/api/fbtest/state"), "/api/fbtest/state");
     let answer = set_token(app.path(), data.path(), "t1");
@@ -188,7 +182,7 @@ fn a_stored_secret_needs_a_restart() {
 #[test]
 fn active_with_env() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     config_file(data.path(), "[pkg.fbtest]\ngreeting = \"hi\"\n");
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(get_json(&logged.server, "/api/fbtest/state"), (200, json!({"greeting": "hi", "tokens": 0})));
@@ -224,7 +218,7 @@ registries.provide('fbtest.labels', 'crm-label')
 ",
     )
     .unwrap();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(get_json(&logged.server, "/api/fbtest/echo?text=x"), (200, json!([{"package": "crm", "answer": {"text": "crm:x"}}])));
     assert_eq!(get_json(&logged.server, "/api/fbtest/labels"), (200, json!([{"package": "crm", "value": "crm-label"}])));
@@ -236,7 +230,7 @@ registries.provide('fbtest.labels', 'crm-label')
 #[test]
 fn top_level_paths() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(get(&logged.server, "/.well-known/fbtest"), (200, "fbtest".to_string()));
     assert_eq!(get(&logged.server, "/.well-known/fbtest/deep"), (200, "fbtest".to_string()));
@@ -250,7 +244,7 @@ fn top_level_paths() {
 #[test]
 fn other_first_segments_stay() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     let (status, body) = get_json(&logged.server, "/api/notfbtest/x");
     assert_eq!((status, &body["error"]["code"]), (404, &json!("not_found")), "{body}");
@@ -268,7 +262,7 @@ fn other_first_segments_stay() {
 #[test]
 fn offline_state() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start(app.path(), data.path(), &[]).stop());
     let row = listed(data.path(), &[]);
     assert_eq!((&row["state"], &row["stateSource"]), (&json!("inactive"), &json!("offline")), "{row}");
@@ -284,7 +278,7 @@ fn offline_state() {
 #[test]
 fn offline_state_reads_the_env_file_and_the_config_file() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start(app.path(), data.path(), &[]).stop());
 
     let env_file = data.path().join(".env");

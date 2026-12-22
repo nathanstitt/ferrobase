@@ -1948,19 +1948,11 @@ mod tests {
         ids
     }
 
-    /// A private (0700) directory for the lock tests.
-    fn private_dir() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
-    }
-
     /// A child that holds a copy of the descriptor does not keep the exclusive lock of the store after the drop. A
     /// child that another thread spawns holds such a copy until its exec; here the copy stays until the kill.
     #[test]
     fn a_child_with_a_copy_does_not_keep_the_store_lock() {
-        let work = private_dir();
+        let work = ferrobase_testlog::private_tempdir();
         let store = Store::open(&work.path().join("data"));
         let lock = store.lock().unwrap();
         let child = ferrobase_testlog::ChildWithCopy::start(&lock);
@@ -1973,7 +1965,7 @@ mod tests {
     /// The same for the shared lock of the store.
     #[test]
     fn a_child_with_a_copy_does_not_keep_the_shared_store_lock() {
-        let work = private_dir();
+        let work = ferrobase_testlog::private_tempdir();
         let store = Store::open(&work.path().join("data"));
         // A change makes the lock file; a reader makes none.
         drop(store.lock().unwrap());
@@ -1990,7 +1982,7 @@ mod tests {
         let production = Channel::production();
         let steps = [Step::Copied, Step::UpdateRenamed, Step::IndexTempWritten, Step::IndexRenamed];
         for step in steps {
-            let work = tempfile::tempdir().unwrap();
+            let work = ferrobase_testlog::private_tempdir();
             let store = Store::open(&work.path().join("data"));
             let (first_dir, first) = bundle(work.path(), "first");
             store.import(&first_dir, PlainJs::Refuse).unwrap();
@@ -2048,7 +2040,7 @@ mod tests {
     /// Review of Task 20a, finding 5: a new entry of the store directory is on the disk before it is used.
     #[test]
     fn the_first_import_syncs_the_store_directory_after_it_makes_updates() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let store = Store::open(&work.path().join("data"));
         let (dir, _) = bundle(work.path(), "first");
         take_synced();
@@ -2070,7 +2062,7 @@ mod tests {
 
     #[test]
     fn a_failed_import_syncs_the_store_directory_after_it_deletes_its_copy() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let store = Store::open(&work.path().join("data"));
         store.import(&bundle(work.path(), "first").0, PlainJs::Refuse).unwrap();
         let (dir, _) = bundle(work.path(), "second");
@@ -2085,7 +2077,7 @@ mod tests {
 
     #[test]
     fn a_sweep_syncs_the_directories_that_it_changed() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let store = Store::open(&work.path().join("data"));
         store.import(&bundle(work.path(), "first").0, PlainJs::Refuse).unwrap();
         let (dir, second) = bundle(work.path(), "second");
@@ -2104,7 +2096,7 @@ mod tests {
     /// Review of Task 12, finding 5: `<data>/ota` is on the disk before the store is used.
     #[test]
     fn the_first_change_syncs_the_data_directory_after_it_makes_the_store() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let data = work.path().join("data");
         let store = Store::open(&data);
         let (dir, _) = bundle(work.path(), "first");
@@ -2123,7 +2115,7 @@ mod tests {
     /// release reports it, with a warning, and sweeps.
     #[test]
     fn a_failed_sync_after_the_rename_reports_the_new_index_and_sweeps() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let store = Store::open(&work.path().join("data"));
         let (first_dir, first) = bundle(work.path(), "first");
         store.import(&first_dir, PlainJs::Refuse).unwrap();
@@ -2145,7 +2137,7 @@ mod tests {
     #[test]
     fn a_repair_that_stops_leaves_the_update_directory_in_place() {
         for step in [Step::RepairCopied, Step::RepairFileReplaced] {
-            let work = tempfile::tempdir().unwrap();
+            let work = ferrobase_testlog::private_tempdir();
             let store = Store::open(&work.path().join("data"));
             let (dir, id) = bundle(work.path(), "first");
             store.import(&dir, PlainJs::Refuse).unwrap();
@@ -2186,7 +2178,7 @@ mod tests {
     /// lock: only then does the reader go on.
     #[test]
     fn a_read_of_the_index_never_sees_an_update_that_a_sweep_deletes() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let data = work.path().join("data");
         let store = Store::open(&data);
         for n in 0..MAX_RELEASES {

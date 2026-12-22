@@ -2,7 +2,7 @@
 //! /api/push/devices/{id}`.
 //!
 //! A request goes in this order: the throttle of the caller source, the plain HTTP rule, the bearer and its caller with
-//! the scope of the method, the impersonation rule (a session of an actor reads only), the auth service, and then, for a
+//! the scopes of the route, the impersonation rule (a session of an actor reads only), the auth service, and then, for a
 //! registration, the content type, the declared length and the body (read within 30 s on the clock). A device is only
 //! ever read, written or removed for the user of the bearer: another user's id is `404`, as an unknown id is. No answer
 //! holds a token.
@@ -24,7 +24,7 @@ use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
 use ferrobase_auth::push_devices::NewPushDevice;
 use ferrobase_auth::service::Auth;
 use ferrobase_data::{Clock, is_ulid};
-use ferrobase_js::RouteIdentity;
+use ferrobase_js::{RouteIdentity, ScopeNeed};
 use serde::Serialize;
 use serde_json::json;
 
@@ -84,12 +84,14 @@ struct Admitted {
     auth: Arc<Auth>,
 }
 
-/// The checks of each route, in the order of the module comment. `writes` is true for `POST` and `DELETE`.
+/// The checks of each route, in the order of the module comment. `needed` is the scopes that an API token needs (fix H
+/// ruling R6): register answers the stored row (`read` and `write`), list answers rows (`read`), remove answers no data
+/// (`write`). A route whose need has `write` changes devices, so an impersonation session cannot call it.
 async fn admit(
     routes: &PushRoutes,
     parts: &axum::http::request::Parts,
     peer: IpAddr,
-    writes: bool,
+    needed: ScopeNeed,
     sign_in: &str,
 ) -> Result<Admitted, Box<Response>> {
     let headers = &parts.headers;
@@ -100,9 +102,9 @@ async fn admit(
         return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
     }
     let Some(token) = bearer(headers)? else { return Err(Box::new(refuse(401, "invalid_token", sign_in))) };
-    let identity = caller_with(routes.caller.as_ref(), &token, &parts.method).await?;
+    let identity = caller_with(routes.caller.as_ref(), &token, needed).await?;
     // The phone of the actor of an impersonation session must never take the pushes of the target (ruling 6).
-    if writes && identity.mark.is_some() {
+    if needed.writes() && identity.mark.is_some() {
         return Err(Box::new(refuse(403, "not_allowed", "an impersonation session cannot change push devices")));
     }
     let Some(auth) = (routes.auth)() else { return Err(Box::new(busy())) };
@@ -149,7 +151,7 @@ async fn register(State(routes): State<Arc<PushRoutes>>, ConnectInfo(peer): Conn
 }
 
 async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
-    let admitted = match admit(routes, parts, peer, true, "sign in to register a push device").await {
+    let admitted = match admit(routes, parts, peer, ScopeNeed::ReadWrite, "sign in to register a push device").await {
         Ok(admitted) => admitted,
         Err(refusal) => return *refusal,
     };
@@ -193,7 +195,7 @@ async fn list(State(routes): State<Arc<PushRoutes>>, ConnectInfo(peer): ConnectI
 }
 
 async fn list_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, peer: IpAddr) -> Response {
-    let admitted = match admit(routes, parts, peer, false, "sign in to list push devices").await {
+    let admitted = match admit(routes, parts, peer, ScopeNeed::Read, "sign in to list push devices").await {
         Ok(admitted) => admitted,
         Err(refusal) => return *refusal,
     };
@@ -223,7 +225,7 @@ fn no_such_device() -> Response {
 }
 
 async fn remove_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, peer: IpAddr, id: &str) -> Response {
-    let admitted = match admit(routes, parts, peer, true, "sign in to remove a push device").await {
+    let admitted = match admit(routes, parts, peer, ScopeNeed::Write, "sign in to remove a push device").await {
         Ok(admitted) => admitted,
         Err(refusal) => return *refusal,
     };

@@ -1133,7 +1133,7 @@ const FBTEST_PACKAGE_JSON: &str =
 async fn dev_serves_a_rust_package() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let env_file = dir.path().join("token.env");
     std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
@@ -1171,7 +1171,7 @@ async fn fbtest_row(data: &std::path::Path) -> Value {
 async fn package_list_on_dev_gives_the_live_states() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let env_file = dir.path().join("token.env");
     std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
@@ -1223,7 +1223,7 @@ async fn dev_with_greet_bind(added: &[(&str, &str)], dir: &std::path::Path) -> H
 /// it. The twin: with no token the package is inactive and nothing is bound.
 #[tokio::test]
 async fn dev_binds_the_listener_of_an_active_package() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let added = [("package.json", FBTEST_PACKAGE_JSON)];
     let active = dev_with_greet_bind(&added, dir.path()).await;
     let port = greet_port(&active).expect("the active package has its listener");
@@ -1245,7 +1245,7 @@ async fn dev_binds_the_listener_of_an_active_package() {
 #[tokio::test]
 async fn dev_keeps_its_listener_across_a_backend_restart() {
     let capture = ferrobase_testlog::Capturing::start();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let v1 = hello_server("v1");
     let added = [("package.json", FBTEST_PACKAGE_JSON), ("packages/notes/server/index.ts", v1.as_str())];
     let mut h = dev_with_greet_bind(&added, dir.path()).await;
@@ -1309,6 +1309,32 @@ async fn dev_refuses_a_bad_bind_at_the_start() {
     let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
     assert!(format!("{error:#}").contains("listener_unknown"), "{error:#}");
     assert!(!data.join("db/data.sqlite").exists(), "no database opened");
+}
+
+/// The bytes of the database file and of its WAL (an empty WAL and none are the same state).
+fn database_bytes(data: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let wal = std::fs::read(data.join("db/data.sqlite-wal")).ok().filter(|bytes| !bytes.is_empty());
+    (std::fs::read(data.join("db/data.sqlite")).unwrap(), wal)
+}
+
+/// A data directory that an older Ferrobase made (its built-in package was named `core`) stops the start of `dev` with
+/// `ledger_old_builtin_name` before the database opens: no byte of the database changes.
+#[tokio::test]
+async fn dev_refuses_an_old_data_directory_and_changes_nothing() {
+    let (dir, app, data) = dev::copy_app(&fixture(), &[]);
+    let dir = Harness::start_on(&app, &data, vec![dir], |_| {}).await.stop().await;
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = database_bytes(&data);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = Harness::options(&app, &data, listener.local_addr().unwrap().port());
+    let (_sender, source) = ferrobase::dev::change::ChannelSource::new();
+    let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
+    drop(listener);
+    assert!(format!("{error:#}").contains("ledger_old_builtin_name"), "{error:#}");
+    assert!(database_bytes(&data) == before, "the refused start changed the database");
+    drop(dir);
 }
 
 /// The packages `demo` and `extra` of the seed fixture, added to the copy of the dev fixture.
@@ -1540,7 +1566,7 @@ fn give_react(dir: &Path) {
 
 /// The package `shelf` of a copy of the fixture moved to a sibling directory, and `packages/shelf` a link to it.
 fn link_shelf(app: &Path) -> tempfile::TempDir {
-    let sibling = dev::private_tempdir();
+    let sibling = ferrobase_testlog::private_tempdir();
     std::fs::rename(app.join("packages/shelf"), sibling.path().join("shelf")).unwrap();
     give_react(&sibling.path().join("shelf"));
     std::os::unix::fs::symlink(sibling.path().join("shelf"), app.join("packages/shelf")).unwrap();
@@ -1593,7 +1619,7 @@ async fn a_package_linked_during_the_session_is_picked_up() {
 
     let capture = ferrobase_testlog::Capturing::start();
     let mut h = start_with_client().await;
-    let sibling = dev::private_tempdir();
+    let sibling = ferrobase_testlog::private_tempdir();
     write_extra(sibling.path());
     let real = sibling.path().canonicalize().unwrap();
     assert_eq!(h.watch.take(), [], "the start of this app has no root to add");
@@ -1651,7 +1677,7 @@ async fn a_root_that_cannot_be_watched_is_a_backend_error_and_the_next_batch_tri
     use ferrobase::dev::change::{ChangeKind, FileChange};
 
     let mut h = start_with_client().await;
-    let sibling = dev::private_tempdir();
+    let sibling = ferrobase_testlog::private_tempdir();
     write_extra(sibling.path());
     let real = sibling.path().canonicalize().unwrap();
     h.watch.fail_add(&real, true);
@@ -1709,7 +1735,7 @@ async fn start_with_companion() -> (Harness, PathBuf, PathBuf) {
         let entry = entry.unwrap();
         std::os::unix::fs::symlink(entry.path(), scope.join(entry.file_name())).unwrap();
     }
-    let sibling = dev::private_tempdir();
+    let sibling = ferrobase_testlog::private_tempdir();
     copy_companion(sibling.path());
     let real = sibling.path().canonicalize().unwrap();
     let link = app.join("node_modules/@ferrobase/fbclient-client");

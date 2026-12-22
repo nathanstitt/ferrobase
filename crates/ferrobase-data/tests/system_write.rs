@@ -16,7 +16,7 @@ fn count(db: &ferrobase_data::Database, sql: &'static str) -> i64 {
 
 #[test]
 fn system_write_skips_rules() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     // The positive control of the rules: `users` has no create, update or delete rule, so a user's write is refused.
     let refused = db.write(&alice(), vec![insert_user("alice", &[])]).expect_err("no create rule");
@@ -35,7 +35,7 @@ fn system_write_skips_rules() {
 
 #[test]
 fn system_write_checks_types() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     let error = db.system_write(vec![insert_user("alice", &[("superuser", text("yes"))])], |_| Ok(())).expect_err("a text in a bool");
     assert!(matches!(error, WriteError::InvalidRow { .. }), "{error:?}");
@@ -51,7 +51,7 @@ fn system_write_checks_types() {
 
 #[test]
 fn system_write_is_captured() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, seen) = open(dir.path(), true);
     let (seq, ()) = db.system_write(vec![insert_user("alice", &[("name", text("Alice"))])], |_| Ok(())).unwrap();
     let commits = seen.commits();
@@ -76,7 +76,7 @@ fn system_write_is_captured() {
 
 #[test]
 fn system_write_also_is_atomic() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     // `also` sees the rows of the ops, and its value comes back with the number.
     let (_, seen_users) = db
@@ -109,7 +109,7 @@ fn system_write_also_is_atomic() {
 
 #[test]
 fn system_write_ignores_private_tables() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, seen) = open(dir.path(), true);
     let (before, ()) = db.system_write(vec![insert_user("alice", &[])], |_| Ok(())).unwrap();
     let commits = seen.commits().len();
@@ -142,7 +142,7 @@ fn system_write_ignores_private_tables() {
 #[test]
 fn a_call_from_the_writer_thread_is_an_error_at_once() {
     const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     let db = std::sync::Arc::new(db);
     let inner = db.clone();

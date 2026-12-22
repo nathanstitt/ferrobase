@@ -126,7 +126,7 @@ fn b5_a_log_record_has_its_real_target() {
 
 #[test]
 fn b6_a_reader_sees_the_rows_of_a_live_writer() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
     let file = dir.path().join("logs.sqlite");
     let writer = ferrobase_data::connection::open(&file).expect("writer");

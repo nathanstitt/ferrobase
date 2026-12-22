@@ -166,8 +166,11 @@ jobs:
             # crates/ferrobase-js/Cargo.toml and crates/ferrobase-convert/Cargo.toml copy [workspace.lints] (each changes
             # `unsafe_code` only); a lint that one table gets and another does not fails here.
             - run: tools/check-lint-table.sh
-            # Production code makes each temporary directory with private_tempdir (mode 0700), never with the umask.
+            # Each temporary directory, of production and test code, is made with mode 0700, never with the umask.
             - run: tools/check-private-tempdir.sh
+            - run: tools/check-private-tempdir-test.sh
+            # Code reads the ferrobase keys of package.json only through the one list (ferrobase-config's app_keys.rs).
+            - run: tools/check-package-json-keys.sh
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
             - run: cargo clippy --workspace --all-targets
               env:

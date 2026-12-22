@@ -3,12 +3,12 @@
 //! panicked.
 //!
 //! The binary has the one subscriber of a shard as its global subscriber: the routing layer of a `LogRoutes` (`routes`).
-//! Each test opens two supervised instances, A and B, in this process, of one copy of the example with the server code
-//! of `tests/fixtures/org_logs`; each registers its delivery for its `org` span. Each org has its own data directory and
-//! its own env file, whose DSN names its own test
-//! Sentry server (`ferrobase_log::test_support::SentryServer`, an HTTP server on loopback port 0 that keeps each
-//! envelope). Requests go to the router of each instance with `oneshot`, as a shard gives them. A test reads the log
-//! database of each org after the close of both, when each line is written.
+//! Each test opens two supervised instances, A and B, in this process, of one copy of the example with no JS listener,
+//! with the server code of `tests/fixtures/org_logs`; each registers its delivery for its `org` span. Each org has its
+//! own data directory and its own env file, whose DSN names its own test Sentry server
+//! (`ferrobase_log::test_support::SentryServer`, an HTTP server on loopback port 0 that keeps each envelope). Requests go
+//! to the router of each instance with `oneshot`, as a shard gives them. A test reads the log database of each org
+//! after the close of both, when each line is written.
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, the end count of the job runner or an
 //! envelope; `HANG_GUARD` is a failure path only.
@@ -19,9 +19,9 @@ use std::path::Path;
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
-    copy_dir, example_copy,
+    copy_dir,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of, process_log_routes},
-    private_dir,
+    shard::example_copy_with_no_js_listener,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
 use ferrobase_js::EngineCounts;
@@ -54,7 +54,12 @@ struct Org {
 
 impl Org {
     fn new(name: &'static str) -> Org {
-        Org { name, data: private_dir(), supervisor: private_dir(), sentry: SentryServer::start() }
+        Org {
+            name,
+            data: ferrobase_testlog::private_tempdir(),
+            supervisor: ferrobase_testlog::private_tempdir(),
+            sentry: SentryServer::start(),
+        }
     }
 
     /// The lines of the log database of this org that hold `marker`.
@@ -94,7 +99,7 @@ struct Two {
 impl Two {
     fn new() -> Two {
         ferrobase_testlog::keep_call_sites_open();
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/org_logs"), app.path());
         let index = app.path().join("packages/notes/server/index.ts");
         let source = std::fs::read_to_string(&index).unwrap();
@@ -258,7 +263,7 @@ async fn blocking_and_js_lines(two: &Two) {
 /// cause no panic (review C1 of Task 4a: with a dispatch for each org, a span of a dependency task crossed span stores).
 #[test]
 fn a_line_with_no_org_goes_to_the_process() {
-    let process_data = private_dir();
+    let process_data = ferrobase_testlog::private_tempdir();
     let config = ferrobase_log::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: 14 };
     // The one test of this binary that opens the log database of the process.
     routes().process().open_database(process_data.path(), config).expect("the log database of the process opens");

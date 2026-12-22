@@ -14,7 +14,6 @@ use crate::common;
 
 use std::{
     io::{BufRead as _, BufReader},
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, mpsc::Receiver},
@@ -35,13 +34,6 @@ const PACKAGE_JSON: &str =
     "{\n    \"name\": \"ops-fixture\",\n    \"private\": true,\n    \"version\": \"0.0.0\",\n    \"type\": \"module\"\n}\n";
 const ROUTE: &str = "import { Text } from 'react-native'\n\ndeclare const __FERROBASE_SCHEMA_VERSION__: string | undefined\n\nexport default function Home() {\n    return <Text>{typeof __FERROBASE_SCHEMA_VERSION__ === 'string' ? __FERROBASE_SCHEMA_VERSION__ : 'none'}</Text>\n}\n";
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
@@ -54,7 +46,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         let app = root.path().join("app");
@@ -62,7 +54,7 @@ impl Fixture {
         std::fs::write(app.join("package.json"), PACKAGE_JSON).unwrap();
         std::fs::create_dir_all(app.join("app")).unwrap();
         std::fs::write(app.join("app/index.tsx"), ROUTE).unwrap();
-        Fixture { root, data: private_dir() }
+        Fixture { root, data: ferrobase_testlog::private_tempdir() }
     }
 
     fn app(&self) -> PathBuf {

@@ -46,18 +46,11 @@ impl Drop for FileLock {
 #[cfg(test)]
 mod tests {
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
     use ferrobase_testlog::ChildWithCopy;
 
     use super::FileLock;
-
-    fn private_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
-    }
 
     fn open(path: &Path) -> File {
         OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap()
@@ -66,7 +59,7 @@ mod tests {
     /// A child that holds a copy of the descriptor does not keep an exclusive lock after the drop of the guard.
     #[test]
     fn a_child_with_a_copy_does_not_keep_an_exclusive_lock() {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let path = dir.path().join("lock");
         let file = open(&path);
         file.try_lock().unwrap();
@@ -81,7 +74,7 @@ mod tests {
     /// A child that holds a copy of the descriptor does not keep a shared lock after the drop of the guard.
     #[test]
     fn a_child_with_a_copy_does_not_keep_a_shared_lock() {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let path = dir.path().join("lock");
         let file = open(&path);
         file.try_lock_shared().unwrap();

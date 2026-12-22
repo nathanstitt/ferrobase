@@ -13,7 +13,7 @@ fn write(app: &Path, relative: &str, text: &str) {
 /// An app in a temporary directory with the files `files` (path relative to the app, text), and the npm module
 /// `left-pad-fixture` that two packages share.
 fn app(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     write(dir.path(), "node_modules/left-pad-fixture/package.json", r#"{"name":"left-pad-fixture","version":"1.0.0","main":"index.js"}"#);
     write(
         dir.path(),
@@ -252,7 +252,7 @@ async fn a_package_with_no_server_code_gets_an_empty_entry() {
 async fn a_package_name_that_breaks_the_grammar_is_refused_at_input() {
     let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX)]);
     let notes = dir.path().join("packages/notes");
-    for bad in ["Notes", "no tes", "notes/../x", "app", "core", "", "9notes", "a\"b"] {
+    for bad in ["Notes", "no tes", "notes/../x", "app", "ferrobase", "", "9notes", "a\"b"] {
         let input = ServerPackageInput {
             name: bad,
             dir: &notes,
@@ -296,7 +296,7 @@ async fn the_entry_is_the_file_of_the_manifest() {
 /// outside its directory is not.
 #[tokio::test]
 async fn a_linked_package_builds_and_its_import_outside_its_directory_is_refused() {
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = ferrobase_testlog::private_tempdir();
     let real = elsewhere.path().join("crm");
     write(&real, "server/index.ts", "import { hooks } from 'ferrobase:server'\nimport { own } from './own.ts'\nhooks.use(own())\n");
     write(&real, "server/own.ts", "export const own = (): string => 'own-file-of-the-linked-package'\n");

@@ -7,6 +7,9 @@ import type { Connection } from './connection.ts'
 import { FerrobaseError } from './protocol.ts'
 import type { CollectionHandle } from './schema.ts'
 
+/** The name of the built-in schema (the server's `BUILTIN_PACKAGE`): no package has it. */
+const BUILTIN_PACKAGE = 'ferrobase'
+
 /** The value that the shell gives to its packages (ruling 26). */
 export interface FerrobaseContextValue {
     readonly connection: Connection
@@ -31,9 +34,10 @@ export function createFerrobaseContext(connection: Connection, userId: string | 
         connection,
         userId,
         collection<C extends CollectionHandle>(options: { package?: string; collection: C }): FerrobaseCollection<C> {
-            // A core collection has no package (ruling 57); `core` is a reserved package name.
-            if (options.package === 'core') {
-                throw new FerrobaseError('invalid_request', 'core is no package name: give no package for a core collection')
+            // A built-in collection has no package (ruling 57); `ferrobase`, the name of the built-in schema, is a
+            // reserved package name. `core` is a package name like any other.
+            if (options.package === BUILTIN_PACKAGE) {
+                throw new FerrobaseError('invalid_request', 'ferrobase is no package name: give no package for a built-in collection')
             }
             let byPackage = cache.get(options.collection)
             if (byPackage === undefined) {

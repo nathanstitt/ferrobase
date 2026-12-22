@@ -48,7 +48,7 @@ fn copy_tree(from: &Path, to: &Path) {
 
 /// A work directory with a bundle `b` of the platform `ios`.
 fn bundle() -> (tempfile::TempDir, std::path::PathBuf, String) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let b = work.path().join("b");
     std::fs::create_dir_all(&b).unwrap();
     let native = hbc_bundle(&b, "ios", Some(FP), "one", 99);

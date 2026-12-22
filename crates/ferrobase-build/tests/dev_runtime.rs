@@ -28,7 +28,7 @@ impl App {
 
     /// A copy of the fixture `fixture` (a directory of files, relative to the crate).
     fn of(fixture: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         for entry in std::fs::read_dir(manifest.join(fixture)).unwrap() {
             let entry = entry.unwrap();

@@ -44,14 +44,14 @@ fn smtp_settings(port: u16) -> MailSettings {
 }
 
 fn scene(settings: &MailSettings) -> Scene {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     let mail = app.path().join("mail");
     std::fs::create_dir(&mail).unwrap();
     std::fs::write(mail.join("welcome.txt"), "Subject: Hi {{ name }}\n\nHello {{ name }}").unwrap();
     let nested = "{% for i in range(100000) %}{% for j in range(100000) %}x{% endfor %}{% endfor %}";
     std::fs::write(mail.join("loop.txt"), format!("Subject: Loop\n\n{nested}")).unwrap();
     let templates = Arc::new(Templates::load(Some(&mail), AUTH_TEMPLATES).unwrap());
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(1_000_000);
     let service =
         MailService::open(settings, data.path(), templates, "a.example", AuthCredentials::new("probe.secret"), Arc::new(clock.clone()))

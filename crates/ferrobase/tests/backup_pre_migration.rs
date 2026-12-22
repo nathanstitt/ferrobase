@@ -24,13 +24,6 @@ use ferrobase_sync::test_support::HANG_GUARD;
 
 const MIGRATIONS: &str = "packages/notes/migrations";
 
-/// A data directory with mode 0700 (the umask of the build machine is 002).
-fn private_data() -> tempfile::TempDir {
-    let data = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    data
-}
-
 /// Adds a migration file to the copy of the app. Its one statement writes the marker row `marker` into `notes_notes`:
 /// a table that the schema does not declare would fail the shape check of the start, and a package migration writes no `_`
 /// table. The row needs a user, which the call makes first (the database exists: the app started once).
@@ -161,7 +154,7 @@ fn index_of(log: &[String], needles: &[&str]) -> usize {
 #[test]
 fn a_new_database_makes_no_set() {
     let app = example_copy();
-    let data = private_data();
+    let data = ferrobase_testlog::private_tempdir();
     let log = start_and_stop(app.path(), data.path());
     index_of(&log, &["migrations applied"]);
     assert!(live_db(data.path()).is_file());
@@ -174,7 +167,7 @@ fn a_new_database_makes_no_set() {
 #[test]
 fn a_pending_migration_makes_a_set_first() {
     let app = example_copy();
-    let data = private_data();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     let log = start_and_stop(app.path(), data.path());
@@ -214,7 +207,7 @@ fn plant_set(data: &Path, at_ms: i64) {
 #[test]
 fn the_last_ten_stay() {
     let app = example_copy();
-    let data = private_data();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     for day in 0..10_i64 {
         plant_set(data.path(), 1_577_836_800_000 + day * 86_400_000);
@@ -251,7 +244,7 @@ fn the_last_ten_stay() {
 #[test]
 fn a_failed_set_stops_the_start_before_the_migration() {
     let app = example_copy();
-    let data = private_data();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     let backups = data.path().join("backups");
@@ -283,7 +276,7 @@ fn a_failed_set_stops_the_start_before_the_migration() {
 #[test]
 fn the_lock_is_held() {
     let app = example_copy();
-    let data = private_data();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     let mut start = Start::spawn(app.path(), data.path(), &["--test-hold-start"]);
@@ -359,7 +352,7 @@ fn files_below(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn the_restore_brings_the_blobs_back() {
     let app = example_copy();
-    let data = private_data();
+    let data = ferrobase_testlog::private_tempdir();
     let bytes = b"bs3-bytes of a file";
     let server = common::start_command(&mut serve_command(app.path(), data.path()));
     let token = common::token_for(data.path(), "bs3");

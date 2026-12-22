@@ -27,7 +27,7 @@ async fn session_of(port: u16, data: &Path, resume: Option<&str>) -> (String, bo
 #[tokio::test]
 async fn after_new_id_no_client_resumes_and_the_old_id_is_printed() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (before, resumed) = {
         let server = start_app(app.path(), data.path());
         let first = session_of(server.port(), data.path(), None).await;
@@ -62,7 +62,7 @@ async fn after_new_id_no_client_resumes_and_the_old_id_is_printed() {
 #[test]
 fn the_connection_of_new_id_has_recursive_triggers_on() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
     ferrobase_data::connection::open(&file)
@@ -84,7 +84,7 @@ fn the_connection_of_new_id_has_recursive_triggers_on() {
 
 #[test]
 fn json_prints_one_document_and_a_missing_database_is_an_error_that_makes_nothing() {
-    let empty = tempfile::tempdir().unwrap();
+    let empty = ferrobase_testlog::private_tempdir();
     let missing = ferrobase(&["data", "new-id", "--data", text(empty.path()), "--json"]).output().unwrap();
     assert_eq!(missing.status.code(), Some(1));
     let document: Value = serde_json::from_slice(&missing.stdout).unwrap();
@@ -93,7 +93,7 @@ fn json_prints_one_document_and_a_missing_database_is_an_error_that_makes_nothin
     assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0, "the command makes nothing");
 
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let old = stored_id(data.path());
     let changed = ferrobase(&["data", "new-id", "--data", text(data.path()), "--json"]).output().unwrap();

@@ -506,7 +506,7 @@ mod tests {
     /// An app (canonical) with Tailwind linked from the uniwind fixture, the entry `styles/global.css`, and one
     /// class name in each of `styles/`, `app/` and `extra/`.
     fn app_with_entry_in_a_directory(entry: &str) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap();
         let tailwind = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind/node_modules/tailwindcss");
         assert!(tailwind.is_dir(), "run `pnpm install --frozen-lockfile` in tests/fixture-uniwind");

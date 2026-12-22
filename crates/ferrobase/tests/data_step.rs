@@ -25,7 +25,7 @@ const STEP: &str = "packages/notes/migrations/0002_titles.data.ts";
 
 /// A copy of the fixture with a link to the example's `node_modules` (the schema imports `@ferrobase/client/schema`).
 fn fixture_app() -> tempfile::TempDir {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_dir(Path::new(FIXTURE), app.path());
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
@@ -38,7 +38,7 @@ const SCHEMA: &str = "packages/notes/schema.ts";
 /// schema are not there yet (`held` has them).
 fn app_with_the_first_migration_only() -> (tempfile::TempDir, tempfile::TempDir) {
     let app = fixture_app();
-    let held = tempfile::tempdir().unwrap();
+    let held = ferrobase_testlog::private_tempdir();
     for name in ["0002_titles.sql", "0002_titles.data.ts"] {
         std::fs::rename(app.path().join(MIGRATIONS).join(name), held.path().join(name)).unwrap();
     }
@@ -130,7 +130,7 @@ fn start_fails(app: &Path, data: &Path) -> String {
 #[test]
 fn a_data_step_fills_a_column_in_the_migration_transaction() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     assert_eq!(
         notes(data.path()),
@@ -146,7 +146,7 @@ fn a_data_step_fills_a_column_in_the_migration_transaction() {
 #[test]
 fn a_data_step_that_throws_rolls_the_whole_start_back() {
     let (app, held) = app_with_the_first_migration_only();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     assert_eq!(columns(data.path()), ["id", "title", "_version", "_seq"]);
     let throwing = "export default {
@@ -171,7 +171,7 @@ fn a_data_step_that_throws_rolls_the_whole_start_back() {
 #[test]
 fn a_data_step_has_sql_only_and_no_ddl() {
     let (app, held) = app_with_the_first_migration_only();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     let probing = "import { db, kv } from 'ferrobase:server'
 
@@ -211,7 +211,7 @@ export default {
 #[test]
 fn a_start_that_ran_a_data_step_has_a_new_database_id_and_a_start_with_none_keeps_it() {
     let (app, held) = app_with_the_first_migration_only();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     let before = database_id(data.path());
     start_and_stop(app.path(), data.path());
@@ -247,7 +247,7 @@ fn pre_migration_owners(data: &Path) -> Vec<String> {
 #[test]
 fn a_migrating_start_after_a_data_step_still_owns_its_backups() {
     let (app, held) = app_with_the_first_migration_only();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     put_the_second_migration_back(app.path(), held.path(), None);
     let before = database_id(data.path());
@@ -268,7 +268,7 @@ fn a_migrating_start_after_a_data_step_still_owns_its_backups() {
 #[test]
 fn a_changed_data_step_of_an_applied_migration_stops_the_start() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     let path = app.path().join(STEP);
     let mut text = std::fs::read_to_string(&path).unwrap();
@@ -292,7 +292,7 @@ fn migrate_down(app: &Path, data: &Path, to: &str) -> std::process::Output {
 fn migrate_down_runs_the_down_of_the_step_and_stops_at_a_step_with_no_down() {
     // A step with no `down`: the migration cannot be reversed.
     let (app, held) = app_with_the_first_migration_only();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     let no_down = "export default {
     async up({ sql }) {
@@ -313,7 +313,7 @@ fn migrate_down_runs_the_down_of_the_step_and_stops_at_a_step_with_no_down() {
 
     // The step of the fixture has a `down`: it runs, then the SQL down section.
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     let reversed = migrate_down(app.path(), data.path(), "0001_init");
     assert_eq!(reversed.status.code(), Some(0), "{}", String::from_utf8_lossy(&reversed.stderr));
@@ -329,7 +329,7 @@ fn migrate_down_runs_the_down_of_the_step_and_stops_at_a_step_with_no_down() {
 #[test]
 fn the_flag_of_the_step_limit_reaches_the_pool_of_the_start() {
     let (app, held) = app_with_the_first_migration_only();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     let forever = "export default {
     async up({ sql }) {
@@ -392,7 +392,7 @@ fn pool_of(bundle: ferrobase_js::Bundle, schema: Arc<Schema>) -> Arc<Pool> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stored_step_runs_like_the_file() {
     let app = fixture_app();
-    let data = dev::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     let Some(code) = down_step_of(data.path(), "notes", "0002_titles.sql") else { panic!("the ledger has no stored module") };
     let schema = schema_of(app.path()).await;
@@ -402,7 +402,7 @@ async fn a_stored_step_runs_like_the_file() {
     let without_file = package_server::built_bundle(app.path()).await;
     assert!(without_file.step_modules.is_empty() && without_file.packages.is_empty(), "the build has no step any more");
 
-    let scratch = dev::private_tempdir();
+    let scratch = ferrobase_testlog::private_tempdir();
     let by_file = copy_database(data.path(), &scratch.path().join("by-file.sqlite"));
     let by_module = copy_database(data.path(), &scratch.path().join("by-module.sqlite"));
     let before = dump(&by_file);
@@ -439,7 +439,7 @@ fn assert_stored(path: &str, code: Option<String>, package: &str) {
 async fn each_bundle_path_carries_the_step_modules() {
     // `serve`.
     let app = fixture_app();
-    let data = dev::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     start_and_stop(app.path(), data.path());
     assert_stored("serve", down_step_of(data.path(), "notes", "0002_titles.sql"), "notes");
 
@@ -447,7 +447,7 @@ async fn each_bundle_path_carries_the_step_modules() {
     let seed_app = common::seed::fixture_app();
     std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.sql"), EMPTY_SQL).unwrap();
     std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.data.ts"), REVERSIBLE_STEP).unwrap();
-    let seed_data = dev::private_tempdir();
+    let seed_data = ferrobase_testlog::private_tempdir();
     let mut seed = ferrobase(&[
         "seed",
         "--data",

@@ -79,7 +79,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_writes_the_file_once_and_again_when_the_bytes_differ() {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let compiler = install_bytes(data.path(), b"first").unwrap();
         assert_eq!(compiler.path, data.path().join("hermes/hermesc"));
         assert_eq!(std::fs::read(&compiler.path).unwrap(), b"first");
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn two_installs_into_one_directory_never_mix_their_bytes() {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let inputs = [vec![b'a'; 1 << 20], vec![b'b'; 1 << 20]];
         std::thread::scope(|scope| {
             for bytes in &inputs {
@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn install_gives_the_embedded_compiler() {
         let bytes = embedded().expect("hermesc_embedded is set, but no compiler is embedded");
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let compiler = install(data.path()).unwrap().expect("install gave no compiler, but one is embedded");
         assert_eq!(std::fs::read(compiler.path).unwrap(), bytes);
     }
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn install_gives_no_compiler_when_none_is_embedded() {
         assert!(embedded().is_none());
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         assert!(install(data.path()).unwrap().is_none());
         assert!(!data.path().join("hermes").exists(), "install wrote a file with no compiler");
     }

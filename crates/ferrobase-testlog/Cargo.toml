@@ -5,9 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Test support: captures the tracing events of a piece of work, with their fields and their spans."
+description = "Test support: captures the tracing events of a piece of work, with their fields and their spans, and makes temporary directories with mode 0700."
 
 [dependencies]
+tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

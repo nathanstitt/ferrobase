@@ -18,7 +18,7 @@ fn text(hash: &mut Sha256, value: &str) {
 
 /// The schema version: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
 /// the tag `"ferrobase-schema-1"`; then the count of `compiled` entries and each entry `(package, compiled
-/// schema JSON)` in package-name order (core is one of them); then the count of `ledger` rows and each row
+/// schema JSON)` in package-name order (the built-in `ferrobase` is one of them); then the count of `ledger` rows and each row
 /// `(package, file name, checksum)` in order of package and file name. Each text is hashed as its length
 /// (8 bytes, big endian) and its UTF-8 bytes, so that no two inputs make one byte string. The order of
 /// the arguments does not matter: they are sorted first.

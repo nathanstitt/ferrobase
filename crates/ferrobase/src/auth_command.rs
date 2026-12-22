@@ -968,6 +968,11 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
     if let Some(refused) = unavailable_packages(data)? {
         return Ok(Err(refused));
     }
+    // A ledger of an older Ferrobase (its built-in package was named `core`) stops the command here, on a read-only
+    // connection: the key files, the open of the database and the runner below all write before the runner's own check.
+    if let Some(conn) = crate::operation::record::read_only(data)? {
+        ferrobase_migrate::refuse_old_builtin_ledger(&conn).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
+    }
     let (settings, env) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(Err(answer)),
@@ -1046,7 +1051,7 @@ fn open_database(
     on_user_changes: Box<dyn Fn(Vec<ferrobase_data::UserChange>) + Send>,
 ) -> anyhow::Result<Database> {
     let compiled = core_package::compiled_schema(manager_roles).context("the core schema")?;
-    let mut schema = Schema::from_compiled(&PackageName::core(), &compiled).context("the core schema")?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &compiled).context("the core schema")?;
     schema.validate().context("the core schema")?;
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.

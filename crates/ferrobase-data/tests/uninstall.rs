@@ -78,7 +78,7 @@ struct Fx {
 }
 
 fn open_with(sql: &'static str, guard: bool) -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = schema();
     let options = Options { clock: Arc::new(TestClock::at(NOW)), durability: Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();

@@ -182,7 +182,7 @@ fn fixture(db: &Database) {
 
 #[test]
 fn a_key_read_gives_the_readable_rows_whose_field_is_in_the_set_projected_as_query_gives_them() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let schema = db.schema();
@@ -208,7 +208,7 @@ fn a_key_read_gives_the_readable_rows_whose_field_is_in_the_set_projected_as_que
 
 #[test]
 fn a_value_of_any_text_is_bound_and_matches_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let key = db.schema().key_field(&name("items"), "id").unwrap();
@@ -219,7 +219,7 @@ fn a_value_of_any_text_is_bound_and_matches_nothing() {
 
 #[test]
 fn a_key_read_of_more_than_max_snapshot_rows_is_too_many_rows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user("alice");
     let mut ops = vec![insert("teams", &[("id", tv("g1"))])];
@@ -233,7 +233,7 @@ fn a_key_read_of_more_than_max_snapshot_rows_is_too_many_rows() {
 
 #[test]
 fn a_key_field_of_another_schema_is_refused_as_invalid_keys() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     // A schema in which `items.title` is an indexed relation: the database's schema does not allow it.
     let other_json = schema_json()
@@ -262,7 +262,7 @@ fn delta(resume: Resume) -> ferrobase_data::Delta {
 
 #[test]
 fn a_key_delta_holds_the_changed_rows_in_the_set_and_deletes_for_the_others() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -299,7 +299,7 @@ fn a_key_delta_holds_the_changed_rows_in_the_set_and_deletes_for_the_others() {
 
 #[test]
 fn a_key_delta_is_refused_for_the_reasons_of_a_delta_also_for_a_dependent_collection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -314,7 +314,7 @@ fn a_key_delta_is_refused_for_the_reasons_of_a_delta_also_for_a_dependent_collec
 
 #[test]
 fn a_key_delta_counts_changed_rows_outside_the_set_toward_its_entry_limit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user("alice");
     db.write(&alice, vec![insert("teams", &[("id", tv("g1"))]), insert("teams", &[("id", tv("g2"))])]).unwrap();

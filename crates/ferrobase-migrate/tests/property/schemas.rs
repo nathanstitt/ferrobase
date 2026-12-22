@@ -46,7 +46,7 @@ pub fn package() -> PackageName {
 }
 
 fn users() -> CollectionName {
-    CollectionName::new(&PackageName::core(), "users").expect("users")
+    CollectionName::new(&PackageName::builtin(), "users").expect("users")
 }
 
 fn name(short: &str) -> CollectionName {

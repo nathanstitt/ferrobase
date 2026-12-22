@@ -385,14 +385,14 @@ async fn post_feed(url: &str, id: &str) -> Value {
 async fn a_rust_publish_after_a_write() {
     let app = app_naming(&["fbtest"]);
 
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let inactive = start_binary(app.path(), data.path(), &[]);
     let (mut client, _) = common::connect_as(inactive.port(), data.path(), "alice", None).await;
     assert_eq!(subscribe(&mut client, "h1", "fbtest.feed").await, "unknown_channel", "an inactive package has no channel");
     drop(client);
     drop(inactive);
 
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let active = start_binary(app.path(), data.path(), &[("FERROBASE_PKG_FBTEST_TOKEN", "t1")]);
     let (mut alice, _) = common::connect_as(active.port(), data.path(), "alice", None).await;
     alice.send(json!({ "t": "sub", "id": "s1", "collection": "fbtest/items", "where": null })).await;

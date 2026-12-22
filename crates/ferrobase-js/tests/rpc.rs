@@ -96,7 +96,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let options = Options {
         durability: Durability::Off,
@@ -272,6 +272,13 @@ rpc.define('notes.transactionThenWrite', async (args, ctx) => {
     return null
 })
 rpc.define('notes.read', async (args, ctx) => (await ctx.db.find('notes/notes', {})).length)
+rpc.define('notes.readInTransaction', async (args, ctx) =>
+    ctx.db.transaction(async (tx) => (await tx.find('notes/notes', {})).length)
+)
+rpc.define('notes.writeOnce', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'by writer' })
+    return null
+})
 rpc.define('notes.refused', async (args, ctx) => {
     await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'passes' })
     await ctx.db.create('notes/notes', { owner: 'someone-else', title: 'refused' })
@@ -547,6 +554,25 @@ fn a_read_caller_cannot_write() {
     let writer = RouteIdentity { scopes: Some(RouteScopes { read: true, write: true }), ..alice() };
     assert!(server.call("notes.transactionThenWrite", Json::Null, writer).is_ok());
     assert_eq!(server.count(&alice_id()), 1);
+}
+
+/// Fix H ruling R9: a caller whose token may write and may not read gets no data through `ctx.db`: a read is
+/// `insufficient_scope`, also a read in a transaction of `ctx.db`. A write still passes. The twin with `read` and
+/// `write` reads the count.
+#[test]
+fn a_write_caller_cannot_read() {
+    let server = server(WRITES);
+    let writer_only = RouteIdentity { scopes: Some(RouteScopes { read: false, write: true }), ..alice() };
+    server.ok("notes.writeOnce", Json::Null);
+    let failure = server.call("notes.read", Json::Null, writer_only.clone()).unwrap_err();
+    assert_eq!(code_of(&failure), "insufficient_scope");
+    let failure = server.call("notes.readInTransaction", Json::Null, writer_only.clone()).unwrap_err();
+    assert_eq!(code_of(&failure), "insufficient_scope", "a read in a transaction needs read");
+    assert!(server.call("notes.writeOnce", Json::Null, writer_only).is_ok(), "a write needs write only");
+    assert_eq!(server.count(&alice_id()), 2);
+    let both = RouteIdentity { scopes: Some(RouteScopes { read: true, write: true }), ..alice() };
+    assert_eq!(server.call("notes.read", Json::Null, both.clone()).unwrap().value, json!(2));
+    assert_eq!(server.call("notes.readInTransaction", Json::Null, both).unwrap().value, json!(2));
 }
 
 /// A check of a caller that a test switches off.

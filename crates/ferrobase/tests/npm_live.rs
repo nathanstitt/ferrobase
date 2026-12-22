@@ -35,13 +35,6 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ops")
 const PINNED_REACT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/npm/pins/node_modules/react");
 const PUBLIC_URL: &str = "http://localhost";
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 // ---- the packages of the fake registry ----
 
 fn file(path: &str, text: &str) -> (String, Vec<u8>) {
@@ -218,18 +211,18 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
         let app = root.path().join("app");
-        Fixture { root, data: private_dir(), app }
+        Fixture { root, data: ferrobase_testlog::private_tempdir(), app }
     }
 
     /// The fixture with an app that pins `react`: its `package.json` names it, and its `node_modules` holds its own copy
     /// (each other entry is a link to the entry of the example app).
     fn pinned() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let app = root.path().join("app");
         let modules = app.join("node_modules");
@@ -247,7 +240,7 @@ impl Fixture {
         let package =
             "{\"name\":\"ops-app\",\"private\":true,\"dependencies\":{\"react\":\"^18.0.0\"},\"ferrobase\":{\"reactCompiler\":false}}\n";
         std::fs::write(app.join("package.json"), package).unwrap();
-        Fixture { root, data: private_dir(), app }
+        Fixture { root, data: ferrobase_testlog::private_tempdir(), app }
     }
 
     fn data(&self) -> &Path {

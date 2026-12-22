@@ -36,16 +36,10 @@ impl Run {
     }
 }
 
-/// A private directory of the test (mode 0700): the `--tmpdir` of a worker, or a place outside it.
-fn private_dir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("the directory is made")
-}
-
 /// Start the worker with an empty environment, the given arguments and a new private directory as `--tmpdir`, send the
 /// raw bytes, close stdin, and read what the worker wrote.
 fn run_raw(args: &[&str], stdin_bytes: &[u8]) -> Run {
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     run_in(tmpdir.path(), args, stdin_bytes)
 }
 
@@ -282,7 +276,7 @@ fn a_bad_argument_is_exit_2() {
         assert!(run.answer.is_none(), "args: {args:?}");
     }
     // The twin: the same paths, each once and absolute, pass.
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     let tmpdir = tmpdir.path().to_str().expect("the path is UTF-8");
     let args = ["--memory-mb", "1024", "--cpu-ms", "1000", "--tmpdir", tmpdir, "--read-dir", "/", "--landlock-optional"];
     let run = run_exact(&args, &request);
@@ -323,7 +317,7 @@ fn the_worker_has_three_descriptors_and_no_env() {
 // descriptors only, and the tests that run at the same time hold the low numbers.
 #[test]
 fn an_inherited_descriptor_is_closed() {
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     let mut command = std::process::Command::new("/bin/bash");
     let script = "exec 99</dev/null && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000 --tmpdir \"$1\"";
     command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]).arg(tmpdir.path());
@@ -346,7 +340,7 @@ fn a_limit_that_cannot_be_set_is_exit_3() {
     // The limit of 10 s (soft and hard) is below the 60 s that the worker asks for, and a process cannot raise a hard
     // limit. The test assumes a user who is not root (root can raise it); the CI runners are not root. The `&&` stops
     // the exec when the `ulimit` fails, so the worker never runs with no limit.
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     let mut command = std::process::Command::new("/bin/sh");
     let script = "ulimit -t 10 && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000 --tmpdir \"$1\"";
     command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]).arg(tmpdir.path());
@@ -387,7 +381,7 @@ fn the_worker_cannot_connect() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_inherited_descriptor_is_closed_by_the_listing() {
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     let mut command = std::process::Command::new("/bin/bash");
     let script = "exec 99</dev/null && exec \"$0\" convert-worker --memory-mb 1024 --cpu-ms 60000 --tmpdir \"$1\" --test-close-by-listing";
     command.args(["-c", script, env!("CARGO_BIN_EXE_ferrobase")]).arg(tmpdir.path());
@@ -425,10 +419,10 @@ fn with_read_dirs(dirs: &[std::path::PathBuf]) -> Vec<String> {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_worker_cannot_read_outside_its_paths() {
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     let inside = tmpdir.path().join("inside.txt");
     std::fs::write(&inside, b"inside").expect("the file is written");
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let outside = data.path().join("data.db");
     std::fs::write(&outside, b"a secret of the server").expect("the file is written");
     let (refused, warnings) = read_report(tmpdir.path(), &DEFAULT_ARGS, &outside);
@@ -460,7 +454,7 @@ fn docx_in(family: &str) -> Vec<u8> {
 /// degradations of each.
 #[cfg(target_os = "linux")]
 fn pdf_with_and_without_the_limit(args: &[&str], from: &str, input: &[u8]) -> [(Vec<u8>, Vec<Degradation>); 2] {
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     let request = request_bytes(file_op(from, "pdf"), Some(input));
     let unlimited_args: Vec<&str> = args.iter().copied().chain(NO_LANDLOCK).collect();
     [args, &unlimited_args].map(|args| {
@@ -491,7 +485,7 @@ fn a_font_read_works_under_the_limit() {
     // A docx in that family converts under the limit too.
     let [(limited, _), (unlimited, _)] = pdf_with_and_without_the_limit(&args, "docx", &docx_in(&family));
     assert!(limited == unlimited, "{family}: the PDF of the docx under the limit differs from the PDF with no limit");
-    let tmpdir = private_dir();
+    let tmpdir = ferrobase_testlog::private_tempdir();
     let (read, warnings) = read_report(tmpdir.path(), &args, &font);
     assert_eq!(read["read"], true, "{} under the limit with {dirs:?}: {read}, {warnings:?}", font.display());
     // The twin: with no read folder, the same font is refused.

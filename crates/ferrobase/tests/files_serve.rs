@@ -42,7 +42,7 @@ fn refused(result: Result<ureq::Response, ureq::Error>) -> (u16, Option<String>,
 /// `/api/{*rest}`), with `nosniff`.
 #[test]
 fn the_routes_are_served() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(Path::new(EXAMPLE), data.path());
     let url = &server.url;
 
@@ -64,7 +64,7 @@ fn the_routes_are_served() {
 /// does not name, so the stray reference is a mark.
 #[test]
 fn a_start_sweeps_the_references_and_the_blobs() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(Path::new(EXAMPLE), data.path()));
     let db = data.path().join("db/data.sqlite");
     let counts = || {
@@ -98,7 +98,7 @@ fn a_start_sweeps_the_references_and_the_blobs() {
 /// W2: the start empties `<data>/files/tmp`, the leftovers of a crash.
 #[test]
 fn a_start_empties_tmp() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let tmp = data.path().join("files").join("tmp");
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&tmp).unwrap();
     let left = tmp.join("left");

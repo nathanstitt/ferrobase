@@ -174,7 +174,7 @@ fn the_constant_is_10000() {
 
 #[test]
 fn a_delta_holds_the_changed_rows_that_match_and_deletes_for_the_changed_rows_that_do_not_and_for_tombstones() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(
@@ -212,7 +212,7 @@ fn a_delta_holds_the_changed_rows_that_match_and_deletes_for_the_changed_rows_th
 
 #[test]
 fn a_row_that_the_user_cannot_read_is_a_delete_with_its_id_only_and_a_hidden_field_is_absent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let (alice, bob) = (user(&test_id("alice")), user(&test_id("bob")));
     db.write(&bob, vec![item(&test_id("b1"), Some("public"), &test_id("bob"), false, Some(42))]).unwrap();
@@ -237,7 +237,7 @@ fn delta_of(db: &Database, who: &User, since: u64) -> Delta {
 
 #[test]
 fn a_deleted_and_made_again_id_is_in_rows_and_not_in_deletes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(&alice, vec![item(&test_id("x"), Some("1"), &test_id("alice"), false, None)]).unwrap();
@@ -258,7 +258,7 @@ fn a_deleted_and_made_again_id_is_in_rows_and_not_in_deletes() {
 
 #[test]
 fn a_filter_and_a_window_make_a_row_that_leaves_them_a_delete_and_a_row_that_enters_them_a_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(
@@ -298,7 +298,7 @@ fn a_filter_and_a_window_make_a_row_that_leaves_them_a_delete_and_a_row_that_ent
 /// it is an id in `deletes` and no field of it is sent (spec 3.2).
 #[test]
 fn a_changed_row_whose_condition_is_unknown_is_not_visible() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(
@@ -319,7 +319,7 @@ fn a_changed_row_whose_condition_is_unknown_is_not_visible() {
 
 #[test]
 fn a_window_on_a_bool_first_term_takes_a_delta_with_its_range() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(
@@ -337,7 +337,7 @@ fn a_window_on_a_bool_first_term_takes_a_delta_with_its_range() {
 
 #[test]
 fn a_collection_without_a_read_rule_gives_only_deletes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(&alice, vec![Op::Insert { collection: name("closed"), row: [("id".to_string(), text(&test_id("k")))].into_iter().collect() }])
@@ -348,7 +348,7 @@ fn a_collection_without_a_read_rule_gives_only_deletes() {
 
 #[test]
 fn a_since_equal_to_the_current_number_gives_an_empty_delta_at_that_number() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None)]).unwrap(); // seq 1
@@ -359,7 +359,7 @@ fn a_since_equal_to_the_current_number_gives_an_empty_delta_at_that_number() {
 
 #[test]
 fn a_filter_or_a_window_that_the_checks_refuse_is_an_error_and_not_a_refusal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     let bad: Expr = serde_json::from_str(r#"{"nope": {"_eq": 1}}"#).unwrap();
@@ -375,7 +375,7 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 
 #[test]
 fn a_since_below_the_horizon_after_a_trim_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, time) = open_clocked(dir.path(), 10 * DAY_MS);
     let alice = user(&test_id("alice"));
     db.write(
@@ -394,7 +394,7 @@ fn a_since_below_the_horizon_after_a_trim_is_refused() {
 
 #[test]
 fn a_since_above_the_current_number_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None)]).unwrap();
@@ -405,7 +405,7 @@ fn a_since_above_the_current_number_is_refused() {
 
 #[test]
 fn a_collection_whose_read_rule_has_exists_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     assert_eq!(db.query_delta(&user(&test_id("alice")), &name("deps"), None, 0).unwrap(), Resume::Refused(ResumeRefusal::Dependent));
     let window = Window { order: vec![asc_last("item")], end: WindowEnd::Open };
@@ -423,7 +423,7 @@ fn many(from: usize, count: usize) -> Vec<Op> {
 #[test]
 fn the_row_limits_of_the_options_bound_the_delta_and_the_snapshot() {
     assert_eq!(RowLimits::default(), RowLimits { snapshot_rows: MAX_SNAPSHOT_ROWS, delta_entries: MAX_DELTA_ENTRIES });
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open_with(dir.path(), Options { row_limits: RowLimits { snapshot_rows: 4, delta_entries: 2 }, ..Options::default() });
     assert_eq!(db.row_limits(), RowLimits { snapshot_rows: 4, delta_entries: 2 });
     let alice = user(&test_id("alice"));
@@ -447,7 +447,7 @@ fn a_row_limit_is_from_1_to_the_limit_of_the_spec() {
     {
         let error = RowLimits::new(snapshot_rows, delta_entries).unwrap_err();
         assert!(error.to_string().starts_with("row_limits_invalid: "), "{error}");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let options = Options { row_limits: RowLimits { snapshot_rows, delta_entries }, ..Options::default() };
         let opened = Database::open(&dir.path().join("data"), schema(), options);
         let error = opened.err().unwrap_or_else(|| panic!("({snapshot_rows}, {delta_entries}) opened"));
@@ -461,7 +461,7 @@ fn a_row_limit_is_from_1_to_the_limit_of_the_spec() {
 /// The reads ask for one row more than the limit: the largest limit reads every row.
 #[test]
 fn the_largest_row_limits_read_every_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db =
         open_with(dir.path(), Options { row_limits: RowLimits::new(MAX_SNAPSHOT_ROWS, MAX_DELTA_ENTRIES).unwrap(), ..Options::default() });
     let alice = user(&test_id("alice"));
@@ -476,7 +476,7 @@ fn the_largest_row_limits_read_every_row() {
 
 #[test]
 fn a_delta_of_more_than_10000_entries_is_refused_and_10000_is_not() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     db.write(&alice, many(0, MAX_DELTA_ENTRIES)).unwrap(); // seq 1
@@ -509,7 +509,7 @@ fn deletes_of(from: usize, count: usize) -> Vec<RowId> {
 /// delta from 0 at seq s has the row `n{s}` and the deletes `n1` to `n{s-1}`.
 #[test]
 fn the_rows_the_deletes_and_the_seq_of_a_delta_come_from_one_read_transaction_while_a_writer_commits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
     let key = |k: u64| test_id(&format!("n{k:05}"));
@@ -665,7 +665,7 @@ fn resume(db: &Database, who: &User, subscription: &Subscription, since: u64) ->
 }
 
 fn run(case: &Case) -> Result<(), TestCaseError> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let writer = user(&test_id("alice"));
     for batch in &case.before {
@@ -755,7 +755,7 @@ fn shelf_row(id: &str, zone: &str, kind: &str, rank: i64, note: &str) -> Op {
 /// (the row rule, the field rule's role, the filter, the window range, `since`, the limit) changes the answer.
 #[test]
 fn every_bound_value_of_the_delta_statement_is_in_its_place() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = Database::open(&dir.path().join("data"), shelf_schema(), Options::default()).unwrap();
     let ddl = support::ddl(&shelf_schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -833,7 +833,7 @@ fn family_op(collection: &str, id: &str, fields: &[(&str, Value)]) -> Op {
 
 #[test]
 fn a_delete_that_cascades_gives_tombstones_and_a_set_null_gives_changed_rows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = Database::open(&dir.path().join("data"), family_schema(), Options::default()).unwrap();
     let ddl = support::ddl(&family_schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

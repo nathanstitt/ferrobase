@@ -1616,7 +1616,7 @@ mod tests {
     fn a_child_with_a_copy_does_not_keep_the_directory() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
         let data = dir.path().join("data");
         let held = super::hold_directory(&data).expect("the lock").expect("no other holder");

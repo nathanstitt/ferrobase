@@ -42,7 +42,7 @@ struct Fx {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         clock: Arc::new(TestClock(Arc::new(AtomicI64::new(NOW)))),
         durability: ferrobase_data::Durability::Off,

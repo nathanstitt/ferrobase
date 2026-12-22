@@ -35,6 +35,9 @@ routes.post('/write-post', async (_request, ctx) => {
     return Response.json({ done: true })
 })
 
+// A `POST` that only reads: its answer carries data, so a token with no `read` scope must not get it.
+routes.post('/titles-post', async (_request, ctx) => Response.json((await ctx.db.find('demo/notes', {})).map((n) => n.title)))
+
 // A write of `ctx.admin.db`, in the call of the caller.
 routes.post('/write-admin', async (_request, ctx) => {
     await ctx.admin.db.create('demo/notes', { title: 'by admin' })
