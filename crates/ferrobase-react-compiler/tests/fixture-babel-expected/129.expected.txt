@@ -1,198 +1,156 @@
-import { c as _c } from "react/compiler-runtime";
-import { helpLinkTarget, isApplePlatform, resolveHelpImage, substituteHelpTokens, translateShortcutGlyphs } from '@ferrobase/client/packages';
-import type { HelpModule, PackageHelpTopic } from 'ferrobase:packages';
-import { Link } from 'one';
-import { use } from 'react';
-import { Image, type ImageSourcePropType, Platform, StyleSheet, Text, View } from 'react-native';
-import { serverUrl } from './auth';
-import { useDb } from './db';
+import { connect, ferrobaseAggregate, type FerrobaseRow, ferrobaseSearch } from '@ferrobase/client';
+import { type HelpValues, helpValuesLoader } from '@ferrobase/client/packages';
+import { createFerrobaseContext } from '@ferrobase/client/react';
+import { createCollection } from '@tanstack/react-db';
+import { eq, ferrobaseSchema } from '@ferrobase/client/schema';
+import { checkUpdates, running } from '@ferrobase/client/updates';
+import { createContext, useContext } from 'react';
+import { Platform } from 'react-native';
+import schema from '../packages/notes/schema';
+import { auth, serverUrl } from './auth';
+import { queueStorage } from './queue-storage';
 
-// The server's host for `{{server-host}}`: the page's own host on the web, the server's host on native.
-const serverHost = new URL(serverUrl).host;
-const apple = isApplePlatform(Platform.OS, globalThis.navigator?.userAgent ?? null);
+/** A note as the app reads it; the type comes from `packages/notes/schema.ts`. */
+export type Note = FerrobaseRow<typeof schema.notes>;
 
-// The module of each topic, loaded one time: `use` needs the same promise at each render of a topic.
-const loaded = new WeakMap<PackageHelpTopic, Promise<HelpModule>>();
-function loadTopic(topic: PackageHelpTopic): Promise<HelpModule> {
-  let module = loaded.get(topic);
-  if (module === undefined) {
-    module = topic.load();
-    loaded.set(topic, module);
+/** An author row: the name that the notes of one user show. */
+export type Author = FerrobaseRow<typeof schema.authors>;
+const location = globalThis.location;
+const scheme = location?.protocol === 'https:' ? 'wss' : 'ws';
+const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`;
+
+// What a native app tells the server of its generation (protocol 7): the update id that it runs, and its platform. When
+// the server closes the connection with 4005 (a package operation changed the server), the app checks for an update at
+// once; it reloads when one was fetched. A page needs none of this: it reads its build from the page, and reloads itself.
+const native = Platform.OS === 'ios' || Platform.OS === 'android' ? Platform.OS : null;
+const nativeGeneration = native === null ? {} : {
+  build: running.updateId === '' ? null : running.updateId,
+  platform: native,
+  onStale: () => {
+    void checkUpdates();
   }
-  return module;
-}
-const IMAGE = /!\[[^\]]*\]\(([^)\s]+)[^)]*\)/g;
-const LINK = /(?<!!)\[([^\]]*)\]\(([^)\s]+)\)/g;
-interface HelpLinkItem {
-  readonly id: string;
-  readonly label: string;
-  readonly href: string;
-}
+};
 
-/** The `help://` links of a body, each with the page of its topic. */
-function helpLinks(body: string): HelpLinkItem[] {
-  const links: HelpLinkItem[] = [];
-  for (const [, label = '', href = ''] of body.matchAll(LINK)) {
-    const id = helpLinkTarget(href);
-    if (id === null) continue;
-    const [name, topic] = id.split(':');
-    links.push({
-      id,
-      label,
-      href: `/help/${name}/${topic}`
-    });
-  }
-  return links;
-}
+/** The connection and the collections of one signed-in user. */
+export type Db = ReturnType<typeof openDb>;
+function openDb(userId: string) {
+  // The token of each `hello` comes from `auth`. The offline write queue: each write is stored on the device before it
+  // is sent (IndexedDB on the web, SQLite on native: `./queue-storage`), stays on the screen until the server answers,
+  // and survives a reload and a restart. The queue is the user's own: `auth.signOut()` deletes it. With the queue, a
+  // write's transaction settles when the write is stored; a refusal of the server comes through
+  // `connection.queue.onRefused` and `refused()` (the page shows them).
+  const connection = connect({
+    url: wsUrl,
+    auth,
+    queue: queueStorage,
+    ...nativeGeneration
+  });
 
-// A web build gives an image as a URL, a native build as an asset id.
-function imageSource(asset: string | number): ImageSourcePropType {
-  return typeof asset === 'number' ? asset : {
-    uri: asset
+  // `connection.queue` is set: `connect` got a `queue`.
+  const writeQueue = connection.queue;
+  if (writeQueue === undefined) throw new Error('connect made no offline queue');
+
+  // The value that the layout gives to the routes and screens of the packages (`FerrobaseProvider`). The shell makes
+  // its collections through it too, so that the shell and a package share one instance of each collection.
+  const context = createFerrobaseContext(connection, userId);
+
+  // Each collection is registered with the connection, so that the client can put related rows into it and keep them
+  // live. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row
+  // of each note with the notes (a prefetch), and the client keeps the author rows live through one key subscription of
+  // `notes/authors` (the ids that the notes point to). The join on `authorsCollection` reads the rows from the store.
+  const notesCollection = context.collection({
+    package: 'notes',
+    collection: schema.notes
+  });
+  const authorsCollection = context.collection({
+    package: 'notes',
+    collection: schema.authors
+  });
+
+  // The core `users` collection: a user reads the own row whole (it holds the user's role), and only the id and name
+  // of the other rows.
+  const usersCollection = context.collection({
+    collection: ferrobaseSchema.users
+  });
+
+  // The help values of the server (the help tokens and the conditions of hidden topics), asked when a help page first
+  // needs them. The answer never rejects. A failure fails open: the help shows with empty values (each token its
+  // fallback, each topic shown). The loader keeps an answer for the session, and a failure only until the next `ready`
+  // of the connection (a reconnect, or a new token): then the next help page asks again. A new sign-in opens a new Db.
+  const helpValues = helpValuesLoader(serverUrl, () => auth.accessToken());
+  const stopHelpRetry = connection.onReady?.(() => helpValues.retry());
+  const loadHelpValues = (): Promise<HelpValues> => helpValues.load();
+
+  // The live search of the search box: the notes whose title holds every term of the text, newest first. The last term
+  // is also a prefix, so the list follows the user's typing. The empty first text sends nothing: the list starts empty.
+  // The server sends only the notes that the user may read, and keeps the list live as titles change.
+  const notesSearchCollection = createCollection(ferrobaseSearch({
+    connection,
+    package: 'notes',
+    collection: schema.notes,
+    text: '',
+    prefix: true,
+    limit: 20
+  }));
+
+  // A live count of the public notes: one row, because there is no `groupBy`. The server counts the notes that the user
+  // may read, so a private note of another user never counts. The count can lag the list by up to the server's interval.
+  const publicCountCollection = createCollection(ferrobaseAggregate({
+    connection,
+    package: 'notes',
+    collection: schema.notes,
+    where: note => eq(note.private, false),
+    measures: [{
+      fn: 'count',
+      as: 'total'
+    }]
+  }));
+
+  // Ends the Db: the listener of `ready` goes, then the connection closes.
+  const close = () => {
+    stopHelpRetry?.();
+    connection.close();
+  };
+  return {
+    userId,
+    connection,
+    close,
+    context,
+    loadHelpValues,
+    writeQueue,
+    notesCollection,
+    authorsCollection,
+    usersCollection,
+    notesSearchCollection,
+    publicCountCollection
   };
 }
-function HelpImage(t0) {
-  const $ = _c(3);
-  const {
-    source,
-    index
-  } = t0;
-  const t1 = `help-image-${index}`;
-  let t2;
-  if ($[0] !== source || $[1] !== t1) {
-    t2 = <Image testID={t1} source={source} style={styles.image} />;
-    $[0] = source;
-    $[1] = t1;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  return t2;
-}
-function HelpLink(t0) {
-  const $ = _c(6);
-  const {
-    link
-  } = t0;
-  const t1 = `help-link-${link.id}`;
-  let t2;
-  if ($[0] !== link.label) {
-    t2 = <Text style={styles.link}>{link.label}</Text>;
-    $[0] = link.label;
-    $[1] = t2;
-  } else {
-    t2 = $[1];
-  }
-  let t3;
-  if ($[2] !== link.href || $[3] !== t1 || $[4] !== t2) {
-    t3 = <Link href={link.href} testID={t1}>{t2}</Link>;
-    $[2] = link.href;
-    $[3] = t1;
-    $[4] = t2;
-    $[5] = t3;
-  } else {
-    t3 = $[5];
-  }
-  return t3;
-}
+let current: Db | null = null;
 
-/** The body of `topic`: the text with its tokens and glyphs, its images, and its links to other topics. */
-export function HelpView(t0) {
-  const $ = _c(19);
-  const {
-    topic
-  } = t0;
-  let t1;
-  if ($[0] !== topic) {
-    t1 = loadTopic(topic);
-    $[0] = topic;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  const module = use(t1);
-  const t2 = useDb();
-  let t3;
-  if ($[2] !== t2) {
-    t3 = t2.loadHelpValues();
-    $[2] = t2;
-    $[3] = t3;
-  } else {
-    t3 = $[3];
-  }
-  const values = use(t3);
-  let body;
-  let images;
-  let t4;
-  if ($[4] !== module.default || $[5] !== module.images || $[6] !== values.tokens) {
-    body = translateShortcutGlyphs(substituteHelpTokens(module.default, {
-      serverHost,
-      tokens: values.tokens
-    }), apple);
-    images = [...body.matchAll(IMAGE)].map((t5, index) => {
-      const [, t6] = t5;
-      const ref = t6 === undefined ? "" : t6;
-      return <HelpImage key={`${index}:${ref}`} index={index} source={imageSource(resolveHelpImage(module.images, ref, "light"))} />;
-    });
-    t4 = helpLinks(body).map(_temp);
-    $[4] = module.default;
-    $[5] = module.images;
-    $[6] = values.tokens;
-    $[7] = body;
-    $[8] = images;
-    $[9] = t4;
-  } else {
-    body = $[7];
-    images = $[8];
-    t4 = $[9];
-  }
-  const links = t4;
-  let t5;
-  if ($[10] !== topic.title) {
-    t5 = <Text style={styles.title} testID="help-title">{topic.title}</Text>;
-    $[10] = topic.title;
-    $[11] = t5;
-  } else {
-    t5 = $[11];
-  }
-  let t6;
-  if ($[12] !== body) {
-    t6 = <Text testID="help-body">{body}</Text>;
-    $[12] = body;
-    $[13] = t6;
-  } else {
-    t6 = $[13];
-  }
-  let t7;
-  if ($[14] !== images || $[15] !== links || $[16] !== t5 || $[17] !== t6) {
-    t7 = <View style={styles.view}>{t5}{t6}{images}{links}</View>;
-    $[14] = images;
-    $[15] = links;
-    $[16] = t5;
-    $[17] = t6;
-    $[18] = t7;
-  } else {
-    t7 = $[18];
-  }
-  return t7;
+/**
+ * The connection and the collections of `userId`: the same object while the user stays, a new one for another user.
+ * A sign-out (or a session that the server ended, close 4003) closes the connection; the next sign-in opens a new one.
+ */
+export function dbFor(userId: string): Db {
+  if (current?.userId === userId) return current;
+  current?.close();
+  current = openDb(userId);
+  return current;
 }
-function _temp(link, index_0) {
-  return <HelpLink key={`${index_0}:${link.id}`} link={link} />;
-}
-const styles = StyleSheet.create({
-  view: {
-    padding: 16,
-    gap: 12
-  },
-  title: {
-    fontSize: 20,
-    fontWeight: '600'
-  },
-  image: {
-    width: 64,
-    height: 64
-  },
-  link: {
-    textDecorationLine: 'underline'
-  }
+auth.subscribe(() => {
+  if (auth.state !== 'signedOut' || current === null) return;
+  current.close();
+  current = null;
 });
+
+/** The {@link Db} of the signed-in user, which the layout gives to each page that needs one. */
+export const DbContext = createContext<Db | null>(null);
+
+/** The {@link Db} of the signed-in user. Only a page inside the layout's signed-in part calls it. */
+export function useDb() {
+  const db = useContext(DbContext);
+  if (db === null) {
+    throw new Error("useDb needs a signed-in user: the layout gives the Db only then");
+  }
+  return db;
+}

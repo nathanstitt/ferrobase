@@ -73,6 +73,9 @@ export default function Home() {
             <Link testID="go-safe-area" href="/safe-area">
                 <Text>Safe area</Text>
             </Link>
+            <Link testID="go-live" href="/live">
+                <Text>Live query</Text>
+            </Link>
         </View>
     )
 }

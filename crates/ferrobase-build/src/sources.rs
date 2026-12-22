@@ -147,7 +147,8 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
 /// The packages of which a client build has one copy: React and its renderers, the sync client and TanStack DB. Two
 /// copies of React break each hook of the code that imports the second one (its `useContext` has no renderer); two
 /// copies of the client give two `FerrobaseContext`s (a package's `useFerrobase` does not see the shell's provider);
-/// two copies of TanStack DB give collections that the queries of the other copy do not know.
+/// two copies of TanStack DB give collections that the queries of the other copy do not know. One copy is one root and
+/// one file per entry (`OneCopyRoots`): two builds of one package (its CommonJS and its ESM file) are two copies too.
 const ONE_COPY_PACKAGES: [&str; 6] = ["react", "react-dom", "react-native", "@ferrobase/client", "@tanstack/db", "@tanstack/react-db"];
 
 /// The importer from which a build resolves `specifier`, so that it has one copy of each package of
@@ -170,14 +171,54 @@ pub(crate) fn one_copy_origin(app: &Path, importer: &str, specifier: &str, packa
 }
 
 /// The backstop of the one-copy rule: the canonical root of each package of [`ONE_COPY_PACKAGES`] that a build
-/// resolved, with its name in an error. A second root of one name is `client_package_two_copies`: an npm package that
-/// holds its own copy, or any other path that [`one_copy_origin`] does not cover.
+/// resolved, with its name in an error, and the file of each entry of such a package (the bare specifier with no
+/// query: `@tanstack/db`, `react/jsx-runtime`). A second root of one name is `client_package_two_copies`: an npm package
+/// that holds its own copy, or any other path that [`one_copy_origin`] does not cover. A second file of one entry is
+/// too (G47): two builds of one package in one copy, as a `require()` and an `import` of a dual package give, or a
+/// tsconfig alias to one of its files next to a bare import. The files are recorded while the build resolves, and
+/// [`OneCopyRoots::report`] judges them when the build (or a dev compile) has ended, so that its message names every
+/// file and importer whatever the order of resolution. Both maps are under one lock, so that two racing first imports
+/// cannot both be first. A clone shares the maps: the plugin records, the code that ran the build reports.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OneCopyRoots(std::sync::Arc<std::sync::Mutex<OneCopyState>>);
+
+/// The most importers of one file that the message of [`OneCopyRoots::report`] names; it counts the others.
+const LISTED_IMPORTERS: usize = 5;
+
+/// Entry specifier -> canonical file -> (label of the file, labels of its importers).
+type OneCopyFiles = std::collections::BTreeMap<String, std::collections::BTreeMap<PathBuf, (String, std::collections::BTreeSet<String>)>>;
+
 #[derive(Debug, Default)]
-pub(crate) struct OneCopyRoots(std::sync::Mutex<std::collections::BTreeMap<String, (PathBuf, String)>>);
+struct OneCopyState {
+    /// Package name -> (canonical root, label of the copy).
+    roots: std::collections::BTreeMap<String, (PathBuf, String)>,
+    files: OneCopyFiles,
+    /// While a [`OneCopyHold`] lives: `Some`, with the files of the first clear since it started.
+    held: Option<Option<OneCopyFiles>>,
+}
 
 impl OneCopyRoots {
+    /// Forgets each root, for a full build of a dev session, which resolves each import again. A partial scan keeps them:
+    /// it resolves only the changed and new modules, and a new copy that it meets is judged against the roots of the
+    /// session (a package root does not move while an engine lives: an install changes the app's `package.json` or lock
+    /// file, which starts new engines).
+    pub(crate) fn clear_roots(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clear();
+    }
+
+    /// Forgets each file, at the start of each scan (full or partial), so that a package that changed in the session (a
+    /// new entry file) is no second file of what it was. The first clear in a [`OneCopyHold`] keeps the files for it.
+    pub(crate) fn clear_files(&self) {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let files = std::mem::take(&mut state.files);
+        if let Some(kept @ None) = &mut state.held {
+            *kept = Some(files);
+        }
+    }
+
     /// Records the root of the package that `specifier` of `importer` resolved to (`resolved`, a module id), when the
-    /// package is one of [`ONE_COPY_PACKAGES`]. `origin` is the importer from which the build resolved it.
+    /// package is one of [`ONE_COPY_PACKAGES`], and the file of the entry `specifier` with its importer (a second file
+    /// is judged by [`OneCopyRoots::report`]). `origin` is the importer from which the build resolved it.
     ///
     /// # Errors
     /// `BuildError::ClientPackageTwoCopies` when the build has resolved another root of the same name.
@@ -188,27 +229,102 @@ impl OneCopyRoots {
             return Ok(());
         }
         let Ok(canonical) = file.canonicalize() else { return Ok(()) };
-        let mut roots = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if roots.get(name).is_some_and(|(root, _)| in_package_source(root, &canonical)) {
-            return Ok(());
-        }
-        // An alias (`react-native` to `react-native-web` on the web) resolves to a package of another name: no root.
-        let Some(root) = canonical.ancestors().skip(1).find(|dir| package_json_name(dir).as_deref() == Some(name)) else {
-            return Ok(());
-        };
-        let label = one_copy_label(app, origin, name);
-        match roots.get(name) {
-            None => {
-                roots.insert(name.to_string(), (root.to_path_buf(), label));
-                Ok(())
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.roots.get(name).is_some_and(|(root, _)| in_package_source(root, &canonical)) {
+            // An alias (`react-native` to `react-native-web` on the web) resolves to a package of another name: no root.
+            let Some(root) = canonical.ancestors().skip(1).find(|dir| package_json_name(dir).as_deref() == Some(name)) else {
+                return Ok(());
+            };
+            let label = one_copy_label(app, origin, name);
+            match state.roots.get(name) {
+                None => {
+                    state.roots.insert(name.to_string(), (root.to_path_buf(), label));
+                }
+                Some((known, _)) if known == root => {}
+                Some((_, first)) => {
+                    return Err(BuildError::ClientPackageTwoCopies {
+                        package: name.to_string(),
+                        copies: format!("{first} and {label}"),
+                        importer: import_label(app, importer),
+                    });
+                }
             }
-            Some((known, _)) if known == root => Ok(()),
-            Some((_, first)) => Err(BuildError::ClientPackageTwoCopies {
-                package: name.to_string(),
-                copies: format!("{first} and {label}"),
-                importer: import_label(app, importer),
-            }),
         }
+        let entry = specifier.split_once('?').map_or(specifier, |(entry, _)| entry);
+        let file_label = import_label(app, &canonical.to_string_lossy());
+        let importer_label = import_label(app, importer);
+        let files = state.files.entry(entry.to_string()).or_default();
+        files.entry(canonical).or_insert_with(|| (file_label, std::collections::BTreeSet::new())).1.insert(importer_label);
+        Ok(())
+    }
+
+    /// The judgment of the files that the build recorded, when it has ended: a build's `build_end`, and the code that
+    /// takes the plugin's error after a build or a dev compile (which runs no `build_end`).
+    ///
+    /// # Errors
+    /// `BuildError::ClientPackageTwoCopies` for the first entry (by name) with two or more files: each file by name, with
+    /// its importers by name (at most [`LISTED_IMPORTERS`], then how many more), so that the text does not depend on the
+    /// order in which the build resolved them.
+    pub(crate) fn report(&self) -> Result<(), BuildError> {
+        judge(&self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files)
+    }
+
+    /// Holds the files that a lazy compile of a dev session records until [`OneCopyHold::report`] judges them. The
+    /// compile queues a rebuild before its caller can judge them, and that rebuild's `build_start` can run first: while
+    /// the hold lives, the first [`OneCopyRoots::clear_files`] keeps the files it forgets for the hold.
+    pub(crate) fn hold(&self) -> OneCopyHold<'_> {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.held = Some(None);
+        OneCopyHold(self)
+    }
+}
+
+/// See [`OneCopyRoots::hold`]. A drop without [`OneCopyHold::report`] ends the hold (a failed compile queues no rebuild).
+pub(crate) struct OneCopyHold<'a>(&'a OneCopyRoots);
+
+impl OneCopyHold<'_> {
+    /// As [`OneCopyRoots::report`], for the files that the build had recorded when the hold started or a clear came:
+    /// the files of the first clear since the hold, else the files now.
+    ///
+    /// # Errors
+    /// As [`OneCopyRoots::report`].
+    pub(crate) fn report(self) -> Result<(), BuildError> {
+        let mut state = self.0.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.held.take().flatten() {
+            Some(kept) => judge(&kept),
+            None => judge(&state.files),
+        }
+    }
+}
+
+impl Drop for OneCopyHold<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held = None;
+    }
+}
+
+/// The judgment of [`OneCopyRoots::report`] on `files`.
+fn judge(files: &OneCopyFiles) -> Result<(), BuildError> {
+    let Some((entry, files)) = files.iter().find(|(_, files)| files.len() > 1) else { return Ok(()) };
+    let mut named: Vec<(&String, String)> = files.values().map(|(label, importers)| (label, importer_list(importers))).collect();
+    named.sort();
+    let Some((last, importer)) = named.pop() else { return Ok(()) };
+    let mut copies: Vec<String> = named.into_iter().map(|(label, importers)| format!("{label} (imported by {importers})")).collect();
+    copies.push(last.clone());
+    Err(BuildError::ClientPackageTwoCopies {
+        package: package_name(entry).unwrap_or(entry).to_string(),
+        copies: copies.join(" and "),
+        importer,
+    })
+}
+
+/// The importers of a file for the message of [`OneCopyRoots::report`]: the first [`LISTED_IMPORTERS`] by name, then
+/// how many more.
+fn importer_list(importers: &std::collections::BTreeSet<String>) -> String {
+    let listed: Vec<&str> = importers.iter().take(LISTED_IMPORTERS).map(String::as_str).collect();
+    match importers.len().saturating_sub(LISTED_IMPORTERS) {
+        0 => listed.join(", "),
+        more => format!("{} and {more} more", listed.join(", ")),
     }
 }
 
@@ -225,7 +341,7 @@ fn one_copy_label(app: &Path, origin: &str, name: &str) -> String {
 
 /// The name of the importer `importer` in an error: relative to the app inside it, or by its package name and path
 /// (`node_modules/<package>/<path>`) outside it.
-fn import_label(app: &Path, importer: &str) -> String {
+pub(crate) fn import_label(app: &Path, importer: &str) -> String {
     let file = Path::new(importer.split_once('?').map_or(importer, |(file, _)| file));
     if file.starts_with(app) {
         return display(app, file);
@@ -598,6 +714,89 @@ fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G47, R3: files of one entry of a one-copy package are judged when the build has ended. The message names every
+    /// file by name, each with its importers by name (at most `LISTED_IMPORTERS`, then how many more): each order of
+    /// resolution of three files gives the same text.
+    #[test]
+    fn the_files_message_does_not_depend_on_the_order() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap();
+        let package = app.join("node_modules/@tanstack/db");
+        std::fs::create_dir_all(package.join("dist")).unwrap();
+        std::fs::write(app.join("package.json"), "{\"name\": \"tiny\"}").unwrap();
+        std::fs::write(package.join("package.json"), "{\"name\": \"@tanstack/db\"}").unwrap();
+        for file in ["dist/esm.js", "dist/cjs.cjs", "dist/umd.js"] {
+            std::fs::write(package.join(file), "\n").unwrap();
+        }
+        let origin = app.join("package.json").display().to_string();
+        let file = |name: &str| package.join(name).display().to_string();
+        let importer = |name: &str| app.join(name).display().to_string();
+        // (importer, file): seven importers of the ESM file (two past the cap), one of each other file.
+        let mut imports: Vec<(String, String)> =
+            ["app/e1.tsx", "app/e2.tsx", "app/e3.tsx", "app/e4.tsx", "app/e5.tsx", "app/e6.tsx", "app/e7.tsx"]
+                .into_iter()
+                .map(|name| (importer(name), file("dist/esm.js")))
+                .collect();
+        imports.push((importer("app/c.tsx"), file("dist/cjs.cjs")));
+        imports.push((importer("app/u.tsx"), file("dist/umd.js")));
+        let mut texts = std::collections::BTreeSet::new();
+        for order in [imports.clone(), imports.iter().rev().cloned().collect()] {
+            let roots = OneCopyRoots::default();
+            for (from, to) in &order {
+                assert!(roots.check(&app, from, &origin, "@tanstack/db", to).is_ok(), "check judged a file before the end");
+            }
+            texts.insert(roots.report().map_or_else(|error| error.to_string(), |()| "no error".to_string()));
+        }
+        assert_eq!(texts.len(), 1, "the orders gave other texts: {texts:#?}");
+        let text = texts.into_iter().next().unwrap_or_default();
+        let want = "node_modules/@tanstack/db/dist/cjs.cjs (imported by app/c.tsx) and node_modules/@tanstack/db/dist/esm.js \
+                    (imported by app/e1.tsx, app/e2.tsx, app/e3.tsx, app/e4.tsx, app/e5.tsx and 2 more) and node_modules/@tanstack/db/dist/umd.js \
+                    (imported by app/u.tsx)";
+        assert!(text.contains(want), "{text}");
+        assert!(!text.contains(app.to_str().unwrap()), "{text}");
+        // Another entry of the package (`@tanstack/db/sub`) and the same file again are no second file.
+        let one_file = OneCopyRoots::default();
+        one_file.check(&app, &importer("app/e1.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
+        one_file.check(&app, &importer("app/e2.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
+        one_file.check(&app, &importer("app/e2.tsx"), &origin, "@tanstack/db/sub", &file("dist/cjs.cjs")).unwrap();
+        one_file.report().unwrap();
+    }
+
+    /// A lazy compile of a dev session queues a rebuild before its caller judges the files that it recorded. The
+    /// rebuild's `build_start` (a `clear`) can run first: the held files are still judged, and the files of that
+    /// rebuild are not.
+    #[test]
+    fn a_held_compile_is_judged_after_a_clear() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap();
+        let package = app.join("node_modules/@tanstack/db");
+        std::fs::create_dir_all(package.join("dist")).unwrap();
+        std::fs::write(app.join("package.json"), "{\"name\": \"tiny\"}").unwrap();
+        std::fs::write(package.join("package.json"), "{\"name\": \"@tanstack/db\"}").unwrap();
+        for file in ["dist/esm.js", "dist/cjs.cjs"] {
+            std::fs::write(package.join(file), "\n").unwrap();
+        }
+        let origin = app.join("package.json").display().to_string();
+        let file = |name: &str| package.join(name).display().to_string();
+        let importer = |name: &str| app.join(name).display().to_string();
+        let roots = OneCopyRoots::default();
+        let hold = roots.hold();
+        roots.check(&app, &importer("app/a.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
+        roots.check(&app, &importer("app/b.tsx"), &origin, "@tanstack/db", &file("dist/cjs.cjs")).unwrap();
+        roots.clear_files();
+        roots.check(&app, &importer("app/c.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
+        let text = hold.report().map_or_else(|error| error.to_string(), |()| "no error".to_string());
+        let want = "node_modules/@tanstack/db/dist/cjs.cjs (imported by app/b.tsx) and node_modules/@tanstack/db/dist/esm.js";
+        assert!(text.contains(want), "{text}");
+        assert!(!text.contains("app/c.tsx"), "{text}");
+        // With the hold gone, a clear forgets each file, and a new hold starts from what the build records after it.
+        roots.clear_files();
+        roots.report().unwrap();
+        let hold = roots.hold();
+        roots.check(&app, &importer("app/c.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
+        hold.report().unwrap();
+    }
 
     /// The path of a file that was opened through a link is the target at the open: a new target of the link after
     /// the open does not change it (the race of the review of Task 18, concern 4).
