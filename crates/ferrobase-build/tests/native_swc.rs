@@ -1,12 +1,12 @@
 //! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
-//! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
+//! worklets transform, and the block-scoping and async lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
 use crate::{hermes_vm, worklets};
 
 use ferrobase_build::{
-    BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_compile_for_tests,
-    native_module_for_tests, native_source_transforms_for_tests, native_step_texts_for_tests, needs_worklets_for_tests,
-    strip_flow_for_tests, worklet_directives_for_tests, worklets_for_tests,
+    BuildError, HermesCompiler, ReactCompilerReport, codegen_for_tests, hermes_compile_for_tests, is_codegen_spec_for_tests,
+    lower_block_scoping_for_tests, native_compile_for_tests, native_module_for_tests, native_source_transforms_for_tests,
+    native_step_texts_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklet_directives_for_tests, worklets_for_tests,
 };
 use ferrobase_react_compiler::{Options, Outlining};
 
@@ -164,17 +164,18 @@ fn the_hermes_lowering_lowers_async_functions_and_generators() {
 /// G39: hermesc compiles the lowered text, and the Hermes VM runs it: the lowered generators give their values, in
 /// order, to the lowered `for await`; `break` runs the generator's `finally`, a throw reaches the consumer, and `this`
 /// and `arguments` are the generator's.
-#[test]
-fn the_lowered_async_generators_run_in_hermes() {
+#[tokio::test]
+async fn the_lowered_async_generators_run_in_hermes() {
     let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
     let work = ferrobase_testlog::private_tempdir();
     let js = work.path().join("x.js");
     std::fs::write(&js, &out).unwrap();
     let hermesc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/hermesc/hermesc");
     assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
-    let compiled =
-        std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(work.path().join("x.hbc")).arg(&js).output().unwrap();
-    assert!(compiled.status.success(), "hermesc failed: {}", String::from_utf8_lossy(&compiled.stderr));
+    // The compile step of the production build, with its flags.
+    if let Err(error) = hermes_compile_for_tests(&HermesCompiler { path: hermesc }, &js, &work.path().join("x.hbc")).await {
+        panic!("hermesc failed: {error}");
+    }
     let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
     let run = std::process::Command::new(&vm).arg(&js).output().unwrap();
     assert!(run.status.success(), "the Hermes VM failed: {}", String::from_utf8_lossy(&run.stderr));

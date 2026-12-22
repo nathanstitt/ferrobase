@@ -289,6 +289,35 @@ async fn n2_a_lowered_patch_has_no_async_generator() {
     }
 }
 
+/// G39: a lowered patch of an async generator runs in the Hermes VM after the lowered chunk: the patch defines the
+/// helpers again (ruling R2), and the new generator gives the new value.
+#[tokio::test]
+async fn n2_a_lowered_patch_with_an_async_generator_runs_in_the_hermes_vm() {
+    let index = "import { g } from './agen.js';\nasync function main() { const out = []; for await (const n of g()) out.push(n); print('chunk ' + out.join(',')) }\nmain().catch((e) => print('error ' + e));\n";
+    let (_dir, root) = plain_app_with_packages(&[], index);
+    let agen = root.join("agen.js");
+    std::fs::write(&agen, "export async function* g() { yield 1 }\nif (import.meta.hot) import.meta.hot.accept();\n").unwrap();
+    let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    let lowered = lower(&output(Platform::Ios, &task).chunk).unwrap();
+    dev.register_client(CLIENT).await;
+    std::fs::write(&agen, "export async function* g() { yield 2 }\nif (import.meta.hot) import.meta.hot.accept();\n").unwrap();
+    let task = dev.change(&[update(agen)]).await;
+    output(Platform::Ios, &task);
+    let patch = the_patch(Platform::Ios, &task);
+    assert!(patch.code.contains("function _wrap_async_generator("), "the patch has no helper: {}", patch.code);
+    let url = ferrobase_build::dev::payload_url(1, &patch.file);
+    let apply = format!(
+        "globalThis.__payloads[{url}] = {code};\nglobalThis.__ferrobase_dev__.applyJs({{ url: {url}, seq: {seq}, changedIds: {ids} }}).then(function (r) {{ return globalThis.__rolldown_runtime__.loadExports('agen.js').g().next().then(function (s) {{ print('applied ' + r + ' ' + s.value); }}); }}).then(null, function (e) {{ print('failed ' + e); }});\n",
+        url = serde_json::Value::from(url.as_str()),
+        code = serde_json::Value::from(patch.code.as_str()),
+        seq = patch.seq,
+        ids = serde_json::Value::from(patch.changed_ids.clone()),
+    );
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{PHASE_2}\n{apply}"));
+    assert_eq!(printed.trim_end(), "chunk 1\napplied refresh 2", "{printed}");
+    dev.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn n2_a_lowered_patch_has_no_block_scoped_loop_binding() {
     let app = App::new();
