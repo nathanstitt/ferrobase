@@ -279,7 +279,8 @@ async fn the_dev_build_gives_a_worklet_its_closure_and_the_footer_follows_it() {
     assert!(module.contains("compiler-runtime"), "the route is not compiled:\n{module}");
     let found = worklets::check(&lazy.code);
     assert!(found.problems.is_empty(), "{:?}\n{module}", found.problems);
-    assert!(found.closures.iter().any(|closure| closure == &["sv"]), "{found:?}\n{module}");
+    assert_eq!(found.worklets, 1, "the updater is the one worklet:\n{module}");
+    assert_eq!(found.closures, [vec!["sv".to_string()]], "{found:?}\n{module}");
     assert!(!module.contains("__initData"), "{module}");
     let closure = module.find("__closure").unwrap_or_else(|| panic!("no __closure:\n{module}"));
     let hash = module.rfind("__workletHash").unwrap_or_else(|| panic!("no __workletHash:\n{module}"));
