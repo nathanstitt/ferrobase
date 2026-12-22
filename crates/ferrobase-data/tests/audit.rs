@@ -4,23 +4,38 @@
 //!
 //! Test rules: no sleep, no time bound, no random input. Each data directory is a private (0700) tempdir.
 use crate::events;
+use crate::scripted;
 use crate::support;
 
 use std::sync::{Arc, Mutex};
 
 use ferrobase_data::{
-    AuditEntry, AuditSet, Authority, CollectionName, Commit, Database, Op, Options, Origin, PackageName, Row, Schema, SqlValue, Value,
-    test_id,
+    AuditEntry, AuditSet, Authority, CollectionName, Commit, Database, HookError, HookTable, Op, Options, Origin, PackageName, Row, RowId,
+    Schema, SqlValue, TxReply, TxRequest, User, Value, test_id,
 };
+use scripted::{Script, Scripted};
+use serde_json::json;
 
 /// The core collection `audit`, as `crates/ferrobase/core/schema.compiled.json` has it.
 const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
-/// `demo/items`, registered with its field `title`.
-const DEMO: &str = r#"{"formatVersion":6,"collections":{"items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
+/// `demo/items`, registered with its fields `title`, `body` and `project` (the parent), not `note`. An item goes with its
+/// project (`cascade`). `demo/projects` is not registered.
+const DEMO: &str = r#"{"formatVersion":6,"collections":{
+    "projects":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
+    "items":{"fields":{
+        "title":{"type":"text","required":false},
+        "body":{"type":"text","required":false},
+        "note":{"type":"text","required":false},
+        "project":{"type":"relation","target":"projects","required":false,"onDelete":"cascade"}
+    },"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 fn items() -> CollectionName {
     CollectionName::parse("demo/items").unwrap()
+}
+
+fn projects() -> CollectionName {
+    CollectionName::parse("demo/projects").unwrap()
 }
 
 fn audit() -> CollectionName {
@@ -30,7 +45,8 @@ fn audit() -> CollectionName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), DEMO).unwrap()).unwrap();
-    schema.set_audit(AuditSet::new([(items(), AuditEntry { fields: vec!["title".into()], parent: None })]));
+    let entry = AuditEntry { fields: vec!["title".into(), "body".into(), "project".into()], parent: Some("project".into()) };
+    schema.set_audit(AuditSet::new([(items(), entry)]));
     schema.validate().unwrap();
     schema
 }
@@ -125,4 +141,269 @@ fn a_change_that_the_audit_log_cannot_record_fails_the_commit() {
     assert_eq!(title, "FF", "the statement rolled back");
     let logged = events::with_field("record", &test_id("bad-item"));
     assert!(logged.iter().any(|event| event.fields.get("code").map(String::as_str) == Some("audit_unrecordable")), "{logged:?}");
+}
+
+fn alice() -> User {
+    ferrobase_data::test_user(test_id("alice"), "member")
+}
+
+/// An origin with alice as the caller.
+fn alice_origin(request_id: &str) -> Origin {
+    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+/// An item with all its fields; `project` is the short id of its project.
+fn full_item(short: &str, title: &str, body: &str, note: &str, project: &str) -> Op {
+    let row: Row = [
+        ("id".to_string(), text(&test_id(short))),
+        ("title".to_string(), text(title)),
+        ("body".to_string(), text(body)),
+        ("note".to_string(), text(note)),
+        ("project".to_string(), text(&test_id(project))),
+    ]
+    .into();
+    Op::Insert { collection: items(), row }
+}
+
+fn project(short: &str) -> Op {
+    let row: Row = [("id".to_string(), text(&test_id(short))), ("name".to_string(), text(short))].into();
+    Op::Insert { collection: projects(), row }
+}
+
+fn set(short: &str, field: &str, value: &str) -> Op {
+    Op::Update { collection: items(), id: RowId::from(test_id(short)), set: [(field.to_string(), text(value))].into() }
+}
+
+fn remove(collection: CollectionName, short: &str) -> Op {
+    Op::Delete { collection, id: RowId::from(test_id(short)) }
+}
+
+/// One stored audit row, with no `id` and no `at`.
+#[derive(Debug, PartialEq)]
+struct Audited {
+    seq: i64,
+    op: String,
+    collection: String,
+    record: String,
+    parent: Option<String>,
+    actor_kind: String,
+    actor: Option<String>,
+    changes: serde_json::Value,
+}
+
+/// Each stored audit row, in commit order, then by record.
+fn audited(db: &Database) -> Vec<Audited> {
+    db.with_writer(|conn| {
+        let mut statement = conn
+            .prepare("SELECT _seq, op, collection, record, parent, actor_kind, actor, changes FROM audit ORDER BY _seq, collection, record")
+            .unwrap();
+        statement
+            .query_map([], |r| {
+                let changes: String = r.get(7)?;
+                Ok(Audited {
+                    seq: r.get(0)?,
+                    op: r.get(1)?,
+                    collection: r.get(2)?,
+                    record: r.get(3)?,
+                    parent: r.get(4)?,
+                    actor_kind: r.get(5)?,
+                    actor: r.get(6)?,
+                    changes: serde_json::from_str(&changes).unwrap(),
+                })
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    })
+    .unwrap()
+}
+
+/// The audit rows of the commit `seq`.
+fn audited_at(db: &Database, seq: u64) -> Vec<Audited> {
+    let seq = i64::try_from(seq).unwrap();
+    audited(db).into_iter().filter(|row| row.seq == seq).collect()
+}
+
+/// The expected audit row of the item `short` at the commit `seq`, written by the system.
+fn system_row(seq: u64, op: &str, short: &str, parent: Option<&str>, changes: serde_json::Value) -> Audited {
+    Audited {
+        seq: i64::try_from(seq).unwrap(),
+        op: op.into(),
+        collection: items().to_string(),
+        record: test_id(short),
+        parent: parent.map(test_id),
+        actor_kind: "system".into(),
+        actor: None,
+        changes,
+    }
+}
+
+/// D3: a delete records the last value of each registered field (not `note`), and its `parent` is the old value of
+/// the parent field.
+#[test]
+fn a_delete_records_the_last_values_and_the_old_parent() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![project("p1"), full_item("d1", "title", "body", "note", "p1")]).unwrap();
+
+    let seq = fx.db.write_as(&Authority::Full, vec![remove(items(), "d1")]).unwrap();
+
+    let changes = json!({ "title": ["title", null], "body": ["body", null], "project": [test_id("p1"), null] });
+    assert_eq!(audited_at(&fx.db, seq), [system_row(seq, "delete", "d1", Some("p1"), changes)]);
+}
+
+/// D4: a raw SQL update of a registered field writes a row.
+#[test]
+fn a_raw_sql_update_writes_a_row() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![insert("r1", "old")]).unwrap();
+
+    fx.db.sql(origin(), "UPDATE demo_items SET title = 'new' WHERE id = ?", &[SqlValue::Text(test_id("r1"))]).unwrap();
+
+    let seq = fx.db.seq().unwrap();
+    assert_eq!(audited_at(&fx.db, seq), [system_row(seq, "update", "r1", None, json!({ "title": ["old", "new"] }))]);
+}
+
+/// D5: the transaction of server code (`db.transaction` of JS) writes one row for each record at its commit, with its
+/// caller as the actor: the writes of its requests merge.
+#[test]
+fn a_transaction_of_server_code_writes_its_rows_at_its_commit() {
+    let fx = open();
+    let tx = fx.db.transaction(alice_origin("audit-tx"), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    for ops in [vec![insert("t1", "one")], vec![set("t1", "title", "two")]] {
+        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops }), TxReply::Written(_)));
+    }
+    // A reader: the writer is held by the open transaction.
+    let read = fx.db.find_records(&Authority::Full, &audit(), None, &[], None).unwrap();
+    assert!(read.is_empty(), "no row before the commit: {read:?}");
+
+    let reply = tx.request(TxRequest::Commit { key: None });
+    let TxReply::Committed(seq) = reply else { panic!("the transaction commits: {reply:?}") };
+
+    let row = Audited {
+        actor_kind: "user".into(),
+        actor: Some(test_id("alice")),
+        ..system_row(seq, "create", "t1", None, json!({ "title": [null, "two"] }))
+    };
+    assert_eq!(audited(&fx.db), [row]);
+}
+
+/// D6: a system batch (`Database::system_write`) writes a row, with the system as the actor.
+#[test]
+fn a_system_batch_writes_a_row() {
+    let fx = open();
+
+    let (seq, ()) = fx.db.system_write(vec![insert("s1", "made")], |_| Ok(())).unwrap();
+
+    assert_eq!(audited(&fx.db), [system_row(seq, "create", "s1", None, json!({ "title": [null, "made"] }))]);
+}
+
+/// D7: the delete of a project deletes its items by the foreign key (`cascade`): each item gets a delete row with the
+/// project as its parent. The project is not registered: it gets no row.
+#[test]
+fn a_cascaded_delete_writes_a_row_for_each_record() {
+    let fx = open();
+    fx.db
+        .write_as(&Authority::Full, vec![project("p1"), full_item("c1", "one", "a", "x", "p1"), full_item("c2", "two", "b", "y", "p1")])
+        .unwrap();
+
+    let seq = fx.db.write_as(&Authority::Full, vec![remove(projects(), "p1")]).unwrap();
+
+    let parent = test_id("p1");
+    let mut expected = vec![
+        system_row(seq, "delete", "c1", Some("p1"), json!({ "title": ["one", null], "body": ["a", null], "project": [parent, null] })),
+        system_row(seq, "delete", "c2", Some("p1"), json!({ "title": ["two", null], "body": ["b", null], "project": [parent, null] })),
+    ];
+    expected.sort_by(|a, b| a.record.cmp(&b.record));
+    assert_eq!(audited_at(&fx.db, seq), expected);
+}
+
+/// D8: two updates of one record in one batch write one row: the old value of the first, the new value of the last.
+#[test]
+fn two_updates_of_one_record_in_one_batch_write_one_row() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![insert("u1", "a")]).unwrap();
+
+    let seq = fx.db.write_as(&Authority::Full, vec![set("u1", "title", "b"), set("u1", "title", "c")]).unwrap();
+
+    assert_eq!(audited_at(&fx.db, seq), [system_row(seq, "update", "u1", None, json!({ "title": ["a", "c"] }))]);
+}
+
+/// D9: an item that one batch creates and deletes gets no row. The batch also creates a project, so that it commits.
+#[test]
+fn a_create_and_a_delete_in_one_batch_write_no_row() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+
+    let seq = fx.db.write_as(&Authority::Full, vec![insert("x1", "gone"), remove(items(), "x1"), project("p9")]).unwrap();
+
+    assert_eq!(seq, before + 1, "the batch commits");
+    assert_eq!(audited(&fx.db), []);
+}
+
+/// D10: an update of a field that is not registered (`note`) writes no row; the update commits.
+#[test]
+fn an_update_of_an_unregistered_field_only_writes_no_row() {
+    let fx = open();
+    let made = fx.db.write_as(&Authority::Full, vec![insert("n1", "kept")]).unwrap();
+
+    let seq = fx.db.write_as(&Authority::Full, vec![set("n1", "note", "changed")]).unwrap();
+
+    assert_eq!(seq, made + 1, "the update commits");
+    assert_eq!(audited(&fx.db).into_iter().map(|row| row.seq).collect::<Vec<_>>(), [i64::try_from(made).unwrap()], "the create only");
+}
+
+/// D11: a batch whose `beforeCommit` hook writes and then rejects rolls back: no row of the batch or of the hook.
+#[test]
+fn a_batch_that_a_hook_rejects_writes_no_row() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![insert("k1", "kept")]).unwrap();
+    let before = audited(&fx.db);
+    let hook: Script = Arc::new(|_, tx, session, _| {
+        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![set("k1", "title", "hook")] }, session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Err(HookError::Rejected { reason: "no".into(), message: "no".into(), field: None })
+    });
+    let table = HookTable { before_commit: vec![(0, items())], ..HookTable::default() };
+    let (session, seen) = Scripted::boxed(table, vec![hook]);
+
+    let error = fx
+        .db
+        .write_keyed_with(&Authority::User(alice()), alice_origin("rejected"), None, vec![insert("h1", "new")], Some(session))
+        .unwrap_err();
+
+    assert_eq!((error.code(), seen.count()), ("rejected", 1), "{error}");
+    assert_eq!(audited(&fx.db), before, "no row");
+    assert!(fx.db.get_record(&Authority::Full, &items(), &RowId::from(test_id("h1"))).unwrap().is_none(), "the batch rolled back");
+}
+
+/// D12: a value whose JSON text is longer than 1 KiB is stored as its size in bytes; a value of exactly 1 KiB is kept.
+#[test]
+fn a_value_over_one_kib_is_stored_as_its_size() {
+    let fx = open();
+    // The JSON text of a string is the string and its two quotes.
+    let kept = "k".repeat(1024 - 2);
+    let long = "l".repeat(1025 - 2);
+    assert_eq!((serde_json::to_string(&kept).unwrap().len(), serde_json::to_string(&long).unwrap().len()), (1024, 1025));
+    let row: Row = [("id".to_string(), text(&test_id("v1"))), ("title".to_string(), text(&kept)), ("body".to_string(), text(&long))].into();
+
+    let seq = fx.db.write_as(&Authority::Full, vec![Op::Insert { collection: items(), row }]).unwrap();
+
+    let changes = json!({ "title": [null, kept], "body": [null, { "_truncated": 1025 }] });
+    assert_eq!(audited(&fx.db), [system_row(seq, "create", "v1", None, changes)]);
+}
+
+/// D13: a write of a collection that is not registered writes no row; it commits.
+#[test]
+fn a_write_of_an_unregistered_collection_writes_no_row() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+
+    let seq = fx.db.write_as(&Authority::Full, vec![project("p1")]).unwrap();
+
+    assert_eq!(seq, before + 1, "the write commits");
+    assert_eq!(audited(&fx.db), []);
 }
