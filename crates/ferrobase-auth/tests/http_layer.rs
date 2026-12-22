@@ -341,16 +341,19 @@ fn throttle_windows() {
     throttle.check(LimitClass::A, &there).expect("class A did not count the failures of class T");
     clock.advance(Duration::from_secs(15 * 60));
     throttle.check(LimitClass::T, &there).expect("the window passed");
-    // Class S: 5 wrong setup tokens lock the route for 10 minutes.
+    // Class S: 5 wrong setup tokens of one address lock the route for that address for 10 minutes; another address is
+    // not locked.
+    let setter = address("198.51.100.9");
     for _ in 0..5 {
-        throttle.fail(LimitClass::S, &ThrottleKey::Server);
+        throttle.fail(LimitClass::S, &setter);
     }
-    let retry = limited(throttle.check(LimitClass::S, &ThrottleKey::Server));
+    let retry = limited(throttle.check(LimitClass::S, &setter));
     assert_eq!(retry, 600);
+    throttle.check(LimitClass::S, &address("198.51.100.10")).expect("another address is not locked");
     clock.advance(Duration::from_secs(9 * 60));
-    limited(throttle.check(LimitClass::S, &ThrottleKey::Server));
+    limited(throttle.check(LimitClass::S, &setter));
     clock.advance(Duration::from_secs(60));
-    throttle.check(LimitClass::S, &ThrottleKey::Server).expect("10 minutes passed");
+    throttle.check(LimitClass::S, &setter).expect("10 minutes passed");
 }
 
 fn clock_now(clock: &TestClock) -> i64 {

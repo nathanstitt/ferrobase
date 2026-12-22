@@ -1,0 +1,4 @@
+#!/bin/sh
+# The adb of Maestro on iOS (lib/maestro.sh): it refuses, so that Maestro cannot start an adb server in its sandbox.
+echo "adb is not available to Maestro on iOS (e2e-native/lib/maestro.sh)" >&2
+exit 1

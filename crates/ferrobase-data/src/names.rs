@@ -112,6 +112,10 @@ pub enum NameError {
 /// reserved, so no package can have it.
 pub const BUILTIN_PACKAGE: &str = "ferrobase";
 
+/// The owner of the migrations of the app project itself (`<app>/migrations`: they add the extra fields of `users` that
+/// `<app>/users.ts` declares). It is reserved, so no package can have it; it owns no collection and no table.
+pub const APP_PACKAGE: &str = "app";
+
 /// The longest package name, in bytes (spec 6.1).
 pub const MAX_PACKAGE_NAME_BYTES: usize = 32;
 
@@ -245,6 +249,18 @@ impl PackageName {
     #[must_use]
     pub fn is_builtin(&self) -> bool {
         self.0 == BUILTIN_PACKAGE
+    }
+
+    /// The app project [`APP_PACKAGE`], the owner of the app's own migrations. No [`CollectionName`] is made of it.
+    #[must_use]
+    pub fn app() -> PackageName {
+        PackageName(APP_PACKAGE.to_string())
+    }
+
+    /// True for the app project.
+    #[must_use]
+    pub fn is_app(&self) -> bool {
+        self.0 == APP_PACKAGE
     }
 
     /// The text.
@@ -476,6 +492,18 @@ mod tests {
     use super::{
         CollectionName, NameError, PackageName, RESERVED_PACKAGE_NAMES, UlidMaker, first_table_word, is_ulid, job_ulid, new_ulid, test_id,
     };
+
+    /// The app project owns the app's migrations: it is reserved, so no package parses to it, and it is not the built-in
+    /// package.
+    #[test]
+    fn the_app_owner_is_reserved_and_is_no_builtin() {
+        let app = PackageName::app();
+        assert_eq!(app.as_str(), "app");
+        assert!(app.is_app());
+        assert!(!app.is_builtin());
+        assert_eq!(PackageName::parse("app"), Err(NameError::ReservedPackage("app".into())));
+        assert!(!PackageName::builtin().is_app());
+    }
 
     /// N1: the form `^[a-z][a-z0-9]{0,31}$`; a name of 32 bytes is the longest.
     #[test]

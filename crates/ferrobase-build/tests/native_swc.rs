@@ -1,12 +1,12 @@
 //! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
-//! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
+//! worklets transform, and the block-scoping and async lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
-use crate::worklets;
+use crate::{hermes_vm, worklets};
 
 use ferrobase_build::{
-    BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_compile_for_tests,
-    native_module_for_tests, native_source_transforms_for_tests, native_step_texts_for_tests, needs_worklets_for_tests,
-    strip_flow_for_tests, worklet_directives_for_tests, worklets_for_tests,
+    BuildError, HermesCompiler, ReactCompilerReport, codegen_for_tests, hermes_compile_for_tests, is_codegen_spec_for_tests,
+    lower_block_scoping_for_tests, native_compile_for_tests, native_module_for_tests, native_source_transforms_for_tests,
+    native_step_texts_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklet_directives_for_tests, worklets_for_tests,
 };
 use ferrobase_react_compiler::{Options, Outlining};
 
@@ -105,6 +105,83 @@ fn block_scoping_error_is_a_native_transform_error() {
     assert!(matches!(error, BuildError::NativeTransform { step: "block-scoping", .. }), "{error:?}");
 }
 
+/// Async generators of each form (a declaration, `yield*` of another one, a method), with `for await` in async
+/// functions, a plain async function, and the hard cases: an async arrow with `await` and one with `for await` inside
+/// an async generator, a `break` out of `for await` (the generator's `finally` runs), a throw that the consumer
+/// catches, `this` in a method generator and `arguments` in a function generator. Then async functions of the other
+/// forms: an async arrow that reads `this` and `arguments` of its enclosing function, a class async method `m`, an async
+/// method that calls `super`, and an async arrow with no parentheses.
+const ASYNC_GENERATORS: &str = concat!(
+    "async function* inner(){ yield 2; yield 3 }\n",
+    "async function* numbers(){ yield 1; yield* inner() }\n",
+    "const o = { async *gen(){ yield 4 } };\n",
+    "async function plain(){ return 5 }\n",
+    "async function* g(xs){ const f = async () => { await 0; return 10 }; for (const x of xs) yield await f() + x }\n",
+    "async function* h(xs){ const sum = async () => { let t = 0; for await (const v of inner()) t += v; return t }; for (const x of xs) yield (await sum()) + x }\n",
+    "async function* fin(){ try { yield 'a'; yield 'b' } finally { print('finally') } }\n",
+    "async function* bad(){ yield 'x'; throw new Error('boom') }\n",
+    "const obj = { k: 7, async *m(){ yield this.k } };\n",
+    "async function* args(){ yield arguments.length; yield arguments[1] }\n",
+    "function outer(){ const f = async () => { await 0; return this.k + arguments[0] }; return f() }\n",
+    "class C { constructor(){ this.v = 30 } async m(){ await 0; return this.v } }\n",
+    "class B { async base(){ return 40 } }\n",
+    "class D extends B { async base(){ return (await super.base()) + 1 } }\n",
+    "const inc = async x => (await x) + 1;\n",
+    "async function main(){ const out=[];\n",
+    " for await (const n of numbers()) out.push(n);\n",
+    " for await (const n of o.gen()) out.push(n);\n",
+    " out.push(await plain());\n",
+    " for await (const n of g([1, 2])) out.push(n);\n",
+    " for await (const n of h([1])) out.push(n);\n",
+    " for await (const v of fin()) { out.push(v); break }\n",
+    " try { for await (const v of bad()) out.push(v) } catch (e) { out.push(e.message) }\n",
+    " for await (const v of obj.m()) out.push(v);\n",
+    " for await (const v of args(8, 9)) out.push(v);\n",
+    " out.push(await outer.call({ k: 20 }, 1));\n",
+    " out.push(await new C().m());\n",
+    " out.push(await new D().base());\n",
+    " out.push(await inc(49));\n",
+    " print(out.join(',')) }\n",
+    "main().catch(e => print('error ' + e));\n",
+);
+
+/// G39: Hermes has no async generators, so the lowering for Hermes lowers them, and with them every async function, as
+/// Metro's preset does (SWC's lowering of async generators alone leaves an async arrow inside one broken).
+#[test]
+fn the_hermes_lowering_lowers_async_functions_and_generators() {
+    let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
+    assert!(!out.contains("async function"), "{out}");
+    assert!(!out.contains("async ("), "{out}");
+    assert!(!out.contains("async x =>"), "{out}");
+    assert!(!out.contains("async x=>"), "{out}");
+    assert!(!out.contains("async m("), "{out}");
+    assert!(!out.contains("async base("), "{out}");
+    assert!(!out.contains("async *"), "{out}");
+    assert!(!out.contains("async*"), "{out}");
+    assert!(out.contains("_wrap_async_generator"), "{out}");
+}
+
+/// G39: hermesc compiles the lowered text, and the Hermes VM runs it: the lowered generators give their values, in
+/// order, to the lowered `for await`; `break` runs the generator's `finally`, a throw reaches the consumer, and `this`
+/// and `arguments` are the generator's.
+#[tokio::test]
+async fn the_lowered_async_generators_run_in_hermes() {
+    let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
+    let work = ferrobase_testlog::private_tempdir();
+    let js = work.path().join("x.js");
+    std::fs::write(&js, &out).unwrap();
+    let hermesc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    // The compile step of the production build, with its flags.
+    if let Err(error) = hermes_compile_for_tests(&HermesCompiler { path: hermesc }, &js, &work.path().join("x.hbc")).await {
+        panic!("hermesc failed: {error}");
+    }
+    let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
+    let run = std::process::Command::new(&vm).arg(&js).output().unwrap();
+    assert!(run.status.success(), "the Hermes VM failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "finally\n1,2,3,4,5,11,12,6,a,x,boom,7,2,9,21,30,41,50");
+}
+
 #[test]
 fn worklet_function_gets_its_workletized_form() {
     let out = worklets_for_tests("app/w.js", "function f(){'worklet';return 1}\nexport { f }\n", WORKLETS_VERSION).unwrap();
@@ -178,13 +255,35 @@ fn needs_worklets_takes_app_code_and_the_worklets_packages() {
     assert!(needs_worklets_for_tests("/a/node_modules/react-native-worklets/src/x.js", "'worklet'"));
     assert!(!needs_worklets_for_tests("/a/app/index.tsx", "export const a = 1"));
     assert!(!needs_worklets_for_tests("/a/app/data.json", "\"worklet\""));
+    assert!(needs_worklets_for_tests("/a/app/g.tsx", "Gesture.Tap().onEnd(() => go())"));
 }
 
+/// G43: a package other than Reanimated and worklets can ship worklets in source (react-native-gesture-handler's
+/// hooks, a package of One's apps); the native build runs the pass on each script whose text has a worklet or an
+/// auto-worklet position, except React and React Native themselves.
 #[test]
-fn needs_worklets_is_false_for_a_dependency_other_than_reanimated() {
-    assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "function f(){'worklet'}"));
-    assert!(!needs_worklets_for_tests("/a/node_modules/react-native-reanimated-extra/index.js", "'worklet'"));
-    assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "require('react-native-reanimated')"));
+fn needs_worklets_takes_a_package_that_ships_worklets() {
+    assert!(needs_worklets_for_tests("/a/node_modules/other/index.js", "function f(){'worklet'}"));
+    assert!(needs_worklets_for_tests("/a/node_modules/other/index.js", "require('react-native-reanimated')"));
+    assert!(needs_worklets_for_tests(
+        "/a/node_modules/react-native-gesture-handler/src/handlers/gestures/panGesture.ts",
+        "function c(){ 'worklet'; }"
+    ));
+    assert!(needs_worklets_for_tests("/a/node_modules/lib/x.js", "Gesture.Pan().onUpdate((e) => go(e))"));
+    assert!(needs_worklets_for_tests("/a/node_modules/lib/x.js", "R.usePanGesture({ onUpdate: (e) => go(e) })"));
+    assert!(needs_worklets_for_tests("/a/node_modules/lib/x.mjs", "runOnUI(() => go())"));
+    assert!(needs_worklets_for_tests("/a/node_modules/lib/x.cjs", "FadeIn.duration(1).withCallback(f)"));
+
+    assert!(!needs_worklets_for_tests("/a/node_modules/lib/x.js", "input.onChange(v)"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/lib/x.js", "Gesture.Pan()"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/lib/x.js", "x.onUpdateAll()"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/lib/x.js", "withCallback(f)"));
+    for package in ["react-native", "react", "react-dom", "@react-native/virtualized-lists", "react-native-web"] {
+        let id = format!("/a/node_modules/{package}/Libraries/x.js");
+        assert!(!needs_worklets_for_tests(&id, "'worklet'"), "{id}");
+    }
+    assert!(!needs_worklets_for_tests("/a/node_modules/lib/data.json", "worklet"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/lib/index.d.ts", "export declare function f(): void; // worklet"));
 }
 
 /// A small Flow component spec, in the form of React Native's own.
@@ -596,67 +695,7 @@ fn a_layout_animation_callback_stays_a_worklet() {
 #[test]
 fn worklet_directives_match_the_transform() {
     let head = "import { useAnimatedStyle, useDerivedValue, useAnimatedReaction, useAnimatedScrollHandler, withTiming, runOnUI, FadeIn } from 'react-native-reanimated'\nimport { Gesture } from 'react-native-gesture-handler'\n";
-    let cases: &[(&str, &str, usize)] = &[
-        ("hook, block", "useAnimatedStyle(() => { return { w: sv.value } })", 1),
-        ("hook, expression", "useAnimatedStyle(() => ({ w: sv.value }))", 1),
-        ("hook, function expression", "useAnimatedStyle(function () { return {} })", 1),
-        ("hook, const", "const s = () => { return {} }\nuseAnimatedStyle(s)", 1),
-        ("hook, typed const", "const s: (x?: number) => object = (x) => { return {} }\nuseAnimatedStyle(s)", 1),
-        ("hook, function declaration", "function s() { return 1 }\nuseDerivedValue(s)", 1),
-        ("hook, rebound", "let s\ns = () => { return {} }\nuseAnimatedStyle(s)", 1),
-        ("hook, rebound twice", "let s\ns = () => { return 1 }\ns = () => { return 2 }\nuseAnimatedStyle(s)", 1),
-        ("hook, hand-written worklet", "const s = () => { return {} }\ns.__workletHash = 1\nuseAnimatedStyle(s)", 0),
-        ("hook, optional chain", "api?.useAnimatedStyle(() => { return {} })", 0),
-        ("hook, member", "R.useAnimatedStyle(() => { return {} })", 1),
-        ("hook, TypeScript assertion", "useDerivedValue(() => sv.value as number)", 1),
-        ("hook, nested", "useAnimatedStyle(() => { runOnUI(() => { go() })(); return {} })", 2),
-        ("hook, directive already", "useAnimatedStyle(() => { 'worklet'; return {} })", 0),
-        ("withTiming, callback position", "withTiming(1, {}, (done) => { go(done) })", 1),
-        ("withTiming, not a callback position", "withTiming(1, (done) => { go(done) })", 0),
-        ("reaction, two positions", "useAnimatedReaction(() => sv.value, (v) => { go(v) })", 2),
-        ("object hook", "useAnimatedScrollHandler({ onScroll: (e) => { go(e) }, onBeginDrag(e) { go(e) } })", 2),
-        ("object hook, shorthand", "const onScroll = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll })", 1),
-        ("gesture", "Gesture.Pan().onUpdate((e) => { go(e) }).onEnd(function (e) { go(e) })", 2),
-        ("gesture, const", "const end = () => { go() }\nGesture.Tap().onEnd(end)", 1),
-        ("gesture, not a gesture", "Other.Pan().onUpdate((e) => { go(e) })", 0),
-        ("layout animation", "FadeIn.duration(ms).withCallback((f) => { go(f) })", 1),
-        ("layout animation, new", "new FadeIn().withCallback((f) => go(f))", 1),
-        ("layout animation, const (no follow)", "const cb = (f) => { go(f) }\nFadeIn.withCallback(cb)", 0),
-        ("layout animation, not an animation", "Other.withCallback((f) => { go(f) })", 0),
-        ("no position", "const f = () => { go() }\nf()", 0),
-        // Fix round 3: the kinds that the first table lacked.
-        ("scheduleOnUI", "scheduleOnUI(() => { go() })", 1),
-        ("runOnRuntime, index 1", "runOnRuntime(rt, () => { go() })", 1),
-        ("runOnRuntimeSync, index 1", "runOnRuntimeSync(rt, () => { go() })", 1),
-        ("runOnRuntimeAsync, index 1", "runOnRuntimeAsync(rt, () => { go() })", 1),
-        ("scheduleOnRuntime, index 1", "scheduleOnRuntime(rt, () => { go() })", 1),
-        ("runOnRuntimeSyncWithId, index 1", "runOnRuntimeSyncWithId(id, () => { go() })", 1),
-        ("scheduleOnRuntimeWithId, index 1", "scheduleOnRuntimeWithId(id, () => { go() })", 1),
-        ("runOnRuntime, index 0 is no position", "runOnRuntime(() => { go() })", 0),
-        ("withSpring", "withSpring(1, {}, (done) => { go(done) })", 1),
-        ("withDecay", "withDecay({}, (done) => { go(done) })", 1),
-        ("withRepeat", "withRepeat(a, 2, true, (done) => { go(done) })", 1),
-        ("object hook, object in a variable", "const handlers = { onScroll: (e) => { go(e) } }\nuseAnimatedScrollHandler(handlers)", 1),
-        ("object hook, a name as a value", "const h = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll: h })", 1),
-        (
-            "object hook, getter and setter (the transform's error)",
-            "useAnimatedScrollHandler({ get onScroll() { return 1 }, set onEnd(v) { go(v) } })",
-            2,
-        ),
-        ("object hook, spread (the transform's error)", "useAnimatedScrollHandler({ ...other, onScroll: (e) => { go(e) } })", 1),
-        ("async function", "useAnimatedStyle(async () => { return {} })", 1),
-        ("generator function", "runOnUI(function* () { yield 1 })", 1),
-        ("default parameter", "useAnimatedStyle((a = 1) => { return { a } })", 1),
-        ("destructured parameter", "Gesture.Pan().onUpdate(({ x, y: [z] }) => { go(x, z) })", 1),
-        ("generic arrow, TypeScript", "useDerivedValue(<T,>(x?: T) => 1)", 1),
-        ("comments around the arrow", "useAnimatedStyle(() /* a */ => /* b */ ({ w: 1 }) /* c */)", 1),
-        ("sequence body", "useDerivedValue(() => (go(), 1))", 1),
-        ("Gesture.Simultaneous", "Gesture.Simultaneous(a, b).onEnd(() => { go() })", 1),
-        ("gesture chain in a variable (no position)", "const pan = Gesture.Pan()\npan.onUpdate(() => { go() })", 0),
-        ("sequence callee", "(0, useAnimatedStyle)(() => { return {} })", 1),
-        ("file directive", "function helper() { return 1 }\nuseAnimatedStyle(() => { return {} })", 1),
-    ];
-    for (what, body, marks) in cases {
+    for (what, body, marks) in DIRECTIVE_CASES {
         for name in ["app/case.tsx", "app/case.js"] {
             // The TypeScript cases are not JavaScript.
             if name.ends_with(".js") && (what.contains("typed") || what.contains("TypeScript")) {
@@ -678,6 +717,80 @@ fn worklet_directives_match_the_transform() {
         }
     }
 }
+
+/// The gate of the worklets pass (`needs_worklets`) takes each position that the transform marks, in a package
+/// with no import that names Reanimated (the body alone, with no `head`): a file that it refused would keep raw
+/// worklets.
+#[test]
+fn the_gate_takes_each_case_of_the_directive_table() {
+    for (what, body, marks) in DIRECTIVE_CASES {
+        if *marks > 0 {
+            assert!(needs_worklets_for_tests("/a/node_modules/lib/case.tsx", body), "{what}: {body}");
+        }
+    }
+}
+
+/// The inputs of `worklet_directives_match_the_transform`: `(what, body, number of functions marked)`.
+const DIRECTIVE_CASES: &[(&str, &str, usize)] = &[
+    ("hook, block", "useAnimatedStyle(() => { return { w: sv.value } })", 1),
+    ("hook, expression", "useAnimatedStyle(() => ({ w: sv.value }))", 1),
+    ("hook, function expression", "useAnimatedStyle(function () { return {} })", 1),
+    ("hook, const", "const s = () => { return {} }\nuseAnimatedStyle(s)", 1),
+    ("hook, typed const", "const s: (x?: number) => object = (x) => { return {} }\nuseAnimatedStyle(s)", 1),
+    ("hook, function declaration", "function s() { return 1 }\nuseDerivedValue(s)", 1),
+    ("hook, rebound", "let s\ns = () => { return {} }\nuseAnimatedStyle(s)", 1),
+    ("hook, rebound twice", "let s\ns = () => { return 1 }\ns = () => { return 2 }\nuseAnimatedStyle(s)", 1),
+    ("hook, hand-written worklet", "const s = () => { return {} }\ns.__workletHash = 1\nuseAnimatedStyle(s)", 0),
+    ("hook, optional chain", "api?.useAnimatedStyle(() => { return {} })", 0),
+    ("hook, member", "R.useAnimatedStyle(() => { return {} })", 1),
+    ("hook, TypeScript assertion", "useDerivedValue(() => sv.value as number)", 1),
+    ("hook, nested", "useAnimatedStyle(() => { runOnUI(() => { go() })(); return {} })", 2),
+    ("hook, directive already", "useAnimatedStyle(() => { 'worklet'; return {} })", 0),
+    ("withTiming, callback position", "withTiming(1, {}, (done) => { go(done) })", 1),
+    ("withTiming, not a callback position", "withTiming(1, (done) => { go(done) })", 0),
+    ("reaction, two positions", "useAnimatedReaction(() => sv.value, (v) => { go(v) })", 2),
+    ("object hook", "useAnimatedScrollHandler({ onScroll: (e) => { go(e) }, onBeginDrag(e) { go(e) } })", 2),
+    ("object hook, shorthand", "const onScroll = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll })", 1),
+    ("gesture", "Gesture.Pan().onUpdate((e) => { go(e) }).onEnd(function (e) { go(e) })", 2),
+    ("gesture, const", "const end = () => { go() }\nGesture.Tap().onEnd(end)", 1),
+    ("gesture, not a gesture", "Other.Pan().onUpdate((e) => { go(e) })", 0),
+    ("layout animation", "FadeIn.duration(ms).withCallback((f) => { go(f) })", 1),
+    ("layout animation, new", "new FadeIn().withCallback((f) => go(f))", 1),
+    ("layout animation, const (no follow)", "const cb = (f) => { go(f) }\nFadeIn.withCallback(cb)", 0),
+    ("layout animation, not an animation", "Other.withCallback((f) => { go(f) })", 0),
+    ("no position", "const f = () => { go() }\nf()", 0),
+    // Fix round 3: the kinds that the first table lacked.
+    ("scheduleOnUI", "scheduleOnUI(() => { go() })", 1),
+    ("runOnRuntime, index 1", "runOnRuntime(rt, () => { go() })", 1),
+    ("runOnRuntimeSync, index 1", "runOnRuntimeSync(rt, () => { go() })", 1),
+    ("runOnRuntimeAsync, index 1", "runOnRuntimeAsync(rt, () => { go() })", 1),
+    ("scheduleOnRuntime, index 1", "scheduleOnRuntime(rt, () => { go() })", 1),
+    ("runOnRuntimeSyncWithId, index 1", "runOnRuntimeSyncWithId(id, () => { go() })", 1),
+    ("scheduleOnRuntimeWithId, index 1", "scheduleOnRuntimeWithId(id, () => { go() })", 1),
+    ("runOnRuntime, index 0 is no position", "runOnRuntime(() => { go() })", 0),
+    ("withSpring", "withSpring(1, {}, (done) => { go(done) })", 1),
+    ("withDecay", "withDecay({}, (done) => { go(done) })", 1),
+    ("withRepeat", "withRepeat(a, 2, true, (done) => { go(done) })", 1),
+    ("object hook, object in a variable", "const handlers = { onScroll: (e) => { go(e) } }\nuseAnimatedScrollHandler(handlers)", 1),
+    ("object hook, a name as a value", "const h = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll: h })", 1),
+    (
+        "object hook, getter and setter (the transform's error)",
+        "useAnimatedScrollHandler({ get onScroll() { return 1 }, set onEnd(v) { go(v) } })",
+        2,
+    ),
+    ("object hook, spread (the transform's error)", "useAnimatedScrollHandler({ ...other, onScroll: (e) => { go(e) } })", 1),
+    ("async function", "useAnimatedStyle(async () => { return {} })", 1),
+    ("generator function", "runOnUI(function* () { yield 1 })", 1),
+    ("default parameter", "useAnimatedStyle((a = 1) => { return { a } })", 1),
+    ("destructured parameter", "Gesture.Pan().onUpdate(({ x, y: [z] }) => { go(x, z) })", 1),
+    ("generic arrow, TypeScript", "useDerivedValue(<T,>(x?: T) => 1)", 1),
+    ("comments around the arrow", "useAnimatedStyle(() /* a */ => /* b */ ({ w: 1 }) /* c */)", 1),
+    ("sequence body", "useDerivedValue(() => (go(), 1))", 1),
+    ("Gesture.Simultaneous", "Gesture.Simultaneous(a, b).onEnd(() => { go() })", 1),
+    ("gesture chain in a variable (no position)", "const pan = Gesture.Pan()\npan.onUpdate(() => { go() })", 0),
+    ("sequence callee", "(0, useAnimatedStyle)(() => { return {} })", 1),
+    ("file directive", "function helper() { return 1 }\nuseAnimatedStyle(() => { return {} })", 1),
+];
 
 /// With the directives, a callback that the compiler outlines (function outlining on, as the web build has it) is a
 /// module-level worklet with no closure. The native build keeps outlining off all the same (see the report of fix
@@ -820,6 +933,11 @@ fn the_production_text_of_each_step_is_unchanged() {
     for (id, code) in [("app/w.js", "function f(){'worklet';return 1}\nexport { f }\n"), ("app/b.js", BOUND_ERROR_WORKLET)] {
         same("worklets", id, code);
     }
+    // A Flow file with a worklet: the strip, then the worklets pass, and the join of their maps.
+    let flow_worklet = "// @flow\nexport function f(x: number): string {\n  'worklet';\n  return 'w' + x;\n}\n";
+    let (text, _) = native_step_texts_for_tests("flow-worklets", "app/f.js", flow_worklet, WORKLETS_VERSION).unwrap();
+    assert!(text.contains("__workletHash") && !text.contains(": number"), "{text}");
+    same("flow-worklets", "app/f.js", flow_worklet);
 }
 
 /// A shared value that a worklet writes and that render reads only through `useAnimatedStyle`: the compiler must not

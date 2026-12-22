@@ -230,7 +230,7 @@ const ALLOWED: &[Allowed] = &[
         path: "crates/ferrobase/src/lib.rs",
         item: "umask",
         class: Class::Nature,
-        reason: "The umask is per process: secure_data_dir_as sets it for the process.",
+        reason: "The umask is per process: secure_data_dir_as and lock_data_dir_checked set it (077) for the process.",
     },
     Allowed { path: "crates/ferrobase/src/lib.rs", item: "EARLY_HANGUPS", class: Class::Nature, reason: "Signals are per process." },
     Allowed {

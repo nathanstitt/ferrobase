@@ -1228,7 +1228,7 @@
         {
             "kind": "compiled",
             "function": [
-                29,
+                35,
                 1
             ],
             "name": "TapBox",
@@ -1237,7 +1237,16 @@
         {
             "kind": "compiled",
             "function": [
-                45,
+                51,
+                1
+            ],
+            "name": "PanBox",
+            "memoSlots": 9
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                65,
                 16
             ],
             "name": "GestureScreen",
@@ -1447,6 +1456,61 @@
             ],
             "name": "QueueScreen",
             "memoSlots": 15
+        }
+    ],
+    "e2e-native/fixture/app/safe-area-tabs/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                16
+            ],
+            "name": "SafeAreaTabsLayout",
+            "memoSlots": 3
+        }
+    ],
+    "e2e-native/fixture/app/safe-area-tabs/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "SafeAreaTabsFirst",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/safe-area-tabs/second.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "SafeAreaTabsSecond",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/safe-area/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                16
+            ],
+            "name": "SafeAreaLayout",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/safe-area/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                11,
+                16
+            ],
+            "name": "SafeAreaStack",
+            "memoSlots": 5
         }
     ],
     "e2e-native/fixture/app/second.tsx": [

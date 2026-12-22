@@ -3,6 +3,7 @@
 mod property;
 mod support;
 
+mod app_users;
 mod compare;
 mod ddl;
 mod file;
