@@ -915,14 +915,31 @@ impl routes_http::RouteCaller for DevCallers {
         Box::pin(async move {
             match self.current() {
                 Some(caller) => caller.caller(token).await,
-                None => Err(routes_http::CallerRefusal {
-                    code: "server_busy",
-                    status: 503,
-                    message: "the server is busy; send the request again".to_string(),
-                    retry_after: Some(1),
-                }),
+                None => Err(no_backend()),
             }
         })
+    }
+
+    fn identity<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ferrobase_sync::auth::Identity, routes_http::CallerRefusal>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.current() {
+                Some(caller) => caller.identity(token).await,
+                None => Err(no_backend()),
+            }
+        })
+    }
+}
+
+/// The refusal of a bearer while no backend runs: the client sends the request again.
+fn no_backend() -> routes_http::CallerRefusal {
+    routes_http::CallerRefusal {
+        code: "server_busy",
+        status: 503,
+        message: "the server is busy; send the request again".to_string(),
+        retry_after: Some(1),
     }
 }
 

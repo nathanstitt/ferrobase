@@ -35,7 +35,7 @@ use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
 };
-use ferrobase_packages::package_auth::{bearer_refusal, parse_bearer};
+use ferrobase_packages::package_auth::{BearerRefusal, bearer_refusal, parse_bearer};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
 use futures_util::StreamExt;
 use http_body_util::{BodyStream, StreamBody};
@@ -107,6 +107,17 @@ pub trait RouteCaller: Send + Sync {
 
     /// The caller of the bearer `token`.
     fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>>;
+
+    /// The full identity of the bearer `token`, with its binding (the v1 data API, [`api_caller`]): a [`RouteIdentity`]
+    /// has no binding. The default refuses each bearer (`invalid_token`, 401).
+    fn identity<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
+        Box::pin(async { Err(invalid_token()) })
+    }
+}
+
+/// The refusal of a bearer that gives no caller.
+fn invalid_token() -> CallerRefusal {
+    CallerRefusal::of("invalid_token", 401, "the token is not valid")
 }
 
 /// A caller source that refuses each bearer (`invalid_token`, 401): for a server with no auth service.
@@ -114,7 +125,7 @@ pub struct NoCallers;
 
 impl RouteCaller for NoCallers {
     fn caller<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
-        Box::pin(async { Err(CallerRefusal::of("invalid_token", 401, "the token is not valid")) })
+        Box::pin(async { Err(invalid_token()) })
     }
 }
 
@@ -211,22 +222,28 @@ impl RouteCaller for AuthRouteCaller {
     }
 
     fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
-        let authenticator = self.authenticator.clone();
-        let token_text = token.to_string();
-        let token = token_text.clone();
         Box::pin(async move {
-            let identity = match ferrobase_log::spawn_blocking(move || authenticator.authenticate(&token)).await {
-                Ok(Ok(identity)) => identity,
-                Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
-                Err(error) => {
-                    tracing::error!(%error, "the read of a session of a route request did not end");
-                    return Err(storage_refusal());
-                }
-            };
+            let identity = authenticated(self.authenticator.clone(), Zeroizing::new(token.to_string())).await?;
             // The call reads the caller again before each write: the check holds the token for the life of the call.
-            let recheck = recheck_of(self.authenticator.clone(), Zeroizing::new(token_text));
+            let recheck = recheck_of(self.authenticator.clone(), Zeroizing::new(token.to_string()));
             Ok(route_identity(identity, Some(recheck)))
         })
+    }
+
+    fn identity<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
+        Box::pin(authenticated(self.authenticator.clone(), Zeroizing::new(token.to_string())))
+    }
+}
+
+/// The identity of `token` from `authenticator`, read on a blocking thread (fact F34); a refusal through [`refusal_of`].
+async fn authenticated(authenticator: Arc<dyn Authenticator>, token: Zeroizing<String>) -> Result<Identity, CallerRefusal> {
+    match ferrobase_log::spawn_blocking(move || authenticator.authenticate(&token)).await {
+        Ok(Ok(identity)) => Ok(identity),
+        Ok(Err(refusal)) => Err(refusal_of(&refusal)),
+        Err(error) => {
+            tracing::error!(%error, "the read of a session of a route request did not end");
+            Err(storage_refusal())
+        }
     }
 }
 
@@ -483,6 +500,29 @@ async fn caller_of(service: &RouteService, token: &str, needed: ScopeNeed) -> Re
 pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, needed: ScopeNeed) -> Result<RouteIdentity, Box<Response>> {
     let identity = caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
     match RouteScopes::lacking(identity.scopes, needed) {
+        None => Ok(identity),
+        Some(scope) => Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}")))),
+    }
+}
+
+/// The caller of a v1 data API request (ruling 30): the bearer of `headers` (the one parse of [`bearer`]), its full
+/// identity from `caller`, and the scopes of `needed`. The entry point states its need; the HTTP method never sets it.
+/// A session has each scope.
+///
+/// # Errors
+///
+/// The answer to send: no `Authorization` header is 401 `unauthenticated`; a header that does not parse is the refusal
+/// of [`bearer`]; a bearer with no caller is the refusal of `caller`; a missing scope is 403 `insufficient_scope`, as
+/// [`caller_with`] answers.
+#[cfg_attr(not(test), expect(dead_code, reason = "the v1 router of Task 13 calls it; remove this line there"))]
+pub(crate) async fn api_caller(caller: &dyn RouteCaller, headers: &HeaderMap, needed: ScopeNeed) -> Result<Identity, Box<Response>> {
+    let Some(token) = bearer(headers)?.map(Zeroizing::new) else {
+        let missing = BearerRefusal::Missing;
+        return Err(Box::new(refuse(missing.status(), missing.code(), missing.message())));
+    };
+    let identity = caller.identity(&token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
+    let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+    match RouteScopes::lacking(scopes, needed) {
         None => Ok(identity),
         Some(scope) => Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}")))),
     }
@@ -955,6 +995,7 @@ mod tests {
     //! The time limits of the body, on the paused clock of tokio: the in-memory bodies make no real IO, so the clock moves
     //! only when every task waits for it, and no test waits for real time. The sockets are in `tests/routes_http.rs`,
     //! except for the cut of a streamed answer, whose chunk and cut must be in the channel before the server reads.
+    use ferrobase_sync::auth::{SessionKind, session_user};
     use tokio::time::Instant;
 
     use super::*;
@@ -975,6 +1016,127 @@ mod tests {
         assert!(!cases.is_empty());
         for (refusal, gone) in cases {
             assert_eq!(gone_of(refusal.clone()), gone, "{refusal:?}");
+        }
+    }
+
+    /// An authenticator of the tests of [`api_caller`]: the token names the scopes of its caller (`session` is a session);
+    /// `revoked` and each other token are `invalid_token`.
+    struct ScopeTable;
+
+    impl Authenticator for ScopeTable {
+        fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+            let scopes = |read, write, admin| Some(ferrobase_sync::auth::Scopes { read, write, admin });
+            let scopes = match token {
+                "session" => None,
+                "read" => scopes(true, false, false),
+                "write" => scopes(false, true, false),
+                "read-write" => scopes(true, true, false),
+                "admin" => scopes(false, false, true),
+                _ => return Err(AuthRefusal::InvalidToken),
+            };
+            let (kind, binding) = match scopes {
+                None => (SessionKind::User, Binding::Session(format!("s-{token}"))),
+                Some(_) => (SessionKind::ApiToken, Binding::ApiToken(format!("t-{token}"))),
+            };
+            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false);
+            Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None })
+        }
+
+        fn recheck(&self, _binding: &Binding) -> Result<Identity, AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+
+        fn access_token(&self, _binding: &Binding) -> Result<(String, i64), AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+    }
+
+    /// A caller source of the tests of [`api_caller`]: [`ScopeTable`] through the read of [`AuthRouteCaller`].
+    struct TableCallers;
+
+    impl RouteCaller for TableCallers {
+        fn caller<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
+            Box::pin(async { Err(invalid_token()) })
+        }
+
+        fn identity<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
+            Box::pin(authenticated(Arc::new(ScopeTable), Zeroizing::new(token.to_owned())))
+        }
+    }
+
+    fn with_bearers(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    /// The binding of the caller of [`api_caller`], or the status and the error code of its refusal.
+    type ApiAnswer = Result<Binding, (u16, String)>;
+
+    /// The answer of [`api_caller`] for `headers` and `needed`.
+    async fn api_answer(headers: &HeaderMap, needed: ScopeNeed) -> ApiAnswer {
+        match api_caller(&TableCallers, headers, needed).await {
+            Ok(identity) => Ok(identity.binding),
+            Err(response) => {
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                Err((status, body["error"]["code"].as_str().unwrap_or_default().to_owned()))
+            }
+        }
+    }
+
+    /// G1: the scope of each need for each caller kind (ruling 30: the need comes from the entry point, never from the
+    /// method). A session has each scope; an admin-only token has no data scope.
+    #[tokio::test]
+    async fn api_caller_scope_table() {
+        let passes = [
+            (ScopeNeed::Read, ["session", "read", "read-write"].as_slice()),
+            (ScopeNeed::Write, ["session", "write", "read-write"].as_slice()),
+            (ScopeNeed::ReadWrite, ["session", "read-write"].as_slice()),
+        ];
+        let tokens = ["session", "read", "write", "read-write", "admin"];
+        for (needed, passing) in passes {
+            for token in tokens {
+                let answer = api_answer(&with_bearers(&[&format!("Bearer {token}")]), needed).await;
+                if passing.contains(&token) {
+                    let binding =
+                        if token == "session" { Binding::Session(format!("s-{token}")) } else { Binding::ApiToken(format!("t-{token}")) };
+                    assert_eq!(answer, Ok(binding), "{needed:?} with {token}");
+                } else {
+                    assert_eq!(answer, Err((403, "insufficient_scope".to_owned())), "{needed:?} with {token}");
+                }
+            }
+        }
+    }
+
+    /// G2: the refusals before the scope check, each with a twin that passes.
+    #[tokio::test]
+    async fn api_caller_refusals() {
+        let cases: [(&[&str], ApiAnswer); 6] = [
+            (&[], Err((401, "unauthenticated".to_owned()))),
+            (&["Bearer session"], Ok(Binding::Session("s-session".to_owned()))),
+            (&["Bearer session", "Bearer session"], Err((400, "invalid_request".to_owned()))),
+            (&["Basic session"], Err((401, "invalid_token".to_owned()))),
+            (&["Bearer revoked"], Err((401, "invalid_token".to_owned()))),
+            (&["Bearer read"], Ok(Binding::ApiToken("t-read".to_owned()))),
+        ];
+        for (values, expected) in cases {
+            assert_eq!(api_answer(&with_bearers(values), ScopeNeed::Read).await, expected, "{values:?}");
+        }
+    }
+
+    /// The server parses the `Authorization` header in one place ([`bearer`] through `parse_bearer`): no other code of
+    /// this file reads the value of the header.
+    #[test]
+    fn the_bearer_is_parsed_in_one_place() {
+        let source = include_str!("routes_http.rs");
+        let (code, _tests) = source.split_once("#[cfg(test)]\nmod tests {").unwrap();
+        assert_eq!(code.matches("parse_bearer(").count(), 1);
+        for read in ["get(AUTHORIZATION", "get_all(AUTHORIZATION", "get(&AUTHORIZATION", "get_all(&AUTHORIZATION", "\"authorization\""] {
+            assert!(!code.contains(read), "a second read of the header: {read}");
         }
     }
 
