@@ -332,11 +332,11 @@ async fn a_read_token_cannot_call_a_write_function() {
     let mut reader = scene.connect_with(&TestAuthenticator::read_only_api_token(&alice_id(), "r1")).await;
     reader.send(call("c1", "fbtest.addNote", &note("n1", "refused"))).await;
     let (answer, _) = result_of(&mut reader, "c1").await;
-    assert_eq!(error_code(&answer), "not_allowed", "{answer}");
+    assert_eq!(error_code(&answer), "insufficient_scope", "{answer}");
     assert_eq!(scene.rows("refused"), 0, "the function did not run");
     reader.send(call("c2", "fbtest.adminNote", &note("n2", "refused"))).await;
     let (answer, _) = result_of(&mut reader, "c2").await;
-    assert_eq!(error_code(&answer), "not_allowed", "{answer}");
+    assert_eq!(error_code(&answer), "insufficient_scope", "{answer}");
 
     let answer = ok_of(&mut reader, "c3", "fbtest.echo", &json!({ "text": "read" })).await;
     assert_eq!(answer["value"]["text"], "read", "a read function passes with a read token");

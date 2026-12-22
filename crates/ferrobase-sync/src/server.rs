@@ -3203,9 +3203,11 @@ impl Connection {
     }
 
     /// A `call` (spec 8.2 steps 1-4, plan rulings 3 and 13): the id must be free, the function must exist, the scopes of
-    /// the connection must allow its scope, and fewer than `max_calls_in_flight` calls may run; then the call service
-    /// runs it, and its answer comes through `serve`. The scope check comes before a place is taken. The connection does
-    /// not wait for the call: it stays free for other frames.
+    /// the connection must allow it, and fewer than `max_calls_in_flight` calls may run; then the call service runs it,
+    /// and its answer comes through `serve`. An answer carries data, so an API token needs `read` for any function, and
+    /// `read` and `write` for a `write` function (fix H ruling R3); else the call gets `insufficient_scope` and does not
+    /// run. The scope check comes before a place is taken. The connection does not wait for the call: it stays free for
+    /// other frames.
     fn call(&mut self, id: String, name: String, args: serde_json::Value) -> Vec<ServerMessage> {
         let Some(session) = self.session.as_ref() else {
             return vec![error("not_ready", "send hello first", Some(id))];
@@ -3217,8 +3219,9 @@ impl Connection {
         let Some(scope) = calls.function(&name) else {
             return Connection::call_refusal(id, "unknown_function", "this server has no function with that name");
         };
-        if scope == FunctionScope::Write && session.scopes.is_some_and(|scopes| !scopes.write) {
-            return Connection::call_refusal(id, "not_allowed", "the API token of this connection has no scope write");
+        if let Some(missing) = session.scopes.and_then(|scopes| scopes.lacks(true, scope == FunctionScope::Write)) {
+            let message = format!("the API token of this connection has no scope {missing}");
+            return Connection::call_refusal(id, "insufficient_scope", &message);
         }
         if self.call_ids.len() >= self.hub.limits.max_calls_in_flight {
             return Connection::call_refusal(id, "too_many_calls", "too many calls are running: wait for an answer");
@@ -3548,7 +3551,8 @@ impl Connection {
     /// an `agg`, a `keys` or a `chsub` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K: a channel
     /// delivers data, and a publish changes what others see; `chunsub` is free). A `write` gets a `writeResult`, another
     /// frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and nothing is
-    /// refused.
+    /// refused. A `call` is not checked here: `call` checks it after the function is known, because its need depends on
+    /// the scope of the function.
     fn scope_refusal(&self, message: &ClientMessage, keys_n: Option<u64>) -> Option<ServerMessage> {
         let scopes = self.session.as_ref()?.scopes?;
         let refused = |scope: &str| format!("the API token of this connection has no scope {scope}");

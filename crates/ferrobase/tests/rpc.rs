@@ -187,7 +187,7 @@ async fn a_read_token_cannot_call_a_write_function() {
     let mut reader = scene.connect_with(&TestAuthenticator::read_only_api_token(&alice_id(), "r1")).await;
     reader.send(call("c1", "notes.add", &json!({ "title": "refused" }))).await;
     let (answer, _) = result_of(&mut reader, "c1").await;
-    assert_eq!(error_code(&answer), "not_allowed");
+    assert_eq!(error_code(&answer), "insufficient_scope");
     assert_eq!(scene.rows("refused"), 0, "the function did not run");
 
     let listed = ok_of(&mut reader, "c2", "notes.list", &json!(null)).await;

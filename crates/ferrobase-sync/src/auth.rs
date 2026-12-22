@@ -66,6 +66,19 @@ impl Scopes {
             .filter_map(|(on, name)| on.then_some(name))
             .collect()
     }
+
+    /// The first scope of the need that is off, `read` before `write`: `None` when the token has each scope that the
+    /// need names. The need is `read` when `read` is true, and `write` when `write` is true.
+    #[must_use]
+    pub fn lacks(self, read: bool, write: bool) -> Option<&'static str> {
+        if read && !self.read {
+            Some("read")
+        } else if write && !self.write {
+            Some("write")
+        } else {
+            None
+        }
+    }
 }
 
 /// What a connection is bound to: the end of it closes the connection.

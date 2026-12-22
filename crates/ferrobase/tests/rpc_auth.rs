@@ -101,7 +101,12 @@ impl Scene {
 }
 
 fn call(id: &str, title: &str) -> Value {
-    json!({ "t": "call", "id": id, "name": "notes.add", "args": { "title": title } })
+    call_of(id, "notes.add", json!({ "title": title }))
+}
+
+/// A `call` frame of the function `name` with the arguments `args`.
+fn call_of(id: &str, name: &str, args: Value) -> Value {
+    json!({ "t": "call", "id": id, "name": name, "args": args })
 }
 
 /// The `callResult` of `id`; the frames before it are dropped.
@@ -165,4 +170,36 @@ async fn a_call_of_an_api_token_writes_until_the_token_is_revoked() {
     assert_eq!(answer["error"]["code"], "session_ended", "{answer}");
     assert_eq!(scene.rows("token-revoked"), 0, "a revoked API token cannot write");
     assert_eq!(client.close_before_pong().await, Some(4003), "the socket closes with 4003");
+}
+
+/// Fix H: an answer that carries data needs `read`. A token with only `write` calls a `read` function and a `write`
+/// function: each gets `insufficient_scope` with no value, and the write function writes nothing. The twin: a token with
+/// `read` and `write` gets the titles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_only_api_token_gets_no_data_from_a_function() {
+    let scene = Scene::start().await;
+    let user = scene.auth.make_user("member").await;
+    let rw = scene.auth.api_token(&user, &["read", "write"]).await;
+    let mut both = scene.socket(&rw).await;
+    both.send(call("c1", "secret")).await;
+    let answer = result_of(&mut both, "c1").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+
+    let w = scene.auth.api_token(&user, &["write"]).await;
+    let mut writer = scene.socket(&w).await;
+    writer.send(call_of("w1", "notes.titles", json!({}))).await;
+    let answer = result_of(&mut writer, "w1").await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["error"]["code"], "insufficient_scope", "{answer}");
+    assert!(answer.get("value").is_none_or(Value::is_null), "no data in the refusal: {answer}");
+    writer.send(call("w2", "by-writer")).await;
+    let answer = result_of(&mut writer, "w2").await;
+    assert_eq!(answer["error"]["code"], "insufficient_scope", "{answer}");
+    assert!(answer.get("value").is_none_or(Value::is_null), "no data in the refusal: {answer}");
+    assert_eq!(scene.rows("by-writer"), 0, "a refused call writes nothing");
+
+    both.send(call_of("c2", "notes.titles", json!({}))).await;
+    let answer = result_of(&mut both, "c2").await;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["value"], json!(["secret"]), "{answer}");
 }
