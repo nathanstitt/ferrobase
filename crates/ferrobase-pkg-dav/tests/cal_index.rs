@@ -12,7 +12,7 @@ use ferrobase_pkg_dav::caldav::entry::IndexKey;
 use ferrobase_pkg_dav::caldav::index::{IndexCtx, index_of};
 use ferrobase_pkg_dav::caldav::series::{local_starts, normalize_rrule, to_instant};
 use ferrobase_pkg_dav::caldav::zones::{
-    MAX_CUSTOM_ZONES, MAX_OBSERVANCES, ONSET_BUDGET, ZoneLimits, clean_tzid, resolve_zones, resolve_zones_with, warn_unmatched,
+    LINKS, MAX_CUSTOM_ZONES, MAX_OBSERVANCES, ONSET_BUDGET, ZoneLimits, clean_tzid, resolve_zones, resolve_zones_with, warn_unmatched,
 };
 use ferrobase_pkg_dav::object::IndexValues;
 use ferrobase_pkg_dav::object::mark::{canonical_json, mark_is_current, mark_of};
@@ -231,6 +231,53 @@ fn a_zone_named_in_the_tzid_wins_and_custom_zones_are_bounded() {
     let names: Vec<String> = zones.iter().map(|(tzid, zone)| format!("{tzid}={zone}")).collect();
     assert_eq!(names, ["Custom Berlin One=Europe/Berlin", "Custom Berlin Two=+01:00"]);
     assert_eq!(unmatched, ["Custom Berlin Two"]);
+}
+
+/// Z7: a yearly rule with an onset each day has 1461 starts in its walk (2024 to 2027), more than the 1000 of one rule:
+/// with the default limits its zone is the fixed offset and unmatched, and the next zone still matches. The cut walk
+/// costs 1001 of the budget: with 1001 + 7 the Berlin zone (walks of 3 and 4 starts: the October start of 2024 is
+/// before its moved DTSTART) matches, with 1001 + 6 it is fixed.
+#[test]
+fn a_rule_with_too_many_onsets_is_fixed_and_charges_the_budget() {
+    let ical = calendar("z07-many-onsets.ics");
+    let zone_of = |limits: &ZoneLimits| {
+        let (zones, unmatched) = resolve_zones_with(&ical, limits);
+        let names: Vec<String> = zones.iter().map(|(tzid, zone)| format!("{tzid}={zone}")).collect();
+        (names, unmatched)
+    };
+    let fixed_first = vec!["Custom Every Day".to_string()];
+    assert_eq!(
+        zone_of(&ZoneLimits::DEFAULT),
+        (vec!["Custom Berlin=Europe/Berlin".to_string(), "Custom Every Day=+01:00".to_string()], fixed_first.clone())
+    );
+    assert_eq!(
+        zone_of(&limits(|l| l.onset_budget = 1001 + 7)),
+        (vec!["Custom Berlin=Europe/Berlin".to_string(), "Custom Every Day=+01:00".to_string()], fixed_first)
+    );
+    assert_eq!(
+        zone_of(&limits(|l| l.onset_budget = 1001 + 6)),
+        (
+            vec!["Custom Berlin=+01:00".to_string(), "Custom Every Day=+01:00".to_string()],
+            vec!["Custom Every Day".to_string(), "Custom Berlin".to_string()]
+        )
+    );
+}
+
+/// `LINKS` is a copy of the `Link` lines of the tzdata of `chrono-tz` 0.10.4: a new version of `chrono-tz` fails here
+/// until the list is checked. Each name is a zone of `chrono_tz`.
+#[test]
+fn links_are_pinned_to_the_chrono_tz_version() {
+    let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let lock = std::fs::read_to_string(&lock_path).unwrap_or_else(|e| panic!("{}: {e}", lock_path.display()));
+    let version = lock
+        .split("[[package]]")
+        .find(|block| block.contains("name = \"chrono-tz\"\n"))
+        .and_then(|block| block.lines().find_map(|line| line.strip_prefix("version = ")))
+        .unwrap_or_default();
+    assert_eq!(version, "\"0.10.4\"", "update LINKS");
+    for name in LINKS {
+        assert!(name.parse::<chrono_tz::Tz>().is_ok(), "{name}");
+    }
 }
 
 /// Z6 (controller ruling, tie rule (b)): of the zones with a constant +05:30, Asia/Calcutta (a link) is the first in

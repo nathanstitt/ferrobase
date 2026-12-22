@@ -101,7 +101,8 @@ pub fn resolve_zones_with(ical: &ICalendar, limits: &ZoneLimits) -> (Zones, Vec<
             continue;
         }
         let observances = observances_of(ical, component);
-        let result = if fingerprints < limits.max_custom_zones {
+        // A spent budget stops all later fingerprints of the text.
+        let result = if fingerprints < limits.max_custom_zones && budget > 0 {
             fingerprints += 1;
             let reading = Reading { names: [Some(tzid), lic], year, max_observances: limits.max_observances };
             fingerprint(&observances, &reading, &mut budget)
@@ -301,7 +302,8 @@ fn local_of(value: &PartialDateTime) -> Option<NaiveDateTime> {
 
 /// The onsets of one observance as (UTC seconds, offset after, offset before), up to the end of the sampled years;
 /// `None` for an observance that the fingerprint cannot read (no DTSTART or offset, a rule that is not FREQ=YEARLY, a
-/// rule with more than 1000 starts in the sampled years).
+/// rule with more than 1000 starts in the sampled years, or more onsets than `budget` has left). Each start and each
+/// RDATE onset takes one from `budget`; a cut or failed walk takes all that it may have expanded.
 fn onsets_of(component: &ICalendarComponent, year: i32, budget: &mut usize) -> Option<Vec<(i64, i32, i32)>> {
     let to = offset_of(component, &ICalendarProperty::Tzoffsetto)?;
     let from = offset_of(component, &ICalendarProperty::Tzoffsetfrom).unwrap_or(to);
@@ -326,12 +328,18 @@ fn onsets_of(component: &ICalendarComponent, year: i32, budget: &mut usize) -> O
             _ => dtstart,
         };
         let walk_end = NaiveDate::from_ymd_opt(year + 2, 1, 1)?.and_hms_opt(0, 0, 0)?;
-        // A walk past the budget is cut: the zone is then its fixed offset.
-        let walk = local_starts(start, &rule.to_string(), &fixed_zone(from)?, walk_end, MAX_ONSETS.max(*budget)).ok()?;
-        if walk.cut {
-            return None;
-        }
-        *budget = budget.checked_sub(walk.starts.len())?;
+        // The walk reads at most 1000 starts and never more than the budget has left; a cut walk (past either) gives the
+        // fixed offset. A cut or failed walk costs all it may have expanded (`limit + 1`), so a text of failing rules
+        // still uses up the budget.
+        let limit = MAX_ONSETS.min(*budget);
+        let walk = match local_starts(start, &rule.to_string(), &fixed_zone(from)?, walk_end, limit) {
+            Ok(walk) if !walk.cut => walk,
+            _ => {
+                *budget = budget.saturating_sub(limit + 1);
+                return None;
+            }
+        };
+        *budget = budget.saturating_sub(walk.starts.len());
         onsets.extend(walk.starts.into_iter().map(onset));
     }
     for entry in component.entries.iter().filter(|entry| entry.name == ICalendarProperty::Rdate) {
@@ -359,8 +367,9 @@ fn offset_at(onsets: &[(i64, i32, i32)], at: i64) -> i32 {
 }
 
 /// The names of `chrono_tz` that are links of the tz database (its `Link` lines, tzdata of `chrono-tz` 0.10.4), in
-/// byte order. `chrono_tz` does not tell a link from a canonical zone, so the fingerprint tie rule keeps this list.
-const LINKS: &[&str] = &[
+/// byte order. `chrono_tz` does not tell a link from a canonical zone, so the fingerprint tie rule keeps this list. A
+/// test pins it to that version of `chrono-tz`.
+pub const LINKS: &[&str] = &[
     "Africa/Accra",
     "Africa/Addis_Ababa",
     "Africa/Asmara",
