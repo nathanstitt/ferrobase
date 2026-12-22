@@ -78,20 +78,22 @@ The gaps of the crate (plan dav-3, ruling 3). Each is pinned by a test of `crate
 on this copy, with its input in `crates/ferrobase-pkg-dav/tests/fixtures/ical/gaps/`. `dav` does the correct work in
 its own code; the copy does not change.
 
-- G1 `expand_dates` has no time window; each walked instance counts toward `limit`.
-- G2 A VTIMEZONE resolves only by its TZID, `X-LIC-LOCATION` or a Microsoft id; its own rules are not read.
+- G1 `expand_dates` has no time window; each walked instance counts toward `limit` (`a_limit_counts_the_past`).
+- G2 A VTIMEZONE resolves only by its TZID, `X-LIC-LOCATION` or a Microsoft id; its own rules are not read
+  (`a_custom_zone_falls_to_the_default`).
 - G3 An RRULE that does not parse is kept as text (one instance, no error); one that does not validate gives an error
-  and no instance.
-- G4 An override that matches no instance is appended.
-- G5 The ranges of BYSETPOS and of the BYDAY number for DAILY and YEARLY are `TODO`s (`datecalc/validate.rs`).
-- G6 VJOURNAL parses.
-- G7 UNTIL in UTC is compared with the local time of DTSTART as if it were UTC.
-- G8 An override is matched by (SEQUENCE, RECURRENCE-ID).
-- G9 An RDATE or EXDATE at a local time in a DST gap or overlap is dropped.
-- G10 A DATE-TIME event with no DTEND and no DURATION ends at 23:59:59.
-- G11 EXDATE and overrides do not apply to an RDATE; RDATEs do not count toward `limit`.
-- G12 After a THISANDFUTURE override, later EXDATE and RECURRENCE-ID values do not match.
-- G13 COMPLETED and CREATED of a VTODO are mixed into its start and end.
+  and no instance (`a_bad_rrule_is_text_or_an_error`).
+- G4 An override that matches no instance is appended (`an_unmatched_override_is_appended`).
+- G5 The ranges of BYSETPOS and of the BYDAY number for DAILY and YEARLY are `TODO`s (`datecalc/validate.rs`;
+  `the_range_todos_are_pinned`).
+- G6 VJOURNAL parses (`vjournal_parses`).
+- G7 UNTIL in UTC is compared with the local time of DTSTART as if it were UTC (`until_in_utc_is_read_as_local`).
+- G8 An override is matched by (SEQUENCE, RECURRENCE-ID) (`an_override_with_another_sequence_does_not_replace`).
+- G9 A local DTSTART in a DST gap or overlap is an error (`dst_overlap_and_gap`).
+- G10 A DATE-TIME event with no DTEND and no DURATION ends at 23:59:59 (`no_dtend_ends_at_235959`).
+- G11 EXDATE does not apply to an RDATE; RDATEs do not count toward `limit` (`exdate_does_not_apply_to_rdate`).
+- G12 After a THISANDFUTURE override, a later EXDATE does not match (`after_thisandfuture_exdate_does_not_match`).
+- G13 A VTODO with DUE only ends at 23:59:59 of the DUE day (`vtodo_due_only_ends_at_235959`).
 
 ## The files
 

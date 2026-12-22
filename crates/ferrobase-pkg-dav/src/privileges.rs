@@ -106,21 +106,34 @@ fn of_files(data: &PackageData, user: &str, resource: &Resource) -> Result<Privi
     }
 }
 
-/// The privileges of a calendar object `row` in `calendar`, as the user of `data`: the read of its calendar, and the write
-/// rules of its own row as PUT and DELETE run them (final review B, minor 5). `write-content` is the update of the raw
-/// text; `unbind` is the removal (the update of `deletedAt` for a soft delete, else the delete). A read-only calendar
-/// gives no write. An object has no members and no properties of its own: no `bind`, and `write-properties` is
-/// `write-content`.
-fn of_object(data: &PackageData, calendar: &CalendarRef, row: &Row) -> Result<Privileges, DavError> {
-    let read = crate::caldav::props::privileges_of_calendar(data, calendar)?.read;
+/// The privileges of a calendar object `row` in `calendar`, as the user of `data` at the time `now_ms`: the read of its
+/// calendar, and the write rules of its own row (final review B, minor 5).
+///
+/// - `unbind` runs the rule as DELETE does: the update of `deletedAt` to `now_ms` and `href` to null for a soft delete,
+///   else the delete.
+/// - `write-content` runs the update rule with the columns that each PUT of the row writes and that do not depend on the
+///   new text: the calendar and the href that the PUT writes. The new raw text, its mark and the index columns are
+///   not known before the PUT, so the probe does not set them: the rule sees their stored values there. A rule that
+///   reads one of them can refuse the PUT of a text that the probe passed; the PUT then runs the rule again (403).
+///
+/// A read-only calendar gives no write. An object has no members and no properties of its own: no `bind`, and
+/// `write-properties` is `write-content`.
+fn of_object(data: &PackageData, calendar: &CalendarRef, row: &Row, now_ms: i64) -> Result<Privileges, DavError> {
+    let read = allowed(data.can_read(&calendar.entry.parent.collection, &calendar.parent_id))?;
     let Some(id) = text_of(row, "id") else { return Err(server_error()) };
     if calendar.read_only {
         return Ok(Privileges { read, ..Privileges::default() });
     }
     let objects = &calendar.entry.objects;
-    let write_content = allowed(data.can_update(&objects.collection, id, &same(row, &objects.raw)))?;
+    // The href that a PUT at the path of the row writes: the stored one, or `<row id>.ics` for a row with none.
+    let href = crate::object::ObjectEntry::of_calendar(&calendar.entry).name_of(row);
+    let written = Row::from([(objects.parent.clone(), Value::Text(calendar.parent_id.clone())), (objects.href.clone(), Value::Text(href))]);
+    let write_content = allowed(data.can_update(&objects.collection, id, &written))?;
     let unbind = match &objects.deleted_at {
-        Some(column) => allowed(data.can_update(&objects.collection, id, &same(row, column)))?,
+        Some(column) => {
+            let removed = Row::from([(column.clone(), Value::Int(now_ms)), (objects.href.clone(), Value::Null)]);
+            allowed(data.can_update(&objects.collection, id, &removed))?
+        }
         None => allowed(data.can_delete(&objects.collection, id))?,
     };
     Ok(Privileges { read, write_content, bind: false, unbind, write_properties: write_content })
@@ -141,8 +154,8 @@ pub async fn privileges_of(state: &DavState, user: &VerifiedUser, resource: &Res
     }
     if let Resource::CalObject(calendar, row) = resource {
         let data = crate::caldav::home::data_of(state, user)?;
-        let (calendar, row) = (calendar.as_ref().clone(), row.clone());
-        return blocking(move || of_object(&data, &calendar, &row)).await;
+        let (calendar, row, now_ms) = (calendar.as_ref().clone(), row.clone(), state.clock.now_ms());
+        return blocking(move || of_object(&data, &calendar, &row, now_ms)).await;
     }
     if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..)) {
         return Ok(Privileges::read_only());
