@@ -830,8 +830,24 @@ fn an_old_data_directory_is_refused_at_start() {
     let before = fixture.state();
     let (status, stderr) = fixture.refused_start(&[], &[]);
     assert!(!status.success(), "{stderr}");
-    assert!(stderr.contains("ledger_old_builtin_name") || stderr.contains("older Ferrobase"), "{stderr}");
+    assert!(stderr.contains("ledger_old_builtin_name"), "{stderr}");
     assert_eq!(fixture.state(), before, "the refused start changed nothing");
+}
+
+/// `package install` with no server on a data directory that an older Ferrobase made is refused in its plan with
+/// `ledger_old_builtin_name`: no operation row, no fetch, no build, and no byte of the database changes.
+#[test]
+fn an_old_data_directory_is_refused_by_a_package_install_with_no_server() {
+    let fixture = Fixture::new().started();
+    let conn = ferrobase_data::connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = fixture.state();
+    let run = fixture.op(&["install", &fixture.spec("extra-1.0.0")]);
+    let value: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}\nstderr: {}", run.stdout, run.stderr));
+    assert_eq!((run.code, value["code"].as_str()), (Some(1), Some("ledger_old_builtin_name")), "{}\nstderr: {}", run.stdout, run.stderr);
+    assert_eq!(fixture.state(), before, "the refused install changed nothing");
 }
 
 /// A package named `core` is a package like any other: its migration runs at start, its table is `core_things`, its

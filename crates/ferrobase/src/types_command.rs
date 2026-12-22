@@ -700,6 +700,36 @@ mod tests {
         assert!(!generated.env.contains("/nowhere") && !generated.fields.contains("/nowhere"));
     }
 
+    /// A package named `core` gets its own collection `core/things` once and each built-in collection once: the name
+    /// `core` is not read as the built-in package.
+    #[test]
+    fn a_package_named_core_gets_its_collections_and_the_built_in_ones_once() {
+        const THINGS: &str = r#"{"formatVersion":6,"collections":{"things":{"fields":{"name":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let core = PackageName::parse("core").unwrap();
+        let mut schema = crate::core_package::schema(&[]).unwrap();
+        schema.merge(ferrobase_data::Schema::from_compiled(&core, THINGS).unwrap()).unwrap();
+        let app = App {
+            dir: PathBuf::from("/nowhere"),
+            schema,
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into()), ("core".into(), THINGS.into())],
+            rust: Default::default(),
+        };
+        let generated = generated_for(&app, &core, &Peers::default()).unwrap();
+        let mut wanted: BTreeSet<String> =
+            field_order(crate::core_package::COMPILED_SCHEMA).unwrap().into_iter().map(|(name, _)| name).collect();
+        wanted.insert("core/things".to_string());
+        let listed: Vec<String> = generated
+            .fields
+            .lines()
+            .filter_map(|line| line.split_once(": fieldRefs('")?.1.split_once('\'').map(|(address, _)| address.to_string()))
+            .collect();
+        let unique: BTreeSet<String> = listed.iter().cloned().collect();
+        assert_eq!(unique.len(), listed.len(), "an address is listed twice: {listed:?}");
+        assert_eq!(unique, wanted, "{}", generated.fields);
+        assert!(generated.env.contains("        core: typeof core\n"), "{}", generated.env);
+    }
+
     #[test]
     fn a_package_name_that_is_a_reserved_word_gets_another_binding() {
         let name = |text: &str| PackageName::parse(text).unwrap();

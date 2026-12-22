@@ -206,7 +206,7 @@ export default defineManifest({
 
 ### 7.2 What a package can address
 
-- A package addresses its own collections, the built-in collections (`users`, as `ferrobase/users`), and the collections of each package in its `peerVersions` (not `ferrobase`). It addresses no other collection. This holds for relations, `exists`, hooks, the record API of server code and raw SQL (section 16.2).
+- A package addresses its own collections, the built-in collections (`users`), and the collections of each package in its `peerVersions` (not `ferrobase`). It addresses no other collection. The form `ferrobase/<name>` (`ferrobase/users`) is used only in compiled schema text; on the wire and in server code a built-in collection is addressed by its bare name (`users`). This holds for relations, `exists`, hooks, the record API of server code and raw SQL (section 16.2).
 - A collection of an optional peer is addressable only in server code, and only while that peer is installed. A relation or an `exists` to it is refused (`optional_peer_reference`): the table must exist for each instance of the package.
 - No package has a "private" collection that its dependants cannot see. Each collection of a package is part of its public interface for the packages that name it. This is a choice for sub-project 4 (ruling 11).
 

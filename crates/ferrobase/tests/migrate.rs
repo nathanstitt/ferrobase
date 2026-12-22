@@ -265,6 +265,30 @@ fn generate_refuses_the_core_package_and_a_package_that_is_not_there() {
     assert!(missing.stderr.contains("packages/tasks"), "{}", missing.stderr);
 }
 
+/// A package named `core` (the ops fixture `core`) is a package like any other: `migrate generate --package core` writes
+/// its next migration, and no literal `core` skips it as the built-in package.
+#[test]
+fn generate_writes_a_migration_for_a_package_named_core() {
+    let app = example_copy();
+    let core = app.path().join("packages/core");
+    common::copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/core"), &core);
+    let schema = core.join("schema.ts");
+    let source = std::fs::read_to_string(&schema).unwrap();
+    let from = "name: text({ required: true }),";
+    assert!(source.contains(from), "{from:?} is not in the schema of core");
+    std::fs::write(&schema, source.replace(from, &format!("{from}\n            note: text(),"))).unwrap();
+    let written = migrate("generate", app.path(), &["--package", "core", "--name", "add_note", "--json"]);
+    written.assert_code(0);
+    let json = written.json();
+    assert_eq!(
+        (json["status"].as_str(), json["path"].as_str()),
+        (Some("written"), Some("packages/core/migrations/0002_add_note.sql")),
+        "{json}"
+    );
+    let file = std::fs::read_to_string(core.join("migrations/0002_add_note.sql")).unwrap();
+    assert!(file.contains("ALTER TABLE \"core_things\" ADD COLUMN \"note\""), "{file}");
+}
+
 #[test]
 fn a_usage_error_keeps_the_exit_code_of_clap() {
     let usage = run(&["migrate", "generate", "--app", EXAMPLE, "--name", "x"]);
