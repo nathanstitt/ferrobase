@@ -8,5 +8,5 @@ export const fields = {
     'drive/shares': fieldRefs('drive/shares', ['id', 'item', 'user', 'role']),
     group_members: fieldRefs('group_members', ['id', 'group_id', 'user']),
     user_groups: fieldRefs('user_groups', ['id', 'name', 'description']),
-    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted']),
 } as unknown as { readonly [A in Address]: Fields<A> }

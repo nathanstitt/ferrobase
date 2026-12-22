@@ -1258,9 +1258,13 @@ function managersOnly(): RuleExpr {
  * The core collections, which every app has: the tables of the built-in schema `ferrobase`. `ferrobaseTables.users`
  * is the collection definition of `users`, for `exists` in an app's rule; in an app's compiled schema it is named
  * `ferrobase/users`. They are not named `core`: that is a package name that an app can use. Each signed-in user
- * reads each row's `id` and `name`. The other fields are private: the user of the row and a manager read them. No
- * client can create, update or delete a user: a missing rule denies. The server writes `users` (sign-up, invites, the
- * admin routes).
+ * reads each row's `id`, `name` and `deleted`. The other fields are private: the user of the row and a manager read
+ * them. No client can create, update or delete a user: a missing rule denies. The server writes `users` (sign-up,
+ * invites, the admin routes).
+ *
+ * `deleted` is true for a deleted user. A delete keeps the row, so other rows that name the user keep a name to show
+ * ("Alice (deleted)"); a member picker leaves such a row out. A deleted user is also disabled and has no credential,
+ * and the state is final.
  *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
@@ -1285,6 +1289,7 @@ export const ferrobaseTables: {
             email_verified: FieldSpec<boolean, true, true, 'equality'>
             disabled: FieldSpec<boolean, true, true, 'equality'>
             superuser: FieldSpec<boolean, true, true, 'equality'>
+            deleted: FieldSpec<boolean, true, true, 'equality'>
         },
         'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser',
         never,
@@ -1322,6 +1327,7 @@ export const ferrobaseTables: {
             email_verified: bool({ required: true, default: false }),
             disabled: bool({ required: true, default: false }),
             superuser: bool({ required: true, default: false }),
+            deleted: bool({ required: true, default: false }),
         },
         rules: {
             // Each signed-in user: an `and` of no parts is true.

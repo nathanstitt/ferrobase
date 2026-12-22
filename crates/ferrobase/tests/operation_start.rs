@@ -775,10 +775,10 @@ async fn a_sighup_with_no_change_of_the_data_keeps_the_socket_and_takes_no_backu
     assert_eq!(backup, [vec![String::new()]], "the row names no backup");
 }
 
-/// A database at core migration 0004 (no group tables, no `app_passwords`) that starts with a change of the package
-/// set: the hold opens the database and runs `install` before the core migrations make those tables. The start ends
-/// `done`, the core migrations 0005 and 0006 are in the ledger, both name triggers of `user_groups` exist, and the
-/// revoke trigger of `app_passwords` exists.
+/// A database at core migration 0004 (no group tables, no `app_passwords`, no `users.deleted`) that starts with a change
+/// of the package set: the hold opens the database and runs `install` before the core migrations make those tables. The
+/// start ends `done`, the core migrations 0005, 0006 and 0007 are in the ledger, both name triggers of `user_groups`
+/// exist, the revoke trigger of `app_passwords` exists, and `users` has the column `deleted`.
 #[test]
 fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     let fixture = Fixture::new().started();
@@ -786,9 +786,14 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
         .unwrap()
         .execute_batch(
             "DROP TABLE app_passwords; DROP TABLE group_members; DROP TABLE user_groups; \
-             DELETE FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql');",
+             ALTER TABLE users DROP COLUMN deleted; \
+             DELETE FROM _migrations WHERE package = 'ferrobase' \
+             AND name IN ('0005_groups.sql', '0006_app_passwords.sql', '0007_users_deleted.sql');",
         )
         .unwrap();
+    let has_deleted =
+        |data: &Path| strings(&database(data), "SELECT name FROM pragma_table_info('users') WHERE name = 'deleted'", []).len() == 1;
+    assert!(!has_deleted(fixture.data()), "the database is at core 0004");
     let groups = |data: &Path| objects(data, "user_groups");
     let app_passwords = |data: &Path| objects(data, "app_passwords");
     assert!(groups(fixture.data()).is_empty(), "the database is at core 0004");
@@ -800,10 +805,16 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
     let ledger = strings(
         &database(fixture.data()),
-        "SELECT name FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql') ORDER BY name",
+        "SELECT name FROM _migrations WHERE package = 'ferrobase' \
+         AND name IN ('0005_groups.sql', '0006_app_passwords.sql', '0007_users_deleted.sql') ORDER BY name",
         [],
     );
-    assert_eq!(ledger, [vec!["0005_groups.sql".to_string()], vec!["0006_app_passwords.sql".to_string()]], "core 0005 and 0006 ran");
+    assert_eq!(
+        ledger,
+        [vec!["0005_groups.sql".to_string()], vec!["0006_app_passwords.sql".to_string()], vec!["0007_users_deleted.sql".to_string()]],
+        "core 0005, 0006 and 0007 ran"
+    );
+    assert!(has_deleted(fixture.data()), "core 0007 adds users.deleted");
     assert_eq!(
         groups(fixture.data()),
         ["user_groups", "user_groups_name_check_insert", "user_groups_name_check_update"],
