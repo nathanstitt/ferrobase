@@ -336,11 +336,19 @@ const K12_TWINS: [&str; 3] = ["twin_nested_maps_8_honest_64_mib", "twin_any_arra
 ///
 /// - The honest 64 MiB twin: 3 × 64 MiB. It holds its 64 MiB string once in the document (measured on Linux,
 ///   2026-12-22: 65 MiB of growth); a copy more than twice of the content fails.
-/// - The twins at a limit: 512 MiB, below the 2 GiB of a probe. Each struct is an item in the document: the chain of
-///   1,000,000 structs (7 MB of input) grew 380 MiB (measured on Linux, 2026-12-22), so `max_structs` is also the
-///   bound of the memory of one apply.
+/// - The `null` array at the entries limit: 128 MiB (measured on Linux, 2026-12-22: 62 MiB, 63,364 KiB).
+/// - The chain at the structs limit: 576 MiB, about 1.5 × the measure. Each struct is an item in the document: the
+///   chain of 1,000,000 structs (7 MB of input) grew 378 MiB (387,364 KiB, measured on Linux, 2026-12-22), so
+///   `max_structs` is also the bound of the memory of one apply.
+///
+/// Each is below the 2 GiB of a probe.
 fn twin_growth_limit_kib(name: &str) -> u64 {
-    if name == "twin_nested_maps_8_honest_64_mib" { 3 * PEAK_LIMIT_KIB } else { 512 * 1024 }
+    match name {
+        "twin_nested_maps_8_honest_64_mib" => 3 * PEAK_LIMIT_KIB,
+        "twin_any_array_nulls_at_entries" => 128 * 1024,
+        "twin_struct_chain_at_structs" => 576 * 1024,
+        other => panic!("no twin {other}"),
+    }
 }
 
 /// The body of a K12 child: applies the case and prints its result and the growth of the peak (the input is in memory

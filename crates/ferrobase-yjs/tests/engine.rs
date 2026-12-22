@@ -195,8 +195,9 @@ fn any_list_item(n: i64) -> Vec<u8> {
 }
 
 /// Ruling 31 (c): a client update that moves the clock of the server's client id (a new block of the server's id) is
-/// `InvalidUpdate`, and the document is poisoned. Twins: the same block of another client applies, and a client echo of
-/// server blocks that the document holds already (a duplicate, as K3) applies with no poison.
+/// `InvalidUpdate`, and the document is poisoned. Twins that apply with no poison: the same block of another client; a
+/// client echo of server blocks that the document holds already (a duplicate, as K3); a client delete of a server item
+/// that the document holds; a new block of an old server id.
 #[test]
 fn a_client_block_of_the_server_id_is_invalid_update() {
     let doc = YDoc::new();
@@ -211,6 +212,25 @@ fn a_client_block_of_the_server_id_is_invalid_update() {
     let loaded = ok(YDoc::load(Some(&held), &[]));
     ok(loaded.apply(&held));
     assert_eq!(text_of_state(&ok(loaded.encode_state())), "x");
+
+    // A client deletes the first of the two held server characters: an update with no struct and one delete range
+    // (the server's id, clock 0, length 1).
+    let loaded = ok(YDoc::load(Some(&string_item(SERVER_CLIENT_ID, "xy")), &[]));
+    let mut delete = Vec::new();
+    var_uint(0, &mut delete); // no client with structs
+    var_uint(1, &mut delete); // the delete set: one client
+    var_uint(SERVER_CLIENT_ID, &mut delete);
+    var_uint(1, &mut delete); // one range
+    var_uint(0, &mut delete);
+    var_uint(1, &mut delete);
+    ok(loaded.apply(&delete));
+    assert_eq!(text_of_state(&ok(loaded.encode_state())), "y");
+
+    // A new block of an old server id (the id before the current one).
+    let doc = YDoc::new();
+    ok(doc.apply(&string_item(SERVER_CLIENT_ID - 1, "x")));
+    assert!(!ok(doc.has_pending()));
+    assert_eq!(text_of_state(&ok(doc.encode_state())), "x");
 }
 
 /// A diff for a state vector whose clock falls inside one struct: the struct of a multi-character string (`hello`,

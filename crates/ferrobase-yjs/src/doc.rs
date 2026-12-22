@@ -19,7 +19,7 @@
 //! document's own client id sets `client_required`: each later local edit then fails with `ClientIdRequired`, and
 //! `Map::remove` panics. The server's own blocks come back to it in two ways, and each one sets the client id again
 //! with `set_client` after the apply, so the next local edit continues at the next clock: a load (the checkpoint and
-//! the log hold the server's earlier edits) and [`YDoc::apply_server_edit`] (the room's own edit, made as an update).
+//! the log hold the server's earlier edits) and [`YDoc::apply_server_edit`] (the room's restore, made as an update).
 //! A client update that sets the flag holds new blocks of the server's id: [`YDoc::apply`] refuses it and poisons the
 //! document. The flag is never reset in silence.
 
@@ -160,7 +160,10 @@ impl YDoc {
     ///
     /// An update that moves the clock of the server's client id (new blocks of the server's id) is refused, and the
     /// document is poisoned: y-octo applied it already, and the server's next local edit would fail (ruling 31). An
-    /// update that holds only blocks of the server's id that the document holds already (a duplicate) passes.
+    /// update that holds only blocks of the server's id that the document holds already (a duplicate) passes. A block of
+    /// the server's id that waits as pending sets the flag only when a later update fills its gap, so the refusal then
+    /// falls on that later sender; the room's scan (`has_new_blocks_of`, ruling 9) refuses such a block before it can
+    /// wait, so this check is the second guard.
     ///
     /// # Errors
     /// [`DocError::TooLarge`] when the bytes are larger than `max_input_bytes` (the document stays usable);
@@ -177,9 +180,10 @@ impl YDoc {
         })
     }
 
-    /// Applies an edit of the room itself (a restore, an `apply` of server code), made as an update with the server's
-    /// client id, and then sets the client id again, so that the next local edit continues at the next clock (ruling
-    /// 31). Never for an update of a client: a client update goes through [`YDoc::apply`].
+    /// Applies a restore of the room itself, made as an update with the server's client id, and then sets the client id
+    /// again, so that the next local edit continues at the next clock (ruling 31 (b)). Only a restore uses it. An
+    /// update of a client, and an `apply` of server code (which never gets the server's client id), go through
+    /// [`YDoc::apply`].
     ///
     /// # Errors
     /// As [`YDoc::apply`], except that new blocks of the server's client id are accepted.
@@ -378,7 +382,7 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    /// Ruling 31 (b): the room's own edit, made as an update, goes through `apply_server_edit`, which sets the client
+    /// Ruling 31 (b): the room's restore, made as an update, goes through `apply_server_edit`, which sets the client
     /// id again; the next local edit continues. The same update through `apply` (the client path) is refused and
     /// poisons the document (ruling 31 (c)).
     #[test]
