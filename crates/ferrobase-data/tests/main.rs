@@ -80,6 +80,7 @@ mod package_ops;
 mod package_scope;
 mod packages_sql;
 mod packages_table;
+mod page_read;
 mod projection;
 mod raw_sql;
 mod read_only;

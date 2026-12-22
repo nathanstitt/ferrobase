@@ -1,5 +1,8 @@
 //! The SQLite database: one writer thread and a few reader connections.
+mod page_read;
 mod search_read;
+
+pub use page_read::{Page, PageAfter, page_after_range};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
