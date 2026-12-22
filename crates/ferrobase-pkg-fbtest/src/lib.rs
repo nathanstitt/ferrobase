@@ -19,12 +19,13 @@ pub use itip::{ITIP_PROBE_DECL, ItipProbe};
 pub use rpc::Probes;
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -371,6 +372,8 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/data/get", get(data::get))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
+            .route("/api/fbtest/param/{name}", get(param))
+            .route("/.well-known/fbtest/param/{name}", get(param))
             .with_state(cx.clone())
             .merge(basic::routes(cx))
             .merge(bearer::routes(cx))
@@ -845,4 +848,11 @@ async fn labels(State(cx): State<Arc<PackageContext>>) -> Response {
 
 async fn well_known() -> &'static str {
     "fbtest"
+}
+
+/// The path parameter `name`, the route that this router matched, and whether the request has its peer address. A test
+/// reads that the core gives the package router no route parameter and no matched path of an outer route.
+async fn param(Path(name): Path<String>, matched: MatchedPath, request: Request) -> Json<Value> {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().is_some();
+    Json(json!({ "name": name, "matched": matched.as_str(), "peer": peer }))
 }

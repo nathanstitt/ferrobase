@@ -236,10 +236,11 @@ impl RustRoutes {
         &self.top_level
     }
 
-    /// Sends `request` to `route`: a router gets it with its full path; an inactive package answers 503.
+    /// Sends `request` to `route`: a router gets it with its full path and with no parameter of an outer route
+    /// ([`without_outer_route`]); an inactive package answers 503.
     pub async fn answer(route: &RustRoute, package: &str, request: Request) -> Response {
         match route {
-            RustRoute::Active(router) => match router.clone().oneshot(request).await {
+            RustRoute::Active(router) => match router.clone().oneshot(without_outer_route(request)).await {
                 Ok(response) => response,
                 Err(never) => match never {},
             },
@@ -279,6 +280,31 @@ impl RustRoutes {
             claimers: self.claimers.clone(),
             peers: self.peers.clone(),
         }
+    }
+}
+
+/// `request` with only the extensions that a package router reads: the peer address, the original URI, the TLS mark and
+/// the upgrade of the connection.
+///
+/// An outer route that sends the request to a package (`/api/{*rest}`) left its path parameters and its matched path
+/// in the extensions. A router adds the parameters of its own route to the parameters that are there, so a `Path`
+/// extractor of the package would also get `rest` and refuse the request with 500. axum has no public way to remove
+/// its parameters, so the request gets new extensions.
+fn without_outer_route(request: Request) -> Request {
+    let (mut parts, body) = request.into_parts();
+    let mut kept = axum::http::Extensions::new();
+    keep::<ConnectInfo<SocketAddr>>(&mut parts.extensions, &mut kept);
+    keep::<axum::extract::OriginalUri>(&mut parts.extensions, &mut kept);
+    keep::<ferrobase_auth::http::TlsTransport>(&mut parts.extensions, &mut kept);
+    keep::<hyper::upgrade::OnUpgrade>(&mut parts.extensions, &mut kept);
+    parts.extensions = kept;
+    Request::from_parts(parts, body)
+}
+
+/// Moves the extension of type `T` from `from` to `to`, when `from` has one.
+fn keep<T: Clone + Send + Sync + 'static>(from: &mut axum::http::Extensions, to: &mut axum::http::Extensions) {
+    if let Some(value) = from.remove::<T>() {
+        to.insert(value);
     }
 }
 
@@ -2156,12 +2182,18 @@ mod tests {
     /// The status and the body of the answer of the router of `/api/{*rest}` to `GET uri`, where the Rust package `echo`
     /// has the echo router.
     async fn api_answer(uri: &str) -> (u16, String) {
+        let mut request = Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+        api_answer_of("echo", echo_router(), request).await
+    }
+
+    /// The status and the body of the answer of the router of `/api/{*rest}` to `request`, where the Rust package
+    /// `package` has the router `router`.
+    async fn api_answer_of(package: &str, router: axum::Router, request: Request) -> (u16, String) {
         use tower::ServiceExt as _;
 
-        let routes = RustRoutes {
-            by_name: Arc::new(BTreeMap::from([("echo".to_string(), RustRoute::Active(echo_router()))])),
-            ..Default::default()
-        };
+        let routes =
+            RustRoutes { by_name: Arc::new(BTreeMap::from([(package.to_string(), RustRoute::Active(router))])), ..Default::default() };
         let service = routes_http::RouteService::new(
             Box::new(|| None),
             Arc::new(routes_http::NoCallers),
@@ -2170,8 +2202,6 @@ mod tests {
             Arc::new(ferrobase_data::SystemClock),
         )
         .with_rust(Arc::new(move || routes.clone()));
-        let mut request = Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
-        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
         let response = routes_http::router(Arc::new(service)).oneshot(request).await.unwrap();
         let status = response.status().as_u16();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
@@ -2195,6 +2225,52 @@ mod tests {
             assert_eq!(status, 404, "{uri}: {body}");
             assert!(body.contains("not_found") && !body.contains("/api/echo"), "{uri}: {body}");
         }
+    }
+
+    /// A route of a Rust package below `/api/<package>` gets only the path parameter and the matched path of its own
+    /// route, not those of `/api/{*rest}`. Of the extensions of the request, it gets the peer address, the original URI,
+    /// the TLS mark and the upgrade of the connection; another extension does not reach it.
+    #[tokio::test]
+    async fn a_rust_route_gets_no_parameter_of_the_outer_route() {
+        #[derive(Clone)]
+        struct Other;
+
+        let seen = |axum::extract::Path(id): axum::extract::Path<String>, matched: axum::extract::MatchedPath, request: Request| async move {
+            let extensions = request.extensions();
+            let original = extensions.get::<axum::extract::OriginalUri>().map_or_else(String::new, |original| original.0.to_string());
+            json!({
+                "id": id,
+                "matched": matched.as_str(),
+                "peer": extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().is_some(),
+                "original": original,
+                "tls": extensions.get::<ferrobase_auth::http::TlsTransport>().is_some(),
+                "upgrade": extensions.get::<hyper::upgrade::OnUpgrade>().is_some(),
+                "other": extensions.get::<Other>().is_some(),
+            })
+            .to_string()
+        };
+        let router = axum::Router::new().route("/api/echo/items/{id}", axum::routing::get(seen));
+        let mut request = Request::builder().uri("/api/echo/items/abc").body(axum::body::Body::empty()).unwrap();
+        let upgrade = hyper::upgrade::on(Request::new(axum::body::Body::empty()));
+        let extensions = request.extensions_mut();
+        extensions.insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+        extensions.insert(axum::extract::OriginalUri("/api/echo/items/abc?raw=1".parse().unwrap()));
+        extensions.insert(ferrobase_auth::http::TlsTransport);
+        extensions.insert(upgrade);
+        extensions.insert(Other);
+        let (status, body) = api_answer_of("echo", router, request).await;
+        assert_eq!(status, 200, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let expected = json!({
+            "id": "abc",
+            "matched": "/api/echo/items/{id}",
+            "peer": true,
+            "original": "/api/echo/items/abc?raw=1",
+            "tls": true,
+            "upgrade": true,
+            "other": false,
+        });
+        assert_eq!(answer, expected);
     }
 
     /// A refusal of the throttle (429) before the body of a Rust route or a top-level path closes the connection, as the

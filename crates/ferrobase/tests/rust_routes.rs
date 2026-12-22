@@ -242,6 +242,25 @@ fn top_level_paths() {
     drop(logged.stop());
 }
 
+/// R3: a `Path` extractor of a package route sees only the parameter of its own route, below `/api/<package>/` and
+/// below a declared top-level path. The matched path is the route of the package, and the peer address stays.
+#[test]
+fn a_package_route_reads_its_own_path_parameter() {
+    let app = fbtest_app();
+    let data = ferrobase_testlog::private_tempdir();
+    let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
+    for (path, name, matched) in [
+        ("/api/fbtest/param/abc", "abc", "/api/fbtest/param/{name}"),
+        ("/.well-known/fbtest/param/xyz", "xyz", "/.well-known/fbtest/param/{name}"),
+    ] {
+        let (status, body) = get(&logged.server, path);
+        assert_eq!(status, 200, "{path}: {body}");
+        let answer: Value = serde_json::from_str(&body).unwrap_or_else(|error| panic!("{path}: {error}: {body}"));
+        assert_eq!(answer, json!({"name": name, "matched": matched, "peer": true}), "{path}");
+    }
+    drop(logged.stop());
+}
+
 /// R4: other first segments stay as they were: a name that is no package is the 404 JSON, and a core route answers.
 #[test]
 fn other_first_segments_stay() {
