@@ -1,23 +1,17 @@
-//! The instance, the thread summaries and the member backfill (plan mail-2, Task 8a; spec 7.4, 15.4, 15.5; rulings 6 and
-//! 50; security T2, T8a).
+//! The instance and the thread summaries (plan mail-2, Task 8a; spec 7.4, 15.4; rulings 6 and 50; security T2).
 //!
 //! Each test starts a `MailHarness`. The shared mailbox `support` has the owner `ann` (a direct row) and the group `team`
-//! (a `member` row of the group); `dan` is a user who is not in `team` at the start.
+//! (a `member` row of the group); `dan` is a user who is not in `team`.
 //!
 //! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD`, on a failure path only. Each
 //! "refused" case has a twin that passes.
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, test_id};
 use ferrobase_packages::package_data::{DataOp, PackageData};
-use ferrobase_pkg_mailproto::backfill::{
-    BackfillCount, PageReads, ROWS_PER_BATCH, backfill_mailbox, backfill_mailbox_reads, backfill_mailbox_with_hook, read_plans,
-};
 use ferrobase_pkg_mailproto::folders::ensure_special;
-use ferrobase_pkg_mailproto::follower::PassEnd;
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
@@ -40,7 +34,7 @@ const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 2
 const LIMIT: u64 = 26_214_400;
 const T0: i64 = 1_800_000_000_000;
 
-/// The messages of `support` in I4 and I5, and the messages of one thread.
+/// The messages of `support` in I7, and the messages of one thread.
 const MESSAGE_COUNT: usize = 1200;
 const PER_THREAD: usize = 3;
 
@@ -78,8 +72,6 @@ struct Fx {
     dan: String,
     support: String,
     team: String,
-    /// The id of the `group_members` row of dan in `team`.
-    team_dan: String,
 }
 
 impl Fx {
@@ -95,52 +87,30 @@ impl Fx {
         self.h.database().write_as(&Authority::Full, vec![op]).expect("the core write");
     }
 
-    fn add_dan_to_team(&self) {
-        let collection = CollectionName::parse("group_members").expect("a core collection");
-        let fields = [("id", text(&self.team_dan)), ("group_id", text(&self.team)), ("user", text(&self.dan))];
-        self.core_write(Op::Insert { collection, row: row(&fields) });
-    }
-
-    /// A new user `name` with a direct `member` row of `support`.
-    fn add_member(&self, name: &str) -> String {
-        let user = self.h.make_user(name, "member");
-        let fields = [
-            ("id", text(&test_id(&format!("mem-{name}")))),
-            ("mailbox", text(&self.support)),
-            ("user", text(&user)),
-            ("role", text("member")),
-        ];
-        self.insert(MEMBERS, &fields);
-        user
-    }
-
-    fn remove_dan_from_team(&self) {
-        let collection = CollectionName::parse("group_members").expect("a core collection");
-        self.core_write(Op::Delete { collection, id: self.team_dan.clone().into() });
-    }
-
     fn rows(&self, collection: &str, filter: Expr) -> Vec<Row> {
         self.system().find(collection, Some(&filter), &[], None).expect("the rows")
     }
 
-    /// The number of state rows of `user` in `support` (static SQL with bound values).
-    fn state_count(&self, user: &str) -> i64 {
-        let values = [user.to_string(), self.support.clone()];
-        let count = self.h.database().with_writer(move |conn| {
-            conn.query_row("SELECT count(*) FROM mailproto_states WHERE user = ?1 AND mailbox = ?2", values, |row| row.get::<_, i64>(0))
-        });
-        count.expect("the writer").expect("the count")
-    }
-
-    /// The message ids of the state rows of `user` (static SQL with bound values).
-    fn state_messages(&self, user: &str) -> BTreeSet<String> {
-        let user = user.to_string();
-        let rows = self.h.database().with_writer(move |conn| {
-            let mut statement = conn.prepare("SELECT message FROM mailproto_states WHERE user = ?1")?;
-            let rows = statement.query_map([user], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<BTreeSet<_>, rusqlite::Error>>()
-        });
-        rows.expect("the writer").expect("the rows")
+    /// A read inbox state row of `user` for each message of [`Fx::fill`] (`messages`, in number order). The rows are
+    /// fixtures, written in one batch with no summary; the test is of the recompute, not of the delivery.
+    fn read_states(&self, user: &str, messages: &[String]) {
+        let inbox = ensure_special(&self.system(), &self.ids, user, &self.support).expect("the folders").inbox;
+        let mut ops = Vec::new();
+        for (number, message) in messages.iter().enumerate() {
+            let fields = [
+                ("id", text(&test_id(&format!("s{number:04}")))),
+                ("message", text(message)),
+                ("user", text(user)),
+                ("mailbox", text(&self.support)),
+                ("thread", text(&test_id(&format!("t{:04}", number / PER_THREAD)))),
+                ("folder", text(&inbox)),
+                ("user_mailbox", text(&format!("{user}:{}", self.support))),
+                ("seen", Value::Bool(true)),
+                ("received_at", Value::Int(T0 + i64::try_from(number).expect("a small number"))),
+            ];
+            ops.push(DataOp::Insert { collection: STATES.to_string(), row: row(&fields) });
+        }
+        self.system().batch(ops).expect("the state rows");
     }
 
     /// The `thread_states` rows of `user`.
@@ -156,8 +126,8 @@ impl Fx {
     }
 
     /// `MESSAGE_COUNT` inbound messages in `support`, `PER_THREAD` in each thread, with no state row. Each message has
-    /// its own copy of one blob. The rows are written in one batch, as fixtures; the test is of the backfill, not of the
-    /// delivery. It gives the message ids in id order.
+    /// its own copy of one blob. The rows are written in one batch, as fixtures; the test is of the recompute, not of the
+    /// delivery. It gives the message ids in id order, which is the number order (a test id keeps the order of its name).
     async fn fill(&self) -> Vec<String> {
         let files = self.h.cx().files().expect("the files service");
         let raw = b"Subject: x\r\n\r\nbody\r\n";
@@ -202,7 +172,6 @@ async fn fixture() -> Fx {
         ids,
         support: test_id("box-support"),
         team: test_id("team"),
-        team_dan: test_id("team-dan"),
     };
     fx.insert(MAILBOXES, &[("id", text(&fx.support)), ("kind", text("shared")), ("name", text("support"))]);
     fx.insert(
@@ -253,27 +222,6 @@ async fn the_stop_ends_each_task() {
     let instance = MailInstance::of_context(h.cx()).expect("an instance");
     let tasks = instance.start_tasks();
     assert!(!tasks.is_empty(), "the instance starts its tasks");
-    instance.stop();
-    for task in tasks {
-        tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("the task does not panic");
-    }
-}
-
-/// I2b: the start pass gives a member its state rows and computes the summaries again; then it waits for the stop.
-#[tokio::test]
-async fn the_start_pass_backfills() {
-    let fx = fixture().await;
-    let ids = fx.fill().await;
-    fx.add_dan_to_team();
-    let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
-    let mut passes = instance.passes();
-    let tasks = instance.start_tasks();
-    assert!(!tasks.is_empty());
-    tokio::time::timeout(HANG_GUARD, passes.wait_for(|count| *count >= 1)).await.expect("the pass ends").expect("the watch");
-    let expected = i64::try_from(ids.len()).expect("a small count");
-    assert_eq!(fx.state_count(&fx.dan), expected);
-    assert_eq!(fx.state_count(&fx.ann), expected);
-    assert_eq!(fx.summaries(&fx.dan).len(), MESSAGE_COUNT / PER_THREAD);
     instance.stop();
     for task in tasks {
         tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("the task does not panic");
@@ -368,149 +316,14 @@ async fn a_recompute_is_exact() {
     assert!(summary().is_empty(), "a pair with no state row has no summary");
 }
 
-/// I4 (spec 15.5): a new member of a member group gets a read inbox state row for each message, in batches of 500, and
-/// the summaries of each thread; a removed member loses the rows of the mailbox and their summaries.
-#[tokio::test]
-async fn a_new_group_member_gets_state_rows() {
-    let fx = fixture().await;
-    let ids = fx.fill().await;
-    let all = i64::try_from(ids.len()).expect("a small count");
-    let batches = MESSAGE_COUNT.div_ceil(ROWS_PER_BATCH);
-    assert_eq!(batches, 3);
-
-    let first = backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
-    assert_eq!(first, BackfillCount { added: MESSAGE_COUNT, removed: 0, batches });
-    assert_eq!((fx.state_count(&fx.ann), fx.state_count(&fx.dan)), (all, 0), "only the members get rows");
-
-    fx.add_dan_to_team();
-    let added = backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
-    assert_eq!(added, BackfillCount { added: MESSAGE_COUNT, removed: 0, batches });
-    assert_eq!(fx.state_count(&fx.dan), all);
-    assert_eq!(fx.state_messages(&fx.dan), ids.iter().cloned().collect::<BTreeSet<_>>(), "one row for each message");
-    let inbox = ensure_special(&fx.system(), &fx.ids, &fx.dan, &fx.support).expect("the folders").inbox;
-    let rows = fx.rows(STATES, Expr::And(vec![eq("user", &fx.dan), eq("message", &ids[0])]));
-    assert_eq!(rows.len(), 1);
-    assert_eq!(text_of(&rows[0], "folder"), inbox);
-    assert_eq!(rows[0].get("seen"), Some(&Value::Bool(true)), "a backfilled row is read");
-    assert_eq!(text_of(&rows[0], "user_mailbox"), format!("{}:{}", fx.dan, fx.support));
-    let summaries = fx.summaries(&fx.dan);
-    assert_eq!(summaries.len(), MESSAGE_COUNT / PER_THREAD);
-    for summary in &summaries {
-        assert_eq!((int_of(summary, "total"), int_of(summary, "unread")), (3, 0));
-        assert_eq!(text_of(summary, "folders"), "inbox");
-    }
-
-    // A run with nothing to do writes no batch.
-    let idle = backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
-    assert_eq!(idle, BackfillCount::default());
-
-    fx.remove_dan_from_team();
-    let removed = backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
-    assert_eq!(removed, BackfillCount { added: 0, removed: MESSAGE_COUNT, batches });
-    assert_eq!(fx.state_count(&fx.dan), 0, "a removed member has no row of the mailbox");
-    assert!(fx.summaries(&fx.dan).is_empty(), "nor a summary");
-    assert_eq!(fx.state_count(&fx.ann), all, "the other members keep their rows");
-}
-
-/// I6: a backfilled row is in the folder that a delivery gives: junk for the verdict `junk`, sent for a sent copy; a
-/// draft gets a row only for its writer (twin: the writer gets it, in drafts).
-#[tokio::test]
-async fn a_backfilled_row_has_the_folder_of_its_message() {
-    let fx = fixture().await;
-    fx.add_dan_to_team();
-    let files = fx.h.cx().files().expect("the files service");
-    let raw = b"Subject: x\r\n\r\nbody\r\n";
-    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(raw)), LIMIT).await.expect("the blob");
-    let thread = test_id("t-folders");
-    let mut ops =
-        vec![DataOp::Insert { collection: THREADS.to_string(), row: row(&[("id", text(&thread)), ("mailbox", text(&fx.support))]) }];
-    let cases = [("junk", "in", Some("junk"), None), ("sent", "out", None, None), ("draft", "draft", None, Some(&fx.ann))];
-    for (number, (name, direction, verdict, sent_by)) in cases.iter().enumerate() {
-        let copy = if number == 0 { blob.clone() } else { files.duplicate(&blob).expect("a copy of the blob") };
-        let mut fields = vec![
-            ("id", text(&test_id(name))),
-            ("mailbox", text(&fx.support)),
-            ("thread", text(&thread)),
-            ("raw", text(&copy.id)),
-            ("direction", text(direction)),
-            ("received_at", Value::Int(T0)),
-            ("size", Value::Int(1)),
-        ];
-        fields.extend(verdict.map(|verdict| ("verdict", text(verdict))));
-        fields.extend(sent_by.map(|user| ("sent_by", text(user))));
-        ops.push(DataOp::Insert { collection: MESSAGES.to_string(), row: row(&fields) });
-    }
-    fx.system().batch(ops).expect("the messages");
-
-    let count = backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
-    assert_eq!(count, BackfillCount { added: 5, removed: 0, batches: 1 }, "two rows each for junk and sent, one for the draft");
-    let folder_of = |user: &str, message: &str| {
-        let rows = fx.rows(STATES, Expr::And(vec![eq("user", user), eq("message", &test_id(message))]));
-        rows.first().map(|state| text_of(state, "folder").to_string())
-    };
-    for user in [&fx.ann, &fx.dan] {
-        let folders = ensure_special(&fx.system(), &fx.ids, user, &fx.support).expect("the folders");
-        assert_eq!(folder_of(user, "junk"), Some(folders.junk.clone()));
-        assert_eq!(folder_of(user, "sent"), Some(folders.sent.clone()));
-    }
-    let ann_drafts = ensure_special(&fx.system(), &fx.ids, &fx.ann, &fx.support).expect("the folders").drafts;
-    assert_eq!(folder_of(&fx.ann, "draft"), Some(ann_drafts), "the writer gets the draft");
-    assert_eq!(folder_of(&fx.dan, "draft"), None, "another member does not get the draft");
-}
-
-/// I6b: a member who has the row of each message that every member gets, and lacks only the row of its own draft, gets
-/// that row: its count on the other messages is full, so only the draft tells that it must read its rows.
-#[tokio::test]
-async fn a_writer_who_lacks_only_its_draft_row_gets_it() {
-    let fx = fixture().await;
-    let files = fx.h.cx().files().expect("the files service");
-    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(b"Subject: x\r\n\r\nbody\r\n")), LIMIT).await.expect("the blob");
-    let thread = test_id("t-draft");
-    let mut ops =
-        vec![DataOp::Insert { collection: THREADS.to_string(), row: row(&[("id", text(&thread)), ("mailbox", text(&fx.support))]) }];
-    for (number, (name, direction)) in [("in1", "in"), ("in2", "in"), ("draft", "draft")].into_iter().enumerate() {
-        let copy = if number == 0 { blob.clone() } else { files.duplicate(&blob).expect("a copy of the blob") };
-        let mut fields = vec![
-            ("id", text(&test_id(name))),
-            ("mailbox", text(&fx.support)),
-            ("thread", text(&thread)),
-            ("raw", text(&copy.id)),
-            ("direction", text(direction)),
-            ("received_at", Value::Int(T0)),
-            ("size", Value::Int(1)),
-        ];
-        if direction == "draft" {
-            fields.push(("sent_by", text(&fx.ann)));
-        }
-        ops.push(DataOp::Insert { collection: MESSAGES.to_string(), row: row(&fields) });
-    }
-    fx.system().batch(ops).expect("the messages");
-    assert_eq!(backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill").added, 3);
-
-    let draft_row = fx.rows(STATES, Expr::And(vec![eq("user", &fx.ann), eq("message", &test_id("draft"))]));
-    assert_eq!(draft_row.len(), 1);
-    fx.system().delete(STATES, text_of(&draft_row[0], "id"), None).expect("the delete of the draft row");
-    assert_eq!(fx.state_count(&fx.ann), 2, "ann has each in row and lacks only her draft row");
-
-    let count = backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
-    assert_eq!(count, BackfillCount { added: 1, removed: 0, batches: 1 }, "the draft row comes back");
-    assert_eq!(fx.rows(STATES, Expr::And(vec![eq("user", &fx.ann), eq("message", &test_id("draft"))])).len(), 1);
-}
-
 /// I7: the full recompute of a user reads the user's rows in pages (1,200 state rows, more than one page) and gives each
 /// thread its summary; a stopped recompute writes nothing (twin).
 #[tokio::test]
 async fn a_full_recompute_of_a_user_reads_pages() {
     let fx = fixture().await;
-    fx.fill().await;
-    fx.add_dan_to_team();
-    backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
-    let summaries = fx.summaries(&fx.dan);
-    assert_eq!(summaries.len(), MESSAGE_COUNT / PER_THREAD);
-    for summary in &summaries {
-        fx.system().delete(THREAD_STATES, text_of(summary, "id"), None).expect("the delete");
-    }
-    assert!(fx.summaries(&fx.dan).is_empty());
+    let ids = fx.fill().await;
+    fx.read_states(&fx.dan, &ids);
+    assert!(fx.summaries(&fx.dan).is_empty(), "the fixture rows have no summary");
     assert_eq!(thread_states_of_user(&fx.system(), &fx.ids, &fx.dan, &|| true).expect("a stopped recompute"), 0);
     assert!(fx.summaries(&fx.dan).is_empty(), "a stopped recompute writes nothing");
     let written = thread_states_of_user(&fx.system(), &fx.ids, &fx.dan, &|| false).expect("the recompute");
@@ -520,166 +333,4 @@ async fn a_full_recompute_of_a_user_reads_pages() {
     for summary in &summaries {
         assert_eq!((int_of(summary, "total"), int_of(summary, "unread")), (3, 0));
     }
-}
-
-/// I8: a mailbox whose backfill fails does not stop the pass: the next mailbox gets its rows. The backfill of `broken`
-/// fails because dan cannot get an inbox there: each name that the inbox can take is held by another folder of his.
-#[tokio::test]
-async fn a_failed_mailbox_does_not_stop_the_pass() {
-    let fx = fixture().await;
-    let ids = fx.fill().await;
-    fx.add_dan_to_team();
-    // A test id keeps the order of its name: the pass reads `broken` before `support`.
-    let broken = test_id("box-broken");
-    assert!(broken < fx.support, "broken comes first");
-    fx.insert(MAILBOXES, &[("id", text(&broken)), ("kind", text("shared")), ("name", text("broken"))]);
-    fx.insert(
-        MEMBERS,
-        &[("id", text(&test_id("dan-broken"))), ("mailbox", text(&broken)), ("user", text(&fx.dan)), ("role", text("member"))],
-    );
-    for number in 1..=8 {
-        let name = if number == 1 { "Inbox".to_string() } else { format!("Inbox {number}") };
-        let fields =
-            [("id", text(&test_id(&format!("dan-f{number}")))), ("mailbox", text(&broken)), ("user", text(&fx.dan)), ("name", text(&name))];
-        fx.insert("mailproto/folders", &fields);
-    }
-    let thread = test_id("t-broken");
-    fx.insert(THREADS, &[("id", text(&thread)), ("mailbox", text(&broken))]);
-    let files = fx.h.cx().files().expect("the files service");
-    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(b"Subject: x\r\n\r\nbody\r\n")), LIMIT).await.expect("the blob");
-    let message = [
-        ("id", text(&test_id("m-broken"))),
-        ("mailbox", text(&broken)),
-        ("thread", text(&thread)),
-        ("raw", text(&blob.id)),
-        ("direction", text("in")),
-        ("received_at", Value::Int(T0)),
-        ("size", Value::Int(1)),
-    ];
-    fx.insert(MESSAGES, &message);
-    // The twin: alone, the backfill of `broken` fails.
-    assert!(backfill_mailbox(&fx.system(), &fx.ids, &broken).is_err(), "the backfill of broken fails");
-
-    let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
-    assert_eq!(instance.pass_with_hook(&mut |_| {}).expect("the pass"), PassEnd::Failed, "the pass ends and tells of the failure");
-    let all = i64::try_from(ids.len()).expect("a small count");
-    assert_eq!((fx.state_count(&fx.ann), fx.state_count(&fx.dan)), (all, all), "the mailbox after broken gets its rows");
-    assert_eq!(fx.summaries(&fx.dan).len(), MESSAGE_COUNT / PER_THREAD);
-}
-
-/// I9: a stop between two batches ends the pass: no second batch is written.
-#[tokio::test]
-async fn a_stop_ends_the_pass_between_batches() {
-    let fx = fixture().await;
-    fx.fill().await;
-    fx.add_dan_to_team();
-    let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
-    let mut calls = Vec::new();
-    let ended = instance
-        .pass_with_hook(&mut |batches| {
-            calls.push(batches);
-            if batches == 1 {
-                instance.stop();
-            }
-        })
-        .expect("the pass");
-    assert_eq!(ended, PassEnd::Stopped, "the stop ended the pass");
-    assert_eq!(calls, [0, 1], "the hook ran before the first and the second batch");
-    let rows = fx.state_count(&fx.ann) + fx.state_count(&fx.dan);
-    assert_eq!(rows, i64::try_from(ROWS_PER_BATCH).expect("a small count"), "one batch only");
-    // The twin: with no stop, the pass ends and writes each row.
-    let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
-    assert_eq!(instance.pass_with_hook(&mut |_| {}).expect("the pass"), PassEnd::Clean);
-    let all = i64::try_from(MESSAGE_COUNT).expect("a small count");
-    assert_eq!((fx.state_count(&fx.ann), fx.state_count(&fx.dan)), (all, all));
-}
-
-/// I5 (security T8a): the membership is read again before each batch. Dan is removed after the first batch: no row of
-/// a later batch is his, and the run ends with no row of his.
-#[tokio::test]
-async fn a_removal_during_a_run_adds_nothing() {
-    let fx = fixture().await;
-    let ids = fx.fill().await;
-    backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill of ann");
-    fx.add_dan_to_team();
-    let mut removed = false;
-    let mut calls = 0;
-    let count = backfill_mailbox_with_hook(&fx.system(), &fx.ids, &fx.support, &mut |batches| {
-        calls += 1;
-        if batches == 1 && !removed {
-            fx.remove_dan_from_team();
-            removed = true;
-        }
-    })
-    .expect("the backfill");
-    assert!(removed, "the hook ran between two batches");
-    assert!(calls > 1);
-    assert_eq!(count.added, ROWS_PER_BATCH, "only the first batch adds rows");
-    let later: BTreeSet<String> = ids[ROWS_PER_BATCH..].iter().cloned().collect();
-    assert!(!later.is_empty());
-    assert!(fx.state_messages(&fx.dan).is_disjoint(&later), "no row of a later batch");
-    assert_eq!(fx.state_count(&fx.dan), 0, "the rows of the first batch are deleted again");
-    assert!(fx.summaries(&fx.dan).is_empty());
-}
-
-/// I10 (plan mail-2, Task 15; spec 32, risk 9): the two reads of a backfill whose cost could grow with the place of the
-/// page search an index, so each page costs the same. The read of a page of messages after a cursor searches the index
-/// (mailbox, id) in id order, with no sort: a search of (mailbox, received_at) reads and sorts each message of the
-/// mailbox for each page. The read of the state rows of one member for a chunk of messages searches the unique index
-/// (message, user) with both fields: a search of (user, thread) reads each row of the member, and a new member has 500
-/// rows more after each page. Each of the two makes a backfill O(M²) in the messages of the mailbox. The plan is not
-/// a time: the test has no time bound.
-#[tokio::test]
-async fn a_backfill_page_reads_by_index_whatever_its_place() {
-    let fx = fixture().await;
-    let messages: Vec<String> = (0..100).map(|number| test_id(&format!("m{number:04}"))).collect();
-    let after = test_id("m0500");
-    let [page, states] = read_plans(fx.h.database(), &fx.support, &after, &fx.dan, &messages).expect("the plans");
-    assert_eq!(page, ["SEARCH r USING INDEX ix_mailproto_messages:mailbox,id (mailbox=? AND id>?)"], "no sort: {page:#?}");
-    assert_eq!(
-        states.first().map(String::as_str),
-        Some("SEARCH r USING INDEX ix_mailproto_states:message,user (message=? AND user=?)"),
-        "{states:#?}"
-    );
-    // The sort of the state rows is of the rows found: at most one for each of the 100 messages.
-    assert!(!states.iter().any(|step| step.starts_with("SCAN") || step.contains("MULTI-INDEX")), "{states:#?}");
-}
-
-/// The state rows that each page of a run reads through the data handle (each one is decoded).
-fn state_reads(pages: &[PageReads]) -> Vec<usize> {
-    pages.iter().map(|page| page.scanned + page.own + page.threads).collect()
-}
-
-/// I11 (the cost of a backfill with many members): the backfill of one new member reads no state row of the members who
-/// already have their rows. The state rows that each page reads are the same with 1 and with 5 members who have their
-/// rows, and the removal of a member reads only the rows of that member. The counts are of rows, not of time: the test
-/// has no time bound.
-#[tokio::test]
-async fn a_backfill_reads_no_row_of_the_members_who_have_theirs() {
-    let fx = fixture().await;
-    fx.fill().await;
-    backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill of ann");
-
-    fx.add_dan_to_team();
-    let (count, few) = backfill_mailbox_reads(&fx.system(), &fx.ids, &fx.support).expect("the backfill of dan");
-    assert_eq!(count.added, MESSAGE_COUNT, "dan gets each row");
-
-    for name in ["eve", "fay", "gus"] {
-        fx.add_member(name);
-    }
-    backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill of three more members");
-    let newcomer = fx.add_member("nell");
-    let (count, many) = backfill_mailbox_reads(&fx.system(), &fx.ids, &fx.support).expect("the backfill of the newcomer");
-    assert_eq!(count.added, MESSAGE_COUNT, "the newcomer gets each row");
-    assert_eq!(fx.state_count(&newcomer), i64::try_from(MESSAGE_COUNT).expect("a small count"));
-
-    assert_eq!(few.len(), many.len(), "the same pages");
-    assert!(many[0].members > few[0].members, "the membership grew: {few:?} {many:?}");
-    assert_eq!(state_reads(&many), state_reads(&few), "the reads do not grow with the members who have their rows: {few:?} {many:?}");
-
-    fx.remove_dan_from_team();
-    let (count, removal) = backfill_mailbox_reads(&fx.system(), &fx.ids, &fx.support).expect("the removal of dan");
-    assert_eq!(count.removed, MESSAGE_COUNT);
-    let scanned: usize = removal.iter().map(|page| page.scanned).sum();
-    assert_eq!(scanned, MESSAGE_COUNT, "only the rows of dan are read to delete them: {removal:?}");
 }

@@ -3,7 +3,6 @@
 //! four listeners are placeholders that close each connection until the tasks that serve them land (plan ruling 4).
 #![forbid(unsafe_code)]
 
-pub mod backfill;
 pub mod dns;
 pub mod extract;
 pub mod folders;

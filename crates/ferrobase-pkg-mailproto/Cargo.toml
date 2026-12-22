@@ -100,12 +100,5 @@ http-body.workspace = true
 name = "integration"
 path = "tests/main.rs"
 
-# The measurement of state rows in a large shared mailbox (plan mail-2, Task 15, ruling 35). It measures; no test asserts
-# it. It uses `MailHarness`, so it needs the feature `test-support`.
-[[example]]
-name = "state_rows"
-path = "examples/state_rows.rs"
-required-features = ["test-support"]
-
 [lints]
 workspace = true

@@ -1,16 +1,14 @@
 //! The state of one start of the package (spec 7.4): the context, the settings, the DNS resolver, the extraction queue
 //! and the tasks of the instance. No `static` holds a state: each start (each org of a shard) has its own instance.
 //!
-//! The tasks of this part: the follower and the three tasks of the follow ([`crate::follower`]: the start reconcile, the
-//! start passes when they are due, then the thread summaries, the member backfill and the reconciler from the changes),
-//! and the hourly reconcile.
+//! The tasks of this part: the follower and the two tasks of the follow ([`crate::follower`]: the start reconcile, the
+//! start passes when they are due, then the thread summaries and the reconciler from the changes), and the hourly
+//! reconcile.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-#[cfg(feature = "test-support")]
-use ferrobase_packages::package_data::DataError;
 use ferrobase_packages::package_handles::ChangeBatch;
 use ferrobase_packages::rust_package::{PackageContext, PackageError};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -18,8 +16,6 @@ use tokio::task::JoinHandle;
 
 use crate::dns::{Dns, dns_of};
 use crate::extract::job::ExtractCounts;
-#[cfg(feature = "test-support")]
-use crate::follower::PassEnd;
 use crate::follower::{EVENTS, FollowCounts, FollowEvent, FollowTask, run_follower, run_task};
 use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
 use crate::settings::MailSettings;
@@ -54,9 +50,9 @@ pub struct MailInstance {
     /// A test seam (feature `test-support`): it runs before each batch of a task of the follow.
     #[cfg(feature = "test-support")]
     batch_hook: Mutex<Option<BatchHook>>,
-    /// A test seam (feature `test-support`): the backfill of a full pass fails for each mailbox for which it gives `true`.
+    /// A test seam (feature `test-support`): the summaries of a full pass fail for each user for which it gives `true`.
     #[cfg(feature = "test-support")]
-    backfill_fault: Mutex<Option<BackfillFault>>,
+    threads_fault: Mutex<Option<ThreadsFault>>,
     /// What the extraction task did (Task 12).
     extract_counts: watch::Sender<ExtractCounts>,
     /// The number of runs of the hourly task that ended: the extraction task tries again after a busy part at each.
@@ -77,10 +73,10 @@ pub struct MailInstance {
 #[cfg(feature = "test-support")]
 pub type BatchHook = Arc<dyn Fn(FollowTask, &ChangeBatch) + Send + Sync>;
 
-/// The test seam of the full backfill pass: it gets the id of a mailbox, and `true` makes the backfill of that mailbox
-/// fail. It writes nothing, so it does not change the horizon of the database.
+/// The test seam of the full thread pass: it gets the id of a user, and `true` makes the summaries of that user fail.
+/// It writes nothing, so it does not change the horizon of the database.
 #[cfg(feature = "test-support")]
-pub type BackfillFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub type ThreadsFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The gate of the HTML cache build of one message ([`MailInstance::html_gate`]). Its drop removes the entry of the map
 /// when no other read holds the gate.
@@ -136,7 +132,7 @@ impl MailInstance {
             #[cfg(feature = "test-support")]
             batch_hook: Mutex::default(),
             #[cfg(feature = "test-support")]
-            backfill_fault: Mutex::default(),
+            threads_fault: Mutex::default(),
             extract_counts: watch::Sender::new(ExtractCounts::default()),
             hourly_runs: watch::Sender::new(0),
             reconcile: ReconcileGate::default(),
@@ -234,10 +230,9 @@ impl MailInstance {
     }
 
     /// The slim batches of the follow, from the time of the call. A batch holds only the changes of the collections that
-    /// a task of the follow reads (`states`, `members`, `domains`, `domain_groups`, `addresses`, `user_groups` and
-    /// `group_members`). Each change has its collection, id and sequence number, and its row (`None` for a delete) holds
-    /// only the fields `user`, `thread`, `mailbox`, `group_id`, `role` and `_version` that it has: never a body or other
-    /// text. A batch with no such change is not sent, so `through` can skip numbers. A receiver that falls behind more
+    /// a task of the follow reads (`states`, `domains`, `domain_groups`, `addresses`, `user_groups` and `group_members`).
+    /// Each change has its collection, id and sequence number, and its row (`None` for a delete) holds only the fields
+    /// `user`, `thread` and `mailbox` that it has: never a body or other text. A batch with no such change is not sent, so `through` can skip numbers. A receiver that falls behind more
     /// than [`crate::follower::EVENTS`] batches gets `Lagged`, and reads its state again from the rows. After a resync of
     /// the follower (`FollowCounts::resyncs` of [`MailInstance::follow_counts`]) a batch can be missing: a receiver that
     /// keeps a state reads it again.
@@ -290,22 +285,22 @@ impl MailInstance {
         let _ = (task, batch);
     }
 
-    /// Sets the test seam of the full backfill pass (feature `test-support`): see [`BackfillFault`].
+    /// Sets the test seam of the full thread pass (feature `test-support`): see [`ThreadsFault`].
     #[cfg(feature = "test-support")]
-    pub fn set_backfill_fault(&self, fault: BackfillFault) {
-        *self.backfill_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
+    pub fn set_threads_fault(&self, fault: ThreadsFault) {
+        *self.threads_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
     }
 
-    /// Whether the test seam makes the backfill of `mailbox` in a full pass fail (feature `test-support`; else `false`).
-    pub(crate) fn backfill_fault(&self, mailbox: &str) -> bool {
+    /// Whether the test seam makes the summaries of `user` in a full pass fail (feature `test-support`; else `false`).
+    pub(crate) fn threads_fault(&self, user: &str) -> bool {
         #[cfg(feature = "test-support")]
         {
-            let fault = self.backfill_fault.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            fault.is_some_and(|fault| fault(mailbox))
+            let fault = self.threads_fault.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            fault.is_some_and(|fault| fault(user))
         }
         #[cfg(not(feature = "test-support"))]
         {
-            let _ = mailbox;
+            let _ = user;
             false
         }
     }
@@ -393,25 +388,5 @@ impl MailInstance {
     #[must_use]
     pub fn passes(&self) -> watch::Receiver<u64> {
         self.passes.subscribe()
-    }
-
-    /// Blocking. One start pass in the caller's thread (feature `test-support`): `hook` gets the number of batches that
-    /// the backfill of a mailbox wrote so far before each batch, before the stop is read, so a test can stop the pass
-    /// between two batches. It gives [`PassEnd::Stopped`] when the stop ended the pass, and [`PassEnd::Failed`] when a
-    /// mailbox or a user failed.
-    ///
-    /// # Errors
-    /// The read errors of the mailbox and user lists and of the system handle. A failure of one mailbox or one user is
-    /// logged and the pass goes on.
-    #[cfg(feature = "test-support")]
-    pub fn pass_with_hook(&self, hook: &mut dyn FnMut(usize)) -> Result<PassEnd, DataError> {
-        let stop = self.stop.subscribe();
-        let stopped = || *stop.borrow();
-        let backfill = crate::follower::backfill_pass(self, &stopped, hook)?;
-        if backfill == PassEnd::Stopped {
-            return Ok(PassEnd::Stopped);
-        }
-        let threads = crate::follower::threads_pass(self, &stopped)?;
-        Ok(if backfill == PassEnd::Failed && threads == PassEnd::Clean { PassEnd::Failed } else { threads })
     }
 }
