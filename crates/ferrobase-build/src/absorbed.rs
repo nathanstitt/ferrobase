@@ -23,6 +23,7 @@ pub(crate) enum Side {
     /// The React Native bundle: `index.native.js`.
     Native,
     /// The web SPA: `index.mjs`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the resolve hook of the web build uses it in the next commit"))]
     Web,
 }
 
@@ -45,13 +46,14 @@ impl AbsorbedAliases {
     /// none (Node's walk-up, which a hoisted workspace needs); the tests pass their tempdir, so a `node_modules/one`
     /// above it on the host cannot change their result.
     fn of_app_within(app: &Path, side: Side, stop: Option<&Path>) -> Result<Self, BuildError> {
+        // One reads the app's `package.json` first, so an invalid file fails also when One is not there.
+        let listed = installed_names(app)?;
         let read = |(path, source): (PathBuf, std::io::Error)| io("read", path_from(app, &path))(source);
         let link = node_package_link(app, "one").map_err(read)?;
         let Some(link) = link.filter(|link| stop.is_none_or(|stop| link.starts_with(stop))) else {
             return Ok(Self::default());
         };
         let one = link.canonicalize().map_err(|error| read((link, error)))?;
-        let listed = installed_names(app)?;
         let entry = match side {
             Side::Native => "index.native.js",
             Side::Web => "index.mjs",
@@ -210,5 +212,25 @@ mod tests {
                 Ok(aliases) => panic!("{text}: expected an error, got {aliases:?}"),
             }
         }
+    }
+
+    /// One reads the app's `package.json` before it looks for its own copies, so an invalid file fails with no One too.
+    #[test]
+    fn an_invalid_package_json_fails_with_no_one() {
+        for text in ["[1", "[]"] {
+            let app = ferrobase_testlog::private_tempdir();
+            std::fs::write(app.path().join("package.json"), text).unwrap();
+            match within(app.path(), Side::Native) {
+                Err(error) => assert_eq!(error.code(), "package_json_invalid", "{text}"),
+                Ok(aliases) => panic!("{text}: expected an error, got {aliases:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_that_is_not_an_object_counts_as_empty() {
+        let app = one_app(Some(r#"{"dependencies":[]}"#), BOTH);
+        let native = within(app.path(), Side::Native).unwrap();
+        assert_eq!(native.target(NAME), Some(copy_entry(app.path(), "index.native.js").as_path()));
     }
 }

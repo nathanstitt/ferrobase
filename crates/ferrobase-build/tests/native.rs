@@ -808,3 +808,54 @@ async fn a_production_bundle_has_no_dev_server_lookup() {
         assert!(!code.contains("Devtools/getDevServer"), "{name}: the production bundle has the module of the dev server lookup");
     }
 }
+
+/// A route that imports `useSafeAreaInsets` from One and from `react-native-safe-area-context`, and logs whether both
+/// are the same function.
+const SAFE_AREA_ROUTE: &str = "import { Stack, useSafeAreaInsets as oneInsets } from 'one'
+import { useSafeAreaInsets as npmInsets } from 'react-native-safe-area-context'
+export default function SafeArea() {
+    console.log('MARKER_SAFE_AREA', npmInsets === oneInsets)
+    return <Stack />
+}
+";
+
+/// The number of modules in `code` that define `useSafeAreaInsets` (the bundle renames a second one with `$`).
+fn safe_area_defs(code: &str) -> usize {
+    code.matches("function useSafeAreaInsets(").count() + code.matches("function useSafeAreaInsets$").count()
+}
+
+/// G42: an app that does not list `react-native-safe-area-context` gets One's own copy, as One aliases it. One's
+/// autolinking leaves the npm package's native code out of the binary, so its view configs must not be in the bundle.
+#[tokio::test]
+async fn safe_area_unlisted_resolves_to_ones_copy() {
+    let (_work, app) = app();
+    std::fs::write(app.join("app/safe-area.tsx"), SAFE_AREA_ROUTE).unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("MARKER_SAFE_AREA"), "{name}: the route is not in the bundle");
+        assert!(code.contains("OneNativeSafeAreaProvider"), "{name}: One's safe area provider is not in the bundle");
+        for npm in ["RNCSafeAreaProvider", "RNCSafeAreaView"] {
+            assert!(!code.contains(npm), "{name}: the bundle has {npm} of the npm package");
+        }
+        assert_eq!(safe_area_defs(&code), 1, "{name}: the number of modules that define useSafeAreaInsets");
+    }
+}
+
+/// R1: an app that lists `react-native-safe-area-context` keeps the npm copy, as One does.
+#[tokio::test]
+async fn safe_area_listed_keeps_the_npm_copy() {
+    let (_work, app) = app();
+    std::fs::write(app.join("app/safe-area.tsx"), SAFE_AREA_ROUTE).unwrap();
+    let file = app.join("package.json");
+    let mut package: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    package["dependencies"]["react-native-safe-area-context"] = serde_json::Value::from("5.11.1");
+    std::fs::write(&file, serde_json::to_string_pretty(&package).unwrap()).unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("MARKER_SAFE_AREA"), "{name}: the route is not in the bundle");
+        assert!(code.contains("RNCSafeAreaProvider"), "{name}: the bundle has no RNCSafeAreaProvider of the npm package");
+        assert_eq!(safe_area_defs(&code), 2, "{name}: the npm copy and One's copy each define useSafeAreaInsets");
+    }
+}

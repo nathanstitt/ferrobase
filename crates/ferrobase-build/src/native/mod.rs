@@ -31,6 +31,7 @@ use rolldown::{
 use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, ResolvedId, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::extension;
 use crate::client_packages::{ClientRefusal, check_client_packages};
 use crate::depfix;
@@ -359,6 +360,8 @@ struct NativePlugin {
     link_scan: Option<Arc<link_set::LinkScan>>,
     /// The roots of the packages of which the build has one copy (the backstop of the one-copy rule).
     one_copy: crate::sources::OneCopyRoots,
+    /// The npm packages that One absorbs and the app does not list, each with the entry file of One's copy.
+    absorbed: AbsorbedAliases,
 }
 
 impl NativePlugin {
@@ -598,6 +601,36 @@ impl NativePlugin {
             }
         }
     }
+
+    /// The resolution of the import of `args`, a package that One absorbs, to `target`, the entry file of One's copy.
+    /// The build chose the file, so the request resolves from the app's `package.json` and every rule judges the import
+    /// as written from there (R6). A target that does not resolve fails the build: no fall back to the npm copy.
+    async fn absorbed_target(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+        target: &Path,
+    ) -> HookResolveIdReturn {
+        let origin = self.app.join("package.json").display().to_string();
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve(&target.display().to_string(), Some(&origin), Some(options)).await? {
+            Ok(resolved) => {
+                if self.is_server_file(resolved.id.as_str()) {
+                    return Err(self.refuse(importer, args.specifier));
+                }
+                self.check_target(&origin, args.specifier, resolved.id.as_str())?;
+                self.record(importer, args.specifier, resolved.id.as_str());
+                Ok(Some(HookResolveIdOutput::from_resolved_id(resolved)))
+            }
+            Err(error) => {
+                let shown = display(&self.app, Path::new(importer));
+                let reason = format!("One absorbs this package and its copy {} does not resolve ({error})", path_from(&self.app, target));
+                let key = format!("{shown}\0{}", args.specifier);
+                Err(self.fail(key, BuildError::UnsupportedImport { importer: shown, import: args.specifier.to_string(), reason }))
+            }
+        }
+    }
 }
 
 impl Plugin for NativePlugin {
@@ -651,6 +684,11 @@ impl Plugin for NativePlugin {
                 args.specifier
             );
             return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
+        }
+        // One's Metro resolver sends an absorbed name that the app does not list to One's own copy, for every importer
+        // (`buildOneMetroResolverOverrides.ts:72-75`); One's autolinking leaves the npm package's native code out.
+        if let Some(target) = self.absorbed.target(args.specifier) {
+            return self.absorbed_target(ctx, importer, args, target).await;
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
         let uniwind_pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
@@ -968,6 +1006,8 @@ struct NativeInputs<'a> {
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
     uniwind: Option<&'a Uniwind>,
+    /// The npm packages that One absorbs and the app does not list (`AbsorbedAliases::of_app`).
+    absorbed: &'a AbsorbedAliases,
     css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
     styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     resolutions: &'a Arc<Mutex<ResolutionLog>>,
@@ -1033,6 +1073,7 @@ fn plugin(
         react_compiler: step,
         link_scan,
         one_copy: crate::sources::OneCopyRoots::default(),
+        absorbed: inputs.absorbed.clone(),
     })
 }
 
@@ -1444,6 +1485,7 @@ pub(crate) async fn bundle_native(
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
     let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client)?));
     let worklets_version = worklets_version(app)?;
+    let absorbed = AbsorbedAliases::of_app(app, Side::Native)?;
     let uniwind = Uniwind::detect(app)?;
     // One's files of the iOS link set are read before the bundle, so a bad file fails first.
     let link_files = match options.platform {
@@ -1464,6 +1506,7 @@ pub(crate) async fn bundle_native(
         defines: &defines,
         worklets_version: worklets_version.as_deref(),
         uniwind: uniwind.as_ref(),
+        absorbed: &absorbed,
         css_entries: &css_entries,
         styles: &styles,
         resolutions: &resolutions,

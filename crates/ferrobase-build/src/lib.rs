@@ -1,6 +1,5 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
-#[cfg_attr(not(test), expect(dead_code, reason = "the resolve hooks of the native and web builds use it in the next commits"))]
 mod absorbed;
 mod assets;
 mod client_packages;
