@@ -433,9 +433,12 @@ pub struct HelperClient {
     /// The gate of the next request (a test seam of I3): the request takes its stream, says so, and waits.
     #[cfg(feature = "test-support")]
     request_gate: std::sync::Mutex<Option<RequestGate>>,
+    /// The gate of the next spawn after its `Spawned` (a test seam of K2).
+    #[cfg(feature = "test-support")]
+    spawn_gate: std::sync::Mutex<Option<RequestGate>>,
 }
 
-/// The gate of [`HelperClient::hold_next_request`].
+/// The gate of [`HelperClient::hold_next_request`] and [`HelperClient::hold_next_spawn`].
 #[cfg(feature = "test-support")]
 type RequestGate = (mpsc::UnboundedSender<()>, Arc<tokio::sync::Semaphore>);
 
@@ -528,7 +531,16 @@ impl HelperClient {
             shared: Arc::new(Shared { session: std::sync::Mutex::new(session), lost: tokio::sync::watch::channel(false).0 }),
             #[cfg(feature = "test-support")]
             request_gate: std::sync::Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            spawn_gate: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Holds the next spawn after its `Spawned` came (a test seam of K2): `reached` gets one message there, and the
+    /// spawn goes on after one permit of `gate`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_next_spawn(&self, reached: mpsc::UnboundedSender<()>, gate: Arc<tokio::sync::Semaphore>) {
+        *self.spawn_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached, gate));
     }
 
     /// Holds the next request after it took the control stream of its session (a test seam of I3): `reached` gets one
@@ -541,16 +553,24 @@ impl HelperClient {
     /// Waits at the gate of [`HelperClient::hold_next_request`] when a test set one.
     #[cfg(feature = "test-support")]
     async fn wait_request_gate(&self) {
-        let gate = self.request_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some((reached, gate)) = gate {
-            let _ = reached.send(());
-            // The test never closes the gate; a closed gate lets the request go on.
-            if let Ok(permit) = gate.acquire().await {
-                permit.forget();
-            }
+        wait_gate(&self.request_gate).await;
+    }
+}
+
+/// Waits at the gate in `slot` when a test set one, and takes it.
+#[cfg(feature = "test-support")]
+async fn wait_gate(slot: &std::sync::Mutex<Option<RequestGate>>) {
+    let gate = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some((reached, gate)) = gate {
+        let _ = reached.send(());
+        // The test never closes the gate; a closed gate lets the request go on.
+        if let Ok(permit) = gate.acquire().await {
+            permit.forget();
         }
     }
+}
 
+impl HelperClient {
     /// The session id of the last `Hello`.
     #[must_use]
     pub fn session(&self) -> u64 {
@@ -647,6 +667,15 @@ impl HelperClient {
             Answer::Spawned { child, pid } => (child, pid),
             other => return Err(unexpected(&other)),
         };
+        #[cfg(feature = "test-support")]
+        wait_gate(&self.spawn_gate).await;
+        // A reconnect between the `Spawn` and here ended the session of the child: its handle would carry an old epoch
+        // and its exit would say nothing of the current session. The drop of the stream stops the child (the helper
+        // stops each child whose connection ends).
+        if self.shared.current().epoch != epoch {
+            drop(stream);
+            return Err(PrivError::Lost("the root helper connected again while the child started".to_string()));
+        }
         let (lines_tx, lines) = mpsc::channel(crate::child::LINE_ROOM);
         let (exit_tx, exit) = oneshot::channel();
         ferrobase_spawn::spawn(relay_child(stream, lines_tx, exit_tx, Arc::clone(&self.shared), epoch));

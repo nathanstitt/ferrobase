@@ -86,8 +86,8 @@ pub struct HelperConfig {
     seams: Seams,
 }
 
-/// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, a stop, and a
-/// hold of each give.
+/// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, a stop, a hold
+/// of each give, and a fault of the next give of one target to one owner.
 #[cfg(feature = "test-support")]
 type Seams = (
     Option<crate::child::StartFault>,
@@ -95,7 +95,37 @@ type Seams = (
     Option<tokio::sync::mpsc::UnboundedSender<Request>>,
     Option<tokio::sync::watch::Receiver<bool>>,
     Option<tokio::sync::watch::Receiver<bool>>,
+    Option<GiveFault>,
 );
+
+/// The fault of one give that a test arms at any time (a test seam of K7 and G11): the next `Give` of the target to
+/// the owner fails once with the code `io`, before its step. A clone shares the fault.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Default)]
+pub struct GiveFault(Arc<Mutex<Option<ArmedGive>>>);
+
+/// An armed give fault: its target, and its owner (`None` is any slot).
+#[cfg(feature = "test-support")]
+type ArmedGive = (crate::uids::GiveTarget, Option<crate::uids::Owner>);
+
+#[cfg(feature = "test-support")]
+impl GiveFault {
+    /// Arms the fault for the next give of `target` to `to`; `None` is any slot (not the router).
+    pub fn arm(&self, target: crate::uids::GiveTarget, to: Option<crate::uids::Owner>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((target, to));
+    }
+
+    /// True once for a give that the armed fault names; the fault is then gone.
+    fn take(&self, target: &crate::uids::GiveTarget, to: crate::uids::Owner) -> bool {
+        let mut fault = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let hit =
+            fault.as_ref().is_some_and(|(one, owner)| one == target && owner.map_or(to != crate::uids::Owner::Router, |owner| owner == to));
+        if hit {
+            *fault = None;
+        }
+        hit
+    }
+}
 
 impl std::fmt::Debug for HelperConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -121,7 +151,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None, None, None, None),
+            seams: (None, None, None, None, None, None),
         }
     }
 
@@ -141,7 +171,15 @@ impl HelperConfig {
             ferrobase_bin: ferrobase_bin.to_path_buf(),
             cgroup_root: None,
         };
-        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None) }
+        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None, None) }
+    }
+
+    /// This config with the fault `fault` of one give, which the test arms (a test seam of K7 and G11).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_give_fault(mut self, fault: GiveFault) -> HelperConfig {
+        self.seams.5 = Some(fault);
+        self
     }
 
     /// This config with a hold of each give (a test seam of a stuck helper): while `hold` is true, each `Give` waits
@@ -295,6 +333,21 @@ struct Helper {
     /// The hold of [`HelperConfig::with_give_hold`] (a test seam).
     #[cfg(feature = "test-support")]
     give_hold: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The fault of [`HelperConfig::with_give_fault`] (a test seam).
+    #[cfg(feature = "test-support")]
+    give_fault: Option<GiveFault>,
+}
+
+/// True once for the give of `target` to `to` that an armed [`GiveFault`] names; in production never.
+#[cfg(feature = "test-support")]
+fn give_faulted(helper: &Helper, target: &crate::uids::GiveTarget, to: crate::uids::Owner) -> bool {
+    helper.give_fault.as_ref().is_some_and(|fault| fault.take(target, to))
+}
+
+/// Never true: a build with no feature `test-support` has no give fault.
+#[cfg(not(feature = "test-support"))]
+fn give_faulted(_helper: &Helper, _target: &crate::uids::GiveTarget, _to: crate::uids::Owner) -> bool {
+    false
 }
 
 /// Waits while a test holds the gives ([`HelperConfig::with_give_hold`]); in production it never waits.
@@ -395,6 +448,8 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
         stop: seams.3,
         #[cfg(feature = "test-support")]
         give_hold: seams.4,
+        #[cfg(feature = "test-support")]
+        give_fault: seams.5,
     });
     let listener = bind(&helper)?;
     tracing::info!(root = %helper.flags.root.display(), "the root helper serves helper.sock");
@@ -697,7 +752,11 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
             Request::Give { target, to } => {
                 give_held(helper).await;
                 let name = target.name().to_string();
-                (name, helper.engine.give(target, to).await.map(|plan| Answer::Given { plan }))
+                if give_faulted(helper, &target, to) {
+                    (name, Err(PrivError::Code(Code::Io)))
+                } else {
+                    (name, helper.engine.give(target, to).await.map(|plan| Answer::Given { plan }))
+                }
             }
             Request::Signal { child, sig } => {
                 (child.to_string(), helper.engine.signal(session, child, sig).await.map(|()| Answer::Done {}))

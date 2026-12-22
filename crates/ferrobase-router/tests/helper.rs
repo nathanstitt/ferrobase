@@ -1836,6 +1836,50 @@ async fn h16_one_interface() {
     assert_eq!(direct.signal(ferrobase_router::privileged::ChildId(77), Sig::Term).await, Err(PrivError::Code(Code::NotOwned)));
 }
 
+/// K2 (Task 8 re-review): a reconnect between the `Spawn` and the use of its `Spawned` ends the session of the child.
+/// The spawn gives `Lost`, not a handle of the old epoch. The twin: with no reconnect, the held spawn gives a handle of
+/// the current epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn k2_a_reconnect_during_a_spawn_gives_lost() {
+    let running = Running::start(Some("exec sleep 300"), |config, _| config).await;
+    let (uid, _) = own_ids();
+    let client = HelperClient::connect_as(&running.root, &test_fields(&running.bin), Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+    let privileged = Arc::new(Privileged::Helper(client));
+    let Privileged::Helper(client) = &*privileged else { panic!("a helper client") };
+    for slug in ["a", "b"] {
+        std::fs::create_dir_all(running.root.join("orgs").join(slug).join("data")).unwrap();
+        std::fs::create_dir_all(running.root.join("orgs").join(slug).join("tmp")).unwrap();
+    }
+
+    // The twin: the spawn waits at the gate, then goes on in the same session.
+    let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    client.hold_next_spawn(reached_tx, Arc::clone(&gate));
+    let spawning = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.spawn(build_form("a", Some(1))).await })
+    };
+    tokio::time::timeout(HANG_GUARD, reached.recv()).await.expect("the spawn reached the gate");
+    gate.add_permits(1);
+    let handle = tokio::time::timeout(HANG_GUARD, spawning).await.expect("the spawn ended").unwrap().unwrap();
+    assert_eq!(handle.epoch, client.epoch(), "no reconnect: a handle of the current session");
+    drop(handle);
+
+    // The reconnect while the spawn waits: `Lost`.
+    let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    client.hold_next_spawn(reached_tx, Arc::clone(&gate));
+    let spawning = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.spawn(build_form("b", Some(2))).await })
+    };
+    tokio::time::timeout(HANG_GUARD, reached.recv()).await.expect("the spawn reached the gate");
+    tokio::time::timeout(HANG_GUARD, client.reconnect()).await.expect("the reconnect ended").unwrap();
+    gate.add_permits(1);
+    let spawned = tokio::time::timeout(HANG_GUARD, spawning).await.expect("the spawn ended").unwrap();
+    assert!(matches!(spawned, Err(PrivError::Lost(_))), "a spawn of the old session gives Lost: {:?}", spawned.map(|handle| handle.pid));
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // H17 descriptors.
 

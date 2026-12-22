@@ -667,6 +667,17 @@ impl Lifecycle {
         Ok(given)
     }
 
+    /// Gives the directory of each pending org back, each under its org lock, when the router is not halted (K3): a
+    /// give back that failed while the helper answered (not lost) leaves the org pending, and an org that never opens
+    /// again would keep its directory with a slot's uid. The idle sweep calls it. A failure has its line; the org stays
+    /// pending.
+    pub async fn give_pending_now(&self) {
+        if self.inner.halted() {
+            return;
+        }
+        self.inner.give_pending_pass(&mut BTreeSet::new()).await;
+    }
+
     /// Starts the task that recovers from the loss of the root helper (ruling 40); `None` in `Direct` mode. The loss
     /// stops each open (`get` gives [`GetError::Unavailable`]); the task connects again after [`RECONNECT_FIRST`],
     /// doubled after each failure up to [`RECONNECT_MOST`], on the router's timer. After the new `Hello` the

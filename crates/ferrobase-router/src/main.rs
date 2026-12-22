@@ -255,5 +255,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(&root, args.command))
+    let code = runtime.block_on(run(&root, args.command));
+    // A drop of the runtime waits with no bound for each blocking task; the stop of `serve` has a bound, so its end
+    // has one too (ruling 57: each child already got its kill).
+    runtime.shutdown_timeout(ferrobase_router::supervise::STOP_GRACE);
+    code
 }

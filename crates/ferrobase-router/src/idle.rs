@@ -149,6 +149,8 @@ impl Idle {
     /// router is halted ([`Lifecycle::halted`]) it parks no org.
     pub async fn sweep(&self, now_ms: i64) -> Swept {
         let mut swept = Swept::default();
+        // A directory whose give back failed goes back here too, also when its org never opens again (K3).
+        self.inner.lifecycle.give_pending_now().await;
         let running = self.inner.placement.running();
         let generations: BTreeSet<u64> = running.iter().map(|(handle, _)| handle.generation).collect();
         self.empty_since().retain(|generation, _| generations.contains(generation));
