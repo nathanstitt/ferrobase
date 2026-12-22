@@ -155,8 +155,8 @@ impl Auth {
         let key = ThrottleKey::Address(limit_key(request.ip));
         self.throttle.check(LimitClass::S, &key)?;
         if !self.setup.matches(token) {
-            self.throttle.fail(LimitClass::S, &key);
-            if self.throttle.check(LimitClass::S, &key).is_err() {
+            // One event for each lock start, also when two wrong tokens of the address come at once.
+            if self.throttle.fail_locks(LimitClass::S, &key) {
                 let source = source_of(request);
                 self.blocking(move |auth| auth.note_setup_locked(&source)).await?;
             }

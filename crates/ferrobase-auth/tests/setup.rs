@@ -154,6 +154,13 @@ async fn the_setup_lock_is_per_client_address() {
     }
     let locked = setup_from(&auth, "203.0.113.5", &body(&token, "mallory")).await;
     assert_eq!(locked.status, 429, "{locked:?}");
+    assert_eq!(auth.events().iter().filter(|event| event.event == "setup.locked").count(), 2, "one event for each lock");
+    // The neighbours are open: another /64 of the same /48, and the next IPv4 address (the lock is per /32, not per
+    // the stored /24).
+    let neighbour = setup_from(&auth, "2001:db8:1:3::10", &body("fb_setup_wrong", "mallory")).await;
+    assert_eq!((neighbour.status, code(&neighbour).as_str()), (400, "invalid_token"), "another /64: {neighbour:?}");
+    let next = setup_from(&auth, "203.0.113.6", &body("fb_setup_wrong", "mallory")).await;
+    assert_eq!((next.status, code(&next).as_str()), (400, "invalid_token"), "the next IPv4 address: {next:?}");
     assert!(superusers(&auth).is_empty());
     // The operator, from another address, makes the first superuser while both locks hold.
     let owner = setup_from(&auth, "198.51.100.7", &body(&token, "owner")).await;

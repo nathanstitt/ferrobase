@@ -272,10 +272,16 @@ impl Throttle {
 
     /// Counts a failure of `key` in `class`. For class S the count that reaches the limit starts the lock.
     pub fn fail(&self, class: LimitClass, key: &ThrottleKey) {
-        let Some((rule, map)) = self.lookup(class, key) else { return };
+        self.fail_locks(class, key);
+    }
+
+    /// As [`Throttle::fail`], and true when this failure started the lock of `key` (class S). Under the map's mutex, so
+    /// of two failures at once only one starts the lock: the caller writes one event for it.
+    pub fn fail_locks(&self, class: LimitClass, key: &ThrottleKey) -> bool {
+        let Some((rule, map)) = self.lookup(class, key) else { return false };
         let now = self.timer.now_ms();
         let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-        count(&mut map, key, now, bucket_length(rule), rule);
+        count(&mut map, key, now, bucket_length(rule), rule)
     }
 
     /// Forgets the counter of `key` in `class` (a correct sign-in clears the account counter).
@@ -322,7 +328,8 @@ fn bucket_length(rule: Rule) -> i64 {
     i64::try_from(rule.window.as_millis() / BUCKETS as u128).unwrap_or(i64::MAX).max(1)
 }
 
-fn count(map: &mut Map, key: &ThrottleKey, now: i64, length: i64, rule: Rule) {
+/// Counts one of `key`. True when this count started a lock: the key had no lock that still held.
+fn count(map: &mut Map, key: &ThrottleKey, now: i64, length: i64, rule: Rule) -> bool {
     let index = now.div_euclid(length);
     let counter = map.touch(key, index);
     let current = counter.advance(index);
@@ -331,9 +338,12 @@ fn count(map: &mut Map, key: &ThrottleKey, now: i64, length: i64, rule: Rule) {
     if let Some(lock) = rule.lock
         && counter.total() >= u64::from(rule.limit)
     {
+        let started = counter.locked_until.is_none_or(|until| until <= now);
         let lock = i64::try_from(lock.as_millis()).unwrap_or(i64::MAX);
         counter.locked_until = Some(now.max(current.saturating_mul(length)).saturating_add(lock));
+        return started;
     }
+    false
 }
 
 /// The time in milliseconds at which the count of `counter` falls below the limit: the end of the oldest bucket whose
