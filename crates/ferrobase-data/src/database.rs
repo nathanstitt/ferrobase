@@ -1744,7 +1744,9 @@ pub(crate) fn id_text(row: &Row) -> RowId {
 /// Updates the row from its stored form `old` to `new`, raises its `_version` and sets its `_seq` to the commit's number
 /// `seq`. Only the fields whose value in `new` differs from `old` are assigned: the auth guard refuses each `UPDATE` that
 /// names a guarded column of `users` (`superuser`, `email`, ...) outside the auth scope, also with its stored value, and a
-/// client's write of an extra field of `users` runs outside that scope.
+/// client's write of an extra field of `users` runs outside that scope. `old` is the raw stored row and `new` is
+/// normalized, so a normalize that changed the stored form of a guarded column would assign it (and the guard would
+/// refuse the write).
 fn update_row(
     conn: &Connection,
     name: &CollectionName,

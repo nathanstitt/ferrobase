@@ -55,9 +55,12 @@ pub fn merge_user_fields(core: &str, extension: &str) -> Result<MergedUsers, Sch
     }
     // The update rule opens the row to its user and to a manager; each field that has no write rule of its own is then
     // closed to every client: each built-in field (also one that a later version adds) and each extra field with no
-    // `write` (owner answer 9).
+    // `write` (owner answer 9). An explicit null is no write rule too: the parser reads it as "each user who may write
+    // the row".
     for field in fields.values_mut().filter_map(Value::as_object_mut) {
-        field.entry("write").or_insert_with(|| json!({ "_or": [] }));
+        if field.get("write").is_none_or(Value::is_null) {
+            field.insert("write".into(), json!({ "_or": [] }));
+        }
     }
     Ok(MergedUsers { compiled: serde_json::to_string(&merged).map_err(SchemaError::Parse)?, fields: names })
 }
@@ -229,6 +232,8 @@ mod tests {
     fn the_merge_adds_the_update_rule_and_the_nobody_writes() {
         let mut fields = nickname_and_level();
         fields["collections"]["users"]["fields"]["nickname"]["write"] = json!({"id": {"_eq": {"_user": "id"}}});
+        // An explicit null is no write rule, which the parser would read as "each user who may write the row".
+        fields["collections"]["users"]["fields"]["level"]["write"] = Value::Null;
         let merged = merge_user_fields(&core(), &fields.to_string()).unwrap();
         let value: Value = serde_json::from_str(&merged.compiled).unwrap();
         let users = &value["collections"]["users"];

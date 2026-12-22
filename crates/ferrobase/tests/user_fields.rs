@@ -6,14 +6,17 @@ use std::{
     path::Path,
 };
 
-use ferrobase_data::{CollectionName, Database, Expr, Op, Options, Row, User, Value, WriteError, test_id};
+use ferrobase_data::{
+    CollectionName, Database, Direction, Expr, ExprError, Extent, Nulls, Op, Options, OrderTerm, QueryError, Row, Scalar, User, Value,
+    WriteError, test_id,
+};
 use ferrobase_migrate::up;
 use serde_json::json;
 
 /// The compiled extension of `users` that this file's `users.ts` would give: `nickname` and `avatar_color` that the
 /// user of the row writes, `avatar` that the user of the row or a manager writes (a text field: a file field comes in a
-/// later task), `metadata` that the user of the row or a manager reads and no client writes. Each of the others is read
-/// by each user who is no guest.
+/// later task), `metadata` (json) and `phone` (text) that the user of the row or a manager reads and no client writes.
+/// Each of the others is read by each user who is no guest.
 const EXTENSION: &str = r#"{
     "formatVersion": 6,
     "collections": {
@@ -31,6 +34,11 @@ const EXTENSION: &str = r#"{
                     "type": "json",
                     "required": false,
                     "read": {"_or": [{"id": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_in": ["$managerRoles"]}}}]}
+                },
+                "phone": {
+                    "type": "text",
+                    "required": false,
+                    "read": {"_or": [{"id": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_in": ["$managerRoles"]}}}]}
                 }
             },
             "indexes": [],
@@ -39,7 +47,7 @@ const EXTENSION: &str = r#"{
     }
 }"#;
 
-const EXTRA_FIELDS: [&str; 4] = ["nickname", "avatar_color", "avatar", "metadata"];
+const EXTRA_FIELDS: [&str; 5] = ["nickname", "avatar_color", "avatar", "metadata", "phone"];
 
 /// The built-in fields of `users` that no client writes, each with a value that no user has.
 fn builtin_values() -> [(&'static str, Value); 7] {
@@ -84,14 +92,16 @@ fn database(dir: &Path) -> Database {
             r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT;
             ALTER TABLE "users" ADD COLUMN "avatar_color" TEXT;
             ALTER TABLE "users" ADD COLUMN "avatar" TEXT;
-            ALTER TABLE "users" ADD COLUMN "metadata" TEXT CHECK (json_valid("metadata"));"#,
+            ALTER TABLE "users" ADD COLUMN "metadata" TEXT CHECK (json_valid("metadata"));
+            ALTER TABLE "users" ADD COLUMN "phone" TEXT;"#,
         )?;
         let mut insert = conn.prepare("INSERT INTO users (id, name, role, email, username, superuser) VALUES (?, ?, ?, ?, ?, ?)")?;
         for (name, role, superuser) in PEOPLE {
             insert.execute(rusqlite::params![test_id(name), name, role, format!("{name}@example.com"), name, superuser])?;
         }
         // A stored value in each row, so that a hidden value (null for the reader) is no stored null.
-        conn.execute(r#"UPDATE users SET metadata = '{"k":1}', avatar_color = 'grey'"#, [])?;
+        // `phone` sorts by the user name, so that an order that read a hidden value would put `adam` before `alice`.
+        conn.execute(r#"UPDATE users SET metadata = '{"k":1}', avatar_color = 'grey', phone = '555-' || name"#, [])?;
         Ok::<_, rusqlite::Error>(())
     })
     .expect("writer")
@@ -263,13 +273,13 @@ fn a_guest_and_a_member_do_not_read_private_extra_fields() {
     let everyone: BTreeSet<String> = PEOPLE.iter().map(|(name, ..)| (*name).to_string()).collect();
     let public = set_of(&["nickname", "avatar_color", "avatar"]);
     let all = set_of(&EXTRA_FIELDS);
-    // A guest reads `metadata` of the own row only, and no other extra field.
+    // A guest reads `metadata` and `phone` of the own row only, and no other extra field.
     let seen = visible_extra(&db, &person("gil"), None);
     assert_eq!(seen.keys().cloned().collect::<BTreeSet<_>>(), everyone);
     for (name, fields) in &seen {
-        assert_eq!(fields, &if name == "gil" { set_of(&["metadata"]) } else { BTreeSet::new() }, "gil reads {name}");
+        assert_eq!(fields, &if name == "gil" { set_of(&["metadata", "phone"]) } else { BTreeSet::new() }, "gil reads {name}");
     }
-    // A member reads `metadata` of the own row only.
+    // A member reads `metadata` and `phone` of the own row only.
     let seen = visible_extra(&db, &person("alice"), None);
     assert_eq!(seen.keys().cloned().collect::<BTreeSet<_>>(), everyone);
     for (name, fields) in &seen {
@@ -283,16 +293,43 @@ fn a_guest_and_a_member_do_not_read_private_extra_fields() {
     // user), and a guest's filter on a field whose read rule is false for each row of a guest is refused whole.
     let is_null = |field: &str| Expr::IsNull(Box::new(Expr::Field(field.into())));
     for reader in ["alice", "olga"] {
-        let refused = db.query(&person(reader), &users(), Some(&is_null("metadata"))).map(|snapshot| snapshot.rows.len());
-        assert!(format!("{refused:?}").contains("JsonOperand"), "a filter on metadata by {reader}: {refused:?}");
+        match db.query(&person(reader), &users(), Some(&is_null("metadata"))) {
+            Err(QueryError::InvalidExpression(ExprError::JsonOperand { field })) => assert_eq!(field, "metadata"),
+            other => panic!("a filter on metadata by {reader}: {other:?}"),
+        }
     }
-    let refused = db.query(&person("gil"), &users(), Some(&is_null("avatar_color"))).map(|snapshot| snapshot.rows.len());
-    assert!(format!("{refused:?}").contains("HiddenField"), "a filter on avatar_color by gil: {refused:?}");
-    // The positive control: each stored `avatar_color` is `grey`, and the readers who may read it see each value.
+    match db.query(&person("gil"), &users(), Some(&is_null("avatar_color"))) {
+        Err(QueryError::InvalidExpression(ExprError::HiddenField { field })) => assert_eq!(field, "avatar_color"),
+        other => panic!("a filter on avatar_color by gil: {other:?}"),
+    }
+    // The positive control: each stored `avatar_color` is `grey`, and each reader who may read it matches each row.
+    let grey = Expr::Eq(Box::new(Expr::Field("avatar_color".into())), Box::new(Expr::Value(Scalar::Text("grey".into()))));
     for reader in ["alice", "olga"] {
-        let matched = visible_extra(&db, &person(reader), Some(&is_null("avatar_color")));
-        assert!(matched.is_empty(), "{reader} reads each value: {matched:?}");
+        let matched: BTreeSet<String> = visible_extra(&db, &person(reader), Some(&grey)).into_keys().collect();
+        assert_eq!(matched, everyone, "{reader} reads each avatar_color");
     }
+    // A hidden `phone` (a row-dependent read rule) is null for the reader: alice's filter matches each row but hers.
+    let others: BTreeSet<String> = everyone.iter().filter(|name| *name != "alice").cloned().collect();
+    let matched: BTreeSet<String> = visible_extra(&db, &person("alice"), Some(&is_null("phone"))).into_keys().collect();
+    assert_eq!(matched, others);
+    let matched: BTreeSet<String> = visible_extra(&db, &person("olga"), Some(&is_null("phone"))).into_keys().collect();
+    assert!(matched.is_empty(), "the positive control: a manager reads each phone: {matched:?}");
+    // An order on `phone` (nulls last) sorts a hidden value as null: alice's own row is first, though `555-adam` is less.
+    assert_eq!(ordered_by_phone(&db, "alice").first().map(String::as_str), Some("alice"));
+    assert_eq!(ordered_by_phone(&db, "olga"), ["adam", "alice", "bob", "gil", "olga", "sam"], "the positive control");
+}
+
+/// The user names of the rows that `reader` reads, in the order of `phone` (ascending, nulls last).
+fn ordered_by_phone(db: &Database, reader: &str) -> Vec<String> {
+    let names: BTreeMap<String, &str> = PEOPLE.iter().map(|(name, ..)| (test_id(name), *name)).collect();
+    let order = [OrderTerm { field: "phone".into(), direction: Direction::Asc, nulls: Nulls::Last }];
+    let rows = db.query_ordered(&person(reader), &users(), None, &order, &Extent::All).expect("ordered query").rows;
+    rows.iter()
+        .map(|row| match row.get("id") {
+            Some(Value::Text(id)) => names[id].to_string(),
+            _ => panic!("a row with no id: {row:?}"),
+        })
+        .collect()
 }
 
 #[test]
