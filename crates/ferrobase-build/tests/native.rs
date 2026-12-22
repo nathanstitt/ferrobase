@@ -174,6 +174,26 @@ async fn a_linked_package_out_of_the_app_resolves_bare_imports_from_the_app() {
     }
 }
 
+/// G47: Metro's main fields on native are `react-native`, `browser` and `main`, with no `module`. A package with
+/// no `exports` and only a `module` field resolves its `index` file, as under Metro.
+#[tokio::test]
+async fn a_package_with_only_a_module_field_resolves_its_index_as_metro() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "fx-mod",
+        &[
+            ("package.json", r#"{"name":"fx-mod","module":"esm.js"}"#),
+            ("esm.js", "export default 'MARKER_MOD_ESM'\n"),
+            ("index.js", "export default 'MARKER_MOD_INDEX'\n"),
+        ],
+    );
+    std::fs::write(app.join("app/fxmod.tsx"), "import mod from 'fx-mod'\nexport default function FxMod() { return mod }\n").unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap_or_else(|e| panic!("ios: {e:?}"));
+    let found: std::collections::BTreeSet<_> = ["MARKER_MOD_INDEX", "MARKER_MOD_ESM"].into_iter().filter(|m| code.contains(m)).collect();
+    assert_eq!(found, std::collections::BTreeSet::from(["MARKER_MOD_INDEX"]), "ios: the files of fx-mod in the bundle");
+}
+
 #[tokio::test]
 async fn native_bundle_has_no_block_scoped_loop() {
     let (_work, app) = app();
