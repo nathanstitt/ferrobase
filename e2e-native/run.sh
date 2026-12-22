@@ -9,7 +9,8 @@
 #   e2e-native/run.sh ios ota                  the OTA updates against `ferrobase serve` (lib/ota.sh; alone)
 # Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages
 # safe-area live (q6 = the 13 uniwind steps; safe-area = One's <Stack> and <Tabs> with One's copy of the safe area
-# package; live = a live query of @tanstack/react-db with the app's @tanstack/db through a tsconfig alias; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
+# package; live = a live query of @tanstack/react-db with the app's @tanstack/db through a tsconfig alias; memo =
+# the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
 # op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
 # writes with no server, then a start of the app with the runner's server; packages = the nav entry, the help topic
 # and the route of the fixture's package notes). The flow ota must be the only flow of its
