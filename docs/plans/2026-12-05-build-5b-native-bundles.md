@@ -459,3 +459,7 @@ These tasks need the iOS simulator and the Android emulator of `spike/answers2/V
 
 - Spec coverage: design section 8 steps 3, 5, 8, 9 and "Hermes bytecode" → Tasks 1 to 6; "Styling" on native → Tasks 9 to 12; fingerprint → Task 8; section 11 native e2e → Tasks 13, 14; Linux and the same id → Task 7. The spike's task list (`SUMMARY.md` 5b 1 to 16): 1 → Task 3; 2, 3 → Task 4; 4 to 9 → Tasks 9 to 12 and 14; 10 (dev mode) → out, Decision 8; 11 → Task 8; 12 → Tasks 13, 14; 13 → Task 13; 14 → out, Decision 8; 15, 16 → Tasks 6, 7.
 - Names: `Platform`, `NativeOptions`, `Bytecode`, `HermesCompiler`, `NativeManifest`, `build_native`, `fingerprint` are the same in every task that uses them.
+
+## Note: G47
+
+G47 (nb-g47): main fields are now Metro's `react-native`, `browser`, `main`; a tsconfig alias to a package directory resolves through `exports`, because the main fields gave a second copy of a dual package.

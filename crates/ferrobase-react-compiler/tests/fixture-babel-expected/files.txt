@@ -87,6 +87,7 @@ e2e-native/fixture/app/depfix.tsx
 e2e-native/fixture/app/dev.tsx
 e2e-native/fixture/app/gesture.tsx
 e2e-native/fixture/app/index.tsx
+e2e-native/fixture/app/live.tsx
 e2e-native/fixture/app/location.tsx
 e2e-native/fixture/app/memo.tsx
 e2e-native/fixture/app/native-views.tsx

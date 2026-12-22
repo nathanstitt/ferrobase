@@ -617,6 +617,9 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - The start fails when a template breaks a rule.
 - With no template, a mail holds the bare token and no link, and an admin answer has `link: null`. The answer to an admin always has `token`.
 - A link opens the app's page. The page reads the fragment and calls the confirm route. The fragment does not reach a server log or a `Referer` header.
+- **The hand-off to the native app (G48).** A self-hosted server cannot put a link of the app scheme into a mail template: a mail template must have the origin of the public URL. With `auth.app.scheme` and `auth.app.link` set (rows 49 and 50 of 24.3), each mail link and the setup line is `<public origin>/api/auth/open/<page>#token=<token>`, with or without a template of the kind. The pages are `reset`, `verify`, `email-change`, `invite` and `setup`. The owner's decision: the mail keeps an https link; the token is never in a scheme link of a mail.
+- `GET /api/auth/open/<page>` (and `HEAD`) is a fixed HTML page. It is 404 `not_found` when the hand-off is off or the page is unknown. Its headers are `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and a policy that allows only the hash of its one inline script and of its one inline style (`default-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`). HTML attributes hold the data, escaped: the app URL of the page (`auth.app.link` with `{page}`, and `{server}` as the public origin in query encoding), the token prefix of the kind, and the template of the kind (or empty).
+- The script of the page takes only `#token=<prefix>[A-Za-z0-9_-]{1,128}`. Then it sets "Open in the app" to `<app URL>#token=<token>` and, when the kind has a template, "Continue in the browser" to the template with the token. Else it shows "This link is not valid" and no button. Only a press of the user opens a link: no automatic move, no timer. The server never reads the token, and the origin in the app URL comes from the public URL, never from the `Host` header.
 
 ### 15.3 The tokens (D18)
 
@@ -999,8 +1002,10 @@ An org setting is a row of `_settings`. It is not in the order above. A superuse
 | 46 | `requireMfa` | org | false | R50, `auth settings set` |
 | 47 | `--env-file` | flag only | `<data>/.env` | Section 24.1 |
 | 48 | `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` | env or .env only | none: the stored secret | Section 20.1. A secret |
+| 49 | `auth.app.scheme` | start | none: no hand-off to the app | `[a-z][a-z0-9+.-]*`, 2 to 64 characters, lower-cased; not a web or system scheme (section 15.2). Set with row 50 or not at all |
+| 50 | `auth.app.link` | start | none | Section 15.2. `{page}` one time, `{server}` at most one time, no other brace, no `#`; the scheme of row 49 |
 
-There are 48 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
+There are 50 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
 
 ## 25. Client API changes
 

@@ -21,10 +21,16 @@ pub(crate) fn extensions(platform: Platform) -> Vec<String> {
 
 /// Metro's conditions on native. With `import` or `browser` here, a package that lists those keys
 /// before `react-native` (uniwind does) would resolve to its web build.
+///
+/// Rolldown also adds `import` for an `import` statement and keeps `require` on, so both are on for it.
+/// Metro turns on only one of `import` and `require`, by the kind of the import. A package that lists
+/// `require` before `import` thus gets its `require` file here where Metro gives the `import` file.
 pub(crate) const CONDITIONS: &[&str] = &["react-native", "require"];
 
-/// Metro's main fields on native.
-pub(crate) const MAIN_FIELDS: &[&str] = &["react-native", "browser", "main", "module"];
+/// Metro's main fields on native: `@react-native/metro-config` 0.88.1 (`dist/index.js:47`) and
+/// `@expo/metro-config` (`ExpoMetroConfig.js:324-328`) set `react-native`, `browser`, `main`. There is no
+/// `module`: a package with no `exports` and only `module` resolves its `index` file, as under Metro.
+pub(crate) const MAIN_FIELDS: &[&str] = &["react-native", "browser", "main"];
 
 /// The resolve options of a native build of `platform` for the app at `app`. The `react-native` and
 /// `browser` fields of a package's `package.json` also map its files, `react-native` first.
@@ -57,5 +63,10 @@ mod tests {
         let android = extensions(Platform::Android);
         assert_eq!(android[0], ".android.tsx");
         assert!(!android.iter().chain(&ios).any(|e| e.contains("web")));
+    }
+
+    #[test]
+    fn the_main_fields_are_metros() {
+        assert_eq!(MAIN_FIELDS, ["react-native", "browser", "main"]);
     }
 }
