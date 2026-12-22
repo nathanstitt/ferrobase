@@ -162,7 +162,7 @@ pub struct ShardsSettings {
     pub cpu: Option<u32>,
     /// `shards.cgroupRoot`: the delegated cgroup v2 directory of the shards, builds and package jobs.
     pub cgroup_root: Option<PathBuf>,
-    /// `shards.idleStopMinutes`: the minutes that a shard with no org runs before the router stops it.
+    /// `shards.idleStopMinutes`: the minutes that a shard with no org runs before the router stops it; 0 means never.
     pub idle_stop_minutes: u64,
     /// `shards.maxOpens`: the most opens at one time.
     pub max_opens: usize,

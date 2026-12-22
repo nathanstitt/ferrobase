@@ -906,10 +906,11 @@ async fn echo_headers(
     for (name, value) in &headers {
         echoed.entry(name.as_str().to_string()).or_default().push(value.to_str().unwrap_or_default().to_string());
     }
-    // Two values of the mark, with the name in two spellings: the shard must remove each value, not only the first.
+    // Two values of the mark under one name (a `HeaderMap` keeps no case of a name, so a second spelling is the same
+    // name): the shard must remove each value, not only the first.
     let mut marker = axum::http::HeaderMap::new();
-    for name in ["ferrobase-shard-answer", "FERROBASE-SHARD-ANSWER"] {
-        if let Ok(name) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
+    for _ in 0..2 {
+        if let Ok(name) = axum::http::HeaderName::from_bytes(b"ferrobase-shard-answer") {
             marker.append(name, axum::http::HeaderValue::from_static(ferrobase_shard_protocol::SHARD_ANSWER_VALUE));
         }
     }

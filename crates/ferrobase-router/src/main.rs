@@ -192,13 +192,19 @@ async fn send(root: &Path, op: AdminOp) -> ExitCode {
 /// Runs `command` for the root `root`.
 async fn run(root: &Path, command: Command) -> ExitCode {
     match command {
-        Command::Serve => match ferrobase_router::serve::run(root, Some(ferrobase_router::serve::init_log())).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("ferrobase-router: {error}");
-                ExitCode::FAILURE
+        Command::Serve => {
+            let served = match ferrobase_router::serve::init_log() {
+                Ok(delivery) => ferrobase_router::serve::run(root, Some(delivery)).await,
+                Err(error) => Err(error),
+            };
+            match served {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("ferrobase-router: {error}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Command::Org { op } => send(root, org_op(op)).await,
         Command::Shard { op: ShardCommand::List } => send(root, AdminOp::ShardList).await,
         Command::Helper(args) => {

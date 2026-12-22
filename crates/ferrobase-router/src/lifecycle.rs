@@ -31,7 +31,7 @@
 //! The close, the park and the plan change run on their own task, and the caller waits for it: a caller that goes away
 //! (an admin client that disconnects) does not stop them half way.
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -458,6 +458,19 @@ impl Lifecycle {
         *self.inner.end_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 
+    /// Holds (or frees) each open as a recovery from the loss of the root helper does (a test seam of M2 and M3): the
+    /// shards keep running.
+    #[cfg(feature = "test-support")]
+    pub fn set_halted(&self, halted: bool) {
+        self.inner.recovering.store(halted, Ordering::SeqCst);
+    }
+
+    /// True while the root helper is lost or its recovery runs: no org opens, and no idle org is parked (ruling 40).
+    #[must_use]
+    pub fn halted(&self) -> bool {
+        self.inner.halted()
+    }
+
     /// The events of the lifecycle (a test seam).
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -727,14 +740,15 @@ async fn recover(inner: Arc<Inner>, mut lost: watch::Receiver<bool>) {
             }
         }
         inner.shards.recover_lost().await;
-        let pending: Vec<(String, Option<Slot>)> = inner.pending().iter().map(|(slug, slot)| (slug.clone(), *slot)).collect();
-        for (slug, slot) in pending {
-            let entry = inner.entry(&slug);
-            let _org = entry.lock.lock().await;
-            // A failure has its line; the next open of the org tries again first.
-            let _ = inner.give_pending(&slug, slot).await;
+        let mut tried = BTreeSet::new();
+        inner.give_pending_pass(&mut tried).await;
+        {
+            // Under the lock of the pending orgs, as [`Inner::pend_if_halted`]: a mark made before this is in the
+            // last pass below, and a mark after it is not made.
+            let _pending = inner.pending();
+            inner.recovering.store(false, Ordering::SeqCst);
         }
-        inner.recovering.store(false, Ordering::SeqCst);
+        inner.give_pending_pass(&mut tried).await;
         tracing::info!("the router recovered from the loss of the root helper; orgs open again");
         inner.emit(|| LifeEvent::Recovered);
     }
@@ -758,6 +772,10 @@ impl Inner {
     async fn plan_now(self: &Arc<Self>, slug: &str) -> Result<(), HookError> {
         let entry = self.entry(slug);
         let _org = entry.lock.lock().await;
+        // The close would leave the directory with the slot, and the open could not run (M3).
+        if self.halted() {
+            return Err(HookError("the root helper is lost or recovers; try the plan change again later".to_string()));
+        }
         self.close_locked(&entry, Only::Any).await.map_err(|error| HookError(error.to_string()))?;
         entry.set(Route::Busy);
         let built = async {
@@ -805,9 +823,9 @@ impl Inner {
         let exit = handle.exit();
         if exit.as_ref().is_some_and(|exit| exit.lost) {
             // The root helper is lost (ruling 40): the directory stays with the slot's uid until the recovery gives
-            // it back, and the slot stays taken. The mark comes before the route changes, and the next open gives the
-            // directory back first when the recovery ran before this hook.
-            self.pending().insert(slug.to_string(), handle.slot);
+            // it back, and the slot stays taken. The mark comes before the route changes. After the recovery, the
+            // give back below runs at once.
+            self.pend_if_halted(slug, handle.slot);
         }
         if ended_open.is_some() {
             tracing::warn!(org = %slug, shard = %handle.name, "the shard of an open org ended; the org is closed");
@@ -841,6 +859,33 @@ impl Inner {
     /// True while the root helper is lost or its recovery runs: no org opens (ruling 40).
     fn halted(&self) -> bool {
         self.privileged.is_lost() || self.recovering.load(Ordering::SeqCst)
+    }
+
+    /// Marks `slug` pending with `slot` when the router is halted; true then. The check and the mark are under the lock
+    /// of the pending orgs, under which the recovery ends the halt: its last pass sees the mark, or no mark is made.
+    fn pend_if_halted(&self, slug: &str, slot: Option<Slot>) -> bool {
+        let mut pending = self.pending();
+        if !self.halted() {
+            return false;
+        }
+        pending.insert(slug.to_string(), slot);
+        true
+    }
+
+    /// Gives the directory of each pending org back that `tried` does not name, each under its org lock, until no
+    /// org is left to try; each org is tried once. A failure has its line; the next open of the org tries again
+    /// first.
+    async fn give_pending_pass(&self, tried: &mut BTreeSet<String>) {
+        loop {
+            let next = self.pending().keys().find(|slug| !tried.contains(*slug)).cloned();
+            let Some(slug) = next else { return };
+            tried.insert(slug.clone());
+            let entry = self.entry(&slug);
+            let _org = entry.lock.lock().await;
+            // An open under the org lock can have given the directory back, and given it to a new shard since.
+            let Some(slot) = self.pending().get(&slug).copied() else { continue };
+            let _ = self.give_pending(&slug, slot).await;
+        }
     }
 
     /// Gives the directory of `slug` back to the router's uid; after it the slot that held it (the one recorded for
@@ -1051,6 +1096,21 @@ impl Inner {
         let generation = handle.generation;
         #[cfg(feature = "test-support")]
         self.wait_give_gate(slug, generation).await;
+        // The loss of the root helper can come while the open waits (M2): no directory goes to a slot then.
+        if self.halted() {
+            tracing::info!(org = %slug, "the root helper is lost or recovers; the org does not open now");
+            self.placement.release(slug, generation);
+            return Tried::Failed(unavailable());
+        }
+        // A give back of a full shard before can have failed: the directory goes back first, and its lend is freed.
+        let pending = self.pending().get(slug).copied();
+        if let Some(slot) = pending
+            && self.give_pending(slug, slot).await.is_err()
+        {
+            self.placement.release(slug, generation);
+            self.placement.failed(slug);
+            return Tried::Failed(unavailable());
+        }
         // The lend checks, under the lock of the table of the shards, that this shard still runs: a slot whose shard
         // ended can be free or a newer shard's, and the directory must never go to it (I2).
         if let Err(error) = self.shards.lend_slot(handle) {
@@ -1061,8 +1121,18 @@ impl Inner {
         if let Err(error) = self.privileged.give(GiveTarget::Org(slug.to_string()), handle.slot.map_or(Owner::Router, Slot::owner)).await {
             let back = self.give_back(slug, handle.slot).await;
             tracing::error!(org = %slug, shard = %handle.name, error = %error, given_back = back.is_ok(), "the directory of the org cannot be given to its shard; the org does not open");
+            if back.is_err() {
+                self.pending().entry(slug.to_string()).or_insert(handle.slot);
+            }
             self.placement.release(slug, generation);
             self.placement.failed(slug);
+            return Tried::Failed(unavailable());
+        }
+        // The directory is with the slot now, and the helper that could give it back can be lost: the recovery or the
+        // next open gives it back.
+        if self.pend_if_halted(slug, handle.slot) {
+            tracing::info!(org = %slug, "the root helper is lost or recovers; the org does not open now");
+            self.placement.release(slug, generation);
             return Tried::Failed(unavailable());
         }
         let client = handle.client(Arc::clone(&self.timer));
@@ -1122,11 +1192,13 @@ impl Inner {
         self.placement.release(slug, handle.generation);
     }
 
-    /// Gives the directory of `slug` back from `handle`, with one `error` line when it fails.
+    /// Gives the directory of `slug` back from `handle`. A failure has one `error` line, and the org becomes pending
+    /// with the slot: the recovery or the next open gives the directory back first, and then frees the lend.
     async fn give_back_logged(&self, slug: &str, handle: &ShardHandle) -> Result<(), PrivError> {
         let back = self.give_back(slug, handle.slot).await;
         if let Err(error) = &back {
-            tracing::error!(org = %slug, shard = %handle.name, error = %error, "the directory of the org cannot be given back to the router; the slot stays taken");
+            tracing::error!(org = %slug, shard = %handle.name, error = %error, "the directory of the org cannot be given back to the router; the slot stays taken until it is");
+            self.pending().entry(slug.to_string()).or_insert(handle.slot);
         }
         back
     }

@@ -145,7 +145,8 @@ impl Idle {
     }
 
     /// One sweep at the time `now_ms` of the router's timer: parks each idle org, and stops each shard that held no
-    /// org for `shards.idleStopMinutes`. A shard that does not answer, or ends, is left for the next sweep.
+    /// org for `shards.idleStopMinutes`. A shard that does not answer, or ends, is left for the next sweep. While the
+    /// router is halted ([`Lifecycle::halted`]) it parks no org.
     pub async fn sweep(&self, now_ms: i64) -> Swept {
         let mut swept = Swept::default();
         let running = self.inner.placement.running();
@@ -159,6 +160,10 @@ impl Idle {
                 continue;
             }
             self.empty_since().remove(&handle.generation);
+            // A park while the root helper is lost would leave the directory with the slot (ruling 40).
+            if self.inner.lifecycle.halted() {
+                continue;
+            }
             swept.parked.extend(self.park_idle(&handle, &orgs, now_ms).await);
         }
         swept

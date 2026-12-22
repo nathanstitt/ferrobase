@@ -86,12 +86,14 @@ pub struct HelperConfig {
     seams: Seams,
 }
 
-/// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, and a stop.
+/// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, a stop, and a
+/// hold of each give.
 #[cfg(feature = "test-support")]
 type Seams = (
     Option<crate::child::StartFault>,
     Option<Arc<tokio::sync::Semaphore>>,
     Option<tokio::sync::mpsc::UnboundedSender<Request>>,
+    Option<tokio::sync::watch::Receiver<bool>>,
     Option<tokio::sync::watch::Receiver<bool>>,
 );
 
@@ -119,7 +121,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None, None, None),
+            seams: (None, None, None, None, None),
         }
     }
 
@@ -139,7 +141,16 @@ impl HelperConfig {
             ferrobase_bin: ferrobase_bin.to_path_buf(),
             cgroup_root: None,
         };
-        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None) }
+        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None) }
+    }
+
+    /// This config with a hold of each give (a test seam of a stuck helper): while `hold` is true, each `Give` waits
+    /// before its step, and the control connection answers nothing more.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_give_hold(mut self, hold: tokio::sync::watch::Receiver<bool>) -> HelperConfig {
+        self.seams.4 = Some(hold);
+        self
     }
 
     /// This config with a stop (a test seam of the loss of the helper, ruling 40): when `stop` becomes true, the accept
@@ -281,6 +292,20 @@ struct Helper {
     /// The stop of [`HelperConfig::with_stop`] (a test seam).
     #[cfg(feature = "test-support")]
     stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The hold of [`HelperConfig::with_give_hold`] (a test seam).
+    #[cfg(feature = "test-support")]
+    give_hold: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+/// Waits while a test holds the gives ([`HelperConfig::with_give_hold`]); in production it never waits.
+async fn give_held(helper: &Helper) {
+    #[cfg(feature = "test-support")]
+    if let Some(mut hold) = helper.give_hold.clone() {
+        // A dropped sender lets the give go on.
+        let _ = hold.wait_for(|hold| !*hold).await;
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = helper;
 }
 
 /// Ends when a test stops the helper ([`HelperConfig::with_stop`]); in production it never ends.
@@ -368,6 +393,8 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
         requests: seams.2,
         #[cfg(feature = "test-support")]
         stop: seams.3,
+        #[cfg(feature = "test-support")]
+        give_hold: seams.4,
     });
     let listener = bind(&helper)?;
     tracing::info!(root = %helper.flags.root.display(), "the root helper serves helper.sock");
@@ -668,6 +695,7 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
         }
         let (name, result) = match request {
             Request::Give { target, to } => {
+                give_held(helper).await;
                 let name = target.name().to_string();
                 (name, helper.engine.give(target, to).await.map(|plan| Answer::Given { plan }))
             }

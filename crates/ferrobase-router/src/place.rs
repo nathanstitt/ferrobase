@@ -228,6 +228,12 @@ impl Placement {
         Some(placed.handle)
     }
 
+    /// The orgs that the shards of the table hold.
+    #[must_use]
+    pub fn held(&self) -> BTreeSet<String> {
+        lock(&self.inner.state).live.values().flat_map(|placed| placed.orgs.iter().cloned()).collect()
+    }
+
     /// Ends when the table holds no shard: each shard ended, and each org that one held was released (the stop of the
     /// router, ruling 19).
     pub async fn wait_empty(&self) {

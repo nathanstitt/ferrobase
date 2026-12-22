@@ -109,6 +109,8 @@ pub struct ChildHandle {
     pub lines: mpsc::Receiver<ChildLine>,
     /// Its end. In `Helper` mode a connection that ends with no `Exited` drops the sender (ruling 40).
     pub exit: oneshot::Receiver<ChildExit>,
+    /// The [`Privileged::epoch`] of its start.
+    pub epoch: u64,
 }
 
 /// The privileged steps of the router.
@@ -311,6 +313,15 @@ impl Privileged {
         }
     }
 
+    /// The count of the `Hello`s of the root helper that the router got ([`HelperClient::epoch`]); 0 in `Direct` mode.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Privileged::Direct(_) => 0,
+            Privileged::Helper(client) => client.epoch(),
+        }
+    }
+
     /// Connects to the root helper again after its loss ([`HelperClient::reconnect`]); in `Direct` mode, nothing.
     ///
     /// # Errors
@@ -406,7 +417,7 @@ impl Direct {
                 }
             }
         });
-        Ok(ChildHandle { id: ChildId(id), pid: started.pid, lines: started.lines, exit })
+        Ok(ChildHandle { id: ChildId(id), pid: started.pid, lines: started.lines, exit, epoch: 0 })
     }
 }
 
@@ -417,17 +428,58 @@ pub struct HelperClient {
     root: PathBuf,
     want: HelloFields,
     expect: Expect,
-    /// The session of the last `Hello`.
-    session: std::sync::Mutex<Session>,
-    /// True from the loss of the helper to the next `Hello` (ruling 40).
-    lost: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The session of the last `Hello` and the mark of the loss; the relay of each child holds them too.
+    shared: Arc<Shared>,
+    /// The gate of the next request (a test seam of I3): the request takes its stream, says so, and waits.
+    #[cfg(feature = "test-support")]
+    request_gate: std::sync::Mutex<Option<RequestGate>>,
 }
 
-/// One session of the helper: its control connection, its id and the pids that its `Hello` reaped.
+/// The gate of [`HelperClient::hold_next_request`].
+#[cfg(feature = "test-support")]
+type RequestGate = (mpsc::UnboundedSender<()>, Arc<tokio::sync::Semaphore>);
+
+/// The session of the last `Hello` and the mark of the loss of the helper.
+struct Shared {
+    session: std::sync::Mutex<Session>,
+    /// True from the loss of the helper to the next `Hello` (ruling 40).
+    lost: tokio::sync::watch::Sender<bool>,
+}
+
+impl Shared {
+    /// The current session.
+    fn current(&self) -> std::sync::MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks the helper lost, with one `error` line at the first mark, when `epoch` is the epoch of the current
+    /// session. The check and the mark are under the lock of the session, which a reconnect holds while it clears the
+    /// mark: a late failure of an older session says nothing of the current one.
+    fn mark_lost(&self, epoch: u64, why: &str) {
+        let session = self.current();
+        if session.epoch != epoch {
+            tracing::info!(
+                why,
+                epoch,
+                current = session.epoch,
+                "a connection of an older session of the root helper ended; the current session is not lost"
+            );
+            return;
+        }
+        if !self.lost.send_replace(true) {
+            tracing::error!(why, "the root helper is lost; no org opens until it answers a new Hello");
+        }
+    }
+}
+
+/// One session of the helper: its control connection, its id, the pids that its `Hello` reaped, and its epoch.
 struct Session {
     control: Arc<Mutex<UnixStream>>,
     id: u64,
     reaped: Vec<u32>,
+    /// The count of the `Hello`s of this client up to this one (the first is 1). The helper counts its session ids
+    /// again from its own start, so only the router's own count orders the sessions.
+    epoch: u64,
 }
 
 impl std::fmt::Debug for HelperClient {
@@ -467,43 +519,66 @@ impl HelperClient {
 
     /// The connect with the owners `expect`.
     async fn connect_with(root: &Path, want: &HelloFields, expect: Expect) -> Result<HelperClient, PrivError> {
-        let session = hello(root, want, expect).await?;
+        let mut session = hello(root, want, expect).await?;
+        session.epoch = 1;
         Ok(HelperClient {
             root: root.to_path_buf(),
             want: want.clone(),
             expect,
-            session: std::sync::Mutex::new(session),
-            lost: Arc::new(tokio::sync::watch::channel(false).0),
+            shared: Arc::new(Shared { session: std::sync::Mutex::new(session), lost: tokio::sync::watch::channel(false).0 }),
+            #[cfg(feature = "test-support")]
+            request_gate: std::sync::Mutex::new(None),
         })
     }
 
-    /// The current session.
-    fn current(&self) -> std::sync::MutexGuard<'_, Session> {
-        self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Holds the next request after it took the control stream of its session (a test seam of I3): `reached` gets one
+    /// message there, and the request goes on after one permit of `gate`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_next_request(&self, reached: mpsc::UnboundedSender<()>, gate: Arc<tokio::sync::Semaphore>) {
+        *self.request_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached, gate));
+    }
+
+    /// Waits at the gate of [`HelperClient::hold_next_request`] when a test set one.
+    #[cfg(feature = "test-support")]
+    async fn wait_request_gate(&self) {
+        let gate = self.request_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some((reached, gate)) = gate {
+            let _ = reached.send(());
+            // The test never closes the gate; a closed gate lets the request go on.
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
     }
 
     /// The session id of the last `Hello`.
     #[must_use]
     pub fn session(&self) -> u64 {
-        self.current().id
+        self.shared.current().id
+    }
+
+    /// The count of the `Hello`s that this client got: 1 after the connect, one more after each reconnect.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.shared.current().epoch
     }
 
     /// The pids that the last `Hello` reaped.
     #[must_use]
     pub fn reaped(&self) -> Vec<u32> {
-        self.current().reaped.clone()
+        self.shared.current().reaped.clone()
     }
 
     /// True from the loss of the helper to the next `Hello` (ruling 40).
     #[must_use]
     pub fn is_lost(&self) -> bool {
-        *self.lost.borrow()
+        *self.shared.lost.borrow()
     }
 
     /// The mark of the loss of the helper: true from the loss to the next `Hello`.
     #[must_use]
     pub fn lost(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.lost.subscribe()
+        self.shared.lost.subscribe()
     }
 
     /// Connects again after the loss of the helper (ruling 40): the old control connection closes (so a helper that
@@ -515,31 +590,34 @@ impl HelperClient {
     ///
     /// As [`HelperClient::connect`]; the client stays lost.
     pub async fn reconnect(&self) -> Result<Vec<u32>, PrivError> {
-        let old = Arc::clone(&self.current().control);
+        let old = Arc::clone(&self.shared.current().control);
         {
             // An exchange in flight holds the lock until its answer or its error.
             let mut stream = old.lock().await;
             let _ = tokio::io::AsyncWriteExt::shutdown(&mut *stream).await;
         }
-        let session = hello(&self.root, &self.want, self.expect).await?;
+        let mut session = hello(&self.root, &self.want, self.expect).await?;
         let reaped = session.reaped.clone();
         tracing::info!(session = session.id, reaped = reaped.len(), "the router connected to the root helper again");
-        *self.current() = session;
-        self.lost.send_replace(false);
+        let mut current = self.shared.current();
+        session.epoch = current.epoch + 1;
+        *current = session;
+        // Under the lock of the session: a mark of an older session that comes after this cannot set it again.
+        self.shared.lost.send_replace(false);
+        drop(current);
         Ok(reaped)
     }
 
-    /// Marks the helper lost, with one `error` line at the first mark.
-    fn mark_lost(lost: &tokio::sync::watch::Sender<bool>, why: &str) {
-        if !lost.send_replace(true) {
-            tracing::error!(why, "the root helper is lost; no org opens until it answers a new Hello");
-        }
-    }
-
     /// One request on the control connection, and its answer. The exchange runs on its own task, so a caller that
-    /// goes away does not cut a frame in two. An error of the connection marks the helper lost.
+    /// goes away does not cut a frame in two. An error of the connection marks the helper lost when the connection
+    /// is still the current one.
     async fn request(&self, request: Request) -> Result<Answer, PrivError> {
-        let control = Arc::clone(&self.current().control);
+        let (control, epoch) = {
+            let session = self.shared.current();
+            (Arc::clone(&session.control), session.epoch)
+        };
+        #[cfg(feature = "test-support")]
+        self.wait_request_gate().await;
         let exchange = ferrobase_spawn::spawn(async move {
             let mut stream = control.lock().await;
             wire::write_frame(&mut *stream, &request, MAX_ROUTER_FRAME).await.map_err(lost)?;
@@ -547,7 +625,7 @@ impl HelperClient {
         });
         let answer = exchange.await.unwrap_or_else(|error| Err(PrivError::Lost(error.to_string())));
         if let Err(PrivError::Lost(why)) = &answer {
-            HelperClient::mark_lost(&self.lost, why);
+            self.shared.mark_lost(epoch, why);
         }
         answer
     }
@@ -559,7 +637,10 @@ impl HelperClient {
         if self.is_lost() {
             return Err(PrivError::Lost("the root helper is lost".to_string()));
         }
-        let session = self.session();
+        let (session, epoch) = {
+            let current = self.shared.current();
+            (current.id, current.epoch)
+        };
         let mut stream = open_stream(&self.root, self.expect).await?;
         wire::write_frame(&mut stream, &Request::Spawn { session, form }, MAX_ROUTER_FRAME).await.map_err(lost)?;
         let (child, pid) = match read_answer(&mut stream).await? {
@@ -568,8 +649,8 @@ impl HelperClient {
         };
         let (lines_tx, lines) = mpsc::channel(crate::child::LINE_ROOM);
         let (exit_tx, exit) = oneshot::channel();
-        ferrobase_spawn::spawn(relay_child(stream, lines_tx, exit_tx, Arc::clone(&self.lost)));
-        Ok(ChildHandle { id: ChildId(child), pid, lines, exit })
+        ferrobase_spawn::spawn(relay_child(stream, lines_tx, exit_tx, Arc::clone(&self.shared), epoch));
+        Ok(ChildHandle { id: ChildId(child), pid, lines, exit, epoch })
     }
 }
 
@@ -585,17 +666,20 @@ async fn hello(root: &Path, want: &HelloFields, expect: Expect) -> Result<Sessio
     if let Some(field) = hello_mismatch(want, &got) {
         return Err(PrivError::HelloMismatch(field));
     }
-    Ok(Session { control: Arc::new(Mutex::new(stream)), id: session, reaped })
+    // The caller sets the epoch.
+    Ok(Session { control: Arc::new(Mutex::new(stream)), id: session, reaped, epoch: 0 })
 }
 
 /// Reads the frames of a child connection into the handle, until `Exited`, the end of the connection, or the drop of
 /// the handle (which closes the connection). A connection that ends with no `Exited` marks the helper lost before the
-/// exit sender drops (ruling 40): the end of the shard then sees the loss.
+/// exit sender drops (ruling 40), when the child is of the current session `epoch`: the end of the shard then sees the
+/// loss.
 async fn relay_child(
     mut stream: UnixStream,
     lines: mpsc::Sender<ChildLine>,
     mut exit: oneshot::Sender<ChildExit>,
-    helper_lost: Arc<tokio::sync::watch::Sender<bool>>,
+    shared: Arc<Shared>,
+    epoch: u64,
 ) {
     loop {
         let answer = tokio::select! {
@@ -614,11 +698,11 @@ async fn relay_child(
                 return;
             }
             Ok(other) => {
-                HelperClient::mark_lost(&helper_lost, &format!("a child connection got an answer of another kind: {}", other.name()));
+                shared.mark_lost(epoch, &format!("a child connection got an answer of another kind: {}", other.name()));
                 return;
             }
             Err(error) => {
-                HelperClient::mark_lost(&helper_lost, &format!("a child connection ended with no exit: {error}"));
+                shared.mark_lost(epoch, &format!("a child connection ended with no exit: {error}"));
                 return;
             }
         }

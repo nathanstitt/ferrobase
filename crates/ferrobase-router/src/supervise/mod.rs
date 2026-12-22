@@ -9,7 +9,7 @@ pub mod client;
 pub mod logs;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -274,6 +274,8 @@ struct Live {
     slot: Option<Slot>,
     /// The child, after the spawn.
     child: Option<ChildId>,
+    /// The [`Privileged::epoch`] of the spawn.
+    epoch: u64,
     /// True after the router asked it to stop: its exit is no crash.
     stopping: bool,
     /// True from the start of the end steps of the shard (its exit came): its slot can be free before its entry goes,
@@ -298,6 +300,9 @@ struct State {
     /// The shards that ended with no exit (the loss of the root helper, ruling 40): their directories and their slots
     /// wait for [`Shards::recover_lost`].
     lost: Vec<LostShard>,
+    /// The [`Privileged::epoch`] of the last [`Shards::recover_lost`]: a loss of an older epoch that comes after it
+    /// has no recovery to wait for, so its end steps run at once.
+    recovered_epoch: u64,
 }
 
 /// A shard that ended with no exit.
@@ -342,6 +347,9 @@ struct Inner {
     /// The hook that each start calls after a good ready line (a test seam): a test binds a `FakeShard` there.
     #[cfg(feature = "test-support")]
     on_ready: Mutex<Option<ReadyHook>>,
+    /// When set, the end steps of a shard that ended with no exit wait for one permit first (a test seam of I2).
+    #[cfg(feature = "test-support")]
+    lost_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 /// The hook of [`Shards::on_ready`] (a test seam).
@@ -446,6 +454,7 @@ impl Shards {
             closed: false,
             killing: false,
             lost: Vec::new(),
+            recovered_epoch: 0,
         };
         let inner = Inner {
             privileged,
@@ -468,6 +477,8 @@ impl Shards {
             killing_set: watch::channel(false).0,
             #[cfg(feature = "test-support")]
             on_ready: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            lost_gate: Mutex::new(None),
         };
         Ok(Shards { inner: Arc::new(inner) })
     }
@@ -482,6 +493,12 @@ impl Shards {
     #[must_use]
     pub fn live(&self) -> usize {
         lock(&self.inner.state).live.len()
+    }
+
+    /// The names of the shards in the table.
+    #[must_use]
+    pub fn live_names(&self) -> BTreeSet<String> {
+        lock(&self.inner.state).live.keys().cloned().collect()
     }
 
     /// The forms that the starts sent, in order (a test seam).
@@ -624,11 +641,23 @@ impl Shards {
     /// directories go back to the router's uid and are deleted, and its slot is free. A step that fails has its line
     /// and keeps the slot taken, as at the end of a shard with an exit.
     pub async fn recover_lost(&self) {
-        let lost = std::mem::take(&mut lock(&self.inner.state).lost);
+        let lost = {
+            let mut state = lock(&self.inner.state);
+            // Under the same lock as the end steps of a lost shard: each loss is in this list, or it sees the epoch.
+            state.recovered_epoch = self.inner.privileged.epoch();
+            std::mem::take(&mut state.lost)
+        };
         for shard in &lost {
             tracing::info!(shard = %shard.name, "the directories of a shard that the lost root helper ran go back");
             child::recover(&self.inner, shard).await;
         }
+    }
+
+    /// Sets the lost gate (a test seam of I2): the end steps of each shard that ends with no exit wait for one permit
+    /// of `gate` before they read the table.
+    #[cfg(feature = "test-support")]
+    pub fn hold_lost_finish(&self, gate: Arc<tokio::sync::Semaphore>) {
+        *self.inner.lost_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 
     /// The state of the slot `slot` (a test seam): `None` when it is free, else whether its child runs and the count of

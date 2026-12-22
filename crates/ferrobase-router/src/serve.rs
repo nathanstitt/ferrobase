@@ -2,7 +2,7 @@
 //! and the root, takes the lock of the root, reaps leftover shards, opens the store, and serves the admin socket until
 //! SIGTERM or SIGINT; then it stops each shard. The hooks of the admin ops are the [`Lifecycle`] of the orgs (ruling
 //! 51). The HTTP front ([`Front`]) serves `router.http.bind`.
-use std::{io::Write as _, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, io::Write as _, path::Path, sync::Arc, time::Duration};
 
 use ferrobase_log::{
     database::{DatabaseConfig, LogError},
@@ -15,6 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::{
     admin::{self, ADMIN_SOCKET, Admin},
     builds::{BuildError, Builds},
+    child::KILL_AFTER,
     front::{Drained, Front},
     idle::Idle,
     lifecycle::Lifecycle,
@@ -57,6 +58,9 @@ pub enum ServeError {
     /// The log database `<root>/control/db/logs.sqlite` (ruling 23).
     #[error("the log database: {0}")]
     Log(#[from] LogError),
+    /// The subscriber of the log: another one is set already.
+    #[error("the log subscriber cannot start: {0}")]
+    Subscriber(#[from] tracing_subscriber::util::TryInitError),
     /// The SHA-256 of `router.ferrobaseBin` cannot be read (the shard key holds it, ruling 8).
     #[error("cannot read the SHA-256 of router.ferrobaseBin {}: {source}", .path.display())]
     Binary {
@@ -77,25 +81,68 @@ pub const LOG_KEEP_DAYS: u32 = 14;
 /// in flight; each shard gets SIGTERM (it closes its orgs with their drain), and SIGKILL after [`STOP_GRACE`]; then it
 /// waits until each org that a shard held was released and its directory went back. After it no pid file of a shard
 /// is left, so the next start reaps nothing (K5).
-pub async fn stop(front: &Front, shards: &Shards, placement: &Placement) -> Drained {
+///
+/// The stop has a bound on `timer`: [`STOP_GRACE`] + [`KILL_AFTER`] for the end of the shards, then [`STOP_GRACE`] for
+/// the release of the orgs. A root helper that answers nothing cannot hang it. After the bound one `error` line names
+/// the shards and the orgs that are left, and the stop ends. That is safe: in `Direct` mode the drop of the runtime
+/// drops the task guards of the children, and they kill them (ruling 57); in `Helper` mode the helper stops the
+/// children of a session when its control connection closes (ruling 40); and the next start gives each org directory
+/// back ([`Lifecycle::give_back_all`]) and reaps each leftover shard.
+pub async fn stop(front: &Front, shards: &Shards, placement: &Placement, timer: &dyn Timer) -> Stopped {
     front.stop();
     let drained = front.drain(STOP_DRAIN).await;
     tracing::info!(waited = drained.waited, cut = drained.cut, "the requests in flight ended; the shards stop");
-    shards.stop_all(STOP_GRACE).await;
-    placement.wait_empty().await;
-    drained
+    let shards_end = timer.now_ms().saturating_add(ms(STOP_GRACE + KILL_AFTER));
+    let shards_ended = tokio::select! {
+        () = shards.stop_all(STOP_GRACE) => true,
+        () = timer.sleep_until(shards_end) => false,
+    };
+    // From the end of the shards, or from the bound when they did not end: the same time on each clock.
+    let orgs_end = timer.now_ms().min(shards_end).saturating_add(ms(STOP_GRACE));
+    let orgs_released = tokio::select! {
+        () = placement.wait_empty() => true,
+        () = timer.sleep_until(orgs_end) => false,
+    };
+    let stopped = Stopped { drained, shards_left: shards.live_names(), orgs_left: placement.held() };
+    if !(shards_ended && orgs_released) {
+        tracing::error!(
+            shards = ?stopped.shards_left,
+            orgs = ?stopped.orgs_left,
+            "the stop did not end in its time (the root helper does not answer?); the router ends, and the next start reaps the shards and gives the org directories back"
+        );
+    }
+    stopped
+}
+
+/// The milliseconds of `length`.
+fn ms(length: Duration) -> i64 {
+    i64::try_from(length.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The end of [`stop`].
+#[derive(Debug)]
+pub struct Stopped {
+    /// The requests in flight at the stop.
+    pub drained: Drained,
+    /// The shards that did not end in their time.
+    pub shards_left: BTreeSet<String>,
+    /// The orgs whose release did not end in its time.
+    pub orgs_left: BTreeSet<String>,
 }
 
 /// The subscriber of `serve` (ruling 23): a stderr layer with the filter of `RUST_LOG` (default `info`), and the
 /// delivery layer of the log database, which [`run`] opens after the lock of the root. Call it once, before [`run`].
-#[must_use]
-pub fn init_log() -> Delivery {
+///
+/// # Errors
+///
+/// [`ServeError::Subscriber`] when the process has a subscriber already.
+pub fn init_log() -> Result<Delivery, ServeError> {
     use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
     let (delivery, parts) = Delivery::new(Arc::new(ferrobase_data::SystemClock));
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let stderr = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(false).with_filter(filter);
-    tracing_subscriber::registry().with(parts).with(stderr).init();
-    delivery
+    tracing_subscriber::registry().with(parts).with(stderr).try_init()?;
+    Ok(delivery)
 }
 
 /// Runs the router of `root` until SIGTERM or SIGINT. The order of the start (checklist 7): the lock of the root, then
@@ -182,7 +229,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     tracing::info!("the router stops");
     // No park and no stop of an empty shard runs during the stop.
     drop(sweep);
-    stop(&front, &shards, &placement).await;
+    stop(&front, &shards, &placement, &*timer).await;
     std::fs::remove_file(&socket)?;
     if let Some(delivery) = log {
         // The writer ends before the lock of the root goes.

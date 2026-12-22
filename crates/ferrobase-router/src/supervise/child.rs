@@ -87,9 +87,10 @@ fn reserve(inner: &Inner, key: &ShardKey) -> Result<Reserved, SuperviseError> {
     let generation = state.next_generation;
     state.next_generation = generation.saturating_add(1);
     let (sender, ended) = watch::channel(None);
-    state
-        .live
-        .insert(name.clone(), Live { key: key.clone(), generation, slot, child: None, stopping: false, ending: false, ended: sender });
+    state.live.insert(
+        name.clone(),
+        Live { key: key.clone(), generation, slot, child: None, epoch: 0, stopping: false, ending: false, ended: sender },
+    );
     Ok(Reserved { name, generation, slot, ended })
 }
 
@@ -314,13 +315,14 @@ pub(super) async fn start(inner: &std::sync::Arc<Inner>, key: &ShardKey, cap: us
             return Err(error);
         }
     };
-    let ChildHandle { id: child, pid, lines, exit } = handle;
+    let ChildHandle { id: child, pid, lines, exit, epoch } = handle;
     // Under the same lock as `stop_all`: either the stop sees the child, or the start sees the stop.
     let stop = {
         let mut state = lock(&inner.state);
         let killing = state.killing;
         state.live.get_mut(&name).and_then(|entry| {
             entry.child = Some(child);
+            entry.epoch = epoch;
             entry.stopping.then_some(if killing { Sig::Kill } else { Sig::Term })
         })
     };
@@ -424,10 +426,20 @@ fn record_crash(inner: &Inner, key: &ShardKey) -> Duration {
 /// The end of a shard: the directories go back and are deleted, the slot is freed, the entry goes, and the exit goes
 /// out. With no exit (the connection to the helper ended, ruling 40) the slot stays taken and the directories stay.
 async fn finish(inner: &Inner, name: &str, exit: Option<ChildExit>) {
+    #[cfg(feature = "test-support")]
+    if exit.is_none() {
+        let gate = inner.lost_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        // The test never closes the gate; a closed gate lets the end go on.
+        if let Some(gate) = gate
+            && let Ok(permit) = gate.acquire().await
+        {
+            permit.forget();
+        }
+    }
     // From here no directory goes to the slot ([`super::Shards::lend_slot`]): the release below can free it.
-    let Some((key, generation, slot, stopping)) = lock(&inner.state).live.get_mut(name).map(|live| {
+    let Some((key, generation, slot, stopping, epoch)) = lock(&inner.state).live.get_mut(name).map(|live| {
         live.ending = true;
-        (live.key.clone(), live.generation, live.slot, live.stopping)
+        (live.key.clone(), live.generation, live.slot, live.stopping, live.epoch)
     }) else {
         return;
     };
@@ -438,13 +450,21 @@ async fn finish(inner: &Inner, name: &str, exit: Option<ChildExit>) {
     if crashed {
         tracing::error!(shard = %name, code, signal, meaning = logs::meaning(code), "a shard ended by itself");
     }
-    if exit.is_some() {
-        release(inner, name, generation, &paths, slot).await;
-    } else {
-        // The root helper is lost (ruling 40): its directories go back after the next `Hello`
-        // ([`super::Shards::recover_lost`]); until then the slot stays taken.
+    // The root helper is lost (ruling 40): the directories go back after the next `Hello`
+    // ([`super::Shards::recover_lost`]), and until then the slot stays taken. A recovery that ran before this end did
+    // not see the shard: then they go back now. The check and the push are under the lock of the recovery's take.
+    let wait = exit.is_none() && {
+        let mut state = lock(&inner.state);
+        let wait = state.recovered_epoch <= epoch;
+        if wait {
+            state.lost.push(LostShard { name: name.to_string(), generation, slot });
+        }
+        wait
+    };
+    if wait {
         tracing::error!(shard = %name, "the connection of a shard to the root helper ended with no exit; its slot stays taken");
-        lock(&inner.state).lost.push(LostShard { name: name.to_string(), generation, slot });
+    } else {
+        release(inner, name, generation, &paths, slot).await;
     }
     let ended = ShardExit { name: name.to_string(), key, generation, code, signal, crashed, lost: exit.is_none(), back_off };
     let sender = lock(&inner.state).live.remove(name).map(|live| live.ended);
@@ -465,11 +485,31 @@ pub(super) async fn recover(inner: &Inner, lost: &LostShard) {
 /// Gives the directories of an ended shard back and deletes them with its pid file, then frees its slot (checklist 8).
 /// The give of the generation directory removes the sockets that a crashed shard left (ruling R-4-1). A directory that
 /// cannot be given back stays (the reap of the next start removes the generation directory) and keeps the slot taken.
+///
+/// A give that the loss of the root helper cut (ruling 40) puts the shard in the lost list: its directories go back
+/// after the next `Hello` ([`super::Shards::recover_lost`]). When a recovery ran after the try began, the try runs
+/// again at once: that recovery did not see the shard.
 async fn release(inner: &Inner, name: &str, generation: u64, paths: &Paths, slot: Option<Slot>) {
     let Some(slot) = slot else {
         delete(Some(&paths.run), Some(&paths.dirs), Some(&paths.pid_file)).await;
         return;
     };
+    loop {
+        let epoch = inner.privileged.epoch();
+        if release_slot(inner, name, generation, paths, slot).await {
+            return;
+        }
+        let mut state = lock(&inner.state);
+        if state.recovered_epoch <= epoch {
+            tracing::error!(shard = %name, slot = slot.0, "the root helper was lost while the directories of an ended shard went back; they go back after its next Hello");
+            state.lost.push(LostShard { name: name.to_string(), generation, slot: Some(slot) });
+            return;
+        }
+    }
+}
+
+/// One try of [`release`]. False when a give failed with the loss of the root helper; the slot stays taken then.
+async fn release_slot(inner: &Inner, name: &str, generation: u64, paths: &Paths, slot: Slot) -> bool {
     // After the loss of the root helper, the reap of the new helper can have removed the generation directory: then
     // nothing of it is left with the slot's uid.
     let removed = matches!(std::fs::symlink_metadata(&paths.run), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
@@ -478,14 +518,20 @@ async fn release(inner: &Inner, name: &str, generation: u64, paths: &Paths, slot
     } else {
         inner.privileged.give(GiveTarget::RunDir(name.to_string(), generation), Owner::Router).await.map(|_| ())
     };
-    if let Err(error) = &run_back {
-        tracing::error!(shard = %name, slot = slot.0, error = %error, "the socket directory of an ended shard cannot be given back; the slot stays taken");
-    } else {
-        delete(Some(&paths.run), None, Some(&paths.pid_file)).await;
-    }
-    let dirs_back = inner.privileged.give(GiveTarget::ShardDirs(name.to_string()), Owner::Router).await;
+    let dirs_back = match &run_back {
+        Err(PrivError::Lost(why)) => Err(PrivError::Lost(why.clone())),
+        Err(error) => {
+            tracing::error!(shard = %name, slot = slot.0, error = %error, "the socket directory of an ended shard cannot be given back; the slot stays taken");
+            inner.privileged.give(GiveTarget::ShardDirs(name.to_string()), Owner::Router).await
+        }
+        Ok(()) => {
+            delete(Some(&paths.run), None, Some(&paths.pid_file)).await;
+            inner.privileged.give(GiveTarget::ShardDirs(name.to_string()), Owner::Router).await
+        }
+    };
     match &dirs_back {
         Ok(_) => delete(None, Some(&paths.dirs), None).await,
+        Err(PrivError::Lost(_)) => {}
         Err(error) => {
             tracing::error!(shard = %name, slot = slot.0, error = %error, "the directories of an ended shard cannot be given back; the slot stays taken");
         }
@@ -498,4 +544,5 @@ async fn release(inner: &Inner, name: &str, generation: u64, paths: &Paths, slot
         }
         slots.ended(slot);
     }
+    !matches!(dirs_back, Err(PrivError::Lost(_)))
 }

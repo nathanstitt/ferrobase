@@ -18,8 +18,9 @@ use std::{
 };
 
 use ferrobase_router::{
+    admin::AdminHooks as _,
     builds::Builds,
-    child::RunEvent,
+    child::{KILL_AFTER, RunEvent},
     front::Front,
     helper::{self, HelperConfig, checks::HelloFields, wire::Request},
     idle::{Idle, IdleEvent},
@@ -31,7 +32,7 @@ use ferrobase_router::{
     serve,
     settings::{PrivMode, RouterSettings},
     store::{NewOrg, OrgStatus, Store},
-    supervise::{ShardHandle, Shards},
+    supervise::{STOP_GRACE, ShardHandle, Shards},
     test_support::FakeShard,
     uids::{GiveTarget, Owner},
 };
@@ -101,6 +102,9 @@ struct World {
     helpers: Vec<tokio::task::JoinHandle<Result<(), helper::HelperError>>>,
     /// The stop of the first helper (a test seam of the loss of the helper).
     stop: Option<watch::Sender<bool>>,
+    /// The hold of the gives of the first helper (a test seam of a stuck helper).
+    give_hold: Option<watch::Sender<bool>>,
+    privileged: Arc<Privileged>,
 }
 
 impl Drop for World {
@@ -117,17 +121,22 @@ fn private_file(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// Starts an in-process helper of `root` with a recorder and the stop `stop`; ends when it serves.
+/// Starts an in-process helper of `root` with a recorder, the stop `stop` and the give hold `hold`; ends when it
+/// serves.
 async fn start_helper(
     root: &Path,
     bin: &Path,
     timer: &Arc<dyn Timer>,
     stop: Option<watch::Receiver<bool>>,
+    hold: Option<watch::Receiver<bool>>,
 ) -> (tokio::task::JoinHandle<Result<(), helper::HelperError>>, mpsc::UnboundedReceiver<Request>) {
     let (sender, receiver) = mpsc::unbounded_channel();
     let mut config = HelperConfig::for_test(root, bin).with_requests(sender);
     if let Some(stop) = stop {
         config = config.with_stop(stop);
+    }
+    if let Some(hold) = hold {
+        config = config.with_give_hold(hold);
     }
     let mut events = config.events();
     let task = ferrobase_spawn::spawn(helper::serve(config, Arc::clone(timer)));
@@ -160,17 +169,18 @@ impl World {
             app.display(),
         );
         let settings = Arc::new(RouterSettings::parse(root.clone(), &text).unwrap());
-        let (privileged, helpers, requests, stop) = match mode {
+        let (privileged, helpers, requests, stop, give_hold) = match mode {
             Mode::Direct => {
                 std::fs::create_dir(&root).unwrap();
                 std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
                 private_file(&root.join("router.toml"), &text);
                 Root::check(&root, PrivMode::Direct).unwrap();
-                (Privileged::Direct(Direct::with(&root, &bin, None, Arc::clone(&timer)).unwrap()), Vec::new(), None, None)
+                (Privileged::Direct(Direct::with(&root, &bin, None, Arc::clone(&timer)).unwrap()), Vec::new(), None, None, None)
             }
             Mode::Helper => {
                 let (stop, stopped) = watch::channel(false);
-                let (task, requests) = start_helper(&root, &bin, &timer, Some(stopped)).await;
+                let (give_hold, held) = watch::channel(false);
+                let (task, requests) = start_helper(&root, &bin, &timer, Some(stopped), Some(held)).await;
                 let (uid, gid) = (nix::unistd::geteuid().as_raw(), nix::unistd::getegid().as_raw());
                 let fields = HelloFields {
                     uid_base: UID_BASE,
@@ -181,7 +191,7 @@ impl World {
                     cgroup_root: None,
                 };
                 let client = HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
-                (Privileged::Helper(client), vec![task], Some(requests), Some(stop))
+                (Privileged::Helper(client), vec![task], Some(requests), Some(stop), Some(give_hold))
             }
         };
         private_file(&root.join("operator.env"), "FERROBASE_TEST_VALUE=1\n");
@@ -230,7 +240,32 @@ impl World {
             requests,
             helpers,
             stop,
+            give_hold,
+            privileged,
         }
+    }
+
+    /// The client of the helper (`Helper` mode).
+    fn client(&self) -> &HelperClient {
+        match &*self.privileged {
+            Privileged::Helper(client) => client,
+            Privileged::Direct(_) => panic!("the world runs in Direct mode"),
+        }
+    }
+
+    /// Waits for the next request of the helper that `pick` takes; the requests before it are gone.
+    async fn request_where(&mut self, pick: impl Fn(&Request) -> bool) -> Request {
+        let receiver = self.requests.as_mut().unwrap();
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                let request = receiver.recv().await.unwrap();
+                if pick(&request) {
+                    return request;
+                }
+            }
+        })
+        .await
+        .expect("the request came")
     }
 
     /// Makes the org `slug` of `plan`, `active`, with a valid build: the key `key_for(n)` and the hash of its org files.
@@ -400,8 +435,16 @@ async fn k2_a_crash_closes_the_orgs_and_the_next_request_opens_after_the_back_of
     let mut events = world.lifecycle.events();
     let first = world.shard(0).await;
     kill(&first).await;
-    assert!(released(&mut events, "a").await);
-    assert!(released(&mut events, "b").await);
+    // The end hooks of the two orgs run in either order: a set.
+    let mut given = BTreeSet::new();
+    for _ in 0..2 {
+        if let LifeEvent::Released { slug, given_back } = life_event(&mut events, |event| matches!(event, LifeEvent::Released { .. })).await
+        {
+            assert!(given_back, "{slug}");
+            given.insert(slug);
+        }
+    }
+    assert_eq!(given, BTreeSet::from(["a".to_string(), "b".to_string()]));
     for slug in ["a", "b"] {
         assert!(matches!(world.lifecycle.route_state(slug), RouteState::Closed), "{slug}");
         assert_eq!(world.event_kinds(slug).await, ["open", "crash"], "{slug}");
@@ -465,7 +508,10 @@ async fn k5_the_stop_closes_every_shard_and_the_next_start_reaps_nothing() {
     let shards = [world.shard(0).await, world.shard(1).await];
     assert_eq!(pid_files(&world.root).len(), 2, "each shard has its pid file");
     let front = Front::new(world.lifecycle.clone(), Arc::clone(&world.settings), Arc::clone(&world.timer));
-    tokio::time::timeout(HANG_GUARD, serve::stop(&front, &world.shards, &world.placement)).await.expect("the stop ended");
+    let stopped = tokio::time::timeout(HANG_GUARD, serve::stop(&front, &world.shards, &world.placement, &*world.timer))
+        .await
+        .expect("the stop ended");
+    assert_eq!((stopped.shards_left, stopped.orgs_left), (BTreeSet::new(), BTreeSet::new()), "nothing is left");
     for shard in &shards {
         assert!(shard.handle.has_ended());
     }
@@ -582,6 +628,7 @@ async fn k8_the_loss_of_the_helper_holds_the_slot_until_a_new_hello() {
     let exit = tokio::time::timeout(HANG_GUARD, exits.recv()).await.expect("the exit came").unwrap();
     assert!(exit.lost && exit.crashed, "{exit:?}");
     assert!(!released(&mut events, "a").await, "the directory stays with the slot");
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed), "the route of a is closed");
     assert_eq!(world.shards.slot_hold(slot), Some((true, 2)), "no slot is freed: the shard and the org directory");
     let wait = life_event(&mut waits, |event| matches!(event, LifeEvent::HelperWait { .. })).await;
     assert_eq!(wait, LifeEvent::HelperWait { delay: Duration::from_secs(1) });
@@ -594,11 +641,13 @@ async fn k8_the_loss_of_the_helper_holds_the_slot_until_a_new_hello() {
     assert_eq!(world.get("a").await.unwrap_err(), GetError::Unavailable { retry_after: RETRY_AFTER });
     assert_eq!(world.shards.slot_hold(slot), Some((true, 2)));
 
-    let (task, requests) = start_helper(&world.root, &world.bin, &world.timer, None).await;
+    let (task, requests) = start_helper(&world.root, &world.bin, &world.timer, None, None).await;
     world.helpers.push(task);
     world.requests = Some(requests);
     world.clock.advance(Duration::from_secs(2));
     life_event(&mut waits, |event| *event == LifeEvent::Recovered).await;
+    // The recovery took the org lock of a after the end hook of the shard: its event is recorded.
+    assert_eq!(world.event_kinds("a").await, ["open", "crash"]);
     let recovered = world.requests();
     assert_eq!(names(&recovered).first(), Some(&"hello"), "{:?}", names(&recovered));
     assert_eq!(org_gives(&recovered), [("a".to_string(), Owner::Router)], "the directory goes back after the Hello");
@@ -635,4 +684,215 @@ async fn k8_no_open_starts_while_the_helper_is_lost() {
         seen.push(event);
     }
     assert!(!seen.iter().any(|event| matches!(event, LifeEvent::OpenStarts { .. })), "no open starts: {seen:?}");
+}
+
+/// K3 (the twin of 0): `shards.idleStopMinutes = 0` never stops an empty shard.
+#[tokio::test]
+async fn k3_an_idle_stop_time_of_0_never_stops_a_shard() {
+    let world = World::start(Mode::Direct, "cap = 3\nidleStopMinutes = 0\n").await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    assert!(world.lifecycle.close("a").await.unwrap());
+    assert_eq!(world.sweep().await.stopped, BTreeSet::new());
+    world.clock.advance(minutes(600));
+    assert_eq!(world.sweep().await.stopped, BTreeSet::new(), "idleStopMinutes = 0 never stops a shard");
+    assert!(!shard.handle.has_ended());
+}
+
+/// I1: the stop of the router has a bound. With a helper that answers no give, it ends after
+/// `STOP_GRACE + KILL_AFTER` for the shards and `STOP_GRACE` for the orgs on the test clock, and names the shard and
+/// the org that are left.
+#[tokio::test]
+async fn i1_the_stop_ends_when_the_helper_answers_no_give() {
+    let mut world = World::start(Mode::Helper, "cap = 3\n").await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    world.give_hold.as_ref().unwrap().send_replace(true);
+    world.requests();
+    let front = Front::new(world.lifecycle.clone(), Arc::clone(&world.settings), Arc::clone(&world.timer));
+    let stop = {
+        let (shards, placement, timer) = (world.shards.clone(), world.placement.clone(), Arc::clone(&world.timer));
+        ferrobase_spawn::spawn(async move { serve::stop(&front, &shards, &placement, &*timer).await })
+    };
+    // The SIGTERM ended the shard; the give back of its socket directory waits in the helper.
+    world.request_where(|request| matches!(request, Request::Give { target: GiveTarget::RunDir(..), .. })).await;
+    world.clock.advance(STOP_GRACE + KILL_AFTER + STOP_GRACE);
+    let stopped = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ended").unwrap();
+    assert_eq!(stopped.shards_left, BTreeSet::from([shard.handle.name.clone()]));
+    assert_eq!(stopped.orgs_left, BTreeSet::from(["a".to_string()]));
+    world.give_hold.as_ref().unwrap().send_replace(false);
+}
+
+/// I2 (a): the end of a shard that the loss of the helper cut comes after the recovery: its directories and the
+/// directory of its org go back at once, and the slot is free. (K8 is the twin: an end before the recovery waits for
+/// it.)
+#[tokio::test]
+async fn i2_a_lost_end_after_the_recovery_frees_the_slot() {
+    let mut world = World::start(Mode::Helper, "cap = 3\n").await;
+    let _recovery = world.lifecycle.start_recovery().expect("a recovery in Helper mode");
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    let slot = shard.handle.slot.unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    world.shards.hold_lost_finish(Arc::clone(&gate));
+    let mut events = world.lifecycle.events();
+    let mut waits = world.lifecycle.events();
+    world.stop.as_ref().unwrap().send_replace(true);
+    kill_pid(&shard);
+    life_event(&mut waits, |event| matches!(event, LifeEvent::HelperWait { .. })).await;
+    let (task, requests) = start_helper(&world.root, &world.bin, &world.timer, None, None).await;
+    world.helpers.push(task);
+    world.requests = Some(requests);
+    world.clock.advance(Duration::from_secs(1));
+    life_event(&mut waits, |event| *event == LifeEvent::Recovered).await;
+    assert_eq!(world.shards.slot_hold(slot), Some((true, 2)), "the end of the shard waits at the gate");
+    gate.add_permits(1);
+    assert!(released(&mut events, "a").await, "after the recovery the directory of the org goes back at once");
+    tokio::time::timeout(HANG_GUARD, shard.handle.ended()).await.expect("the shard ended");
+    assert_eq!(world.shards.slot_hold(slot), None, "the slot is free");
+}
+
+/// I2 (b): the shard ended with its exit, and the helper went away while the directories of the shard went back. The
+/// slot is free after the recovery.
+#[tokio::test]
+async fn i2_a_give_that_the_loss_cut_frees_the_slot_after_the_recovery() {
+    let mut world = World::start(Mode::Helper, "cap = 3\n").await;
+    let _recovery = world.lifecycle.start_recovery().expect("a recovery in Helper mode");
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    let slot = shard.handle.slot.unwrap();
+    let mut events = world.lifecycle.events();
+    let mut waits = world.lifecycle.events();
+    let mut exits = world.shards.exited();
+    world.give_hold.as_ref().unwrap().send_replace(true);
+    world.requests();
+    kill_pid(&shard);
+    world.request_where(|request| matches!(request, Request::Give { target: GiveTarget::RunDir(..), .. })).await;
+    world.stop.as_ref().unwrap().send_replace(true);
+    let exit = tokio::time::timeout(HANG_GUARD, exits.recv()).await.expect("the exit came").unwrap();
+    assert!(!exit.lost, "the shard ended with its exit: {exit:?}");
+    assert!(!released(&mut events, "a").await, "the helper is lost: the directory of the org stays");
+    life_event(&mut waits, |event| matches!(event, LifeEvent::HelperWait { .. })).await;
+    let (task, requests) = start_helper(&world.root, &world.bin, &world.timer, None, None).await;
+    world.helpers.push(task);
+    world.requests = Some(requests);
+    world.clock.advance(Duration::from_secs(1));
+    life_event(&mut waits, |event| *event == LifeEvent::Recovered).await;
+    assert_eq!(world.shards.slot_hold(slot), None, "the slot is free");
+}
+
+/// I2 (c): a give back of an org directory that failed at a close keeps the org pending: its next open gives the
+/// directory back first, and the slot does not keep the lend of the failed give.
+#[tokio::test]
+async fn i2_a_failed_give_back_at_a_close_is_given_again_before_the_next_open() {
+    let mut world = World::start(Mode::Helper, "cap = 3\n").await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let slot = world.shard(0).await.handle.slot.unwrap();
+    let dir = world.root.join("orgs").join("a");
+    let away = world.root.join("orgs").join("a.away");
+    std::fs::rename(&dir, &away).unwrap();
+    let mut events = world.lifecycle.events();
+    assert!(world.lifecycle.close("a").await.is_err(), "the give back failed");
+    assert!(!released(&mut events, "a").await, "the give back failed");
+    std::fs::rename(&away, &dir).unwrap();
+    world.requests();
+    drop(world.get("a").await.unwrap());
+    assert_eq!(
+        org_gives(&world.requests()),
+        [("a".to_string(), Owner::Router), ("a".to_string(), slot.owner())],
+        "the directory goes back before the open"
+    );
+    assert_eq!(world.shards.slot_hold(slot), Some((true, 2)), "the shard and the org directory, once");
+}
+
+/// The idle sweep parks no org while the helper is lost or its recovery runs (ruling 40). The twin: after it, the idle
+/// org is parked.
+#[tokio::test]
+async fn the_sweep_parks_no_org_while_the_router_is_halted() {
+    let world = World::start(Mode::Direct, "cap = 3\n").await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    world.clock.advance(minutes(IDLE_MINUTES + 1));
+    world.lifecycle.set_halted(true);
+    assert_eq!(world.sweep().await.parked, BTreeSet::new(), "no park while halted");
+    assert!(world.is_open("a"));
+    world.lifecycle.set_halted(false);
+    assert_eq!(world.sweep().await.parked, BTreeSet::from(["a".to_string()]), "the twin: parked");
+}
+
+/// I3: a request that took the control connection of the old session fails after the reconnect. The helper is not
+/// marked lost, and the next open of an org starts its shard. (K8 is the twin: a failure of the current session marks
+/// the helper lost.)
+#[tokio::test]
+async fn i3_a_late_failure_of_the_old_session_marks_nothing() {
+    let world = World::start(Mode::Helper, "cap = 3\n").await;
+    world.ready("a", "shared", 1).await;
+    let (reached, mut reach) = mpsc::unbounded_channel();
+    let gate = Arc::new(Semaphore::new(0));
+    world.client().hold_next_request(reached, Arc::clone(&gate));
+    let old = {
+        let privileged = Arc::clone(&world.privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await.map(drop) })
+    };
+    tokio::time::timeout(HANG_GUARD, reach.recv()).await.expect("the request took the old stream").unwrap();
+    tokio::time::timeout(HANG_GUARD, world.privileged.reconnect()).await.expect("the reconnect ended").unwrap();
+    gate.add_permits(1);
+    let failed = tokio::time::timeout(HANG_GUARD, old).await.expect("the old request ended").unwrap();
+    assert!(failed.is_err(), "the old session is closed");
+    assert!(!world.privileged.is_lost(), "a failure of the old session does not mark the new session lost");
+    drop(world.get("a").await.unwrap());
+    assert!(!world.shard(0).await.handle.has_ended(), "the shard of the open lives");
+}
+
+/// M2: a halt that comes after the open began stops it before the give of the directory to the slot. The twin: with
+/// no halt the open gives the directory and opens.
+#[tokio::test]
+async fn m2_a_halt_during_the_open_stops_it_before_the_give() {
+    let mut world = World::start(Mode::Helper, "cap = 3\n").await;
+    world.ready("a", "shared", 1).await;
+    let gate = Arc::new(Semaphore::new(0));
+    world.lifecycle.give_gate(Arc::clone(&gate));
+    let mut events = world.lifecycle.events();
+    world.requests();
+    let get = {
+        let lifecycle = world.lifecycle.clone();
+        ferrobase_spawn::spawn(async move { lifecycle.get("a").await.map(drop) })
+    };
+    life_event(&mut events, |event| matches!(event, LifeEvent::BeforeGive { .. })).await;
+    world.lifecycle.set_halted(true);
+    gate.add_permits(1);
+    let answer = tokio::time::timeout(HANG_GUARD, get).await.expect("the get ended").unwrap();
+    assert_eq!(answer, Err(GetError::Unavailable { retry_after: RETRY_AFTER }));
+    assert_eq!(org_gives(&world.requests()), [], "no give to the slot");
+    assert!(world.shard(0).await.fake.state().opens.is_empty(), "no open request");
+
+    world.lifecycle.set_halted(false);
+    gate.add_permits(1);
+    let request = world.get("a").await.unwrap();
+    let slot = request.shard().slot.unwrap();
+    assert_eq!(org_gives(&world.requests()), [("a".to_string(), slot.owner())], "the twin: the give and the open");
+    assert_eq!(world.shard(0).await.fake.state().opens.len(), 1);
+}
+
+/// M3: a plan change does not run while the router is halted: the org stays open. The twin: with no halt the plan
+/// change closes the org.
+#[tokio::test]
+async fn m3_no_plan_change_while_the_router_is_halted() {
+    let world = World::start(Mode::Direct, "cap = 3\n").await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let row = world.store.org_by_slug("a").await.unwrap().unwrap();
+    world.lifecycle.set_halted(true);
+    let refused = tokio::time::timeout(HANG_GUARD, world.lifecycle.on_plan_now(&row)).await.expect("the hook ended");
+    assert!(refused.is_err());
+    assert!(world.is_open("a"), "the org stays open");
+    world.lifecycle.set_halted(false);
+    // The fake builds nothing: the plan change closes the org and then fails.
+    let _ = tokio::time::timeout(HANG_GUARD, world.lifecycle.on_plan_now(&row)).await.expect("the hook ended");
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed), "the twin: the plan change ran");
 }
