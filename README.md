@@ -506,9 +506,13 @@ By default the build writes no source map of a web file, and no file has a `sour
 
 In a file that React Compiler changed, the map gives each part of the code the place in your source where you wrote it, also inside a compiled function and in a callback that the compiler moved out of it (`_temp`). The code that the compiler adds itself (the memo cache and its tests and stores) has no place in your source.
 
+### Reanimated worklets
+
+The web build (`build`, `serve` and `dev`) runs the Reanimated worklets transform of `build-native` (see "Build a native bundle"), with the same rule for the modules and the same version of `react-native-worklets`. One difference: the native build skips a Flow codegen spec, and the web build does not. On web, a worklet keeps its `__closure` (when the closure is not empty) and its `__workletHash`, but it has no `__initData` (the code text of the worklet): the web runtime does not read it. An app with no `react-native-worklets` gets no transform; a module of Reanimated or worklets in such an app stops the build with `web_transform`. Reanimated 3 does not use `react-native-worklets`. So the web build of an app on Reanimated 3 stops with `web_transform`, as `build-native` stops. Install `react-native-worklets` in such an app. The web build has no Flow strip: a file with Flow syntax that the transform takes stops the build with `web_transform`.
+
 ### React Compiler
 
-`build`, `build-native` and `serve` run React Compiler on your source. The compiler is `oxc_react_compiler` from the Oxc tag `crates_v0.158.0`, in the crate `ferrobase-react-compiler`. It runs first, before the build removes TypeScript and JSX (web), and before the view-config codegen, the Flow strip and the worklets transform (native). No Node and no Babel runs.
+`build`, `build-native` and `serve` run React Compiler on your source. The compiler is `oxc_react_compiler` from the Oxc tag `crates_v0.158.0`, in the crate `ferrobase-react-compiler`. It runs first. On web, it runs before the worklets transform and before the build removes TypeScript and JSX. On native, it runs before the view-config codegen, the Flow strip and the worklets transform. When the app has `react-native-worklets`, a pass runs before the compiler, on web and on native. It adds the `'worklet'` directive to each worklet callback of a module that the worklets transform takes. Thus a callback that the compiler moves out of a component stays a worklet. No Node and no Babel runs.
 
 - **The files.** The compiler reads each `.ts`, `.tsx`, `.js` and `.jsx` file of the app (with no `node_modules` component in its path) and of a package that the app links from outside `node_modules`. It does not read a file of `node_modules`, or a file with a `@flow` or `@noflow` pragma before its first code (`flowFiles` in the report).
 - **The directive.** A function with `"use no memo"` (or `"use no forget"`) as its first statement is not compiled. A file with the directive at its top is not given to the compiler at all. The mode of the compiler is `infer`: it compiles the components and hooks that it finds by their names. In a function body, `"use memo"` (or `"use forget"`) as the first statement makes the compiler compile that function, also when its name is not a component or hook name. One's comment `// disable-compiler` is not read.
@@ -673,6 +677,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
 | `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, the Hermes lowering of block scoping and async functions) cannot read a file. |
+| `web_transform` | `build`, `serve` and `dev` (web): an SWC step (the `'worklet'` directives before React Compiler, the worklets transform) cannot read a file, a module of Reanimated or worklets is in an app with no `react-native-worklets`, or the `package.json` of `react-native-worklets` is not JSON or has no `version`. The message names the file and the step. The web build has no Flow strip, so a file with Flow syntax that the worklets transform takes gives this error. |
 | `stale_patch`, `patch_package` | `build-native`: one of One's dependency patches no longer applies to its package, or the version of that package cannot be read. |
 | `native_asset` | `build-native`: an asset that cannot be registered or written (an image whose size cannot be read, an import of one scale such as `logo@2x.png`, two Android resources with one name). |
 | `hermes` | `build-native`: the Hermes compiler did not start, failed, wrote no file, or wrote another bytecode version. |
@@ -754,6 +759,7 @@ cargo build --release -p ferrobase
 `build-native` writes the React Native bundle of the app for iOS or Android to `--out`. The bundle is Hermes bytecode (version 99), from the Hermes compiler that the binary embeds. The output directory holds `bundle.hbc` (or `bundle.js` with `--plain-js`), the assets, and `native.json`. No Node runs.
 
 - When the app has `react-native-worklets`, the build runs the Reanimated worklets transform on app code and on each package script whose text has a worklet, the text `react-native-reanimated` or `react-native-worklets`, a Reanimated hook, a `Gesture.<Kind>()` callback or a layout animation's `withCallback`. React, React DOM, React Native, `@react-native/*` and `react-native-web` never get it. A Flow file gets the Flow strip first. A Flow codegen spec gets no worklets pass.
+- The web build (`build`, `serve` and `dev`) runs the same transform: see "Reanimated worklets" in "Build for production".
 
 | Flag | Meaning |
 |---|---|

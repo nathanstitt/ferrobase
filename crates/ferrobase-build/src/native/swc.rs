@@ -521,7 +521,7 @@ pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
 /// A [`BuildError::NativeTransform`] with the step `worklets` when `code` does not parse or the
 /// transform reports an error.
 pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
-    worklets_with(id, code, plugin_version, false).map(|stepped| stepped.code)
+    worklets_with(id, code, plugin_version, false, false).map(|stepped| stepped.code)
 }
 
 /// [`worklets`] and its map.
@@ -530,16 +530,26 @@ pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<Str
 ///
 /// As [`worklets`].
 pub(crate) fn worklets_mapped(id: &str, code: &str, plugin_version: &str) -> Result<Stepped, BuildError> {
-    worklets_with(id, code, plugin_version, true)
+    worklets_with(id, code, plugin_version, true, false)
 }
 
-fn worklets_with(id: &str, code: &str, plugin_version: &str, maps: bool) -> Result<Stepped, BuildError> {
+/// [`worklets`] for the web build, with its map when `maps`: the plugin's web option `omit_native_only_data` leaves
+/// out each worklet's init data (its code text), which only the native runtime reads. The closure and the hash stay.
+///
+/// # Errors
+///
+/// As [`worklets`].
+pub(crate) fn web_worklets(id: &str, code: &str, plugin_version: &str, maps: bool) -> Result<Stepped, BuildError> {
+    worklets_with(id, code, plugin_version, maps, true)
+}
+
+fn worklets_with(id: &str, code: &str, plugin_version: &str, maps: bool, web: bool) -> Result<Stepped, BuildError> {
     use swc_react_native_worklets::{CommonOptions, Options, WorkletsOptions};
     let (syntax, is_ts) = worklets_syntax(id);
     // Release mode leaves out the source location and the version; with no bundle mode and no relative
     // locations the transform reads no working directory and writes no file.
     let options = Options::Worklets(WorkletsOptions {
-        common: CommonOptions { filename: Some(id.to_string()), is_release: true, ..Default::default() },
+        common: CommonOptions { filename: Some(id.to_string()), is_release: true, omit_native_only_data: web, ..Default::default() },
         plugin_version: plugin_version.to_string(),
         ..Default::default()
     });
