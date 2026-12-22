@@ -76,7 +76,6 @@ pub(crate) enum Side {
     /// A web, native or dev client build.
     Client,
     /// The server build.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the server build judges with it in Task 3 of plan package-imports"))]
     Server,
 }
 

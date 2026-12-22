@@ -1499,8 +1499,8 @@ pub(crate) fn server_package_versions(app: &App) -> Vec<(String, String)> {
 
 /// One build of the server code of `app`: an entry module for each package with server code, with the entry file that its
 /// manifest names (`server`, ruling 15), and `fields_modules` as the text that the `server/ferrobase-fields.ts` of each
-/// package must have (a package with no text is not checked). The list has each file that the build read, also when it
-/// fails.
+/// package must have (a package with no text is not checked). The map of the installed packages of `app` gives the imports
+/// by npm name (spec 14.4). The list has each file that the build read, also when it fails.
 pub(crate) async fn build_server_bundle(
     app: &App,
     fields_modules: &std::collections::BTreeMap<String, String>,
@@ -1520,7 +1520,7 @@ pub(crate) async fn build_server_bundle(
             })
         })
         .collect();
-    ferrobase_build::build_server_bundle_with_files(&app.dir, &inputs, app_argument).await
+    ferrobase_build::build_server_bundle_with_imports(&app.dir, &inputs, &app.package_imports, app_argument).await
 }
 
 /// The `server` and the `seed` of the compiled manifest of each package that names one: where the guard of a web build

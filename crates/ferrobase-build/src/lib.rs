@@ -86,7 +86,7 @@ pub use schema_bundle::{
 };
 pub use server_module::{
     OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,
-    build_server_bundle_with_files, has_data_steps, server_entry,
+    build_server_bundle_with_files, build_server_bundle_with_imports, has_data_steps, server_entry,
 };
 pub use sources::MODULE_TREE_MARKER;
 pub use text::{same_generated_text, shell_word};

@@ -1,8 +1,14 @@
 //! The server build of an app with several packages (plan 4a-2, Task 2): one entry module for each package, the chunks that
 //! they share, and the refusals that keep the code of one package from the code of another.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-use ferrobase_build::{BuildError, ServerBundle, ServerPackageInput, build_server_bundle_with_files};
+use ferrobase_build::{
+    BuildError, ImportingPackage, PackageExports, PackageImports, ServerBundle, ServerPackageInput, build_server_bundle_with_files,
+    build_server_bundle_with_imports, parse_exports,
+};
 
 fn write(app: &Path, relative: &str, text: &str) {
     let file = app.join(relative);
@@ -453,4 +459,233 @@ async fn server_code_cannot_import_the_module() {
     write(dir.path(), "packages/notes/server/index.ts", NOTES_INDEX);
     let bundle = built(dir.path(), &["notes"]).await;
     assert!(code_of(&bundle, "server/notes.js").contains("notes-code"));
+}
+
+// Plan package-imports, Task 3 (G50): a server file imports the published modules of a required peer by its npm name,
+// and its own files by its own npm name. The entry must be pure (spec 14.4.3).
+
+const NORM: &str = "export const norm = (text: string): string => text + ' MARKER_NORM'\n";
+
+/// The package `name` of the map: the npm name `@t/<name>`, the exports `{"./lib/*": "./lib/*"}`, and the peers.
+fn map_package(app: &Path, name: &str, required: &[&str], optional: &[&str]) -> ImportingPackage {
+    let dir = app.join("packages").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    ImportingPackage {
+        name: name.to_string(),
+        npm: Some(format!("@t/{name}")),
+        dir: dir.canonicalize().unwrap(),
+        schema: None,
+        exports: parse_exports(&serde_json::json!({"./lib/*": "./lib/*"})).unwrap(),
+        required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
+        optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
+        peer_sources: BTreeMap::new(),
+    }
+}
+
+/// The map of `a` (no peers) and `b` (requires `a`).
+fn a_and_b(app: &Path) -> PackageImports {
+    PackageImports::new(vec![map_package(app, "a", &[], &[]), map_package(app, "b", &["a"], &[])], BTreeMap::new()).unwrap()
+}
+
+/// The server build of `names` with the map `imports`. A package with `seed.ts` has it as its seed.
+async fn build_imports(app: &Path, names: &[&str], imports: &PackageImports) -> Result<ServerBundle, BuildError> {
+    let dirs: Vec<PathBuf> = names.iter().map(|name| app.join("packages").join(name)).collect();
+    let inputs: Vec<ServerPackageInput<'_>> = names
+        .iter()
+        .zip(&dirs)
+        .map(|(name, dir)| ServerPackageInput {
+            name,
+            dir,
+            entry: dir.join("server/index.ts").is_file().then_some("server/index.ts"),
+            version: "1.2.3",
+            fields_module: None,
+            seed: dir.join("seed.ts").is_file().then_some("seed.ts"),
+        })
+        .collect();
+    build_server_bundle_with_imports(app, &inputs, imports, "app").await.0
+}
+
+async fn built_imports(app: &Path, names: &[&str], imports: &PackageImports) -> ServerBundle {
+    build_imports(app, names, imports).await.unwrap_or_else(|error| panic!("the build of {names:?} failed: {error}"))
+}
+
+async fn refused_imports(app: &Path, names: &[&str], imports: &PackageImports) -> BuildError {
+    match build_imports(app, names, imports).await {
+        Ok(bundle) => {
+            panic!("the build of {names:?} must fail; files {:?}", bundle.modules.iter().map(|m| m.file.as_str()).collect::<Vec<_>>())
+        }
+        Err(error) => error,
+    }
+}
+
+/// A server index that imports `norm` from `specifier`.
+fn uses_norm(specifier: &str) -> String {
+    format!("import {{ hooks }} from 'ferrobase:server'\nimport {{ norm }} from '{specifier}'\nhooks.use(norm('x'))\n")
+}
+
+fn files_with<'a>(bundle: &'a ServerBundle, text: &str) -> Vec<&'a str> {
+    bundle.modules.iter().filter(|module| module.code.contains(text)).map(|module| module.file.as_str()).collect()
+}
+
+/// A pure module of `a` that `a` and `b` reach is in one shared chunk `chunk-<hash>.js`, which has no instance.
+#[tokio::test]
+async fn a_pure_entry_shared_by_two_packages_is_a_shared_chunk() {
+    let (own, by_name) = (uses_norm("../lib/norm"), uses_norm("@t/a/lib/norm"));
+    let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/a/server/index.ts", &own), ("packages/b/server/index.ts", &by_name)]);
+    let bundle = built_imports(dir.path(), &["a", "b"], &a_and_b(dir.path())).await;
+    let holding = files_with(&bundle, "MARKER_NORM");
+    assert_eq!(holding.len(), 1, "one module holds the pure module: {holding:?}");
+    assert!(holding[0].starts_with("server/chunk-"), "the module is in a shared chunk: {holding:?}");
+    assert!(!holding.iter().any(|file| file.starts_with("server/a_")), "no chunk of a holds it: {holding:?}");
+    for module in bundle.modules.iter().filter(|module| module.file.starts_with("server/chunk-")) {
+        assert!(!module.code.contains("ferrobase:server"), "{} imports no instance:\n{}", module.file, module.code);
+    }
+}
+
+/// A pure module of `a` that only `b` reaches is inlined into `b.js`.
+#[tokio::test]
+async fn a_pure_entry_only_b_reaches_is_inlined() {
+    let by_name = uses_norm("@t/a/lib/norm");
+    let dir =
+        app(&[("packages/a/lib/norm.ts", NORM), ("packages/a/server/index.ts", NOTES_INDEX), ("packages/b/server/index.ts", &by_name)]);
+    let bundle = built_imports(dir.path(), &["a", "b"], &a_and_b(dir.path())).await;
+    assert_eq!(files_with(&bundle, "MARKER_NORM"), ["server/b.js"]);
+}
+
+/// Ruling 13: a package with no server code, which is no input of the build, publishes a pure module.
+#[tokio::test]
+async fn a_package_with_no_server_code_exports_a_pure_module() {
+    let by_name = uses_norm("@t/a/lib/norm");
+    let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/server/index.ts", &by_name)]);
+    let bundle = built_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+    let files: Vec<&str> = bundle.modules.iter().map(|module| module.file.as_str()).collect();
+    assert!(!files.contains(&"server/a.js"), "no entry of a: {files:?}");
+    assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"));
+}
+
+/// Ruling 7: a package imports its own server files by its own npm name, with no `exports`.
+#[tokio::test]
+async fn a_package_imports_its_own_server_files_by_its_npm_name() {
+    let index = "import { hooks } from 'ferrobase:server'\nimport { parse } from '@t/core/lib/emoji/parse'\nhooks.use(parse())\n";
+    let dir = app(&[
+        ("packages/core/lib/emoji/parse.ts", "export const parse = (): string => 'MARKER_PARSE'\n"),
+        ("packages/core/server/index.ts", index),
+    ]);
+    let mut core = map_package(dir.path(), "core", &[], &[]);
+    core.exports = PackageExports::default();
+    let imports = PackageImports::new(vec![core], BTreeMap::new()).unwrap();
+    let bundle = built_imports(dir.path(), &["core"], &imports).await;
+    assert!(code_of(&bundle, "server/core.js").contains("MARKER_PARSE"));
+}
+
+/// Review Focus 2: an entry that re-exports a private file whose closure reaches `ferrobase:server` is not pure.
+#[tokio::test]
+async fn an_entry_that_reaches_the_instance_is_not_pure() {
+    let by_name = "import { hooks } from 'ferrobase:server'\nimport { db } from '@t/a/lib/norm'\nhooks.use(db())\n";
+    let dir = app(&[
+        ("packages/a/lib/norm.ts", "export { db } from '../private/db.ts'\n"),
+        ("packages/a/private/db.ts", "import { hooks } from 'ferrobase:server'\nexport const db = (): string => String(hooks)\n"),
+        ("packages/a/server/index.ts", NOTES_INDEX),
+        ("packages/b/server/index.ts", by_name),
+    ]);
+    let error = refused_imports(dir.path(), &["a", "b"], &a_and_b(dir.path())).await;
+    assert_eq!(error.code(), "package_import_not_pure", "{error}");
+    assert!(error.to_string().contains("packages/a/lib/norm.ts -> packages/a/private/db.ts"), "{error}");
+}
+
+/// Ruling 19: a wildcard can cover a file that imports `ferrobase:server`; only a server import of it is an error.
+#[tokio::test]
+async fn a_wildcard_may_cover_an_impure_file() {
+    let impure = "import { hooks } from 'ferrobase:server'\nexport const db = (): string => String(hooks)\n";
+    let route = "import { fmt } from '@t/a/lib/fmt'\nexport default function Index() { return fmt() }\n";
+    let by_name = uses_norm("@t/a/lib/norm");
+    let dir = app(&[
+        ("packages/a/lib/norm.ts", NORM),
+        ("packages/a/lib/db.ts", impure),
+        ("packages/a/lib/fmt.ts", "export const fmt = (): string => 'MARKER_FMT'\n"),
+        ("packages/a/server/index.ts", NOTES_INDEX),
+        ("packages/b/routes/index.tsx", route),
+        ("packages/b/server/index.ts", &by_name),
+    ]);
+    built_imports(dir.path(), &["a", "b"], &a_and_b(dir.path())).await;
+
+    let by_db = "import { hooks } from 'ferrobase:server'\nimport { db } from '@t/a/lib/db'\nhooks.use(db())\n";
+    write(dir.path(), "packages/b/server/index.ts", by_db);
+    let error = refused_imports(dir.path(), &["a", "b"], &a_and_b(dir.path())).await;
+    assert_eq!(error.code(), "package_import_not_pure", "{error}");
+    assert!(error.to_string().contains("packages/a/lib/db.ts"), "{error}");
+}
+
+/// The refusals of an import by npm name in a server file, each naming the importer.
+#[tokio::test]
+async fn the_server_refusals() {
+    let rows: [(&str, &[&str], &[&str], &str); 4] = [
+        ("@t/a/lib/norm", &[], &[], "package_not_a_peer"),
+        ("@t/a/lib/norm", &[], &["a"], "package_import_optional"),
+        ("@t/a/nope", &["a"], &[], "package_export_missing"),
+        ("@t/a/lib/missing", &["a"], &[], "package_export_missing"),
+    ];
+    for (specifier, required, optional, code) in rows {
+        let by_name = uses_norm(specifier);
+        let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/server/index.ts", &by_name)]);
+        let imports = PackageImports::new(
+            vec![map_package(dir.path(), "a", &[], &[]), map_package(dir.path(), "b", required, optional)],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let error = refused_imports(dir.path(), &["b"], &imports).await;
+        assert_eq!(error.code(), code, "{specifier}: {error}");
+        assert!(error.to_string().contains("packages/b/server/index.ts"), "{specifier}: {error}");
+    }
+}
+
+/// A seed imports a pure entry of a required peer.
+#[tokio::test]
+async fn a_seed_imports_a_pure_entry() {
+    let seed = "import { norm } from '@t/a/lib/norm'\nexport default async (ctx) => { ctx.log.info('s', norm('x')) }\n";
+    let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/seed.ts", seed)]);
+    let bundle = built_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+    assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
+}
+
+/// A package of the map whose directory holds the app (the link of a Rust companion that leads to the app) owns no file:
+/// a file of the app that imports `ferrobase:server` gets no instance.
+#[tokio::test]
+async fn a_map_package_whose_directory_holds_the_app_owns_no_file() {
+    let uses = "import { hooks } from 'ferrobase:server'\nimport { mark } from '../../../lib/y.ts'\nhooks.use(mark())\n";
+    let dir = app(&[
+        ("lib/y.ts", "import { hooks } from 'ferrobase:server'\nexport const mark = (): string => String(hooks)\n"),
+        ("packages/b/server/index.ts", uses),
+    ]);
+    let mut companion = map_package(dir.path(), "fbclient", &[], &[]);
+    companion.dir = dir.path().canonicalize().unwrap();
+    companion.exports = PackageExports::default();
+    let imports = PackageImports::new(vec![companion, map_package(dir.path(), "b", &[], &[])], BTreeMap::new()).unwrap();
+    let error = refused_imports(dir.path(), &["b"], &imports).await;
+    assert!(matches!(&error, BuildError::ServerImportOutsidePackage { importer } if importer == "lib/y.ts"), "{error:?}");
+}
+
+/// A file of `a` (no input: it has no server code) that an npm module or a file of the app reaches by a path is no
+/// entry: the old rules refuse it. The npm module may not read a file of the app (`file_refused`); the file of the app
+/// may, and then `b` reaches a file of `a` (`server_cross_package_import`).
+#[tokio::test]
+async fn a_reach_through_an_npm_file_stays_refused() {
+    let index = "import { hooks } from 'ferrobase:server'\nimport { pad } from 'left-pad-fixture'\nhooks.use(pad('x'))\n";
+    let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/server/index.ts", index)]);
+    write(dir.path(), "node_modules/left-pad-fixture/index.js", "export { norm as pad } from '../../packages/a/lib/norm.ts'\n");
+    let error = refused_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+    assert_eq!(error.code(), "file_refused", "{error}");
+
+    let index = "import { hooks } from 'ferrobase:server'\nimport { norm } from '../../../lib/x.ts'\nhooks.use(norm('x'))\n";
+    let dir = app(&[
+        ("packages/a/lib/norm.ts", NORM),
+        ("lib/x.ts", "export { norm } from '../packages/a/lib/norm.ts'\n"),
+        ("packages/b/server/index.ts", index),
+    ]);
+    let error = refused_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+    assert!(
+        matches!(&error, BuildError::ServerCrossPackageImport(found)
+            if found.importer == "lib/x.ts" && found.import == "packages/a/lib/norm.ts" && found.package == "b" && found.other == "a"),
+        "{error:?}"
+    );
 }

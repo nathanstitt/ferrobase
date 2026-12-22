@@ -394,6 +394,18 @@ pub enum BuildError {
         /// The second claim of it.
         second: String,
     },
+    /// A server file imports an entry of another package whose import closure reaches `ferrobase:server` (spec 14.4.3):
+    /// the code of that package would run with its instance for a call of the importer.
+    #[error(
+        "package_import_not_pure: the server import {entry} reaches ferrobase:server ({}); a server file imports only pure modules of another package, whose imports never reach ferrobase:server",
+        path.join(" -> ")
+    )]
+    PackageImportNotPure {
+        /// The import as written.
+        entry: String,
+        /// The files from the file of the entry to the module that imports `ferrobase:server`, as errors name them.
+        path: Vec<String>,
+    },
     /// A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports
     /// `ferrobase:server`: the module is the instance of one package.
     #[error(
@@ -882,6 +894,7 @@ impl BuildError {
             BuildError::PackageImportUnknown(_) => "package_import_unknown",
             BuildError::PackageExportMissing(_) => "package_export_missing",
             BuildError::PackageNpmNameTaken { .. } => "package_npm_name_taken",
+            BuildError::PackageImportNotPure { .. } => "package_import_not_pure",
             BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
             BuildError::ServerDirRemoved => "server_dir_removed",
             BuildError::ServerExternalImport { .. } => "server_external_import",
@@ -1014,7 +1027,8 @@ impl BuildError {
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
-            | BuildError::ServerRequire { chain, .. } => {
+            | BuildError::ServerRequire { chain, .. }
+            | BuildError::PackageImportNotPure { path: chain, .. } => {
                 vec![whole(chain.first().map(String::as_str))]
             }
             BuildError::ServerCodeImported { importer, .. }
@@ -1177,6 +1191,7 @@ mod tests {
                 member: None,
             })),
             BuildError::PackageNpmNameTaken { npm: text(), first: text(), second: text() },
+            BuildError::PackageImportNotPure { entry: text(), path: vec![text()] },
             BuildError::ServerImportOutsidePackage { importer: text() },
             BuildError::ServerDirRemoved,
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
@@ -1265,6 +1280,7 @@ mod tests {
                 | BuildError::PackageImportUnknown(_)
                 | BuildError::PackageExportMissing(_)
                 | BuildError::PackageNpmNameTaken { .. }
+                | BuildError::PackageImportNotPure { .. }
                 | BuildError::ServerImportOutsidePackage { .. }
                 | BuildError::ServerDirRemoved
                 | BuildError::ServerExternalImport { .. }
