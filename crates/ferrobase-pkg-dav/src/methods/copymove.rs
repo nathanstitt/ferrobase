@@ -423,7 +423,7 @@ impl Request<'_> {
         let removal = removal.as_ref();
         // One folder MOVE at a time in this instance: the check of the folders above the target and the write go under one
         // gate, so two MOVEs cannot each pass the check and then make a loop together (fix round 1, M1).
-        let _gate = state.moves.lock().await;
+        let gate = state.moves.enter().await;
         let id = id_of(row)?;
         if matches!(row.get(&entry.folder), Some(Value::Bool(true))) {
             self.check_cycle(entry, &id, place).await?;
@@ -433,15 +433,16 @@ impl Request<'_> {
         set.extend(hooked);
         ops.push(DataOp::Update { collection: entry.items.clone(), id, set, version: version_of(row) });
         let (data, also) = (user_data(state, user)?, removal.cloned());
-        let written = blocking(move || {
-            Ok(data.batch_also(ops, move |tx| {
-                if let Some(removal) = &also {
-                    removal.also_in(tx)?;
-                }
-                Ok(Ok::<(), ()>(()))
-            }))
-        })
-        .await?;
+        let written = gate
+            .run(move || {
+                Ok(data.batch_also(ops, move |tx| {
+                    if let Some(removal) = &also {
+                        removal.also_in(tx)?;
+                    }
+                    Ok(Ok::<(), ()>(()))
+                }))
+            })
+            .await?;
         self.after_write(entry, written.map(drop), removal)
     }
 

@@ -81,16 +81,40 @@ fn the_structure_check_refuses_a_bad_text() {
     assert!(refused(&after, &ScanLimits::DEFAULT), "a second root");
 }
 
+/// The context of the codec with `max` as `maxSeriesInstances`, for the row `01ROWID` of the entry `calendar`.
+fn ctx(max: usize) -> CodecCtx {
+    CodecCtx {
+        calendar_tz: None,
+        max_series_instances: max,
+        modified: None,
+        components: vec!["VEVENT".to_string(), "VTODO".to_string()],
+        subject: ("calendar".to_string(), "01ROWID".to_string()),
+    }
+}
+
+/// Ruling 13: a series with UNTIL whose walk is cut gives one `warn` line `dav_series_walk_cut` that names the entry and
+/// the row of the write, and no client text (no UID, no SUMMARY). The twin, the full walk, gives no line.
+#[test]
+fn a_cut_walk_logs_the_entry_and_the_row() {
+    let ics = text("index/i14-cut-until.ics");
+    let (log, checked) = ferrobase_testlog::capture(|| ICalCodec.check(&ics, &ctx(3)));
+    assert!(checked.is_ok(), "{checked:?}");
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("dav_series_walk_cut")).collect();
+    let [line] = &lines[..] else { panic!("one line: {:?}", log.events) };
+    assert_eq!(line.level, tracing::Level::WARN);
+    assert_eq!((line.field("entry"), line.field("row")), (Some("calendar"), Some("01ROWID")));
+    let all = format!("{line:?}");
+    assert!(!all.contains("i14@example.test") && !all.contains("walked with"), "no client text: {all}");
+
+    let (log, checked) = ferrobase_testlog::capture(|| ICalCodec.check(&ics, &ctx(100_000)));
+    assert!(checked.is_ok(), "{checked:?}");
+    assert!(log.events.iter().all(|event| event.field("event") != Some("dav_series_walk_cut")), "{:?}", log.events);
+}
+
 /// The codec gives the index of U1 and its UID.
 #[test]
 fn the_codec_gives_the_index_and_the_uid() {
-    let ctx = CodecCtx {
-        calendar_tz: None,
-        max_series_instances: 100_000,
-        modified: None,
-        components: vec!["VEVENT".to_string(), "VTODO".to_string()],
-        subject: ("calendar".to_string(), "row".to_string()),
-    };
+    let ctx = ctx(100_000);
     let (_, values, uid) = ICalCodec.check(&text("put/u01-new.ics"), &ctx).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(uid, "u1-new@example.test");
     let expected: serde_json::Value = serde_json::from_str(&text("put/u01-new.json")).unwrap_or_else(|e| panic!("{e}"));

@@ -93,6 +93,27 @@ async fn read_limited(body: Body, limit: u64) -> Result<Bytes, DavError> {
     Ok(bytes)
 }
 
+/// The mark of `values` and each mapped index column of `entry` with its value of `values` (spec 16.1 step 8).
+pub(crate) fn index_columns(entry: &ObjectEntry, values: &IndexValues) -> Row {
+    let mut row = Row::from([(entry.map.mark.clone(), Value::Text(mark_of(values, &entry.mapped_keys())))]);
+    for (key, column) in &entry.map.index {
+        row.insert(column.clone(), Value::from_json(values.0.get(key).cloned().unwrap_or(Json::Null)));
+    }
+    row
+}
+
+/// The index values that the mapped columns of `row` hold now.
+pub(crate) fn values_of(entry: &ObjectEntry, row: &Row) -> IndexValues {
+    IndexValues(
+        entry
+            .map
+            .index
+            .iter()
+            .map(|(key, column)| (*key, row.get(column).map_or(Json::Null, |value| serde_json::to_value(value).unwrap_or(Json::Null))))
+            .collect(),
+    )
+}
+
 /// The checked text of a write: the text, its index values, its UID, and the zone of the calendar that the index used.
 #[derive(Debug, Clone)]
 pub(crate) struct Checked {
@@ -272,12 +293,9 @@ impl Store<'_> {
         let mut row = Row::from([
             (map.parent.clone(), Value::Text(place.calendar().parent_id.clone())),
             (map.raw.clone(), Value::Text(checked.text.clone())),
-            (map.mark.clone(), Value::Text(mark_of(&checked.values, &self.entry.mapped_keys()))),
             (map.href.clone(), Value::Text(name.to_string())),
         ]);
-        for (key, column) in &map.index {
-            row.insert(column.clone(), Value::from_json(checked.values.0.get(key).cloned().unwrap_or(Json::Null)));
-        }
+        row.extend(index_columns(self.entry, &checked.values));
         row
     }
 
@@ -361,7 +379,9 @@ impl Store<'_> {
         if let Some(other) = blocking(move || other_of_uid(&data, &entry, &read_parent, &uid, &read_own)).await? {
             return Err(uid_conflict(self.target, self.entry, place, &other));
         }
-        let mut writes = vec![lock::written(&place.path, &place.resource)];
+        let at_target = lock::written(&place.path, &place.resource);
+        let replaced_target = at_target.target.clone();
+        let mut writes = vec![at_target];
         writes.extend(lock::written_parent(&place.path, &place.resource));
         writes.extend(extra);
         let etags: Vec<(String, String)> = lock::etag_pair(&place.path, &place.resource).into_iter().collect();
@@ -398,7 +418,14 @@ impl Store<'_> {
         let etag = etag_of(checked.text.as_bytes());
         match written {
             Ok(Ok(())) if created && existing.is_none() => Ok(Some(PutOutcome::Created { etag })),
-            Ok(Ok(())) => Ok(Some(PutOutcome::Replaced { etag })),
+            Ok(Ok(())) => {
+                // A COPY that replaced a row drops its locks, as a DELETE does. A PUT updates the row in place: its
+                // locks stay (RFC 4918 section 7: a lock is on the resource, which the PUT keeps).
+                if replaced.is_some() {
+                    state.locks.moved(&replaced_target, None);
+                }
+                Ok(Some(PutOutcome::Replaced { etag }))
+            }
             Ok(Err(Refused::Uid(other))) => Err(uid_conflict(self.target, self.entry, place, &other)),
             Err(DataError::Stale) if self.mode == Mode::Put && self.headers.contains_key(header::IF_MATCH) => {
                 Err(DavError::Status { status: 412, precondition: None, code: "precondition_failed" })
@@ -424,8 +451,8 @@ async fn write_checked(
 ) -> Result<Result<Result<(), Refused>, DataError>, DavError> {
     let Target { state, user, .. } = *target;
     let (data, entry, parent, uid) = (user_data(state, user)?, entry.clone(), parent.to_string(), uid.to_string());
-    let _gate = state.objects.lock().await;
-    blocking(move || {
+    let gate = state.objects.enter().await;
+    gate.run(move || {
         if let Some(other) = other_of_uid(&data, &entry, &parent, &uid, &own)? {
             return Ok(Ok(Err(Refused::Uid(Box::new(other)))));
         }

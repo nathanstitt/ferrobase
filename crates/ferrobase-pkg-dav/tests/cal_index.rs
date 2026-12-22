@@ -319,7 +319,7 @@ fn an_rdate_period_end_is_the_recurrence_end() {
 
 /// A series with UNTIL and more starts than `maxSeriesInstances`: `recurrenceEnd` is the bound of UNTIL (in the zone of
 /// DTSTART) plus the instance length, not the end of the last walked instance, and the index says that the walk was cut
-/// (the PUT writes the `warn` line `dav_series_walk_cut` with the entry and the row id, ruling 13: `cal_codec.rs`). The
+/// (the PUT writes the `warn` line `dav_series_walk_cut` with the entry and the row id, ruling 13: `cal_scan.rs`). The
 /// twin: the same text with the full walk gives the same value and no cut.
 #[test]
 fn a_cut_until_series_keeps_an_upper_bound() {

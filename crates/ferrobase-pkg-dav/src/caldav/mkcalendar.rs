@@ -246,11 +246,11 @@ pub async fn make_calendar(target: &Target<'_>, headers: &HeaderMap, set: Vec<(P
     let insert = DataOp::Insert { collection: entry.parent.collection.clone(), row };
     // S20: the gate holds each other MKCALENDAR between the second count and the commit of the insert. The also step of
     // the insert cannot read a collection (the scope of the package), so the count cannot run in its transaction.
-    let _gate = state.new_calendars.lock().await;
+    let gate = state.new_calendars.enter().await;
     over_limit(&data, mapping, &own).await?;
     // S23: the keys of the segment are read again in the transaction of the insert. A key that the read above did not
     // find as stale is a calendar that another request made: the insert rolls back.
-    let written = blocking(move || {
+    let insert_with_keys = move || {
         Ok(data.batch_also(vec![insert], move |tx| {
             let keys = DeadProps::find_segment_in(tx, &own, &entry_name, &segment)?;
             if keys.iter().any(|found| !stale.contains(found)) {
@@ -265,8 +265,8 @@ pub async fn make_calendar(target: &Target<'_>, headers: &HeaderMap, set: Vec<(P
             }
             Ok(Ok(()))
         }))
-    })
-    .await?;
+    };
+    let written = gate.run(insert_with_keys).await?;
     match written {
         Ok(Ok(_)) => {
             let mut response = Response::new(Body::empty());

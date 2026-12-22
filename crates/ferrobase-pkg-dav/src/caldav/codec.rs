@@ -102,7 +102,8 @@ fn preconditions(ical: &ICalendar, ctx: &CodecCtx) -> Result<(), DavError> {
     if uids.len() > 1 {
         return Err(bad_resource());
     }
-    if kind == "VJOURNAL" || !ctx.components.iter().any(|served| served.eq_ignore_ascii_case(kind)) {
+    // The registry shape holds `components` to VEVENT and VTODO, so a VJOURNAL is refused here too.
+    if !ctx.components.iter().any(|served| served.eq_ignore_ascii_case(kind)) {
         return Err(unsupported());
     }
     for item in &items {

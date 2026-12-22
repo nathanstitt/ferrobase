@@ -428,3 +428,155 @@ fn a_soft_deleted_href_can_be_used_again() {
         Some(json!("u1-new@example.test"))
     );
 }
+
+/// A `method` (COPY or MOVE) of `from` to `to` by `client` with the more headers `headers`.
+fn send_to(client: &DavClient, method: &str, from: &str, to: &str, headers: &[(&str, &str)]) -> DavAnswer {
+    let mut all = vec![("Destination", to)];
+    all.extend_from_slice(headers);
+    client.send(method, from, &all, b"")
+}
+
+/// The events of `user` whose UID is `uid`.
+fn events_of_uid(dav: &DavApp, user: &str, uid: &str) -> Vec<Value> {
+    events(dav, user).into_iter().filter(|row| row["ical_uid"] == uid).collect()
+}
+
+/// U9 (S4; fix round 1): the refusals of a MOVE and a COPY of an object. `Overwrite: F` onto an object is 412 and
+/// changes nothing; the twin `Overwrite: T` is 204 and the replaced row is soft-deleted with no name. A MOVE into a
+/// calendar that holds the UID is 409 `no-uid-conflict` with the href of that row; the twin into a calendar with no such
+/// UID is 201. A target of another user is 403 `dav_bad_destination`, the source itself 403 `dav_same_target`, a missing
+/// calendar 409 `dav_parent_missing`, and a calendar of another entry 502 `dav_cross_entry`.
+#[test]
+fn move_and_copy_refusals() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let (work_new, home_other) = (object(ann, &seeded.work, "new.ics"), object(ann, &seeded.home, "other.ics"));
+    assert_eq!(put(&client, &work_new, &fixture("u01-new.ics"), &[]).status, 201);
+    assert_eq!(put(&client, &home_other, &fixture("u07-other.ics"), &[]).status, 201);
+
+    let answer = send_to(&client, "MOVE", &work_new, &home_other, &[("Overwrite", "F")]);
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    let at_other = event_named(&dav, ann, &seeded.home, "other.ics").map(|row| row["ical_uid"].clone());
+    assert_eq!(at_other, Some(json!("u7-other@example.test")));
+    assert!(event_named(&dav, ann, &seeded.work, "new.ics").is_some());
+    let answer = send_to(&client, "MOVE", &work_new, &home_other, &[("Overwrite", "T")]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let at_other = event_named(&dav, ann, &seeded.home, "other.ics").map(|row| row["ical_uid"].clone());
+    assert_eq!(at_other, Some(json!("u1-new@example.test")));
+    let replaced = events_of_uid(&dav, ann, "u7-other@example.test");
+    let [replaced] = &replaced[..] else { panic!("one replaced row: {replaced:?}") };
+    assert!(replaced["deleted_at"].is_i64() && replaced["dav_name"].is_null(), "{replaced}");
+
+    assert_eq!(put(&client, &work_new, &fixture("u01-new.ics"), &[]).status, 201);
+    let answer = send_to(&client, "MOVE", &home_other, &object(ann, &seeded.work, "c.ics"), &[]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    let xml = answer.xml();
+    assert!(xml.contains(":no-uid-conflict>") && xml.contains(&format!("<D:href>{work_new}</D:href>")), "{xml}");
+    assert!(event_named(&dav, ann, &seeded.work, "c.ics").is_none());
+    let answer = send_to(&client, "MOVE", &home_other, &object(ann, &seeded.bob_cal, "c.ics"), &[]);
+    assert_eq!(answer.status, 201, "the twin, a calendar with no such UID: {}", shown(&answer));
+
+    let cases = [
+        ("MOVE", object(&seeded.bob, &seeded.bob_cal, "x.ics"), 403, "dav_bad_destination"),
+        ("COPY", object(&seeded.bob, &seeded.bob_cal, "x.ics"), 403, "dav_bad_destination"),
+        ("MOVE", work_new.clone(), 403, "dav_same_target"),
+        ("MOVE", object(ann, "no-such-calendar", "x.ics"), 409, "dav_parent_missing"),
+        ("COPY", object(ann, "no-such-calendar", "x.ics"), 409, "dav_parent_missing"),
+        ("MOVE", format!("/dav/cal/{ann}/other/segment/x.ics"), 502, "dav_cross_entry"),
+        ("COPY", format!("/dav/cal/{ann}/other/segment/x.ics"), 502, "dav_cross_entry"),
+    ];
+    let mut wrong = Vec::new();
+    for (method, to, status, code) in &cases {
+        let answer = send_to(&client, method, &work_new, to, &[]);
+        if answer.status != *status || !answer.xml().contains(code) {
+            wrong.push(format!("{method} {to}: {}", shown(&answer)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(event_named(&dav, ann, &seeded.work, "new.ics").is_some(), "the source stays");
+}
+
+/// The `dav.hooks` entry of the copy of U10: it refuses each `beforeDelete`, and a `beforeWrite` to the name
+/// `refused.ics`.
+const MOVE_HOOK: &str = "\nregistries.provide('dav.hooks', async (input) => {\n\
+    if (input.event === 'beforeDelete') return { refuse: { status: 409, reason: 'kept' } }\n\
+    if (input.event === 'beforeWrite' && input.set?.dav_name === 'refused.ics') return { refuse: { status: 409, reason: 'no' } }\n\
+    return { ok: true }\n\
+})\n";
+
+/// U10 (S4; spec 9.5; fix round 1): a MOVE runs `beforeWrite` for its target, and a MOVE or a COPY with `Overwrite: T`
+/// runs `beforeDelete` for the replaced row. A refusal of either is 409 `dav_hook_refused` and changes nothing. The twin,
+/// a MOVE that both hooks let pass, is 201.
+#[test]
+fn move_runs_the_hooks_of_the_target_and_the_replaced_row() {
+    let dav = DavApp::start_edited(|app| append_to(app, "packages/calendar/server/index.ts", MOVE_HOOK), &[]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let todo = object(ann, &seeded.work, "work-todo.ics");
+    let answer = send_to(&client, "MOVE", &todo, &object(ann, &seeded.home, "refused.ics"), &[]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_hook_refused"), "{}", shown(&answer));
+    let answer = send_to(&client, "MOVE", &todo, &object(ann, &seeded.work, "work-allday.ics"), &[("Overwrite", "T")]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_hook_refused"), "{}", shown(&answer));
+    let to_dst = object(ann, &seeded.home, "home-dst-series.ics");
+    let answer = send_to(&client, "COPY", &object(ann, &seeded.work, "work-series.ics"), &to_dst, &[("Overwrite", "T")]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_hook_refused"), "{}", shown(&answer));
+    let kept = |id: &str| event(&dav, ann, id).map(|row| (row["calendar"].clone(), row["dav_name"].clone(), row["deleted_at"].clone()));
+    assert_eq!(kept(&seeded.todo), Some((json!(seeded.work), json!("work-todo.ics"), Value::Null)));
+    assert_eq!(kept(&seeded.allday), Some((json!(seeded.work), json!("work-allday.ics"), Value::Null)));
+    assert_eq!(kept(&seeded.dst_series), Some((json!(seeded.home), json!("home-dst-series.ics"), Value::Null)));
+
+    let answer = send_to(&client, "MOVE", &todo, &object(ann, &seeded.home, "fine.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    assert_eq!(kept(&seeded.todo), Some((json!(seeded.home), json!("fine.ics"), Value::Null)));
+}
+
+/// U11 (spec 14.5; fix round 1): a floating time is in the zone of its calendar. A MOVE from Work (Europe/Berlin) to Home
+/// (America/New_York) gives the index of the text in the zone of Home, with its mark. The twin: an event in UTC keeps its
+/// start.
+#[test]
+fn a_move_reindexes_a_floating_time() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let hour = 3_600_000_i64;
+    let floating = object(ann, &seeded.work, "floating.ics");
+    assert_eq!(put(&client, &floating, &fixture("u07-floating.ics"), &[]).status, 201);
+    let row = event_named(&dav, ann, &seeded.work, "floating.ics").unwrap_or_else(|| panic!("no row"));
+    assert_eq!((&row["start"], &row["ends"]), (&json!(1_773_129_600_000_i64), &json!(1_773_129_600_000_i64 + hour)));
+    let answer = send_to(&client, "MOVE", &floating, &object(ann, &seeded.home, "floating.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let row = event_named(&dav, ann, &seeded.home, "floating.ics").unwrap_or_else(|| panic!("no row"));
+    assert_eq!((&row["start"], &row["ends"]), (&json!(1_773_147_600_000_i64), &json!(1_773_147_600_000_i64 + hour)));
+    let values: BTreeMap<&'static str, Value> = COLUMNS.iter().map(|(key, column)| (*key, row[*column].clone())).collect();
+    let keys: Vec<&'static str> = COLUMNS.iter().map(|(key, _)| *key).collect();
+    assert_eq!(row["ics_mark"], json!(mark_of(&IndexValues(values), &keys)), "the mark of the new index");
+
+    let utc = object(ann, &seeded.work, "utc.ics");
+    assert_eq!(put(&client, &utc, &fixture("u07-other.ics"), &[]).status, 201);
+    let before = event_named(&dav, ann, &seeded.work, "utc.ics").map(|row| row["start"].clone());
+    assert_eq!(send_to(&client, "MOVE", &utc, &object(ann, &seeded.home, "utc.ics"), &[]).status, 201);
+    assert_eq!(event_named(&dav, ann, &seeded.home, "utc.ics").map(|row| row["start"].clone()), before);
+}
+
+/// U12 (spec 14.4; fix round 1): with an entry that serves only VEVENT, a VTODO is 403 `supported-calendar-component`
+/// (`dav_unsupported_component`) and makes no row. The twin, a VEVENT, is 201.
+#[test]
+fn a_component_the_entry_does_not_serve_is_refused() {
+    let dav = DavApp::start_edited(
+        |app| replace_in(app, "packages/calendar/server/index.ts", "components: ['VEVENT', 'VTODO'],", "components: ['VEVENT'],"),
+        &[],
+    );
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let answer = put(&client, &object(ann, &seeded.work, "todo.ics"), &fixture("u02-todo.ics"), &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    let xml = answer.xml();
+    assert!(xml.contains(":supported-calendar-component") && xml.contains("dav_unsupported_component"), "{xml}");
+    assert!(event_named(&dav, ann, &seeded.work, "todo.ics").is_none());
+    let answer = put(&client, &object(ann, &seeded.work, "event.ics"), &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+}

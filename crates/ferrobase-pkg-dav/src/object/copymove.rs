@@ -24,8 +24,9 @@ use ferrobase_packages::package_data::{DataError, DataOp};
 use serde_json::{Map, Value as Json, json};
 
 use super::delete::{ObjectRemoval, removal};
-use super::put::{Mode, Place, Store, check_text, other_of_uid, uid_conflict};
-use super::{ObjectEntry, PutOutcome, deleted_holders};
+use super::mark::{mark_is_current, mark_of};
+use super::put::{Mode, Place, Store, check_text, index_columns, other_of_uid, uid_conflict, values_of};
+use super::{IndexValues, ObjectEntry, PutOutcome, deleted_holders};
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
@@ -183,7 +184,9 @@ impl Mover<'_> {
         // The lock check (spec 13.4): the source and its calendar (an unbind), the target and its calendar (a bind).
         let mut writes = vec![lock::written(self.target.path, &source.resource)];
         writes.extend(lock::written_parent(self.target.path, &source.resource));
-        writes.push(lock::written(&place.path, &place.resource));
+        let at_target = lock::written(&place.path, &place.resource);
+        let replaced_target = at_target.target.clone();
+        writes.push(at_target);
         writes.extend(lock::written_parent(&place.path, &place.resource));
         let mut etags: Vec<(String, String)> = lock::etag_pair(self.target.path, &source.resource).into_iter().collect();
         etags.extend(lock::etag_pair(&place.path, &place.resource));
@@ -192,19 +195,17 @@ impl Mover<'_> {
         let (name, _) = place.name_and_segment();
         let mut set =
             Row::from([(entry.map.parent.clone(), Value::Text(parent.clone())), (entry.map.href.clone(), Value::Text(name.to_string()))]);
+        let values = self.index_in(source, place, row, &id).await?;
+        if let Some(values) = &values {
+            set.extend(index_columns(entry, values));
+        }
         self.check_rule(&id, row, &set).await?;
         let replaced: Option<ObjectRemoval> = match existing {
             Some(existing) => Some(removal(self.target, entry, existing).await?),
             None => None,
         };
-        let index: Map<String, Json> = entry
-            .map
-            .index
-            .iter()
-            .map(|(key, column)| {
-                ((*key).to_string(), row.get(column).map_or(Json::Null, |value| serde_json::to_value(value).unwrap_or(Json::Null)))
-            })
-            .collect();
+        let values = values.unwrap_or_else(|| values_of(entry, row));
+        let index: Map<String, Json> = values.0.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect();
         let shown: Map<String, Json> =
             set.iter().map(|(column, value)| (column.clone(), serde_json::to_value(value).unwrap_or(Json::Null))).collect();
         let input = json!({
@@ -238,8 +239,8 @@ impl Mover<'_> {
         ops.push(DataOp::Update { collection: entry.map.collection.clone(), id: id.clone(), set, version: version_of(row) });
         let key = replaced.as_ref().map(|replaced| replaced.key.clone());
         let (data, write_entry) = (user_data(state, user)?, entry.clone());
-        let gate = state.objects.lock().await;
-        let written = blocking(move || {
+        let gate = state.objects.enter().await;
+        let write = move || {
             if !uid.is_empty()
                 && let Some(other) = other_of_uid(&data, &write_entry, &parent, &uid, &own)?
             {
@@ -251,12 +252,15 @@ impl Mover<'_> {
                 }
                 Ok(Ok::<(), ()>(()))
             })))
-        })
-        .await?;
-        drop(gate);
+        };
+        let written = gate.run(write).await?;
         match written {
             Err(other) => Err(uid_conflict(self.target, entry, place, &other)),
             Ok(Ok(_)) => {
+                // A replaced row loses its locks, as a DELETE drops them; then the source loses its own (RFC 4918 9.9).
+                if replaced.is_some() {
+                    state.locks.moved(&replaced_target, None);
+                }
                 let to = LockTarget::at(&lock_path(&place.path)).with_row(&entry.props_key(&id));
                 state.locks.moved(&removed, Some(&to));
                 Ok(Some(match replaced {
@@ -267,6 +271,23 @@ impl Mover<'_> {
             Ok(Err(DataError::Stale)) => Ok(None),
             Ok(Err(error)) => Err(write_refusal(&error)),
         }
+    }
+
+    /// The index of the stored text of `row` (`id`) in the zone of the target calendar of `place`, when that zone is not
+    /// the zone of the calendar of `source` (spec 14.5: a floating time is in the zone of its calendar). `None` when the
+    /// zones are equal, the row has no stored text, or its mark is not current (the web app changed a value that the
+    /// text does not hold yet: the index columns stay, and the merge of Task 6 brings them to the text).
+    async fn index_in(&self, source: &Place, place: &Place, row: &Row, id: &str) -> Result<Option<IndexValues>, DavError> {
+        let entry = self.entry;
+        let raw = entry.raw_of(row);
+        if place.calendar().zone() == source.calendar().zone() || raw.is_empty() {
+            return Ok(None);
+        }
+        let current = mark_of(&values_of(entry, row), &entry.mapped_keys());
+        if !mark_is_current(text_of(row, &entry.map.mark).unwrap_or_default(), &current) {
+            return Ok(None);
+        }
+        Ok(Some(check_text(self.target, entry, place.calendar(), raw.to_string(), id).await?.values))
     }
 
     /// 403 `need-privileges` unless the user may update the row `row` (`id`) with `set` and may create it in the target
