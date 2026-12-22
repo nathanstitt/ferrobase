@@ -2860,7 +2860,7 @@ pub(crate) fn finish_batch(
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
     // Before the stamp, so that each audit row gets the `_seq` of this commit and goes out with it.
-    crate::audit::write_rows(&tx, feed, audit, seq, at)?;
+    crate::audit::write_rows(&tx, feed, audit, at)?;
     let Stamped { stamped, tombstones, departures } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;

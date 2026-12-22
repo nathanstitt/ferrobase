@@ -506,30 +506,44 @@ pub(crate) fn record_changes(feed: &Feed<'_>, schema: &Schema, collection: &Coll
 /// no change. Reads the capture only: no statement runs.
 ///
 /// A row with a value that its field cannot hold, or with no text id, comes only from outside server code (see
-/// [`record_changes`]); its change is left out, and `to_row` logs it. The commit stands: the audit log must not stop the
-/// write that repairs such a row.
-pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &CollectionName) -> Vec<RecordChange> {
-    let (Some(spec), Some(names)) = (schema.collections.get(collection), feed.columns.get(collection)) else { return Vec::new() };
+/// [`record_changes`]). The audit log fails closed: such a change fails the commit, so no change of a registered
+/// collection commits with no audit row. The cost: a raw statement that repairs such a row is refused too.
+///
+/// # Errors
+///
+/// `storage` (`audit_unrecordable` in its message and in the log, with the collection and the record) for a changed row
+/// that cannot be read.
+pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &CollectionName) -> Result<Vec<RecordChange>, WriteError> {
+    let (Some(spec), Some(names)) = (schema.collections.get(collection), feed.columns.get(collection)) else { return Ok(Vec::new()) };
+    let unrecordable = |record: Option<&str>| {
+        tracing::error!(
+            code = "audit_unrecordable",
+            collection = %collection,
+            record = record.unwrap_or_default(),
+            "a changed row of a registered collection cannot be read for the audit log; the commit is refused"
+        );
+        WriteError::Storage(format!(
+            "audit_unrecordable: a changed row of the collection \"{collection}\" cannot be read for the audit log"
+        ))
+    };
     let mut changes = Vec::new();
     for merged in merge(feed.capture.changes_of(&collection.table()), feed.tables, feed.columns) {
-        let row = |values: Option<Vec<Stored>>| values.map(|values| to_row(values, names, collection, spec));
-        let (old, record) = match (row(merged.old), row(merged.new)) {
-            (Some(None), _) | (_, Some(None)) => continue,
-            (old, record) => (old.flatten(), record.flatten()),
+        let id = merged.id.as_deref();
+        let row = |values: Option<Vec<Stored>>| match values {
+            None => Ok(None),
+            Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(|| unrecordable(id)),
         };
+        let (old, record) = (row(merged.old)?, row(merged.new)?);
         let operation = match (&old, &record) {
             (None, None) => continue,
             (None, Some(_)) => Operation::Create,
             (Some(_), Some(_)) => Operation::Update,
             (Some(_), None) => Operation::Delete,
         };
-        let Some(id) = merged.id else {
-            tracing::error!(collection = %collection, "a changed row has no text id; the audit log does not record it");
-            continue;
-        };
-        changes.push(RecordChange { operation, id: RowId::from(id.as_str()), record, old });
+        let id = id.ok_or_else(|| unrecordable(None))?;
+        changes.push(RecordChange { operation, id: RowId::from(id), record, old });
     }
-    changes
+    Ok(changes)
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ mod two_valued;
 
 mod aggregate;
 mod aggregate_differential;
+mod audit;
 mod auth_scope;
 mod authority;
 mod before_commit;
