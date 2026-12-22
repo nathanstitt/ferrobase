@@ -557,3 +557,61 @@ async fn ru1_shards_starts_a_shard_with_the_slot_uid() {
     }
     child.kill().await.unwrap();
 }
+
+/// The count of gives of RU4 while the child swaps a directory for a link.
+const RU4_GIVES: usize = 300;
+
+/// RU4 (checklist 9; the twins: B6 and H6): a `Give` of a real helper as root while a child of the slot's uid swaps a
+/// directory of the org for a link to another org: the walk never follows the link, so no file outside the tree
+/// changes owner. An entry whose owner is neither the router's uid nor of the range stops the walk (B6 needs root
+/// for it); the twin, the same entry of the router's uid, passes.
+#[tokio::test]
+#[ignore = "needs root: see the header of tests/root_uid.rs"]
+async fn ru4_a_give_during_a_swap_changes_no_file_outside_the_tree() {
+    let mut world = RootHelper::start().await;
+    let org = world.router_dir("orgs/a");
+    let other = world.router_dir("orgs/b");
+    std::fs::create_dir_all(org.join("data/d")).unwrap();
+    std::fs::write(org.join("data/d/x"), "x").unwrap();
+    std::fs::create_dir_all(other.join("data")).unwrap();
+    std::fs::write(other.join("data/y"), "y").unwrap();
+    for dir in [&org, &other] {
+        for (path, _, _) in owners(dir) {
+            chown(&path, ROUTER_UID, ROUTER_GID);
+        }
+    }
+    let before = owners(&other);
+    let (mut control, _) = world.session().await;
+    let given = control.ask(json!({"op": "give", "target": GiveTarget::Org("a".into()), "to": Owner::Slot(0)})).await;
+    assert_eq!(given["answer"], "given", "{given}");
+
+    // The child of slot 0 swaps `data/d` for a link to `orgs/b/data` and back, again and again.
+    let script = format!(
+        "cd {} || exit 1; while :; do mv d d.real; ln -s {} d; rm d; mv d.real d; done",
+        org.join("data").display(),
+        other.join("data").display()
+    );
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", &script]).uid(RANGE_UID).gid(RANGE_UID).stdin(std::process::Stdio::null());
+    let mut swapper = tokio::process::Command::from(command).kill_on_drop(true).spawn().unwrap();
+    let mut answers = BTreeMap::<String, usize>::new();
+    for _ in 0..RU4_GIVES {
+        let answer = control.ask(json!({"op": "give", "target": GiveTarget::Org("a".into()), "to": Owner::Slot(0)})).await;
+        let kind = if answer["answer"] == "given" { "given".to_string() } else { code(&answer).to_string() };
+        *answers.entry(kind).or_default() += 1;
+    }
+    swapper.kill().await.unwrap();
+    assert_eq!(owners(&other), before, "no file of orgs/b changed owner: {answers:?}");
+    assert!(answers.keys().all(|kind| kind == "given" || kind == "bad_path"), "{answers:?}");
+
+    // An owner outside the router's uid and the range stops the walk; nothing changes. The twin passes.
+    let outside = world.router_dir("orgs/c");
+    std::fs::write(outside.join("f"), "f").unwrap();
+    chown(&outside.join("f"), 3_999_500, 3_999_500);
+    let refused = control.ask(json!({"op": "give", "target": GiveTarget::Org("c".into()), "to": Owner::Slot(1)})).await;
+    assert_eq!(code(&refused), "bad_path");
+    assert_eq!(std::fs::metadata(&outside).unwrap().uid(), ROUTER_UID, "a refused walk changes nothing");
+    chown(&outside.join("f"), ROUTER_UID, ROUTER_GID);
+    let given = control.ask(json!({"op": "give", "target": GiveTarget::Org("c".into()), "to": Owner::Slot(1)})).await;
+    assert_eq!(given["answer"], "given", "{given}");
+}

@@ -1248,9 +1248,12 @@ async fn h12_seal() {
     std::fs::write(tmp.join("client/app.js"), "x").unwrap();
     let sealed = control.ask(json!({"op": "sealBuild", "n": 1})).await;
     assert_eq!(sealed["answer"], "sealed", "{sealed}");
-    let key = BuildKey::of(BUILD_ID, &inputs).unwrap();
-    assert_eq!(sealed["key"], key.as_str(), "the key of the router's own computation");
-    assert_eq!(sealed["buildId"], BUILD_ID);
+    // The key is the hash of the sealed tree and the hash of the inputs: the claimed build id is not trusted (B9).
+    let key = BuildKey::parse(sealed["key"].as_str().unwrap()).unwrap();
+    let claimed = BuildKey::of(BUILD_ID, &inputs).unwrap();
+    assert_ne!(key, claimed, "the key does not take the build id of build.json");
+    assert_eq!(key.as_str().get(65..), claimed.as_str().get(65..), "the key keeps the hash of the inputs");
+    assert_eq!(sealed["buildId"], BUILD_ID, "the answer gives the claimed build id as information");
     assert_eq!(canonical_json(&json!({"b": 1, "a": [2, {"d": 1, "c": 2}]})), r#"{"a":[2,{"c":2,"d":1}],"b":1}"#);
     let done = builds.join(key.as_str());
     assert!(!tmp.exists());
@@ -1261,9 +1264,11 @@ async fn h12_seal() {
     let listed = control.ask(json!({"op": "listBuilds"})).await;
     assert_eq!(listed["names"], json!([key.as_str()]));
 
-    // A second seal of the same build drops the new one.
+    // A second seal of the same build (an equal tree) drops the new one.
     control.ask(json!({"op": "makeBuildDir", "n": 2, "slot": 0})).await;
     write_build_json(&builds.join("tmp-2"), &inputs);
+    std::fs::create_dir(builds.join("tmp-2/client")).unwrap();
+    std::fs::write(builds.join("tmp-2/client/app.js"), "x").unwrap();
     assert_eq!(control.ask(json!({"op": "sealBuild", "n": 2})).await["key"], key.as_str());
     assert!(!builds.join("tmp-2").exists());
 

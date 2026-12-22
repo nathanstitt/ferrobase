@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod build_key;
+pub mod builds;
 pub mod cgroup;
 pub mod child;
 mod engine;
@@ -16,6 +17,7 @@ pub mod helper;
 pub mod keys;
 pub mod lines;
 pub mod lock;
+pub mod org_files;
 pub mod private_temp;
 pub mod privileged;
 mod reap;

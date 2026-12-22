@@ -2,9 +2,11 @@
 //! `cargo test -p ferrobase-router --test integration <file>::`.
 
 mod admin;
+mod builds;
 // The helpers that the test files share.
 mod common;
 mod helper;
+mod org_files;
 mod outside_core;
 mod root_harness;
 mod root_uid;

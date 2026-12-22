@@ -524,6 +524,49 @@ impl Shards {
             notified.await;
         }
     }
+
+    /// Takes a free uid slot for a build or a package job (ruling 26: the jobs and the shards share the one range):
+    /// `Ok(None)` in `Direct` mode, where each child runs with the router's uid.
+    ///
+    /// # Errors
+    ///
+    /// [`SuperviseError::NoSlot`] when each slot is taken or rests.
+    pub fn take_job_slot(&self) -> Result<Option<Slot>, SuperviseError> {
+        let now = self.inner.timer.now_ms();
+        match lock(&self.inner.state).slots.as_mut() {
+            Some(slots) => slots.take(now).map(Some).ok_or(SuperviseError::NoSlot),
+            None => Ok(None),
+        }
+    }
+
+    /// Records that a directory goes to the job slot `slot` ([`Slots::lend`]): call it before the give.
+    pub fn lend_job_slot(&self, slot: Slot) {
+        if let Some(slots) = lock(&self.inner.state).slots.as_mut() {
+            slots.lend(slot);
+        }
+    }
+
+    /// Records that the directory of the job slot `slot` came back to the router's uid ([`Slots::returned`]).
+    pub fn job_slot_returned(&self, slot: Slot) {
+        if let Some(slots) = lock(&self.inner.state).slots.as_mut() {
+            slots.returned(slot);
+        }
+    }
+
+    /// Records that the job of the slot `slot` ended or never started ([`Slots::ended`]).
+    pub fn job_slot_ended(&self, slot: Slot) {
+        if let Some(slots) = lock(&self.inner.state).slots.as_mut() {
+            slots.ended(slot);
+        }
+    }
+
+    /// The root helper called the job slot `slot` busy: it rests for [`BUSY_REST`] ([`Slots::rest`]).
+    pub fn rest_job_slot(&self, slot: Slot) {
+        let until = self.inner.timer.now_ms().saturating_add(i64::try_from(BUSY_REST.as_millis()).unwrap_or(i64::MAX));
+        if let Some(slots) = lock(&self.inner.state).slots.as_mut() {
+            slots.rest(slot, until);
+        }
+    }
 }
 
 /// The three socket paths of a generation directory.

@@ -1,8 +1,10 @@
-//! The name of a sealed build (plan 9-2, rulings 10, 28 and 48): `<buildId>-<16 lower hex>`, with one parser.
+//! The name of a sealed build (plan 9-2, rulings 10, 28 and 48): `<id>-<16 lower hex>`, with one parser.
 //!
-//! `buildId` is the form of `ferrobase-build` (`crates/ferrobase-build/src/output.rs`, `build_id`): the lower hex text
-//! of a SHA-256, 64 characters. The 16 lower hex characters are the first 8 bytes of the SHA-256 of the canonical JSON
-//! of the `inputs` of `build.json` ([`canonical_json`]): the build id hashes the files of the build, not its inputs.
+//! The id has the form of the `buildId` of `ferrobase-build` (`crates/ferrobase-build/src/output.rs`, `build_id`): the
+//! lower hex text of a SHA-256, 64 characters. The seal does not take the `buildId` that the job wrote into
+//! `build.json`: it puts the hash of the sealed tree there (the Task 5 ruling on the carried finding of the Task 3b
+//! review), so that a job cannot claim the name of another build. The 16 lower hex characters are the first 8 bytes of
+//! the SHA-256 of the canonical JSON of the `inputs` of `build.json` ([`canonical_json`]).
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,10 @@ pub const INPUTS_HASH_LEN: usize = 16;
 
 /// The prefix of the name of a build directory that is not sealed: `tmp-<n>`.
 pub const TMP_PREFIX: &str = "tmp-";
+
+/// The first number of `tmp-<n>` that the delete of a sealed build takes for its rename out of the store; the router's
+/// own build numbers stay below it.
+pub const FIRST_DELETE_NUMBER: u32 = 1 << 31;
 
 /// True when `text` has `len` characters of lower hex.
 fn is_lower_hex(text: &str, len: usize) -> bool {
@@ -84,8 +90,8 @@ impl BuildKey {
         (is_build_id(id) && is_lower_hex(hash, INPUTS_HASH_LEN)).then(|| BuildKey(text.to_string()))
     }
 
-    /// The key of a build with the build id `build_id` and the inputs `inputs`, or `None` when `build_id` does not have
-    /// the form of a build id. The router and the helper both compute a key with this function.
+    /// The key of a build with the id `build_id` (the seal gives the hash of the sealed tree) and the inputs `inputs`, or
+    /// `None` when `build_id` does not have the form of a build id.
     #[must_use]
     pub fn of(build_id: &str, inputs: &Value) -> Option<BuildKey> {
         if !is_build_id(build_id) {
@@ -102,7 +108,7 @@ impl BuildKey {
         &self.0
     }
 
-    /// The build id part of the key.
+    /// The id part of the key: the hash of the sealed tree.
     #[must_use]
     pub fn build_id(&self) -> &str {
         self.0.get(..BUILD_ID_LEN).unwrap_or_default()
@@ -184,7 +190,7 @@ impl From<BuildName> for String {
 pub struct SealedBuild {
     /// The key: the name of the directory in `builds/`.
     pub key: BuildKey,
-    /// The `buildId` of `build.json`.
+    /// The `buildId` that the job wrote into `build.json`: information only, the key does not take it.
     pub build_id: String,
     /// The `inputs` of `build.json` (`null` when absent).
     pub inputs: Value,

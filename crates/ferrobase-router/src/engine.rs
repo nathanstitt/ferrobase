@@ -13,10 +13,11 @@ use std::{
 
 use ferrobase_sync::time::Timer;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
-    build_key::{BuildKey, BuildName, SealedBuild},
+    build_key::{BuildKey, BuildName, FIRST_DELETE_NUMBER, SealedBuild, is_build_id},
     cgroup::CgroupRoot,
     child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
     forms::{Layout, SpawnForm, child_spec},
@@ -304,9 +305,10 @@ impl Engine {
     }
 
     /// Seals `builds/tmp-<n>/` (rulings 10 and 28): makes the tree read-only of root, each directory before its entries
-    /// are listed, and refuses a tree with a link, a hard-linked file or a special file; reads `buildId` and `inputs`
-    /// of `build.json` (at most 1 MiB); renames it to
-    /// `builds/<key>/`, or removes it when that name exists. While a child of the slot of `MakeBuildDir { n, slot }`
+    /// are listed, and refuses a tree with a link, a hard-linked file or a special file; hashes each entry of the locked
+    /// tree; reads `buildId` and `inputs` of `build.json` (at most 1 MiB); renames the tree to `builds/<key>/`, with the
+    /// hash of the tree (not the `buildId` that the job wrote) and the hash of the inputs as the key, or removes it when
+    /// that name exists (an equal tree). While a child of the slot of `MakeBuildDir { n, slot }`
     /// lives, the seal is `busy` (security review, fix 4): no process of the job may still write in the tree.
     pub async fn seal_build(&self, n: u32) -> Result<SealedBuild, PrivError> {
         // The slot of the build is busy for the whole seal: no job starts on it and opens a file of a part that is not
@@ -344,7 +346,13 @@ impl Engine {
         joined(
             ferrobase_spawn::spawn_blocking(move || {
                 let builds = builds_dir(&root, &ids)?;
-                fsat::remove_tree(&builds, OsStr::new(&name.dir_name())).map_err(|error| io_code("deleteBuild", &error))
+                let gone = match &name {
+                    BuildName::Tmp(_) => name.dir_name(),
+                    // A sealed build leaves the store by a rename before the delete makes it writable (checklist 5):
+                    // a reader of `builds/<key>/` never sees a part that is writable or half removed.
+                    BuildName::Key(key) => moved_out(&builds, key)?,
+                };
+                fsat::remove_tree(&builds, OsStr::new(&gone)).map_err(|error| io_code("deleteBuild", &error))
             })
             .await,
         )
@@ -373,6 +381,24 @@ fn io_code(op: &'static str, error: &io::Error) -> PrivError {
     PrivError::Code(Code::Io)
 }
 
+/// The most names that [`moved_out`] tries.
+const MOVE_TRIES: u32 = 1000;
+
+/// Renames `builds/<key>/` to the first absent `tmp-<m>` with `m` from [`FIRST_DELETE_NUMBER`] (the router's own build
+/// numbers stay below it), and gives that name.
+fn moved_out(builds: &OwnedFd, key: &BuildKey) -> Result<String, PrivError> {
+    for m in (FIRST_DELETE_NUMBER..).take(usize::try_from(MOVE_TRIES).unwrap_or(usize::MAX)) {
+        let name = BuildName::Tmp(m).dir_name();
+        if fsat::facts_at(builds, OsStr::new(&name)).map_err(|error| io_code("deleteBuild", &error))?.is_some() {
+            continue;
+        }
+        nix::fcntl::renameat(builds, key.as_str(), builds, name.as_str())
+            .map_err(|errno| io_code("deleteBuild", &fsat::io_error(errno)))?;
+        return Ok(name);
+    }
+    Err(PrivError::Code(Code::Busy))
+}
+
 /// The descriptor of `builds/`: a directory of `root_uid` (root in the helper), reached with no follow of a link.
 fn builds_dir(root: &OwnedFd, ids: &UidMap) -> Result<OwnedFd, PrivError> {
     uids::reach(root, &[("builds".to_string(), Holder::Root)], ids)
@@ -389,7 +415,8 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32) -> Result<Seale
     }
     // Each directory is locked (of root, 0555) before its entries are listed: a process of the job can then add no
     // entry to a part that is sealed (security review, fix 4). A refused tree stays locked; `DeleteBuild` removes it.
-    seal_tree(&dir, owner, 0)?;
+    let mut entries = Vec::new();
+    seal_tree(&dir, owner, 0, b"", &mut entries)?;
     let bytes = match fsat::read_at(&dir, OsStr::new(BUILD_JSON), MAX_BUILD_JSON) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(PrivError::Code(Code::BadName)),
@@ -397,8 +424,13 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32) -> Result<Seale
     };
     let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| PrivError::Code(Code::BadName))?;
     let build_id = manifest.get("buildId").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !is_build_id(&build_id) {
+        return Err(PrivError::Code(Code::BadName));
+    }
     let inputs = manifest.get("inputs").cloned().unwrap_or(Value::Null);
-    let key = BuildKey::of(&build_id, &inputs).ok_or(PrivError::Code(Code::BadName))?;
+    // The job wrote `build.json`, so its `buildId` is a claim only: the key names the sealed bytes (the carried finding
+    // of the Task 3b review). An equal key is then an equal tree, and the drop of the new copy below loses nothing.
+    let key = BuildKey::of(&tree_id(&mut entries), &inputs).ok_or(PrivError::Code(Code::BadName))?;
     drop(dir);
     let exists = fsat::facts_at(&builds, OsStr::new(key.as_str())).map_err(|error| io_code("sealBuild", &error))?.is_some();
     if exists {
@@ -420,10 +452,67 @@ fn opened_dir(dir: &OwnedFd, name: &OsStr, found: &Facts) -> Result<OwnedFd, Pri
     Ok(child)
 }
 
+/// One entry of a sealed tree: its path below the tree, with `/`, and for a file its size and the SHA-256 of its bytes.
+struct TreeEntry {
+    path: Vec<u8>,
+    file: Option<(u64, [u8; 32])>,
+}
+
+/// The first bytes of the hash of a tree: a change of the form of the hash gives other ids.
+const TREE_ID_TAG: &[u8] = b"ferrobase-router sealed tree 1\0";
+
+/// The id of a sealed tree: the lower hex SHA-256 of each entry in the order of its path, each as a kind byte (`d` or
+/// `f`), the length and the bytes of its path, and for a file its size and its SHA-256. `build.json` is an entry too.
+fn tree_id(entries: &mut [TreeEntry]) -> String {
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut hasher = Sha256::new();
+    hasher.update(TREE_ID_TAG);
+    for entry in entries.iter() {
+        hasher.update(if entry.file.is_some() { b"f" } else { b"d" });
+        hasher.update(u64::try_from(entry.path.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(&entry.path);
+        if let Some((size, digest)) = &entry.file {
+            hasher.update(size.to_be_bytes());
+            hasher.update(digest);
+        }
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The size and the SHA-256 of the bytes of the open file `fd`, read from its start.
+fn file_digest(fd: OwnedFd) -> Result<(u64, [u8; 32]), PrivError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::from(fd);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| io_code("sealBuild", &error))?;
+        if read == 0 {
+            break;
+        }
+        size = size.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        hasher.update(buffer.get(..read).unwrap_or_default());
+    }
+    Ok((size, hasher.finalize().into()))
+}
+
+/// The path `name` below `prefix`, with `/`.
+fn joined_path(prefix: &[u8], name: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut path = prefix.to_vec();
+    if !path.is_empty() {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name.as_bytes());
+    path
+}
+
 /// Makes `dir` and the tree below it read-only of `owner`: `dir` first (0555, before its entries are listed), then each
 /// file 0444 and each directory the same way. A link, a hard-linked file or a special file is `bad_path`. Each file is
-/// changed through its own descriptor, opened with `O_NOFOLLOW | O_NONBLOCK` and checked again.
-fn seal_tree(dir: &OwnedFd, owner: (u32, u32), depth: usize) -> Result<(), PrivError> {
+/// changed through its own descriptor, opened with `O_NOFOLLOW | O_NONBLOCK` and checked again; after the lock its
+/// bytes are hashed through that descriptor into `entries` (with the path below `prefix`), each directory too.
+fn seal_tree(dir: &OwnedFd, owner: (u32, u32), depth: usize, prefix: &[u8], entries: &mut Vec<TreeEntry>) -> Result<(), PrivError> {
     if depth >= MAX_DEPTH {
         return Err(PrivError::Code(Code::BadPath));
     }
@@ -432,10 +521,12 @@ fn seal_tree(dir: &OwnedFd, owner: (u32, u32), depth: usize) -> Result<(), PrivE
     for name in fsat::names(dir).map_err(|error| io_code("sealBuild", &error))? {
         let name = fsat::os(&name);
         let Some(found) = fsat::facts_at(dir, name).map_err(|error| io_code("sealBuild", &error))? else { continue };
+        let path = joined_path(prefix, name);
         let (fd, mode) = match found.kind {
             Kind::Dir => {
                 let child = opened_dir(dir, name, &found)?;
-                seal_tree(&child, owner, depth + 1)?;
+                seal_tree(&child, owner, depth + 1, &path, entries)?;
+                entries.push(TreeEntry { path, file: None });
                 continue;
             }
             Kind::File if found.nlink == 1 => {
@@ -454,6 +545,8 @@ fn seal_tree(dir: &OwnedFd, owner: (u32, u32), depth: usize) -> Result<(), PrivE
         };
         fsat::chown_fd(&fd, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
         fsat::chmod_fd(&fd, mode).map_err(|error| io_code("sealBuild", &error))?;
+        let file = file_digest(fd)?;
+        entries.push(TreeEntry { path, file: Some(file) });
     }
     Ok(())
 }

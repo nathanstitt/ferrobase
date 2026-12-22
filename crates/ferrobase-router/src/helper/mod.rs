@@ -83,8 +83,12 @@ pub struct HelperConfig {
     events: broadcast::Sender<RunEvent>,
     /// The test seams of the engine.
     #[cfg(feature = "test-support")]
-    seams: (Option<crate::child::StartFault>, Option<Arc<tokio::sync::Semaphore>>),
+    seams: Seams,
 }
+
+/// The test seams of a helper: a fault for each start, a gate of each seal, and a recorder of each request.
+#[cfg(feature = "test-support")]
+type Seams = (Option<crate::child::StartFault>, Option<Arc<tokio::sync::Semaphore>>, Option<tokio::sync::mpsc::UnboundedSender<Request>>);
 
 impl std::fmt::Debug for HelperConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,7 +114,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None),
+            seams: (None, None, None),
         }
     }
 
@@ -130,7 +134,7 @@ impl HelperConfig {
             ferrobase_bin: ferrobase_bin.to_path_buf(),
             cgroup_root: None,
         };
-        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None) }
+        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None) }
     }
 
     /// This config with the cgroup root `cgroup_root` (a test gives a plain directory).
@@ -155,6 +159,15 @@ impl HelperConfig {
     #[must_use]
     pub fn with_seal_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> HelperConfig {
         self.seams.1 = Some(gate);
+        self
+    }
+
+    /// This config with a recorder: each request that parses goes to `requests`, in the order of its arrival (a test
+    /// seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_requests(mut self, requests: tokio::sync::mpsc::UnboundedSender<Request>) -> HelperConfig {
+        self.seams.2 = Some(requests);
         self
     }
 
@@ -247,6 +260,9 @@ struct Helper {
     flags: HelperFlags,
     binary_sha256: String,
     sessions: Mutex<Sessions>,
+    /// The recorder of the requests (a test seam).
+    #[cfg(feature = "test-support")]
+    requests: Option<tokio::sync::mpsc::UnboundedSender<Request>>,
 }
 
 /// The lock of the sessions.
@@ -312,7 +328,14 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
     #[cfg(feature = "test-support")]
     let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1);
     let reaped = engine.reap().await;
-    let helper = Arc::new(Helper { engine, flags, binary_sha256, sessions: Mutex::new(Sessions { reaped, ..Sessions::default() }) });
+    let helper = Arc::new(Helper {
+        engine,
+        flags,
+        binary_sha256,
+        sessions: Mutex::new(Sessions { reaped, ..Sessions::default() }),
+        #[cfg(feature = "test-support")]
+        requests: seams.2,
+    });
     let listener = bind(&helper)?;
     tracing::info!(root = %helper.flags.root.display(), "the root helper serves helper.sock");
     let _ = helper.engine.events.send(RunEvent::Serving);
@@ -452,7 +475,13 @@ async fn next_request(stream: &mut UnixStream, helper: &Helper) -> Option<Reques
         Err(ReadError::Closed | ReadError::Io(_)) => return None,
     };
     match serde_json::from_slice::<Request>(&body) {
-        Ok(request) => Some(request),
+        Ok(request) => {
+            #[cfg(feature = "test-support")]
+            if let Some(requests) = &helper.requests {
+                let _ = requests.send(request.clone());
+            }
+            Some(request)
+        }
         Err(_) => {
             // The text of the error of serde can quote a value of the frame: it is not logged.
             tracing::warn!(op = "frame", code = "refused", "the helper refuses a frame that is not a request and closes the connection");
