@@ -10,6 +10,10 @@
 //! A package that has `server/rpc.ts` also gets `<package>/ferrobase-rpc.ts`: the typed stub of its functions and of
 //! those of its required peers (plan 2d-1, ruling 9). A package that loses `server/rpc.ts` loses the stub.
 //!
+//! A package that declares a client slot or gives an entry to an installed package gets `<package>/ferrobase-slots.ts`,
+//! and the app gets `ferrobase-slots.ts` when an installed package declares a slot (spec 14.5): the types of the slots
+//! for `slot()`, and a check of each entry of the package against the type of its slot.
+//!
 //! The text depends only on the compiled schemas and the peers: the same input gives the same bytes on each machine and
 //! in each directory (names in a fixed order, LF line ends, no time, no absolute path). `build` checks the files that
 //! server code reads against this text and does not write them; `serve` (without `--prebuilt`) and this command write
@@ -487,6 +491,7 @@ pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
         }
     }
     written.extend(write_rpc_stubs(app)?);
+    written.extend(write_slot_files(app)?);
     Ok(written)
 }
 
@@ -584,15 +589,207 @@ fn write_rpc_stubs(app: &App) -> anyhow::Result<Vec<PathBuf>> {
                     written.push(path);
                 }
             }
-            None => match std::fs::read(&path) {
+            None => {
+                write_or_remove(&path, None)?;
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// The generated file of the client slots (spec 14.5), relative to a package and to the app.
+pub const SLOTS_FILE: &str = "ferrobase-slots.ts";
+
+/// The files that a type ref `<path>` may name, in the order of TypeScript's resolution of an import.
+const TYPE_FILES: [&str; 6] = ["", ".ts", ".tsx", ".d.ts", "/index.ts", "/index.tsx"];
+/// The files that an entry `<path>` may name: a module, so no declaration file.
+const ENTRY_FILES: [&str; 5] = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"];
+
+/// The first file of `path` + each of `suffixes` that exists in `dir`, relative to `dir`.
+fn script_file(dir: &Path, path: &str, suffixes: &[&str]) -> Option<String> {
+    suffixes.iter().map(|suffix| format!("{path}{suffix}")).find(|file| dir.join(file).is_file())
+}
+
+/// The installed JS package `name` of the app, with its directory.
+fn js_package<'a>(app: &'a App, name: &str) -> Option<(&'a Package, &'a Path)> {
+    let package = app.packages.iter().find(|package| package.name.as_str() == name)?;
+    Some((package, package.local_dir()?))
+}
+
+/// True when `text` is a TypeScript identifier that a manifest accepts as a type name.
+fn is_type_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= 128
+        && matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+}
+
+/// One slot that a generated file augments: its key, the package that declares it, the file of the type (relative to
+/// that package) and the type name.
+struct SlotType<'a> {
+    key: String,
+    definer: &'a Package,
+    file: String,
+    type_name: String,
+}
+
+/// The slots that the packages `definers` declare, in the order of their keys.
+///
+/// # Errors
+///
+/// `slot_type_missing`: a type ref whose file does not exist. A type name that is no identifier (the manifest refuses it).
+fn slot_types<'a>(app: &'a App, definers: &BTreeSet<&str>) -> anyhow::Result<Vec<SlotType<'a>>> {
+    let mut found = BTreeMap::new();
+    for name in definers {
+        let Some((definer, dir)) = js_package(app, name) else { continue };
+        for (slot, target) in &definer.manifest.client.slot_types {
+            let key = format!("{name}.{slot}");
+            let Some((path, type_name)) = target.split_once('#') else { bail!("the slot type of {key} is not <path>#<Type>") };
+            if !is_type_name(type_name) {
+                bail!("the slot type of {key} is not the name of a type");
+            }
+            let Some(file) = script_file(dir, path, &TYPE_FILES) else {
+                bail!(
+                    "slot_type_missing: the type of the slot {key} is in {path}, and the package {name} has no file {path}, {path}.ts, {path}.tsx, {path}.d.ts, {path}/index.ts or {path}/index.tsx"
+                );
+            };
+            found.insert(key.clone(), SlotType { key, definer, file, type_name: type_name.to_string() });
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+/// The text of `ferrobase-slots.ts` of `owner`, or of the app when `owner` is `None`; `None` when no file is due.
+///
+/// A package file augments `SlotTypes` with the slots of the package, of its required peers and of its installed
+/// optional peers, and checks each of its own entries whose slot is one of those. It is due when the package declares a
+/// slot or gives an entry to an installed package. The app file augments the slots of each installed package and checks
+/// nothing; it is due when an installed package declares a slot.
+///
+/// # Errors
+///
+/// See [`slot_types`]; `owner` is not a package of the app.
+pub fn slots_text(app: &App, owner: Option<&PackageName>) -> anyhow::Result<Option<String>> {
+    let installed: BTreeSet<&str> = app.packages.iter().map(|package| package.name.as_str()).collect();
+    let (definers, own) = match owner {
+        None => (installed.clone(), None),
+        Some(owner) => {
+            let found = app
+                .packages
+                .iter()
+                .find(|candidate| &candidate.name == owner)
+                .with_context(|| format!("{owner} is not a package of the app"))?;
+            let peers = crate::schema::peers_of(found)?;
+            let definers = std::iter::once(owner)
+                .chain(&peers.required)
+                .chain(&peers.optional)
+                .filter_map(|name| installed.get(name.as_str()).copied())
+                .collect();
+            (definers, Some(found))
+        }
+    };
+    let due = match own {
+        None => app.packages.iter().any(|package| !package.manifest.client.slot_types.is_empty()),
+        Some(own) => {
+            !own.manifest.client.slot_types.is_empty()
+                || own.manifest.client.slots.keys().any(|key| key.split_once('.').is_some_and(|(definer, _)| installed.contains(definer)))
+        }
+    };
+    if !due {
+        return Ok(None);
+    }
+    let types = slot_types(app, &definers)?;
+    let mut imports = String::new();
+    let mut checks = String::new();
+    for (index, slot) in types.iter().enumerate() {
+        let path = match owner {
+            None => app_import(app, slot.definer, &slot.file),
+            Some(owner) if owner == &slot.definer.name => format!("./{}", slot.file),
+            Some(owner) => {
+                let peer = &slot.definer.name;
+                peer_import(app, owner, peer, "", &slot.file, format!("../{peer}/{}", slot.file))
+            }
+        };
+        imports.push_str(&format!("import type {{ {} as T{index} }} from {}\n", slot.type_name, quote(&path)));
+    }
+    if let Some((own, dir)) = own.and_then(|own| Some((own, own.local_dir()?))) {
+        let mut entry = 0;
+        for (key, entries) in &own.manifest.client.slots {
+            let Some(index) = types.iter().position(|slot| &slot.key == key) else { continue };
+            for given in entries {
+                let file = script_file(dir, &given.module, &ENTRY_FILES).unwrap_or_else(|| given.module.clone());
+                imports.push_str(&format!("import e{entry} from {}\n", quote(&format!("./{file}"))));
+                checks.push_str(&format!("e{entry} satisfies T{index}\n"));
+                entry += 1;
+            }
+        }
+    }
+    let mut text = String::from(RPC_HEADER);
+    if imports.is_empty() {
+        // A module, so that the block below adds to the declarations of `ferrobase:packages`.
+        text.push_str("export {}\n");
+    }
+    text.push_str(&imports);
+    text.push_str("declare module 'ferrobase:packages' {\n");
+    if types.is_empty() {
+        text.push_str("    interface SlotTypes {}\n");
+    } else {
+        text.push_str("    interface SlotTypes {\n");
+        for (index, slot) in types.iter().enumerate() {
+            text.push_str(&format!("        {}: T{index}\n", quote(&slot.key)));
+        }
+        text.push_str("    }\n");
+    }
+    text.push_str("}\n");
+    text.push_str(&checks);
+    Ok(Some(text))
+}
+
+/// The import path of `file` of `package` in the app's own generated file: `./packages/<package>/<file>` for a package
+/// of `packages/` (and for a package whose place is not known), else the relative path, found as in [`schema_import`].
+fn app_import(app: &App, package: &Package, file: &str) -> String {
+    let beside = format!("./packages/{}/{file}", package.name);
+    if in_packages(package) {
+        return beside;
+    }
+    let Ok(root) = std::path::absolute(&app.dir) else { return beside };
+    let Some(dir) = location(&root, package) else { return beside };
+    relative_path(&root, &dir.join(file)).unwrap_or(beside)
+}
+
+/// Writes `text` to `path`, or, for `None`, removes the file at `path` that ferrobase wrote (a file with another first
+/// line is the work of the user and stays). Returns true when it wrote.
+fn write_or_remove(path: &Path, text: Option<String>) -> anyhow::Result<bool> {
+    match text {
+        Some(text) => write_if_changed(path, &text),
+        None => {
+            match std::fs::read(path) {
                 Ok(bytes) if bytes.starts_with(RPC_HEADER.as_bytes()) => {
-                    std::fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+                    std::fs::remove_file(path).with_context(|| format!("cannot remove {}", path.display()))?;
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", path.display()))),
-            },
+            }
+            Ok(false)
         }
+    }
+}
+
+/// Writes `ferrobase-slots.ts` of each package that is due one and of the app, and removes the ones that are no longer
+/// due (see [`slots_text`]). An npm package is not written (see [`server_dirs`]). Returns the paths that it wrote.
+fn write_slot_files(app: &App) -> anyhow::Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for package in app.packages.iter().filter(|package| package.npm().is_none()) {
+        let Some(dir) = package.local_dir() else { continue };
+        let path = dir.join(SLOTS_FILE);
+        if write_or_remove(&path, slots_text(app, Some(&package.name))?)? {
+            written.push(path);
+        }
+    }
+    let path = app.dir.join(SLOTS_FILE);
+    if write_or_remove(&path, slots_text(app, None)?)? {
+        written.push(path);
     }
     Ok(written)
 }
@@ -644,9 +841,18 @@ pub(crate) enum ServeTypes {
 }
 
 /// `serve` (without `--prebuilt`) at start: writes the files that are not current, only for a package that has a `server`
-/// directory. An app with none has no server code, and `build` treats it so: nothing is written.
+/// directory. An app with none has no server code, and `build` treats it so: only the slot files are written (no build
+/// reads them, so a failed write is a warning).
 pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
     if server_dirs(app).is_empty() {
+        match write_slot_files(app) {
+            Ok(written) => {
+                for path in written {
+                    tracing::info!(path = %path.display(), "generated types written");
+                }
+            }
+            Err(error) => tracing::warn!("the slot types could not be written ({error:#}); run `ferrobase types`"),
+        }
         return ServeTypes::NoServerCode;
     }
     match write_types(app) {

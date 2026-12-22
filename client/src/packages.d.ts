@@ -43,6 +43,19 @@ declare module 'ferrobase:packages' {
     }
     export const packages: readonly ClientPackageEntry[]
     export default packages
+    /** The type of each slot, by `<package>.<name>`. The `ferrobase-slots.ts` files of `ferrobase types` add the slots. */
+    export interface SlotTypes {}
+    /** One entry of a slot (spec 14.5). `load()` gives its module, as a settings screen does. */
+    export interface SlotEntry<T> {
+        readonly slot: string
+        readonly package: string
+        readonly order: number
+        load(): Promise<{ default: T }>
+    }
+    /** The entries of each slot of an installed package, by `<package>.<name>`. */
+    export const slots: Readonly<Record<string, readonly SlotEntry<unknown>[]>>
+    /** The entries of the slot `name`, or an empty list when no installed package declares it. */
+    export function slot<K extends string>(name: K): readonly SlotEntry<K extends keyof SlotTypes ? SlotTypes[K] : unknown>[]
 }
 
 // The declarations of `ferrobase:packages/schemas` (spec 14.5): the default export of the `schema` module of each package
