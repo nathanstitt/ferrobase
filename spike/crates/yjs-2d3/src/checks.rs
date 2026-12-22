@@ -214,9 +214,10 @@ fn restore_prototype<P: Peer>(current: &[u8], version: &[u8], root: &str) -> Res
     server.replace_text(root, &chunks)
 }
 
-/// K9: a restore of a version converges on two peers, one of them with an offline edit. The order of the restored
-/// text and the offline `X` depends on the engine that makes the restore update (where an insert at index 0 after
-/// deleted items goes): yrs gives `ABCX`; JavaScript Yjs 13.6.33 gives `XABC` (the same scenario in node). Both are
+/// K9: a restore of a version converges on two peers, one of them with an offline edit. Observed: a restore made by
+/// a yrs peer (`remove_range`, then `insert` / `insert_with_attributes` for each chunk) gives `ABCX`; a restore made
+/// by a y-octo peer (`remove`, then `apply_delta`) and JavaScript Yjs 13.6.33 (in node, with both `insert` for each
+/// chunk and `applyDelta`) give `XABC`. The cause was not tested; yrs `apply_delta` was not tried. Both orders are
 /// accepted here; [`k9_order`] checks the order against JavaScript.
 fn k9<E: Engine, P: Peer>() -> Check {
     k9_text::<E, P>().and_then(|text| ensure(text == "ABCX" || text == "XABC", format!("converged on {text:?}")))
@@ -313,6 +314,31 @@ fn awareness_js(frames: &[Vec<u8>], yrs_side: bool) -> Check {
         aw.apply_update_v1(leave).map_err(|_| "leave refused".to_string())?;
         ensure(!aw.get_states().get(&31).is_some_and(|s| !s.is_deleted()), "the JS leave did not remove the state")
     }
+}
+
+/// UTF-16 offsets after a character outside the BMP: `a😀b` (😀 is 2 UTF-16 units), an insert at offset 3 (after
+/// the emoji) gives `a😀Xb`, a remove of (1, 2) removes only the emoji. The edits are made by peers of `P`; the
+/// server of `E` and a peer of the other engine `Q` read the same text, and the lengths are in UTF-16 units.
+fn utf16_offsets<E: Engine, P: Peer, Q: Peer>() -> Check {
+    let a = P::new(1);
+    let server = E::new_server_doc();
+    let other = Q::new(2);
+    let mut updates = vec![a.insert("t", 0, "a😀b", &none())?];
+    same(a.len("t")?, 4, "length of a😀b in UTF-16 units")?;
+    updates.push(a.insert("t", 3, "X", &none())?);
+    same(a.text("t")?, "a😀Xb".to_string(), "insert after the emoji")?;
+    updates.push(a.format("t", 3, 1, &vec![("bold".to_string(), json!(true))])?);
+    updates.push(a.remove("t", 1, 2)?);
+    same(a.text("t")?, "aXb".to_string(), "remove of the emoji")?;
+    for update in &updates {
+        eng(server.apply(update), "server apply")?;
+        other.apply(update)?;
+    }
+    same(eng(server.text_of("t"), "server read")?, "aXb".to_string(), "server")?;
+    same(other.text("t")?, "aXb".to_string(), "other engine")?;
+    same(other.len("t")?, 3, "other engine length")?;
+    let want = json!([{ "insert": "a", "attrs": {} }, { "insert": "X", "attrs": { "bold": true } }, { "insert": "b", "attrs": {} }]);
+    same(canonical(&Value::Array(other.delta("t")?)), canonical(&want), "the format after the emoji")
 }
 
 /// Cross-engine: peers of both engines edit the same text offline, exchange diffs, and converge; two servers (one
@@ -588,14 +614,61 @@ fn table(out: &mut String, head: &[&str], rows: &[Vec<String>]) {
     let _ = writeln!(out);
 }
 
+/// The engine columns of the K table.
+const K_COLUMNS: [&str; 4] = ["yrs", "octo", "yrs server, octo peers", "octo server, yrs peers"];
+
+/// The cause of a row that is not `pass`, from its label and verdict. `None` is an information row.
+fn cause_of(label: &str, verdict: &str) -> Option<&'static str> {
+    if label.contains("(info)") {
+        None
+    } else if verdict.contains("$serde_json::private::Number") || verdict.contains("private number token") {
+        Some("y-octo with serde_json `arbitrary_precision` (on in this workspace): a float in a format or an embed becomes a map")
+    } else if verdict.contains("order (JavaScript") {
+        Some("K9: the restore made by a yrs peer gives the order ABCX; JavaScript gives XABC (both converge)")
+    } else if verdict.contains("peak") {
+        Some("K11: the peak memory of the child is 64 MiB or more")
+    } else if verdict.contains("V2 bytes") {
+        Some("V2 bytes apply as V1 with no error (kept as pending), not refused")
+    } else {
+        Some("other (see the row)")
+    }
+}
+
+/// Writes the summary: the real failures by cause, then the information rows. Gives the count of real failures.
+fn summary(out: &mut String, not_pass: &[(String, String)]) -> usize {
+    let mut causes: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut info = Vec::new();
+    for (label, verdict) in not_pass {
+        match cause_of(label, verdict) {
+            None => info.push(label.as_str()),
+            Some(cause) => match causes.iter_mut().find(|(c, _)| *c == cause) {
+                Some((_, labels)) => labels.push(label),
+                None => causes.push((cause, vec![label])),
+            },
+        }
+    }
+    let failures: usize = causes.iter().map(|(_, labels)| labels.len()).sum();
+    let _ = writeln!(out, "## Summary\n\n{failures} rows fail, by cause:\n");
+    for (cause, labels) in &causes {
+        let _ = writeln!(out, "- {} row(s): {cause}. Rows: {}.", labels.len(), labels.join("; "));
+    }
+    let _ = writeln!(
+        out,
+        "\n{} information rows are not `pass` (search reads the canonical tree, not the XML string): {}.\n",
+        info.len(),
+        if info.is_empty() { "none".to_string() } else { info.join("; ") }
+    );
+    failures
+}
+
 pub fn run(options: &Options) -> ExitCode {
     // A panic of a check prints only "panic" (no content in output; checklist rows 9 and 10).
     std::panic::set_hook(Box::new(|_| eprintln!("panic")));
     let mut out = String::new();
-    let mut failures = 0_usize;
-    let mut count = |result: &str| {
+    let mut not_pass: Vec<(String, String)> = Vec::new();
+    let mut count = |label: &str, result: &str| {
         if result != "pass" {
-            failures += 1;
+            not_pass.push((label.to_string(), result.to_string()));
         }
     };
     let _ = writeln!(out, "# S7 engines: yrs (vendored 0.28.2 + local changes) and y-octo 0.5.0\n");
@@ -670,7 +743,7 @@ pub fn run(options: &Options) -> ExitCode {
     let mut rows = Vec::new();
     for (name, yy, oo, yo, oy) in k_cases {
         let results = [outcome(yy), outcome(oo), outcome(yo), outcome(oy)];
-        results.iter().for_each(|r| count(r));
+        results.iter().zip(K_COLUMNS).for_each(|(r, column)| count(&format!("{name} ({column})"), r));
         rows.push(std::iter::once(name.to_string()).chain(results).collect());
     }
     let k7 = [
@@ -679,13 +752,13 @@ pub fn run(options: &Options) -> ExitCode {
         outcome(k7::<Yrs, OctoPeer>),
         outcome(k7::<OctoLimited, YrsPeer>),
     ];
-    k7.iter().for_each(|r| count(r));
+    k7.iter().zip(K_COLUMNS).for_each(|(r, column)| count(&format!("K7 ({column})"), r));
     rows.push(std::iter::once("K7 a number in a format and an embed stays a number (JS bytes)".to_string()).chain(k7).collect());
     let join = awareness_update(&[(1, 1, r#"{"name":"a"}"#)]);
     let stale = awareness_update(&[(1, 0, "null")]);
     let leave = awareness_update(&[(1, 2, "null")]);
     let k10 = [outcome(|| k10_yrs(&join, &stale, &leave)), outcome(|| k10_octo(&join, &stale, &leave))];
-    k10.iter().for_each(|r| count(r));
+    k10.iter().zip(K_COLUMNS).for_each(|(r, column)| count(&format!("K10 ({column})"), r));
     rows.push(vec![
         "K10 an awareness leave removes the state; a stale leave does not".to_string(),
         k10[0].clone(),
@@ -694,7 +767,19 @@ pub fn run(options: &Options) -> ExitCode {
         "n/a".to_string(),
     ]);
     let cross = outcome(cross_converge);
-    count(&cross);
+    count("Cross", &cross);
+    let utf16 = [
+        outcome(utf16_offsets::<Yrs, YrsPeer, OctoPeer>),
+        outcome(utf16_offsets::<OctoLimited, OctoPeer, YrsPeer>),
+        outcome(utf16_offsets::<Yrs, OctoPeer, YrsPeer>),
+        outcome(utf16_offsets::<OctoLimited, YrsPeer, OctoPeer>),
+    ];
+    utf16.iter().zip(K_COLUMNS).for_each(|(r, column)| count(&format!("UTF-16 ({column})"), r));
+    rows.push(
+        std::iter::once("UTF-16: insert, format and remove at offsets after 😀 (2 units); the other engine reads the same".to_string())
+            .chain(utf16)
+            .collect(),
+    );
     rows.push(vec![
         "Cross: yrs and octo peers converge; two servers in other orders agree; each full state loads in the other".to_string(),
         cross.clone(),
@@ -727,7 +812,7 @@ pub fn run(options: &Options) -> ExitCode {
             } else {
                 "pass".to_string()
             };
-            count(&verdict);
+            count(&format!("K8 {case} ({engine})"), &verdict);
             rows.push(vec![
                 case.to_string(),
                 engine.to_string(),
@@ -763,7 +848,7 @@ pub fn run(options: &Options) -> ExitCode {
             } else {
                 "pass".to_string()
             };
-            count(&verdict);
+            count(&format!("K11 {name} ({engine})"), &verdict);
             rows.push(vec![
                 name.to_string(),
                 engine.to_string(),
@@ -846,7 +931,7 @@ pub fn run(options: &Options) -> ExitCode {
         }
         Err(reason) => rows.push(["boards awareness".to_string(), "both".to_string(), format!("FAIL: {reason}")]),
     }
-    rows.iter().for_each(|r| count(&r[2]));
+    rows.iter().for_each(|r| count(&format!("{} ({})", r[0], r[1]), &r[2]));
     let _ = writeln!(out, "## tinycld client updates (fixtures/, JavaScript yjs 13.6.33 and @tiptap/y-tiptap 3.0.9)\n");
     let _ = writeln!(
         out,
@@ -926,21 +1011,17 @@ pub fn run(options: &Options) -> ExitCode {
             "not run (no --node-modules)".to_string(),
         ]],
     };
-    js_rows.iter().for_each(|r| count(&r[6]));
+    js_rows.iter().for_each(|r| count(&format!("JavaScript read of {} ({})", r[0], r[1]), &r[6]));
     table(&mut out, &["Fixture", "Engine", "JS result", "Roots that differ", "State vector", "Pending in JS", "Verdict"], &js_rows);
     drop(temp);
 
-    let _ = writeln!(
-        out,
-        "## Summary\n\n{failures} rows are not `pass`. The rows \"XML string equals Yjs toString() (info)\" are for information \
-         (search reads the canonical tree, not the string).\n"
-    );
+    let failures = summary(&mut out, &not_pass);
     out.push_str(crate::apifit::API_FIT);
     out.push('\n');
     out.push_str(crate::apifit::FORMAT);
     match std::fs::create_dir_all(options.out.parent().unwrap_or(Path::new("."))).and_then(|()| std::fs::write(&options.out, &out)) {
         Ok(()) => {
-            println!("{} written; {failures} rows are not pass", options.out.display());
+            println!("{} written; {failures} rows fail (information rows not counted)", options.out.display());
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -335,6 +335,18 @@ impl<const LIMITS: bool> Octo<LIMITS> {
         Octo { doc: Mutex::new(doc), poisoned: AtomicBool::new(false) }
     }
 
+    /// A reader copy of the full state, as for [`Yrs`]: `get_or_create_*` types a root, so the reads must not run on
+    /// the server document (the two backends read the same way).
+    fn reader(&self) -> Result<y_octo::Doc, EngineError> {
+        let state = self.encode_state()?;
+        guarded(EngineError::InvalidUpdate, || {
+            let doc = y_octo::DocOptions::from_identity(READER_CLIENT_ID, "reader".to_string()).auto_gc(true).build();
+            doc.apply_update_from_binary_v1_with_origin_and_limits(&state, None::<y_octo::Origin>, &octo_limits())
+                .map_err(|_| EngineError::InvalidUpdate)?;
+            Ok(doc)
+        })
+    }
+
     /// Runs `call` on the document, unless a call panicked before. A panic poisons the document and gives
     /// `on_panic`.
     fn run<T>(&self, on_panic: EngineError, call: impl FnOnce(&mut y_octo::Doc) -> Result<T, EngineError>) -> Result<T, EngineError> {
@@ -402,22 +414,26 @@ impl<const LIMITS: bool> Engine for Octo<LIMITS> {
     }
 
     fn text_of(&self, root: &str) -> Result<String, EngineError> {
-        self.run(EngineError::Poisoned, |doc| Ok(doc.get_or_create_text(root).map_err(|_| EngineError::WrongType)?.to_string()))
+        let doc = self.reader()?;
+        guarded(EngineError::WrongType, || Ok(doc.get_or_create_text(root).map_err(|_| EngineError::WrongType)?.to_string()))
     }
 
     fn xml_of(&self, root: &str) -> Result<Value, EngineError> {
-        self.run(EngineError::Poisoned, |doc| {
+        let doc = self.reader()?;
+        guarded(EngineError::WrongType, || {
             let fragment = doc.get_or_create_xml_fragment(root).map_err(|_| EngineError::WrongType)?;
             Ok(octo_xml_nodes(fragment.iter()))
         })
     }
 
     fn xml_string_of(&self, root: &str) -> Result<String, EngineError> {
-        self.run(EngineError::Poisoned, |doc| Ok(doc.get_or_create_xml_fragment(root).map_err(|_| EngineError::WrongType)?.to_xml_string()))
+        let doc = self.reader()?;
+        guarded(EngineError::WrongType, || Ok(doc.get_or_create_xml_fragment(root).map_err(|_| EngineError::WrongType)?.to_xml_string()))
     }
 
     fn map_of(&self, root: &str) -> Result<Value, EngineError> {
-        self.run(EngineError::Poisoned, |doc| {
+        let doc = self.reader()?;
+        guarded(EngineError::WrongType, || {
             let map = doc.get_or_create_map(root).map_err(|_| EngineError::WrongType)?;
             Ok(serde_json::to_value(&map).unwrap_or(Value::String("unserializable".to_string())))
         })
