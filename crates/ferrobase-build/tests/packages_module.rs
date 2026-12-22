@@ -659,6 +659,46 @@ async fn a_dev_native_linked_package_records_canonical_paths_and_its_link_delete
     dev.close().await.unwrap();
 }
 
+/// Plan nb-g40, final fix wave (R2, R5): the same on the web dev engine, where the page asks for the route lazily (the
+/// lazy id is in the link form): a failed import of the route file records the canonical paths below the package, a
+/// new file at one of them is a repair (its importer is recorded), and the route then compiles with the new file.
+#[tokio::test]
+async fn a_dev_web_linked_package_route_records_canonical_paths_and_a_new_file_repairs_it() {
+    let fixture = web_app();
+    let outside = ferrobase_testlog::private_tempdir();
+    let target = outside.path().canonicalize().unwrap().join("notes");
+    write_notes(&target);
+    write(&target, "package.json", "{ \"name\": \"notes\", \"version\": \"1.0.0\" }\n");
+    write(
+        &target,
+        "routes/index.tsx",
+        "import { freshValue } from './fresh-value'\nexport default function Index() { return freshValue }\n",
+    );
+    std::fs::create_dir_all(fixture.root.join("packages")).unwrap();
+    let link = fixture.root.join("packages/notes");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let watch = CompileWatch::default().with_client_packages(vec![notes(&link)]);
+    let (dev, _) = DevWeb::start(&fixture.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    dev.register_client("c1").await;
+    let id = "packages/notes/routes/index.tsx?rolldown-lazy=1";
+    let Err(LazyError::Failed(errors)) = dev.lazy(id, "c1").await else { panic!("the route compiled with no fresh-value") };
+    assert!(errors.iter().any(|d| d.code == "unresolved_import"), "{errors:#?}");
+    let missing = dev.missing();
+    let absent = none_paths(&target, &missing, &["routes/fresh-value.ts", "routes/fresh-value.web.ts"]);
+    assert!(absent.is_empty(), "{absent:?}: {missing:#?}");
+    let created = target.join("routes/fresh-value.ts");
+    assert!(!missing.importers_of(&created).is_empty(), "{missing:#?}");
+
+    write(&target, "routes/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    dev.change(&[ferrobase_build::dev::FileChange { path: created, kind: ferrobase_build::dev::ChangeKind::Create }]).await;
+    let lazy = dev.lazy(id, "c1").await.unwrap_or_else(|error| panic!("the repaired route does not compile: {error:#?}"));
+    assert!(lazy.code.contains("MARKER_FRESH_VALUE"), "{}", lazy.code);
+    let missing = dev.missing();
+    let below: Vec<&PathBuf> = missing.paths.keys().filter(|path| path.starts_with(&target)).collect();
+    assert!(below.is_empty(), "{missing:#?}");
+    dev.close().await.unwrap();
+}
+
 /// P8: a package that is a link to a directory outside the app serves its parts as P2 says.
 #[tokio::test]
 async fn a_linked_package_serves_its_parts() {
