@@ -38,8 +38,8 @@ fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// The entry of the package `notes` in the JSON of `migrate status`. The example has more packages (`drive` and its
-/// peer `dav`), so the place of `notes` in the list is not fixed.
+/// The entry of the package `notes` in the JSON of `migrate status`. The example has more packages (`calendar`, `drive`
+/// and their peer `dav`), so the place of `notes` in the list is not fixed.
 fn notes_status(status: &Value) -> &Value {
     let packages = status["packages"].as_array().unwrap_or_else(|| panic!("no packages: {status}"));
     packages.iter().find(|entry| entry["package"] == "notes").unwrap_or_else(|| panic!("no notes: {status}"))
@@ -559,9 +559,9 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
         core_applied,
         ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
     );
-    // The example also has `drive` and its peer `dav`, which come before `notes` in the order.
+    // The example also has `calendar`, `drive` and their peer `dav`, which come before `notes` in the order.
     let listed: Vec<&str> = json["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["core", "dav", "drive", "notes"]);
+    assert_eq!(listed, ["core", "dav", "calendar", "drive", "notes"]);
     let notes = notes_status(&json);
     assert_eq!(notes["applied"][0]["checksum"], "ok");
     assert_eq!(notes["pending"], json!([]));
@@ -591,13 +591,13 @@ fn status_shows_the_order() {
     let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     json.assert_code(0);
     let value = json.json();
-    // `drive` and its peer `dav` are packages of the example too; `crm` still comes after `notes`.
-    assert_eq!(value["order"], json!(["core", "dav", "drive", "notes", "crm"]), "{value}");
+    // `calendar`, `drive` and their peer `dav` are packages of the example too; `crm` still comes after `notes`.
+    assert_eq!(value["order"], json!(["core", "dav", "calendar", "drive", "notes", "crm"]), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["core", "dav", "drive", "notes", "crm"]);
+    assert_eq!(listed, ["core", "dav", "calendar", "drive", "notes", "crm"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout.lines().next(), Some("order: core, dav, drive, notes, crm"), "{}", plain.stdout);
+    assert_eq!(plain.stdout.lines().next(), Some("order: core, dav, calendar, drive, notes, crm"), "{}", plain.stdout);
 }
 
 /// A set that fails its check does not stop `status`: it names each failure and still lists the migrations.
@@ -616,7 +616,7 @@ fn status_shows_the_errors_of_a_set_that_fails_its_check() {
     assert!(!errors.is_empty() && errors.iter().any(|e| e.as_str().unwrap().contains("ghost")), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
     // With no set, the list is the package directories in name order: the Rust peer `dav` is not in it.
-    assert_eq!(listed, ["core", "crm", "drive", "notes"]);
+    assert_eq!(listed, ["core", "calendar", "crm", "drive", "notes"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(1);
     assert!(plain.stdout.starts_with("order: unavailable\nerror: "), "{}", plain.stdout);
@@ -721,8 +721,8 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     assert_eq!(nothing.stdout, "nothing to reverse\n");
 }
 
-/// The applied Rust package `dav` (the required peer of the example's `drive`) has no directory in `packages/`: `down`
-/// reads its required peers from its decl, sees that it does not need `notes`, and reverses `notes` (plan dav-2, Task 5).
+/// The applied Rust package `dav` (the required peer of the example's `calendar` and `drive`) has no directory in
+/// `packages/`: `down` reads its required peers from its decl, sees that it does not need `notes`, and reverses `notes` (plan dav-2, Task 5).
 #[test]
 fn down_reads_the_peers_of_an_applied_rust_package_from_its_decl() {
     let app = example_copy();

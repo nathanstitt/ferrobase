@@ -30,19 +30,42 @@ pub struct Seeded {
     pub shared_folder: String,
     /// The file `Documents/Shared/a.txt`.
     pub file_a: String,
+    /// Ann's calendar `Work` (Europe/Berlin).
+    pub work: String,
+    /// Ann's calendar `Home`, with a `reader` membership of Bob.
+    pub home: String,
+    /// Bob's calendar `Bob`, with a `writer` membership of Ann.
+    pub bob_cal: String,
+    /// The weekly Berlin series of `Work`, with an EXDATE, a moved and a cancelled instance.
+    pub series: String,
+    /// The all-day event of `Work` on 2026-05-01.
+    pub allday: String,
+    /// The weekly New York series of `Home` that crosses 2026-03-08.
+    pub dst_series: String,
+    /// The VTODO of `Work`, with a DUE.
+    pub todo: String,
 }
 
 impl Seeded {
-    /// The ids of the seed of `drive` in the environment [`SEED_ENV`].
+    /// The ids of the seeds of `drive` and `calendar` in the environment [`SEED_ENV`].
     pub fn ids() -> Seeded {
-        let row = |key: &str| seed_row_id("drive", SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key}"));
+        let row = |package: &str, key: &str| {
+            seed_row_id(package, SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key} of {package}"))
+        };
         Seeded {
             ann: seed_user_id("ann@example.test"),
             bob: seed_user_id("bob@example.test"),
             carl: seed_user_id("carl@example.test"),
-            ann_root: row("documents"),
-            shared_folder: row("shared"),
-            file_a: row("a.txt"),
+            ann_root: row("drive", "documents"),
+            shared_folder: row("drive", "shared"),
+            file_a: row("drive", "a.txt"),
+            work: row("calendar", "work"),
+            home: row("calendar", "home"),
+            bob_cal: row("calendar", "bob_cal"),
+            series: row("calendar", "series"),
+            allday: row("calendar", "allday"),
+            dst_series: row("calendar", "dst_series"),
+            todo: row("calendar", "todo"),
         }
     }
 }
