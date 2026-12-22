@@ -28,7 +28,7 @@ use ferrobase_router::{
     idle::Idle,
     lifecycle::{GetError, Lifecycle, RouteState},
     packages::{OPERATION_DONE, OPERATION_RESTORED, OrgOps, copy_bound, copy_data, pre_op_dir},
-    place::Placement,
+    place::{Placement, binary_key},
     privileged::{Code, Direct, Expect, HelperClient, PrivError, Privileged, sha256_file},
     root::Root,
     settings::{COPY_MAX_MB_FACTOR, PrivMode, RouterSettings},
@@ -255,7 +255,8 @@ impl World {
         };
         let builds =
             Builds::start(Arc::clone(&settings), Arc::clone(&privileged), shards.clone(), store.clone(), Arc::clone(&timer)).await.unwrap();
-        let placement = Placement::new(&settings, shards.clone(), [7; 32], Arc::clone(&timer));
+        // As `serve`: the shard key holds the hash of the binary at the start.
+        let placement = Placement::new(&settings, shards.clone(), binary_key(&sha256_file(&bin).unwrap()).unwrap(), Arc::clone(&timer));
         let lifecycle = Lifecycle::new(
             Arc::clone(&settings),
             store.clone(),
@@ -1679,6 +1680,50 @@ async fn g18_a_local_store_gets_no_s3_prefix_and_no_unused_key_warning() {
     tokio::time::timeout(HANG_GUARD, world.shards.stop_all(Duration::from_secs(30))).await.expect("the shards stopped");
     assert_eq!(shard_lines_with(&capture, "files_s3_keys_unused"), 0);
     assert_eq!(shard_lines_with(&capture, "backup_s3_keys_unused"), 1, "only the org of the bucket warns");
+}
+
+/// G19 (spec gaps, item 2; R-11-2): `shard list` gives each shard of the placement with its name, key (app directory
+/// and binary hash), generation, pid, slot, orgs, cap, and whether it is full or ending. Two orgs of the shared plan
+/// do not fill the shared shard (cap 3), a third fills it; the org of the plan that does not share has its own shard
+/// (cap 1), which its one org fills.
+#[tokio::test]
+async fn g19_shard_list_gives_each_shard_with_its_orgs() {
+    let world = World::start(Mode::Direct).await;
+    for slug in ["acme", "beta"] {
+        world.create(slug, "basic").await;
+    }
+    world.create("solo", "solo").await;
+    let listed = world.run(AdminOp::ShardList).await;
+    assert!(listed.is_ok(), "shard list answers: {listed:?}");
+    let listed = listed.unwrap();
+    let shards = listed["shards"].as_array().unwrap_or_else(|| panic!("a list: {listed}"));
+    assert_eq!(shards.len(), 2, "{listed}");
+    let app = world.parent.path().join("fixture/app").canonicalize().unwrap();
+    let binary = sha256_file(&world.parent.path().join("ferrobase")).unwrap();
+    let orgs = |shard: &Value| shard["orgs"].as_array().unwrap().iter().map(|org| org.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let shared = shards.iter().find(|shard| shard["shared"] == true).unwrap_or_else(|| panic!("a shared shard: {listed}"));
+    let own = shards.iter().find(|shard| shard["shared"] == false).unwrap_or_else(|| panic!("a shard of its own: {listed}"));
+    assert_eq!(orgs(shared), ["acme", "beta"]);
+    assert_eq!(orgs(own), ["solo"]);
+    let handles = world.placement.running();
+    // (shard, cap, full): a shard of its own takes one org, so its one org fills it.
+    for (shard, cap, full) in [(shared, 3, false), (own, 1, true)] {
+        assert_eq!(shard["app"].as_str(), Some(app.to_str().unwrap()), "{shard}");
+        assert_eq!(shard["binary"].as_str(), Some(binary.as_str()), "{shard}");
+        assert_eq!(shard["slot"], Value::Null, "Direct mode has no slot: {shard}");
+        assert_eq!(shard["cap"], cap, "{shard}");
+        assert_eq!(shard["full"], full, "{shard}");
+        assert_eq!(shard["ending"], false, "{shard}");
+        let (handle, _) = handles.iter().find(|(handle, _)| shard["name"].as_str() == Some(handle.name.as_str())).unwrap();
+        assert_eq!(shard["generation"].as_u64(), Some(handle.generation), "{shard}");
+        assert_eq!(shard["pid"].as_u64(), Some(u64::from(handle.pid)), "{shard}");
+        assert!(std::path::Path::new(&format!("/proc/{}", handle.pid)).exists(), "the pid runs: {shard}");
+    }
+    world.create("gamma", "basic").await;
+    let listed = world.run(AdminOp::ShardList).await.unwrap();
+    let full: Vec<bool> =
+        listed["shards"].as_array().unwrap().iter().filter(|shard| shard["shared"] == true).map(|shard| shard["full"] == true).collect();
+    assert_eq!(full, [true], "three orgs fill the shared shard: {listed}");
 }
 
 /// The `set.json` of the org `slug`.

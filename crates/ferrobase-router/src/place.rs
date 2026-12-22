@@ -98,6 +98,34 @@ struct Placed {
     ending: bool,
 }
 
+/// One shard of the table as `shard list` shows it (R-11-2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShardView {
+    /// The shard name: `shard-<12 hex of the key>-<n>`.
+    pub name: String,
+    /// The app directory of its key (canonical), as text.
+    pub app: String,
+    /// The SHA-256 of the binary of its key, in lower hex.
+    pub binary: String,
+    /// Its generation.
+    pub generation: u64,
+    /// Its pid.
+    pub pid: u32,
+    /// Its slot of the uid range (`Helper` mode), else none.
+    pub slot: Option<u32>,
+    /// True for a shard of a shared plan.
+    pub shared: bool,
+    /// `shard.maxOrgs`.
+    pub cap: usize,
+    /// The orgs that it holds or opens now.
+    pub orgs: BTreeSet<String>,
+    /// True when it holds `cap` orgs, or after a `shard_full` or `memory_full` answer until an org leaves it.
+    pub full: bool,
+    /// True when it ended or ends: no org goes there.
+    pub ending: bool,
+}
+
 /// The table of the placement.
 #[derive(Debug, Default)]
 struct State {
@@ -204,6 +232,29 @@ impl Placement {
             .values()
             .filter(|placed| !placed.ending && !placed.handle.has_ended())
             .map(|placed| (placed.handle.clone(), placed.orgs.clone()))
+            .collect()
+    }
+
+    /// Each shard of the table, with its orgs, by generation, for `shard list` (R-11-2): also a shard whose end began
+    /// and that still holds orgs.
+    #[must_use]
+    pub fn list(&self) -> Vec<ShardView> {
+        lock(&self.inner.state)
+            .live
+            .values()
+            .map(|placed| ShardView {
+                name: placed.handle.name.clone(),
+                app: placed.handle.key.app.to_string_lossy().into_owned(),
+                binary: placed.handle.key.binary.iter().map(|byte| format!("{byte:02x}")).collect(),
+                generation: placed.handle.generation,
+                pid: placed.handle.pid,
+                slot: placed.handle.slot.map(|slot| slot.0),
+                shared: placed.shared,
+                cap: placed.handle.cap,
+                orgs: placed.orgs.clone(),
+                full: placed.full || placed.orgs.len() >= placed.handle.cap,
+                ending: placed.ending || placed.handle.has_ended(),
+            })
             .collect()
     }
 

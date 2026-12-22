@@ -362,6 +362,13 @@ impl AdminHooks for OrgOps {
         let task = ferrobase_spawn::spawn(package(inner, org, op));
         Box::pin(async move { task.await.map_err(|error| stopped(&error))? })
     }
+
+    fn on_shard_list(&self) -> OpFuture<'_> {
+        let shards = serde_json::to_value(self.inner.lifecycle.shard_list())
+            .map(|shards| json!({ "shards": shards }))
+            .map_err(|error| AdminError::new("internal", 500, format!("the list of the shards cannot be written: {error}")));
+        Box::pin(std::future::ready(shards))
+    }
 }
 
 /// The error of an op whose task stopped (the router stops).

@@ -477,6 +477,12 @@ impl Lifecycle {
         self.inner.halted()
     }
 
+    /// The shards of the placement, for `shard list` (R-11-2).
+    #[must_use]
+    pub fn shard_list(&self) -> Vec<crate::place::ShardView> {
+        self.inner.placement.list()
+    }
+
     /// The events of the lifecycle (a test seam).
     #[cfg(feature = "test-support")]
     #[must_use]

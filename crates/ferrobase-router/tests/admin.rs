@@ -224,8 +224,9 @@ async fn a1_each_op_through_the_cli() {
     assert!(!fixture.row("acme").await.hidden);
 
     // A plan change; with --now the hook runs once and the answer says that the org is offline for the build.
-    cli_ok(&root, &["org", "plan", "acme", "large"]).await;
+    let later = cli_ok(&root, &["org", "plan", "acme", "large"]).await;
     assert_eq!(fixture.row("acme").await.plan, "large");
+    assert!(later["note"].as_str().is_some_and(|note| note.contains("applies at the next open")), "{later}");
     let now = cli_ok(&root, &["org", "plan", "acme", "small", "--now"]).await;
     assert_eq!(fixture.row("acme").await.plan, "small");
     assert!(now["note"].as_str().is_some_and(|note| note.contains("offline")), "{now}");

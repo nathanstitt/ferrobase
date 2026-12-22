@@ -5195,7 +5195,7 @@ sudo -u ferrobase-router ferrobase-router --root /srv/ferrobase-router org list
 | `org plan <slug> <plan> [--now]` | Gives the org another plan. |
 | `org package <slug> <command> …` | A package operation (see "Package operations"). |
 | `org events <slug>` | The events of the org: the changes of the admin ops (for example `suspended`, `hidden`, `plan`), and `open`, `close`, `park` and `crash`. |
-| `shard list` | Answers `not_ready` in this version. |
+| `shard list` | The shards: for each one its `name`, its key (`app` and the `binary` SHA-256), `generation`, `pid`, `slot` (`Helper` mode), `shared`, `cap`, `orgs`, `full` (it holds `cap` orgs, or it answered that it is full) and `ending` (it ended or stops; no org goes there). |
 
 A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`, not first a hyphen). These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and a request has 30 s.
 
@@ -5391,7 +5391,6 @@ The router logs to stderr and to its own log database, `control/db/logs.sqlite` 
 - A live push of plan settings: a plan change applies at the next open.
 - A package operation without a copy of the data directory.
 - Mount and PID namespaces of each shard.
-- `shard list`.
 
 ## Restore a data directory: `ferrobase data new-id`
 

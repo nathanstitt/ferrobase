@@ -198,7 +198,7 @@ pub enum AdminOp {
         /// The slug.
         slug: String,
     },
-    /// The shards. Task 4 fills it; here it is `not_ready`.
+    /// The shards of the placement (R-11-2).
     #[serde(rename = "shard.list")]
     ShardList,
 }
@@ -326,6 +326,10 @@ pub trait AdminHooks: Send + Sync {
     fn on_package<'a>(&'a self, org: &'a OrgRow, op: &'a PackageOp) -> OpFuture<'a> {
         let _ = (org, op);
         Box::pin(std::future::ready(Err(AdminError::not_ready("org package"))))
+    }
+    /// `shard list` (R-11-2): `{"shards":[…]}`, one entry for each shard of the placement. By default `not_ready`.
+    fn on_shard_list(&self) -> OpFuture<'_> {
+        Box::pin(std::future::ready(Err(AdminError::not_ready("shard list"))))
     }
 }
 
@@ -477,7 +481,7 @@ impl Admin {
                 let op = PackageOp { command, specs, grants, grant_all, dry_run, allow_data_loss, files_gone };
                 self.package(&slug, &op).await
             }
-            AdminOp::ShardList => Err(AdminError::not_ready("shard list")),
+            AdminOp::ShardList => self.hooks.on_shard_list().await,
             AdminOp::OrgList => {
                 let orgs: Vec<Value> = self.store.orgs().await?.iter().map(org_view).collect();
                 Ok(json!({ "orgs": orgs }))
