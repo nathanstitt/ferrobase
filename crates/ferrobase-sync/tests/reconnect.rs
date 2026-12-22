@@ -485,17 +485,21 @@ async fn a_dependent_collection_gets_a_snapshot_and_its_feed_works() {
 #[tokio::test]
 async fn a_delta_of_more_than_10000_entries_gets_a_snapshot() {
     let server = serve().await;
+    // The start's raw SQL moved the number and the horizon: `since` starts there, so the snapshot below comes from the
+    // size of the delta and not from the horizon.
+    let base = server.database.seq().unwrap();
+    assert_eq!(server.database.horizon().unwrap(), base);
     let session = session_of(&server, &test_id("alice")).await;
     let many: Vec<Value> = (0..=MAX_DELTA_ENTRIES).map(|i| note(&test_id(&format!("m{i:05}")), "t", &test_id("bob"), true)).collect();
     write(&server, Value::Array(many));
     // Bob's private rows: alice reads none of them, but each is a delete of the delta.
     let mut client = resumed(&server, &test_id("alice"), &session).await;
-    let answer = sub(&mut client, "s", NOTES, json!({"since": 0})).await;
-    assert_eq!(answer, json!({"t": "snapshot", "sub": "s", "rows": [], "seq": 1}));
+    let answer = sub(&mut client, "s", NOTES, json!({"since": base})).await;
+    assert_eq!(answer, json!({"t": "snapshot", "sub": "s", "rows": [], "seq": base + 1}));
     write(&server, json!([delete(&test_id("m00000"))]));
     // 10 000 entries are a delta.
-    let delta = sub(&mut client, "d", NOTES, json!({"since": 1})).await;
-    assert_eq!(delta, json!({"t": "delta", "sub": "d", "since": 1, "seq": 2, "rows": [], "deletes": [test_id("m00000")]}));
+    let delta = sub(&mut client, "d", NOTES, json!({"since": base + 1})).await;
+    assert_eq!(delta, json!({"t": "delta", "sub": "d", "since": base + 1, "seq": base + 2, "rows": [], "deletes": [test_id("m00000")]}));
 }
 
 #[tokio::test]
