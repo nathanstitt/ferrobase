@@ -2128,8 +2128,8 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 
 - A `reader` member reads the mailbox and writes nothing: no state, no folder.
 - A writer changes the folder, the flags and `keywords` of a shared `states` row (not into `drafts`, and only to a folder of the same mailbox), and makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted. The author of a draft changes its flags and `keywords`, not its folder.
-- A guest reads nothing of a mailbox, also with a `members` row.
-- An `owner` of a mailbox, or a manager, writes its `members` rows. An owner of a shared mailbox writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
+- A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
+- An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
 - **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id.
 - A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
 - The `rule` addresses are the reconciler's: no client writes or deletes one.

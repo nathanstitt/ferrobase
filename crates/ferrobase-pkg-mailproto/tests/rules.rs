@@ -748,6 +748,54 @@ async fn a_guest_member_writes_nothing() {
     assert_eq!(stored(&fx, STATES, &fx.state, "seen"), Some(Value::Bool(true)));
 }
 
+/// SS3b (spec 9.1 and 11.3; whole-branch review I1): a guest who keeps an `owner` row of a shared mailbox (the reconciler
+/// keeps it, ruling T9) writes no `members` row and no `addresses` row of it. `eve` (a guest) is an owner of `sales`: she
+/// adds, changes and deletes no member row, and makes, changes and deletes no manual address. The twin: `fay` (an owner of
+/// `sales`, not a guest) does each write.
+#[tokio::test]
+async fn a_guest_owner_writes_no_member_or_address() {
+    let fx = fixture().await;
+    let fay_id = fx.h.make_user("fay", "member");
+    let system = fx.system();
+    for (id, user, role) in [("ms-eve", &fx.eve, "owner"), ("ms-fay", &fay_id, "owner"), ("ms-dan", &fx.dan, "reader")] {
+        let member = row(&[("id", text(&test_id(id))), ("mailbox", text(&fx.sales)), ("user", text(user)), ("role", text(role))]);
+        system.insert(MEMBERS, member).expect("a member row of sales");
+    }
+    let dan_row = test_id("ms-dan");
+    let member_of =
+        |id: &str, user: &str| row(&[("id", text(id)), ("mailbox", text(&fx.sales)), ("user", text(user)), ("role", text("reader"))]);
+    let address = |id: &str, local: &str| {
+        row(&[("id", text(id)), ("local_part", text(local)), ("domain", text(&fx.domain)), ("mailbox", text(&fx.sales))])
+    };
+    // A guest reads no row of the mailbox, so an update or a delete finds no row (the read rule holds it first); the
+    // write rule refuses it too. Both keep the row.
+    let blocked = |result: Result<Row, DataError>, what: &str| {
+        let error = result.expect_err(what);
+        assert!(matches!(error, DataError::Rule | DataError::NotFound), "{what}: {error}");
+    };
+    let (eve, fay) = (fx.user(&fx.eve), fx.user(&fay_id));
+
+    refused(eve.insert(MEMBERS, member_of(&test_id("ms-eve-cat"), &fx.cat)), "eve adds a member");
+    blocked(eve.update(MEMBERS, &dan_row, row(&[("role", text("member"))]), None), "eve changes a member row");
+    blocked(eve.delete(MEMBERS, &dan_row, None).map(|()| Row::new()), "eve deletes a member row");
+    refused(eve.insert(ADDRESSES, address(&test_id("a-eve"), "eve-help")), "eve makes an address");
+    blocked(eve.update(ADDRESSES, &fx.address_sales, row(&[("local_part", text("eve-sales"))]), None), "eve changes an address");
+    blocked(eve.delete(ADDRESSES, &fx.address_sales, None).map(|()| Row::new()), "eve deletes an address");
+    assert!(fx.system().get(MEMBERS, &test_id("ms-eve-cat")).expect("a read").is_none(), "eve added no member");
+    assert_eq!(stored(&fx, MEMBERS, &dan_row, "role"), Some(text("reader")));
+    assert!(fx.system().get(ADDRESSES, &test_id("a-eve")).expect("a read").is_none(), "eve made no address");
+    assert_eq!(stored(&fx, ADDRESSES, &fx.address_sales, "local_part"), Some(text("sales")));
+
+    passed(fay.insert(MEMBERS, member_of(&test_id("ms-fay-cat"), &fx.cat)), "fay adds a member");
+    passed(fay.update(MEMBERS, &dan_row, row(&[("role", text("member"))]), None), "fay changes a member row");
+    passed(fay.delete(MEMBERS, &dan_row, None), "fay deletes a member row");
+    let made = test_id("a-fay");
+    passed(fay.insert(ADDRESSES, address(&made, "fay-help")), "fay makes an address");
+    passed(fay.update(ADDRESSES, &made, row(&[("local_part", text("fay-desk"))]), None), "fay changes it");
+    passed(fay.delete(ADDRESSES, &made, None), "fay deletes it");
+    assert!(fx.system().get(MEMBERS, &dan_row).expect("a read").is_none(), "fay deleted the member row");
+}
+
 /// SS4 (spec 9.1, A2): a reader reads the state of the mailbox and writes none of it. `cat` reads the state row, the
 /// message and the folders; she sets no flag, moves no row, and makes, renames and deletes no folder. The twins: `bob` (a
 /// member) does each write.

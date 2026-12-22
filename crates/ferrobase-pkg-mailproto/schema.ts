@@ -86,9 +86,15 @@ function exactlyOne(a: Operand, b: Operand) {
 /** The local parts that only a manager gives to an address: the catch-all and the role names of RFC 2142. */
 const RESERVED_LOCAL_PARTS = ['*', 'postmaster', 'abuse']
 
-/** An owner of `mailbox` when `mailbox` is a shared mailbox (an address of a shared mailbox). */
+/** A user who is not a guest and is an `owner` of `mailbox`: the write test of its `members` rows [3]. A guest keeps an
+ * `owner` row (the reconciler does not remove it) but writes nothing of the mailbox (spec 11.3). */
+function owner(mailbox: Operand) {
+    return and(notAGuest(), memberOf(mailbox, 'owner'))
+}
+
+/** An owner of `mailbox` (not a guest) when `mailbox` is a shared mailbox (an address of a shared mailbox) [4]. */
 function sharedOwner(mailbox: Operand) {
-    return and(memberOf(mailbox, 'owner'), exists(mailboxes, (b) => and(eq(b.id, mailbox), eq(b.kind, 'shared'))))
+    return and(owner(mailbox), exists(mailboxes, (b) => and(eq(b.id, mailbox), eq(b.kind, 'shared'))))
 }
 
 /** A manager, or an owner of a shared mailbox who writes an address that is not reserved and is no user's email name. */
@@ -181,18 +187,18 @@ const members = collection({
     rules: {
         // [3]
         read: (row) => member(row.mailbox),
-        create: (row) => and(or(manager(), memberOf(row.mailbox, 'owner')), exactlyOne(row.user, row.group_id)),
+        create: (row) => and(or(manager(), owner(row.mailbox)), exactlyOne(row.user, row.group_id)),
         // The last-owner guard (ruling 10). An update runs on the stored row and on the new row, and in an update an
         // `exists` on this collection leaves out the row itself: so another owner row of the mailbox must exist, before
         // and after. The new-row check also stops a move of the row to a mailbox that the caller does not own.
         update: (row) =>
             and(
-                or(manager(), memberOf(row.mailbox, 'owner')),
+                or(manager(), owner(row.mailbox)),
                 exists(members, (m) => and(eq(m.mailbox, row.mailbox), eq(m.role, 'owner'))),
                 exactlyOne(row.user, row.group_id)
             ),
         // An owner row is changed to another role first (which needs another owner), then deleted.
-        delete: (row) => and(or(manager(), memberOf(row.mailbox, 'owner')), ne(row.role, 'owner')),
+        delete: (row) => and(or(manager(), owner(row.mailbox)), ne(row.role, 'owner')),
     },
 })
 
