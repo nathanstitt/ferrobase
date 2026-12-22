@@ -19,6 +19,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;
 use tracing::{Dispatch, Metadata, Span, Subscriber};
+use tracing_log::NormalizeEvent as _;
 use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::{Context, Filter, SubscriberExt as _};
@@ -141,7 +142,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for RoutingLayer {
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         let delivery = self.routes.delivery_of(event, &ctx);
-        if delivery.allows(event.metadata()) {
+        // A record of the `log` bridge has the target `log` in its static metadata; the filter reads its real target.
+        let normalized = event.normalized_metadata();
+        if delivery.allows(normalized.as_ref().unwrap_or_else(|| event.metadata())) {
             delivery.deliver(event, &ctx);
         }
     }
@@ -238,7 +241,8 @@ impl LogRoutes {
             tracing_subscriber::fmt::layer().with_writer(writer).with_ansi(false).log_internal_errors(false).with_filter(STDERR_LEVEL)
         });
         let routing = RoutingLayer { routes: Arc::clone(&routes) }.with_filter(RouteFilter { routes: Arc::clone(&routes) });
-        let dispatch = Dispatch::new(tracing_subscriber::registry().with(extra).with(routing).with(stderr));
+        // The hold is the outermost layer: a held record reaches none of the others (`crate::held`).
+        let dispatch = Dispatch::new(tracing_subscriber::registry().with(extra).with(routing).with(stderr).with(crate::held::Hold));
         LogRoutes { routes, dispatch }
     }
 
@@ -343,6 +347,71 @@ mod tests {
         assert_eq!(lines.len(), 2, "{text}");
         assert!(lines[0].contains("org{org=acme}") && lines[0].contains("line of acme"), "{text}");
         assert!(!lines[1].contains("org{") && lines[1].contains("line of the process"), "{text}");
+    }
+
+    /// A record of the `log` crate through the bridge, the form in which `tungstenite` logs each frame at `TRACE`.
+    fn bridged(level: tracing_log::log::Level, target: &str, marker: &str) {
+        tracing_log::format_trace(&tracing_log::log::Record::builder().args(format_args!("{marker}")).level(level).target(target).build())
+            .expect("traced");
+    }
+
+    /// The hold (`crate::held`) is the outermost layer: a held record reaches no layer of the routes (the stderr layer,
+    /// the log database of the process, the test layer), also when each of them takes `TRACE`. A target of another crate
+    /// (`tungstenite`, or one that no table names) is held above `DEBUG`, `rustls` above `ERROR`; our own targets keep
+    /// `TRACE`. Bridged and native records alike.
+    #[test]
+    fn a_held_record_reaches_no_layer() {
+        use tracing_log::log::Level;
+        use tracing_subscriber::Layer as _;
+        ferrobase_testlog::keep_call_sites_open();
+        let stderr = Buffer::default();
+        let tested = Buffer::default();
+        let test_layer = {
+            let tested = tested.clone();
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || tested.clone())
+                .with_ansi(false)
+                .log_internal_errors(false)
+                .with_filter(tracing::level_filters::LevelFilter::TRACE)
+        };
+        let routes = super::LogRoutes::build(
+            Some({
+                let stderr = stderr.clone();
+                move || stderr.clone()
+            }),
+            Some(Box::new(test_layer)),
+        );
+        let data = tempfile::tempdir().expect("a directory");
+        let config = crate::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::TRACE, keep_days: 14 };
+        routes.process().open_database(data.path(), config).expect("the log database opens");
+        tracing::dispatcher::with_default(routes.dispatch(), || {
+            bridged(Level::Trace, "tungstenite::protocol", "frame-marker");
+            bridged(Level::Trace, "some_foreign_crate::module", "foreign-trace-marker");
+            bridged(Level::Warn, "rustls::msgs::handshake", "rustls-warn-marker");
+            tracing::trace!(target: "some_foreign_crate::native", "native-foreign-trace-marker");
+            bridged(Level::Debug, "tungstenite::protocol", "tungstenite-debug-twin");
+            bridged(Level::Debug, "some_foreign_crate::module", "foreign-debug-twin");
+            bridged(Level::Error, "rustls::common_state", "rustls-error-twin");
+            bridged(Level::Trace, "ferrobase_sync::server", "own-trace-twin");
+            tracing::trace!(target: "ferrobase::route_test", "native-own-trace-twin");
+        });
+        routes.process().stop();
+        let data = std::fs::canonicalize(data.path()).expect("the directory");
+        let query = crate::read::Query { min_level: tracing::Level::TRACE, since: None, grep: None, limit: 100 };
+        let (lines, _) = crate::read::read(&crate::database::log_file(&data), &query, 0).expect("the log rows");
+        let rows: Vec<String> = lines.iter().map(|line| line.message.clone()).collect();
+        let tested = String::from_utf8_lossy(&tested.0.lock().unwrap()).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr.0.lock().unwrap()).into_owned();
+        for held in ["frame-marker", "foreign-trace-marker", "rustls-warn-marker", "native-foreign-trace-marker"] {
+            assert!(!tested.contains(held), "{held} in the test layer: {tested}");
+            assert!(!stderr.contains(held), "{held} on stderr: {stderr}");
+            assert!(!rows.iter().any(|row| row == held), "{held} in the log database: {rows:?}");
+        }
+        for kept in ["tungstenite-debug-twin", "foreign-debug-twin", "rustls-error-twin", "own-trace-twin", "native-own-trace-twin"] {
+            assert!(tested.contains(kept), "{kept} in the test layer: {tested}");
+            assert!(rows.iter().any(|row| row == kept), "{kept} in the log database: {rows:?}");
+        }
+        assert!(stderr.contains("rustls-error-twin"), "the stderr layer (at INFO) writes the error of rustls: {stderr}");
     }
 
     /// The longest wait of a thread of the test below; a failure path only.
