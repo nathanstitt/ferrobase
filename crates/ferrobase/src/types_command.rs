@@ -747,11 +747,62 @@ mod tests {
         let users = "\n    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'nickname']),\n";
         assert!(generated.fields.contains(users), "{}", generated.fields);
         assert!(generated.env.contains("import type appUsers from '../../../users'\n"), "{}", generated.env);
+        // The import makes the file a module: no `export {}` beside it.
+        assert!(!generated.env.contains("export {}"), "{}", generated.env);
         assert!(
             generated.env.contains("    interface AppUsers {\n        users: (typeof appUsers)['users']\n    }\n"),
             "{}",
             generated.env
         );
+    }
+
+    /// A JS package `name` of `origin` whose directory is `dir`.
+    fn js_package(name: &str, origin: Origin, dir: &str) -> Package {
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+        let manifest = CompiledManifest {
+            format_version: MANIFEST_FORMAT,
+            kind: PackageKind::Js,
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: "a test package".to_string(),
+            peer_versions: [("ferrobase".to_string(), "*".to_string())].into(),
+            optional_peers: Vec::new(),
+            peer_sources: BTreeMap::new(),
+            schema: None,
+            migrations: None,
+            server: None,
+            seed: None,
+            config: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            capabilities: Capabilities::default(),
+            client: ClientParts::default(),
+            native_modules: Vec::new(),
+        };
+        Package {
+            name: PackageName::parse(name).unwrap(),
+            source: crate::app::PackageSource::Local { dir: PathBuf::from(dir) },
+            manifest,
+            origin,
+            grants: ferrobase_data::grants::Grants::default(),
+        }
+    }
+
+    /// The path to `<app>/users`: `../../../users` from `packages/<p>/server`, and the relative path from the `server`
+    /// directory of a local package outside `<app>/packages`.
+    #[test]
+    fn the_users_import_of_a_package_inside_and_outside_packages() {
+        let app = App {
+            dir: PathBuf::from("/srv/app"),
+            schema: crate::core_package::schema(&[]).unwrap(),
+            packages: vec![
+                js_package("notes", Origin::App, "/srv/app/packages/notes"),
+                js_package("crm", Origin::Operator, "/srv/ops/crm"),
+            ],
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
+        };
+        assert_eq!(users_import(&app, &PackageName::parse("notes").unwrap()), "../../../users");
+        assert_eq!(users_import(&app, &PackageName::parse("crm").unwrap()), "../../../app/users");
     }
 
     /// A package named `core` gets its own collection `core/things` once and each built-in collection once: the name
