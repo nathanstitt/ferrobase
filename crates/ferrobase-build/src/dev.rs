@@ -27,6 +27,7 @@ use rolldown_dev::DevEngine;
 use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::AssetSink;
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::diagnostic::Diagnostic;
@@ -681,6 +682,7 @@ impl Core {
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let uniwind = Uniwind::detect(&app)?;
+        let absorbed = AbsorbedAliases::of_app(&app, Side::Web)?;
         let runtime = if options.fast_refresh { preamble::refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         // A name only: the engine writes nothing (`skip_write`).
@@ -695,6 +697,7 @@ impl Core {
             tsconfig: tsconfig.as_ref(),
             public: &public,
             uniwind: uniwind.as_ref(),
+            absorbed: &absorbed,
             react_compiler,
             cache: cache.as_ref(),
             watch: &options.watch,

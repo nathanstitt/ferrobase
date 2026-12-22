@@ -844,15 +844,17 @@ async fn fixture_bundle_builds_for_each_platform() {
         assert_eq!(output.manifest.bytecode_version, Some(BYTECODE_VERSION), "{name}");
         assert_eq!(bytecode_version(&hbc.join("bundle.hbc")).unwrap(), BYTECODE_VERSION, "{name}");
         // Hermes compiled the output of React Compiler. The compiler read each script of the fixture that the
-        // bundle has (all of app/ and lib/ but the web file), and so no file of node_modules.
+        // bundle has (all of app/ and lib/, with their subdirectories, but the web file), and so no file of node_modules.
         let report = &output.react_compiler;
         assert_eq!(report.state, "on", "{name}");
         assert!(report.compiled_files > 0 && report.failed_files == 0, "{name}: {report:?}");
         assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{name}: {:?}", output.warnings);
         let own = ["app", "lib"]
             .iter()
-            .flat_map(|dir| std::fs::read_dir(app.join(dir)).unwrap())
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .flat_map(|dir| walkdir::WalkDir::new(app.join(dir)))
+            .map(Result::unwrap)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|f| (f.ends_with(".ts") || f.ends_with(".tsx")) && !f.contains(".web."))
             .count();
         let read = report.compiled_files + report.unchanged_files + report.already_compiled_files + report.failed_files;
@@ -909,6 +911,15 @@ async fn fixture_bundle_builds_for_each_platform() {
         // is checked on the installed file below.
         assert!(code.contains("init_getShadowNodeFromRef"), "{name}: gesture-handler's getShadowNodeFromRef is not in the bundle");
         assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
+        // G42 (e2e-native/maestro/safe-area.yaml): the routes of One's <Stack> and <Tabs> are in the bundle, and the
+        // fixture, which does not list react-native-safe-area-context, gets One's copy and no view of the npm package.
+        for marker in ["MARKER_SAFE_AREA_STACK", "MARKER_SAFE_AREA_TABS"] {
+            assert!(code.contains(marker), "{name}: the route of {marker} is not in the bundle");
+        }
+        assert!(code.contains("OneNativeSafeAreaProvider"), "{name}: One's safe area provider is not in the bundle");
+        for npm in ["RNCSafeAreaProvider", "RNCSafeAreaView"] {
+            assert!(!code.contains(npm), "{name}: the bundle has {npm} of the npm package");
+        }
         // G43: the pan box of the gesture screen, whose callbacks run on the UI runtime (e2e-native/maestro/gesture.yaml).
         assert!(code.contains("\"pan-box\""), "{name}: the pan box of the gesture screen is not in the bundle");
         // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
@@ -943,5 +954,56 @@ async fn a_production_bundle_has_no_dev_server_lookup() {
         // imports React Native's `symbolicateStackTrace`, which calls `getDevServer` in a production bundle too.
         assert!(!code.contains("__ferrobase_dev_server__"), "{name}: the production bundle reads the dev shell's answer");
         assert!(!code.contains("Devtools/getDevServer"), "{name}: the production bundle has the module of the dev server lookup");
+    }
+}
+
+/// A route that imports `useSafeAreaInsets` from One and from `react-native-safe-area-context`, and logs whether both
+/// are the same function.
+const SAFE_AREA_ROUTE: &str = "import { Stack, useSafeAreaInsets as oneInsets } from 'one'
+import { useSafeAreaInsets as npmInsets } from 'react-native-safe-area-context'
+export default function SafeArea() {
+    console.log('MARKER_SAFE_AREA', npmInsets === oneInsets)
+    return <Stack />
+}
+";
+
+/// The number of modules in `code` that define `useSafeAreaInsets` (the bundle renames a second one with `$`).
+fn safe_area_defs(code: &str) -> usize {
+    code.matches("function useSafeAreaInsets(").count() + code.matches("function useSafeAreaInsets$").count()
+}
+
+/// G42: an app that does not list `react-native-safe-area-context` gets One's own copy, as One aliases it. One's
+/// autolinking leaves the npm package's native code out of the binary, so its view configs must not be in the bundle.
+#[tokio::test]
+async fn safe_area_unlisted_resolves_to_ones_copy() {
+    let (_work, app) = app();
+    std::fs::write(app.join("app/safe-area.tsx"), SAFE_AREA_ROUTE).unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("MARKER_SAFE_AREA"), "{name}: the route is not in the bundle");
+        assert!(code.contains("OneNativeSafeAreaProvider"), "{name}: One's safe area provider is not in the bundle");
+        for npm in ["RNCSafeAreaProvider", "RNCSafeAreaView"] {
+            assert!(!code.contains(npm), "{name}: the bundle has {npm} of the npm package");
+        }
+        assert_eq!(safe_area_defs(&code), 1, "{name}: the number of modules that define useSafeAreaInsets");
+    }
+}
+
+/// R1: an app that lists `react-native-safe-area-context` keeps the npm copy, as One does.
+#[tokio::test]
+async fn safe_area_listed_keeps_the_npm_copy() {
+    let (_work, app) = app();
+    std::fs::write(app.join("app/safe-area.tsx"), SAFE_AREA_ROUTE).unwrap();
+    let file = app.join("package.json");
+    let mut package: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    package["dependencies"]["react-native-safe-area-context"] = serde_json::Value::from("5.11.1");
+    std::fs::write(&file, serde_json::to_string_pretty(&package).unwrap()).unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("MARKER_SAFE_AREA"), "{name}: the route is not in the bundle");
+        assert!(code.contains("RNCSafeAreaProvider"), "{name}: the bundle has no RNCSafeAreaProvider of the npm package");
+        assert_eq!(safe_area_defs(&code), 2, "{name}: the npm copy and One's copy each define useSafeAreaInsets");
     }
 }

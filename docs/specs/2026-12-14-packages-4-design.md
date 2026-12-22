@@ -327,6 +327,8 @@ export default defineManifest({
 <app>/
     package.json            # "ferrobase": { "packages": ["mail", "@acme/ferrobase-crm"] }
     app/                    # the shell's own client routes (One file routes)
+    users.ts                # optional: the extra fields of the built-in collection users
+    migrations/             # the app's own migrations: only the extra fields of users
     packages/
         notes/
             manifest.ts
@@ -342,6 +344,7 @@ export default defineManifest({
 - Each directory of `packages/` with a `manifest.ts` is a package of the base set, of source `local`. A directory with no `manifest.ts` is an error (`manifest_missing`): a package that has no manifest is a mistake, not a choice.
 - `ferrobase.packages` in `package.json` lists the other packages of the base set. An entry with `@` or `/` is an npm package that the developer installed into `node_modules` with the package manager of the app. A bare name is a Rust package of the binary.
 - `<app>/server/` is removed. Its code moves into the server entry of a package. The example app's `server/` moves to `example/packages/notes/server/`.
+- `users.ts` declares the extra fields of `users`; `ferrobase migrate generate --package app` writes their migrations into `migrations/`; the ledger owner is `app`; built-in files run first, then the app files, then the packages. An app file may only add or drop its own columns of `users` (`app_file_refused`). The name `app` is reserved, so no package has it. The main README has the section "Extra fields of users".
 
 ### 11.2 The data directory
 

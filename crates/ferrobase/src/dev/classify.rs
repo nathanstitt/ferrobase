@@ -273,7 +273,10 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // The seed of a package and its assets are read by the server build only (plan 4d, ruling 56).
     let seed = package && ((parts.len() == 3 && name == "seed.ts") || (parts.len() >= 3 && folded[2] == "seed-assets"));
     let server_code = top == "server" || (top == "packages" && parts.len() >= 3 && folded[2] == "server") || seed;
-    let migration = package && parts.len() >= 3 && folded[2] == "migrations";
+    // The migrations of a package, and the app's own (`<app>/migrations`, the extra fields of `users`).
+    let migration = (package && parts.len() >= 3 && folded[2] == "migrations") || (top == "migrations" && parts.len() >= 2);
+    // `<app>/users.ts` declares the extra fields of `users`. A new one is in no `server_read` yet (no bundle read it).
+    let users_extension = parts.len() == 1 && name == ferrobase_build::USERS_FILE;
     // Production's route walk reads each `.ts` and `.tsx` file under `app/`, also in a dot directory. A Delete can be
     // of a directory (also one with a dot in its name, `app/v1.2`) that held routes that no batch named.
     let route_name = name.ends_with(".ts") || name.ends_with(".tsx");
@@ -289,6 +292,7 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let server = (package && parts.len() == 3 && (name == "schema.ts" || name == "manifest.ts"))
         || server_code
         || migration
+        || users_extension
         || (mail && comes_or_goes)
         || (package && parts.len() == 2 && comes_or_goes)
         || (resolves && (parts.len() == 1 || package))
@@ -441,6 +445,13 @@ mod tests {
             // Only a directory `server/` of a package is server code: a `server.ts` is a file of the package.
             ("packages/notes/server.ts", Update, "web style"),
             ("packages/notes/migrations/0002_x.sql", Create, "server"),
+            // The extra fields of `users` (`users.ts`, also a new one that no bundle read yet) and the app's migrations.
+            ("users.ts", Create, "server web"),
+            ("users.ts", Update, "server web"),
+            ("users.ts", Delete, "server web"),
+            ("migrations/0001_nickname.sql", Create, "server"),
+            ("migrations/0001_nickname.sql", Update, "server"),
+            ("lib/users.ts", Update, "web style"),
             ("/w/linked/notes/schema.ts", Update, "server web style"),
             // A package that is a link to a directory outside the app: its server code and its manifest are the app's.
             ("/w/linked/notes/server/index.ts", Update, "server"),
@@ -716,6 +727,12 @@ mod tests {
         assert_eq!(got, expected);
         let got = classify(&layout(), &FileChange { path: path_of("Packages/notes/Schema.ts"), kind: ChangeKind::Update });
         let expected = if cfg!(target_os = "macos") { classes("server web style") } else { classes("web") };
+        assert_eq!(got, expected);
+        let got = classify(&layout(), &FileChange { path: path_of("Users.ts"), kind: ChangeKind::Update });
+        let expected = if cfg!(target_os = "macos") { classes("server web") } else { classes("web") };
+        assert_eq!(got, expected);
+        let got = classify(&layout(), &FileChange { path: path_of("Migrations/0001_x.sql"), kind: ChangeKind::Create });
+        let expected = if cfg!(target_os = "macos") { classes("server") } else { classes("web") };
         assert_eq!(got, expected);
     }
 

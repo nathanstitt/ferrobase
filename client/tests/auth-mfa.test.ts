@@ -122,6 +122,43 @@ describe('the pending step', () => {
             await forced.stop()
         }
     })
+
+    it('the forced enrolment gives the recovery codes also when the local store cannot keep the session', async () => {
+        const forced = await startAuthServer({ set: ['auth.otp.enabled=true'] })
+        try {
+            expect((await forced.cli(['settings', 'set', 'requireMfa', 'true'])).ok).toBe(true)
+            await forced.createUser('faye')
+            // A key store that refuses each write: the server turns the second factor on, but this client cannot keep
+            // the refresh token of the session.
+            const refusing = {
+                get: async () => null,
+                set: async () => {
+                    throw new Error('the key store is locked')
+                },
+            }
+            const auth = createAuth({ url: forced.url, storage: refusing, plainStorage: memoryStorage() })
+            await auth.signIn('faye@example.test', PASSWORD)
+            expect(auth.pending?.purpose).toBe('mfa_enrol')
+            const { secret } = await auth.startMfaEnrol()
+            const confirmed = await auth.confirmMfaEnrol(await forced.totpCode(secret))
+            expect(confirmed.recoveryCodes).toHaveLength(10)
+            expect(confirmed.session).toBeUndefined()
+            expect(confirmed.sessionError).toBeInstanceOf(FerrobaseError)
+            expect(confirmed.sessionError?.code).toBe('storage')
+            expect(confirmed.sessionError?.message).toContain('the key store is locked')
+            // The pending step was used on the server: the state does not stay `pending`.
+            expect(auth.state).toBe('signedOut')
+            expect(auth.pending).toBeNull()
+            // The codes that the call gave are the user's codes: one signs in.
+            const again = newAuth(forced)
+            await again.signIn('faye@example.test', PASSWORD)
+            expect(again.pending?.purpose).toBe('mfa_verify')
+            await again.verifyMfa({ recoveryCode: confirmed.recoveryCodes[0] ?? '' })
+            expect(again.state).toBe('signedIn')
+        } finally {
+            await forced.stop()
+        }
+    })
 })
 
 describe('MFA of a signed-in user', () => {
