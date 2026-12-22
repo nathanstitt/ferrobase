@@ -155,6 +155,11 @@ pub struct AuditSet {
     entries: BTreeMap<CollectionName, AuditEntry>,
     /// The collections of `entries` that a JS entry registered.
     provided: BTreeSet<CollectionName>,
+    /// The number of the live generation whose server code gave the provided part (0: the first generation). The writer
+    /// refuses to replace the set with a provided part of an older generation ([`Database::install_audit`]).
+    ///
+    /// [`Database::install_audit`]: crate::Database::install_audit
+    stamp: u64,
 }
 
 impl AuditSet {
@@ -162,7 +167,13 @@ impl AuditSet {
     /// ([`AuditSet::checked`]) refuse two entries of one collection.
     #[must_use]
     pub fn new(entries: impl IntoIterator<Item = (CollectionName, AuditEntry)>) -> AuditSet {
-        AuditSet { entries: entries.into_iter().collect(), provided: BTreeSet::new() }
+        AuditSet { entries: entries.into_iter().collect(), provided: BTreeSet::new(), stamp: 0 }
+    }
+
+    /// The number of the live generation whose server code gave the provided part (0 for a set with no install).
+    #[must_use]
+    pub fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     /// The declared set of `registrations`, each checked against `schema` (the merged schema of the app).
@@ -204,7 +215,7 @@ impl AuditSet {
     #[must_use]
     pub fn declared(&self) -> AuditSet {
         let entries = self.entries.iter().filter(|(name, _)| !self.provided.contains(*name));
-        AuditSet { entries: entries.map(|(name, entry)| (name.clone(), entry.clone())).collect(), provided: BTreeSet::new() }
+        AuditSet { entries: entries.map(|(name, entry)| (name.clone(), entry.clone())).collect(), provided: BTreeSet::new(), stamp: 0 }
     }
 
     /// The entry of `collection`, when the audit log records it.
@@ -227,13 +238,14 @@ impl AuditSet {
 
 impl Schema {
     /// The audit set of this schema with `provided` (the JS entries of the current server code) in the place of its
-    /// provided part: its declared part stays. Each entry is checked against this schema.
+    /// provided part: its declared part stays. Each entry is checked against this schema. `stamp` is the number of the
+    /// live generation whose server code gave `provided` ([`AuditSet::stamp`]).
     ///
     /// # Errors
     ///
     /// `audit_registration` for the first entry that [`AuditSet::add`] refuses.
-    pub fn audit_with(&self, provided: &[AuditRegistration]) -> Result<AuditSet, AuditRegistrationError> {
-        let mut set = self.audit().declared();
+    pub fn audit_with(&self, provided: &[AuditRegistration], stamp: u64) -> Result<AuditSet, AuditRegistrationError> {
+        let mut set = AuditSet { stamp, ..self.audit().declared() };
         for registration in provided {
             set.add(self, registration, true)?;
         }

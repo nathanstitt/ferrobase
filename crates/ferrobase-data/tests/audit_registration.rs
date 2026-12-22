@@ -184,13 +184,13 @@ fn a_parent_that_the_cheap_check_does_not_prove_wider_is_accepted() {
 fn audit_with_replaces_the_provided_part_only() {
     let declared = AuditSet::checked(&schema(), &[reg("teams", &["name"], None)]).unwrap();
     let mut schema = schema_with(declared.clone());
-    let first = schema.audit_with(&[reg("projects", &["name"], None)]).unwrap();
+    let first = schema.audit_with(&[reg("projects", &["name"], None)], 1).unwrap();
     assert_eq!(addresses(&first), ["demo/projects", "demo/teams"]);
-    assert_eq!(first.declared(), declared);
+    assert_eq!((first.declared(), first.stamp()), (declared, 1));
     schema.set_audit(first);
-    let second = schema.audit_with(&[reg("boards", &["name"], None)]).unwrap();
-    assert_eq!(addresses(&second), ["demo/boards", "demo/teams"]);
-    let error = schema.audit_with(&[reg("teams", &["name"], None)]).unwrap_err();
+    let second = schema.audit_with(&[reg("boards", &["name"], None)], 2).unwrap();
+    assert_eq!((addresses(&second), second.stamp()), (vec!["demo/boards".to_string(), "demo/teams".to_string()], 2));
+    let error = schema.audit_with(&[reg("teams", &["name"], None)], 3).unwrap_err();
     assert_eq!(error.reason, "the collection demo/teams is registered two times");
 }
 
@@ -225,11 +225,11 @@ fn an_install_changes_the_set_of_the_next_batches_only() {
     let (db, _dir) = open();
     assert_eq!(insert_and_count(&db, "demo/projects", "p1"), 0, "before the install, projects is not recorded");
 
-    db.install_audit(vec![reg("projects", &["name"], None)]).unwrap();
+    assert!(db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap());
     assert_eq!(addresses(db.schema().audit()), ["demo/projects", "demo/teams"]);
     assert_eq!(insert_and_count(&db, "demo/projects", "p2"), 1, "after the install, a write of projects writes its row");
 
-    db.install_audit(Vec::new()).unwrap();
+    assert!(db.install_audit(Vec::new(), 2).unwrap());
     assert_eq!(addresses(db.schema().audit()), ["demo/teams"]);
     assert_eq!(insert_and_count(&db, "demo/projects", "p3"), 0, "after the install that drops it, no row");
     assert_eq!(insert_and_count(&db, "demo/teams", "t1"), 1, "the declared part stays");
@@ -239,9 +239,9 @@ fn an_install_changes_the_set_of_the_next_batches_only() {
 #[test]
 fn a_refused_install_keeps_the_set() {
     let (db, _dir) = open();
-    db.install_audit(vec![reg("projects", &["name"], None)]).unwrap();
+    db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap();
 
-    let error = db.install_audit(vec![reg("boards", &["name"], None), reg("projects", &["nope"], None)]).unwrap_err();
+    let error = db.install_audit(vec![reg("boards", &["name"], None), reg("projects", &["nope"], None)], 2).unwrap_err();
 
     assert_eq!(
         (error.code, error.message.as_str()),
@@ -250,4 +250,26 @@ fn a_refused_install_keeps_the_set() {
     assert_eq!(addresses(db.schema().audit()), ["demo/projects", "demo/teams"]);
     assert_eq!(insert_and_count(&db, "demo/boards", "b1"), 0);
     assert_eq!(insert_and_count(&db, "demo/projects", "p1"), 1);
+}
+
+/// R10 (fix round 1 of Task 4): installs can arrive out of order. A follower that read an old pool can queue its install
+/// behind the hold of an operation that installed the set of a newer generation. An install with an older stamp changes
+/// nothing and answers `false`: the newer set stays. An install with the same stamp, or a newer one, replaces it.
+#[test]
+fn an_install_of_an_older_generation_keeps_the_newer_set() {
+    let (db, _dir) = open();
+    assert!(db.install_audit(vec![reg("projects", &["name"], None)], 2).unwrap());
+
+    let installed = db.install_audit(vec![reg("boards", &["name"], None)], 1).unwrap();
+
+    assert!(!installed, "an older install answers false");
+    assert_eq!(
+        (addresses(db.schema().audit()), db.schema().audit().stamp()),
+        (vec!["demo/projects".to_string(), "demo/teams".to_string()], 2)
+    );
+    assert_eq!(insert_and_count(&db, "demo/boards", "b1"), 0, "the older set is not installed");
+    assert_eq!(insert_and_count(&db, "demo/projects", "p1"), 1, "the newer set stays");
+
+    assert!(db.install_audit(vec![reg("boards", &["name"], None)], 2).unwrap(), "the same stamp installs");
+    assert_eq!(addresses(db.schema().audit()), ["demo/boards", "demo/teams"]);
 }

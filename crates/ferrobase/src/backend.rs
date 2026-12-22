@@ -1004,8 +1004,9 @@ pub(crate) fn finish_backend(
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
         // The audit entries of the JS packages (registry `ferrobase.audit`), before the first write of a client or of server
-        // code. The load checked them against this schema, so a refusal here is a bug: the start stops.
-        ferrobase_js::audit::install(&pool, &database).map_err(|error| {
+        // code. The load checked them against this schema, so a refusal here is a bug: the start stops. The stamp is 0, the
+        // number of the first live generation.
+        ferrobase_js::audit::install(&pool, &database, 0).map_err(|error| {
             StartFailure::After(anyhow::anyhow!("the audit entries of the server code were not installed: {}", error.message))
         })?;
         hub.attach_server_code(pool.clone());

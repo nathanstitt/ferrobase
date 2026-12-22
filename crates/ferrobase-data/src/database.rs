@@ -3444,11 +3444,13 @@ pub(crate) enum WriterCommand {
         reply: Sender<Result<crate::files::FilesAnswer, DbError>>,
     },
     /// Replaces the provided part of the audit set (`Database::install_audit`): the writer checks the entries against its
-    /// own schema, then serves a copy of it with the new set. No transaction: the next batch reads the new set.
+    /// own schema, then serves a copy of it with the new set. No transaction: the next batch reads the new set. A
+    /// `stamp` older than the stamp of the set of the writer changes nothing (the answer is `false`).
     Audit {
         provided: Vec<crate::audit::AuditRegistration>,
+        stamp: u64,
         span: crate::TraceContext,
-        reply: Sender<Result<(), crate::audit::AuditRegistrationError>>,
+        reply: Sender<Result<bool, crate::audit::AuditRegistrationError>>,
     },
     /// Replaces the live watches of a package (`Database::watch`): its own small transaction on `_horizons` only, with
     /// no sequence number and no `Commit`. The writer then holds the watch set of the table.
@@ -4576,16 +4578,28 @@ fn writer_loop(
                 let answer = answer.map(|set| watched = Arc::new(set));
                 let _ = reply.send(answer);
             }
-            WriterCommand::Audit { provided, span, reply } => {
+            WriterCommand::Audit { provided, stamp, span, reply } => {
                 let _entered = span.enter();
                 // The schema of the writer, not the one that the caller read: an operation can have replaced it. Each batch
                 // reads the set once, from `schema`, so a batch runs with the old set or with the new one, never both.
-                let answer = schema.audit_with(&provided).map(|audit| {
-                    let mut next = (*schema).clone();
-                    next.set_audit(audit);
-                    schema = Arc::new(next);
-                    served.install((schema.clone(), packages.clone()));
-                });
+                let current = schema.audit().stamp();
+                let answer = if stamp < current {
+                    tracing::debug!(
+                        event = "audit_install_stale",
+                        stamp,
+                        current,
+                        "audit_install_stale: the audit entries of an older generation are not installed; the newer set stays"
+                    );
+                    Ok(false)
+                } else {
+                    schema.audit_with(&provided, stamp).map(|audit| {
+                        let mut next = (*schema).clone();
+                        next.set_audit(audit);
+                        schema = Arc::new(next);
+                        served.install((schema.clone(), packages.clone()));
+                        true
+                    })
+                };
                 let _ = reply.send(answer);
             }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
@@ -8520,14 +8534,19 @@ impl Database {
     /// each entry against its own schema, which an operation can have replaced since the caller read the entries. The
     /// declared part (the Rust packages) stays.
     ///
+    /// `stamp` is the number of the live generation whose server code gave `provided`. Installs can arrive out of order
+    /// (an install of a follower that read an old pool, queued behind the hold of an operation that installed a newer
+    /// set), so the writer ignores a `stamp` older than the stamp of its set and answers `false`; else `true`.
+    ///
     /// # Errors
     ///
     /// `audit_registration` for an entry that the checks refuse: the set does not change. `server_busy` when the writer
     /// has stopped.
-    pub fn install_audit(&self, provided: Vec<crate::audit::AuditRegistration>) -> Result<(), DbError> {
+    pub fn install_audit(&self, provided: Vec<crate::audit::AuditRegistration>, stamp: u64) -> Result<bool, DbError> {
         let stopped = || DbError::from(&writer_gone());
         let (reply, answer) = mpsc::channel();
-        self.writer.send(WriterCommand::Audit { provided, span: crate::TraceContext::capture(), reply }).map_err(|_| stopped())?;
+        let command = WriterCommand::Audit { provided, stamp, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| stopped())?;
         answer.recv().map_err(|_| stopped())?.map_err(|error| DbError {
             code: error.code(),
             message: error.to_string(),

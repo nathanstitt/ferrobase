@@ -85,15 +85,16 @@ pub fn provided(pool: &Pool) -> Result<Vec<AuditRegistration>, RegistryError> {
 }
 
 /// Gives the entries of the current generation of `pool` to the writer of `database`: each batch after the answer
-/// records them. It blocks on the writer.
+/// records them. `stamp` is the number of the live generation that serves `pool`; the writer ignores an install older
+/// than its set and answers `false` (`Database::install_audit`). It blocks on the writer.
 ///
 /// # Errors
 ///
 /// `registry_form` as for [`provided`]; `audit_registration` when the writer refuses an entry (its schema changed since
 /// the load); `server_busy` when the writer has stopped.
-pub fn install(pool: &Pool, database: &Database) -> Result<(), DbError> {
+pub fn install(pool: &Pool, database: &Database, stamp: u64) -> Result<bool, DbError> {
     let provided = provided(pool).map_err(|error| DbError { code: error.code(), message: error.to_string(), field: None, reason: None })?;
-    database.install_audit(provided)
+    database.install_audit(provided, stamp)
 }
 
 /// The follower of the swaps of the server code: after each change of its watch, it installs the entries of the current
@@ -110,12 +111,14 @@ impl AuditFollower {
     }
 }
 
-/// The current pool of the server, or `None` when the server stops.
-pub type CurrentPool = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
+/// The number of the current live generation and its pool, read together, or `None` when the server stops.
+pub type CurrentPool = Arc<dyn Fn() -> Option<(u64, Arc<Pool>)> + Send + Sync>;
 
 /// Starts the follower on the current tokio runtime: after each change of `swaps` (a swap of the server code, or of the
-/// pool), it installs the entries of `pool()` on the writer of `database`. Between a swap and its install, a batch
-/// records the old set (plan risk R3). The task ends when `swaps` ends, `pool()` gives `None`, or the database is gone.
+/// pool), it installs the entries of the pool of `pool()` on the writer of `database`, with the number of its
+/// generation as the stamp. Between a swap and its install, a batch records the old set (plan risk R3). An install that
+/// an operation made old before the writer ran it changes nothing (`audit_install_stale`, debug). The task ends when
+/// `swaps` ends, `pool()` gives `None`, or the database is gone.
 ///
 /// # Errors
 ///
@@ -131,11 +134,18 @@ pub fn follow(pool: CurrentPool, mut swaps: watch::Receiver<u64>, database: Weak
     let context = crate::TraceContext::capture();
     let task = async move {
         while swaps.changed().await.is_ok() {
-            let (Some(pool), Some(database)) = (pool(), database.upgrade()) else { return };
+            let (Some((stamp, pool)), Some(database)) = (pool(), database.upgrade()) else { return };
             let context = crate::TraceContext::capture();
-            let installed = ferrobase_log::spawn_blocking(move || context.run(|| install(&pool, &database))).await;
+            let installed = ferrobase_log::spawn_blocking(move || context.run(|| install(&pool, &database, stamp))).await;
             match installed {
-                Ok(Ok(())) => {
+                Ok(Ok(false)) => {
+                    tracing::debug!(
+                        event = "audit_install_stale",
+                        stamp,
+                        "audit_install_stale: a newer generation installed its audit entries first; its set stays"
+                    );
+                }
+                Ok(Ok(true)) => {
                     tracing::info!(
                         event = "audit_installed",
                         "audit_installed: the writer records the audit entries of the current server code"

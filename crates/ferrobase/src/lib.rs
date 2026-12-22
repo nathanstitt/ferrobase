@@ -1771,10 +1771,15 @@ async fn start(
     let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
     hub.attach_server_code(server_code.clone());
     // After each replacement of the live generation (a reload, a grant change, an operation), the writer gets the audit
-    // entries of its pool (registry `ferrobase.audit`). The task ends with the live value.
+    // entries of its pool (registry `ferrobase.audit`), with the number of the generation as the stamp: the writer ignores an
+    // install that an operation made old. The task ends with the live value. No `live.replace` runs before this line (the
+    // first is the write stamp below, and the reload and the operations start later), so the watch misses no change.
     let live_pool: ferrobase_js::audit::CurrentPool = {
         let live = Arc::downgrade(&live);
-        Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
+        Arc::new(move || {
+            let current = live.upgrade()?.current();
+            Some((current.number, current.pool.clone()))
+        })
     };
     ferrobase_js::audit::follow(live_pool, live.replaced(), Arc::downgrade(&database))
         .map_err(|error| anyhow::anyhow!("the follower of the audit entries did not start: {}", error.message))?;

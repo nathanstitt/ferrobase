@@ -12,7 +12,7 @@ use std::sync::Arc;
 use ferrobase_data::{
     AuditEntry, AuditSet, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, Value, test_id,
 };
-use ferrobase_js::audit::{AUDIT_DECL, follow, install, provided};
+use ferrobase_js::audit::{AUDIT_DECL, CurrentPool, follow, install, provided};
 use ferrobase_js::{Catalogue, LoadError, Pool, PoolError, PoolSettings};
 use support::{HANG_GUARD, TestTimer, bundle};
 
@@ -142,7 +142,7 @@ fn server(code: &str) -> Server {
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
-    install(&pool, &db).unwrap();
+    assert!(install(&pool, &db, pool.generation().0).unwrap());
     Server { _dir: dir, db, pool }
 }
 
@@ -191,19 +191,27 @@ fn after_a_swap_that_drops_the_entry_the_install_stops_the_rows() {
         .unwrap();
     assert_eq!(server.create("notes/results", "r1"), 1, "between the swap and the install, the old set records results");
     assert_eq!(server.create("notes/extras", "o1"), 0, "between the swap and the install, extras is not recorded yet");
-    install(&server.pool, &server.db).unwrap();
+    assert!(install(&server.pool, &server.db, server.pool.generation().0).unwrap());
     assert_eq!(server.registered(), ["notes/extras", "notes/locked"]);
     assert_eq!(server.create("notes/results", "r2"), 0, "after the install, the dropped entry writes no row");
     assert_eq!(server.create("notes/extras", "o2"), 1);
 }
 
+/// The source of the follower in a test: the number of the generation of `pool` and the pool. Production reads the number
+/// and the pool of the live generation together.
+fn current(pool: &Arc<Pool>) -> CurrentPool {
+    let pool = pool.clone();
+    Arc::new(move || Some((pool.generation().0, pool.clone())))
+}
+
 /// JR5: the follower installs the entries of each swap: after the watch of its installs moves, the dropped entry writes
-/// no row and the new one writes its row.
+/// no row and the new one writes its row. Here the watch is the swap watch of the pool; production drives `follow` with
+/// `live.replaced()`, and the reload test (`reload::a_reload_that_drops_an_audit_entry_stops_its_rows_after_the_install`
+/// of the `ferrobase` crate) covers that wiring.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_follower_installs_the_entries_of_each_swap() {
     let server = server(RESULTS);
-    let pool = server.pool.clone();
-    let follower = follow(Arc::new(move || Some(pool.clone())), server.pool.swapped(), Arc::downgrade(&server.db)).unwrap();
+    let follower = follow(current(&server.pool), server.pool.swapped(), Arc::downgrade(&server.db)).unwrap();
     let mut installs = follower.installs();
     installs.borrow_and_update();
 
@@ -218,4 +226,31 @@ async fn the_follower_installs_the_entries_of_each_swap() {
     assert_eq!(server.registered(), ["notes/extras", "notes/locked"]);
     assert_eq!(server.create("notes/results", "r1"), 0);
     assert_eq!(server.create("notes/extras", "o1"), 1);
+}
+
+/// JR6 (fix round 1 of Task 4): the follower gives the number of the generation as the stamp. When the writer has the set
+/// of a newer generation (as after the hold of an operation), the install of the follower changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_follower_does_not_replace_a_newer_set() {
+    let server = server(RESULTS);
+    let newer = server.pool.generation().0 + 10;
+    assert!(install(&server.pool, &server.db, newer).unwrap());
+    let follower = follow(current(&server.pool), server.pool.swapped(), Arc::downgrade(&server.db)).unwrap();
+    let mut installs = follower.installs();
+    installs.borrow_and_update();
+
+    server
+        .pool
+        .swap(bundle(&format!("{PRELUDE}registries.provide('ferrobase.audit', {{ collection: 'extras', fields: ['name'] }})\n")))
+        .unwrap();
+    if tokio::time::timeout(HANG_GUARD, installs.changed()).await.is_err() {
+        panic!("the follower did not install in {HANG_GUARD:?}");
+    }
+
+    assert_eq!(
+        (server.registered(), server.db.schema().audit().stamp()),
+        (vec!["notes/locked".to_string(), "notes/results".to_string()], newer)
+    );
+    assert_eq!(server.create("notes/results", "r1"), 1, "the newer set stays");
+    assert_eq!(server.create("notes/extras", "o1"), 0);
 }

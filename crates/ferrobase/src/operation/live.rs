@@ -1698,9 +1698,10 @@ fn next_generation(
     let templates = backend::load_templates(&app).map_err(|error| format!("{error:#}"))?;
     let (base_set, setting_keys, mut schema) = (crate::reload::base_set_of(&app), crate::reload::setting_keys_of(&app), app.schema.clone());
     // The writer installs the audit entries of the new pool with the schema, before the swap: no batch of the new set runs
-    // with the entries of the old pool (plan risk R3 has no window here).
+    // with the entries of the old pool (plan risk R3 has no window here). The stamp is the number of the new generation, so
+    // the writer ignores an install of a follower that read the old pool and runs after the hold.
     let provided = ferrobase_js::audit::provided(pool).map_err(|error| error.to_string())?;
-    let audit = schema.audit_with(&provided).map_err(|error| error.to_string())?;
+    let audit = schema.audit_with(&provided, old.number + 1).map_err(|error| error.to_string())?;
     schema.set_audit(audit);
     // The help values of the new set (plan 4e, ruling 28): the tokens and the conditions of the packages that it has.
     let help_values = Arc::new(crate::help_values::help_values_now(&app, &package_config));
