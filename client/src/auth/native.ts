@@ -26,6 +26,13 @@ export function systemBrowser(linking: LinkingLike): (url: string) => Promise<vo
 
 /** The options of {@link secureStorage}. */
 export interface SecureStorageOptions {
+    /**
+     * The platform of the app: give React Native's `Platform.OS` (`secureStorage({ platform: Platform.OS })`). This
+     * package does not import React Native itself. A value other than `ios` or `android` throws. On iOS the storage never
+     * calls `getSecurityLevel` of `react-native-keychain`: the module's spec names it on each platform, but its iOS module
+     * (11.0.0) lacks it, and the call ends the app (G46).
+     */
+    platform: string
     /** Gets the warning when the device has no secure hardware for the key (Android). Default: `console.warn`. */
     onWarning?: (message: string) => void
 }
@@ -37,13 +44,18 @@ export interface SecureStorageOptions {
  * The item can be read only on this device, after its first unlock (iOS: `AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`; it does
  * not go into a backup that another device restores). On Android the key is in the secure hardware where the device has
  * it (`SECURE_HARDWARE`); else the item takes the best level of the device, and one warning goes to `onWarning`
- * (review of Task 18).
+ * (review of Task 18). A `platform` that is not `ios` or `android` throws: the key store is only on these.
  */
-export function secureStorage(options: SecureStorageOptions = {}): TokenStorage {
+export function secureStorage(options: SecureStorageOptions): TokenStorage {
+    // A JavaScript caller can give no options at all.
+    const platform: unknown = options?.platform
+    if (platform !== 'ios' && platform !== 'android') {
+        throw new FerrobaseError('storage', `secureStorage needs the platform 'ios' or 'android' (Platform.OS), not ${String(platform)}`)
+    }
     const warn = options.onWarning ?? ((message: string) => globalThis.console?.warn(message))
-    // The security level of the writes, read one time: undefined on iOS (no levels). A read that fails is not kept: the
-    // next write reads it again (review of Task 19).
-    let level: Promise<SECURITY_LEVEL | undefined> | null = null
+    // The security level of the writes, read one time: undefined on iOS (no levels, and no method: G46). A read that
+    // fails is not kept: the next write reads it again (review of Task 19).
+    let level: Promise<SECURITY_LEVEL | undefined> | null = platform === 'ios' ? Promise.resolve(undefined) : null
     const securityLevel = () => {
         level ??= getSecurityLevel().then(
             (best) => {
