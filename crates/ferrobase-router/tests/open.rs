@@ -570,15 +570,15 @@ async fn p7_orgs_that_are_not_active_or_are_hidden_are_unknown() {
 // P8 the open body.
 
 /// P8 (checklist 16): the open bodies of two orgs: each path is of its own org, `set` holds the plan's `set`, the
-/// public URL and each process ceiling, and no `shard.org.*` key; `operator.env` is 0600 and holds the per-org source of
-/// its own org only.
+/// public URL, each process ceiling, the backup prefix of its own org only for the org whose env source names a bucket
+/// (R-11-3), and no `shard.org.*` key; `operator.env` is 0600 and holds the per-org source of its own org only.
 #[tokio::test]
 async fn p8_the_open_body_of_two_orgs() {
     let world = World::start(Mode::Direct, "cap = 3\n", false).await;
     let source = org_env_source(&world.root, "b");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::set_permissions(source.parent().unwrap(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    private_file(&source, "FERROBASE_ONLY_B=1\n");
+    private_file(&source, "FERROBASE_ONLY_B=1\nFERROBASE_BACKUP_S3_BUCKET=bucket-b\n");
     world.ready("a", "shared", 1).await;
     world.ready("b", "shared", 2).await;
     world.get("a").await.unwrap();
@@ -596,7 +596,9 @@ async fn p8_the_open_body_of_two_orgs() {
         assert_eq!(open.set.get("http.publicUrl").map(String::as_str), Some(format!("http://{org}.example.test:8080").as_str()));
         assert_eq!(open.set.get("files.maxUploadMb").map(String::as_str), Some("5"), "the plan's set");
         let id = world.store.org_by_slug(org).await.unwrap().unwrap().id;
-        assert_eq!(open.set.get("backup.s3.prefix"), Some(&id), "the prefix of its own org");
+        // R-11-3: only the org whose env source names a backup bucket gets the prefix, that of its own org.
+        assert_eq!(open.set.get("backup.s3.prefix"), (org == "b").then_some(&id), "{org}");
+        assert_eq!(open.set.get("files.s3.prefix"), None, "{org}");
         assert!(open.set.keys().all(|key| !key.starts_with("shard.org.")), "{org}: {:?}", open.set.keys());
         let keys: BTreeSet<&str> = open.set.keys().map(String::as_str).collect();
         assert!(ceilings.is_subset(&keys), "{org}: each ceiling is in set");
