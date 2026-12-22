@@ -625,6 +625,7 @@ async fn purge_takes_only_a_deleted_row() {
     assert_eq!(purge(&user.id), Ok(()));
     assert!(!exists(&auth, &user.id), "the row is gone");
     assert_eq!(count_of(&auth, "SELECT count(*) FROM group_members WHERE id = ?1", &membership), 0, "the foreign key took it");
+    assert_eq!(count_of(&auth, "SELECT count(*) FROM _tombstones WHERE id = ?1", &membership), 1, "the cascade is captured");
     assert!(exists(&auth, &other.id));
     assert_eq!(count_of(&auth, "SELECT count(*) FROM group_members WHERE id = ?1", &kept), 1);
 }

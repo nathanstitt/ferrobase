@@ -342,13 +342,14 @@ fn a_changed_column_type_is_a_changed_set() {
 
 /// F12 (final wave of mail-1b, item 8, ruling R37): the delete of a user or of a group removes its memberships by the
 /// foreign key (`ON DELETE CASCADE`), and a follow of `group_members` sees each membership go: the cascade writes a
-/// tombstone, as a direct delete does. Each path of a delete: a record write of a group, a record write of a user, and
-/// the path of `ops::user_delete` (1c spec 6a): the user stays, and SQL in `also` of a system write deletes the
+/// tombstone, as a direct delete does. Each path of a delete: a record write of a group, a record write of a user, the
+/// system write `Op::Delete` of a user (the path of `ops::user_purge`, foreign key), and the path of
+/// `ops::user_delete` (1c spec 6a): the user stays, and SQL in `also` of a system write deletes the
 /// memberships of the user; the change capture takes that delete too. The twin: the other membership stays, with no
 /// change.
 #[test]
 fn a_cascade_delete_of_a_membership_is_followed() {
-    for path in ["group", "user", "system user"] {
+    for path in ["group", "user", "purge", "system user"] {
         let fx = open();
         let users = CollectionName::parse("users").unwrap();
         let (ann, bob, staff, dev) = (test_id("ann"), test_id("bob"), test_id("staff"), test_id("dev"));
@@ -366,6 +367,10 @@ fn a_cascade_delete_of_a_membership_is_followed() {
         let deleted = match path {
             "group" => fx.write(vec![Op::Delete { collection: groups(), id: staff.as_str().into() }]),
             "user" => fx.write(vec![Op::Delete { collection: users.clone(), id: ann.as_str().into() }]),
+            "purge" => {
+                let op = Op::Delete { collection: users.clone(), id: ann.as_str().into() };
+                fx.db.system_write(vec![op], |_| Ok::<(), ferrobase_data::WriteError>(())).unwrap().0
+            }
             _ => {
                 let user = ann.clone();
                 fx.db

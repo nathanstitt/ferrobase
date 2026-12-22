@@ -667,6 +667,39 @@ async fn a_revoke_between_the_read_and_the_join_refuses_the_hello() {
     assert_eq!(auth.hub().session_connections(&signed.session), 0);
 }
 
+/// Spec 6a, [`hello_races_a_user_delete`] made sure with a gate: the `hello` read the live session, then the delete of
+/// its user commits before the `hello` joins the index. The `hello` is refused and closes with 4003; the hub holds no
+/// connection of the session. The user's open socket of before closes with 4003 too.
+#[tokio::test]
+async fn a_delete_between_the_read_and_the_join_refuses_the_hello() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let mut open = Client::connect_with_token(auth.port(), &signed.access_token).await.0;
+    let gate = auth.hub().hold_hello_joins().await;
+    let mut client = Client::connect_raw(auth.port()).await;
+    client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": signed.access_token})).await;
+    auth.hub().until("a hello at the join", |hub| hub.hellos_at_join() == 1).await;
+    let (service, id) = (auth.auth().clone(), user.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &Actor::Cli { uid: 0 }, &id))
+        .await
+        .expect("the task ends")
+        .expect("the delete");
+    auth.user_changes_settled().await;
+    assert_eq!(open.close_before_pong().await, Some(4003), "the open socket");
+    drop(gate);
+    let answer = client.next_or_close().await;
+    match answer {
+        Ok(refused) => {
+            assert_eq!(refused["t"], "error", "{refused}");
+            assert!(["session_ended", "user_disabled"].contains(&refused["code"].as_str().unwrap_or_default()), "{refused}");
+            assert_eq!(client.close_code().await, Some(4003));
+        }
+        Err(code) => assert_eq!(code, Some(4003)),
+    }
+    assert_eq!(auth.hub().session_connections(&signed.session), 0);
+}
+
 /// As [`a_revoke_between_the_read_and_the_join_refuses_the_hello`], with a role change in the gap: the `hello` reads
 /// the session again, and `ready` has the new role.
 #[tokio::test]
