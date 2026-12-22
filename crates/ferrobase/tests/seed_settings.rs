@@ -1,4 +1,5 @@
-//! The keys `seed.clock`, `seed.utcOffsetMinutes`, `seed.env` and `seed.limitMs` (plan 4d, Task 6, rulings 13, 18, 46): library tests, no server.
+//! The keys `seed.clock`, `seed.utcOffsetMinutes`, `seed.env` and `seed.limitMs` (plan 4d, Task 6, rulings 13, 18,
+//! 46): library tests, no server.
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt as _, time::Duration};
 
 use ferrobase::{

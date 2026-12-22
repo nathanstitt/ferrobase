@@ -97,8 +97,9 @@ pub struct TestServerArgs {
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
 /// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
-/// {"<package>.<name>": port}` when a listener is bound, and `"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes}` when the app
-/// has a seed) and stops at the end of its stdin or at SIGTERM or SIGINT, then
+/// {"<package>.<name>": port}` when a listener is bound, and
+/// `"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes}` when the app has a seed) and stops at the
+/// end of its stdin or at SIGTERM or SIGINT, then
 /// removes its data directory.
 ///
 /// # Errors

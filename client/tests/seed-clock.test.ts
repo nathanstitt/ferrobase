@@ -52,8 +52,12 @@ function thrown(run: () => unknown): unknown {
     return undefined
 }
 
+// The error classes at file load: the tamper test replaces the globals.
+const LoadedRangeError = RangeError
+const LoadedTypeError = TypeError
+
 function expectError(error: unknown, row: ErrorCase) {
-    const type = row.error === 'RangeError' ? RangeError : TypeError
+    const type = row.error === 'RangeError' ? LoadedRangeError : LoadedTypeError
     expect(error).toBeInstanceOf(type)
     expect((error as Error).message).toContain(`seed date: `)
     expect((error as Error).message).toContain(row.match)
@@ -301,8 +305,10 @@ describe('the seed clock at call time (ruling 7)', () => {
             throw new Error('a global was read at call time')
         }
         const trap = new Proxy({}, { get: poison, has: poison, apply: poison })
+        // A function target, so that `new` reaches the trap: the module must throw the error classes it captured at load.
+        const classTrap = new Proxy(function () {}, { get: poison, has: poison, apply: poison, construct: poison })
         const g = globalThis as Record<string, unknown>
-        const saved = { Math: g.Math, Number: g.Number, Date: g.Date, keys: Object.keys }
+        const saved = { Math: g.Math, Number: g.Number, Date: g.Date, RangeError: g.RangeError, TypeError: g.TypeError, keys: Object.keys }
         const prototypes = [String.prototype, Number.prototype, RegExp.prototype, Array.prototype]
         // Each method of the prototypes, in a flat list: the loops below run while `Array.prototype` is replaced, so they
         // use an index and no iterator.
@@ -320,6 +326,8 @@ describe('the seed clock at call time (ruling 7)', () => {
             g.Math = trap
             g.Number = trap
             g.Date = trap
+            g.RangeError = classTrap
+            g.TypeError = classTrap
             Object.keys = poison
             for (let i = 0; i < methods.length; i++) {
                 const method = methods[i]
@@ -334,6 +342,8 @@ describe('the seed clock at call time (ruling 7)', () => {
             g.Math = saved.Math
             g.Number = saved.Number
             g.Date = saved.Date
+            g.RangeError = saved.RangeError
+            g.TypeError = saved.TypeError
             Object.keys = saved.keys
         }
 

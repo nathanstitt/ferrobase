@@ -1,7 +1,7 @@
 //! The settings of a seed run (plan 4d, rulings 13, 18 and 46): `seed.clock`, `seed.utcOffsetMinutes`, `seed.env` and
-//! `seed.limitMs`. Each is a
-//! start-time key: the env `FERROBASE_SEED_CLOCK`, the file section `[seed]`, and `ferrobase.seed.*` in `package.json`. A
-//! refusal names the key and its source and holds no value of a secret (these keys hold none).
+//! `seed.limitMs`. Each is a start-time key: the env `FERROBASE_SEED_CLOCK`, the file section `[seed]`, and
+//! `ferrobase.seed.*` in `package.json`. A refusal names the key and its source and holds no value of a secret (these
+//! keys hold none).
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -11,8 +11,8 @@ use ferrobase_js::seed::SeedEnv;
 
 use crate::serve_settings::scalar;
 
-/// The keys `seed.clock`, `seed.utcOffsetMinutes`, `seed.env` and `seed.limitMs` (rulings 13, 18, 46). `serve_settings::registry()` and
-/// `dev_registry()` add them. Each is a key of the org.
+/// The keys `seed.clock`, `seed.utcOffsetMinutes`, `seed.env` and `seed.limitMs` (rulings 13, 18, 46).
+/// `serve_settings::registry()` and `dev_registry()` add them. Each is a key of the org.
 pub const KEYS: &[KeySpec] = &[
     KeySpec { key: "seed.clock", place: Place::Start, repeat: false, level: Level::Org },
     KeySpec { key: "seed.utcOffsetMinutes", place: Place::Start, repeat: false, level: Level::Org },

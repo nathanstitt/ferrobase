@@ -233,7 +233,7 @@ function checkMonth(v) {
 
 /** The checked value of an optional field, or `fallback` when the spec does not give it. `undefined` gives no value. */
 function optional(given, value, check, fallback) {
-    return given && value !== undefined ? check(value) : fallback
+    return given && value !== void 0 ? check(value) : fallback
 }
 
 function checkYear(y) {

@@ -5,7 +5,7 @@ import type { db, files, log } from 'ferrobase:server'
 import type { DaySpec, SeedInterval } from './seed-clock.js'
 
 export { at, dayAt } from './seed-clock.js'
-export type { DaySpec, SeedAnchor, SeedInterval } from './seed-clock.js'
+export type { DaySpec, SeedAnchor, SeedDayOfMonth, SeedInterval } from './seed-clock.js'
 
 /** The fields of `ctx.users.create`. Another field is refused with `invalid_request`. */
 export interface SeedUserInput {

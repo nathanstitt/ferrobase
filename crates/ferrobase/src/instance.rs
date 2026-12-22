@@ -72,8 +72,8 @@ pub struct Opened {
     /// The open instance. Close it with [`Instance::close`].
     pub instance: Instance,
     /// The ready value: `{"event":"ready","seq":...,"buildId":...}`, and with `Standalone` the `url` of the listener and
-    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day`, `startMs`, `utcOffsetMinutes`) when the start
-    /// seeded.
+    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day`, `startMs`,
+    /// `utcOffsetMinutes`) when the start seeded.
     pub ready: serde_json::Value,
 }
 

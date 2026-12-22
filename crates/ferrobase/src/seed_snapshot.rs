@@ -241,7 +241,8 @@ fn kind_name(kind: ferrobase_packages::manifest::PackageKind) -> &'static str {
 }
 
 /// The key of a snapshot: the hex SHA-256 of the JSON text of everything that a seed run reads from the app (ruling 14,
-/// with the executable of ruling 41). Settings, secrets and the environment of the process are not in it.
+/// with the executable of ruling 41). Of the settings, it holds only the start of the clock (`seed.clock`) and
+/// `seed.utcOffsetMinutes`. Other settings, secrets and the environment of the process are not in it.
 ///
 /// # Errors
 ///
