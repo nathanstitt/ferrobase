@@ -97,7 +97,8 @@ pub struct TestServerArgs {
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
 /// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
-/// {"<package>.<name>": port}` when a listener is bound) and stops at the end of its stdin or at SIGTERM or SIGINT, then
+/// {"<package>.<name>": port}` when a listener is bound, and `"seed": {"day": "YYYY-MM-DD", "startMs": ms}` when the app
+/// has a seed) and stops at the end of its stdin or at SIGTERM or SIGINT, then
 /// removes its data directory.
 ///
 /// # Errors
@@ -118,6 +119,9 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         let mut ready = json!({"event": "ready", "url": line["url"], "buildId": line["buildId"]});
         if let Some(listeners) = line.get("listeners") {
             ready["listeners"] = listeners.clone();
+        }
+        if let Some(seed) = line.get("seed") {
+            ready["seed"] = seed.clone();
         }
         print!("{}", json_line(&ready));
         std::io::stdout().flush()?;

@@ -4,6 +4,7 @@
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 pub mod app;
+mod app_users;
 pub mod auth_command;
 mod backend;
 pub mod backup_command;
@@ -86,6 +87,7 @@ pub mod tls_http;
 pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
+pub mod utc_zone;
 
 use std::{
     collections::BTreeMap,
@@ -810,9 +812,20 @@ pub(crate) struct DataDirLock {
 
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
 pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<DataDirLock> {
-    std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    // Some commands that take this lock never run the check of the data directory (`secure_data_dir`, which sets the
+    // same umask): the files that they make (an offline grant, a migration, `data new-id` and `reindex`, the direct path
+    // of `seed`) must be for this user only, or the next start finds them open to others, closes them and warns.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    // The modes are also explicit, so that the lock and the directory do not depend on the line above.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data)
+        .with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .truncate(false)
         .write(true)
@@ -1261,6 +1274,9 @@ struct Started {
     ota: Option<Arc<ota::OtaService>>,
     /// The `updates` of the ready line (`ready_updates`), when the server serves updates.
     updates: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The start of the seed clock in ms when this start seeded (`test-server` of an app that a package seeds), for the
+    /// `seed` of the ready line.
+    seed_start_ms: Option<i64>,
     /// The auth service of the database (1c): the hub checks each `hello` token with it.
     auth: Arc<Auth>,
     /// The files service: the file routes and the hourly trim use it.
@@ -1271,6 +1287,9 @@ struct Started {
     push: Arc<push_service::PushService>,
     /// The convert service: the one of the process, kept for the stop.
     convert: Arc<ferrobase_convert::service::Convert>,
+    /// The org gate of the backend (ruling 24 of plan mail-2), which the Rust packages of the start hold; the test
+    /// routes of `test-support` hold it too.
+    convert_background: ferrobase_convert::service::BackgroundGate,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1596,10 +1615,12 @@ async fn start(
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
+    let mut seed_start_ms = None;
     if let Some(on) = &settings.seed_on_start
         && seed_snapshot::has_seed(&inputs.app)
     {
         seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts).await?;
+        seed_start_ms = Some(on.start_ms);
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
@@ -1728,6 +1749,7 @@ async fn start(
         push,
         // `serve` holds the one convert service of the process itself (`convert`).
         convert: _,
+        convert_background,
         rust: _,
         js_listeners: _,
         rust_functions,
@@ -1920,6 +1942,7 @@ async fn start(
             channels: rust_channels,
             publisher: channels.clone(),
             convert: convert.clone(),
+            convert_background: convert_background.clone(),
             supervised: supervisor.clone(),
         })
         .await?;
@@ -2108,11 +2131,13 @@ async fn start(
         reloader,
         ota,
         updates,
+        seed_start_ms,
         auth,
         files,
         mailer,
         push,
         convert,
+        convert_background,
         backup,
         control,
         tls,
@@ -2250,6 +2275,25 @@ mod tests {
         super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
         std::fs::remove_file(&marker).unwrap();
         super::lock_data_dir(&data).expect("a finished restore lets the start go");
+    }
+
+    /// The lock makes the data directory and its lock file for this user only, whatever the umask of the process: the
+    /// check of the data directory after it then has nothing to close and logs no warning.
+    #[test]
+    fn the_lock_makes_a_private_data_directory_and_lock_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = ferrobase_testlog::private_tempdir();
+        let data = dir.path().join("a").join("data");
+        let lock = super::lock_data_dir(&data).expect("the lock of a new data directory");
+        let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).expect("a path").permissions().mode() & 0o777;
+        assert_eq!((mode(&dir.path().join("a")), mode(&data), mode(&data.join("lock"))), (0o700, 0o700, 0o600));
+        // A command that never runs the check of the data directory (an offline grant, a migration, a restore) writes
+        // after the lock: its files and directories are for this user only too.
+        std::fs::write(data.join("written"), "x").expect("a write");
+        std::fs::create_dir(data.join("made")).expect("a directory");
+        assert_eq!((mode(&data.join("written")), mode(&data.join("made"))), (0o600, 0o700));
+        drop(lock);
     }
 
     /// A child that holds a copy of the descriptor of the lock does not keep the lock after the drop. A child that

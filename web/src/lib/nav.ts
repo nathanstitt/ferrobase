@@ -64,6 +64,11 @@ export const docsNav: DocSection[] = [
                 description: 'The format of row ids, and who makes them.',
             },
             {
+                slug: 'extra-fields-of-users',
+                label: 'Extra fields of users',
+                description: 'Add your own fields to users, with read and write rules.',
+            },
+            {
                 slug: 'core-collections-user-groups',
                 label: 'User groups',
                 description: 'The core collections for groups of users.',
@@ -157,6 +162,11 @@ export const docsNav: DocSection[] = [
                 slug: 'dav',
                 label: 'DAV',
                 description: 'Serve files of the app over WebDAV.',
+            },
+            {
+                slug: 'the-mail-protocols-package-mailproto',
+                label: 'Mail protocols',
+                description: 'Store mail in mailboxes, with members, addresses and search.',
             },
         ],
     },

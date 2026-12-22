@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type Page } from '@playwright/test'
 import { testHome } from './test-home'
@@ -35,11 +35,17 @@ test.beforeAll(async () => {
     work = mkdtempSync(join(tmpdir(), 'ferrobase-generated-'))
     const app = join(work, 'app')
     web = join(work, 'web')
-    // The generator is a cargo example (debug profile: `cargo test` has built its dependencies).
-    execFileSync('cargo', ['run', '-q', '-p', 'ferrobase-build', '--example', 'generate_app', '--', app, '12', '1'], {
-        cwd: root,
-        stdio: 'pipe',
-    })
+    // The generator is a cargo example (debug profile: `cargo test` has built its dependencies). CI has no Rust
+    // toolchain in this job: FERROBASE_E2E_GENERATE_APP is the example that another job built (a path in the checkout).
+    const generator = process.env.FERROBASE_E2E_GENERATE_APP
+    if (generator) {
+        execFileSync(resolve(root, generator), [app, '12', '1', root], { cwd: root, stdio: 'pipe' })
+    } else {
+        execFileSync('cargo', ['run', '-q', '-p', 'ferrobase-build', '--example', 'generate_app', '--', app, '12', '1'], {
+            cwd: root,
+            stdio: 'pipe',
+        })
+    }
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the build or the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
     const buildEnv = { ...testHome(), PATH: emptyPath, FERROBASE_PUBLIC_BUILD_TAG: TAG, BUILD_SECRET }

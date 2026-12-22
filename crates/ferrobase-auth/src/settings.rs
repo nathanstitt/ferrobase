@@ -15,6 +15,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
+    app_link::AppLink,
     error::{AuthError, AuthResult},
     links::Template,
     secrets::{EnvSource, EnvValues},
@@ -54,6 +55,10 @@ pub enum SettingKind {
     Bool,
     /// Added sources of the content security policy, by directive (JSON).
     Csp,
+    /// The scheme of the native app (`auth.app.scheme`); empty means no hand-off to the app.
+    AppScheme,
+    /// The link template of the native app (`auth.app.link`), with `{page}` and `{server}`.
+    AppLink,
 }
 
 /// One start-time setting of spec 24.3.
@@ -174,6 +179,8 @@ pub struct AuthSettings {
     pub api_tokens_max_per_user: u32,
     /// `http.csp`: the added sources of each directive.
     pub csp: BTreeMap<String, Vec<String>>,
+    /// `auth.app.scheme` and `auth.app.link`: the hand-off of a mail link to the native app; `None` when it is off.
+    pub app: Option<AppLink>,
     /// The client secrets of `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` (spec 20.1): not a setting of spec 24.3, and
     /// never stored.
     pub provider_secrets: ProviderSecrets,
@@ -232,7 +239,7 @@ fn is_role(name: &str) -> bool {
 }
 
 impl AuthSettings {
-    /// The 44 start-time keys of spec 24.3: the rows 1, 2 and 4 to 45, in row order.
+    /// The 46 start-time keys of spec 24.3: the rows 1, 2, 4 to 45, 49 and 50, in row order.
     pub const KEYS: &'static [SettingKey] = &[
         SettingKey { key: "http.publicUrl", kind: SettingKind::PublicUrl, default: "", from_package_json: false },
         SettingKey { key: "http.trustedProxy", kind: SettingKind::Cidrs, default: "", from_package_json: false },
@@ -278,6 +285,8 @@ impl AuthSettings {
         int("auth.apiTokens.defaultDays", "90", 1, 3650),
         int("auth.apiTokens.maxPerUser", "50", 1, 1000),
         key("http.csp", SettingKind::Csp, "{}"),
+        key("auth.app.scheme", SettingKind::AppScheme, ""),
+        key("auth.app.link", SettingKind::AppLink, ""),
     ];
 
     /// The env name of a key: `FERROBASE_`, then each part in capitals with `_` between, and `_` before each capital
@@ -367,7 +376,10 @@ impl AuthSettings {
                 return Err(AuthError::new(
                     "invalid_request",
                     400,
-                    "the public URL (http.publicUrl) is not set: give --public-url <url>, or set FERROBASE_HTTP_PUBLIC_URL",
+                    // Not every command has the flag (`seed` has none): the message names the setting first.
+                    "the public URL (the setting http.publicUrl) is not set: set FERROBASE_HTTP_PUBLIC_URL, or publicUrl in \
+                     the [http] section of the configuration file; serve and the commands that have the flag also take \
+                     --public-url <url>",
                 ));
             }
         };
@@ -406,6 +418,7 @@ impl AuthSettings {
             _ => Vec::new(),
         };
         let roles = list("auth.roles");
+        let app = app_link(raw, text("auth.app.scheme"), text("auth.app.link"), &public)?;
         let settings = AuthSettings {
             trusted_proxies: match parsed.get("http.trustedProxy") {
                 Some(Parsed::Cidrs(value)) => value.clone(),
@@ -459,6 +472,7 @@ impl AuthSettings {
                 Some(Parsed::Csp(value)) => value.clone(),
                 _ => BTreeMap::new(),
             },
+            app,
             public_url: public,
             provider_secrets,
         };
@@ -467,6 +481,29 @@ impl AuthSettings {
             return Err(problem("auth.sessionIdleDays", &source, "is above auth.sessionMaxDays"));
         }
         Ok(settings)
+    }
+}
+
+/// The hand-off to the app of the parsed `auth.app.scheme` and `auth.app.link`: both or neither. With one and not the
+/// other, the start fails: a scheme with no link, or a link with no scheme, would send no mail to the app, and the
+/// operator would not see why.
+fn app_link(
+    raw: &dyn Fn(&str) -> Option<(Raw, Source)>,
+    scheme: Option<String>,
+    link: Option<String>,
+    public: &Url,
+) -> AuthResult<Option<AppLink>> {
+    let (scheme_key, link_key) = ("auth.app.scheme", "auth.app.link");
+    let source = |key: &str| raw(key).map_or(Source::Default, |(_, source)| source);
+    match (scheme, link) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(problem(scheme_key, &source(scheme_key), "is set, but auth.app.link is not: set both, or neither")),
+        (None, Some(_)) => Err(problem(link_key, &source(link_key), "is set, but auth.app.scheme is not: set both, or neither")),
+        (Some(scheme), Some(link)) => {
+            let origin = public.origin().ascii_serialization();
+            let app = AppLink::parse(&scheme, &link, &origin).map_err(|error| problem(link_key, &source(link_key), error.message))?;
+            Ok(Some(app))
+        }
     }
 }
 
@@ -792,6 +829,13 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
             _ => return Err(problem(key, source, "must be true or false")),
         },
         SettingKind::Csp => Parsed::Csp(parse_csp(key, raw, source)?),
+        SettingKind::AppScheme | SettingKind::AppLink if empty => Parsed::None,
+        SettingKind::AppScheme => {
+            let text = one_text(key, raw, source)?;
+            Parsed::Text(crate::app_link::parse_scheme(&text).map_err(|error| problem(key, source, error.message))?)
+        }
+        // `from_raw` checks the link with the scheme, after each key is read.
+        SettingKind::AppLink => Parsed::Text(one_text(key, raw, source)?),
     })
 }
 

@@ -203,7 +203,7 @@ fn digest(
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase dev styles");
-    put(&mut hasher, &uniwind.map(Uniwind::stringified_themes).unwrap_or_default());
+    put(&mut hasher, &uniwind.map_or_default(Uniwind::stringified_themes));
     put(&mut hasher, &css_files.len().to_string());
     for path in css_files {
         put(&mut hasher, &display(app, path));

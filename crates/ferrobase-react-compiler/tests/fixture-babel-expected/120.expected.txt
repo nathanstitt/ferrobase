@@ -1,124 +1,65 @@
 import { c as _c } from "react/compiler-runtime";
+import { findHelpTopic } from '@ferrobase/client/packages';
 import packages from 'ferrobase:packages';
-import type { ClientPackageEntry, PackageSettingsScreen } from 'ferrobase:packages';
-import { Link } from 'one';
+import { useParams } from 'one';
+import { Suspense } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-
-// The packages that have settings screens, each under its nav label (or its name when it has no nav entry).
-const withSettings = packages.filter(entry => entry.settings.length > 0);
-function ScreenLink(t0) {
-  const $ = _c(6);
-  const {
-    name,
-    screen
-  } = t0;
-  const t1 = `/settings/${name}/${screen.id}`;
-  const t2 = `settings-link-${name}-${screen.id}`;
-  let t3;
-  if ($[0] !== screen.label) {
-    t3 = <Text>{screen.label}</Text>;
-    $[0] = screen.label;
-    $[1] = t3;
-  } else {
-    t3 = $[1];
-  }
-  let t4;
-  if ($[2] !== t1 || $[3] !== t2 || $[4] !== t3) {
-    t4 = <Link href={t1} testID={t2} style={styles.link}>{t3}</Link>;
-    $[2] = t1;
-    $[3] = t2;
-    $[4] = t3;
-    $[5] = t4;
-  } else {
-    t4 = $[5];
-  }
-  return t4;
-}
-function PackageSettings(t0) {
-  const $ = _c(11);
-  const {
-    entry
-  } = t0;
-  let t1;
-  if ($[0] !== entry.name || $[1] !== entry.settings) {
-    let t2;
-    if ($[3] !== entry.name) {
-      t2 = screen => <ScreenLink key={screen.id} name={entry.name} screen={screen} />;
-      $[3] = entry.name;
-      $[4] = t2;
-    } else {
-      t2 = $[4];
-    }
-    t1 = entry.settings.map(t2);
-    $[0] = entry.name;
-    $[1] = entry.settings;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  const links = t1;
-  const t2 = `settings-package-${entry.name}`;
-  const t3 = entry.nav?.label ?? entry.name;
-  let t4;
-  if ($[5] !== t3) {
-    t4 = <Text style={styles.subheading}>{t3}</Text>;
-    $[5] = t3;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
-  let t5;
-  if ($[7] !== links || $[8] !== t2 || $[9] !== t4) {
-    t5 = <View style={styles.group} testID={t2}>{t4}{links}</View>;
-    $[7] = links;
-    $[8] = t2;
-    $[9] = t4;
-    $[10] = t5;
-  } else {
-    t5 = $[10];
-  }
-  return t5;
-}
-export default function SettingsIndex() {
-  const $ = _c(2);
+import { HelpView } from '../../../lib/help-view';
+function MissingTopic() {
+  const $ = _c(1);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = withSettings.map(_temp);
+    t0 = <View style={styles.screen} testID="help-missing"><Text>No help topic has this name.</Text></View>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  const groups = t0;
+  return t0;
+}
+
+// A topic by its link: also a topic that the server's conditions hide from the hub (ruling 29).
+export default function HelpTopicPage() {
+  const $ = _c(6);
+  const params = useParams();
+  const t0 = `${params.package ?? ""}:${params.topic ?? ""}`;
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <View style={styles.screen}><Text style={styles.heading}>Settings</Text>{groups}</View>;
+  if ($[0] !== t0) {
+    t1 = findHelpTopic(packages, t0);
+    $[0] = t0;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
-}
-function _temp(entry) {
-  return <PackageSettings key={entry.name} entry={entry} />;
+  const topic = t1;
+  if (topic === undefined) {
+    let t2;
+    if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <MissingTopic />;
+      $[2] = t2;
+    } else {
+      t2 = $[2];
+    }
+    return t2;
+  }
+  let t2;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text style={styles.screen}>Loading</Text>;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  let t3;
+  if ($[4] !== topic) {
+    t3 = <Suspense fallback={t2}><HelpView topic={topic} /></Suspense>;
+    $[4] = topic;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  return t3;
 }
 const styles = StyleSheet.create({
   screen: {
-    padding: 16,
-    gap: 8,
-    maxWidth: 640
-  },
-  heading: {
-    fontSize: 24,
-    fontWeight: '600'
-  },
-  subheading: {
-    fontSize: 18,
-    fontWeight: '600'
-  },
-  group: {
-    gap: 4
-  },
-  link: {
-    paddingVertical: 4
+    padding: 16
   }
 });

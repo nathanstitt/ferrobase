@@ -455,7 +455,7 @@ impl Collection {
     /// the real values, and the filter has no user (a user value in it is null; `check_filter` refuses one).
     pub(crate) fn query_sql(&self, table: &str, filter: Option<&Expr>, order: CheckedOrder<'_>, authority: &Authority) -> FilterSql {
         let user = authority.user();
-        let mut names: BTreeSet<&str> = filter.map(Expr::row_fields).unwrap_or_default();
+        let mut names: BTreeSet<&str> = filter.map_or_default(Expr::row_fields);
         names.extend(order.terms().iter().map(|term| term.field.as_str()));
         let masked: Vec<(&str, &Expr)> = match user {
             Some(_) => names.into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect(),
@@ -631,6 +631,9 @@ pub struct Schema {
     /// The peers of each package whose schema was read; `validate` lets a collection name only a collection of its
     /// own package, of core, or of a required peer. A package with no entry has no peers.
     peers: BTreeMap<PackageName, Peers>,
+    /// The extra fields of `users` that the app's `users.ts` declares (empty with no `users.ts`); the fields of `users`
+    /// that are not built-in.
+    app_user_fields: BTreeSet<String>,
 }
 
 /// Why a schema was refused.
@@ -661,7 +664,7 @@ pub enum SchemaError {
         source: NameError,
     },
     /// A name, a field, an index, a relation or a rule is not valid.
-    #[error("collection \"{collection}\"{}: {message}", field.as_ref().map(|f| format!(", field \"{f}\"")).unwrap_or_default())]
+    #[error("collection \"{collection}\"{}: {message}", field.as_ref().map_or_default(|f| format!(", field \"{f}\"")))]
     Invalid {
         /// The collection's address.
         collection: String,
@@ -1191,9 +1194,19 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             return Err(invalid(None, "an index needs at least one field".into()));
         }
         let mut seen = BTreeSet::new();
-        for field_name in &index.fields {
+        for (place, field_name) in index.fields.iter().enumerate() {
+            // The unique index of `id` serves a read by `id`, and a unique index that holds `id` is always unique. A
+            // plain index can end with `id`: a read with equalities on its other fields then reads in `id` order from
+            // the index, with no sort and no read of the rows before a cursor (a read in pages by `id`).
             if field_name == "id" {
-                return Err(invalid(Some(field_name), "an index cannot name id: the primary key indexes it already".into()));
+                if place == 0 || place + 1 != index.fields.len() || index.unique {
+                    return Err(invalid(
+                        Some(field_name),
+                        "an index names id only as the last field of a plain index of two or more fields: the primary key indexes it already"
+                            .into(),
+                    ));
+                }
+                continue;
             }
             match collection.fields.get(field_name) {
                 None => return Err(invalid(Some(field_name), "an index names a field that does not exist".into())),
@@ -1255,7 +1268,7 @@ fn check_exists_targets(
     only: impl Fn(&CollectionName) -> bool,
 ) -> Result<(), SchemaError> {
     for (rule_name, rule) in collection.rules.named() {
-        rule.check_targets(|target| collections.get(target).map(|c| &c.fields), &only).map_err(|message| SchemaError::Invalid {
+        rule.check_targets(name, |target| collections.get(target).map(|c| &c.fields), &only).map_err(|message| SchemaError::Invalid {
             collection: name.to_string(),
             field: None,
             message: format!("rule \"{rule_name}\": {message}"),
@@ -1372,7 +1385,19 @@ impl Schema {
         for (name, collection) in &collections {
             check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
         }
-        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]) })
+        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]), app_user_fields: BTreeSet::new() })
+    }
+
+    /// The extra fields of `users` that the app's `users.ts` declares; empty when the app has none.
+    #[must_use]
+    pub fn app_user_fields(&self) -> &BTreeSet<String> {
+        &self.app_user_fields
+    }
+
+    /// Records the extra fields of `users` (see [`crate::merge_user_fields`]); the loader of the app calls it after the
+    /// merge of `users.ts`.
+    pub fn set_app_user_fields(&mut self, fields: BTreeSet<String>) {
+        self.app_user_fields = fields;
     }
 
     /// Checks every collection, the table names, each relation and each `exists`. Names go into SQL text, so a schema must pass this

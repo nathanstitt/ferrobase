@@ -10,6 +10,7 @@ pub mod impersonate_routes;
 pub mod invite_routes;
 pub mod mfa_routes;
 pub mod oauth_routes;
+pub mod open_routes;
 pub mod otp_routes;
 pub mod session_routes;
 pub mod token_routes;
@@ -834,6 +835,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(app_password_routes::routes())
         .merge(impersonate_routes::routes())
         .merge(oauth_routes::routes())
+        .merge(open_routes::routes())
         .merge(extra)
         // A method that the path does not have is no route either: 404 `not_found` as JSON, not an empty 405 (spec 11:
         // each answer is JSON; plan Task 36).

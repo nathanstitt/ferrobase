@@ -259,7 +259,7 @@ fn mail_files(app_dir: &Path) -> (Vec<PathBuf>, Vec<(String, Vec<u8>)>) {
             if regular && let Ok(file) = std::fs::File::open(&path) {
                 let _ = file.take(MAIL_FILE_READ).read_to_end(&mut bytes);
             }
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
             (std::fs::canonicalize(&path).unwrap_or(path), (name, bytes))
         })
         .unzip()
@@ -432,6 +432,10 @@ pub(crate) struct Backend {
     /// The one convert service of the process or of the dev session, which the pools of this backend use. An in-place
     /// seed run takes it too (`live_handles`).
     pub convert: Arc<ferrobase_convert::service::Convert>,
+    /// The org gate of this backend (ruling 24 of plan mail-2): one background conversion of the org at a time. It is
+    /// made one time here, and each `PackageConvert` of the org gets a clone of it: a start of the Rust packages keeps
+    /// it, and another backend (another org of a shard) has its own.
+    pub convert_background: ferrobase_convert::service::BackgroundGate,
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
@@ -1068,6 +1072,7 @@ pub(crate) fn finish_backend(
                 mail,
                 push,
                 convert: convert.clone(),
+                convert_background: ferrobase_convert::service::BackgroundGate::new(),
                 rust: None,
                 js_listeners: None,
                 rust_functions,
@@ -1601,10 +1606,11 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Dur
     ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }
 
-/// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
-/// this order, so a package runs after each of its peers.
+/// The migrations of core, of the app itself (`<app>/migrations`, also with no file: a ledger row of the app with no file
+/// stops the start) and of each package of the app, in the dependency order of `app.packages`: the runner keeps this
+/// order, so a package runs after each of its peers.
 pub(crate) fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
-    let mut all = vec![core_package::migrations()];
+    let mut all = vec![core_package::migrations(), crate::app_users::app_migrations(&app.dir)?];
     for package in &app.packages {
         all.push(package_migrations(package)?);
     }

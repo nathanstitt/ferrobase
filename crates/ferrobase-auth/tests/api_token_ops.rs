@@ -116,7 +116,7 @@ async fn the_ops_of_the_socket() {
     let rows = listed["result"]["tokens"].as_array().expect("tokens");
     assert_eq!(rows.len(), 2, "{listed}");
     for row in rows {
-        let mut keys: Vec<&str> = row.as_object().map(|row| row.keys().map(String::as_str).collect()).unwrap_or_default();
+        let mut keys: Vec<&str> = row.as_object().map_or_default(|row| row.keys().map(String::as_str).collect());
         keys.sort_unstable();
         assert_eq!(keys, ["createdAt", "expiresAt", "id", "lastUsedAt", "name", "scopes"], "no secret in a view");
     }

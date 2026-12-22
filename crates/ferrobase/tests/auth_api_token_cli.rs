@@ -89,7 +89,7 @@ fn listed(result: &Value) -> Vec<String> {
     let rows = result["tokens"].as_array().unwrap_or_else(|| panic!("a list: {result}"));
     let mut ids = Vec::new();
     for row in rows {
-        let mut keys: Vec<&str> = row.as_object().map(|row| row.keys().map(String::as_str).collect()).unwrap_or_default();
+        let mut keys: Vec<&str> = row.as_object().map_or_default(|row| row.keys().map(String::as_str).collect());
         keys.sort_unstable();
         assert_eq!(keys, ["createdAt", "expiresAt", "id", "lastUsedAt", "name", "scopes"], "no secret in a row");
         ids.push(row["id"].as_str().expect("an id").to_string());

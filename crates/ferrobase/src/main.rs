@@ -1690,6 +1690,11 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ferrobase_convert::worker::WORKER_ARG)) {
         return ferrobase_convert::worker::run();
     }
+    // Server JS runs on UTC (lane js-utc): with any other `TZ`, the binary execs itself with `TZ=UTC` here, before any
+    // thread and any descriptor. The worker above runs no JS and keeps its empty environment, so it is not started again.
+    if let Some(code) = ferrobase::utc_zone::exec_on_utc() {
+        return code;
+    }
     // The first step: the runtime and the handler of SIGHUP, before the arguments and the log (review 7 of 3a, item
     // 7). From here on a SIGHUP never ends the process: `serve` reloads after it is ready, each other command ignores
     // it with a log line.

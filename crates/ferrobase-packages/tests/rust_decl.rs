@@ -45,6 +45,7 @@ const GOOD: PackageDecl = PackageDecl {
     required: &["token"],
     listeners: &[ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None }],
     top_level_paths: &["/.well-known/demo"],
+    exact_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,
@@ -344,6 +345,13 @@ fn each_field_has_its_code() {
         ("path with ..", PackageDecl { top_level_paths: &["/x/../y"], ..GOOD }, "manifest_path", "topLevelPaths"),
         ("path with a trailing slash", PackageDecl { top_level_paths: &["/x/"], ..GOOD }, "manifest_path", "topLevelPaths"),
         ("path twice", PackageDecl { top_level_paths: &["/x", "/x"], ..GOOD }, "manifest_path", "topLevelPaths"),
+        ("exact path not declared", PackageDecl { exact_paths: &["/x"], ..GOOD }, "manifest_path", "exactPaths"),
+        (
+            "exact path twice",
+            PackageDecl { exact_paths: &["/.well-known/demo", "/.well-known/demo"], ..GOOD },
+            "manifest_path",
+            "exactPaths",
+        ),
         (
             "migration name",
             PackageDecl { migrations: &[EmbeddedMigration { name: "1_init.sql", sql: HEADER }], ..GOOD },
@@ -532,4 +540,88 @@ fn a_js_duration_default_is_checked() {
     let error = js_manifest("5 minutes").expect_err("a text of another form");
     assert_eq!((error.code, error.field.as_str()), ("manifest_key", "config.window.default"));
     js_manifest("5m").expect("the twin");
+}
+
+/// `GOOD` with one config key, `key`, that has no default.
+fn with_config_key(key: &str) -> PackageDecl {
+    let key: &'static str = String::from(key).leak();
+    let config: &'static [KeyDecl] = Box::leak(Box::new([KeyDecl { key, key_type: ConfigType::String, default: None, description: "K" }]));
+    PackageDecl { config, required: &[], ..GOOD }
+}
+
+/// K1 (plan mail-2, ruling 2): a setting key is 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes.
+/// Each refused key has a twin that compiles.
+#[test]
+fn dotted_keys_pass() {
+    let decl = PackageDecl {
+        config: &[
+            KeyDecl { key: "relay.host", key_type: ConfigType::String, default: None, description: "The relay" },
+            KeyDecl { key: "queue.perDomain", key_type: ConfigType::Int, default: Some("4"), description: "Per domain" },
+            KeyDecl { key: "a.b.c", key_type: ConfigType::Bool, default: Some("true"), description: "Three parts" },
+        ],
+        secrets: &[KeyDecl { key: "relay.password", key_type: ConfigType::String, default: None, description: "The password" }],
+        required: &["relay.password"],
+        ..GOOD
+    };
+    let manifest = compile_rust(&decl).expect("dotted keys compile");
+    assert_eq!(manifest.config.keys().map(String::as_str).collect::<Vec<_>>(), ["a.b.c", "queue.perDomain", "relay.host"]);
+    assert_eq!(manifest.secrets.keys().map(String::as_str).collect::<Vec<_>>(), ["relay.password"]);
+
+    let long = "a".repeat(49);
+    let longest = "a".repeat(48);
+    let cases = [
+        ("a..b", "a.b"),
+        (".a", "a"),
+        ("a.", "a"),
+        ("a.B", "a.bB"),
+        ("a.b.c.d", "a.b.c"),
+        ("a.1b", "a.b1"),
+        (long.as_str(), longest.as_str()),
+    ];
+    assert!(!cases.is_empty());
+    for (bad, twin) in cases {
+        let error = refused(&with_config_key(bad));
+        assert_eq!((error.code, error.field.as_str()), ("manifest_key", "config"), "{bad}: {error}");
+        assert!(error.message.contains("1 to 3 parts"), "{bad}: the message names the form: {error}");
+        let manifest = compile_rust(&with_config_key(twin)).unwrap_or_else(|error| panic!("the twin {twin}: {error}"));
+        assert!(manifest.config.contains_key(twin), "{twin}");
+    }
+}
+
+/// K1 (plan mail-2, ruling 2): a key below another key is `manifest_key`, also across config and secrets; a key that
+/// only starts with the same letters passes (the twin). The field names the entry of the inner key (`secrets.…` for a
+/// secret).
+#[test]
+fn a_key_below_another_key_is_refused() {
+    const RELAY: KeyDecl = KeyDecl { key: "relay", key_type: ConfigType::String, default: None, description: "R" };
+    const RELAY_HOST: KeyDecl = KeyDecl { key: "relay.host", key_type: ConfigType::String, default: None, description: "H" };
+    const RELAYS_HOST: KeyDecl = KeyDecl { key: "relays.host", key_type: ConfigType::String, default: None, description: "H" };
+    let cases = [
+        (PackageDecl { config: &[RELAY, RELAY_HOST], required: &[], ..GOOD }, "config.relay.host"),
+        (PackageDecl { config: &[RELAY_HOST, RELAY], required: &[], ..GOOD }, "config.relay.host"),
+        (PackageDecl { config: &[RELAY], secrets: &[RELAY_HOST], required: &[], ..GOOD }, "secrets.relay.host"),
+    ];
+    for (decl, field) in &cases {
+        let error = refused(decl);
+        assert_eq!((error.code, error.field.as_str()), ("manifest_key", *field), "{error}");
+        assert!(error.message.contains("is below the key"), "{error}");
+    }
+    let manifest = compile_rust(&PackageDecl { config: &[RELAY, RELAYS_HOST], required: &[], ..GOOD }).expect("the twin compiles");
+    assert_eq!(manifest.config.keys().map(String::as_str).collect::<Vec<_>>(), ["relay", "relays.host"]);
+}
+
+/// K4 (plan mail-2, ruling 38): a segment of a top-level path may hold `A-Z`. Each refused path has a twin that compiles.
+#[test]
+fn an_upper_case_path_is_a_path() {
+    let manifest = compile_rust(&PackageDecl { top_level_paths: &["/Autodiscover/Autodiscover.xml"], ..GOOD }).expect("compiles");
+    assert_eq!(manifest.name, "demo");
+    // The twin of the two `exactPaths` refusals: a declared path that is exact one time.
+    compile_rust(&PackageDecl { exact_paths: &["/.well-known/demo"], ..GOOD }).expect("an exact path that is declared compiles");
+    static CASES: [([&str; 1], [&str; 1]); 3] = [(["/a b"], ["/a-b"]), (["/x/"], ["/x"]), (["/../x"], ["/x/.y"])];
+    for (bad, twin) in &CASES {
+        let error = refused(&PackageDecl { top_level_paths: bad, ..GOOD });
+        assert_eq!((error.code, error.field.as_str()), ("manifest_path", "topLevelPaths"), "{}: {error}", bad[0]);
+        assert!(error.message.contains("A-Z"), "{}: the message names the form: {error}", bad[0]);
+        compile_rust(&PackageDecl { top_level_paths: twin, ..GOOD }).unwrap_or_else(|error| panic!("the twin {}: {error}", twin[0]));
+    }
 }

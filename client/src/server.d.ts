@@ -25,7 +25,13 @@ declare module 'ferrobase:server' {
      */
     export interface Schemas {}
 
-    type FerrobaseHandles = (typeof ferrobaseSchema)['collections']
+    /**
+     * The handle of `users` with the extra fields of the app's `users.ts`: `users: (typeof appUsers)['users']`. It is
+     * empty here, and for an app with no `users.ts`; the generated `ferrobase-env.d.ts` of each package fills it.
+     */
+    export interface AppUsers {}
+
+    type FerrobaseHandles = Omit<(typeof ferrobaseSchema)['collections'], keyof AppUsers> & AppUsers
     type CollectionsOf<S> = S extends { readonly collections: infer C } ? C : never
     type PackageAddress = { [P in keyof Schemas & string]: `${P}/${keyof CollectionsOf<Schemas[P]> & string}` }[keyof Schemas & string]
 
@@ -156,6 +162,7 @@ declare module 'ferrobase:server' {
     export interface AggregateDb {
         /**
          * The groups of the rows that the reader may see (the same groups as an `agg` frame of the same user), in key order.
+         * A text group field (text, enum, relation) groups by bytes: "Foo" and "foo" are two groups.
          * With no `groupBy`, one group with `group: []`. 0 to 2 group fields and 1 to 8 measures; no field with a field read rule.
          */
         aggregate<A extends Address>(

@@ -55,7 +55,7 @@ fn k1_a_bad_key_a_repeated_key_and_a_repeated_package_are_refused() {
     let mut registry = registry();
     let bad = |key: &str| vec![PackageKey { key: key.into(), secret: false }];
     assert!(registry.add_package_keys("crm", &bad("other")).is_err(), "a package added two times");
-    for key in ["Bad", "a.b", "", "x-y"] {
+    for key in ["Bad", "a.b.c.d", "", "x-y"] {
         assert!(registry.add_package_keys("mail", &bad(key)).is_err(), "{key}");
     }
     for package in ["Mail", "a.b", "", "my_pkg"] {
@@ -180,6 +180,58 @@ fn k8_a_value_on_the_section_pkg_is_an_error() {
     assert!(error.message.contains("pkg.crm"), "{error}");
     // The twin: the key of an unknown package is a warning.
     assert_eq!(with_file(dir.path(), "pkg.mail.port = 1\n").check_packages(&registry).unwrap().len(), 1);
+}
+
+fn keys(names: &[&str]) -> Vec<PackageKey> {
+    names.iter().map(|name| PackageKey { key: (*name).into(), secret: false }).collect()
+}
+
+/// K2 (plan mail-2, ruling 2): a dotted key has the env name of its parts; two keys of one env name and a key below
+/// another key are refused, and so is each key of another form. Each refusal has a twin that passes.
+#[test]
+fn env_names_of_dotted_keys() {
+    let mut registry = Registry::new(test_keys()).unwrap();
+    registry.add_package_keys("mailproto", &keys(&["relay.host", "queue.perDomain"])).unwrap();
+    assert_eq!(Registry::env_name("pkg.mailproto.queue.perDomain"), "FERROBASE_PKG_MAILPROTO_QUEUE_PER_DOMAIN");
+    assert_eq!(
+        registry.by_env_name("FERROBASE_PKG_MAILPROTO_QUEUE_PER_DOMAIN").map(|info| info.key),
+        Some("pkg.mailproto.queue.perDomain")
+    );
+    assert_eq!(registry.by_env_name("FERROBASE_PKG_MAILPROTO_RELAY_HOST").map(|info| info.key), Some("pkg.mailproto.relay.host"));
+
+    let refusal = |names: &[&str]| Registry::new(test_keys()).unwrap().add_package_keys("mailproto", &keys(names)).unwrap_err().message;
+    let message = refusal(&["relay.host", "relayHost"]);
+    assert!(message.contains("one env name"), "{message}");
+    for names in [["relay", "relay.host"], ["relay.host", "relay"]] {
+        let message = refusal(&names);
+        assert!(message.contains("is below the key"), "{names:?}: {message}");
+    }
+    let long = "a".repeat(49);
+    for bad in ["a..b", ".a", "a.", "a.B", "a.b.c.d", "a.1b", long.as_str()] {
+        let message = refusal(&[bad]);
+        assert!(message.contains("1 to 3 parts"), "{bad}: the message names the form: {message}");
+    }
+    // The twins.
+    let longest = "a".repeat(48);
+    for good in [&["relay.host", "relay.port"][..], &["relay", "relays.host"], &["a.b.c"], &[longest.as_str()]] {
+        Registry::new(test_keys()).unwrap().add_package_keys("mailproto", &keys(good)).unwrap();
+    }
+}
+
+/// K3 (plan mail-2, B1): a TOML table is a path to its leaves, so `[pkg.mailproto.relay]` with `host` sets the dotted key.
+/// A value on `pkg.mailproto.relay` is a key that is not declared.
+#[test]
+fn a_toml_table_gives_the_dotted_key() {
+    let mut registry = Registry::new(test_keys()).unwrap();
+    registry.add_package_keys("mailproto", &keys(&["relay.host"])).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    let layers = with_file(dir.path(), "[pkg.mailproto.relay]\nhost = \"smtp.test\"\n");
+    assert_eq!(layers.check_packages(&registry).unwrap(), vec![]);
+    let (value, source) = text(layers.raw(&registry, "pkg.mailproto.relay.host"));
+    assert_eq!(value, "smtp.test");
+    assert!(matches!(source, Source::File(_)));
+    let error = with_file(dir.path(), "pkg.mailproto.relay = 1\n").check_packages(&registry).unwrap_err();
+    assert!(error.message.contains("pkg.mailproto.relay") && error.message.contains("is not a key of the package"), "{error}");
 }
 
 #[test]

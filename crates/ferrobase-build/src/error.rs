@@ -150,18 +150,20 @@ pub enum BuildError {
         npm: String,
     },
     /// A client build resolved two copies of one package of which it has one copy (React and its renderers, the client,
-    /// TanStack DB): an npm package that holds its own copy, for example. Each copy is named by its link path relative
-    /// to the app.
+    /// TanStack DB): two roots (an npm package that holds its own copy, for example; each copy is named by its link path
+    /// relative to the app), or two or more files of one entry (a `require()` and an `import` of a dual package, or a
+    /// tsconfig alias to one of its files; each file is named with its importers, all in the order of their names).
     #[error(
         "client_package_two_copies: the build has two copies of {package}: {copies} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
     )]
     ClientPackageTwoCopies {
         /// The npm name.
         package: String,
-        /// The copy that the build resolved first and the other copy: `<first> and <second>` (one field, so that the error
-        /// type stays small).
+        /// The copy that the build resolved first and the other copy: `<first> and <second>`; for files of one entry,
+        /// `<file A> (imported by <importers of A>) and … and <last file>` (one field, so that the error type stays small).
         copies: String,
-        /// The file whose import resolved to the other copy.
+        /// The file whose import resolved to the other copy; for files of one entry, the importers of the last file (at
+        /// most five, then how many more).
         importer: String,
     },
     /// The lookup of a client build finds a Rust package's companion at another place than the load of the app found it:
@@ -217,7 +219,7 @@ pub enum BuildError {
     /// name of Node's built-in list that no package of `node_modules` has.
     #[error(
         "the server bundle imports the Node built-in module {module}{} (import chain: {}); server code runs in Ferrobase's runtime, which has no Node built-ins and no polyfills",
-        package.as_ref().map(|p| format!(" in the package {p}")).unwrap_or_default(),
+        package.as_ref().map_or_default(|p| format!(" in the package {p}")),
         chain.join(" > ")
     )]
     ServerNodeBuiltin {

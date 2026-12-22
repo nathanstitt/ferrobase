@@ -2,8 +2,9 @@
 //! `fb_setup_` and 16 random bytes. The server keeps only its SHA-256, in memory; the binary writes the token (or the link
 //! of `auth.urls.setup`) to stderr directly, never through the logger. R21 with the token makes the first superuser,
 //! with the role `auth.firstRole`, and signs it in (through the pending step of spec 19.1). Its write checks "no superuser exists" in its transaction, so two
-//! requests cannot both pass. 5 wrong tokens lock R21 for 10 minutes (class S). After the first superuser, R21 is
-//! `not_found`.
+//! requests cannot both pass. 5 wrong tokens from one client address lock R21 for that address for 10 minutes (class
+//! S); another address is not locked, so a stranger cannot keep the first setup closed. After the first superuser, R21
+//! is `not_found`.
 use std::sync::{Mutex, PoisonError};
 
 use data_encoding::BASE64URL_NOPAD;
@@ -17,7 +18,9 @@ use zeroize::Zeroizing;
 use crate::{
     AuthError, AuthResult,
     account::check_name,
+    app_link::{AppPage, open_url},
     events::{EventFields, Source, record_in},
+    http::address::limit_key,
     manage::Refusal,
     names,
     ops::{map_guard, users},
@@ -83,16 +86,18 @@ fn not_found() -> AuthError {
 }
 
 impl SetupSlot {
-    /// A new setup token when `required`, with its line: the link of `auth.urls.setup`, else the bare token.
+    /// A new setup token when `required`, with its line: the page of the hand-off to the app when `auth.app.*` is set,
+    /// else the link of `auth.urls.setup`, else the bare token.
     pub(crate) fn new(required: bool, settings: &AuthSettings) -> AuthResult<SetupSlot> {
         if !required {
             return Ok(SetupSlot::default());
         }
         let mut token = Zeroizing::new(String::from(SETUP_PREFIX));
         token.push_str(&BASE64URL_NOPAD.encode(Zeroizing::new(random::bytes::<16>()?).as_slice()));
-        let shown = match &settings.urls.setup {
-            Some(template) => Zeroizing::new(template.fill(&token)),
-            None => token.clone(),
+        let shown = match (&settings.app, &settings.urls.setup) {
+            (Some(_), _) => Zeroizing::new(open_url(&settings.public_origin(), AppPage::Setup, &token)),
+            (None, Some(template)) => Zeroizing::new(template.fill(&token)),
+            (None, None) => token.clone(),
         };
         let line = Zeroizing::new(format!("{SETUP_LINE_PREFIX}{}", shown.as_str()));
         Ok(SetupSlot(Mutex::new(Some(SetupToken { hash: random::sha256(&token), line: Some(line) }))))
@@ -148,10 +153,13 @@ impl Auth {
         }
         // Before the superuser is written: a browser that cannot keep the cookie gets no session, so it makes no user.
         self.secure_transport(request)?;
-        self.throttle.check(LimitClass::S, &ThrottleKey::Server)?;
+        // The lock is for one client address (/32, or /64 for IPv6), checked before the compare so that a locked address
+        // tests no token, also the right one.
+        let key = ThrottleKey::Address(limit_key(request.ip));
+        self.throttle.check(LimitClass::S, &key)?;
         if !self.setup.matches(token) {
-            self.throttle.fail(LimitClass::S, &ThrottleKey::Server);
-            if self.throttle.check(LimitClass::S, &ThrottleKey::Server).is_err() {
+            // One event for each lock start, also when two wrong tokens of the address come at once.
+            if self.throttle.fail_locks(LimitClass::S, &key) {
                 let source = source_of(request);
                 self.blocking(move |auth| auth.note_setup_locked(&source)).await?;
             }
@@ -217,7 +225,8 @@ impl Auth {
         .await
     }
 
-    /// The event `setup.locked`: the 5th wrong setup token started the lock of class S.
+    /// The event `setup.locked`: the 5th wrong setup token of one client address started the lock of class S for that
+    /// address. Its source holds the stored form of the address.
     fn note_setup_locked(&self, source: &Source) -> AuthResult<()> {
         let (now, source) = (self.timer.now_ms(), source.clone());
         self.db

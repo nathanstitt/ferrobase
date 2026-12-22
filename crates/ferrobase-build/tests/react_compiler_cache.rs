@@ -452,6 +452,11 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (20, "7f7c23e6b503171bca78e5c5dff874c32fa4709dc57f3ffea30a64b6276dfadb"),
     // 21: the temporary directories of the step's tests come from `ferrobase-testlog` (mode 0700); the step is the same.
     (21, "f2c667b72453a083d0e192d6a84be0603a69f155b75f87ea221e71525584dc5e"),
+    // 22: the worklets gate of the native build reads the tables of worklet_sites.rs (G43).
+    (22, "23054568ad27d1b11271c93e848ae5d6eb3ba92c8a10a969d6aa75b465904edb"),
+    // 23: one `map(..).unwrap_or_default()` became `map_or_default(..)` for the Rust 1.98 lints (merge of main into
+    // mail-2); the step is the same.
+    (23, "68ea78d8aae1e087344edd4db0083fead0cb2c3db2067bae13a50efab9948340"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

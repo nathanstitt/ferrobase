@@ -28,6 +28,7 @@ use super::{
     Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
     entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
@@ -229,8 +230,9 @@ impl std::ops::Deref for Core {
 
 /// The lowering step for a whole chunk or a patch: the ESM text of the dev engine becomes the script that Hermes runs
 /// (`swc::hermes_dev_text`: no `export`, no `import.meta`, the runtime's `import()` through the shell's loader, the
-/// modules in a function scope after the prelude), and block scoping becomes function scoping, so that a closure made
-/// in a loop of Hermes reads the value of its own turn. The notice of the prelude stays the first line.
+/// modules in a function scope after the prelude), async functions and generators become generators that helpers
+/// wrap, because Hermes has no async generators, and block scoping becomes function scoping, so that a closure made in
+/// a loop of Hermes reads the value of its own turn. The notice of the prelude stays the first line.
 ///
 /// # Errors
 ///
@@ -459,6 +461,7 @@ impl Core {
         let (native_name, name_warning) = if plain.is_some() { (app_name(&app), None) } else { native_app_name(&app)? };
         let defines = client_defines(target, &native_name, &public, EnvMode::Development);
         let worklets_version = worklets_version(&app)?;
+        let absorbed = AbsorbedAliases::of_app(&app, Side::Native)?;
         let uniwind = Uniwind::detect(&app)?;
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
@@ -495,6 +498,7 @@ impl Core {
             defines: &defines,
             worklets_version: worklets_version.as_deref(),
             uniwind: uniwind.as_ref(),
+            absorbed: &absorbed,
             css_entries: &css_entries,
             styles: &styles,
             resolutions: &resolutions,
@@ -601,11 +605,18 @@ impl Core {
             pending.output = None;
             pending.hmr_error.is_some()
         };
-        if !hmr_failed && self.engine.trigger_full_build().is_ok() {
+        if !hmr_failed && self.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
             self.settle().await;
         }
         self.take_task().await
+    }
+
+    /// Starts a full build of the engine. Its scan resolves each import again, so the roots of the one-copy backstop
+    /// start empty; a partial scan keeps them (`OneCopyRoots::clear_roots`).
+    fn trigger_full_build(&self) -> rolldown_error::BuildResult<()> {
+        self.findings.one_copy.clear_roots();
+        self.engine.trigger_full_build()
     }
 
     /// The start of a turn: what a call whose future was dropped left behind (a running build, its results, the plugin's
@@ -634,13 +645,13 @@ impl Core {
         } else {
             Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
         };
-        let help_warnings = entry.as_ref().map(|entry| entry.help_warnings.clone()).unwrap_or_default();
+        let help_warnings = entry.as_ref().map_or_default(|entry| entry.help_warnings.clone());
         let _turn = self.turn.lock().await;
         self.begin().await;
         if let Some(entry) = entry {
             *lock(&self.entry) = entry;
         }
-        self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
+        self.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle().await;
         let mut task = self.take_task().await;
@@ -1198,7 +1209,7 @@ mod tests {
         let mut errors = Vec::new();
         record.take(Vec::new(), &mut errors);
         assert!(errors.is_empty(), "{errors:#?}");
-        let files: Vec<&str> = record.kept.get("m").map(|files| files.iter().map(|(path, _)| path.as_str()).collect()).unwrap_or_default();
+        let files: Vec<&str> = record.kept.get("m").map_or_default(|files| files.iter().map(|(path, _)| path.as_str()).collect());
         assert_eq!(files, ["a.png", "a@2x.png"]);
     }
 }

@@ -150,10 +150,14 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     await db.find('notes/notes', { where: maybe === null ? isNull(note.author) : eq(note.author, maybe) })
     await db.find('notes/authors', { where: eq(author.user, user.id) })
     await db.find('users', { where: eq(fields.users.role, 'admin') })
+    // An extra field of `users` from the app's `users.ts` (ruling 15 of plan app-user-fields).
+    const someone: Rec<'users'> | null = await db.get('users', id)
+    const nickname: string | null | undefined = someone?.nickname
+    await db.find('users', { where: eq(fields.users.nickname, 'Ann') })
 
     const where: Where<'notes/notes'> = eq(note.owner, user.id)
     const operations: BatchOperation[] = [{ delete: 'notes/notes', id }]
-    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order })
+    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order, nickname })
 }
 
 // 6.1 and section 9: one context type for each kind and operation.

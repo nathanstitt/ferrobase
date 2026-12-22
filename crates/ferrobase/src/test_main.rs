@@ -293,6 +293,10 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ferrobase_convert::worker::WORKER_ARG)) {
         return ferrobase_convert::worker::run();
     }
+    // As in `ferrobase`: server JS runs on UTC, so the binary execs itself with `TZ=UTC` when `TZ` is another zone.
+    if let Some(code) = ferrobase::utc_zone::exec_on_utc() {
+        return code;
+    }
     let cli = Cli::parse();
     init_tracing();
     // At each start, whatever the log level: the test clock route lets any client move the server's clock (review of

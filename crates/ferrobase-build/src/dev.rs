@@ -27,6 +27,7 @@ use rolldown_dev::DevEngine;
 use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::AssetSink;
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::diagnostic::Diagnostic;
@@ -681,6 +682,7 @@ impl Core {
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let uniwind = Uniwind::detect(&app)?;
+        let absorbed = AbsorbedAliases::of_app(&app, Side::Web)?;
         let runtime = if options.fast_refresh { preamble::refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         // A name only: the engine writes nothing (`skip_write`).
@@ -695,6 +697,7 @@ impl Core {
             tsconfig: tsconfig.as_ref(),
             public: &public,
             uniwind: uniwind.as_ref(),
+            absorbed: &absorbed,
             react_compiler,
             cache: cache.as_ref(),
             watch: &options.watch,
@@ -794,7 +797,7 @@ impl Core {
         // The updates are kept, and one full build reads the graph again from the entry: an importer of the deleted
         // module resolves the module that took its place, or fails as in production, and the deleted module leaves the
         // module table. A closed engine runs nothing; the task then has no output, which is its error.
-        if self.engine.trigger_full_build().is_ok() {
+        if self.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
@@ -805,6 +808,13 @@ impl Core {
     fn new_generation(&self) {
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.prune(&mut lock(&self.chunks));
+    }
+
+    /// Starts a full build of the engine. Its scan resolves each import again, so the roots of the one-copy backstop
+    /// start empty; a partial scan keeps them (`OneCopyRoots::clear_roots`).
+    fn trigger_full_build(&self) -> rolldown_error::BuildResult<()> {
+        self.state.one_copy.clear_roots();
+        self.engine.trigger_full_build()
     }
 
     /// The start of a turn: what an earlier call left behind is dropped. A call whose future was dropped (a page that
@@ -869,7 +879,7 @@ impl Core {
         self.begin().await;
         self.new_generation();
         *lock(&self.state.routes) = state;
-        self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
+        self.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
         let mut task = self.take_task().await;
@@ -888,6 +898,9 @@ impl Core {
         }
         #[cfg(feature = "test-support")]
         self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The compile queues a rebuild before it returns, and the rebuild's `build_start` can empty the one-copy backstop
+        // before the files of the compile are judged (below): the hold keeps them.
+        let one_copy = self.state.one_copy.hold();
         let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -903,6 +916,16 @@ impl Core {
                 return Err(LazyError::Failed(errors));
             }
         };
+        // A lazy compile runs no `build_end`, and the build that the engine queued after it starts the files of the
+        // one-copy backstop empty: the files that the compile recorded are judged now, from the hold. The route then leaves the build, as
+        // after a failed build with it (below).
+        if let Err(error) = one_copy.report() {
+            let _ = self.engine.ensure_latest_bundle_output().await;
+            self.settle(None).await;
+            let _ = self.take_task().await;
+            self.after_failure(id).await;
+            return Err(LazyError::Failed(error.diagnostics()));
+        }
         // The chunk loads from `/__ferrobase/dev/lazy?id=…`, where a relative map name would resolve to no payload.
         let map_url = compiled.sourcemap_filename.as_deref().map(|map| payload_url(self.engine_number, map));
         let code = with_delivery(&page_lazy_ids(&compiled.code, &self.app, &self.external), &compiled.filename, map_url.as_deref());
@@ -1107,7 +1130,7 @@ impl Core {
     async fn drop_route(&self, id: &str) {
         self.settle(Some(id)).await;
         // A closed engine runs nothing; the next call gives the error.
-        if self.engine.trigger_full_build().is_ok() {
+        if self.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
@@ -1501,10 +1524,9 @@ fn page_map(map: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(map) else {
         return map.to_string();
     };
-    let proxies: Vec<bool> = value["sources"]
-        .as_array()
-        .map(|sources| sources.iter().map(|source| source.as_str().is_some_and(|source| source.ends_with(LAZY_PROXY_QUERY))).collect())
-        .unwrap_or_default();
+    let proxies: Vec<bool> = value["sources"].as_array().map_or_default(|sources| {
+        sources.iter().map(|source| source.as_str().is_some_and(|source| source.ends_with(LAZY_PROXY_QUERY))).collect()
+    });
     if let Some(texts) = value.get_mut("sourcesContent").and_then(serde_json::Value::as_array_mut) {
         for (text, proxy) in texts.iter_mut().zip(proxies) {
             if proxy {

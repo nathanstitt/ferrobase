@@ -341,16 +341,19 @@ fn throttle_windows() {
     throttle.check(LimitClass::A, &there).expect("class A did not count the failures of class T");
     clock.advance(Duration::from_secs(15 * 60));
     throttle.check(LimitClass::T, &there).expect("the window passed");
-    // Class S: 5 wrong setup tokens lock the route for 10 minutes.
+    // Class S: 5 wrong setup tokens of one address lock the route for that address for 10 minutes; another address is
+    // not locked.
+    let setter = address("198.51.100.9");
     for _ in 0..5 {
-        throttle.fail(LimitClass::S, &ThrottleKey::Server);
+        throttle.fail(LimitClass::S, &setter);
     }
-    let retry = limited(throttle.check(LimitClass::S, &ThrottleKey::Server));
+    let retry = limited(throttle.check(LimitClass::S, &setter));
     assert_eq!(retry, 600);
+    throttle.check(LimitClass::S, &address("198.51.100.10")).expect("another address is not locked");
     clock.advance(Duration::from_secs(9 * 60));
-    limited(throttle.check(LimitClass::S, &ThrottleKey::Server));
+    limited(throttle.check(LimitClass::S, &setter));
     clock.advance(Duration::from_secs(60));
-    throttle.check(LimitClass::S, &ThrottleKey::Server).expect("10 minutes passed");
+    throttle.check(LimitClass::S, &setter).expect("10 minutes passed");
 }
 
 fn clock_now(clock: &TestClock) -> i64 {
@@ -1300,8 +1303,9 @@ async fn impersonate_odd_inputs(auth: &TestAuth) {
     assert_eq!(started.status, 200, "the positive control: {started:?}");
 }
 
-/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32) and the create of an app password (R54,
-/// plan dav-1a), with a user's new session, and the positive controls.
+/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32), the create of an app password (R54,
+/// plan dav-1a) and the routes of the calling API token (R55, R56: a session is refused), with a user's new session,
+/// and the positive controls (R55 and R56 with a token: `tests/token_current.rs`).
 async fn token_odd_inputs(auth: &TestAuth) {
     let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
     let user = auth.make_user("member").await;
@@ -1349,6 +1353,10 @@ async fn token_odd_inputs(auth: &TestAuth) {
         app("R54: an unknown scope", json!({"name": "a", "scopes": ["hunter2"]}), 422, "invalid_scope"),
         app("R54: an unknown field", json!({"name": "a", "hunter2": 1}), 400, "invalid_request"),
         ("R54: no bearer", "POST", "/api/auth/app-passwords".into(), json_body(json!({"name": "a"})), false, (401, "invalid_token")),
+        ("R55: no bearer", "GET", "/api/auth/tokens/current".into(), Vec::new(), false, (401, "invalid_token")),
+        ("R55: a session", "GET", "/api/auth/tokens/current".into(), Vec::new(), true, (403, "not_allowed")),
+        ("R56: no bearer", "DELETE", "/api/auth/tokens/current".into(), Vec::new(), false, (401, "invalid_token")),
+        ("R56: a session", "DELETE", "/api/auth/tokens/current".into(), Vec::new(), true, (403, "not_allowed")),
     ];
     for (what, method, path, body, with_token, (status, expected)) in rows {
         let mut client = auth.http();
