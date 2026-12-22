@@ -492,3 +492,129 @@ async fn bad_requests_get_a_fixed_code() {
     let other = exchange(&fixture.socket(), b"GET /other HTTP/1.1\r\nhost: localhost\r\n\r\n".to_vec()).await;
     assert_eq!(status_of(&other), "HTTP/1.1 404 Not Found", "{other}");
 }
+
+/// Sets (`true`) or removes a trigger of the store file that makes each insert of an event fail: a failure of the event
+/// part of a change, with no seam in the router.
+fn fail_events(root: &Root, on: bool) {
+    let conn = ferrobase_data::connection::open(root.path().join(STORE_FILE)).unwrap();
+    if on {
+        conn.execute_batch("CREATE TRIGGER test_fail_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'test failure'); END;")
+            .unwrap();
+    } else {
+        conn.execute_batch("DROP TRIGGER test_fail_events").unwrap();
+    }
+}
+
+/// A5 (fix round 1, Important 1): a change of the status, the flag `hidden` or the plan and its event are one write. When
+/// the event part fails, the org is unchanged, no hook runs, and the op can run again; the twin (both parts pass)
+/// writes both.
+#[tokio::test]
+async fn a5_a_change_and_its_event_are_one_write() {
+    let fixture = Fixture::new().await;
+    fixture.org("acme", OrgStatus::Active).await;
+    let ops = [
+        AdminOp::OrgSuspend { slug: "acme".to_owned() },
+        AdminOp::OrgHide { slug: "acme".to_owned() },
+        AdminOp::OrgPlan { slug: "acme".to_owned(), plan: "large".to_owned(), now: false },
+    ];
+    fail_events(&fixture.root, true);
+    let before = fixture.rows().await;
+    for op in &ops {
+        let failed = fixture.admin.run(op.clone()).await;
+        assert!(failed.is_err(), "{op:?}: {failed:?}");
+    }
+    assert_eq!(fixture.rows().await, before, "a failed event leaves the org unchanged");
+    assert!(event_kinds(&fixture, "acme").await.is_empty());
+    assert!(fixture.hooks.calls().is_empty(), "no hook after a failed change");
+
+    fail_events(&fixture.root, false);
+    for op in &ops {
+        fixture.admin.run(op.clone()).await.unwrap();
+    }
+    let org = fixture.row("acme").await;
+    assert_eq!((org.status, org.hidden, org.plan.as_str()), (OrgStatus::Suspended, true, "large"));
+    assert_eq!(event_kinds(&fixture, "acme").await, ["suspended", "hidden", "plan"]);
+    assert_eq!(fixture.hooks.calls(), [("on_suspend", "acme".to_owned(), OrgStatus::Suspended)]);
+}
+
+/// A hook of the test whose `on_plan_now` waits for a gate; each other hook records its call.
+struct Gated {
+    record: Recording,
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+}
+
+impl Default for Gated {
+    fn default() -> Gated {
+        Gated { record: Recording::default(), entered: tokio::sync::Notify::new(), gate: tokio::sync::Semaphore::new(0) }
+    }
+}
+
+impl AdminHooks for Gated {
+    fn on_suspend<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_suspend", org)
+    }
+
+    fn on_delete<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_delete", org)
+    }
+
+    fn on_purge<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_purge", org)
+    }
+
+    fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        let recorded = self.record.record("on_plan_now", org);
+        Box::pin(async move {
+            self.entered.notify_one();
+            let _pass = self.gate.acquire().await;
+            recorded.await
+        })
+    }
+}
+
+/// A6 (fix round 1, Important 2): a hook runs under the lock of its slug. While `on_plan_now` of `acme` waits at the
+/// gate, `org delete acme` waits for the lock and does not move the status; the twin, an op on another slug, ends at
+/// once. When the gate opens, the delete runs after the plan op.
+#[tokio::test]
+async fn a6_a_hook_runs_under_the_lock_of_its_slug() {
+    let fixture = Fixture::new().await;
+    fixture.org("acme", OrgStatus::Active).await;
+    fixture.org("beta", OrgStatus::Active).await;
+    let settings = RouterSettings::load(fixture.root.path()).unwrap();
+    let hooks = Arc::new(Gated::default());
+    let admin = Arc::new(Admin::start(fixture.store.clone(), &settings, hooks.clone(), Arc::new(fixture.clock.clone())).await.unwrap());
+
+    let plan = ferrobase_spawn::spawn({
+        let admin = Arc::clone(&admin);
+        async move { admin.run(AdminOp::OrgPlan { slug: "acme".to_owned(), plan: "large".to_owned(), now: true }).await }
+    });
+    tokio::time::timeout(HANG_GUARD, hooks.entered.notified()).await.expect("on_plan_now runs");
+    assert!(admin.slug_locked("acme"), "the hook runs under the lock of its slug");
+    let delete = ferrobase_spawn::spawn({
+        let admin = Arc::clone(&admin);
+        async move { admin.run(AdminOp::OrgDelete { slug: "acme".to_owned() }).await }
+    });
+    tokio::time::timeout(HANG_GUARD, admin.lock_waits(2)).await.expect("the delete waits for the lock");
+    tokio::time::timeout(HANG_GUARD, admin.run(AdminOp::OrgSuspend { slug: "beta".to_owned() }))
+        .await
+        .expect("an op on another slug does not wait")
+        .unwrap();
+    assert_eq!(fixture.row("beta").await.status, OrgStatus::Suspended);
+    assert_eq!(fixture.row("acme").await.status, OrgStatus::Active, "the delete waits for the hook");
+    assert!(!delete.is_finished());
+
+    hooks.gate.add_permits(1);
+    tokio::time::timeout(HANG_GUARD, plan).await.expect("the plan op ends").unwrap().unwrap();
+    tokio::time::timeout(HANG_GUARD, delete).await.expect("the delete ends").unwrap().unwrap();
+    assert_eq!(fixture.row("acme").await.status, OrgStatus::Archived);
+    assert_eq!(
+        hooks.record.calls(),
+        [
+            ("on_plan_now", "acme".to_owned(), OrgStatus::Active),
+            ("on_suspend", "beta".to_owned(), OrgStatus::Suspended),
+            ("on_delete", "acme".to_owned(), OrgStatus::Archived),
+        ]
+    );
+    assert!(!admin.slug_locked("acme") && !admin.slug_locked("beta"), "each lock is free at the end");
+}

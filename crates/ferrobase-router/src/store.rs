@@ -167,6 +167,17 @@ pub struct NewOrg {
     pub hidden: bool,
 }
 
+/// One change of an org row that [`Store::change_org`] writes together with its event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrgChange {
+    /// A new status.
+    Status(OrgStatus),
+    /// A new value of the flag `hidden`.
+    Hidden(bool),
+    /// A new plan.
+    Plan(String),
+}
+
 /// One row of `operations` (ruling 20).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationRow {
@@ -513,6 +524,33 @@ impl Store {
                 inputs_hash
             ])?;
             one_org(changed)
+        })
+        .await
+    }
+
+    /// Writes `change` of the org `slug` and its event (`kind` at `at`, with `detail`) in one transaction: both, or
+    /// neither. `detail` never holds a secret (checklist 51). The store checks no move of a status: the admin ops do.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownOrg`], or a failure of the store (then nothing is written).
+    pub async fn change_org(&self, slug: &str, change: OrgChange, kind: &str, at: i64, detail: Option<&str>) -> Result<(), StoreError> {
+        let (slug, kind, detail) = (slug.to_owned(), kind.to_owned(), detail.map(str::to_owned));
+        self.write(move |conn| {
+            // A dropped transaction rolls back: an error of the event undoes the change.
+            let tx = conn.transaction()?;
+            let id: String = tx
+                .query_row("SELECT id FROM orgs WHERE slug = ?1", params![slug], |row| row.get(0))
+                .optional()?
+                .ok_or(StoreError::UnknownOrg)?;
+            match &change {
+                OrgChange::Status(status) => tx.execute("UPDATE orgs SET status = ?2 WHERE id = ?1", params![id, status.as_str()])?,
+                OrgChange::Hidden(hidden) => tx.execute("UPDATE orgs SET hidden = ?2 WHERE id = ?1", params![id, hidden])?,
+                OrgChange::Plan(plan) => tx.execute("UPDATE orgs SET plan = ?2 WHERE id = ?1", params![id, plan])?,
+            };
+            tx.execute("INSERT INTO events (org, kind, at, detail) VALUES (?1, ?2, ?3, ?4)", params![id, kind, at, detail])?;
+            tx.commit()?;
+            Ok(())
         })
         .await
     }

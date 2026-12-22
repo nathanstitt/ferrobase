@@ -6,12 +6,13 @@
 //! connection closes with no answer. A request has [`REQUEST_TIME`] on the router's [`Timer`] to come whole, and a body
 //! of at most [`MAX_BODY`] bytes. One request for each connection.
 //!
-//! The ops of this part change only the store (the status, the flags, the plan and an event) and then call a hook of
-//! [`AdminHooks`]; the store checks no move of a status, so the ops do (ruling 5). The hooks are no-ops here
+//! The ops of this part change only the store (the status, the flags or the plan, with its event in the same write) and
+//! then call a hook of [`AdminHooks`], all under the lock of the slug; the store checks no move of a status, so the ops
+//! do (ruling 5). The hooks are no-ops here
 //! ([`NoHooks`]): Task 6 fills the close and the change of owner, Task 9 the delete of a purge (ruling 51). An answer
 //! never holds a secret: the one-time link of `org create` (Task 9) is the only exception (ruling 21).
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     convert::Infallible,
     future::Future,
     io,
@@ -42,7 +43,7 @@ use tokio::{
 use crate::{
     root::Root,
     settings::RouterSettings,
-    store::{EventRow, OrgRow, OrgStatus, Store, StoreError},
+    store::{EventRow, OrgChange, OrgRow, OrgStatus, Store, StoreError},
 };
 
 /// The path of the admin socket below the root (ruling 3).
@@ -276,6 +277,11 @@ pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<(), HookError>> + S
 /// The work of an op after its change of the store (ruling 51). Each hook gets the org row after the change, and is
 /// called once for each op that passes. A hook that fails does not undo the change of the store: the answer gives its
 /// error, and the org stays in its new status.
+///
+/// Each hook runs under the admin lock of its slug, which the op took before its check of the status: a second op on
+/// the same slug waits until the first op's hook ended; an op on another slug does not wait. Task 6's per-org lock
+/// (checklist 1) is taken inside this lock, never the reverse: a hook may take the org lock, and a path of Task 6 that
+/// holds an org lock never waits for an admin lock. (Or Task 6 uses this one lock; then there is one order only.)
 pub trait AdminHooks: Send + Sync {
     /// After `org suspend`: Task 6 closes the org and gives its directory back to the router's uid.
     fn on_suspend<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a>;
@@ -324,8 +330,11 @@ pub struct Admin {
     plans: BTreeSet<String>,
     hooks: Arc<dyn AdminHooks>,
     timer: Arc<dyn Timer>,
-    /// One op that changes a status at a time: the check of the status and its change are one step for the other ops.
-    moves: tokio::sync::Mutex<()>,
+    /// The lock of each slug that an op changes now (the lock of [`AdminHooks`]): the check, the change and the hook of
+    /// one op are one step for the other ops on that slug. An entry goes when no op holds or waits for it.
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The count of the waits for a slug lock that started: a test waits on it.
+    lock_waits: tokio::sync::watch::Sender<u64>,
     /// The slugs of the orgs with the status `purging` at the start: their purge goes on (Task 9).
     resume_purges: Vec<String>,
     /// The count of request heads that came: a test waits on it before it moves its clock.
@@ -357,7 +366,8 @@ impl Admin {
             plans: settings.plans.keys().cloned().collect(),
             hooks,
             timer,
-            moves: tokio::sync::Mutex::new(()),
+            locks: Mutex::new(HashMap::new()),
+            lock_waits: tokio::sync::watch::Sender::new(0),
             resume_purges,
             heads: tokio::sync::watch::Sender::new(0),
         })
@@ -370,6 +380,33 @@ impl Admin {
         let mut seen = self.heads.subscribe();
         // The sender lives as long as `self`, so the wait ends only with the count.
         let _ = seen.wait_for(|count| *count >= n).await;
+    }
+
+    /// Ends when at least `n` waits for a slug lock started: an event that a test waits for (with its hang guard).
+    #[cfg(feature = "test-support")]
+    pub async fn lock_waits(&self, n: u64) {
+        let mut seen = self.lock_waits.subscribe();
+        // The sender lives as long as `self`, so the wait ends only with the count.
+        let _ = seen.wait_for(|count| *count >= n).await;
+    }
+
+    /// True when an op holds the lock of `slug` now.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn slug_locked(&self, slug: &str) -> bool {
+        let locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.get(slug).is_some_and(|lock| lock.try_lock().is_err())
+    }
+
+    /// Takes the lock of `slug`: it waits while another op on that slug runs; an op on another slug does not wait.
+    async fn lock_slug(&self, slug: &str) -> SlugLock<'_> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(locks.entry(slug.to_owned()).or_default())
+        };
+        self.lock_waits.send_modify(|count| *count += 1);
+        let guard = lock.lock_owned().await;
+        SlugLock { locks: &self.locks, slug: slug.to_owned(), guard: Some(guard) }
     }
 
     /// The slugs of the orgs whose purge a restart cut: the router goes on with each (Task 9).
@@ -400,17 +437,20 @@ impl Admin {
                 Ok(json!({ "events": events }))
             }
             AdminOp::OrgSuspend { slug } => {
+                let _lock = self.lock_slug(&slug).await;
                 let org = self.move_status(&slug, "org suspend", &[OrgStatus::Active], OrgStatus::Suspended, "suspended").await?;
                 hooked(self.hooks.on_suspend(&org).await)?;
                 Ok(json!({ "org": org_view(&org) }))
             }
             AdminOp::OrgResume { slug } => {
+                let _lock = self.lock_slug(&slug).await;
                 let org = self.move_status(&slug, "org resume", &[OrgStatus::Suspended], OrgStatus::Active, "resumed").await?;
                 Ok(json!({ "org": org_view(&org) }))
             }
             AdminOp::OrgHide { slug } => self.set_hidden(&slug, true).await,
             AdminOp::OrgUnhide { slug } => self.set_hidden(&slug, false).await,
             AdminOp::OrgDelete { slug } => {
+                let _lock = self.lock_slug(&slug).await;
                 let from = [OrgStatus::Provisioning, OrgStatus::Active, OrgStatus::Suspended];
                 let org = self.move_status(&slug, "org delete", &from, OrgStatus::Archived, "deleted").await?;
                 hooked(self.hooks.on_delete(&org).await)?;
@@ -420,6 +460,7 @@ impl Admin {
                 if confirm != slug {
                     return Err(AdminError::new("confirm_mismatch", 400, "org purge needs --confirm with the slug of the org"));
                 }
+                let _lock = self.lock_slug(&slug).await;
                 let org = self.move_status(&slug, "org purge", &[OrgStatus::Archived], OrgStatus::Purging, "purging").await?;
                 hooked(self.hooks.on_purge(&org).await)?;
                 Ok(json!({ "org": org_view(&org), "note": PURGE_NOTE }))
@@ -433,57 +474,74 @@ impl Admin {
         Ok(self.store.org_by_slug(slug).await?.ok_or(StoreError::UnknownOrg)?)
     }
 
-    /// Moves the org `slug` from one status of `from` (not purged) to `to`, and writes the event `event`.
+    /// Moves the org `slug` from one status of `from` (not purged) to `to`, with the event `event` in the same write.
+    /// The caller holds the lock of `slug`.
     async fn move_status(&self, slug: &str, op: &str, from: &[OrgStatus], to: OrgStatus, event: &str) -> Result<OrgRow, AdminError> {
-        let _moves = self.moves.lock().await;
         let org = self.org(slug).await?;
         if org.purged || !from.contains(&org.status) {
             let needs: Vec<&str> = from.iter().map(|status| status.as_str()).collect();
             return Err(AdminError::bad_status(&org, op, &needs.join(" or ")));
         }
-        self.store.set_status(slug, to).await?;
-        self.store.add_event(&org.id, event, self.timer.now_ms(), None).await?;
+        self.store.change_org(slug, OrgChange::Status(to), event, self.timer.now_ms(), None).await?;
         self.org(slug).await
     }
 
-    /// Sets the flag `hidden` of the org `slug`; an org that is purging or purged keeps its flag.
+    /// Sets the flag `hidden` of the org `slug`, with its event in the same write; an org that is purging or purged
+    /// keeps its flag.
     async fn set_hidden(&self, slug: &str, hidden: bool) -> Result<Value, AdminError> {
-        let _moves = self.moves.lock().await;
+        let _lock = self.lock_slug(slug).await;
         let org = self.org(slug).await?;
         let op = if hidden { "org hide" } else { "org unhide" };
         if org.purged || org.status == OrgStatus::Purging {
             return Err(AdminError::bad_status(&org, op, "an org that is not purging or purged"));
         }
-        self.store.set_hidden(slug, hidden).await?;
         let event = if hidden { "hidden" } else { "unhidden" };
-        self.store.add_event(&org.id, event, self.timer.now_ms(), None).await?;
+        self.store.change_org(slug, OrgChange::Hidden(hidden), event, self.timer.now_ms(), None).await?;
         Ok(json!({ "org": org_view(&self.org(slug).await?) }))
     }
 
-    /// Sets the plan of the org `slug`; with `now`, the hook `on_plan_now` for an `active` org.
+    /// Sets the plan of the org `slug`, with its event in the same write; with `now`, the hook `on_plan_now` for an
+    /// `active` org, under the same lock of the slug.
     async fn set_plan(&self, slug: &str, plan: &str, now: bool) -> Result<Value, AdminError> {
         if !self.plans.contains(plan) {
             return Err(AdminError::new("unknown_plan", 400, format!("router.toml has no plan {plan}")));
         }
-        let org = {
-            let _moves = self.moves.lock().await;
-            let org = self.org(slug).await?;
-            let allowed: &[OrgStatus] =
-                if now { &[OrgStatus::Active] } else { &[OrgStatus::Provisioning, OrgStatus::Active, OrgStatus::Suspended] };
-            if org.purged || !allowed.contains(&org.status) {
-                let (op, needs) = if now { ("org plan --now", "active") } else { ("org plan", "provisioning, active or suspended") };
-                return Err(AdminError::bad_status(&org, op, needs));
-            }
-            self.store.set_plan(slug, plan).await?;
-            let detail = json!({ "plan": plan, "now": now }).to_string();
-            self.store.add_event(&org.id, "plan", self.timer.now_ms(), Some(&detail)).await?;
-            self.org(slug).await?
-        };
+        let _lock = self.lock_slug(slug).await;
+        let org = self.org(slug).await?;
+        let allowed: &[OrgStatus] =
+            if now { &[OrgStatus::Active] } else { &[OrgStatus::Provisioning, OrgStatus::Active, OrgStatus::Suspended] };
+        if org.purged || !allowed.contains(&org.status) {
+            let (op, needs) = if now { ("org plan --now", "active") } else { ("org plan", "provisioning, active or suspended") };
+            return Err(AdminError::bad_status(&org, op, needs));
+        }
+        let detail = json!({ "plan": plan, "now": now }).to_string();
+        self.store.change_org(slug, OrgChange::Plan(plan.to_owned()), "plan", self.timer.now_ms(), Some(&detail)).await?;
+        let org = self.org(slug).await?;
         if now {
             hooked(self.hooks.on_plan_now(&org).await)?;
         }
         let note = if now { PLAN_NOW_NOTE } else { PLAN_NOTE };
         Ok(json!({ "org": org_view(&org), "note": note }))
+    }
+}
+
+/// The held lock of one slug. Its drop frees the lock, and removes the entry of the slug when no other op holds or
+/// waits for it, so the map does not grow with the slugs of refused requests.
+struct SlugLock<'a> {
+    locks: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    slug: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for SlugLock<'_> {
+    fn drop(&mut self) {
+        // The guard holds one clone of the lock: it goes first, so the count below sees only the map and the others.
+        drop(self.guard.take());
+        let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each other op clones the lock under this map lock, so the count cannot grow while it is read.
+        if locks.get(&self.slug).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+            locks.remove(&self.slug);
+        }
     }
 }
 
@@ -650,9 +708,12 @@ async fn handle(request: Request<Incoming>, admin: Arc<Admin>, read: ReadSignal)
             return Ok(failure(&AdminError::new("invalid_request", 400, format!("the body is not an admin op: {text}"))));
         }
     };
-    Ok(match admin.run(op).await {
-        Ok(result) => json_response(StatusCode::OK, &AdminAnswer { ok: true, result: Some(result), error: None }),
-        Err(error) => failure(&error),
+    // The op runs on its own task: a client that goes away does not cut an op between its change and its hook.
+    let ran = ferrobase_spawn::spawn(async move { admin.run(op).await }).await;
+    Ok(match ran {
+        Ok(Ok(result)) => json_response(StatusCode::OK, &AdminAnswer { ok: true, result: Some(result), error: None }),
+        Ok(Err(error)) => failure(&error),
+        Err(_) => failure(&AdminError::new("internal", 500, "the op stopped with no answer")),
     })
 }
 
