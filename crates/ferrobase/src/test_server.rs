@@ -445,9 +445,10 @@ async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command:
 /// instance and a clone of its router, as an org of a shard holds them. Each request, a WebSocket upgrade too, goes to the
 /// router of the current instance, so a new instance can take the place of the old one under the same port.
 pub struct Slot {
-    /// The router of the current instance; `None` after the close. A request clones it and lets the lock go before it
-    /// runs. A reset holds it for writing from before the close of the old instance until the new one is in, so a
-    /// request that comes then waits (ruling 3). The lock order is `router`, then `instance`.
+    /// The router of the current instance; `None` after the close. A request holds it for reading until the instance
+    /// answers (the body of the answer can stream after that). A reset holds it for writing from before the close of the
+    /// old instance until the new one is in, so a request that comes then waits, and the close waits for each request
+    /// that runs (ruling 3). The lock order is `router`, then `instance`.
     router: tokio::sync::RwLock<Option<Router>>,
     /// The current instance, until the close takes it.
     instance: tokio::sync::Mutex<Option<crate::Instance>>,
@@ -708,9 +709,11 @@ async fn reset(State(slot): State<Arc<Slot>>, Json(_): Json<ResetBody>) -> Respo
 }
 
 /// The fallback of the listener of `test-server`: the request goes to the router of the current instance.
+/// The read lock stays held until the instance answers: a reset that comes while the request runs waits for the answer
+/// before it closes that instance, so the request never sees the close (ruling 3).
 async fn forward(State(slot): State<Arc<Slot>>, request: Request) -> Response {
-    let router = slot.router.read().await.clone();
-    match router {
+    let held = slot.router.read().await;
+    match held.clone() {
         Some(router) => match tower::ServiceExt::oneshot(router, request).await {
             Ok(response) => response,
             Err(never) => match never {},
