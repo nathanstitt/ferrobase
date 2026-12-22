@@ -3,6 +3,7 @@
 //!
 //!   yjs-2d3 engines [--node-modules <tinycld node_modules>] [--node <node binary>] [--out <result file>]
 //!   yjs-2d3 child <engine> <case>      (a child process of `engines`: one decode, its time and peak memory)
+//!   yjs-2d3 edits                      (only the honest-edit table of `engines`, to stdout)
 //!   yjs-2d3 s5 <tinycld pb_data> [--out <result file>]   (S5, task 3: the tinycld checkpoints in both engines)
 //!   yjs-2d3 s1 <append|compact|apply|version|notified>   (S1: crash recovery of one operation)
 //!   yjs-2d3 s1 compact-split                             (S1 mutation check: a deliberate split compaction)
@@ -94,6 +95,13 @@ fn main() -> ExitCode {
                 _ => return usage(),
             }
             tinycld::run(&PathBuf::from(pb_data), &out)
+        }
+        Some("edits") if args.len() == 1 => {
+            // Only the honest-edit table of `engines` (Task 4d fix round 3), to stdout: no other case runs again.
+            let mut out = String::new();
+            checks::honest_edits_table(&mut out);
+            print!("{out}");
+            ExitCode::SUCCESS
         }
         Some("child") => match (args.get(1), args.get(2)) {
             (Some(engine), Some(case)) => child::run(engine, case),

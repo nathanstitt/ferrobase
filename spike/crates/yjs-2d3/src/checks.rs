@@ -879,9 +879,19 @@ fn big_k11(out: &mut String) {
         ("split_by_origins", 10_000, None),
         // 261,762 bytes: under the update limit of 262,144 bytes.
         ("split_by_origins", 30_000, None),
-        ("split_by_origins", 150_000, Some("not run: by the square rule of the rows above (10,000 and 30,000 items), about 27 GiB")),
+        (
+            "split_by_origins",
+            150_000,
+            Some(
+                "not run: upper estimate by the square rule, about 27 GiB (the rows above grow about with the square: x7.3 for x3 items, an exponent of about 1.8)",
+            ),
+        ),
         // 999,998 items + the long item: just under `max_structs` of `octo-prod`.
-        ("split_by_origins", 999_998, Some("not run: by the square rule of the rows above, about 1.2 TiB")),
+        (
+            "split_by_origins",
+            999_998,
+            Some("not run: upper estimate by the square rule, about 1.2 TiB (measured growth: x7.3 for x3 items)"),
+        ),
     ];
     let mut rows = Vec::new();
     for (shape, n, yrs_not_run) in counted {
@@ -906,6 +916,7 @@ fn big_k11(out: &mut String) {
          refusal by that budget after the decode passed, and the memory of the row is what the apply used before it.\n"
     );
     table(out, &BIG_HEAD, &rows);
+    honest_edits_table(out);
 
     // The production limits must not refuse real data.
     let mut rows = Vec::new();
@@ -932,9 +943,53 @@ fn big_k11(out: &mut String) {
         out,
         "Each struct and each entry takes at least 1 input byte, so an input under {PROD_MAX_STRUCTS} bytes (the 256 KiB \
          update limit included) can never be over `max_structs` or `max_collection_entries` of `octo-prod`. The S5 rows \
-         are at most 72,692 bytes.\n"
+         are at most 72,692 bytes. The integration step budget is a second refusal path that these rows do not test: \
+         its cost comes from the length of the items that an update splits, not from the size of the update (the honest \
+         edit table above).\n"
     );
     table(out, &["Input", "octo-prod apply"], &rows);
+}
+
+/// The honest edit cases (Task 4d fix round 3): (characters of the long item, edits inside it). The edit counts go to
+/// each side of the `octo-prod` step limit of each size; every case stays below 1 GiB in each engine.
+const HONEST_EDITS: [(usize, usize); 13] = [
+    (1_000_000, 1_000),
+    (1_000_000, 3_000),
+    (1_000_000, 10_000),
+    (1_000_000, 50_000),
+    (1_000_000, 70_000),
+    (10_000_000, 1_000),
+    (10_000_000, 3_000),
+    (10_000_000, 6_000),
+    (10_000_000, 7_000),
+    (10_000_000, 10_000),
+    (100_000_000, 300),
+    (100_000_000, 600),
+    (100_000_000, 1_000),
+];
+
+/// The honest edits: a document with one long text item (applied first, not measured), then one client update with
+/// many one-character inserts inside it. Information rows.
+pub fn honest_edits_table(out: &mut String) {
+    let mut rows = Vec::new();
+    for (chars, edits) in HONEST_EDITS {
+        let label = format!("{chars} characters, {edits} edits");
+        for engine in ["yrs", "octo", "octo-prod"] {
+            rows.push(big_row(&label, engine, &format!("edits:{chars}:{edits}")));
+        }
+    }
+    let _ = writeln!(out, "### Honest edits inside one long text item (the integration step budget)\n");
+    let _ = writeln!(
+        out,
+        "The child applies a base state first (not measured): one string item of n characters (a long pasted text). \
+         Then it applies one client update of another client with k one-character inserts, spread evenly in the item \
+         from its start, each with a left origin inside it (a client that typed at k places, then sent its diff in one \
+         update). Bytes: the update only. Peak before: after the base. y-octo charges each split to its integration step \
+         budget (32 x `max_structs`: 32,000,000 for `octo-prod`, 64,000,000 for `octo`) at about 1 step for each KiB of \
+         the part that it splits, so the cost of the update is about n x k / 2,048 steps and does not depend on its \
+         size. `integration_steps` in the refused column: a refusal by that budget.\n"
+    );
+    table(out, &BIG_HEAD, &rows);
 }
 
 pub fn run(options: &Options) -> ExitCode {

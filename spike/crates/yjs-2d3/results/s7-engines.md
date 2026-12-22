@@ -175,16 +175,64 @@ The child builds the bytes (no file), so the peak before holds the input and its
 | split_by_origins, 30000 | yrs | 261762 | exit 0 | ok | - | 6.5 | 1087.8 | 1081.2 | 4331.3 |
 | split_by_origins, 30000 | octo | 261762 | exit 0 | ok | - | 6.5 | 28.8 | 22.3 | 89.3 |
 | split_by_origins, 30000 | octo-prod | 261762 | exit 0 | ok | - | 6.5 | 29.2 | 22.6 | 90.6 |
-| split_by_origins, 150000 | yrs | 1341762 | not run | - | - | - | - | - | not run: by the square rule of the rows above (10,000 and 30,000 items), about 27 GiB |
+| split_by_origins, 150000 | yrs | 1341762 | not run | - | - | - | - | - | not run: upper estimate by the square rule, about 27 GiB (the rows above grow about with the square: x7.3 for x3 items, an exponent of about 1.8) |
 | split_by_origins, 150000 | octo | 1341762 | exit 0 | ok | - | 8.8 | 100.0 | 91.2 | 71.3 |
 | split_by_origins, 150000 | octo-prod | 1341762 | exit 0 | ok | - | 8.8 | 99.9 | 91.0 | 71.2 |
-| split_by_origins, 999998 | yrs | 8991744 | not run | - | - | - | - | - | not run: by the square rule of the rows above, about 1.2 TiB |
+| split_by_origins, 999998 | yrs | 8991744 | not run | - | - | - | - | - | not run: upper estimate by the square rule, about 1.2 TiB (measured growth: x7.3 for x3 items) |
 | split_by_origins, 999998 | octo | 8991744 | exit 0 | invalid_update | integration:integration_steps | 16.8 | 476.7 | 459.8 | 53.6 |
 | split_by_origins, 999998 | octo-prod | 8991744 | exit 0 | invalid_update | integration:integration_steps | 16.8 | 471.0 | 454.1 | 53.0 |
 
+### Honest edits inside one long text item (the integration step budget)
+
+Run note (Task 4d fix round 3): `yjs-2d3 edits` made this table alone, and it was put in this file. The other tables of this file are from the earlier run of `engines` (fix round 2); they were not run again.
+
+The child applies a base state first (not measured): one string item of n characters (a long pasted text). Then it applies one client update of another client with k one-character inserts, spread evenly in the item from its start, each with a left origin inside it (a client that typed at k places, then sent its diff in one update). Bytes: the update only. Peak before: after the base. y-octo charges each split to its integration step budget (32 x `max_structs`: 32,000,000 for `octo-prod`, 64,000,000 for `octo`) at about 1 step for each KiB of the part that it splits, so the cost of the update is about n x k / 2,048 steps and does not depend on its size. `integration_steps` in the refused column: a refusal by that budget.
+
+| Case | Engine | Bytes | Child exit | Result | y-octo refused by | Peak before MiB | Peak MiB | Growth MiB | Growth / input |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1000000 characters, 1000 edits | yrs | 6990 | exit 0 | ok | - | 9.6 | 13.0 | 3.4 | 508.6 |
+| 1000000 characters, 1000 edits | octo | 6990 | exit 0 | ok | - | 9.7 | 11.8 | 2.1 | 314.1 |
+| 1000000 characters, 1000 edits | octo-prod | 6990 | exit 0 | ok | - | 9.7 | 12.2 | 2.5 | 375.0 |
+| 1000000 characters, 3000 edits | yrs | 20957 | exit 0 | ok | - | 9.7 | 13.4 | 3.7 | 183.7 |
+| 1000000 characters, 3000 edits | octo | 20957 | exit 0 | ok | - | 9.8 | 13.1 | 3.3 | 165.7 |
+| 1000000 characters, 3000 edits | octo-prod | 20957 | exit 0 | ok | - | 9.8 | 12.8 | 3.0 | 151.7 |
+| 1000000 characters, 10000 edits | yrs | 69841 | exit 0 | ok | - | 10.7 | 17.6 | 6.9 | 103.7 |
+| 1000000 characters, 10000 edits | octo | 69841 | exit 0 | ok | - | 10.8 | 16.1 | 5.3 | 80.0 |
+| 1000000 characters, 10000 edits | octo-prod | 69841 | exit 0 | ok | - | 10.8 | 16.1 | 5.4 | 80.5 |
+| 1000000 characters, 50000 edits | yrs | 349182 | exit 0 | ok | - | 10.7 | 35.8 | 25.2 | 75.5 |
+| 1000000 characters, 50000 edits | octo | 349182 | exit 0 | ok | - | 10.7 | 37.4 | 26.7 | 80.3 |
+| 1000000 characters, 50000 edits | octo-prod | 349182 | exit 0 | ok | - | 10.7 | 37.4 | 26.7 | 80.2 |
+| 1000000 characters, 70000 edits | yrs | 488828 | exit 0 | ok | - | 10.7 | 44.5 | 33.9 | 72.7 |
+| 1000000 characters, 70000 edits | octo | 488828 | exit 0 | ok | - | 10.7 | 48.6 | 37.9 | 81.2 |
+| 1000000 characters, 70000 edits | octo-prod | 488828 | exit 0 | invalid_update | integration_steps | 10.7 | 57.4 | 46.7 | 100.1 |
+| 10000000 characters, 1000 edits | yrs | 7794 | exit 0 | ok | - | 35.4 | 74.3 | 38.9 | 5234.3 |
+| 10000000 characters, 1000 edits | octo | 7794 | exit 0 | ok | - | 35.4 | 55.6 | 20.2 | 2713.8 |
+| 10000000 characters, 1000 edits | octo-prod | 7794 | exit 0 | ok | - | 35.4 | 55.6 | 20.2 | 2713.8 |
+| 10000000 characters, 3000 edits | yrs | 23372 | exit 0 | ok | - | 35.5 | 78.8 | 43.3 | 1941.8 |
+| 10000000 characters, 3000 edits | octo | 23372 | exit 0 | ok | - | 35.5 | 58.7 | 23.2 | 1040.3 |
+| 10000000 characters, 3000 edits | octo-prod | 23372 | exit 0 | ok | - | 35.5 | 58.7 | 23.2 | 1040.3 |
+| 10000000 characters, 6000 edits | yrs | 46737 | exit 0 | ok | - | 35.5 | 78.7 | 43.2 | 968.6 |
+| 10000000 characters, 6000 edits | octo | 46737 | exit 0 | ok | - | 35.6 | 58.5 | 23.0 | 515.0 |
+| 10000000 characters, 6000 edits | octo-prod | 46737 | exit 0 | ok | - | 35.6 | 58.5 | 22.9 | 514.6 |
+| 10000000 characters, 7000 edits | yrs | 54526 | exit 0 | ok | - | 35.6 | 77.7 | 42.1 | 810.1 |
+| 10000000 characters, 7000 edits | octo | 54526 | exit 0 | ok | - | 35.6 | 59.9 | 24.3 | 467.2 |
+| 10000000 characters, 7000 edits | octo-prod | 54526 | exit 0 | invalid_update | integration_steps | 35.6 | 53.5 | 17.9 | 343.7 |
+| 10000000 characters, 10000 edits | yrs | 77893 | exit 0 | ok | - | 35.6 | 79.6 | 44.0 | 591.9 |
+| 10000000 characters, 10000 edits | octo | 77893 | exit 0 | ok | - | 35.7 | 60.1 | 24.4 | 328.8 |
+| 10000000 characters, 10000 edits | octo-prod | 77893 | exit 0 | invalid_update | integration_steps | 35.7 | 45.6 | 10.0 | 134.2 |
+| 100000000 characters, 300 edits | yrs | 2400 | exit 0 | ok | - | 292.9 | 669.7 | 376.9 | 164652.4 |
+| 100000000 characters, 300 edits | octo | 2400 | exit 0 | ok | - | 292.9 | 484.7 | 191.8 | 83776.9 |
+| 100000000 characters, 300 edits | octo-prod | 2400 | exit 0 | ok | - | 292.9 | 484.7 | 191.8 | 83776.9 |
+| 100000000 characters, 600 edits | yrs | 4793 | exit 0 | ok | - | 292.9 | 678.2 | 385.3 | 84288.9 |
+| 100000000 characters, 600 edits | octo | 4793 | exit 0 | ok | - | 292.9 | 490.5 | 197.6 | 43221.2 |
+| 100000000 characters, 600 edits | octo-prod | 4793 | exit 0 | ok | - | 292.9 | 490.3 | 197.4 | 43180.2 |
+| 100000000 characters, 1000 edits | yrs | 7985 | exit 0 | ok | - | 292.9 | 685.4 | 392.5 | 51542.4 |
+| 100000000 characters, 1000 edits | octo | 7985 | exit 0 | ok | - | 292.9 | 497.1 | 204.1 | 26807.4 |
+| 100000000 characters, 1000 edits | octo-prod | 7985 | exit 0 | invalid_update | integration_steps | 292.9 | 339.0 | 46.1 | 6052.9 |
+
 ### Real data with the candidate production limits (`octo-prod`)
 
-Each struct and each entry takes at least 1 input byte, so an input under 1000000 bytes (the 256 KiB update limit included) can never be over `max_structs` or `max_collection_entries` of `octo-prod`. The S5 rows are at most 72,692 bytes.
+Each struct and each entry takes at least 1 input byte, so an input under 1000000 bytes (the 256 KiB update limit included) can never be over `max_structs` or `max_collection_entries` of `octo-prod`. The S5 rows are at most 72,692 bytes. The integration step budget is a second refusal path that these rows do not test: its cost comes from the length of the items that an update splits, not from the size of the update (the honest edit table above).
 
 | Input | octo-prod apply |
 | --- | --- |

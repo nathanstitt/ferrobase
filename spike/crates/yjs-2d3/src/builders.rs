@@ -381,10 +381,44 @@ pub fn counted_case(shape: &str, n: u64) -> Option<Vec<u8>> {
         "content_any_nulls" => item_update(5, 8, n, &vec![126; len]),
         "struct_chain" => struct_chain(n, usize::MAX),
         "text_chain" => text_chain(n),
-        "split_by_deletes" => split_by_deletes(n),
-        "split_by_origins" => split_by_origins(n),
+        "split_by_deletes" => split_by_deletes(n)?,
+        "split_by_origins" => split_by_origins(n)?,
         _ => return None,
     })
+}
+
+/// The characters of the long item of a split case: `2 n + 1`, or `None` on an overflow.
+fn split_chars(n: u64) -> Option<usize> {
+    usize::try_from(n.checked_mul(2)?.checked_add(1)?).ok()
+}
+
+/// An honest edit of a document with one long text item: the base state (client 5, one string item of `chars`
+/// characters "a" in the root `t`) and one client update (client 6) with `edits` one-character inserts ("b"), spread
+/// evenly inside the long item (each with the left origin of a character of client 5). A client that types at
+/// `edits` places in a long pasted text, then sends its diff, sends this shape. `None` when `edits` is 0 or larger
+/// than `chars`.
+pub fn honest_edits(chars: usize, edits: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    if edits == 0 || edits > chars {
+        return None;
+    }
+    let mut base = Vec::new();
+    var_uint(1, &mut base); // one client
+    long_item(&mut base, chars);
+    var_uint(0, &mut base); // the delete set: no client
+    let step = chars / edits;
+    let mut update = Vec::new();
+    var_uint(1, &mut update); // one client
+    var_uint(edits as u64, &mut update);
+    var_uint(6, &mut update);
+    var_uint(0, &mut update); // clock
+    for i in 0..edits {
+        update.push(4 | 0x80); // a string, a left origin
+        var_uint(5, &mut update);
+        var_uint(i.checked_mul(step)?.checked_add(step / 2)? as u64, &mut update);
+        var_string("b", &mut update);
+    }
+    var_uint(0, &mut update); // the delete set: no client
+    Some((base, update))
 }
 
 /// One item of client 5 in the root `t`: a string of `chars` characters "a" (one struct, `chars` content bytes).
@@ -401,8 +435,8 @@ fn long_item(out: &mut Vec<u8>, chars: usize) {
 /// Integration splits one long item into about `2 n` structs: one update holds a string item of `2 n + 1` characters
 /// (one struct) and a delete set of `n` ranges of length 1 (clocks 1, 3, 5, ...) inside it. The decoder sees 1 struct
 /// and `n` delete ranges; the document gets `2 n + 1` structs (kept and deleted parts that cannot merge).
-fn split_by_deletes(n: u64) -> Vec<u8> {
-    let chars = usize::try_from(2 * n + 1).unwrap_or(usize::MAX);
+fn split_by_deletes(n: u64) -> Option<Vec<u8>> {
+    let chars = split_chars(n)?;
     let mut out = Vec::new();
     var_uint(1, &mut out); // one client
     long_item(&mut out, chars);
@@ -410,17 +444,17 @@ fn split_by_deletes(n: u64) -> Vec<u8> {
     var_uint(5, &mut out);
     var_uint(n, &mut out);
     for i in 0..n {
-        var_uint(2 * i + 1, &mut out);
+        var_uint(2 * i + 1, &mut out); // below 2 n + 1: no overflow (checked above)
         var_uint(1, &mut out);
     }
-    out
+    Some(out)
 }
 
 /// Integration splits one long item at `n` points: one update holds `n` items of client 6 (one character "b" each)
 /// whose left origins are the characters 0, 2, 4, ... of a string item of client 5 of `2 n + 1` characters. The
 /// decoder sees `n + 1` structs; the document gets about `3 n` (the long item in `2 n + 1` parts plus the `n` items).
-fn split_by_origins(n: u64) -> Vec<u8> {
-    let chars = usize::try_from(2 * n + 1).unwrap_or(usize::MAX);
+fn split_by_origins(n: u64) -> Option<Vec<u8>> {
+    let chars = split_chars(n)?;
     let mut out = Vec::new();
     var_uint(2, &mut out); // two clients, the higher first
     var_uint(n, &mut out);
@@ -429,12 +463,12 @@ fn split_by_origins(n: u64) -> Vec<u8> {
     for i in 0..n {
         out.push(4 | 0x80); // a string, a left origin
         var_uint(5, &mut out);
-        var_uint(2 * i, &mut out);
+        var_uint(2 * i, &mut out); // below 2 n + 1: no overflow (checked above)
         var_string("b", &mut out);
     }
     long_item(&mut out, chars);
     var_uint(0, &mut out); // the delete set: no client
-    out
+    Some(out)
 }
 
 /// The K11 cases with a huge count, in the order of the task 1 report, then the twin.

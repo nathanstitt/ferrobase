@@ -9,7 +9,7 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use crate::builders::{big_case, counted_case, item_update, k11_case, nested_arrays};
+use crate::builders::{big_case, counted_case, honest_edits, item_update, k11_case, nested_arrays};
 use crate::engine::{Engine, OCTO_DEFAULT, OCTO_PROD, OctoLimited, OctoPlain, OctoProd, Yrs, octo_limits};
 
 const CHILD_STACK: usize = 2 * 1024 * 1024;
@@ -64,7 +64,70 @@ fn decode<E: Engine>(bytes: &[u8], read_depth: bool) -> String {
     format!("child result={result} micros={micros} peak_kib_before={} peak_kib={} depth_read={depth_read}", show(before), show(peak))
 }
 
+/// `edits:<chars>:<edits>`: the base state of [`honest_edits`] is applied first (not measured), then the client update
+/// (measured: the peak before is the peak after the base).
+fn edits<E: Engine>(base: &[u8], update: &[u8]) -> String {
+    let doc = E::new_server_doc();
+    let base_result = doc.apply(base).map_or_else(|e| e.code().to_string(), |()| "ok".to_string());
+    let before = peak_kib(nix::sys::resource::UsageWho::RUSAGE_SELF);
+    let result = doc.apply(update).map_or_else(|e| e.code().to_string(), |()| "ok".to_string());
+    let peak = peak_kib(nix::sys::resource::UsageWho::RUSAGE_SELF);
+    format!("child result={result} base={base_result} peak_kib_before={} peak_kib={}", show(before), show(peak))
+}
+
+/// The y-octo resource limit that refused the update of an `edits:` case: the base and the update applied again on a
+/// new document with the same limits (after the peak is read; not measured).
+fn edits_refused_by(limits: &y_octo::ReadLimits, base: &[u8], update: &[u8]) -> String {
+    let doc = y_octo::Doc::default();
+    if doc.apply_update_from_binary_v1_with_origin_and_limits(base, None::<y_octo::Origin>, limits).is_err() {
+        return "base".to_string();
+    }
+    match doc.apply_update_from_binary_v1_with_origin_and_limits(update, None::<y_octo::Origin>, limits) {
+        Ok(()) => "-".to_string(),
+        Err(y_octo::ReadError::ResourceLimit(name)) => name.replace(' ', "_"),
+        Err(_) => "other".to_string(),
+    }
+}
+
+fn run_edits(engine: &str, spec: &str) -> ExitCode {
+    let parsed = spec.split_once(':').and_then(|(c, e)| Some((c.parse::<usize>().ok()?, e.parse::<usize>().ok()?)));
+    let Some((base, update)) = parsed.and_then(|(chars, count)| honest_edits(chars, count)) else {
+        eprintln!("child: no case edits:{spec}");
+        return ExitCode::from(2);
+    };
+    let limits = match engine {
+        "octo" => octo_limits(OCTO_DEFAULT),
+        "octo-prod" => octo_limits(OCTO_PROD),
+        _ => None,
+    };
+    let name = engine.to_string();
+    let (b, u) = (base.clone(), update.clone());
+    let worker = ferrobase_spawn::thread("decode").stack_size(CHILD_STACK).spawn(move || match name.as_str() {
+        "yrs" => Some(edits::<Yrs>(&b, &u)),
+        "octo" => Some(edits::<OctoLimited>(&b, &u)),
+        "octo-prod" => Some(edits::<OctoProd>(&b, &u)),
+        _ => None,
+    });
+    match worker.map(|handle| handle.join()) {
+        Ok(Ok(Some(line))) => {
+            let refused_by = match (&limits, line.contains("result=ok ")) {
+                (Some(limits), false) => edits_refused_by(limits, &base, &update),
+                _ => "-".to_string(),
+            };
+            println!("{line} bytes={} base_bytes={} refused_by={refused_by}", update.len(), base.len());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("child: the decode thread failed or no engine");
+            ExitCode::from(3)
+        }
+    }
+}
+
 pub fn run(engine: &str, case: &str) -> ExitCode {
+    if let Some(spec) = case.strip_prefix("edits:") {
+        return run_edits(engine, spec);
+    }
     let Some(bytes) = bytes_of(case) else {
         eprintln!("child: no case {case}");
         return ExitCode::from(2);
