@@ -27,14 +27,14 @@ Want: 32 and 128 levels apply and read back at the same depth; 129 and 100,000 a
 
 | Case | Engine | Child exit | Result | Depth read | Decode µs | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |
-| depth:100000 | yrs | exit 0 | invalid_update | - | 21 | pass |
-| depth:100000 | octo | exit 0 | invalid_update | - | 35 | pass |
-| depth:32 | yrs | exit 0 | ok | 32 | 31 | pass |
-| depth:32 | octo | exit 0 | ok | 32 | 41 | pass |
-| depth:128 | yrs | exit 0 | ok | 128 | 36 | pass |
-| depth:128 | octo | exit 0 | ok | 128 | 38 | pass |
-| depth:129 | yrs | exit 0 | invalid_update | - | 20 | pass |
-| depth:129 | octo | exit 0 | invalid_update | - | 26 | pass |
+| depth:100000 | yrs | exit 0 | invalid_update | - | 19 | pass |
+| depth:100000 | octo | exit 0 | invalid_update | - | 30 | pass |
+| depth:32 | yrs | exit 0 | ok | 32 | 29 | pass |
+| depth:32 | octo | exit 0 | ok | 32 | 40 | pass |
+| depth:128 | yrs | exit 0 | ok | 128 | 43 | pass |
+| depth:128 | octo | exit 0 | ok | 128 | 50 | pass |
+| depth:129 | yrs | exit 0 | invalid_update | - | 17 | pass |
+| depth:129 | octo | exit 0 | invalid_update | - | 27 | pass |
 
 ## K11: a small update with a huge count, in a child process
 
@@ -42,30 +42,30 @@ Want: `invalid_update` (twin: ok) and a peak below 64 MiB. `octo` applies with `
 
 | Case | Engine | Bytes | Child exit | Result | Decode µs | Peak before KiB | Peak KiB | Children max KiB | Parent ms | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| any_map_2_26 | yrs | 17 | exit 0 | invalid_update | 7349 | 2192 | 133520 | 133520 | 9 | FAIL: peak 133520 KiB >= 64 MiB |
-| any_map_2_26 | octo | 17 | exit 0 | invalid_update | 25 | 2192 | 2480 | 133520 | 2 | pass |
-| any_map_2_26 | octo-plain | 17 | exit 0 | invalid_update | 20 | 2192 | 2528 | 133520 | 1 | pass |
-| any_array_2_31 | yrs | 18 | exit 0 | invalid_update | 150 | 2208 | 2496 | 133520 | 1 | pass |
-| any_array_2_31 | octo | 18 | exit 0 | invalid_update | 13 | 2208 | 2480 | 133520 | 1 | pass |
-| any_array_2_31 | octo-plain | 18 | exit 0 | invalid_update | 15 | 2192 | 2512 | 133520 | 1 | pass |
-| any_nested_maps_4x2_26 | yrs | 41 | exit 0 | invalid_update | 35393 | 2208 | 526912 | 526912 | 37 | FAIL: peak 526912 KiB >= 64 MiB |
-| any_nested_maps_4x2_26 | octo | 41 | exit 0 | invalid_update | 18 | 2208 | 2480 | 526912 | 2 | pass |
-| any_nested_maps_4x2_26 | octo-plain | 41 | exit 0 | invalid_update | 20 | 2208 | 2528 | 526912 | 1 | pass |
-| content_any_2_31 | yrs | 16 | exit 0 | invalid_update | 133 | 2192 | 2480 | 526912 | 1 | pass |
-| content_any_2_31 | octo | 16 | exit 0 | invalid_update | 14 | 2192 | 2480 | 526912 | 1 | pass |
-| content_any_2_31 | octo-plain | 16 | exit 0 | invalid_update | 16 | 2192 | 2528 | 526912 | 1 | pass |
-| content_json_2_30 | yrs | 16 | exit 0 | invalid_update | 95 | 2192 | 2480 | 526912 | 1 | pass |
-| content_json_2_30 | octo | 16 | exit 0 | invalid_update | 14 | 2192 | 2480 | 526912 | 1 | pass |
-| content_json_2_30 | octo-plain | 16 | exit 0 | invalid_update | 16 | 2192 | 2528 | 526912 | 1 | pass |
-| update_clients_2_26 | yrs | 4 | exit 0 | invalid_update | 7682 | 2192 | 133440 | 526912 | 9 | FAIL: peak 133440 KiB >= 64 MiB |
-| update_clients_2_26 | octo | 4 | exit 0 | invalid_update | 16 | 2192 | 2464 | 526912 | 1 | pass |
-| update_clients_2_26 | octo-plain | 4 | exit 0 | invalid_update | 19 | 2192 | 2512 | 526912 | 1 | pass |
-| update_blocks_2_31 | yrs | 8 | exit 0 | invalid_update | 137 | 2192 | 2464 | 526912 | 1 | pass |
-| update_blocks_2_31 | octo | 8 | exit 0 | invalid_update | 13 | 2192 | 2464 | 526912 | 1 | pass |
-| update_blocks_2_31 | octo-plain | 8 | exit 0 | invalid_update | 18 | 2192 | 2512 | 526912 | 1 | pass |
-| twin_map_3 | yrs | 23 | exit 0 | ok | 31 | 2208 | 2640 | 526912 | 1 | pass |
-| twin_map_3 | octo | 23 | exit 0 | ok | 38 | 2208 | 2720 | 526912 | 1 | pass |
-| twin_map_3 | octo-plain | 23 | exit 0 | ok | 26 | 2208 | 2720 | 526912 | 1 | pass |
+| any_map_2_26 | yrs | 17 | exit 0 | invalid_update | 7651 | 2288 | 133616 | 133616 | 9 | FAIL: peak 133616 KiB >= 64 MiB |
+| any_map_2_26 | octo | 17 | exit 0 | invalid_update | 25 | 2288 | 2576 | 133616 | 2 | pass |
+| any_map_2_26 | octo-plain | 17 | exit 0 | invalid_update | 16 | 2288 | 2624 | 133616 | 1 | pass |
+| any_array_2_31 | yrs | 18 | exit 0 | invalid_update | 157 | 2304 | 2576 | 133616 | 2 | pass |
+| any_array_2_31 | octo | 18 | exit 0 | invalid_update | 23 | 2304 | 2576 | 133616 | 1 | pass |
+| any_array_2_31 | octo-plain | 18 | exit 0 | invalid_update | 17 | 2304 | 2624 | 133616 | 1 | pass |
+| any_nested_maps_4x2_26 | yrs | 41 | exit 0 | invalid_update | 37753 | 2304 | 526976 | 526976 | 39 | FAIL: peak 526976 KiB >= 64 MiB |
+| any_nested_maps_4x2_26 | octo | 41 | exit 0 | invalid_update | 23 | 2304 | 2576 | 526976 | 2 | pass |
+| any_nested_maps_4x2_26 | octo-plain | 41 | exit 0 | invalid_update | 19 | 2304 | 2624 | 526976 | 1 | pass |
+| content_any_2_31 | yrs | 16 | exit 0 | invalid_update | 136 | 2288 | 2544 | 526976 | 1 | pass |
+| content_any_2_31 | octo | 16 | exit 0 | invalid_update | 20 | 2272 | 2544 | 526976 | 1 | pass |
+| content_any_2_31 | octo-plain | 16 | exit 0 | invalid_update | 15 | 2288 | 2608 | 526976 | 1 | pass |
+| content_json_2_30 | yrs | 16 | exit 0 | invalid_update | 85 | 2288 | 2544 | 526976 | 1 | pass |
+| content_json_2_30 | octo | 16 | exit 0 | invalid_update | 13 | 2288 | 2560 | 526976 | 1 | pass |
+| content_json_2_30 | octo-plain | 16 | exit 0 | invalid_update | 15 | 2272 | 2592 | 526976 | 1 | pass |
+| update_clients_2_26 | yrs | 4 | exit 0 | invalid_update | 7851 | 2288 | 133552 | 526976 | 9 | FAIL: peak 133552 KiB >= 64 MiB |
+| update_clients_2_26 | octo | 4 | exit 0 | invalid_update | 19 | 2288 | 2544 | 526976 | 2 | pass |
+| update_clients_2_26 | octo-plain | 4 | exit 0 | invalid_update | 14 | 2288 | 2592 | 526976 | 1 | pass |
+| update_blocks_2_31 | yrs | 8 | exit 0 | invalid_update | 142 | 2288 | 2528 | 526976 | 1 | pass |
+| update_blocks_2_31 | octo | 8 | exit 0 | invalid_update | 16 | 2288 | 2544 | 526976 | 1 | pass |
+| update_blocks_2_31 | octo-plain | 8 | exit 0 | invalid_update | 17 | 2288 | 2592 | 526976 | 1 | pass |
+| twin_map_3 | yrs | 23 | exit 0 | ok | 42 | 2304 | 2736 | 526976 | 1 | pass |
+| twin_map_3 | octo | 23 | exit 0 | ok | 41 | 2304 | 2880 | 526976 | 1 | pass |
+| twin_map_3 | octo-plain | 23 | exit 0 | ok | 36 | 2304 | 2880 | 526976 | 1 | pass |
 
 ## tinycld client updates (fixtures/, JavaScript yjs 13.6.33 and @tiptap/y-tiptap 3.0.9)
 
@@ -111,6 +111,8 @@ Each fixture holds the updates of each local transaction of two clients (V1, `do
 | boards XML string equals Yjs toString() (info) | octo | pass |
 | text V2 state (encodeStateAsUpdateV2) is refused, not misread | yrs | FAIL: the V2 bytes (633 bytes) applied as V1 with no error: state vector {}, pending true, full state 27 bytes, prosemirror read 2 chars |
 | text V2 state (encodeStateAsUpdateV2) is refused, not misread | octo | pass |
+| an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back | yrs | pass |
+| an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back | octo | FAIL: apply: invalid_update |
 | boards awareness join then leave (JS y-protocols bytes) | yrs | pass |
 | boards awareness join then leave (JS y-protocols bytes) | octo | pass |
 
@@ -127,12 +129,13 @@ Each fixture holds the updates of each local transaction of two clients (V1, `do
 
 ## Summary
 
-15 rows fail, by cause:
+16 rows fail, by cause:
 
 - 2 row(s): K9: the restore made by a yrs peer gives the order ABCX; JavaScript gives XABC (both converge). Rows: K9 order equals JavaScript Yjs (XABC; the restore is made by the peer engine) (yrs); K9 order equals JavaScript Yjs (XABC; the restore is made by the peer engine) (octo server, yrs peers).
 - 8 row(s): y-octo with serde_json `arbitrary_precision` (on in this workspace): a float in a format or an embed becomes a map. Rows: K7 (octo); K7 (yrs server, octo peers); K7 (octo server, yrs peers); text encode, then load in octo (yrs); text client updates one by one (octo); text client full state (encodeStateAsUpdate) (octo); text merge of the client updates (octo); text encode, then load again in the same engine (octo).
 - 3 row(s): K11: the peak memory of the child is 64 MiB or more. Rows: K11 any_map_2_26 (yrs); K11 any_nested_maps_4x2_26 (yrs); K11 update_clients_2_26 (yrs).
 - 1 row(s): V2 bytes apply as V1 with no error (kept as pending), not refused. Rows: text V2 state (encodeStateAsUpdateV2) is refused, not misread (yrs).
+- 1 row(s): y-octo reads an `Any` varInt (tag 125) as i32 (y-octo any.rs:179, y-octo-core varint.rs:73): a 41-bit value, as the tinycld Go server writes a millisecond time, is `invalid_update` (S5 row 3). Rows: an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back (octo).
 - 1 row(s): other (see the row). Rows: JavaScript read of text (octo).
 
 2 information rows are not `pass` (search reads the canonical tree, not the XML string): text XML string equals Yjs toString() (info) (yrs); text XML string equals Yjs toString() (info) (octo).

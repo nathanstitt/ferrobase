@@ -16,6 +16,24 @@ pub fn var_uint(mut value: u64, out: &mut Vec<u8>) {
     }
 }
 
+/// Writes `value` as a signed variable-length integer of lib0 (`writeVarInt`): the first byte holds a continue bit, the
+/// sign bit and 6 bits of the magnitude; each next byte a continue bit and 7 bits.
+pub fn var_int(value: i64, out: &mut Vec<u8>) {
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut first = (magnitude & 0x3f) as u8;
+    magnitude >>= 6;
+    if negative {
+        first |= 0x40;
+    }
+    if magnitude == 0 {
+        out.push(first);
+        return;
+    }
+    out.push(first | 0x80);
+    var_uint(magnitude, out);
+}
+
 /// Writes a string of lib0: its length in bytes, then its bytes.
 pub fn var_string(text: &str, out: &mut Vec<u8>) {
     var_uint(text.len() as u64, out);

@@ -101,6 +101,11 @@ fn snapshot(path: &Path) -> Result<Option<Snapshot>, Stop> {
 /// process holds a file, and also exits 1 (with output) when only some of the files are held.
 fn holders(files: &[PathBuf]) -> Result<usize, Stop> {
     let output = Command::new("lsof").arg("--").args(files).output().map_err(|_| Stop::Failed("lsof_start"))?;
+    // Fail closed: lsof writes an error (a missing file, no permission) to stderr and may still exit 1 with no
+    // output, which would read as "no holder".
+    if !output.stderr.is_empty() {
+        return Err(Stop::Failed("lsof_error"));
+    }
     let lines = String::from_utf8_lossy(&output.stdout).lines().filter(|line| !line.trim().is_empty()).count();
     match (output.status.code(), lines) {
         (Some(1), 0) => Ok(0),
@@ -439,7 +444,9 @@ fn describe_difference(yrs_text: &str, octo_text: &str) -> String {
     }
 }
 
-/// The tree with each `text` array's adjacent `{insert, attrs}` chunks of equal `attrs` merged into one.
+/// The tree with the adjacent `{insert, attrs}` chunks of equal `attrs` of each XML text node merged into one. An XML
+/// text node of the canonical read is an object whose only key is `text` (`engine.rs`); a map value with a `text` key
+/// next to others is data and is not merged.
 fn merge_runs(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.iter().map(merge_runs).collect()),
@@ -447,10 +454,12 @@ fn merge_runs(value: &Value) -> Value {
             let mut out = serde_json::Map::new();
             for (key, item) in map {
                 let merged = match (key.as_str(), item) {
-                    ("text", Value::Array(chunks)) => {
+                    ("text", Value::Array(chunks)) if map.len() == 1 => {
                         let mut runs: Vec<Value> = Vec::new();
                         for chunk in chunks {
+                            let is_run = chunk.as_object().is_some_and(|c| c.len() == 2);
                             let joined = match (runs.last_mut(), chunk.get("insert"), chunk.get("attrs")) {
+                                (_, _, _) if !is_run => false,
                                 (Some(Value::Object(last)), Some(Value::String(more)), Some(attrs)) if last.get("attrs") == Some(attrs) => {
                                     match last.get_mut("insert") {
                                         Some(Value::String(text)) => {
@@ -690,7 +699,10 @@ fn check_row(ordinal: usize, row: &Row) -> RowResult {
         };
     };
     let (yrs, yrs_doc) = load::<Yrs>(&state);
-    let (octo, octo_doc) = load::<OctoLimited>(&state);
+    let (mut octo, octo_doc) = load::<OctoLimited>(&state);
+    if octo.load == Err(EngineError::InvalidUpdate.code()) {
+        octo.load = Err(octo_decode_code(&state));
+    }
     let content = match (&yrs_doc, &octo_doc) {
         (Some(y), Some(o)) => compare(kind, y, o).unwrap_or_else(|error| Content::NotCompared(error.code())),
         _ => Content::NotCompared("a load failed"),
@@ -709,6 +721,27 @@ fn check_row(ordinal: usize, row: &Row) -> RowResult {
 struct OctoRetry {
     plain: Result<(), &'static str>,
     from_yrs: Option<Result<(), &'static str>>,
+}
+
+/// The y-octo code of a refused state, from the variant of y-octo's decode error only (never its text).
+const OCTO_VARINT_TOO_LARGE: &str = "invalid_update/varint_too_large";
+
+/// Our code for why y-octo refuses `state`: `Update::decode_v1` again, and the variant of its error.
+/// `UpdateInvalid(Failure(TooLarge))` is the decoder's `VarintOverflow` (y-octo `doc/codec/decoder/v1.rs`
+/// `map_core_error`, `on_decode_error`).
+fn octo_decode_code(state: &[u8]) -> &'static str {
+    use nom::error::ErrorKind;
+    use y_octo::JwstCodecError as E;
+    match catch_unwind(AssertUnwindSafe(|| y_octo::Update::decode_v1(state).map(|_| ()))) {
+        Err(_) => "invalid_update/decode_panic",
+        Ok(Ok(())) => "invalid_update/after_decode",
+        Ok(Err(E::UpdateInvalid(nom::Err::Failure(e)))) if e.code == ErrorKind::TooLarge => OCTO_VARINT_TOO_LARGE,
+        Ok(Err(E::UpdateInvalid(nom::Err::Incomplete(_)))) => "invalid_update/unexpected_end",
+        Ok(Err(E::UpdateNotFullyConsumed(_))) => "invalid_update/trailing_bytes",
+        Ok(Err(E::IncompleteDocument(_))) => "invalid_update/incomplete_document",
+        Ok(Err(E::StructClockInvalid { .. } | E::StructSequenceInvalid { .. })) => "invalid_update/struct_clock",
+        Ok(Err(_)) => "invalid_update/decode_other",
+    }
 }
 
 fn ok_or_code(result: Result<(), &'static str>) -> &'static str {
@@ -750,6 +783,44 @@ fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
 }
 
+/// The ordinals of the rows that `f` holds, as "row 3" or "rows 4, 5".
+fn ordinals(rows: &[RowResult], f: impl Fn(&RowResult) -> bool) -> Option<String> {
+    let found: Vec<String> = rows.iter().filter(|r| f(r)).map(|r| r.ordinal.to_string()).collect();
+    let noun = if found.len() == 1 { "row" } else { "rows" };
+    (!found.is_empty()).then(|| format!("{noun} {}", found.join(", ")))
+}
+
+/// The causes of the failures and known differences that the rows hold: fixed text from our codes, no content.
+fn causes(rows: &[RowResult]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(which) = ordinals(rows, |r| r.octo.load == Err(OCTO_VARINT_TOO_LARGE)) {
+        out.push(format!(
+            "`{OCTO_VARINT_TOO_LARGE}` ({which}): y-octo 0.5.0 reads an `Any` integer (lib0 tag 125, a varInt) as i32 \
+             (y-octo `doc/codec/any.rs:179`, y-octo-core `varint.rs:73`) and stops the decode with `VarintOverflow`. \
+             The tinycld Go server writes a millisecond time (`UnixMilli()`, `text/server/authorship_stamper.go` \
+             `nowMS`) as a varInt of about 41 bits; Yjs `readVarInt` (53 bits) and yrs (i64) read it. y-octo reads the \
+             state that yrs encodes again, because yrs writes such an integer as a float (tag 124 or 123). The S7 row \
+             \"an `Any` integer of 2^40\" shows the same on hand-made bytes."
+        ));
+    }
+    if let Some(which) = ordinals(rows, |r| matches!(r.octo.load, Err(code) if code != OCTO_VARINT_TOO_LARGE)) {
+        out.push(format!("other y-octo load failures ({which}): the code is the variant of y-octo's decode error; no cause found."));
+    }
+    if let Some(which) = ordinals(rows, |r| matches!(r.content, Content::Known { run_split: true, .. })) {
+        out.push(format!(
+            "adjacent text runs with the same formats split differently ({which}): yrs `Text::diff` gives such runs as \
+             separate chunks; y-octo `to_delta` (and Yjs `toDelta`) gives one chunk. The text and the formats are the same."
+        ));
+    }
+    if let Some(which) = ordinals(rows, |r| matches!(r.content, Content::Known { private_numbers: true, .. })) {
+        out.push(format!(
+            "floats as the `arbitrary_precision` map ({which}): y-octo's `Any` deserialize keeps serde_json's private \
+             number map of `arbitrary_precision` (S7 K7)."
+        ));
+    }
+    out
+}
+
 /// An S5 case: its name, and whether a row holds it.
 type Case<'a> = (&'a str, &'a dyn Fn(&RowResult) -> bool);
 
@@ -762,8 +833,9 @@ fn report(copy: &CopyReport, rows: Option<&[RowResult]>, scratch_deleted: bool) 
     out.push_str("# S5: the tinycld checkpoints in yrs 0.28.2 and y-octo 0.5.0\n\n");
     out.push_str(
         "Written by `yjs-2d3 s5` from a plain copy of the local tinycld development database (`realtime_doc_checkpoints`). \
-         Only ordinals, kinds, sizes, epochs, booleans, counts and our own codes: no row id, room id, root name, file \
-         name, fingerprint, base64 or engine error text. Each row loads in `ferrobase_yjs::YDoc` (yrs) and in y-octo \
+         Only ordinals, kinds, sizes, epochs, booleans, counts, our own codes and the fixed root names of Text and \
+         Calc (code constants of tinycld): no row id, room id, Boards root name, file name, fingerprint, base64 or \
+         engine error text. Each row loads in `ferrobase_yjs::YDoc` (yrs) and in y-octo \
          (`apply_update_from_binary_v1_with_origin_and_limits`, `max_input_bytes` = `MAX_STATE_BYTES`) through the \
          `Engine` trait.\n\n",
     );
@@ -775,7 +847,7 @@ fn report(copy: &CopyReport, rows: Option<&[RowResult]>, scratch_deleted: bool) 
         yes(copy.present[1]),
         yes(copy.present[2])
     );
-    let _ = writeln!(out, "- `lsof` on the files just before the copy: {} holding processes.", copy.holders);
+    let _ = writeln!(out, "- `lsof` on the files just before the copy: {} open handles.", copy.holders);
     let _ = writeln!(
         out,
         "- Source sizes, mtimes and inodes unchanged during the copy: {}. Copy sizes equal to the source: {}.",
@@ -808,8 +880,9 @@ fn report(copy: &CopyReport, rows: Option<&[RowResult]>, scratch_deleted: bool) 
             count(&|r| is_pending(&r.yrs)),
             count(&|r| is_pending(&r.octo)),
             count(&|r| matches!(r.content, Content::Equal { .. })),
-            count(&|r| matches!(r.content, Content::Known { .. })),
+            count(&|r| matches!(r.content, Content::Known { unknown_root: false, .. })),
             count(&|r| r.content.differs()),
+            count(&|r| matches!(r.content, Content::NotCompared(_) | Content::Known { unknown_root: true, .. })),
             count(&|r| r.fingerprint == Fingerprint::Match),
             count(&|r| r.fingerprint == Fingerprint::Mismatch),
             count(&|r| r.fingerprint == Fingerprint::ItemGone),
@@ -828,6 +901,7 @@ fn report(copy: &CopyReport, rows: Option<&[RowResult]>, scratch_deleted: bool) 
             "engines equal",
             "engines equal but for known causes",
             "engines differ",
+            "engines not compared (or a root not compared)",
             "fp match",
             "fp mismatch",
             "item gone",
@@ -927,6 +1001,7 @@ fn report(copy: &CopyReport, rows: Option<&[RowResult]>, scratch_deleted: bool) 
         .map(|r| format!("row {} ({}): yrs {}, y-octo {}", r.ordinal, r.kind.name(), pending_text(&r.yrs), pending_text(&r.octo)))
         .collect();
     list(&mut out, "Pending updates", pending);
+    list(&mut out, "Causes", causes(rows));
 
     let held = |f: &dyn Fn(&RowResult) -> bool| rows.iter().any(f);
     let mut not_held = Vec::new();

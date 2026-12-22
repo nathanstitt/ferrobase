@@ -5792,6 +5792,7 @@ dependencies = [
  "ferrobase-spawn",
  "ferrobase-yjs",
  "nix",
+ "nom 8.0.0",
  "rusqlite",
  "serde_json",
  "y-octo",

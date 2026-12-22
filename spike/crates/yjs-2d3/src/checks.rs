@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::builders::{K11_CASES, awareness_update, decode_state_vector};
+use crate::builders::{K11_CASES, awareness_update, decode_state_vector, item_update, var_int};
 use crate::canon::canonical;
 use crate::child::peak_kib;
 use crate::engine::{Engine, EngineError, OctoLimited, RootKind, SERVER_CLIENT_ID, Yrs};
@@ -344,6 +344,22 @@ fn utf16_offsets<E: Engine, P: Peer, Q: Peer>() -> Check {
 /// Cross-engine: peers of both engines edit the same text offline, exchange diffs, and converge; two servers (one
 /// of each engine) get the updates in different orders and give the same text and state vector; each server's
 /// full state loads in the other engine.
+/// The label of the wide-integer row (also the key of its cause in [`cause_of`]).
+const ANY_INT_2_40: &str = "an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back";
+
+/// An `Any` integer of 2^40 written as lib0 tag 125 (a signed varInt of 41 bits) in a map value: the form in which
+/// the tinycld Go server writes a millisecond time (`text/server/authorship_stamper.go` `nowMS`, `UnixMilli()`; S5 row
+/// 3). Yjs `readVarInt` reads up to 53 bits. yrs writes 2^40 as a float32 (tag 124), so the bytes are made by hand.
+fn any_int_2_40<E: Engine>() -> Check {
+    let mut content = vec![125];
+    var_int(1 << 40, &mut content);
+    let update = item_update(7, 8, 1, &content);
+    let doc = E::new_server_doc();
+    eng(doc.apply(&update), "apply")?;
+    ensure(!eng(doc.has_pending(), "pending")?, "the update is pending")?;
+    same(eng(doc.map_text_of("m"), "read")?, "{\"k\":1099511627776}".to_string(), "map m")
+}
+
 fn cross_converge() -> Check {
     let a = YrsPeer::new(1);
     let b = OctoPeer::new(2);
@@ -627,6 +643,10 @@ fn cause_of(label: &str, verdict: &str) -> Option<&'static str> {
         Some("K9: the restore made by a yrs peer gives the order ABCX; JavaScript gives XABC (both converge)")
     } else if verdict.contains("peak") {
         Some("K11: the peak memory of the child is 64 MiB or more")
+    } else if label.contains(ANY_INT_2_40) {
+        Some(
+            "y-octo reads an `Any` varInt (tag 125) as i32 (y-octo any.rs:179, y-octo-core varint.rs:73): a 41-bit value, as the tinycld Go server writes a millisecond time, is `invalid_update` (S5 row 3)",
+        )
     } else if verdict.contains("V2 bytes") {
         Some("V2 bytes apply as V1 with no error (kept as pending), not refused")
     } else {
@@ -916,6 +936,8 @@ pub fn run(options: &Options) -> ExitCode {
         }
         Err(e) => rows.push(["text V2 state".to_string(), "both".to_string(), format!("FAIL: fixture: {}", e.kind())]),
     }
+    rows.push([ANY_INT_2_40.to_string(), "yrs".to_string(), outcome(any_int_2_40::<Yrs>)]);
+    rows.push([ANY_INT_2_40.to_string(), "octo".to_string(), outcome(any_int_2_40::<OctoLimited>)]);
     match unframe(&std::fs::read(fixtures_dir().join("boards.awareness")).unwrap_or_default()) {
         Ok(frames) => {
             rows.push([
