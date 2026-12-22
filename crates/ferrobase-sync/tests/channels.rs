@@ -22,15 +22,17 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{CollectionName, UserId};
+use ferrobase_data::{CollectionName, UserId, test_user};
 use ferrobase_sync::{
     auth::{CLOSE_SESSION_ENDED, SessionKind, Sockets},
+    calls::{CallAnswer, FunctionScope},
     channels::{ChannelDef, ChannelRule, RowCan, RuleUse},
     limits::{HubConfig, Limits},
     protocol::ErrorBody,
+    server::CloseCheck,
     test_support::{
-        Client, FakeChannels, FakeDecision, FakePanic, HANG_GUARD, TestAuthenticator, TestClock, TestServer, start_with_channels,
-        start_with_clock, start_with_config, test_id,
+        Client, FakeCalls, FakeChannels, FakeDecision, FakePanic, HANG_GUARD, TestAuthenticator, TestClock, TestServer, fresh_key,
+        start_with_channels, start_with_clock, start_with_config, test_id,
     },
 };
 use serde_json::{Value, json};
@@ -549,45 +551,90 @@ async fn an_ended_subscription_gets_no_queued_message() {
     assert_eq!(client.next().await, chmsg("h1", json!("for b"), None, AT));
 }
 
-/// A revoke between the turn that takes the channel queue and the send (review of the CI fix for
-/// `hello_races_revoke`): a channel subscription stays in the hub's table until the connection releases it, so a
-/// message published after the end enters the queue. Held step: the task waits at its close check with the queue taken
-/// after a first message; the user ends and a second message is published. The client gets no `chmsg`, only the close
-/// 4003.
+/// Ends the sessions of `user` at the hub, as the auth service does at a revoke: the hub closes its connections.
+fn revoke(server: &TestServer, user: &str) {
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id(user)));
+}
+
+/// The turn close check (review of the CI fix for `hello_races_revoke`): a channel subscription stays in the hub's table
+/// until the connection releases it, so a message can be in a turn when the user ends. Held step: the turn of a first
+/// message waits at its close check; the user ends and a second message is published. The client gets no `chmsg`, only
+/// the close 4003.
 #[tokio::test]
 async fn a_revoked_client_gets_no_channel_message() {
-    let channels = channels();
-    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let server = serve_at(&channels(), &TestClock::at(AT)).await;
     let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
-    let gate = server.hub.hold_close_checks().await;
+    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
     server.hub.publish("notes.feed", None, json!("before the end"), None, None);
-    server.hub.until("the channel turn at the close check", |hub| hub.waits_at_close_check() == 1).await;
-    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id("alice")));
+    server.hub.until("the channel turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    revoke(&server, "alice");
     server.hub.publish("notes.feed", None, json!("after the end"), None, None);
     drop(gate);
     assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
 }
 
-/// The loop-top close check: a client frame that waited in the queue of a busy connection is not handled after a
-/// revoke. Held step: the `sub` that keeps the connection busy ends, the task takes the queued `chsub` and waits at its
-/// close check; the user ends. The client gets the `snapshot` of the `sub`, then the close 4003, and no `chready` of the
-/// queued frame.
+/// The turn drains the channel queue before its close check, so a message published after the check cannot join the
+/// frames of a turn that is checked already. Held step: the turn of a `callResult` waits at its close check; a message
+/// is published and the user ends. The client gets no `callResult` and no `chmsg`, only the close 4003 (fail closed).
+#[tokio::test]
+async fn a_call_turn_after_a_revoke_sends_no_result_and_no_channel_message() {
+    let calls = FakeCalls::new();
+    calls.answer("notes.add", FunctionScope::Write, CallAnswer::of(Ok(json!(1)), None));
+    let call_gate = calls.gate("notes.add");
+    let server = serve_at(&channels(), &TestClock::at(AT)).await;
+    server.hub.attach_calls(calls.clone());
+    let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
+    client.send(json!({"t": "call", "id": "c1", "name": "notes.add", "args": {}})).await;
+    call_gate.wait_reached(1).await;
+    // The turn of the `call` frame is over: the `ping` after it gets its `pong`.
+    client.expect_nothing_before_pong().await;
+    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
+    call_gate.open();
+    server.hub.until("the call turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    server.hub.publish("notes.feed", None, json!("after the drain"), None, None);
+    revoke(&server, "alice");
+    drop(gate);
+    assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
+}
+
+/// A commit that reaches a connection whose user then ends: its `change` and `commit` frames do not go out (fail closed).
+/// Held step: the turn of the commit waits at its close check while the user ends.
+#[tokio::test]
+async fn a_commit_turn_after_a_revoke_sends_no_commit_frame() {
+    let server = serve_at(&channels(), &TestClock::at(AT)).await;
+    let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
+    server.write_as(&test_user(test_id("alice"), "member"), insert("n1", "alice")).expect("the write");
+    server.hub.until("the commit turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    revoke(&server, "alice");
+    drop(gate);
+    assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
+}
+
+/// The queued-item close check: a client frame that waited in the queue of a busy connection is not handled after a
+/// revoke. Held step: the `sub` that keeps the connection busy ends and its `snapshot` goes out; the task takes the
+/// queued `write` and waits at its close check; the user ends. The client gets the close 4003, and the write never ran:
+/// the table has no row.
 #[tokio::test]
 async fn a_queued_frame_is_not_handled_after_a_revoke() {
     let server = serve_at(&channels(), &TestClock::at(AT)).await;
     let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
     let permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
-    client.send(chsub("h2", "notes.feed:k")).await;
-    // A busy connection answers a `ping` at once: the `chsub` is in its queue.
+    client.send(json!({"t": "write", "id": "w1", "key": fresh_key(), "ops": insert("n1", "alice")})).await;
+    // A busy connection answers a `ping` at once: the `write` is in its queue.
     client.expect_nothing_before_pong().await;
-    let gate = server.hub.hold_close_checks().await;
+    let gate = server.hub.hold_close_checks(CloseCheck::Queued).await;
     drop(permits);
-    server.hub.until("the queued frame at the close check", |hub| hub.waits_at_close_check() == 1).await;
-    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id("alice")));
+    server.hub.until("the queued frame at the close check", |hub| hub.waits_at_close_check(CloseCheck::Queued) == 1).await;
+    revoke(&server, "alice");
     drop(gate);
     assert_eq!(client.next().await["t"], "snapshot");
     assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
+    let rows = server.rows_of(&test_user(test_id("alice"), "member"), "notes/notes", &Value::Null).expect("the rows");
+    assert!(rows.is_empty(), "the queued write ran after the revoke: {rows:?}");
 }
 
 /// P1: a channel with no `publish` rule refuses each `chpub`. The twin: a channel with one passes.

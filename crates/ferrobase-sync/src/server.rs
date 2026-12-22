@@ -281,11 +281,11 @@ struct Probe {
     joins: Arc<tokio::sync::RwLock<()>>,
     /// The `hello`s that wait at that gate now.
     at_join: AtomicUsize,
-    /// Each task takes a read guard between taking a piece of work (a client frame, a queued item, the channel queue)
-    /// and its check of a hub close (`dropped_already`); `Hub::hold_close_checks` holds the write guard.
-    checks: Arc<tokio::sync::RwLock<()>>,
-    /// The tasks that wait at that gate now.
-    at_check: AtomicUsize,
+    /// For each site of [`CloseCheck`]: each task takes a read guard there, just before its check of a hub close
+    /// (`dropped_already`); `Hub::hold_close_checks` holds the write guard.
+    checks: [Arc<tokio::sync::RwLock<()>>; 3],
+    /// For each site of [`CloseCheck`]: the tasks that wait at its gate now.
+    at_check: [AtomicUsize; 3],
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -305,14 +305,39 @@ async fn wait_at_join(hub: &Hub) {
     hub.slots.changed();
 }
 
-/// Waits while a test holds the gate of the close checks (`Hub::hold_close_checks`), and counts the wait.
+/// The sites where a connection task checks for a hub close (`dropped_already`). A test hook: each site has its own gate
+/// (`Hub::hold_close_checks`), so a test pins the path that it proves.
 #[cfg(feature = "test-support")]
-async fn wait_before_close_check(hub: &Hub) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseCheck {
+    /// After the socket arm read a client frame, before the frame is handled.
+    Frame,
+    /// After the loop took a queued commit or a queued client frame, before it is handled.
+    Queued,
+    /// After a turn made its frames (with the channel messages it drained), before they are sent.
+    Turn,
+}
+
+#[cfg(feature = "test-support")]
+impl CloseCheck {
+    fn slot(self) -> usize {
+        match self {
+            CloseCheck::Frame => 0,
+            CloseCheck::Queued => 1,
+            CloseCheck::Turn => 2,
+        }
+    }
+}
+
+/// Waits while a test holds the gate of the close check at `site` (`Hub::hold_close_checks`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_before_close_check(hub: &Hub, site: CloseCheck) {
     let probe = &hub.slots.probe;
-    probe.at_check.fetch_add(1, Ordering::SeqCst);
+    let at = &probe.at_check[site.slot()];
+    at.fetch_add(1, Ordering::SeqCst);
     hub.slots.changed();
-    drop(probe.checks.read().await);
-    probe.at_check.fetch_sub(1, Ordering::SeqCst);
+    drop(probe.checks[site.slot()].read().await);
+    at.fetch_sub(1, Ordering::SeqCst);
     hub.slots.changed();
 }
 
@@ -1015,20 +1040,19 @@ impl Hub {
         self.slots.probe.at_join.load(Ordering::SeqCst)
     }
 
-    /// Makes each connection task wait between taking a piece of work (a client frame it read, a queued commit or frame,
-    /// the messages of its channel queue) and its check of a hub close, until the guard is dropped. A test hook: a revoke
-    /// in that gap must close the connection before the work reaches the client (1c spec section 9.4).
+    /// Makes each connection task wait at the close check of `site`, until the guard is dropped. A test hook: a revoke in
+    /// that gap must close the connection before the work of the site reaches the client (1c spec section 9.4).
     #[cfg(feature = "test-support")]
-    pub async fn hold_close_checks(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        self.slots.probe.checks.clone().write_owned().await
+    pub async fn hold_close_checks(&self, site: CloseCheck) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.checks[site.slot()].clone().write_owned().await
     }
 
-    /// The connection tasks that wait at the gate of [`Hub::hold_close_checks`] now. A test reading; [`Hub::until`] sees
-    /// each change.
+    /// The connection tasks that wait at the gate of the close check of `site` ([`Hub::hold_close_checks`]) now. A test
+    /// reading; [`Hub::until`] sees each change.
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn waits_at_close_check(&self) -> usize {
-        self.slots.probe.at_check.load(Ordering::SeqCst)
+    pub fn waits_at_close_check(&self, site: CloseCheck) -> usize {
+        self.slots.probe.at_check[site.slot()].load(Ordering::SeqCst)
     }
 
     /// The connection tasks that wait at the gate of [`Hub::hold_closes`] now: each has sent its close frame. A test
@@ -5062,9 +5086,14 @@ fn dropped_already(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Option<O
     }
 }
 
-/// `outgoing` with no message of the channel queue (`chmsg`, `chgap`): the frames of a turn after a hub close.
-fn without_channel_messages(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
-    outgoing.retain(|frame| !matches!(frame, ServerMessage::ChMsg { .. } | ServerMessage::ChGap { .. }));
+/// The frames of a turn after a hub close (fail closed): only the `error` of a refused `token` frame (an auth refusal
+/// with the id of the frame), which tells the client why it closes. Commits, results, channel messages and all other
+/// frames are dropped: data that the turn made must not reach a revoked client.
+fn only_token_refusals(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
+    let refusals = [AuthRefusal::SessionEnded, AuthRefusal::UserDisabled, AuthRefusal::InvalidToken, AuthRefusal::TokenExpired];
+    outgoing.retain(
+        |frame| matches!(frame, ServerMessage::Error { code, id: Some(_), .. } if refusals.iter().any(|refusal| refusal.code() == code)),
+    );
     outgoing
 }
 
@@ -5301,7 +5330,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         };
         #[cfg(feature = "test-support")]
         if queued.is_some() {
-            wait_before_close_check(&connection.hub).await;
+            wait_before_close_check(&connection.hub, CloseCheck::Queued).await;
         }
         // The queued work does not pass the select below: a close of the hub goes before it.
         if let Some(revoke) = dropped_already(&mut closed) {
@@ -5394,7 +5423,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
                 #[cfg(feature = "test-support")]
-                wait_before_close_check(&connection.hub).await;
+                wait_before_close_check(&connection.hub, CloseCheck::Frame).await;
                 // Before the match on purpose: also a close frame, a read failure or the end of the socket that comes
                 // after a hub close goes through `close_dropped`, so the client gets the code of the revoke.
                 if let Some(revoke) = dropped_already(&mut closed) {
@@ -5459,8 +5488,6 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             // message published after a commit that takes a right goes out only after the recheck of that commit (plan ruling
             // 10). A push meanwhile keeps its wake-up.
             () = connection.channel_queue.ready(), if connection.queued.is_empty() && connection.commit_wait.is_none() => {
-                #[cfg(feature = "test-support")]
-                wait_before_close_check(&connection.hub).await;
                 connection.channel_frames()
             }
             () = tokio::time::sleep_until(deadline), if reading => {
@@ -5473,18 +5500,20 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         if connection.closing {
             break;
         }
-        // The channel subscriptions stay in the hub's table until `release`, so a message published after a revoke can
-        // be in this turn (the select polled the hub close before the end, see `dropped_already`). No channel message
-        // goes to a revoked client; the other frames of the turn (the `error` of a refused `token` frame) still go
-        // before the close.
+        // The channel messages are drained first, then the close check: a message published after a revoke can be in
+        // the queue (a channel subscription stays in the hub's table until `release`), and the select may have polled
+        // the hub close before the end (see `dropped_already`). After a hub close the turn fails closed: only the
+        // `error` of a refused `token` frame goes out, before the close; no data that the turn made reaches the client.
+        let outgoing = connection.with_channel_frames_first(outgoing);
+        #[cfg(feature = "test-support")]
+        wait_before_close_check(&connection.hub, CloseCheck::Turn).await;
         if let Some(revoke) = dropped_already(&mut closed) {
-            let outgoing = without_channel_messages(outgoing);
+            let outgoing = only_token_refusals(outgoing);
             if send_all(&mut socket, outgoing, limits.idle_timeout).await {
                 close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
             }
             break;
         }
-        let outgoing = connection.with_channel_frames_first(outgoing);
         if let Some(feed) = connection.new_commits.take() {
             connection.commits = Some(feed.commits);
             closed = Some(feed.closed);

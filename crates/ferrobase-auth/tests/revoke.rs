@@ -11,7 +11,7 @@ use ferrobase_auth::{
     test_support::{Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
 use ferrobase_data::{Clock as _, CollectionName, Op, Row, Value as DataValue, WriteError};
-use ferrobase_sync::{protocol::PROTOCOL_VERSION, test_support::Client};
+use ferrobase_sync::{protocol::PROTOCOL_VERSION, server::CloseCheck, test_support::Client};
 use serde_json::json;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -616,9 +616,9 @@ async fn a_revoke_between_a_frame_read_and_its_handling_closes_first() {
     let signed = auth.sign_in(&user).await;
     let (mut client, ready) = auth.socket(&signed.access_token).await;
     assert_eq!(ready["t"], "ready", "{ready}");
-    let gate = auth.hub().hold_close_checks().await;
+    let gate = auth.hub().hold_close_checks(CloseCheck::Frame).await;
     client.send(json!({"t": "ping"})).await;
-    auth.hub().until("a frame at the gate", |hub| hub.waits_at_close_check() == 1).await;
+    auth.hub().until("a frame at the gate", |hub| hub.waits_at_close_check(CloseCheck::Frame) == 1).await;
     let service = auth.auth().clone();
     let session = signed.session.clone();
     let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
