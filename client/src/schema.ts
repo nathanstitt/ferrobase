@@ -594,6 +594,9 @@ const ORDERINGS: readonly string[] = ['lt', 'lte', 'gt', 'gte']
  */
 const EXISTS_LIMIT = 8
 
+/** True when the field cannot hold null: `id`, or a required field. */
+const cannotBeNull = (fields: FieldMap, name: string) => name === 'id' || fields[name]?.compiled.required === true
+
 /** The collection whose rules are compiled, and what a rule of it can name. */
 interface RuleScope {
     collection: string
@@ -709,6 +712,12 @@ function finishRule(walk: RuleWalk, expr: RuleTree): RuleTree {
                 if (others !== undefined && 'other' in value) {
                     if (others[value.other]?.compiled.type === 'json') {
                         fail(`compares the json field "${value.other}" of the other collection with "eq" in exists; a json field cannot be compared`)
+                    }
+                    // The pairs are null-safe: with two optional fields, a row with null on each side would match.
+                    if (!cannotBeNull(fields, fieldName) && !cannotBeNull(others, value.other)) {
+                        fail(
+                            `uses exists with a join step that compares "${fieldName}" of the join collection with "${value.other}" of the other collection, and neither is required; one side must be required, so that null never matches null`
+                        )
                     }
                     return [{ other: fieldName }, { other: value.other }]
                 }

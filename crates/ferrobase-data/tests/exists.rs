@@ -1471,7 +1471,7 @@ fn the_check_counts_a_join_as_two() {
 
     let wide = |count: usize| {
         let pairs = (0..count)
-            .map(|n| if n == 0 { r#""f0": {"_other": "group_id"}"#.to_string() } else { format!(r#""f{n}": "x""#) })
+            .map(|n| if n == 0 { r#""f0": {"_other": "mailbox"}"#.to_string() } else { format!(r#""f{n}": "x""#) })
             .collect::<Vec<_>>()
             .join(", ");
         format!(
@@ -1529,4 +1529,47 @@ fn the_check_counts_a_join_as_two() {
         }),
     }));
     assert_eq!(no_other.to_sql(&schema, &jname("notes"), &alice()), closed);
+}
+
+/// J6: a pair of a join step with `_other` has a side that cannot be null (a `required` field or `id`). With two
+/// optional sides, a row with null on each side would match (`NULL IS NULL`) and grant the rows: the schema refuses
+/// it, and a tree built in code fails closed. The twins with one required side pass.
+#[test]
+fn a_join_pair_needs_a_side_that_cannot_be_null() {
+    let step = |collection: &str, on: &str| {
+        format!(
+            r#"{{"_exists": {{"_collection": "members", "_on": {{"mailbox": {{"_field": "mailbox"}}}}, "_through": {{"_collection": "{collection}", "_on": {on}}}}}}}"#
+        )
+    };
+    let message = r#"neither is required; one side must be required, so that null never matches null"#;
+    for (collection, on) in
+        [("wide", r#"{"f0": {"_other": "role"}}"#), ("wide", r#"{"f0": {"_other": "group_id"}, "f1": {"_other": "mailbox"}}"#)]
+    {
+        match join_schema(&step(collection, on)) {
+            Ok(_) => panic!("the schema accepted the step {on}"),
+            Err(error) => assert!(error.to_string().contains(message), "{on}: {error}"),
+        }
+    }
+    // The twins: a required field of the `exists` collection, a required field of the join collection, and `id`.
+    for (collection, on) in [
+        ("wide", r#"{"f0": {"_other": "mailbox"}}"#),
+        ("group_members", r#"{"user": {"_other": "user"}}"#),
+        ("wide", r#"{"f0": {"_other": "id"}}"#),
+    ] {
+        assert!(join_schema(&step(collection, on)).is_ok(), "{on}");
+    }
+    let (schema, _conn) = join_fixture(BY_GROUP);
+    let tree = |other: &str| {
+        rule(RuleTree::Exists(Exists {
+            collection: jname("members"),
+            pairs: vec![("mailbox".into(), Operand::Field("mailbox".into()))],
+            through: Some(ferrobase_data::Through {
+                collection: jname("wide"),
+                pairs: vec![("f0".into(), ferrobase_data::ThroughOperand::Other(other.into()))],
+            }),
+        }))
+    };
+    let closed = ("(0)".to_string(), vec![]);
+    assert_eq!(tree("role").to_sql(&schema, &jname("notes"), &alice()), closed);
+    assert_ne!(tree("mailbox").to_sql(&schema, &jname("notes"), &alice()), closed, "the twin compiles");
 }

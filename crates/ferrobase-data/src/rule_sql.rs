@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
     names::{CollectionName, RowId},
-    rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue},
+    rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue, cannot_be_null},
     scalar::{Row, Scalar, User},
     schema::{Collection, Field, FieldType, Schema},
 };
@@ -165,7 +165,10 @@ fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &Colle
                     && through.pairs.iter().all(|(name, operand)| {
                         comparable(&join.fields, name)
                             && match operand {
-                                ThroughOperand::Other(field) => comparable(&other.fields, field),
+                                ThroughOperand::Other(field) => {
+                                    comparable(&other.fields, field)
+                                        && (cannot_be_null(&join.fields, name) || cannot_be_null(&other.fields, field))
+                                }
                                 ThroughOperand::Operand(operand) => operand_ok(operand),
                             }
                     })

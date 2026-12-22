@@ -929,7 +929,7 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
     })
 
     it("refuses the rule's own collection as the join collection; the twin passes", () => {
-        const groups = collection({ fields: { group_id: relation('core/user_groups') } })
+        const groups = collection({ fields: { group_id: relation('core/user_groups', { required: true }) } })
         // A rule that names its own collection needs its return type: TypeScript cannot infer a cycle.
         const notes = collection({
             fields: { mailbox: relation('mailboxes', { required: true }), group_id: relation('core/user_groups') },
@@ -948,6 +948,25 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
         expect(defineSchema({ mail_members: mailMembers, groups, notes: twin }).compiled.collections.notes?.rules.read).toEqual({
             _exists: { _collection: 'mail_members', _on: { mailbox: { _field: 'mailbox' } }, _through: { _collection: 'groups', _on: { group_id: { _other: 'group_id' } } } },
         })
+    })
+
+    it('refuses a pair of the step where neither field is required; the twins pass', () => {
+        const optional = collection({ fields: { group_id: relation('core/user_groups'), owner: relation('users', { required: true }) } })
+        const step = (condition: JoinCondition<typeof optional>) =>
+            defineSchema({
+                mail_members: mailMembers,
+                optional,
+                notes: collection({
+                    fields: { mailbox: relation('mailboxes', { required: true }) },
+                    rules: { read: (note): RuleExpr => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [optional, condition] }) },
+                }),
+            })
+        expect(() => step((o, m) => eq(o.group_id, m.group_id))).toThrow(
+            /collection "notes": the read rule uses exists with a join step that compares "group_id" of the join collection with "group_id" of the other collection, and neither is required/
+        )
+        expect(() => step((o, m) => eq(o.owner, m.user))).not.toThrow()
+        expect(() => step((o, m) => eq(o.group_id, m.mailbox))).not.toThrow()
+        expect(() => step((o, m) => eq(o.group_id, m.id))).not.toThrow()
     })
 
     it('refuses a step on a collection that is not in the schema, a json field and a null literal in a step', () => {

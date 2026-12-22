@@ -11,8 +11,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Authority, CollectionName, Commit, Database, Expr, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema,
-    Snapshot, User, Value, test_id,
+    Authority, CollectionName, Commit, Database, Exists, Expr, MAX_SNAPSHOT_ROWS, Op, Operand, Options, PackageName, QueryError, Row,
+    RowId, RowRule, RuleTree, Schema, Snapshot, Through, ThroughOperand, User, Value, test_id,
 };
 use proptest::{
     prelude::*,
@@ -808,4 +808,32 @@ fn dependencies_name_the_join() {
     assert_eq!(rule.dependencies(), BTreeSet::from([grp("members"), grp("group_members")]));
     assert_eq!(schema.dependents_of(&grp("group_members")), [grp("notes")]);
     assert!(schema.dependents_of(&grp("user_groups")).is_empty(), "the group is not read by the rule");
+    // A rule with the join `exists` only: its dependencies are the `exists` collection and the join collection.
+    let by_group = |collection: &str, join: &str| {
+        RowRule::new(RuleTree::Exists(Exists {
+            collection: grp(collection),
+            pairs: vec![("mailbox".into(), Operand::Field("mailbox".into()))],
+            through: Some(Through { collection: grp(join), pairs: vec![("group_id".into(), ThroughOperand::Other("group_id".into()))] }),
+        }))
+    };
+    assert_eq!(by_group("members", "group_members").dependencies(), BTreeSet::from([grp("members"), grp("group_members")]));
+    assert_eq!(by_group("access", "groups_of").dependencies(), BTreeSet::from([grp("access"), grp("groups_of")]));
+}
+
+/// J4: an update of alice's `group_members` row to another group revokes the notes of the old group at that commit, and
+/// gives her the notes of the new one. The twin: an update of bob's row keeps alice's notes.
+#[test]
+fn a_moved_group_member_loses_the_rows_at_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_groups(dir.path());
+    let alice = user("alice");
+    let group = |id: &str| -> Row { [("group_id".to_string(), text(&test_id(id)))].into_iter().collect() };
+    let (twin, requery) =
+        commit(&db, &commits, vec![Op::Update { collection: grp("group_members"), id: test_id("gm2").into(), set: group("g1") }]);
+    assert!(requery);
+    assert_eq!(group_notes(&db, &alice), (vec![test_id("n1"), test_id("n2")], twin.seq), "a change of bob's row keeps alice's notes");
+    let (moved, requery) =
+        commit(&db, &commits, vec![Op::Update { collection: grp("group_members"), id: test_id("gm1").into(), set: group("g2") }]);
+    assert!(requery, "the update of a group member row makes the notes query again");
+    assert_eq!(group_notes(&db, &alice), (vec![test_id("n3")], moved.seq));
 }

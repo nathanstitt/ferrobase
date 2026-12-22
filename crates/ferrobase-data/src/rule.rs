@@ -315,9 +315,26 @@ impl RowRule {
             for name in others {
                 check_field(fields, name, Some(&exists.collection))?;
             }
+            let Some(through) = exists.through.as_ref().filter(|through| only(&through.collection)) else { continue };
+            let join_fields = fields_of(&through.collection, "_through")?;
+            for (join, operand) in &through.pairs {
+                let ThroughOperand::Other(other) = operand else { continue };
+                if !cannot_be_null(join_fields, join) && !cannot_be_null(fields, other) {
+                    return Err(format!(
+                        "a pair of \"_through\" compares the field \"{join}\" of collection \"{}\" with the field \"{other}\" of collection \"{}\", and neither is required; one side must be required, so that null never matches null",
+                        through.collection, exists.collection
+                    ));
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// True when the field cannot hold null: `id`, or a `required` field. A pair of a join step with `_other` needs one
+/// such side: the pairs are null-safe, so two null columns would match (`NULL IS NULL`) and allow the row.
+pub(crate) fn cannot_be_null(fields: &BTreeMap<String, Field>, name: &str) -> bool {
+    name == "id" || fields.get(name).is_some_and(|field| field.required)
 }
 
 /// A field in an `exists` pair must exist and must not be a `json` field. `other` is the other
