@@ -754,3 +754,59 @@ async fn the_retry_bound_holds() {
     assert!(matches!(twin, Ok(CopyOutcome::Stored { .. })), "the twin: two stale tries, then the write: {twin:?}");
     assert_eq!(int_of(&fx.mailbox(&fx.ann_box), "message_count"), 1);
 }
+
+/// The duplicate check is inside the retry loop: a copy that lost its first try to a write of the same bytes is a
+/// `Duplicate` on its retry. The hook makes try 0 stale and stores the other copy before the reads of try 1.
+#[tokio::test]
+async fn a_retry_finds_a_duplicate_of_the_last_try() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let raw = message("race@x", "Race", None, &[], "the same bytes");
+    let blob = fx.put(&raw).await;
+    let other_blob = fx.put(&raw).await;
+    let parsed = parse_message(&raw, &LIMITS);
+    let system = fx.system();
+    let store = Store { data: &system, files: &fx.files, settings: &fx.settings, ids: &fx.ids };
+    let other_meta = meta("race-other", T0);
+    let mut other_first = |number: usize| {
+        if number == 1 {
+            let other = fx.copy_blob(&other_blob, &raw, &target, &other_meta, &[])?;
+            assert!(matches!(other, CopyOutcome::Stored { .. }), "the other copy: {other:?}");
+        }
+        Ok(number == 0)
+    };
+    let mine = meta("race-mine", T0 + 1);
+    let answer = store_copy_with_hook(store, (&blob, &parsed), &target, &mine, &[], &mut other_first);
+    assert!(matches!(&answer, Ok(CopyOutcome::Duplicate { message }) if *message == other_meta.id), "{answer:?}");
+    assert!(fx.get(MESSAGES, &mine.id).is_none(), "the retried copy writes no row");
+    assert_eq!(int_of(&fx.mailbox(&fx.ann_box), "message_count"), 1);
+}
+
+/// The thread lookup is inside the retry loop: a reply that lost its first try to the write of the first message of its
+/// thread joins that thread on its retry. The hook makes try 0 stale and stores the other message before try 1.
+#[tokio::test]
+async fn a_retry_finds_a_thread_of_the_last_try() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let reply = message("reply@x", "Re: Plans", None, &[], "the reply");
+    let blob = fx.put(&reply).await;
+    let first = message("first@x", "Plans", None, &[], "the first");
+    let first_blob = fx.put(&first).await;
+    let parsed = parse_message(&reply, &LIMITS);
+    let system = fx.system();
+    let store = Store { data: &system, files: &fx.files, settings: &fx.settings, ids: &fx.ids };
+    assert!(fx.rows(THREADS, eq("subject", "plans")).is_empty(), "no thread before the copy");
+    let mut thread = None;
+    let mut first_wins = |number: usize| {
+        if number == 1 {
+            thread = Some(fx.thread_of(&fx.copy_blob(&first_blob, &first, &target, &meta("plans-first", T0), &[])?));
+        }
+        Ok(number == 0)
+    };
+    let answer = store_copy_with_hook(store, (&blob, &parsed), &target, &meta("plans-reply", T0 + 1), &[], &mut first_wins);
+    let joined = fx.thread_of(&answer.expect("the reply"));
+    assert_eq!(Some(joined), thread, "the reply joins the thread of the other try");
+    let threads = fx.rows(THREADS, eq("subject", "plans"));
+    assert_eq!(threads.len(), 1, "one thread: {threads:?}");
+    assert_eq!(int_of(&threads[0], "message_count"), 2);
+}

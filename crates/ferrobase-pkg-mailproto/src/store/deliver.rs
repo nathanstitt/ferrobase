@@ -178,9 +178,16 @@ const MAX_PARTICIPANTS: usize = 10;
 /// The milliseconds of one day.
 const DAY_MS: i64 = 86_400_000;
 
-/// The `_version` of a row.
-pub(crate) fn version_of(row: &Row) -> Option<i64> {
-    int(row, "_version")
+/// The `_version` of a row that a read gave, as the version check of its write. A row with no `_version` is an error:
+/// a write with no version check could undo another writer's change (ruling 13), so it is never sent.
+///
+/// # Errors
+/// `Storage` when the row has no integer `_version`.
+pub(crate) fn version_of(row: &Row) -> Result<Option<i64>, DataError> {
+    match int(row, "_version") {
+        Some(version) => Ok(Some(version)),
+        None => Err(DataError::Storage("a row that a read gave has no _version".to_string())),
+    }
 }
 
 /// A text value; `None` is null.
@@ -329,13 +336,13 @@ fn thread_state_op(
     let collection = THREAD_STATES.to_string();
     Ok(match (stored, summary.total, ids) {
         (Some(row), 0, _) => {
-            Some(DataOp::Delete { collection, id: text(&row, "id").unwrap_or_default().to_string(), version: version_of(&row) })
+            Some(DataOp::Delete { collection, id: text(&row, "id").unwrap_or_default().to_string(), version: version_of(&row)? })
         }
         (Some(row), _, _) => Some(DataOp::Update {
             collection,
             id: text(&row, "id").unwrap_or_default().to_string(),
             set: summary.fields(&specials),
-            version: version_of(&row),
+            version: version_of(&row)?,
         }),
         (None, 0, _) | (None, _, None) => None,
         (None, _, Some(ids)) => {
@@ -464,7 +471,7 @@ fn thread_ops(
     if int(row, "latest_at").is_none_or(|latest| meta.received_at >= latest) {
         set.extend(row_of(vec![("latest_at", Value::Int(meta.received_at)), ("snippet", Value::Text(parsed.snippet.clone()))]));
     }
-    Ok((thread_id.clone(), DataOp::Update { collection: THREADS.to_string(), id: thread_id, set, version: version_of(row) }))
+    Ok((thread_id.clone(), DataOp::Update { collection: THREADS.to_string(), id: thread_id, set, version: version_of(row)? }))
 }
 
 /// The answer of one try of a copy or a delete: `None` when the write was `Stale`.
@@ -488,7 +495,7 @@ fn try_copy(
     meta: &CopyMeta,
     extra: &[PrivateWrite],
     folders: &BTreeMap<String, SpecialIds>,
-    stale: bool,
+    seam: Seam,
 ) -> Tried<CopyOutcome> {
     let mailbox = store.data.get(MAILBOXES, &target.mailbox)?.ok_or(DataError::NotFound)?;
     if let Some(message) = duplicate_of(store, &target.mailbox, parsed.message_id.as_deref(), blob)? {
@@ -510,8 +517,7 @@ fn try_copy(
             ("used_bytes", Value::Int(used.saturating_add(size))),
             ("message_count", Value::Int(int(&mailbox, "message_count").unwrap_or(0).saturating_add(1))),
         ]),
-        // `stale` is the test seam of the retry bound: a version that no row has. It is false outside the tests.
-        version: version_of(&mailbox).map(|version| if stale { version.saturating_add(1_000_000) } else { version }),
+        version: seam.version(version_of(&mailbox)?),
     }];
     let (thread_id, thread_op) = thread_ops(store, thread.as_ref(), parsed, target, meta)?;
     ops.push(thread_op);
@@ -568,17 +574,42 @@ pub fn store_copy(
     meta: &CopyMeta,
     extra: &[PrivateWrite],
 ) -> Result<CopyOutcome, StoreError> {
-    copy_with_tries(store, (blob, parsed), target, meta, extra, &mut |_| Ok(false))
+    copy_with_tries(store, (blob, parsed), target, meta, extra, |_| Ok(Seam::default()))
 }
 
-/// The retry loop of [`store_copy`]; `hook` is the test seam of [`store_copy_with_hook`].
+/// The test seam of one try (feature `test-support`). Without the feature it has no field and changes nothing, so a
+/// release build has no seam.
+#[derive(Debug, Clone, Copy, Default)]
+struct Seam {
+    /// The write of the try uses a `_version` that no row has, so the database answers `Stale`.
+    #[cfg(feature = "test-support")]
+    stale: bool,
+}
+
+impl Seam {
+    /// The version of the mailbox write of the try.
+    #[cfg(feature = "test-support")]
+    fn version(self, version: Option<i64>) -> Option<i64> {
+        version.map(|version| if self.stale { version.saturating_add(1_000_000) } else { version })
+    }
+
+    /// The version of the mailbox write of the try: the version that was read.
+    #[cfg(not(feature = "test-support"))]
+    fn version(self, version: Option<i64>) -> Option<i64> {
+        let Seam {} = self;
+        version
+    }
+}
+
+/// The retry loop of [`store_copy`]: `seam` gives the seam of each try, by its number (0 for the first), before the reads
+/// of the try.
 fn copy_with_tries(
     store: Store<'_>,
     (blob, parsed): (&FileRecord, &ParsedMessage),
     target: &CopyTarget,
     meta: &CopyMeta,
     extra: &[PrivateWrite],
-    hook: &mut dyn FnMut(usize) -> Result<bool, StoreError>,
+    mut seam: impl FnMut(usize) -> Result<Seam, StoreError>,
 ) -> Result<CopyOutcome, StoreError> {
     reasons_text(&meta.reasons)?;
     let mut folders = BTreeMap::new();
@@ -586,8 +617,8 @@ fn copy_with_tries(
         folders.insert(state.user.clone(), ensure_special(store.data, store.ids, &state.user, &target.mailbox)?);
     }
     for number in 0..=MAX_RETRIES {
-        let stale = hook(number)?;
-        if let Some(outcome) = try_copy(store, (blob, parsed), target, meta, extra, &folders, stale)? {
+        let seam = seam(number)?;
+        if let Some(outcome) = try_copy(store, (blob, parsed), target, meta, extra, &folders, seam)? {
             return Ok(outcome);
         }
     }
@@ -596,8 +627,9 @@ fn copy_with_tries(
 }
 
 /// [`store_copy`] with a test seam on each try (feature `test-support`): `hook` gets the number of the try (0 for the
-/// first) before its write. `Ok(true)` makes the `_version` of the mailbox in that write wrong, so the database answers
-/// `Stale`; `Ok(false)` changes nothing; an error ends the copy with that error.
+/// first) before the reads of that try, so it can write rows that the try then reads. `Ok(true)` makes the `_version` of
+/// the mailbox in that try's write wrong, so the database answers `Stale`; `Ok(false)` changes nothing; an error ends the
+/// copy with that error.
 ///
 /// # Errors
 /// As [`store_copy`], and each error of `hook`.
@@ -610,7 +642,7 @@ pub fn store_copy_with_hook(
     extra: &[PrivateWrite],
     hook: &mut dyn FnMut(usize) -> Result<bool, StoreError>,
 ) -> Result<CopyOutcome, StoreError> {
-    copy_with_tries(store, (blob, parsed), target, meta, extra, hook)
+    copy_with_tries(store, (blob, parsed), target, meta, extra, |number| Ok(Seam { stale: hook(number)? }))
 }
 
 /// One try of a delete: the reads, then the one write.
@@ -624,7 +656,7 @@ fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
         find_all(data, STATES, eq("message", message))?.iter().filter_map(|state| text(state, "user")).map(str::to_string).collect();
     let size = int(&row, "size").unwrap_or(0);
     let mut ops = vec![
-        DataOp::Delete { collection: MESSAGES.to_string(), id: message.to_string(), version: version_of(&row) },
+        DataOp::Delete { collection: MESSAGES.to_string(), id: message.to_string(), version: version_of(&row)? },
         DataOp::Update {
             collection: MAILBOXES.to_string(),
             id: mailbox_id.clone(),
@@ -632,7 +664,7 @@ fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
                 ("used_bytes", Value::Int(int(&mailbox, "used_bytes").unwrap_or(0).saturating_sub(size).max(0))),
                 ("message_count", Value::Int(int(&mailbox, "message_count").unwrap_or(0).saturating_sub(1).max(0))),
             ]),
-            version: version_of(&mailbox),
+            version: version_of(&mailbox)?,
         },
     ];
     // A delete can remove the newest message, so `latest_at`, `snippet`, `has_attachments` and `participants` cannot go
@@ -642,7 +674,7 @@ fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
     rest.retain(|other| text(other, "id") != Some(message));
     // The last message of a thread deletes the thread; its `thread_states` rows go with it (cascade).
     let Some(newest) = rest.iter().max_by_key(|other| (int(other, "received_at"), text(other, "id").map(str::to_string))) else {
-        ops.push(DataOp::Delete { collection: THREADS.to_string(), id: thread_id, version: version_of(&thread) });
+        ops.push(DataOp::Delete { collection: THREADS.to_string(), id: thread_id, version: version_of(&thread)? });
         return write_once(data, ops, &[]);
     };
     ops.push(DataOp::Update {
@@ -655,7 +687,7 @@ fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
             ("has_attachments", Value::Bool(rest.iter().any(|other| other.get("has_attachments") == Some(&Value::Bool(true))))),
             ("participants", Value::Text(participants("", rest.iter().filter_map(|other| text(other, "from_address"))))),
         ]),
-        version: version_of(&thread),
+        version: version_of(&thread)?,
     });
     for user in &users {
         let mut summary = Summary::default();
@@ -688,4 +720,20 @@ pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreErro
     }
     tracing::warn!(event = "mail_delete_stale", id = message, "a delete lost each retry to other writers of its mailbox");
     Err(StoreError::Data(DataError::Stale))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read row with no `_version` gives an error, never a write with no version check; the twin with a version gives it.
+    #[test]
+    fn a_row_with_no_version_is_an_error() {
+        let no_version = row_of(vec![("id", Value::Text("x".into()))]);
+        assert!(matches!(version_of(&no_version), Err(DataError::Storage(_))));
+        let text_version = row_of(vec![("_version", Value::Text("3".into()))]);
+        assert!(matches!(version_of(&text_version), Err(DataError::Storage(_))), "a version that is not an integer");
+        let with_version = row_of(vec![("_version", Value::Int(3))]);
+        assert_eq!(version_of(&with_version), Ok(Some(3)));
+    }
 }
