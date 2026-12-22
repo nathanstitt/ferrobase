@@ -682,7 +682,12 @@ async fn ready_socket() -> (TestAuth, Signed, Client) {
 /// `signed` before the end of the session returned, and handles it after. Holds the frame at the gate between its read
 /// and its handling, ends the session, and lets the frame go on. Returns the frames before the close, and the close
 /// code.
-async fn frame_across_the_end(auth: &TestAuth, signed: &Signed, client: &mut Client, frame: serde_json::Value) -> (Vec<serde_json::Value>, Option<u16>) {
+async fn frame_across_the_end(
+    auth: &TestAuth,
+    signed: &Signed,
+    client: &mut Client,
+    frame: serde_json::Value,
+) -> (Vec<serde_json::Value>, Option<u16>) {
     let gate = auth.hub().hold_frame_handles().await;
     client.send(frame).await;
     auth.hub().until("a frame at the gate", |hub| hub.frames_at_handle() == 1).await;
