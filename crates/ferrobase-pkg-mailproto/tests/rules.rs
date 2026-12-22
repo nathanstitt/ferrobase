@@ -579,6 +579,31 @@ async fn an_owner_makes_no_reserved_address() {
     passed(fay.insert(ADDRESSES, address(&test_id("a-fay-s"), "fay2", &fx.support)), "the same local part in support");
 }
 
+/// R12b: an owner of `support` who is not a manager (`fay`) cannot move an address of `support` to `sales`, which she does
+/// not own, or to her own personal mailbox (the rule checks the stored row and the new row). The twin: she changes the
+/// local part of the address in `support`. The address keeps its mailbox.
+#[tokio::test]
+async fn an_owner_cannot_move_an_address() {
+    let fx = fixture().await;
+    let fay_id = fx.h.make_user("fay", "member");
+    let system = fx.system();
+    let owner = row(&[("id", text(&test_id("m-fay"))), ("mailbox", text(&fx.support)), ("user", text(&fay_id)), ("role", text("owner"))]);
+    system.insert(MEMBERS, owner).expect("fay is an owner of support");
+    let personal = test_id("fay-box");
+    let mailbox = row(&[("id", text(&personal)), ("kind", text("personal")), ("name", text("fay")), ("owner", text(&fay_id))]);
+    system.insert(MAILBOXES, mailbox).expect("fay's personal mailbox");
+    let member = row(&[("id", text(&test_id("mp-fay"))), ("mailbox", text(&personal)), ("user", text(&fay_id)), ("role", text("owner"))]);
+    system.insert(MEMBERS, member).expect("fay owns it");
+    let fay = fx.user(&fay_id);
+    let to_mailbox = |mailbox: &str| row(&[("mailbox", text(mailbox))]);
+    refused(fay.update(ADDRESSES, &fx.address_support, to_mailbox(&fx.sales), None), "a move to sales");
+    refused(fay.update(ADDRESSES, &fx.address_support, to_mailbox(&personal), None), "a move to her personal mailbox");
+    passed(fay.update(ADDRESSES, &fx.address_support, row(&[("local_part", text("helpdesk"))]), None), "a change in support");
+    let stored = system.get(ADDRESSES, &fx.address_support).expect("a read").expect("the row");
+    assert_eq!(stored.get("mailbox"), Some(&text(&fx.support)));
+    assert_eq!(stored.get("local_part"), Some(&text("helpdesk")));
+}
+
 /// R13: a client makes only a shared mailbox, and no client changes `kind` or `owner` or deletes a personal mailbox. With
 /// no `kind`, a new mailbox is `shared`. The twins: `ann` makes a mailbox and deletes a shared one.
 #[tokio::test]
