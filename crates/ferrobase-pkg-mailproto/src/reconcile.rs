@@ -39,7 +39,7 @@ use crate::members::{group_users, mailbox_users};
 use crate::model::{Direction, MemberRole, SpecialFolder};
 use crate::rows::{
     ADDRESSES, DOMAIN_GROUPS, DOMAINS, FOLDERS, MAILBOXES, MEMBERS, MESSAGES, PROFILES, USERS, each_page, eq, every_row, field, find_all,
-    int, text,
+    find_in, int, text,
 };
 use crate::store::deliver::{MAX_RETRIES, StoreError, delete_draft, row_of, version_of};
 
@@ -724,11 +724,23 @@ fn address_failed(error: &DataError, id: &str) {
     tracing::warn!(event = "mail_coverage_failed", code = error.code(), id, "a coverage address write failed");
 }
 
-/// Logs each shared mailbox with no `owner` member row (ruling 10): one `warn` line `mail_shared_no_owner` with the id of
-/// the mailbox, for each run. A cascade from a deleted user can remove the last owner row.
+/// Logs each shared mailbox with no owner (ruling 10): one `warn` line `mail_shared_no_owner` with the id of the mailbox,
+/// for each run. An owner is an `owner` member row of a group, or of a user who is not a guest. A cascade from a deleted
+/// user can remove the last owner row. A guest's owner row still counts for the last-owner guard of the rules, so a
+/// mailbox can have only guest owners: this line then tells a manager to act. The users of a group are not read: a group
+/// row counts as an owner.
 fn shared_with_no_owner(data: &PackageData) -> Result<(), DataError> {
-    let owned: BTreeSet<String> = find_all(data, MEMBERS, eq("role", MemberRole::Owner.as_str()))?
+    let rows = find_all(data, MEMBERS, eq("role", MemberRole::Owner.as_str()))?;
+    let users: Vec<String> = rows.iter().filter_map(|row| text(row, "user")).map(str::to_string).collect();
+    let guests: BTreeSet<String> = find_in(data, USERS, "id", &users)?
         .iter()
+        .filter(|row| text(row, "role") == Some(GUEST))
+        .filter_map(|row| text(row, "id"))
+        .map(str::to_string)
+        .collect();
+    let owned: BTreeSet<String> = rows
+        .iter()
+        .filter(|row| text(row, "user").is_none_or(|user| !guests.contains(user)))
         .filter_map(|row| text(row, "mailbox"))
         .map(str::to_string)
         .collect();

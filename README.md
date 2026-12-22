@@ -2130,7 +2130,7 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - A writer changes the folder, the flags and `keywords` of a shared `states` row (not into `drafts`, and only to a folder of the same mailbox), and makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted. The author of a draft changes its flags and `keywords`, not its folder.
 - A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
 - An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
-- **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id.
+- **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id. A guest's owner row still counts for the last-owner guard, so a mailbox can have only guest owners. The reconciler then also writes `mail_shared_no_owner`, and a manager must act. A group's owner row counts as an owner.
 - A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
 - The `rule` addresses are the reconciler's: no client writes or deletes one.
 
@@ -2184,7 +2184,7 @@ The reconciler runs at start, each hour, after a change of domains, addresses or
 | `mail_part_blocked` | 403 | A read of a message with the verdict `virus` |
 | `mail_no_html` | 404 | The message has no HTML body |
 | `mailproto_not_served` | 404 | A top-level path of the package (`/.well-known/mta-sts.txt`, autoconfig, Autodiscover) that a later version serves |
-| `mail_shared_no_owner` | `warn` line | A shared mailbox with no owner |
+| `mail_shared_no_owner` | `warn` line | A shared mailbox with no owner, or with only guest owners |
 | `mail_extract_failed` | `debug` line | No text for one part |
 
 ## Packages: client code

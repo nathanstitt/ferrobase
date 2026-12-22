@@ -422,6 +422,47 @@ async fn a_shared_mailbox_with_no_owner_is_logged() {
     }
 }
 
+/// C5b (ruling 10, option b): a guest's owner row still counts for the last-owner guard of the rules, so a shared
+/// mailbox can have only guest owners. The run then writes `mail_shared_no_owner` for it. Three shared mailboxes, each
+/// with the guest eve as an owner: `only-guest` has no other owner row and gets the line; `with-bob` also has the owner
+/// bob (not a guest) and `with-team` also has an owner row of the group `team`. Those two twins get no line. A group
+/// row counts as an owner, also when the run does not read the users of the group.
+#[tokio::test]
+async fn a_shared_mailbox_with_only_guest_owners_is_logged() {
+    let fx = fixture().await;
+    let boxes = [test_id("only-guest"), test_id("with-bob"), test_id("with-team")];
+    for (number, mailbox) in boxes.iter().enumerate() {
+        fx.insert(MAILBOXES, &[("id", text(mailbox)), ("kind", text("shared")), ("name", text(&format!("shared{number}")))]);
+        fx.insert(
+            MEMBERS,
+            &[
+                ("id", text(&test_id(&format!("eve-{number}")))),
+                ("mailbox", text(mailbox)),
+                ("user", text(&fx.eve)),
+                ("role", text("owner")),
+            ],
+        );
+    }
+    fx.insert(
+        MEMBERS,
+        &[("id", text(&test_id("bob-own"))), ("mailbox", text(&boxes[1])), ("user", text(&fx.bob)), ("role", text("owner"))],
+    );
+    fx.insert(
+        MEMBERS,
+        &[("id", text(&test_id("team-own"))), ("mailbox", text(&boxes[2])), ("group_id", text(&fx.team)), ("role", text("owner"))],
+    );
+
+    let (log, _) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Start)).await;
+    assert!(!log.events.is_empty(), "the capture holds the events of the run");
+    let warned: BTreeSet<&str> = log
+        .events
+        .iter()
+        .filter(|event| event.field("event") == Some("mail_shared_no_owner"))
+        .filter_map(|event| event.field("id"))
+        .collect();
+    assert_eq!(warned, BTreeSet::from([boxes[0].as_str()]), "{:?}", log.events);
+}
+
 /// C7 (security T9): one run at a time. The first run is held by the test hook; two more calls come during it. Each
 /// call returns after one more run, and the runs are 2, not 3. The twin: a call after the runs gets a run of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
