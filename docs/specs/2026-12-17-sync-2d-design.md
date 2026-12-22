@@ -1133,7 +1133,7 @@ Files: `s3.md`, `parts/s3-linux-yrs.md`, `parts/s3-linux-octo.md` (Linux). Bound
 | Lock held | 47.4 ms | 42.4 ms |
 | Commit of the 5 MB update, after the lock | 27.0 ms | 21.8 ms |
 
-- A typing append that comes during the import waits for the lock and then for the import's commit. Most of the yrs difference is the encode of the state under the lock: in rounds 2 and 3 the yrs encode is 17.0 and 16.7 ms, and the y-octo encode is 8.7 and 6.9 ms. Both engines commit the same 4,919,883 bytes, so the commit difference is not engine work.
+- A typing append that comes during the import waits for the lock and then for the import's commit. In rounds 2 and 3 most of the yrs difference is the encode of the state under the lock: the yrs encode is 17.0 and 16.7 ms, and the y-octo encode is 8.7 and 6.9 ms. In round 1 the encode is only 2.4 ms of the 10.3 ms difference (computed) (25.7 against 23.3 ms); the lock held differs by 5.0 ms (47.4 against 42.4 ms) and the commit after the lock by 5.2 ms (27.0 against 21.8 ms). Both engines commit the same 4,919,883 bytes, so the commit difference is not engine work.
 - **Breaks the pass rule of spec 20 row S3** for yrs, by both rules (no plan ruling names this bound).
 - The fallback of risk 1 (a separate SQLite file for the Yjs tables) does not remove this time. The lock time is engine work, and the 5 MB commit stays on the Yjs writer in a separate file too.
 - Context: in S4 the commit of a 17 MB compaction stops all writers for 117.0 to 122.3 ms in each run of both engines (once 298.9 ms). That is longer than the S3 bound, and no spec bound covers it.
@@ -1156,7 +1156,7 @@ Files: `s4.md`, `parts/s4-linux-*-runs-{1,2,3}.md` (Linux). Load: 100 rooms typi
 
 - The spec bounds hold with a wide margin. The fallback of risk 1 is not needed.
 - The max is not a bound of spec 20, but it differs by engine: yrs 330.688 / 155.072 / 649.394 ms, y-octo 148.971 / 152.146 / 149.262 ms. What the parts show:
-  - In each run of both engines the max is near the 17 MB compaction: its commit is 117.0 to 122.3 ms, and the max is about 150 ms.
+  - In each y-octo run and in yrs run 2 the max is about 150 ms (148.971 to 155.072 ms), near the 17 MB compaction, whose commit is 117.0 to 122.3 ms. yrs runs 1 and 3 have a larger max (330.688 and 649.394 ms), shown below.
   - yrs run 1: the compaction commit took 298.9 ms. The append max is 330.688 ms; the row-write max is 297.064 ms and the search-write max is 287.665 ms. The longest append transaction is only 16.2 ms. So the long compaction commit stopped all writers.
   - yrs run 3: one append transaction took 647.2 ms. The row-write max is 646.678 ms and the search-write max is 627.611 ms, so all writers stopped together (the writer, the process or the virtual machine). The compaction commit of that run is 117.0 ms.
   - In the other runs the longest append transaction is 12.7 to 23.7 ms.
@@ -1193,7 +1193,7 @@ Files: `s6.md`, `parts/s6-linux-yrs.md`, `parts/s6-linux-octo.md` (Linux). The S
 
 - FULL/NORMAL of the commit time: yrs p50 x2.53, p99 x4.13; y-octo p50 x2.56, p99 x4.44.
 - FULL/NORMAL of the append latency: yrs p50 x3.28, p99 x0.77; y-octo p50 x3.38, p99 x0.76. At p99 the latency is lower with FULL. A probable cause in the parts: with FULL each transaction holds more batches (yrs 167,850 and 174,947 transactions for 350,000 batches in each round, against 306,390 and 310,562 with NORMAL; y-octo 177,263 and 174,438 against 308,716 and 310,973).
-- FULL round 2 had one long append transaction on each engine: yrs 78.4 ms, y-octo 72.0 ms (commit max ratio: yrs x4.52, y-octo x4.06).
+- FULL round 2 had long append transactions on each engine: yrs 1 over 50 ms (longest 78.4 ms), y-octo 2 over 50 ms (longest 72.0 ms) (commit max ratio: yrs x4.52, y-octo x4.06).
 - The disk is virtual. The cost of a flush on a real disk can be different.
 - No valid Mac number (R5).
 - The engine does not change the result. No change without the owner (spec 20, risk 2).
@@ -1262,7 +1262,7 @@ Changes that each engine still needs:
 - For y-octo:
   - Its decode bounds are general (`ReadLimits`, capped preallocation): K11 passes. yrs needs change 4 for the cases that K11 found, and it has no general limit for cases not found yet.
   - It refuses V2 bytes, gives the Yjs order in K9, has no `unsafe` in its own code, and is 9 to 11 ms faster in each S3 round (it passes S3; yrs fails).
-  - Its S4 max is about 150 ms in each run; the yrs runs have two larger values whose cause is not settled.
+  - Its S4 max is about 150 ms in each run; the yrs runs have two larger values whose cause is not settled. The facts of the S4 block (a long compaction commit, a stall of all writers, runs in engine blocks) point away from engine work, but they do not prove it.
 - Against y-octo: it does not read real tinycld data today. It refuses a Text checkpoint (41-bit varInt) and corrupts a float mark. Changes (a) and (b) are narrow, but they are not written or tested, and the crate is not vendored.
 - Evidence that can settle the choice: change 4 written and tested against K11; y-octo with changes (a) and (b), run again on the fixtures and S5; S4 again on brokkr with the engines in turn.
 - Cost of a wrong choice: a later change of engine replaces the engine code of `ferrobase-yjs` (ruling 8 keeps it in that one crate; the spike's `Engine` trait shows the shape).
