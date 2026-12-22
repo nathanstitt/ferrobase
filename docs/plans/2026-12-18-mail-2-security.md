@@ -40,6 +40,7 @@ Part of each implementer brief of `docs/plans/2026-12-18-mail-2.md`. Each task r
 - [ ] T9: the exact path `/mail/config-v1.1.xml` hides only itself; other `/mail/` paths go to the app. Test C8.
 - [ ] T6, T7, T8a, T9, T10, T12, T8b: each `system()` call has the comment and a check of the caller before it (review).
 - [ ] T6: a `reader`, a guest and an ex-member cannot send. Test T5.
+- [ ] T6: `resolve` and `send_as` make the whole address lower case (local part and domain) and look it up with an exact `eq` only (no `COLLATE NOCASE`, no `LOWER(column)`). A stored local part with an upper-case letter (e.g. `Postmaster`, which a shared owner can write) never matches. Test: an owner's `Postmaster` row; mail to `postmaster@` goes to the admins, and `send_as(..., "Postmaster@…")` is `Denied` (twin: a lower-case row matches).
 - [ ] T9: `POST /api/mailproto/reconcile` checks the bearer, then the manager role. Test C6.
 - [ ] T10: the row is read with `as_user` before `files().open`. No access and no row give the same 404. Test H5.
 - [ ] T10: verdict `virus` blocks `/raw`, `/parts` and `/html`. Test H7.
