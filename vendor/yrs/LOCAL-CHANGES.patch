@@ -1,0 +1,68 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 949dd389..5e73441e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -126,3 +126,5 @@ version = "1.6.0"
+
+ [dev-dependencies.uuid]
+ version = "1.26"
++[lints.rust] # ferrobase: local change, see VENDORED.md
++warnings = "allow" # ferrobase: local change, see VENDORED.md
+diff --git a/src/any.rs b/src/any.rs
+index 45f9027c..2045da5d 100644
+--- a/src/any.rs
++++ b/src/any.rs
+@@ -37,6 +37,14 @@ impl Any {
+     }
+
+     pub fn decode<R: Read>(decoder: &mut R) -> Result<Self, Error> {
++        Self::decode_nested(decoder, 0) // ferrobase: local change, see VENDORED.md
++    } // ferrobase: local change, see VENDORED.md
++ // ferrobase: local change, see VENDORED.md
++    // A value nested deeper than MAX_DEPTH is refused: the recursion must not overflow the stack. // ferrobase: local change, see VENDORED.md
++    const MAX_DEPTH: usize = 128; // ferrobase: local change, see VENDORED.md
++ // ferrobase: local change, see VENDORED.md
++    fn decode_nested<R: Read>(decoder: &mut R, depth: usize) -> Result<Self, Error> { // ferrobase: local change, see VENDORED.md
++        if depth > Self::MAX_DEPTH { return Err(Error::UnexpectedValue); } // ferrobase: local change, see VENDORED.md
+         Ok(match decoder.read_u8()? {
+             // CASE 127: undefined
+             127 => Any::Undefined,
+@@ -68,7 +76,7 @@ impl Any {
+                 map.try_reserve(len)?;
+                 for _ in 0..len {
+                     let key = decoder.read_string()?;
+-                    map.insert(key.to_owned(), Any::decode(decoder)?);
++                    map.insert(key.to_owned(), Any::decode_nested(decoder, depth + 1)?); // ferrobase: local change, see VENDORED.md
+                 }
+                 Any::Map(Arc::new(map))
+             }
+@@ -80,7 +88,7 @@ impl Any {
+                 let mut arr = Vec::new();
+                 arr.try_reserve(len)?;
+                 for _ in 0..len {
+-                    arr.push(Any::decode(decoder)?);
++                    arr.push(Any::decode_nested(decoder, depth + 1)?); // ferrobase: local change, see VENDORED.md
+                 }
+                 Any::Array(Arc::from(arr))
+             }
+diff --git a/src/encoding/serde/de.rs b/src/encoding/serde/de.rs
+index 1bfdd962..23aebbda 100644
+--- a/src/encoding/serde/de.rs
++++ b/src/encoding/serde/de.rs
+@@ -198,6 +198,16 @@ impl<'de> Deserialize<'de> for Any {
+                 A: MapAccess<'de>,
+             {
+                 let mut any_map = HashMap::new();
++                // With `arbitrary_precision`, serde_json gives each number as a map of one entry: this key, and the number's text. // ferrobase: local change, see VENDORED.md
++                if let Some(key) = map.next_key::<String>()? { // ferrobase: local change, see VENDORED.md
++                    if key == "$serde_json::private::Number" { // ferrobase: local change, see VENDORED.md
++                        let text: String = map.next_value()?; // ferrobase: local change, see VENDORED.md
++                        if let Ok(v) = text.parse::<i64>() { return AnyVisitor.visit_i64(v); } // ferrobase: local change, see VENDORED.md
++                        if let Ok(v) = text.parse::<u64>() { return AnyVisitor.visit_u64(v); } // ferrobase: local change, see VENDORED.md
++                        return text.parse::<f64>().map_err(serde::de::Error::custom).and_then(|v| AnyVisitor.visit_f64(v)); // ferrobase: local change, see VENDORED.md
++                    } // ferrobase: local change, see VENDORED.md
++                    any_map.insert(key, map.next_value()?); // ferrobase: local change, see VENDORED.md
++                } // ferrobase: local change, see VENDORED.md
+                 while let Some((key, value)) = map.next_entry()? {
+                     any_map.insert(key, value);
+                 }

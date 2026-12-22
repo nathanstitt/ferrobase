@@ -66,6 +66,8 @@ serde-content = "=0.1.2"
 thiserror = "2"
 # The XML reader and writer of the DAV package (a vendored copy, no features: no `encoding`, no `serialize`).
 quick-xml = { path = "vendor/quick-xml", default-features = false }
+# The Yjs CRDT of the server (a vendored copy of the crates.io package 0.28.2, vendor/yrs/VENDORED.md).
+yrs = { path = "vendor/yrs" }
 # Versions and ranges of npm's syntax, for the packages (part 4a-1).
 nodejs-semver = "=8.0.1"
 serde = { version = "1", features = ["derive"] }
