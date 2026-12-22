@@ -1230,6 +1230,46 @@ fn a_removed_users_field_needs_allow_drop() {
     assert!(changed.stderr.contains("drop the field and add a new one"), "{}", changed.stderr);
 }
 
+/// The drop of an extra column that `ALTER TABLE ADD COLUMN` cannot add back (here a hand-written file gave it an
+/// `ON CONFLICT` clause): the generated file has no down section and says why, and `migrate down` of it is refused and
+/// changes nothing. Every column that `generate --package app` writes can be added back, so only a
+/// hand-written column comes here.
+#[test]
+fn the_drop_of_a_column_that_cannot_be_added_back_has_no_down() {
+    let app = app_with_nickname();
+    std::fs::write(
+        app.path().join("migrations/0002_badge.sql"),
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"users\" ADD COLUMN \"badge\" TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 'none';\n\
+         -- down\nALTER TABLE \"users\" DROP COLUMN \"badge\";\n",
+    )
+    .unwrap();
+    let written = migrate("generate", app.path(), &["--package", "app", "--name", "drop_badge", "--allow-drop", "users.badge", "--json"]);
+    written.assert_code(0);
+    let value = written.json();
+    assert_eq!((&value["path"], &value["down"]), (&json!("migrations/0003_drop_badge.sql"), &json!("omitted")), "{value}");
+    let reason = value["downOmittedReason"].as_str().unwrap_or_else(|| panic!("no reason: {value}"));
+    assert!(reason.contains("users.badge") && reason.contains("cannot be added back"), "{reason}");
+    assert_eq!(value["losesOnUp"], json!(["users.badge"]), "{value}");
+    let file = std::fs::read_to_string(app.path().join("migrations/0003_drop_badge.sql")).unwrap();
+    assert!(!file.lines().any(|line| line == "-- down"), "{file}");
+    assert!(file.contains("-- This migration has no down section: ") && file.contains("cannot be added back"), "{file}");
+    assert!(file.contains(r#"ALTER TABLE "users" DROP COLUMN "badge";"#), "{file}");
+    migrate("check", app.path(), &[]).assert_code(0);
+
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let columns = users_columns(data.path());
+    assert!(!columns.contains(&"badge".to_string()) && columns.contains(&"nickname".to_string()), "{columns:?}");
+    let ledger = ledger_rows(data.path());
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "app", "--to", "0002_badge"]);
+    down.assert_code(1);
+    let expected =
+        "package app: the migration 0003_drop_badge.sql has no \"-- down\" section, so it cannot be reversed; nothing was changed";
+    assert!(down.stderr.contains(expected), "{}", down.stderr);
+    assert_eq!(users_columns(data.path()), columns, "the refused down changed users");
+    assert_eq!(ledger_rows(data.path()), ledger, "the refused down changed the ledger");
+}
+
 /// `migrate down --package app` on a data directory that a server made drops the column and keeps the auth triggers on
 /// `users`; the next start applies the file again.
 #[test]

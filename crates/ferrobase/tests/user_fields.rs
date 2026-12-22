@@ -446,3 +446,267 @@ fn setup_invite_and_create_user_make_users_with_extra_fields() {
     assert_eq!(level_of(fresh.path(), "owner@example.test"), Some(1), "the first-owner setup");
     drop(server);
 }
+
+// ---- a file field on users ----
+
+/// `users.ts` of the file tests: `avatar` (PNG only, at most 64 KiB) that each user reads and the user of the row or a
+/// manager writes, and `private_avatar` (PNG, with one thumbnail size) that only the user of the row or a manager
+/// reads and only the user of the row writes.
+const FILE_FIELDS: &str = "import { and, eq, extendUsers, file, user, userOrManager } from '@ferrobase/client/schema'\n\
+export default extendUsers({\n\
+\x20   fields: {\n\
+\x20       avatar: file({ types: ['image/png'], maxBytes: 65536 }),\n\
+\x20       private_avatar: file({ types: ['image/png'], thumbs: ['64x64'] }),\n\
+\x20   },\n\
+\x20   fieldRules: {\n\
+\x20       avatar: { read: () => and(), write: userOrManager },\n\
+\x20       private_avatar: { read: userOrManager, write: (row) => eq(row.id, user.id) },\n\
+\x20   },\n\
+})\n";
+
+/// The settings of a start with the roles of the file tests: `admin` is the one manager role.
+const MANAGER_SETTINGS: [&str; 4] = ["--set", "auth.roles=admin,member,guest", "--set", "auth.managerRoles=admin"];
+
+/// Runs `ferrobase migrate <command> --app <app> <more>` to its end.
+fn migrate_app(command: &str, app: &Path, more: &[&str]) -> std::process::Output {
+    let mut args = vec!["migrate", command, "--app", app.to_str().expect("path")];
+    args.extend_from_slice(more);
+    crate::common::ferrobase(&args).output().expect("migrate")
+}
+
+/// Asserts that `output` ended with `code`, and gives its stdout and stderr.
+fn ended_with(output: &std::process::Output, code: i32) -> (String, String) {
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned());
+    assert_eq!(output.status.code(), Some(code), "stdout: {stdout}\nstderr: {stderr}");
+    (stdout, stderr)
+}
+
+/// An 8 × 8 PNG of one colour, whose red part is `shade`.
+fn png(shade: u8) -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(8, 8, image::Rgb([shade, 64, 128]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).expect("png");
+    out.into_inner()
+}
+
+/// `POST /api/files` of `bytes` as `content_type` with the bearer `token`: the id of the new file.
+fn upload(url: &str, token: &str, name: &str, content_type: &str, bytes: &[u8]) -> String {
+    let response = ureq::post(&format!("{url}/api/files"))
+        .set("authorization", &format!("Bearer {token}"))
+        .set("x-file-name", name)
+        .set("content-type", content_type)
+        .send_bytes(bytes)
+        .expect("upload");
+    let body: serde_json::Value = serde_json::from_str(&response.into_string().expect("body")).expect("json");
+    body["id"].as_str().unwrap_or_else(|| panic!("no id: {body}")).to_string()
+}
+
+/// `GET <path>` with the bearer `token` (none when `None`): the status and the bytes of the answer.
+fn get(url: &str, path: &str, token: Option<&str>) -> (u16, Vec<u8>) {
+    let mut request = ureq::get(&format!("{url}{path}"));
+    if let Some(token) = token {
+        request = request.set("authorization", &format!("Bearer {token}"));
+    }
+    let response = match request.call() {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{path}: {error}"),
+    };
+    let status = response.status();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut response.into_reader(), &mut bytes).expect("body");
+    (status, bytes)
+}
+
+/// A row of `_file_refs`: (file, collection, record, field).
+type FileRef = (String, String, String, String);
+
+/// The `_file_refs` rows of the database of `data`, and the ids of `_files`, read on a read-only connection.
+fn file_rows(data: &Path) -> (BTreeSet<FileRef>, BTreeSet<String>) {
+    let conn =
+        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open");
+    let refs = conn
+        .prepare("SELECT file, collection, record, field FROM _file_refs")
+        .expect("refs")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .expect("refs")
+        .map(Result::unwrap)
+        .collect();
+    let files =
+        conn.prepare("SELECT id FROM _files").expect("files").query_map([], |row| row.get(0)).expect("files").map(Result::unwrap).collect();
+    (refs, files)
+}
+
+/// The references of `data` of the field `field` of `users`, as (file, record).
+fn users_refs(data: &Path, field: &str) -> BTreeSet<(String, String)> {
+    file_rows(data)
+        .0
+        .into_iter()
+        .filter(|(_, collection, _, name)| collection == "users" && name == field)
+        .map(|(file, _, record, _)| (file, record))
+        .collect()
+}
+
+/// The update of the row of `user` in `users` that sets `field` to `value`.
+fn set_users_field(user: &str, field: &str, value: &str) -> serde_json::Value {
+    json!([{"op": "update", "collection": "users", "id": test_id(user), "set": {field: value}}])
+}
+
+/// The whole path of a file field on `users`: alice uploads a PNG and writes it to her `avatar`; bob reads her row and
+/// the file; a second file replaces the first, which is freed; a text file is refused by the type of the field; a file
+/// of `private_avatar` is hidden from bob and from a request with no bearer; and `migrate down` of the app frees the
+/// files of both fields.
+#[tokio::test]
+async fn an_avatar_file_on_users_is_uploaded_read_replaced_and_freed() {
+    let app = crate::common::example_copy();
+    std::fs::write(app.path().join("users.ts"), FILE_FIELDS).expect("users.ts");
+    let (stdout, _) = ended_with(&migrate_app("generate", app.path(), &["--package", "app", "--name", "avatars"]), 0);
+    assert_eq!(stdout, "migrations/0001_avatars.sql\n");
+    let file = std::fs::read_to_string(app.path().join("migrations/0001_avatars.sql")).expect("file");
+    let (_, down) = file.split_once("-- down").unwrap_or_else(|| panic!("no down section: {file}"));
+    assert!(down.contains("-- This step frees the files of: users.avatar\n"), "{file}");
+    assert!(down.contains("-- This step frees the files of: users.private_avatar\n"), "{file}");
+
+    let data = ferrobase_testlog::private_tempdir();
+    let server = crate::common::start_app_with(app.path(), data.path(), &MANAGER_SETTINGS);
+    let url = server.url.clone();
+    let (alice_token, bob_token) = (crate::common::token_for(data.path(), "alice"), crate::common::token_for(data.path(), "bob"));
+    let (mut alice, _) = crate::common::connect_as(server.port(), data.path(), "alice", None).await;
+
+    let first_bytes = png(1);
+    let first = upload(&url, &alice_token, "a.png", "image/png", &first_bytes);
+    let written = alice.write("w1", set_users_field("alice", "avatar", &first)).await;
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(users_refs(data.path(), "avatar"), BTreeSet::from([(first.clone(), test_id("alice"))]));
+
+    let (mut bob, _) = crate::common::connect_as(server.port(), data.path(), "bob", None).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    let rows = loop {
+        let message = bob.next().await;
+        if message["t"] == "snapshot" {
+            break message["rows"].as_array().expect("rows").clone();
+        }
+    };
+    let row = rows.iter().find(|row| row["id"] == test_id("alice")).unwrap_or_else(|| panic!("no alice: {rows:?}"));
+    assert_eq!(row["avatar"], first.as_str(), "{row}");
+    assert_eq!(get(&url, &format!("/api/files/{first}"), Some(&bob_token)), (200, first_bytes));
+
+    // A second file replaces the first: the first has no reference and no row any more.
+    let second = upload(&url, &alice_token, "b.png", "image/png", &png(2));
+    let written = alice.write("w2", set_users_field("alice", "avatar", &second)).await;
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(users_refs(data.path(), "avatar"), BTreeSet::from([(second.clone(), test_id("alice"))]));
+    let (refs, files) = file_rows(data.path());
+    assert!(refs.iter().all(|(file, ..)| *file != first) && !files.contains(&first), "the first file is not freed: {refs:?} {files:?}");
+
+    let text_file = upload(&url, &alice_token, "c.txt", "text/plain", b"not an image");
+    let refused = alice.write("w3", set_users_field("alice", "avatar", &text_file)).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid_row", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap_or_default().contains("type"), "{refused}");
+    assert_eq!(
+        users_refs(data.path(), "avatar"),
+        BTreeSet::from([(second.clone(), test_id("alice"))]),
+        "the refused write changed the field"
+    );
+
+    // `private_avatar` is read only by the user of the row or a manager: bob (a member) and a request with no bearer get
+    // 404 for the file and its thumbnail, as for a file that does not exist.
+    let private_bytes = png(3);
+    let private = upload(&url, &alice_token, "p.png", "image/png", &private_bytes);
+    let written = alice.write("w4", set_users_field("alice", "private_avatar", &private)).await;
+    assert_eq!(written["ok"], true, "{written}");
+    let (file_path, thumb_path) = (format!("/api/files/{private}"), format!("/api/files/{private}/thumb/64x64"));
+    assert_eq!(get(&url, &file_path, Some(&bob_token)).0, 404, "bob reads the private file");
+    assert_eq!(get(&url, &thumb_path, Some(&bob_token)).0, 404, "bob reads the thumbnail of the private file");
+    assert_eq!(get(&url, &file_path, None).0, 404, "no bearer reads the private file");
+    assert_eq!(get(&url, &thumb_path, None).0, 404, "no bearer reads the thumbnail of the private file");
+    assert_eq!(get(&url, &file_path, Some(&alice_token)), (200, private_bytes));
+    assert_eq!(get(&url, &thumb_path, Some(&alice_token)).0, 200, "alice reads the thumbnail of her private file");
+    drop((alice, bob, server));
+
+    let down = migrate_app("down", app.path(), &["--data", data.path().to_str().expect("path"), "--package", "app", "--to", "none"]);
+    let (stdout, _) = ended_with(&down, 0);
+    assert_eq!(stdout, "reversed app/0001_avatars.sql\n");
+    assert_eq!(users_refs(data.path(), "avatar"), BTreeSet::new(), "the down kept a reference of avatar");
+    assert_eq!(users_refs(data.path(), "private_avatar"), BTreeSet::new(), "the down kept a reference of private_avatar");
+    let (_, files) = file_rows(data.path());
+    assert!(!files.contains(&second) && !files.contains(&private), "the down did not free the files: {files:?}");
+}
+
+/// The names of the columns of `users` in the database of `data`, and the value of `avatar` in the row of `user`
+/// (`None` when the column does not exist).
+fn avatar_column(data: &Path, user: &str) -> (BTreeSet<String>, Option<Option<String>>) {
+    let conn =
+        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open");
+    let columns: BTreeSet<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('users')")
+        .expect("columns")
+        .query_map([], |row| row.get(0))
+        .expect("columns")
+        .map(Result::unwrap)
+        .collect();
+    let value = columns
+        .contains("avatar")
+        .then(|| conn.query_row("SELECT avatar FROM users WHERE id = ?1", [test_id(user)], |row| row.get(0)).expect("the row"));
+    (columns, value)
+}
+
+/// A file field removed from `users.ts`: `generate --package app --allow-drop users.avatar` writes an up part that frees
+/// the files of the field and drops its column, and a down part that adds the column back with no file step. The start
+/// runs the up part on a real data directory: the references of the field are gone and its files are freed (the sweep
+/// of a start keeps a reference of a field that the schema does not name, so only the free step of the file can free
+/// them). `migrate down` adds the column back, empty: the files stay freed, as the loss line of the up part says.
+#[tokio::test]
+async fn a_removed_avatar_file_field_frees_its_files() {
+    let app = crate::common::example_copy();
+    let header = "import { and, extendUsers, file, text, userOrManager } from '@ferrobase/client/schema'\n";
+    let both = format!(
+        "{header}export default extendUsers({{ fields: {{ nickname: text(), avatar: file({{ types: ['image/png'] }}) }}, \
+         fieldRules: {{ nickname: {{ read: () => and() }}, avatar: {{ read: () => and(), write: userOrManager }} }} }})\n"
+    );
+    std::fs::write(app.path().join("users.ts"), both).expect("users.ts");
+    ended_with(&migrate_app("generate", app.path(), &["--package", "app", "--name", "fields"]), 0);
+
+    let data = ferrobase_testlog::private_tempdir();
+    let server = crate::common::start_app_with(app.path(), data.path(), &MANAGER_SETTINGS);
+    let token = crate::common::token_for(data.path(), "alice");
+    let (mut alice, _) = crate::common::connect_as(server.port(), data.path(), "alice", None).await;
+    let avatar = upload(&server.url, &token, "a.png", "image/png", &png(4));
+    let written = alice.write("w1", set_users_field("alice", "avatar", &avatar)).await;
+    assert_eq!(written["ok"], true, "{written}");
+    drop((alice, server));
+    assert_eq!(users_refs(data.path(), "avatar"), BTreeSet::from([(avatar.clone(), test_id("alice"))]));
+
+    let only_nickname = format!(
+        "{header}export default extendUsers({{ fields: {{ nickname: text() }}, fieldRules: {{ nickname: {{ read: () => and() }} }} }})\n"
+    );
+    std::fs::write(app.path().join("users.ts"), only_nickname).expect("users.ts");
+    let (_, stderr) = ended_with(&migrate_app("generate", app.path(), &["--package", "app", "--name", "drop_avatar"]), 3);
+    assert!(stderr.contains("--allow-drop users.avatar"), "{stderr}");
+    let generated = migrate_app("generate", app.path(), &["--package", "app", "--name", "drop_avatar", "--allow-drop", "users.avatar"]);
+    let (stdout, _) = ended_with(&generated, 0);
+    assert_eq!(stdout, "migrations/0002_drop_avatar.sql\n");
+    let file = std::fs::read_to_string(app.path().join("migrations/0002_drop_avatar.sql")).expect("file");
+    let (up, down) = file.split_once("-- down").unwrap_or_else(|| panic!("no down section: {file}"));
+    assert!(up.contains("-- This step loses the data of: users.avatar\n"), "{file}");
+    assert!(up.contains("-- This step frees the files of: users.avatar\n"), "{file}");
+    assert!(up.contains(r#"ALTER TABLE "users" DROP COLUMN "avatar";"#), "{file}");
+    assert!(down.contains(r#"ALTER TABLE "users" ADD COLUMN "avatar" TEXT"#), "{file}");
+    assert!(!down.contains("-- This step"), "the down part adds an empty column and has no step: {file}");
+    ended_with(&migrate_app("check", app.path(), &[]), 0);
+
+    drop(crate::common::start_app_with(app.path(), data.path(), &MANAGER_SETTINGS));
+    let (columns, _) = avatar_column(data.path(), "alice");
+    assert!(!columns.contains("avatar") && columns.contains("nickname"), "{columns:?}");
+    assert_eq!(users_refs(data.path(), "avatar"), BTreeSet::new(), "the drop kept a reference of the field");
+    let (refs, files) = file_rows(data.path());
+    assert!(refs.iter().all(|(file, ..)| *file != avatar) && !files.contains(&avatar), "the file is not freed: {refs:?} {files:?}");
+
+    let down = migrate_app("down", app.path(), &["--data", data.path().to_str().expect("path"), "--package", "app", "--to", "0001_fields"]);
+    let (stdout, _) = ended_with(&down, 0);
+    assert_eq!(stdout, "reversed app/0002_drop_avatar.sql\n");
+    let (columns, value) = avatar_column(data.path(), "alice");
+    assert!(columns.contains("avatar"), "{columns:?}");
+    assert_eq!(value, Some(None), "the column comes back with no file");
+    assert!(!file_rows(data.path()).1.contains(&avatar), "the down brought the freed file back");
+}
