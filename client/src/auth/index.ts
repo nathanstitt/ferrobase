@@ -219,7 +219,9 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     accessToken(): Promise<string | null>
     /**
      * `fetch` with the bearer of the session. A path that starts with `/` is on the server's URL. After `token_expired` it
-     * gets a new token and tries one time more. With no user signed in it rejects with `signed_out`.
+     * gets a new token and tries one time more. With no user signed in it rejects with `signed_out`. When a refresh while
+     * it waits gives the session of another user (another tab signed in: the tabs share the refresh cookie), it rejects
+     * with `other_user` and does not send the request with that user's token. The bearer routes of this object do the same.
      */
     fetch(input: string, init?: RequestInit): Promise<Response>
     /** Lets `accessToken()` use the `token` frame of `connection`. `connect({ auth })` calls it. */
@@ -332,6 +334,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // Raised by each sign-in and sign-out: a refresh or a `token` frame answer that began before is dropped, so that it
     // never signs a user in again after a sign-out, or mixes two users (review of Task 16).
     let generation = 0
+    // The generation that the last change of the user made (G45): a refresh can give the session of another user, as a
+    // browser's tabs share the refresh cookie. A call that began before it ends with `other_user`, so that it never sends
+    // its request with the token of the other user.
+    let userChangedAt = 0
     const signedOutKey = signedOutKeyOf(base)
     const baseUrl = new URL(base)
 
@@ -385,6 +391,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return began === generation
         })
         if (!kept || began !== generation) return false
+        // At an offline cold start `lastUserId` is the user of the session.
+        const before = store.fields.user?.id ?? store.fields.lastUserId
+        if (before !== null && before !== answer.user.id) {
+            generation += 1
+            userChangedAt = generation
+        }
         access = { token: answer.accessToken, expiresAt: answer.expiresAt }
         store.update({ state: 'signedIn', user: answer.user, session: answer.session, pending: null, lastUserId: answer.user.id })
         return true
@@ -462,6 +474,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return began === generation ? token : null
     }
 
+    // The error of a call that began at the generation `began` and got no token: `other_user` after a change of the
+    // user, else `signed_out`.
+    function noToken(began: number): FerrobaseError {
+        return userChangedAt > began
+            ? new FerrobaseError('other_user', 'Another user signed in while the call waited: it was not sent with the token of that user')
+            : new FerrobaseError('signed_out', 'No user is signed in')
+    }
+
     // No token is given while no user is signed in, also from the first step of a sign-out (review of Task 17).
     const givesNoToken = (state: AuthState) => state === 'signedOut' || state === 'pending' || state === 'signingOut'
 
@@ -487,16 +507,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     // A call of a bearer route; after `token_expired`, one more with a new token.
     async function authed(request: RouteRequest): Promise<unknown> {
+        const began = generation
         const token = await accessToken()
         if (token === null) {
-            throw new FerrobaseError('signed_out', 'No user is signed in')
+            throw noToken(began)
         }
         try {
             return await route({ ...request, bearer: token })
         } catch (error) {
             if (!(error instanceof FerrobaseError) || error.code !== 'token_expired') throw error
             const next = await renew()
-            if (next === null) throw error
+            if (next === null) throw userChangedAt > began ? noToken(began) : error
             return route({ ...request, bearer: next })
         }
     }
@@ -702,16 +723,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 headers.set('authorization', `Bearer ${token}`)
                 return fetcher(url, { ...init, headers })
             }
+            const began = generation
             const token = await accessToken()
             if (token === null) {
-                throw new FerrobaseError('signed_out', 'No user is signed in')
+                throw noToken(began)
             }
             const response = await send(token)
             if (response.status !== 401 || (await errorCodeOf(response)) !== 'token_expired') {
                 return response
             }
             const next = await renew()
-            return next === null ? response : send(next)
+            if (next !== null) return send(next)
+            if (userChangedAt > began) throw noToken(began)
+            return response
         },
         attach(connection) {
             attached = connection
