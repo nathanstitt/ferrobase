@@ -547,6 +547,12 @@ impl DevWeb {
         lock(&self.core.state.missing).set()
     }
 
+    /// Says that the session dropped a change that it did not give the engine: a `Create`, a `Delete`, or a change of a
+    /// file named `package.json` (plan nb-g40, R10). The next `change` or `full_build` clears the resolver cache first.
+    pub fn note_dropped(&self) {
+        self.core.base.note_dropped();
+    }
+
     /// Whether the build prepares React Fast Refresh (the option of the start).
     #[must_use]
     pub fn fast_refresh(&self) -> bool {
@@ -777,6 +783,7 @@ impl Core {
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
+        self.clear_resolver_cache_if_dropped().await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
         if !deletes_a_module {
@@ -902,6 +909,7 @@ impl Core {
         // The full build resolves each import again: a failed one records itself again.
         lock(&self.state.missing).clear();
         *lock(&self.state.routes) = state;
+        self.clear_resolver_cache_if_dropped().await;
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;

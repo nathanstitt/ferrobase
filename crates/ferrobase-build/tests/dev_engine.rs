@@ -1241,3 +1241,27 @@ async fn a_failed_lazy_compile_keeps_its_record_after_another_good_task() {
     assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "{:#?}", dev.missing());
     dev.close().await.unwrap();
 }
+
+/// Plan nb-g40, Task 4 (R10): the session drops a `Create` of `lib/widget.ts` (no module uses it, no failed import asks
+/// for it) and calls `note_dropped`. The next task of an importer edit resolves `../../lib/widget` again, as production
+/// does: the file wins over the directory `lib/widget/`. A cached hit of the directory would keep `MARKER_DIR`.
+#[tokio::test]
+async fn a_dropped_create_of_a_shadowing_file_clears_the_resolver_cache() {
+    let app = App::new();
+    app.write("lib/widget/index.ts", "export const w = 'MARKER_DIR'\n");
+    let notes = notes_importing(&app, "w", "../../lib/widget");
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    let route = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    assert!(route.code.contains("MARKER_DIR"), "{}", route.code);
+
+    app.write("lib/widget.ts", "export const w = 'MARKER_FILE'\n");
+    dev.note_dropped();
+    let edited = app.read("app/notes/index.tsx");
+    app.write("app/notes/index.tsx", format!("{edited}export const edited = 'MARKER_EDITED'\n"));
+    let task = dev.change(&[update(notes)]).await;
+    let code = &patch_for(&task, "c1").code;
+    let built = output(&task).files.values().any(|f| f.windows(11).any(|w| w == b"MARKER_FILE"));
+    assert!(code.contains("MARKER_FILE") || built, "the importer edit kept the cached directory: {code}");
+    dev.close().await.unwrap();
+}

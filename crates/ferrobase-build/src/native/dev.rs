@@ -390,6 +390,11 @@ impl DevNative {
         lock(&self.core.findings.missing).set()
     }
 
+    /// Says that the session dropped a change that it did not give the engine, as `DevWeb::note_dropped`.
+    pub fn note_dropped(&self) {
+        self.core.note_dropped();
+    }
+
     /// How many times the lowering step ran for a whole chunk (for a test).
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -599,6 +604,7 @@ impl Core {
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some())
             || self.deletes_a_watched_file(changes).await;
+        self.clear_resolver_cache_if_dropped().await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle().await;
         if !deletes_a_module {
@@ -726,6 +732,7 @@ impl Core {
         if let Some(entry) = entry {
             *lock(&self.entry) = entry;
         }
+        self.clear_resolver_cache_if_dropped().await;
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle().await;
