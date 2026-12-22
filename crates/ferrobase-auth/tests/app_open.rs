@@ -63,6 +63,15 @@ async fn setup_line_with_the_app() {
     let shown = line.strip_prefix(ferrobase_auth::setup::SETUP_LINE_PREFIX).expect("the prefix");
     let token = shown.strip_prefix("https://app.example.test/api/auth/open/setup#token=").unwrap_or_else(|| panic!("the line: {shown}"));
     assert!(token.starts_with("fb_setup_") && token.len() > 20, "{token}");
+    let body = serde_json::json!({
+        "token": token,
+        "id": ferrobase_data::test_id("owner"),
+        "email": "owner@example.test",
+        "name": "owner",
+        "password": "a long password of the first owner",
+    });
+    let reply = auth.http().post("/api/auth/setup", &body).await;
+    assert_eq!(reply.status, 200, "R21 takes the token of the line: {reply:?}");
 }
 
 fn code(reply: &Reply) -> String {
