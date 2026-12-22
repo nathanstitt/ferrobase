@@ -672,6 +672,7 @@ async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
                 return;
             }
             puts += 1;
+            #[cfg(feature = "test-support")]
             if puts == 1 {
                 cx.at_limit_for_tests();
             }

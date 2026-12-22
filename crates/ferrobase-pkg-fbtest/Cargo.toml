@@ -8,8 +8,7 @@ autotests = false
 publish = false
 
 [dependencies]
-# `SeedContext::at_limit_for_tests`, which the seed of `fbstopprobe` calls. This crate is only in a test build.
-ferrobase-packages = { path = "../ferrobase-packages", features = ["test-support"] }
+ferrobase-packages = { path = "../ferrobase-packages" }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-data = { path = "../ferrobase-data" }
 # The route `/api/fbtest/basic` gives the Basic header to `PackageAuth::verify_basic` (`basic.rs`).
@@ -26,6 +25,11 @@ tracing.workspace = true
 rusqlite.workspace = true
 # The password of the users that the seed of `fbserialprobe` makes.
 zeroize.workspace = true
+
+[features]
+# `SeedContext::at_limit_for_tests`, which the seed of `fbstopprobe` calls. The `test-support` of `ferrobase` turns it on;
+# a workspace build of the shipped feature set (`--workspace --lib --bins`) leaves it off.
+test-support = ["ferrobase-packages/test-support"]
 
 [dev-dependencies]
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }

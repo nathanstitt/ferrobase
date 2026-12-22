@@ -28,6 +28,7 @@ test-support = [
     "ferrobase-config/test-support",
     "ferrobase-packages/test-support",
     "ferrobase-pkg-dav?/test-support",
+    "ferrobase-pkg-fbtest?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
     "pkg-fbtest",
