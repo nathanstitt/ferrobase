@@ -470,14 +470,28 @@ fn log_rust_peers(app: &App, package: &PackageName) {
     }
 }
 
-/// Writes each generated file whose content differs, in the `server` directory of each package that has one, with the
-/// text of that package. A package with no `server` directory gets no file. Returns the paths that it wrote: for each
-/// package in the order of the base set, the declaration file, the field module and the `tsconfig.json`.
+/// Writes each generated file whose content differs: the files of the server code (see [`write_server_types`]), the rpc
+/// stubs and the slot files. The slot files are made before any write, so a missing slot type writes nothing.
+///
+/// # Errors
+///
+/// `slot_type_missing`, a `server` that links outside its package, or a file that cannot be read or written.
+pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
+    let slots = slot_files(app)?;
+    let mut written = write_server_types(app)?;
+    written.extend(write_slot_files(slots)?);
+    Ok(written)
+}
+
+/// Writes each generated file of the server code whose content differs, in the `server` directory of each package that
+/// has one, with the text of that package, then the rpc stubs. A package with no `server` directory gets no file. Returns
+/// the paths that it wrote: for each package in the order of the base set, the declaration file, the field module and the
+/// `tsconfig.json`; then the stubs.
 ///
 /// # Errors
 ///
 /// A `server` that links outside its package, or a file that cannot be read or written.
-pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
+fn write_server_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
     for (package, dir) in server_dirs(app) {
         let generated = generated_types(app, package)?;
@@ -491,7 +505,6 @@ pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
         }
     }
     written.extend(write_rpc_stubs(app)?);
-    written.extend(write_slot_files(app)?);
     Ok(written)
 }
 
@@ -616,14 +629,6 @@ fn js_package<'a>(app: &'a App, name: &str) -> Option<(&'a Package, &'a Path)> {
     Some((package, package.local_dir()?))
 }
 
-/// True when `text` is a TypeScript identifier that a manifest accepts as a type name.
-fn is_type_name(text: &str) -> bool {
-    let mut bytes = text.bytes();
-    text.len() <= 128
-        && matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$'))
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
-}
-
 /// One slot that a generated file augments: its key, the package that declares it, the file of the type (relative to
 /// that package) and the type name.
 struct SlotType<'a> {
@@ -645,7 +650,7 @@ fn slot_types<'a>(app: &'a App, definers: &BTreeSet<&str>) -> anyhow::Result<Vec
         for (slot, target) in &definer.manifest.client.slot_types {
             let key = format!("{name}.{slot}");
             let Some((path, type_name)) = target.split_once('#') else { bail!("the slot type of {key} is not <path>#<Type>") };
-            if !is_type_name(type_name) {
+            if !ferrobase_packages::manifest::is_type_name(type_name) {
                 bail!("the slot type of {key} is not the name of a type");
             }
             let Some(file) = script_file(dir, path, &TYPE_FILES) else {
@@ -776,22 +781,43 @@ fn write_or_remove(path: &Path, text: Option<String>) -> anyhow::Result<bool> {
     }
 }
 
-/// Writes `ferrobase-slots.ts` of each package that is due one and of the app, and removes the ones that are no longer
-/// due (see [`slots_text`]). An npm package is not written (see [`server_dirs`]). Returns the paths that it wrote.
-fn write_slot_files(app: &App) -> anyhow::Result<Vec<PathBuf>> {
-    let mut written = Vec::new();
+/// The path of `ferrobase-slots.ts` of each package and of the app, with its text, or `None` for a file that is not due
+/// (see [`slots_text`]). An npm package has no path (see [`server_dirs`]).
+///
+/// # Errors
+///
+/// See [`slots_text`].
+fn slot_files(app: &App) -> anyhow::Result<Vec<(PathBuf, Option<String>)>> {
+    let mut files = Vec::new();
     for package in app.packages.iter().filter(|package| package.npm().is_none()) {
         let Some(dir) = package.local_dir() else { continue };
-        let path = dir.join(SLOTS_FILE);
-        if write_or_remove(&path, slots_text(app, Some(&package.name))?)? {
+        files.push((dir.join(SLOTS_FILE), slots_text(app, Some(&package.name))?));
+    }
+    files.push((app.dir.join(SLOTS_FILE), slots_text(app, None)?));
+    Ok(files)
+}
+
+/// Writes each slot file of [`slot_files`] that is due, and removes each that is not. Returns the paths that it wrote.
+fn write_slot_files(files: Vec<(PathBuf, Option<String>)>) -> anyhow::Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for (path, text) in files {
+        if write_or_remove(&path, text)? {
             written.push(path);
         }
     }
-    let path = app.dir.join(SLOTS_FILE);
-    if write_or_remove(&path, slots_text(app, None)?)? {
-        written.push(path);
-    }
     Ok(written)
+}
+
+/// `serve`: writes the slot files, or logs why it could not. No build reads them, so a failure does not stop the start.
+fn write_slots_for_serve(app: &App) {
+    match slot_files(app).and_then(write_slot_files) {
+        Ok(written) => {
+            for path in written {
+                tracing::info!(path = %path.display(), "generated types written");
+            }
+        }
+        Err(error) => tracing::warn!("the slot types (ferrobase-slots.ts) could not be written ({error:#}); run `ferrobase types`"),
+    }
 }
 
 /// The command that writes the files again, with the `--app` text as the user gave it, quoted for the shell.
@@ -841,21 +867,14 @@ pub(crate) enum ServeTypes {
 }
 
 /// `serve` (without `--prebuilt`) at start: writes the files that are not current, only for a package that has a `server`
-/// directory. An app with none has no server code, and `build` treats it so: only the slot files are written (no build
-/// reads them, so a failed write is a warning).
+/// directory. An app with none has no server code, and `build` treats it so. The slot files are written apart: a failure
+/// there is a warning of its own, and never the state `NotWritten` of the server files.
 pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
+    write_slots_for_serve(app);
     if server_dirs(app).is_empty() {
-        match write_slot_files(app) {
-            Ok(written) => {
-                for path in written {
-                    tracing::info!(path = %path.display(), "generated types written");
-                }
-            }
-            Err(error) => tracing::warn!("the slot types could not be written ({error:#}); run `ferrobase types`"),
-        }
         return ServeTypes::NoServerCode;
     }
-    match write_types(app) {
+    match write_server_types(app) {
         Ok(written) => {
             for path in written {
                 tracing::info!(path = %path.display(), "generated types written");

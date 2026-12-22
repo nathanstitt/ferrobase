@@ -724,8 +724,10 @@ fn is_slot_name(text: &str) -> bool {
     text.len() <= 64 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
 }
 
-/// `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`: the name of an exported type.
-fn is_type_name(text: &str) -> bool {
+/// `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`: the name of an exported type. `ferrobase types` checks it again before the name
+/// enters TypeScript.
+#[must_use]
+pub fn is_type_name(text: &str) -> bool {
     let mut bytes = text.bytes();
     text.len() <= 128
         && matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$'))
