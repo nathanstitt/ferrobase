@@ -120,7 +120,8 @@ impl MailInstance {
     /// between two batches. It gives `false` when the stop ended the pass.
     ///
     /// # Errors
-    /// None today: a failure of one mailbox or one user is logged and the pass goes on.
+    /// The read errors of the mailbox and user lists and of the system handle. A failure of one mailbox or one user is
+    /// logged and the pass goes on.
     #[cfg(feature = "test-support")]
     pub fn pass_with_hook(&self, hook: &mut dyn FnMut(usize)) -> Result<bool, DataError> {
         let stop = self.stop.subscribe();
