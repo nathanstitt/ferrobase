@@ -66,6 +66,14 @@ fn l2_a_deployment_key_never_reads_package_json() {
     let twin = Layers { flags: vec![("probe.host".into(), "a".into())], ..Layers::default() };
     twin.check(&registry).unwrap();
     assert_eq!(text(twin.raw(&registry, "probe.host")).0, "a", "the twin: a flag gives a deployment key");
+    // The same below a section that the layers read (`seed` is in `AppKey`): the refusal and no read.
+    let mut keys = test_keys();
+    keys.push(KeySpec { key: "seed.host", place: Place::Deployment, repeat: false, level: Level::Org });
+    let listed = Registry::new(keys).unwrap();
+    let layers = Layers { package_json: json!({"ferrobase": {"seed": {"host": "a"}}}), ..Layers::default() };
+    let error = layers.check(&listed).err().unwrap();
+    assert!(error.message.contains("seed.host"), "{}", error.message);
+    assert!(layers.raw(&listed, "seed.host").is_none());
 }
 
 #[test]
@@ -261,10 +269,27 @@ fn l11_the_source_of_a_secret() {
 
 #[test]
 fn l12_a_key_of_another_section_in_package_json_is_not_checked_here() {
-    let registry = Registry::new(test_keys()).unwrap();
-    let layers = Layers { package_json: json!({"ferrobase": {"other": {"x": 1}}, "name": "app"}), ..Layers::default() };
+    let mut keys = test_keys();
+    keys.push(KeySpec { key: "seed.number", place: Place::Start, repeat: false, level: Level::Org });
+    let registry = Registry::new(keys).unwrap();
+    let layers =
+        Layers { package_json: json!({"ferrobase": {"other": {"x": 1}, "seed": {"number": 2}}, "name": "app"}), ..Layers::default() };
     layers.check(&registry).unwrap();
     assert!(layers.raw(&registry, "probe.number").is_none());
+    assert_eq!(text(layers.raw(&registry, "seed.number")), ("2".to_string(), Source::Package), "the twin: a key of the registry is read");
+}
+
+/// Fix G: the check of the section `pkg` refuses a `ferrobase` that is not an object; the start never reads it.
+#[test]
+fn check_packages_refuses_a_ferrobase_that_is_not_an_object() {
+    let registry = Registry::new(test_keys()).unwrap();
+    for wrong in [json!({"ferrobase": []}), json!({"ferrobase": "x"}), json!({"ferrobase": 1})] {
+        let layers = Layers { package_json: wrong, ..Layers::default() };
+        let message = layers.check_packages(&registry).err().unwrap().message;
+        assert!(message.contains("package.json ferrobase must be an object"), "{message}");
+    }
+    let twin = Layers { package_json: json!({"ferrobase": {"pkg": {}}}), ..Layers::default() };
+    twin.check_packages(&registry).unwrap();
 }
 
 #[test]

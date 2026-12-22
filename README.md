@@ -782,7 +782,7 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 { "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false, "iosBundleId": "org.example.fixture", "seed": { "clock": "today" } } }
 ```
 
-The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key, or a `"ferrobase"` that is not an object, stops the start with a message that names the key.
+The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
 
 `reactCompiler` turns React Compiler on (`true`, the default) or off (`false`) for `build`, `build-native` and `serve`. Another value is the error `react_compiler_config`. See "React Compiler".
 
