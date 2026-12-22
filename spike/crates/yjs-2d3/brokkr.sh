@@ -5,6 +5,11 @@
 #   spike/crates/yjs-2d3/brokkr.sh <worktree> s3 <yrs|octo> --round <1|2|3>
 #   spike/crates/yjs-2d3/brokkr.sh <worktree> s4 <yrs|octo> --run <1|2|3>
 #   spike/crates/yjs-2d3/brokkr.sh <worktree> s6 <yrs|octo>
+#   spike/crates/yjs-2d3/brokkr.sh <worktree> s3-slices octo-prod [--round <1|2|3>]
+#
+# - s3-slices (Task 4g): with no --round, rounds 1, 2 and 3 in one call, each in a new process (its own baseline);
+#   one round is a baseline run and three import runs (control, 1 MiB, 256 KiB), about 5 min. A round starts only
+#   with no other build and a load average of at most 12.0 (`busy` otherwise; the rounds after it do not run).
 #
 # - One command is one round of S3 (a baseline run and an import run, about 3 min) or one run of S4 (about 3 min), so
 #   the engines run in turn: yrs 1, octo 1, yrs 2, octo 2, yrs 3, octo 3. `yjs-2d3 report s3` (or s4) on the Mac
@@ -26,24 +31,34 @@
 #   spike/crates/yjs-2d3/results/parts/<spike>-linux-<part>.md, then run `yjs-2d3 report <spike>` on the Mac.
 set -euo pipefail
 if [ $# -lt 3 ]; then
-    echo "usage: brokkr.sh <worktree> <s3|s4|s6> <yrs|octo> [--round <n> | --run <n>]" >&2
+    echo "usage: brokkr.sh <worktree> <s3|s4|s6> <yrs|octo> [--round <n> | --run <n>] | <worktree> s3-slices octo-prod [--round <n>]" >&2
     exit 2
 fi
 wt="${1%/}"
 shift
 case "$1" in
-    s3 | s4 | s6) ;;
+    s3 | s4 | s6 | s3-slices) ;;
     *)
-        echo "brokkr.sh: only s3, s4 and s6 are timed parts" >&2
+        echo "brokkr.sh: only s3, s3-slices, s4 and s6 are timed parts" >&2
         exit 2
         ;;
 esac
+# The rounds that run one after the other, each in a new process (s3-slices with no --round); empty: one command.
+rounds=""
+if [ "$1" = s3-slices ] && [ $# -eq 2 ]; then
+    rounds="1 2 3"
+fi
 if [ -n "$(git -C "$wt" status --porcelain)" ]; then
     echo "brokkr.sh: refused: $wt has uncommitted or untracked files (buri-run copies the working tree; commit first)" >&2
     exit 2
 fi
 head="$(git -C "$wt" rev-parse HEAD)"
 exec /Users/nas/code/vendor/bin/buri-run "$wt" -- env YJS_2D3_COMMIT="$head" YJS_2D3_REQUIRE_IDLE=1 \
-    YJS_2D3_SCRATCH=/srv/ferrobase/scratch sh -c 'mkdir -p "$YJS_2D3_SCRATCH" &&
-        cargo build -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 &&
-        cargo run -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 -- "$@"' sh "$@"
+    YJS_2D3_SCRATCH=/srv/ferrobase/scratch YJS_2D3_ROUNDS="$rounds" sh -c 'mkdir -p "$YJS_2D3_SCRATCH" &&
+        cargo build -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 || exit $?
+        if [ -z "$YJS_2D3_ROUNDS" ]; then
+            exec cargo run -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 -- "$@"
+        fi
+        for round in $YJS_2D3_ROUNDS; do
+            cargo run -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 -- "$@" --round "$round" || exit $?
+        done' sh "$@"

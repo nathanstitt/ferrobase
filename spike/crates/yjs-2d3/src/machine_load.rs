@@ -134,6 +134,21 @@ pub fn require_idle(part: &str) -> Result<(), String> {
     Err("busy".into())
 }
 
+/// [`require_idle`], and also a 1-minute load average of at most `max_load` at the start (a plan rule of a part, for
+/// example Task 4g: at most 12.0). An unknown load average does not start the part.
+pub fn require_idle_below(part: &str, max_load: f64) -> Result<(), String> {
+    if std::env::var("YJS_2D3_REQUIRE_IDLE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    require_idle(part)?;
+    let load = load1();
+    if load.is_some_and(|l| l <= max_load) {
+        return Ok(());
+    }
+    println!("busy: {part} did not start: load average {load:?} is over {max_load:.1} (or unknown)");
+    Err("busy".into())
+}
+
 /// The record of one timed run.
 #[derive(Clone, Debug, Default)]
 pub struct Record {

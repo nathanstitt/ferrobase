@@ -49,15 +49,15 @@ use crate::store::{self, Appended, Batch};
 /// The cells of the 17 MB state.
 pub const WORKBOOK_CELLS: usize = 50_000;
 /// The length of the text of a cell (a state of about 17 MB with 50,000 cells).
-const CELL_TEXT: usize = 320;
-const BATCH_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const CELL_TEXT: usize = 320;
+pub(crate) const BATCH_INTERVAL: Duration = Duration::from_millis(20);
 /// The text of a typing batch, so that its update is about 200 bytes (the update adds 21 bytes to the text).
 const TYPED_TEXT: usize = 179;
 /// The largest latencies that each typing task keeps for the stall analysis.
 const TOP_PER_TASK: usize = 10;
 
 /// The fixed text of cell `index` of a client.
-fn cell_text(index: usize, salt: &str) -> String {
+pub(crate) fn cell_text(index: usize, salt: &str) -> String {
     let mut text = format!("{salt} cell {index}: ");
     while text.len() < CELL_TEXT {
         text.push_str("lorem ipsum dolor sit amet ");
@@ -66,7 +66,7 @@ fn cell_text(index: usize, salt: &str) -> String {
     text
 }
 
-fn cell_key(index: usize) -> String {
+pub(crate) fn cell_key(index: usize) -> String {
     format!("r{}c{}", index / 26, index % 26)
 }
 
@@ -78,7 +78,7 @@ pub fn workbook_state(cells: usize) -> Vec<u8> {
 }
 
 /// An import update: client `client` (which has the base state) replaces `count` cells from `first`.
-fn import_update(base: &[u8], client: u64, first: usize, count: usize, salt: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn import_update(base: &[u8], client: u64, first: usize, count: usize, salt: &str) -> Result<Vec<u8>, String> {
     let doc = MapClient::new(client);
     doc.apply(base)?;
     Ok(doc.set_many("cells", (first..first + count).map(|i| (cell_key(i), cell_text(i, salt)))))
@@ -94,14 +94,14 @@ fn typed_text(n: u64) -> String {
 
 /// What a typing task gives back.
 #[derive(Default)]
-struct Typed {
+pub(crate) struct Typed {
     /// From the arrival at the queue (the call of `Room::send`) to the commit return.
-    latencies: Vec<u64>,
+    pub(crate) latencies: Vec<u64>,
     /// From the scheduled tick to the commit return (also holds the late wake-up of the thread).
-    tick_latencies: Vec<u64>,
-    update_bytes: u64,
-    sent: u64,
-    errors: Vec<String>,
+    pub(crate) tick_latencies: Vec<u64>,
+    pub(crate) update_bytes: u64,
+    pub(crate) sent: u64,
+    pub(crate) errors: Vec<String>,
     /// The wait for the room lock of each measured batch.
     lock_waits: Vec<u64>,
     /// The largest measured latencies of this task, with their times (S4 stall analysis).
@@ -112,7 +112,7 @@ struct Typed {
 /// or after `measure_from`. Two latencies: from the arrival (the call of `Room::send`) and from the tick (a task that
 /// is late, because its last batch took longer than 20 ms or its thread woke up late, sends at once, and that wait is
 /// only in the second).
-fn typing<E: Engine>(
+pub(crate) fn typing<E: Engine>(
     room: &Room<E>,
     writer: &mpsc::Sender<Job>,
     client: u64,
@@ -166,7 +166,7 @@ fn parse_engine(engine: &str) -> Option<&'static str> {
     }
 }
 
-fn finish(spike: &str, result: Result<(), String>) -> ExitCode {
+pub(crate) fn finish(spike: &str, result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -176,28 +176,28 @@ fn finish(spike: &str, result: Result<(), String>) -> ExitCode {
     }
 }
 
-fn open_spike_db(dir: &Path, schema: Schema) -> Result<Arc<Database>, String> {
+pub(crate) fn open_spike_db(dir: &Path, schema: Schema) -> Result<Arc<Database>, String> {
     Database::open(dir, schema, Options::default()).map(Arc::new).map_err(|e| format!("open: {e}"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // S3
 
-const S3_TYPISTS: u64 = 10;
-fn s3_warm() -> Duration {
+pub(crate) const S3_TYPISTS: u64 = 10;
+pub(crate) fn s3_warm() -> Duration {
     report::window(Duration::from_secs(5), Duration::from_secs(1))
 }
-fn s3_window() -> Duration {
+pub(crate) fn s3_window() -> Duration {
     report::window(Duration::from_secs(60), Duration::from_secs(4))
 }
-fn s3_import_at() -> Duration {
+pub(crate) fn s3_import_at() -> Duration {
     report::window(Duration::from_secs(20), Duration::from_secs(2))
 }
 fn rounds(normal: u32) -> u32 {
     if report::smoke() { 1 } else { normal }
 }
-const IMPORT_CELLS: usize = 15_000;
-const S3_DOC: &str = "01JZSPIKES3DOC000000000001";
+pub(crate) const IMPORT_CELLS: usize = 15_000;
+pub(crate) const S3_DOC: &str = "01JZSPIKES3DOC000000000001";
 
 struct ImportResult {
     lock_wait: Duration,
@@ -368,7 +368,7 @@ fn s3_run<E: RoomEngine>(scratch: &Scratch, base: &[u8], updates: Option<(&[u8],
 }
 
 /// The name of a part of `runs` (a round of S3, a run of S4): `<engine>-<word>-<numbers>`.
-fn part_name(engine: &str, word: &str, runs: &[u32]) -> String {
+pub(crate) fn part_name(engine: &str, word: &str, runs: &[u32]) -> String {
     format!("{engine}-{word}-{}", runs.iter().map(u32::to_string).collect::<Vec<_>>().join(""))
 }
 
@@ -630,7 +630,7 @@ fn s4_schema() -> Result<Schema, String> {
         r#""fields": { "title": { "type": "text", "required": true }, "body": { "type": "text", "required": false } }, "indexes": []"#;
     let app =
         format!(r#"{{"formatVersion": 6, "collections": {{ "items": {{ {fields}, {ALLOW} }}, "notes": {{ {fields}, {ALLOW} }} }} }}"#);
-    let mut schema = Schema::from_compiled(&PackageName::core(), &core).map_err(|e| format!("core schema: {e}"))?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).map_err(|e| format!("core schema: {e}"))?;
     let package = PackageName::parse("spike").map_err(|e| format!("package: {e}"))?;
     let mut own = Schema::from_compiled(&package, &app).map_err(|e| format!("schema: {e}"))?;
     let notes = own.collections.iter_mut().find(|(name, _)| name.table() == "spike_notes").ok_or("no notes")?.1;
@@ -1213,6 +1213,7 @@ pub fn report(spike: &str) -> ExitCode {
         "s4" => {
             "# S4: writer latency under mixed load (spec section 20, row S4)\n\nPass when: p99 append latency <= 100 ms; the WAL size stays under the ceiling of `database.rs` (256 MiB).\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its rows give no pass or fail. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also measured the latency from the scheduled tick, not from the arrival. Their numbers are information only. The valid numbers come from the Linux machine.\n\nNotes:\n- The WAL samples are the file size. With `journal_size_limit` = 256 MiB the file does not get smaller, so the samples are a high-water mark: they show the ceiling, not whether the checkpoints keep up.\n- The WAL never comes near the ceiling here, so S4 does not test that a Yjs-only commit does not start the stop round (checklist row 20): not tested.\n- The resident memory: the 100 rooms hold empty documents, so \"100 rooms\" does not measure risk 7 for large documents; only the one 17 MB room shows the size of a large room. \"database open, 0 rooms\" is a clean value in each Linux run (each run is its own process, `--run n`), but only in run 1 of a Mac `runs-123` part (runs 2 and 3 are in the same process).\n- The typing batch is about 200 bytes from the commit after 4d390595 (189 bytes before).\n- From Task 4c each Linux part is one run of one engine (`--run n`), run in turn; the row \"S4 worst p99 ... (linux, all parts)\" is made by `yjs-2d3 report s4` from the `S4RUN` lines. Each run has a stall analysis: the phases of each writer transaction, the WAL checkpoints (timed by a WAL hook that does SQLite's own auto-checkpoint), the compaction, the largest stalls with what ran then, and /proc/pressure each second.\n- The Linux parts of 2026-12-22 ran at commit 113375df with the patched engines (yrs with local changes 1-4, y-octo with spike patches (a) and (b)). The unpatched Linux parts of 2026-12-21 (commit 11de8418, the engines in blocks, no stall analysis) stay in `parts/` as `unpatched-*.md`; `report` does not read them."
         }
+        "s3-slices" => crate::slices::INTRO,
         "s6" => {
             "# S6: the cost of synchronous=FULL on the append path (spec section 20, row S6)\n\nPass when: a number for the owner; no change unless the owner decides. On macOS SQLite `FULL` uses `fsync`, which does not flush the disk cache: the Mac number is not the cost of power-loss safety. The ratio is computed from the time of each writer transaction (the commit), and also from the append latency from the arrival.\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its row gives no ratio. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also had only the latency from the scheduled tick, which hides the commit time under the late wake-up of the threads. They give no usable ratio. The valid numbers come from the Linux machine."
         }
@@ -1221,7 +1222,11 @@ pub fn report(spike: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let summarize = |texts: &[String]| if matches!(spike, "s3" | "s4") { overall(spike, texts) } else { Vec::new() };
+    let summarize = |texts: &[String]| match spike {
+        "s3" | "s4" => overall(spike, texts),
+        "s3-slices" => crate::slices::overall(texts),
+        _ => Vec::new(),
+    };
     match report::assemble(spike, intro, summarize) {
         Ok(path) => {
             println!("{}", path.display());

@@ -10,12 +10,15 @@
 //!   yjs-2d3 s1-child <op> <db dir> <k>                   (a child process of `s1`)
 //!   yjs-2d3 s2                                           (S2: backup copy, restore and power loss, both engines)
 //!   yjs-2d3 s3 <yrs|octo> [--round <1|2|3>] [--smoke]    (S3: a 5 MB import into a 17 MB document under typing)
+//!   yjs-2d3 s3-slices octo-prod --round <1|2|3>         (Task 4g: S3 with the import in smaller slices; one round)
+//!   yjs-2d3 s3-slices octo-prod --smoke                  (one short round that proves the code paths; not a result)
 //!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>] [--smoke]      (S4: mixed load on the writer, with the stall analysis)
 //!   yjs-2d3 s6 <yrs|octo> [--smoke]                      (S6: synchronous=NORMAL against FULL)
-//!   yjs-2d3 report <s1|s2|s3|s4|s6>                      (joins the part files into results/<spike>.md)
+//!   yjs-2d3 report <s1|s2|s3|s3-slices|s4|s6>            (joins the part files into results/<spike>.md)
 //!
 //! `--smoke`: short windows that only prove that the code paths work; no part file is written.
-//! `YJS_2D3_REQUIRE_IDLE=1`: a timed part (s3, s4, s6) prints `busy` and stops when another build process runs.
+//! `YJS_2D3_REQUIRE_IDLE=1`: a timed part (s3, s3-slices, s4, s6) prints `busy` and stops when another build process
+//! runs; s3-slices also when the load average is over 12.0 at its start.
 #![forbid(unsafe_code)]
 mod apifit;
 mod backup;
@@ -32,6 +35,7 @@ mod peer;
 mod report;
 mod room;
 mod scratch;
+mod slices;
 mod stalls;
 mod store;
 mod tinycld;
@@ -43,7 +47,8 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: yjs-2d3 engines [--node-modules <dir>] [--node <path>] [--out <file>] | yjs-2d3 child <engine> <case> | yjs-2d3 s5 <pb_data> [--out <file>]\n\
          | yjs-2d3 s1 <append|compact|apply|version|notified|compact-split> | yjs-2d3 s2 | yjs-2d3 s3 <yrs|octo> [--round <n>] [--smoke]\n\
-         | yjs-2d3 s4 <yrs|octo> [--run <n>] [--smoke] | yjs-2d3 s6 <yrs|octo> [--smoke] | yjs-2d3 report <s1|s2|s3|s4|s6>"
+         | yjs-2d3 s3-slices octo-prod (--round <n> | --smoke)\n\
+         | yjs-2d3 s4 <yrs|octo> [--run <n>] [--smoke] | yjs-2d3 s6 <yrs|octo> [--smoke] | yjs-2d3 report <s1|s2|s3|s3-slices|s4|s6>"
     );
     ExitCode::from(2)
 }
@@ -62,7 +67,7 @@ fn runs_of(args: &[String], flag: &str) -> Option<Vec<u32>> {
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `--smoke` (s3, s4, s6): short windows that prove the code paths work; no part file.
-    if matches!(args.first().map(String::as_str), Some("s3" | "s4" | "s6")) && args.iter().any(|a| a == "--smoke") {
+    if matches!(args.first().map(String::as_str), Some("s3" | "s3-slices" | "s4" | "s6")) && args.iter().any(|a| a == "--smoke") {
         args.retain(|a| a != "--smoke");
         report::set_smoke();
     }
@@ -118,6 +123,11 @@ fn main() -> ExitCode {
         Some("s2") if args.len() == 1 => backup::run(),
         Some("s3") => match (arg(1), runs_of(&args, "--round")) {
             (Some(engine), Some(rounds)) => load::run_s3(engine, &rounds),
+            _ => usage(),
+        },
+        // Task 4g: each timed round is its own process with its own baseline, so a timed run names one round.
+        Some("s3-slices") => match (arg(1), runs_of(&args, "--round")) {
+            (Some(engine), Some(rounds)) if rounds.len() == 1 => slices::run(engine, &rounds),
             _ => usage(),
         },
         Some("s4") => match (arg(1), runs_of(&args, "--run")) {

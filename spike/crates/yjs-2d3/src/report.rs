@@ -163,7 +163,12 @@ pub fn assemble(spike: &str, intro: &str, summarize: impl Fn(&[String]) -> Vec<S
     let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| format!("read {}: {}", dir.display(), e.kind()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{spike}-")) && n.ends_with(".md")))
+        // `<spike>-<machine kind>-`: the parts of `s3` must not take the parts of `s3-slices`.
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                (n.starts_with(&format!("{spike}-linux-")) || n.starts_with(&format!("{spike}-mac-"))) && n.ends_with(".md")
+            })
+        })
         .collect();
     names.sort();
     if names.is_empty() {
