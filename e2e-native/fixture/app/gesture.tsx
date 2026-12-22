@@ -4,8 +4,9 @@
 // dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
 // tap shows `tap:<n>`.
 // The pan box (G43): its pan gesture has no `runOnJS(true)`, so gesture-handler runs its callbacks on the UI runtime,
-// and its own pan code there (the `changeEventCalculator` of panGesture.ts) must be a worklet. That is so only when
-// the build runs the worklets transform on node_modules; without it the pan throws on the device. The tap box uses
+// and its own event code there (the event `callback` and `runWorklet` of useAnimatedGesture.ts) must be worklets.
+// That is so only when the build runs the worklets transform on node_modules; without it the pan throws on the
+// device ("Called 'callback'"). The tap box uses
 // `runOnJS(true)`, so its callbacks run on the JS thread and it does not find this fault. Each pan shows `pan:<n>`.
 import { Component, type ReactNode, useState } from 'react'
 import { Text, View } from 'react-native'

@@ -728,7 +728,7 @@ cargo build --release -p ferrobase
 
 `build-native` writes the React Native bundle of the app for iOS or Android to `--out`. The bundle is Hermes bytecode (version 99), from the Hermes compiler that the binary embeds. The output directory holds `bundle.hbc` (or `bundle.js` with `--plain-js`), the assets, and `native.json`. No Node runs.
 
-- When the app has `react-native-worklets`, the build runs the Reanimated worklets transform on app code and on each package script whose text has a worklet, a Reanimated hook, a `Gesture.<Kind>()` callback or a layout animation's `withCallback`. React, React DOM, React Native, `@react-native/*` and `react-native-web` never get it. A Flow file gets the Flow strip first.
+- When the app has `react-native-worklets`, the build runs the Reanimated worklets transform on app code and on each package script whose text has a worklet, the text `react-native-reanimated` or `react-native-worklets`, a Reanimated hook, a `Gesture.<Kind>()` callback or a layout animation's `withCallback`. React, React DOM, React Native, `@react-native/*` and `react-native-web` never get it. A Flow file gets the Flow strip first. A Flow codegen spec gets no worklets pass.
 
 | Flag | Meaning |
 |---|---|
