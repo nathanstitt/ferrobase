@@ -40,6 +40,8 @@ fn utc_values() -> Value {
         "offsetSeptember": 0,
         "offsetJanuary": 0,
         "hours": 12,
+        "setHours": "2027-09-26T00:00:00.000Z",
+        "parsedLocal": "2027-09-26T00:00:00.000Z",
     })
 }
 
@@ -160,7 +162,8 @@ fn the_exec_happens_once_and_keeps_the_process() {
         assert_eq!(environ.iter().filter(|field| field.starts_with(b"TZ=")).count(), 1, "one TZ: {environ:?}");
         let cmdline = proc_fields(pid, "cmdline");
         let want = [env!("CARGO_BIN_EXE_ferrobase").as_bytes(), b"seed", odd.as_bytes()].map(<[u8]>::to_vec);
-        assert_eq!(cmdline, want, "the arguments are kept");
+        let shown: Vec<_> = cmdline.iter().map(|field| String::from_utf8_lossy(field)).collect();
+        assert_eq!(cmdline, want, "the arguments are kept: {shown:?}");
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let after_name = stat.rsplit_once(") ").unwrap().1;
         let parent: u32 = after_name.split(' ').nth(1).unwrap().parse().unwrap();
