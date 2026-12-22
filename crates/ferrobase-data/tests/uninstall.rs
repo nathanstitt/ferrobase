@@ -368,7 +368,7 @@ fn an_uninstall_refuses_a_delta_from_before_it() {
     let reader = ferrobase_data::test_user(ferrobase_data::test_id("alice"), "member");
     let delta = fx.db.query_delta(&reader, &address("extra/items"), None, s).unwrap();
     assert!(matches!(delta, Resume::Refused(ResumeRefusal::BelowHorizon)), "a cursor from before the uninstall: {delta:?}");
-    assert_eq!(fx.db.seq().unwrap(), s + 1);
+    assert_eq!((fx.db.seq().unwrap(), fx.db.horizon().unwrap()), (s + 1, s + 1));
 }
 
 /// U3: a package whose name is the prefix of another touches no object and no row of the other.

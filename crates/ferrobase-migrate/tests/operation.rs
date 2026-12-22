@@ -555,40 +555,53 @@ fn seq_and_horizon(conn: &Connection) -> (i64, i64) {
 /// Fix A: a down step that changes no row (a `DROP COLUMN`, for which SQLite calls no change hook) still loses data
 /// that no client can get as a delta, so the operation moves the number up by 1 and the horizon follows it. The twin:
 /// an operation with only ups and no data step leaves both as they were.
-#[test]
-fn a_down_raises_the_number_and_the_horizon() {
-    use ferrobase_data::{Authority, Database, Op, Options, Schema, Value};
+/// The schema of `demo/notes` with `body` and `pinned`.
+fn notes_schema() -> ferrobase_data::Schema {
     let schema_json = r#"{"formatVersion":6,"collections":{
         "notes":{"fields":{"body":{"type":"text","required":false},"pinned":{"type":"int","required":false}},"indexes":[],
             "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
-    let schema = Schema::from_compiled(&name("demo"), schema_json).expect("schema");
+    ferrobase_data::Schema::from_compiled(&name("demo"), schema_json).expect("schema")
+}
+
+/// The files of `demo/notes` as a server table: 0001 makes it, 0002 adds `pinned`.
+fn notes_files() -> Vec<MigrationFile> {
     let init = "CREATE TABLE demo_notes (id TEXT PRIMARY KEY NOT NULL, body TEXT, \"_version\" INTEGER NOT NULL DEFAULT 1, \
                 \"_seq\" INTEGER NOT NULL DEFAULT 0) STRICT;";
-    let files = || {
-        vec![
-            file("0001_init.sql", init, Some("DROP TABLE demo_notes;")),
-            file(
-                "0002_pinned.sql",
-                "ALTER TABLE demo_notes ADD COLUMN pinned INTEGER;",
-                Some("ALTER TABLE demo_notes DROP COLUMN pinned;"),
-            ),
-        ]
-    };
-    let dir = tempfile::tempdir().expect("dir");
-    std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("mode");
-    let data = dir.path().join("data");
-    let s = {
-        let db = Database::open(&data, schema, Options::default()).expect("open");
-        let migrations = vec![package("demo", files())];
-        db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
-        let row = [("id".to_string(), Value::Text(ferrobase_data::test_id("n1")))].into_iter().collect();
-        db.write_as(
+    vec![
+        file("0001_init.sql", init, Some("DROP TABLE demo_notes;")),
+        file("0002_pinned.sql", "ALTER TABLE demo_notes ADD COLUMN pinned INTEGER;", Some("ALTER TABLE demo_notes DROP COLUMN pinned;")),
+    ]
+}
+
+/// A database in `data` (in a private directory) with the files of `notes_files` applied and one row written; gives the
+/// database and the number of that write.
+fn notes_database(data: &std::path::Path) -> (ferrobase_data::Database, u64) {
+    use ferrobase_data::{Authority, Database, Op, Options, Value};
+    let db = Database::open(data, notes_schema(), Options::default()).expect("open");
+    let migrations = vec![package("demo", notes_files())];
+    db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
+    let row = [("id".to_string(), Value::Text(ferrobase_data::test_id("n1")))].into_iter().collect();
+    let s = db
+        .write_as(
             &Authority::Full,
             vec![Op::Insert { collection: ferrobase_data::CollectionName::parse("demo/notes").expect("name"), row }],
         )
-        .expect("write")
-    };
-    let s = i64::try_from(s).expect("seq");
+        .expect("write");
+    (db, s)
+}
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("mode");
+    dir
+}
+
+#[test]
+fn a_down_raises_the_number_and_the_horizon() {
+    let dir = private_dir();
+    let data = dir.path().join("data");
+    let s = i64::try_from(notes_database(&data).1).expect("seq");
+    let files = notes_files;
     let mut conn = ferrobase_data::connection::open(ferrobase_data::database_file(&data)).expect("open the file");
     // Twin: ups only, no data step.
     let more =
@@ -607,4 +620,63 @@ fn a_down_raises_the_number_and_the_horizon() {
     .expect("downs");
     assert_eq!(columns(&conn, "demo_notes"), ["id", "body", "_version", "_seq"]);
     assert_eq!(seq_and_horizon(&conn), (s + 1, s + 1));
+}
+
+/// Fix A, round 1 of Task 2: a down that changes no row, run in `Database::operation` as a server runs it, moves the
+/// number with no change that the closure path counts; the commit watch still takes the new number, so it stays equal to
+/// `_meta.seq`.
+#[test]
+fn a_down_in_an_operation_moves_the_commit_watch_to_the_new_number() {
+    let dir = private_dir();
+    let (db, s) = notes_database(&dir.path().join("data"));
+    assert_eq!(*db.commit_wake().borrow(), s);
+    let expected = db.with_writer(|conn| ledger(conn)).expect("writer").expect("ledger");
+    let ran = db.operation(
+        move |conn| {
+            let ups = [package("demo", vec![notes_files().remove(0)])];
+            let work = OperationWork { downs: vec![down_of("demo", &["0002_pinned"], false)], uninstall: Vec::new(), ups: &ups, expected };
+            run_operation(conn, &work, &mut SkipDataSteps, &empty_core(), &mut |_| Ok(()), &mut |_| Ok(()))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
+        ferrobase_data::NextGeneration { schema: notes_schema(), access: None },
+        || {},
+    );
+    assert!(ran.is_ok(), "{ran:?}");
+    assert_eq!((db.seq().expect("seq"), db.horizon().expect("horizon")), (s + 1, s + 1));
+    assert_eq!(*db.commit_wake().borrow(), db.seq().expect("seq"), "the watch follows the raise of the down");
+}
+
+/// An uninstall raises twice, in one transaction: once after its downs and once in `uninstall_on`. A cursor at S or at S + 1
+/// (a number that no commit had) is refused; the gap is accepted.
+#[test]
+fn an_uninstall_operation_raises_after_its_downs_and_in_uninstall_on() {
+    let dir = private_dir();
+    let data = dir.path().join("data");
+    let (db, s) = notes_database(&data);
+    // `uninstall_on` deletes the package's secrets: the auth crate makes `_secrets` on a real server.
+    db.with_writer(|conn| {
+        conn.execute_batch(r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#)
+    })
+    .expect("writer")
+    .expect("secrets");
+    drop(db);
+    let s = i64::try_from(s).expect("seq");
+    let mut conn = ferrobase_data::connection::open(ferrobase_data::database_file(&data)).expect("open the file");
+    let notes = ferrobase_data::CollectionName::parse("demo/notes").expect("name");
+    let mut clean = |conn: &Connection| {
+        ferrobase_data::uninstall::uninstall_on(conn, &name("demo"), std::slice::from_ref(&notes), &[], 0)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    let work_ups: [PackageMigrations; 0] = [];
+    let work = OperationWork {
+        downs: vec![down_of("demo", &["0002_pinned", "0001_init"], true)],
+        uninstall: vec![name("demo")],
+        ups: &work_ups,
+        expected: ledger(&conn).expect("ledger"),
+    };
+    run_operation(&mut conn, &work, &mut SkipDataSteps, &empty_core(), &mut clean, &mut |_| Ok(())).expect("uninstall");
+    assert!(leftover_objects(&conn, &name("demo")).expect("leftovers").is_empty());
+    assert_eq!(seq_and_horizon(&conn), (s + 2, s + 2));
 }

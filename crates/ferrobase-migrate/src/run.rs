@@ -1373,7 +1373,9 @@ fn replace_id_after_steps(conn: &Connection, ran_step: bool) -> Result<(), RunEr
 /// `ALTER TABLE ... DROP COLUMN`), and its rows get no tombstone: no client can get the loss as a delta. So after the
 /// downs the sequence number moves up by 1 and the horizon follows it (`ferrobase_data::raise_unstamped`), in the same
 /// migration transaction, and each cursor from before the downs gets a full read. A connection with no `_meta` table is
-/// skipped, as in [`replace_id_after_steps`]. `ran_down` is true when a down ran.
+/// skipped, as in [`replace_id_after_steps`] (a bare test database or a build copy has no client). A database that the
+/// server opened always has `_horizons` too: a `_meta` with no `_horizons` is an error, and the migration rolls back
+/// (fail closed: a down never commits without its raise). `ran_down` is true when a down ran.
 fn raise_after_downs(conn: &Connection, ran_down: bool) -> Result<(), RunError> {
     if !ran_down {
         return Ok(());
