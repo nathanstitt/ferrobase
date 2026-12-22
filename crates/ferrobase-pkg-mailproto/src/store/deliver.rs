@@ -24,7 +24,7 @@ use crate::settings::MailSettings;
 use crate::store::parse::{ParsedMessage, thread_key};
 use crate::store::pending::PrivateWrite;
 use crate::threads::summary_of;
-use crate::threads::{Summary, thread_state_op};
+use crate::threads::{Summary, thread_state_again, thread_state_op};
 
 /// One copy of a message: the mailbox that gets it, the address that it came to, and its one state row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -655,10 +655,16 @@ pub fn store_copy_with_hook(
     copy_with_tries(store, (blob, parsed), target, meta, extra, |number| Ok(Seam { stale: hook(number)? }))
 }
 
-/// One try of a delete: the reads, then the one write. With `draft_version`, the row must still be a draft with that
-/// `_version`; the delete op carries the `_version` of the read, so a change after the read gives `Stale`, and the next
-/// try refuses it.
-fn try_delete(data: &PackageData, message: &str, draft_version: Option<i64>) -> Tried<()> {
+/// One try of a delete: the reads, then `between` (the test seam; production gives a no-op), then the one write. With
+/// `draft_version`, the row must still be a draft with that `_version`; the delete op carries the `_version` of the read,
+/// so a change after the read gives `Stale`, and the next try refuses it. It gives the thread that the delete keeps (a
+/// thread with other messages), or `None` (a draft, or the last message of its thread).
+fn try_delete(
+    data: &PackageData,
+    message: &str,
+    draft_version: Option<i64>,
+    between: &mut dyn FnMut() -> Result<(), StoreError>,
+) -> Tried<Option<String>> {
     let row = data.get(MESSAGES, message)?.ok_or(DataError::NotFound)?;
     if let Some(version) = draft_version
         && (text(&row, "direction") != Some(Direction::Draft.as_str()) || version_of(&row)? != Some(version))
@@ -681,9 +687,24 @@ fn try_delete(data: &PackageData, message: &str, draft_version: Option<i64>) -> 
         },
     ];
     // A draft has no thread and no summary: the row and the counters are all.
-    let Some(thread_id) = text(&row, "thread").map(str::to_string) else {
-        return write_once(data, ops, &[]);
+    let kept = match text(&row, "thread") {
+        Some(thread_id) => thread_ops_of_delete(data, message, (thread_id, &mailbox_id), &mut ops)?,
+        None => None,
     };
+    between()?;
+    Ok(write_once(data, ops, &[])?.map(|()| kept))
+}
+
+/// The writes of a delete of `message` for its thread `thread_id` in `mailbox_id`, added to `ops`: the update of the
+/// thread and of its `thread_states` row, or the delete of the thread when `message` is its last message. It gives the
+/// thread when the delete keeps it.
+fn thread_ops_of_delete(
+    data: &PackageData,
+    message: &str,
+    (thread_id, mailbox_id): (&str, &str),
+    ops: &mut Vec<DataOp>,
+) -> Result<Option<String>, StoreError> {
+    let thread_id = thread_id.to_string();
     let thread = data.get(THREADS, &thread_id)?.ok_or(DataError::NotFound)?;
     // A delete can remove the newest message, so `latest_at`, `snippet`, `has_attachments` and `participants` cannot go
     // down step by step as the counts do: they are computed again from the messages that stay. This reads the whole
@@ -693,7 +714,7 @@ fn try_delete(data: &PackageData, message: &str, draft_version: Option<i64>) -> 
     // The last message of a thread deletes the thread; its `thread_states` rows go with it (cascade).
     let Some(newest) = rest.iter().max_by_key(|other| (int(other, "received_at"), text(other, "id").map(str::to_string))) else {
         ops.push(DataOp::Delete { collection: THREADS.to_string(), id: thread_id, version: version_of(&thread)? });
-        return write_once(data, ops, &[]);
+        return Ok(None);
     };
     ops.push(DataOp::Update {
         collection: THREADS.to_string(),
@@ -708,8 +729,8 @@ fn try_delete(data: &PackageData, message: &str, draft_version: Option<i64>) -> 
         version: version_of(&thread)?,
     });
     let summary = summary_of(data, &thread_id, Some(message))?;
-    ops.extend(thread_state_op(data, None, (&thread_id, &mailbox_id), &summary)?);
-    write_once(data, ops, &[])
+    ops.extend(thread_state_op(data, None, (&thread_id, mailbox_id), &summary)?);
+    Ok(Some(thread_id))
 }
 
 /// Blocking. Deletes the index row `message` for each member of its mailbox (the state is shared); in the same batch its
@@ -717,7 +738,8 @@ fn try_delete(data: &PackageData, message: &str, draft_version: Option<i64>) -> 
 /// so the quota is free at once, and the one `thread_states` row of its thread is computed again. The last message of a
 /// thread deletes the thread. A draft has no thread: only the row and the counters change. Every state delete computes
 /// its summary in the same transaction: the thread task of the follower ignores a state delete, so the summary write here
-/// is the only one. The blob is not deleted: the delete frees the `raw` and `html` files,
+/// is the only one. After the commit, the summary of a thread that stays is computed again from the committed state
+/// rows, so a state change that committed during the delete is not lost. The blob is not deleted: the delete frees the `raw` and `html` files,
 /// and the files trim removes a blob that no row names (ruling 31). A `Stale` answer reads again, at most
 /// [`MAX_RETRIES`] times.
 ///
@@ -729,7 +751,21 @@ fn try_delete(data: &PackageData, message: &str, draft_version: Option<i64>) -> 
 /// # Errors
 /// `Data(NotFound)` for no row; `Data(Stale)` after the last retry; `Data` for each other read or write error.
 pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreError> {
-    delete_checked(data, message, None)
+    delete_checked(data, message, None, &mut |_| Ok(()))
+}
+
+/// [`delete_message`] with a test seam (feature `test-support`): `hook` gets the number of the try (0 for the first)
+/// after the reads of that try and before its write, so it can change rows that the try read.
+///
+/// # Errors
+/// As [`delete_message`], and each error of `hook`.
+#[cfg(feature = "test-support")]
+pub fn delete_message_with_hook(
+    data: &PackageData,
+    message: &str,
+    hook: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    delete_checked(data, message, None, hook)
 }
 
 /// Blocking. The delete of the sweep of orphan drafts: as [`delete_message`], but it deletes the row `message` only when
@@ -738,16 +774,31 @@ pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreErro
 /// # Errors
 /// `DraftChanged` for a row that is not a draft or that has another `_version`; else the errors of [`delete_message`].
 pub fn delete_draft(data: &PackageData, message: &str, version: i64) -> Result<(), StoreError> {
-    delete_checked(data, message, Some(version))
+    delete_checked(data, message, Some(version), &mut |_| Ok(()))
 }
 
 /// [`delete_message`] and [`delete_draft`]: `draft_version` is the `_version` of the draft that the sweep read, or `None`
-/// for a delete of any message.
-fn delete_checked(data: &PackageData, message: &str, draft_version: Option<i64>) -> Result<(), StoreError> {
-    for _ in 0..=MAX_RETRIES {
-        if try_delete(data, message, draft_version)?.is_some() {
-            return Ok(());
+/// for a delete of any message. `between` is the test seam of each try, by its number.
+fn delete_checked(
+    data: &PackageData,
+    message: &str,
+    draft_version: Option<i64>,
+    between: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    for number in 0..=MAX_RETRIES {
+        let Some(kept) = try_delete(data, message, draft_version, &mut || between(number))? else { continue };
+        // The core gives the write no read of a collection in its transaction (the `also` step reaches private tables
+        // only), so the summary of the write can miss a state change that committed after its reads. A second compute
+        // from the committed rows puts that change in. A change that commits after this read is a step of the thread
+        // task, which reads after it.
+        if let Some(thread) = kept
+            && let Err(error) = thread_state_again(data, &thread)
+        {
+            // The delete has committed: the error does not undo it. The summary stays as the delete wrote it until the
+            // next change of a state row of the thread.
+            tracing::warn!(event = "mail_delete_summary_failed", code = %error, id = thread.as_str(), "the summary after a delete was not computed again");
         }
+        return Ok(());
     }
     tracing::warn!(event = "mail_delete_stale", id = message, "a delete lost each retry to other writers of its mailbox");
     Err(StoreError::Data(DataError::Stale))

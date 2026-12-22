@@ -134,8 +134,9 @@ pub(crate) fn thread_state_row(
     row
 }
 
-/// The writes of one try for `threads`: each summary computed again from the stored state rows.
-fn batch_ops(data: &PackageData, ids: &dyn RowIds, threads: &[String]) -> Result<Vec<DataOp>, DataError> {
+/// The writes of one try for `threads`: each summary computed again from the stored state rows. With no `ids`, a thread
+/// with no `thread_states` row gets none.
+fn batch_ops(data: &PackageData, ids: Option<&dyn RowIds>, threads: &[String]) -> Result<Vec<DataOp>, DataError> {
     let mut ops = Vec::new();
     for thread in threads {
         let summary = summary_of(data, thread, None)?;
@@ -144,14 +145,14 @@ fn batch_ops(data: &PackageData, ids: &dyn RowIds, threads: &[String]) -> Result
             Some(row) => text(&row, "mailbox").unwrap_or_default().to_string(),
             None => String::new(),
         };
-        ops.extend(thread_state_op(data, Some(ids), (thread, &mailbox), &summary)?);
+        ops.extend(thread_state_op(data, ids, (thread, &mailbox), &summary)?);
     }
     Ok(ops)
 }
 
 /// One write of at most [`THREADS_PER_BATCH`] threads. A `Stale` or `Conflict` answer (a delivery wrote a summary of
 /// the same thread at the same time) reads all again, at most [`MAX_RETRIES`] times.
-fn write_threads(data: &PackageData, ids: &dyn RowIds, threads: &[String]) -> Result<usize, DataError> {
+fn write_threads(data: &PackageData, ids: Option<&dyn RowIds>, threads: &[String]) -> Result<usize, DataError> {
     for _ in 0..=MAX_RETRIES {
         let ops = batch_ops(data, ids, threads)?;
         if ops.is_empty() {
@@ -186,9 +187,19 @@ pub fn thread_states_for(data: &PackageData, ids: &dyn RowIds, threads: &[String
         if stopped() {
             break;
         }
-        written += write_threads(data, ids, chunk)?;
+        written += write_threads(data, Some(ids), chunk)?;
     }
     Ok(written)
+}
+
+/// Blocking. Computes again the `thread_states` row of `thread` from the committed state rows, as [`thread_states_for`],
+/// but inserts no row. A delete of a message runs it after its commit: a state change of another message of the thread
+/// that committed between the reads of the delete and its write is then in the summary (whole-branch review M1).
+///
+/// # Errors
+/// The read and write errors of `data`; `Stale` after the last retry.
+pub(crate) fn thread_state_again(data: &PackageData, thread: &str) -> Result<usize, DataError> {
+    write_threads(data, None, &[thread.to_string()])
 }
 
 /// Blocking. A full recompute of the summaries of `mailbox`: each thread of the mailbox, as [`thread_states_for`]. A

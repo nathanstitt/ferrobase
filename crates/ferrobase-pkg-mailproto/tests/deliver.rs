@@ -21,7 +21,7 @@ use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawError, RawSource, put_message, put_raw};
 use ferrobase_pkg_mailproto::store::deliver::{
     CopyMeta, CopyOutcome, CopyTarget, MAX_REASON_CHARS, MAX_REASONS, MAX_RETRIES, QuotaMode, StateTarget, Store, StoreError,
-    delete_message, store_copy, store_copy_with_hook,
+    delete_message, delete_message_with_hook, store_copy, store_copy_with_hook,
 };
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, ParsedMessage, PartEntry, parse_message};
 use ferrobase_pkg_mailproto::store::pending::{KIND_DELIVERED, PrivateWrite, row as pending_row};
@@ -501,6 +501,40 @@ async fn delete_gives_the_bytes_back() {
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (0, 0));
     let again = delete_message(&fx.system(), &test_id("x1"));
     assert!(matches!(again, Err(StoreError::Data(DataError::NotFound))), "{again:?}");
+}
+
+/// M1 (whole-branch review): a state change on another message of the thread that commits between the reads of a delete
+/// and its write is not lost from the summary. The thread has `x1` and `x2`, both unread. The delete of `x2` reads the
+/// state rows; then (the seam) a writer marks `x1` seen; then the delete writes. No thread task runs in this test, so
+/// only the delete can put the change in the summary: it has `unread` 0 and `total` 1. The seam runs one time.
+#[tokio::test]
+async fn a_delete_keeps_a_state_change_made_during_it() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box);
+    let first_raw = message("x1@x", "Delete", None, &[], "first");
+    let first = fx.put(&first_raw).await;
+    let thread = fx.thread_of(&fx.copy_blob(&first, &first_raw, &target, &meta("x1", T0), &[]).expect("the first"));
+    let second_raw = message("x2@x", "Re: Delete", Some("x1@x"), &[], "second");
+    let second = fx.put(&second_raw).await;
+    fx.copy_blob(&second, &second_raw, &target, &meta("x2", T0 + MINUTE_MS), &[]).expect("the second");
+    let summary = fx.one(THREAD_STATES, eq("thread", &thread));
+    assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total")), (2, 2), "both are unread");
+    let x1_state = text_of(&fx.one(STATES, eq("message", &test_id("x1"))), "id").to_string();
+
+    let system = fx.system();
+    let mut tries = Vec::new();
+    let mut mark_seen = |number: usize| {
+        tries.push(number);
+        if number == 0 {
+            system.update(STATES, &x1_state, row(&[("seen", Value::Bool(true))]), None).map_err(StoreError::Data)?;
+        }
+        Ok(())
+    };
+    delete_message_with_hook(&fx.system(), &test_id("x2"), &mut mark_seen).expect("the delete");
+    assert_eq!(tries, vec![0], "the seam ran for the one try");
+    assert!(fx.get(MESSAGES, &test_id("x2")).is_none(), "the row is gone");
+    let summary = fx.one(THREAD_STATES, eq("thread", &thread));
+    assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total")), (0, 1), "the change of x1 is in the summary: {summary:?}");
 }
 
 /// S7: copies to two mailboxes share one blob: two `_files` rows with one hash; each mailbox counts the size.
