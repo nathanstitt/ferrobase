@@ -811,8 +811,12 @@ pub(crate) struct DataDirLock {
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
 pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<DataDirLock> {
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    // For this user only, whatever the umask: a command can take the lock before the check of the data directory, which
-    // would else find the directory and the lock open to others, close them and warn.
+    // Each command that writes in the data directory takes this lock first, and some never run the check of the data
+    // directory (`secure_data_dir`, which sets the same umask): the files that they make (the database of an offline
+    // grant, a migration, a restore) must be for this user only, or the next start finds them open to others, closes
+    // them and warns.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    // The modes are also explicit, so that the lock and the directory do not depend on the line above.
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -2268,9 +2272,14 @@ mod tests {
 
         let dir = ferrobase_testlog::private_tempdir();
         let data = dir.path().join("a").join("data");
-        let lock = super::lock_data_dir(&data).unwrap();
-        let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let lock = super::lock_data_dir(&data).expect("the lock of a new data directory");
+        let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).expect("a path").permissions().mode() & 0o777;
         assert_eq!((mode(&dir.path().join("a")), mode(&data), mode(&data.join("lock"))), (0o700, 0o700, 0o600));
+        // A command that never runs the check of the data directory (an offline grant, a migration, a restore) writes
+        // after the lock: its files and directories are for this user only too.
+        std::fs::write(data.join("written"), "x").expect("a write");
+        std::fs::create_dir(data.join("made")).expect("a directory");
+        assert_eq!((mode(&data.join("written")), mode(&data.join("made"))), (0o600, 0o700));
         drop(lock);
     }
 
