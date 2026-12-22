@@ -746,6 +746,28 @@ await ctx.write(JSON.stringify({{ thrown, raw: {raw} }}))"
     assert_eq!(serde_json::from_str::<serde_json::Value>(&twin).unwrap(), serde_json::json!({ "record": null }));
 }
 
+/// Fix L, the table: `ctx.admin.db` of a listener has full authority. Alice signs in; in the call of the authenticate
+/// `ctx.db` still throws (the context is frozen at the start of the call). In the next call `ctx.db` reads none of the
+/// notes of bob, and `ctx.admin.db` reads his note.
+#[test]
+fn db_table_admin_db_of_a_listener_has_full_authority() {
+    let server = server(&on_frame(
+        "const titles = async (view) => { try { return (await view.find('notes/notes', {})).map((row) => row.title).join(',') } catch (error) { return error.code } }
+if (line.startsWith('AUTH ')) {
+    await ctx.authenticate(line.slice(5))
+    await ctx.write('same call: ' + (await titles(ctx.db)))
+    return
+}
+await ctx.write(JSON.stringify({ own: await titles(ctx.db), admin: await titles(ctx.admin.db) }))",
+    ));
+    server.insert("b1", "bob note", &test_id("bob"));
+    let mut conn = server.conn();
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    assert_eq!(conn.written(), "same call: unavailable_here", "ctx.db of the call of the authenticate has no user");
+    server.call(&mut conn, "READ").unwrap();
+    assert_eq!(conn.written(), r#"{"own":"","admin":"bob note"}"#);
+}
+
 /// D14: `onConnect` runs only when the table entry has one: a call of `onConnect` for a listener with none fails with a
 /// `TypeError`. The twin with `onConnect` answers.
 #[test]
