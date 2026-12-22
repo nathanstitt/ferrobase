@@ -8,15 +8,18 @@ use std::sync::Arc;
 use ferrobase_auth::app_passwords::BasicProtocol;
 use ferrobase_auth::basic::BasicRefusal;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{Database, Options, PackageAccess, PackageName, Schema};
+use ferrobase_data::{
+    Authority, CollectionName, Database, NoServerCode, Op, Options, PackageAccess, PackageName, Peers, Schema, Value as DataValue, test_id,
+    test_user,
+};
 use ferrobase_js::channels::RowCan;
 use ferrobase_js::rpc::FunctionScope;
-use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_js::{PackageSecretError, PackageSecrets, RouteIdentity, RouteScopes};
 use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::itip::{ItipIncoming, ItipOutgoing, ItipReceiver, ItipRefusal, ItipStatus, ItipTransport};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{RustChannel, RustChannelRule, check_channels};
-use ferrobase_packages::package_rpc::{RustFunction, RustRpcError, check_functions};
+use ferrobase_packages::package_rpc::{CallRecord, RustCall, RustFunction, RustRpcError, check_functions};
 use ferrobase_packages::peer_handles::{HandleTable, PackageHandles};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
@@ -690,4 +693,70 @@ fn the_table_gives_the_handles_of_an_entry_until_it_is_removed() {
     assert!(table.remove("dav"), "the entry was there");
     assert!(shared.get::<dyn ItipReceiver>("dav").is_none(), "no handle after the remove");
     assert!(!table.remove("dav"), "the second remove finds no entry");
+}
+
+/// `crm/deals`: a user reads the deals that they own.
+const DEALS: &str = r#"{"formatVersion":6,"collections":{"deals":{
+    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true}},
+    "indexes":[],
+    "rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+
+/// A context of the package `crm` over a database with one deal of alice, and the database.
+fn deals_context(dir: &tempfile::TempDir) -> PackageContext {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let package = PackageName::parse("crm").expect("name");
+    let schema = Schema::from_compiled(&package, DEALS).expect("schema");
+    let database = Database::open(&dir.path().join("crm"), schema.clone(), Options::default()).expect("open");
+    let mut ddl = Vec::new();
+    for name in schema.collections.keys() {
+        ddl.extend(ferrobase_migrate::create_statements(&schema, &name.table()).expect("ddl"));
+    }
+    let ddl = ddl.join("\n");
+    database.with_writer(move |conn| conn.execute_batch(&ddl)).expect("writer").expect("ddl runs");
+    let row = [("id", test_id("d1")), ("owner", test_id("alice")), ("title", "d1".to_string())]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), DataValue::Text(value)))
+        .collect();
+    let collection = CollectionName::parse("crm/deals").expect("collection");
+    database.write_as(&Authority::Full, vec![Op::Insert { collection, row }]).expect("the deal");
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: Default::default(),
+        access: Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())]))),
+    };
+    PackageContext::new(
+        package,
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(Secrets),
+        BTreeMap::new(),
+    )
+}
+
+/// Fix H ruling R9: `CallerDb::get` and `find` of a caller whose token has no `read` scope are `insufficient_scope`, also
+/// for a row that the rules show to the caller. The twin: a token with `read` reads the row.
+#[tokio::test]
+async fn a_write_only_caller_cannot_read_through_call_db() {
+    let dir = tempfile::tempdir().expect("dir");
+    let cx = Arc::new(deals_context(&dir));
+    let call = |read: bool| {
+        let identity = RouteIdentity {
+            user: test_user(test_id("alice"), "member"),
+            scopes: Some(RouteScopes { read, write: true }),
+            mark: None,
+            recheck: None,
+        };
+        RustCall::new(identity, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))
+    };
+    let writer = call(false);
+    let found = writer.db().find("crm/deals", json!(null)).await.expect_err("a find needs read");
+    assert_eq!(found.code, "insufficient_scope");
+    let got = writer.db().get("crm/deals", &test_id("d1")).await.expect_err("a get needs read");
+    assert_eq!(got.code, "insufficient_scope");
+
+    let reader = call(true);
+    assert_eq!(reader.db().find("crm/deals", json!(null)).await.expect("find").len(), 1);
+    assert!(reader.db().get("crm/deals", &test_id("d1")).await.expect("get").is_some());
 }

@@ -3206,7 +3206,8 @@ impl Connection {
     /// the connection must allow it, and fewer than `max_calls_in_flight` calls may run; then the call service runs it,
     /// and its answer comes through `serve`. An answer carries data, so an API token needs `read` for any function, and
     /// `read` and `write` for a `write` function (fix H ruling R3); else the call gets `insufficient_scope` and does not
-    /// run. The scope check comes before a place is taken. The connection does not wait for the call: it stays free for
+    /// run. `scope_refusal` checks `read` before this runs; this checks `write`. The scope checks come before a place is
+    /// taken. The connection does not wait for the call: it stays free for
     /// other frames.
     fn call(&mut self, id: String, name: String, args: serde_json::Value) -> Vec<ServerMessage> {
         let Some(session) = self.session.as_ref() else {
@@ -3219,7 +3220,9 @@ impl Connection {
         let Some(scope) = calls.function(&name) else {
             return Connection::call_refusal(id, "unknown_function", "this server has no function with that name");
         };
-        if let Some(missing) = session.scopes.and_then(|scopes| scopes.lacks(true, scope == FunctionScope::Write)) {
+        // `scope_refusal` refused a token with no `read` before the name was looked up; a `write` function also needs
+        // `write`.
+        if let Some(missing) = session.scopes.and_then(|scopes| scopes.lacks(false, scope == FunctionScope::Write)) {
             let message = format!("the API token of this connection has no scope {missing}");
             return Connection::call_refusal(id, "insufficient_scope", &message);
         }
@@ -3548,15 +3551,23 @@ impl Connection {
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
-    /// an `agg`, a `keys` or a `chsub` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K: a channel
-    /// delivers data, and a publish changes what others see; `chunsub` is free). A `write` gets a `writeResult`, another
-    /// frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and nothing is
-    /// refused. A `call` is not checked here: `call` checks it after the function is known, because its need depends on
-    /// the scope of the function.
+    /// an `agg`, a `keys`, a `chsub` or a `call` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K:
+    /// a channel delivers data, and a publish changes what others see; `chunsub` is free; fix H: a call answers data). A
+    /// `write` gets a `writeResult`, a `call` a `callResult` (before its name is looked up, so no function-name probe),
+    /// another frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and
+    /// nothing is refused. The `write` that a `write` function needs is checked in `call`, after the function is known.
     fn scope_refusal(&self, message: &ClientMessage, keys_n: Option<u64>) -> Option<ServerMessage> {
         let scopes = self.session.as_ref()?.scopes?;
         let refused = |scope: &str| format!("the API token of this connection has no scope {scope}");
         let (id, message) = match message {
+            // A call answers data, so it needs `read`; the check comes before the name is looked up, so that a token with
+            // no `read` cannot learn which functions exist. `call` checks the `write` of a `write` function.
+            ClientMessage::Call { id, .. } if !scopes.read => {
+                let message = refused("read");
+                record_failure("insufficient_scope", &message);
+                let body = ErrorBody::new("insufficient_scope", message);
+                return Some(ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) });
+            }
             ClientMessage::Write { id, .. } if !scopes.write => {
                 let message = refused("write");
                 record_failure("insufficient_scope", &message);

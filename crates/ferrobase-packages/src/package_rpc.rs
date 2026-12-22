@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::{CollectionName, Op, Origin, QueryError, Row, RowId, ServerCode, User, WriteClaim, WriteError, condition_from_str};
 use ferrobase_js::rpc::{CallSeq, FunctionScope, function_name_ok};
-use ferrobase_js::{CallerGone, RouteIdentity};
+use ferrobase_js::{CallerGone, RouteIdentity, RouteScopes, ScopeNeed};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -310,11 +310,21 @@ pub struct CallerDb {
 }
 
 impl CallerDb {
+    /// A read answers data, so a token with no `read` scope gets `insufficient_scope` (fix H ruling R9).
+    fn may_read(&self) -> Result<(), RustRpcError> {
+        match RouteScopes::lacking(self.call.identity.scopes, ScopeNeed::Read) {
+            None => Ok(()),
+            Some(_) => Err(RustRpcError::new("insufficient_scope", "the token of this call may not read")),
+        }
+    }
+
     /// The row `id` of `collection` if the caller may read it.
     ///
     /// # Errors
-    /// `RustRpcError` with the code of the read (`unknown_collection`, `collection_not_a_peer`, `storage`, ...).
+    /// `RustRpcError` with the code of the read (`insufficient_scope`, `unknown_collection`, `collection_not_a_peer`,
+    /// `storage`, ...).
     pub async fn get(&self, collection: &str, id: &str) -> Result<Option<Row>, RustRpcError> {
+        self.may_read()?;
         let collection = self.call.collection(collection)?;
         let (db, user, id) = (self.call.cx.db().clone(), self.call.identity.user.clone(), RowId::from(id));
         let read = ferrobase_spawn::spawn_blocking(move || db.get_for_user(&user, &collection, &id)).await;
@@ -325,8 +335,10 @@ impl CallerDb {
     /// caller may read.
     ///
     /// # Errors
-    /// `RustRpcError` with the code of the read; `invalid_expression` for a filter that does not parse.
+    /// `RustRpcError` with the code of the read (`insufficient_scope` for a token with no `read`); `invalid_expression` for a
+    /// filter that does not parse.
     pub async fn find(&self, collection: &str, filter: Value) -> Result<Vec<Row>, RustRpcError> {
+        self.may_read()?;
         let collection = self.call.collection(collection)?;
         let filter = match filter {
             Value::Null => None,
@@ -431,7 +443,8 @@ pub type RustHandler = Arc<dyn Fn(RustCall) -> PackageFuture<'static, Result<Val
 pub struct RustFunction {
     /// The short name: `^[a-z][a-zA-Z0-9]{0,63}$`; the full name is `<package>.<name>`.
     pub name: &'static str,
-    /// Whether a token that may only read can call the function.
+    /// What a token needs to call the function: `Read` needs `read`; `Write` needs `read` and `write` (an answer carries
+    /// data, fix H ruling R3).
     pub scope: FunctionScope,
     /// A TypeScript type text of the arguments, for `ferrobase types`.
     pub args_ts: &'static str,

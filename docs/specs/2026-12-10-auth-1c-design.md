@@ -273,7 +273,7 @@ Ruling R-a (2026-12-10): "the next version" is the one version that is not relea
 
 **The `token` frame.** The server answers with a new access token of the same session. It does not rotate the refresh token: only R3 does (D11). The frame is refused with `not_allowed` on a connection of an API token or of an impersonation session. It takes a token of the message rate.
 
-**Scopes.** On a connection of an API token, a `sub` without the scope `read` and a `write` without the scope `write` are refused with `insufficient_scope` (an `error` with the id, or a `writeResult`). Nothing else changes for the connection.
+**Scopes.** On a connection of an API token, a `sub` without the scope `read` and a `write` without the scope `write` are refused with `insufficient_scope` (an `error` with the id, or a `writeResult`). A `call` needs `read`, and a call of a `write` function also needs `write` (fix H; a `callResult`; the table of section 22). Nothing else changes for the connection.
 
 ### 9.3 Errors and close codes
 
@@ -508,7 +508,7 @@ Each path is below `/api/auth`. The columns:
 
 ### 12.7 Admin
 
-An API token can call these routes only with the scope `admin`, and never a route that needs step-up.
+An API token can call these routes only with the scope `admin`, and never a route that needs step-up. A route whose answer carries data (R39, R40, R41, R43, R48, R49, R51) also needs `read` (section 22, fix H).
 
 | # | Method and path | Auth | Body | Answer | Errors | Limit |
 |---|---|---|---|---|---|---|
@@ -815,11 +815,32 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 
 | Scope | Allows |
 |---|---|
-| `read` | A `sub` on the socket (queries, key subscriptions, aggregates), and R6 |
-| `write` | A `write` on the socket |
+| `read` | Each answer that carries data: a `sub` on the socket (queries, key subscriptions, aggregates), a `call`, R6, and the admin routes that answer data |
+| `write` | A `write` on the socket, and each other write |
 | `admin` | The routes of section 12.7 that need no step-up. Only a superuser can make a token with it, and it works only while the user is a superuser |
 
 - A token with no scope for an operation gets `insufficient_scope`. Scopes are not rule values (D28): a rule cannot forget them.
+- **One rule (fix H, 2026-12-21; it changes the first form of this section).** An answer that carries data needs `read`, at each entry point. A write that gives back only a receipt (an id, a sequence number, `204`) needs no `read`. Each entry point names its need; a new entry point that forgets it still cannot read through `ctx.db` or `RustCall::db()`, which check `read` themselves. The table of each entry point:
+
+| Entry point | Needs |
+|---|---|
+| Socket `sub`, `agg`, `keys`, `chsub` | `read` |
+| Socket `write` (`writeResult`: `ok`, `seq`), `chpub` (no answer) | `write` |
+| Socket `call`: a `read` function; a `write` function | `read` (checked before the name is looked up); `read` and `write` |
+| `ctx.db` of a function, a route or a listener: each request that is not a write or a `begin`, also in its transaction | `read` |
+| `ctx.db`: a write, a `begin` | `write` |
+| `ctx.authenticate` of a listener | `read` (a valid token with no `read` throws `insufficient_scope`, is not counted by the throttle, and the connection keeps its identity) |
+| `RustCall::db()`: `get`, `find`; `write` | `read`; `write` |
+| A route of a package: `GET`, `HEAD`; each other method | `read`; `read` and `write` (the route can write through `ctx.admin.db`) |
+| `POST /api/files` (the receipt of the upload) | `write` |
+| `POST /api/files/sign`, `GET /api/files/<id>`, a thumbnail, `GET /api/packages/help-values` | `read` |
+| `POST /api/push/devices` (the stored row); `GET`; `DELETE` (`204`) | `read` and `write`; `read`; `write` |
+| R6 | `read` |
+| R39, R40, R41, R43, R48, R49, R51 (R40 and R41 answer an invite token, a credential) | `read` and `admin` |
+| R42, R47 (`204`) | `admin` |
+| Each other route of section 12 | refused (`not_allowed`) |
+
+- **What a receipt still tells.** A write tells one bit: a `writeResult` tells whether a rule passed, and an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists. This is part of any write, and it is accepted.
 - **Use.** In `Authorization: Bearer` and in `hello.token`. Each use reads the row by `id`, compares the hash in constant time, and checks the expiry, `revoked_at` and the user (`disabled`). So a revoke is immediate, with no set in memory.
 - **Limits.** Making a token needs step-up (R30). A token cannot make a token, cannot call a `step` route, cannot change credentials, cannot impersonate and cannot read sessions.
 - **Life.** A password change and a password reset do not end API tokens (Q11). R31 revokes one; R32 revokes all; R5 with `apiTokens: true` also revokes all. A disable or a delete of the user ends them at once: a disable revokes each token of the user (its trigger, so on each path, raw SQL too), so a re-enable does not bring them back (review 28, item 2). The trigger has no clock: it writes `revoked_at = 0`, and the change worker writes the time of its run. The trim never deletes a row with `revoked_at = 0`; the keep time counts from the time that the worker writes (review 29). When the user is enabled again before the worker runs (the stale path), the worker also closes each socket of the user that an API token opened (`Sockets::end_user_api_tokens`), so a row that is gone cannot leave a socket open. A token revoked by a disable is `invalid_token`.
