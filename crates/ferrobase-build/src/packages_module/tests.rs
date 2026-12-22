@@ -102,15 +102,15 @@ fn the_slots_text() {
 export const packages = [
 ]
 export const slots = Object.freeze(Object.assign(Object.create(null), {
-  "notes.cards": [
-    { slot: "notes.cards", package: "drive", order: 0, load: () => import("ferrobase:packages/file/drive/slots/a") },
-    { slot: "notes.cards", package: "drive", order: 0, load: () => import("ferrobase:packages/file/drive/slots/d") },
-    { slot: "notes.cards", package: "alpha", order: 5, load: () => import("ferrobase:packages/file/alpha/slots/c") },
-    { slot: "notes.cards", package: "drive", order: 5, load: () => import("ferrobase:packages/file/drive/slots/b") },
-    { slot: "notes.cards", package: "notes", order: 10, load: () => import("ferrobase:packages/file/notes/slots/self") },
-  ],
-  "notes.empty": [
-  ],
+  "notes.cards": Object.freeze([
+    Object.freeze({ slot: "notes.cards", package: "drive", order: 0, load: () => import("ferrobase:packages/file/drive/slots/a") }),
+    Object.freeze({ slot: "notes.cards", package: "drive", order: 0, load: () => import("ferrobase:packages/file/drive/slots/d") }),
+    Object.freeze({ slot: "notes.cards", package: "alpha", order: 5, load: () => import("ferrobase:packages/file/alpha/slots/c") }),
+    Object.freeze({ slot: "notes.cards", package: "drive", order: 5, load: () => import("ferrobase:packages/file/drive/slots/b") }),
+    Object.freeze({ slot: "notes.cards", package: "notes", order: 10, load: () => import("ferrobase:packages/file/notes/slots/self") }),
+  ]),
+  "notes.empty": Object.freeze([
+  ]),
 }))
 export function slot(name) {
   return Object.hasOwn(slots, name) ? slots[name] : []
@@ -155,7 +155,7 @@ fn the_set_checks_who_may_give_and_what() {
 /// installed definer; no other importer imports it.
 #[test]
 fn the_list_imports_only_the_given_slot_entries() {
-    let ids = PackagesModules::of(Path::new("/app"), &slot_set()).unwrap().ids;
+    let mut ids = PackagesModules::of(Path::new("/app"), &slot_set()).unwrap().ids;
     let list = PACKAGES_RESOLVED;
     let Some(Step::File(request)) = ids.step(list, "ferrobase:packages/file/drive/slots/a") else { panic!("the entry is refused") };
     assert_eq!(request.purpose, FilePurpose::Slot("notes.cards".into()));
@@ -170,7 +170,16 @@ fn the_list_imports_only_the_given_slot_entries() {
         assert!(refused(ids.step(list, bad)), "{bad}");
     }
     assert!(refused(ids.step("/app/app/index.tsx", "ferrobase:packages/file/drive/slots/a")));
-    assert!(!matches!(ids.step("\0ferrobase:packages/help/drive/x", "ferrobase:packages/file/drive/slots/a"), Some(Step::File(_))));
+    // A help module of `drive`, whose help directory holds the entry: the help module still may not import it.
+    if let Some(drive) = ids.packages.get_mut("drive") {
+        drive.help = Some("slots".into());
+    }
+    ids.help.insert("drive/x".into());
+    assert!(refused(ids.step("\0ferrobase:packages/help/drive/x", "ferrobase:packages/file/drive/slots/a")));
+    assert!(matches!(
+        ids.step("\0ferrobase:packages/help/drive/x", "ferrobase:packages/file/drive/slots/a.png"),
+        Some(Step::File(FileRequest { purpose: FilePurpose::HelpImage, .. }))
+    ));
 }
 
 fn refused(step: Option<Step>) -> bool {

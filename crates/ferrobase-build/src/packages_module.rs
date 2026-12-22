@@ -92,17 +92,18 @@ pub(crate) fn packages_module(packages: &[ClientPackage], topics: &BTreeMap<Stri
     // Ruling 12: a null-prototype object and `Object.hasOwn`, so a slot name of data (`__proto__`) gives `[]`.
     code.push_str("export const slots = Object.freeze(Object.assign(Object.create(null), {\n");
     for (slot, entries) in slot_lists(packages) {
-        code.push_str(&format!("  {}: [\n", json(&slot)));
+        // Each list and each entry frozen too: no code adds an entry that the peer check never saw.
+        code.push_str(&format!("  {}: Object.freeze([\n", json(&slot)));
         for (package, entry) in entries {
             let load = json(&format!("{FILE_PREFIX}{package}/{}", entry.module));
             code.push_str(&format!(
-                "    {{ slot: {}, package: {}, order: {}, load: () => import({load}) }},\n",
+                "    Object.freeze({{ slot: {}, package: {}, order: {}, load: () => import({load}) }}),\n",
                 json(&slot),
                 json(package),
                 entry.order
             ));
         }
-        code.push_str("  ],\n");
+        code.push_str("  ]),\n");
     }
     code.push_str("}))\nexport function slot(name) {\n  return Object.hasOwn(slots, name) ? slots[name] : []\n}\n");
     code.push_str("export default packages\n");
