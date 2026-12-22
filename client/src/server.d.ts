@@ -156,6 +156,7 @@ declare module 'ferrobase:server' {
     export interface AggregateDb {
         /**
          * The groups of the rows that the reader may see (the same groups as an `agg` frame of the same user), in key order.
+         * A text group field (text, enum, relation) groups by bytes: "Foo" and "foo" are two groups.
          * With no `groupBy`, one group with `group: []`. 0 to 2 group fields and 1 to 8 measures; no field with a field read rule.
          */
         aggregate<A extends Address>(

@@ -2103,18 +2103,24 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 | `addresses` | One `local_part@domain` to one mailbox or one group. `*` is the catch-all. `source` is `manual` or `rule` |
 | `profiles` | The `email_name`, the personal mailbox and the default identity of each user who is not a guest |
 | `identities` | An address that a user may send as |
-| `folders` | The folders of a user in a mailbox: six special folders and the user's own |
-| `threads`, `thread_states` | Threads, and a summary of each thread for each user (unread, total, flagged, folders) |
+| `folders` | The folders of a mailbox, shared by its members: six special folders and the folders that writers made |
+| `threads`, `thread_states` | Threads, and one summary of each thread (unread, total, flagged, folders) |
 | `messages` | The index of each message (see below) |
-| `states` | The folder and the flags of a message for a user |
+| `states` | The folder and the flags of a message: one row for each message, shared by the members |
 | `deliveries` | The state of each outbound recipient |
 
-**Who reads and writes.** A **member** of a mailbox is a user with a `members` row of it, direct, or through a group of the user (a row of the core `group_members`). The read rule of each collection of a mailbox (`members`, `threads`, `messages`, `deliveries`) is "a member". The rule reads the core group rows with a join step (see "Rules"), so a user who leaves a group loses the rows at the commit of that delete. A **manager** is a user whose role is in `auth.managerRoles`; with the empty default, no user is a manager.
+**Who reads and writes.** A **member** of a mailbox is a user who is not a guest and has a `members` row of it, direct, or through a group of the user (a row of the core `group_members`). A **writer** is a member with the role `owner` or `member`. The read rule of each collection of a mailbox (`members`, `folders`, `threads`, `thread_states`, `messages`, `states`, `deliveries`) is "a member". The rule reads the core group rows with a join step (see "Rules"), so a user who leaves a group loses the rows at the commit of that delete. A **manager** is a user whose role is in `auth.managerRoles`; with the empty default, no user is a manager.
 
-- A `reader` member reads the mailbox and changes only its own `states` rows. It cannot change mailbox data.
+**Shared state.** Each message has one `states` row, shared by the members of its mailbox: its folder, `seen`, `flagged`, `answered`, `deleted` and `keywords` (labels) are the same for each member. When one writer reads, moves or deletes a message, it is read, moved or deleted for all members. A delete frees the quota at once. A new member reads the existing messages at once, and a member who leaves loses them at once. `thread_states` has one summary for each thread. A group address does not share state: it stores one copy in the personal mailbox of each member of the group. (TinyCld keeps the state of a thread for each user; this package keeps it for each mailbox.)
+
+**Drafts are private.** A draft (`messages.direction = 'draft'`) is private to its author (`sent_by`) until it is sent: no other member reads its `messages` row, its `states` row (`user` = the author), its parts or its search words. A draft has no thread and is in no thread summary. It counts in the quota of its mailbox. At the start and at each hourly run, the reconciler deletes each draft whose author is no longer a writer of its mailbox (the author left, became a `reader` or a guest, or was deleted), and frees its quota.
+
+- A `reader` member reads the mailbox and writes nothing: no state, no folder.
+- A writer changes the folder, the flags and `keywords` of a shared `states` row (not into `drafts`, and only to a folder of the same mailbox), and makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted. The author of a draft changes its flags and `keywords`, not its folder.
+- A guest reads nothing of a mailbox, also with a `members` row.
 - An `owner` of a mailbox, or a manager, writes its `members` rows. An owner of a shared mailbox writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
 - **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id.
-- A user reads and changes its own `states`, `folders`, `identities` and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
+- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
 - The `rule` addresses are the reconciler's: no client writes or deletes one.
 
 **The store.** The package stores each message one time, as its raw bytes in the files store (see "Files"). Copies of one message in many mailboxes share the blob. The `messages` row of a copy is its index: the headers for a list, the thread, a snippet of 200 characters, the part list, the verdict and `delivered_to`.
@@ -2151,13 +2157,13 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - On macOS (development only) the worker has no memory limit, no read limit and no seccomp filter. Deploy on Linux.
 - An app can add an extractor with the registry `mailproto.extract` (a function, 10 s). Its input is `{ type, name, size, bytes }` (`bytes` is base64 of the decoded part). A result `{ text }` wins over the built-in extractor; `undefined` passes the part on.
 
-**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses.
+**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses; a guest is not a writer, so the next start or hourly run deletes the drafts in that mailbox. The reconciler also makes the six special folders of each new mailbox.
 
 The reconciler runs at start, each hour, after a change of domains, addresses or core groups, and at `POST /api/mailproto/reconcile`. The core does not tell a package about a new user, so **a new user can wait up to one hour** for a profile and an address. Call the route after you add users to skip the wait.
 
 **Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
 
-**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, and twelve messages from a corpus with their threads and states. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
+**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one private draft of the owner of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
 
 **Codes.**
 
