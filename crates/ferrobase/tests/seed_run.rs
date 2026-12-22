@@ -522,6 +522,32 @@ fn a_released_user_is_not_a_deleted_one() {
     assert_eq!(column(&table(&db_of(dir.path()), "users"), "email"), ["ann@example.test"], "extra still owns ann");
 }
 
+/// Core spec 6a: the clean-up purges a seeded user that an admin deleted. The delete op answers `not_found` for the
+/// deleted row (ruling 5), and the clean-up goes on to the purge: no row is left, and the user is not kept.
+#[test]
+fn the_clean_up_purges_a_user_that_an_admin_deleted() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let ann = seed_user_id("ann@example.test");
+    let deleted = common::auth_json(dir.path(), &["delete-user", "--user", &ann], "");
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(row(&db, "users", &ann).unwrap()["deleted"], 1, "the admin delete keeps the row");
+    let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
+    let without_ann = seed
+        .replace("    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', name: 'Ann', password: 'seed-password' })\n", "")
+        .replace(", owner: ann.id", "");
+    assert_ne!(seed, without_ann);
+    std::fs::write(app.path().join(DEMO_SEED), without_ann).unwrap();
+    std::fs::write(
+        app.path().join(EXTRA_SEED),
+        "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n",
+    )
+    .unwrap();
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!((report["kept"].as_u64(), report["state"].as_str()), (Some(0), Some("done")), "{report}");
+    assert!(row(&db, "users", &ann).is_none(), "the row is purged: {:?}", table(&db, "users"));
+}
+
 /// Ruling 9 (fix round): the check of the jobs is in each drain, so the seeds after the failed job do not run, and the error
 /// names each failed job.
 #[test]

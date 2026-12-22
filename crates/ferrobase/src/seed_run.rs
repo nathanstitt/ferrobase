@@ -604,7 +604,7 @@ impl Drive<'_> {
             // A true removal (core spec 6a): the state "deleted" first, then the purge of the row, in a second
             // transaction, so a rerun can make the user again with the same id.
             let (auth, user) = (self.auth.clone(), id.to_string());
-            let removed = blocking(move || ops::user_delete(&auth, &Actor::System, &user).and_then(|()| ops::user_purge(&auth, &user)));
+            let removed = blocking(move || delete_and_purge(&auth, &user));
             match removed.await? {
                 Ok(()) => {}
                 Err(error) if error.code == "not_found" => fate = UserFate::Gone,
@@ -841,7 +841,7 @@ async fn users_of(
     let mut out: Vec<SeedUserListed> = Vec::new();
     loop {
         let at = cursor.clone();
-        let page = auth_blocking(auth, move |auth| auth.admin_users(at, u32::from(limit)).map_err(|error| refusal(&error))).await?;
+        let page = auth_blocking(auth, move |auth| auth.admin_users(at, u32::from(limit), false).map_err(|error| refusal(&error))).await?;
         for user in page.users {
             let id = user.id.clone();
             let database = database.clone();
@@ -873,6 +873,18 @@ async fn users_of(
             None => return Ok(out),
         }
     }
+}
+
+/// A true removal of the user `id` (core spec 6a): the state "deleted", then the purge of the row in a second
+/// transaction. The delete of a row that an admin deleted already is `not_found` (ruling 5): the purge then takes that
+/// row. A row that is not there is `not_found` from the purge.
+fn delete_and_purge(auth: &Auth, id: &str) -> Result<(), AuthError> {
+    match ops::user_delete(auth, &Actor::System, id) {
+        Ok(()) => {}
+        Err(error) if error.code == "not_found" => {}
+        Err(error) => return Err(error),
+    }
+    ops::user_purge(auth, id)
 }
 
 /// The roles of a person with power over the app: a seed never deletes the account of such a person that no seed owns.
@@ -907,10 +919,7 @@ async fn delete_user_of(
     }
     let to_delete = id.clone();
     // A true removal (core spec 6a): the state "deleted", then the purge of the row in a second transaction.
-    auth_blocking(auth, move |auth| {
-        ops::user_delete(auth, &Actor::System, &to_delete).and_then(|()| ops::user_purge(auth, &to_delete)).map_err(|error| refusal(&error))
-    })
-    .await?;
+    auth_blocking(auth, move |auth| delete_and_purge(auth, &to_delete).map_err(|error| refusal(&error))).await?;
     let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
     ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
         .await

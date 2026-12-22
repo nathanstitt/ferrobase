@@ -114,7 +114,8 @@ pub struct EventFilter {
     pub limit: Option<u32>,
 }
 
-fn not_found() -> AuthError {
+/// `not_found` (404): no such user, or a deleted one (spec 6a, ruling 5).
+pub(crate) fn not_found() -> AuthError {
     AuthError::new("not_found", 404, "no such user")
 }
 
@@ -314,7 +315,8 @@ pub(crate) fn note_from(
 }
 
 impl Auth {
-    /// The id of the user that `user` names: an id, or an email in any spelling (spec 26.2).
+    /// The id of the user that `user` names: an id, or an email in any spelling (spec 26.2). A deleted row is not found,
+    /// by its id or by an address (spec 6a, ruling 5).
     ///
     /// # Errors
     ///
@@ -325,7 +327,7 @@ impl Auth {
             .db
             .auth_read(move |conn| {
                 conn.query_row(
-                    "SELECT id FROM users WHERE id = ?1 OR (?2 IS NOT NULL AND email = ?2) LIMIT 1",
+                    "SELECT id FROM users WHERE deleted = 0 AND (id = ?1 OR (?2 IS NOT NULL AND email = ?2)) LIMIT 1",
                     params![text, email],
                     |row| row.get(0),
                 )
@@ -428,9 +430,11 @@ impl Auth {
         let given_role = patch.role.clone();
         let change = patch.name.is_some() || patch.disabled == Some(false);
         let (disabling, set_superuser) = (patch.disabled == Some(true), patch.superuser.is_some());
+        // For each actor: a deleted row is `not_found` (spec 6a, ruling 5), also for a patch that would change nothing,
+        // such as a disable of the row that a delete disabled.
+        let target = self.target_row(id)?;
         match actor {
             Actor::User { .. } => {
-                let target = self.target_row(id)?;
                 for act in patch_acts(change, disabling, given_role.as_deref(), set_superuser) {
                     allow(&self.settings, actor, Some(&target), act)?;
                 }

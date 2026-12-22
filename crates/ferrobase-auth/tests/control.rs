@@ -781,6 +781,9 @@ async fn control_user_ops() {
         })
         .expect("the row stays");
     assert_eq!(row, ("Cli User".to_string(), true, true, None));
+    // An op on the deleted row is `not_found` (spec 6a, ruling 5).
+    let gone = auth.control(&json!({"v": 1, "op": "user.disable", "args": {"user": id}})).await;
+    assert_eq!(error_code(&gone), "not_found");
     let again = auth
         .control(&json!({"v": 1, "op": "user.create", "args": {"email": "cli.user@example.test", "role": "member", "password": password}}))
         .await;
