@@ -606,4 +606,12 @@ async fn a_signed_in_client_reads_the_upload_limit() {
     let reader = scene.auth.api_token(&user, &["read"]).await;
     let (status, _, bytes) = scene.send(get(Some(&reader))).await;
     assert_eq!(status, 200, "the twin: a token with read: {:?}", json_of(&bytes));
+
+    let plain = scene.router_with(scene.caller(), PlainHttpPeers::LoopbackAnd(Vec::new()));
+    let (status, _, bytes) = send_from(&plain, "192.0.2.1:5000", get(Some(&token))).await;
+    assert_eq!((status, code(&json_of(&bytes))), (403, "insecure_transport"), "a bearer over plain HTTP from a refused peer");
+
+    let throttled = scene.router_with(Arc::new(Throttled(scene.caller())), PlainHttpPeers::loopback_only());
+    let (status, _, bytes) = send_from(&throttled, "127.0.0.1:5000", get(Some(&token))).await;
+    assert_eq!((status, code(&json_of(&bytes))), (429, "rate_limited"), "the throttle refuses");
 }

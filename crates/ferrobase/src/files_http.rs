@@ -59,6 +59,10 @@ const IDLE: Duration = Duration::from_secs(30);
 /// are dropped as they come, so the drain holds no memory.
 const DRAIN: DrainLimits = DrainLimits { bytes: u64::MAX, wait: Duration::from_secs(20), idle: Duration::from_secs(5) };
 
+/// The drain of a route whose body is small (at most 16 KiB for sign, a small JSON for push): 2 MiB or 5 s, the bounds of
+/// the package routes. A throttled client of these routes does not hold its connection for the 20 s of an upload.
+const SMALL_DRAIN: DrainLimits = DrainLimits { bytes: 2 * 1024 * 1024, wait: Duration::from_secs(5), idle: Duration::from_secs(5) };
+
 /// The name of a file whose upload has no `X-File-Name`.
 const DEFAULT_NAME: &str = "file";
 
@@ -275,15 +279,20 @@ async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
     let response = answer(&service, &parts, peer.ip(), &mut body).await;
-    finish_unread(&service.clock, body, response)
+    finish_unread_with(&service.clock, body, response, DRAIN)
 }
 
 /// A body that the answer did not read is read and dropped, and the connection closes after the answer: no unread byte
-/// makes the kernel reset it. The push routes use it too.
+/// makes the kernel reset it. The bounds are those of a small body, [`SMALL_DRAIN`]: the routes of small bodies use it
+/// (sign, limits, the push routes, the refusals of a Rust package route). Only the upload drains with [`DRAIN`].
 pub(crate) fn finish_unread(clock: &Arc<dyn Clock>, body: Option<Body>, response: Response) -> Response {
+    finish_unread_with(clock, body, response, SMALL_DRAIN)
+}
+
+fn finish_unread_with(clock: &Arc<dyn Clock>, body: Option<Body>, response: Response, limits: DrainLimits) -> Response {
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
-            drain_later_with(BodyStream::new(body), clock.clone(), DRAIN);
+            drain_later_with(BodyStream::new(body), clock.clone(), limits);
             closing(response)
         }
         _ => response,
@@ -1137,6 +1146,30 @@ mod tests {
         drain_with(frames, &ferrobase_data::SystemClock, DRAIN).await;
         assert_took(start, DRAIN.idle);
         assert!(sender.is_closed(), "the body is dropped after the drain");
+    }
+
+    /// The refusal of a route of a small body (sign, limits, push, a Rust package route) keeps the short drain: a client
+    /// that sends a frame each second is dropped after 5 s in all, not after the 20 s of an upload.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_of_a_small_body_route_keeps_the_short_drain() {
+        let (sender, mut receiver) = mpsc::channel::<Result<Bytes, io::Error>>(4);
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |context| receiver.poll_recv(context)));
+        let start = tokio::time::Instant::now();
+        let clock: Arc<dyn Clock> = Arc::new(ferrobase_data::SystemClock);
+        let response = finish_unread(&clock, Some(body), Response::new(Body::empty()));
+        assert_eq!(response.headers().get(axum::http::header::CONNECTION).map(HeaderValue::as_bytes), Some(&b"close"[..]));
+        let client = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if sender.send(Ok(Bytes::from_static(b"x"))).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let dropped = tokio::time::timeout(DRAIN.wait * 2, client).await;
+        assert!(dropped.is_ok(), "the body is dropped");
+        let took = start.elapsed();
+        assert!(took <= SMALL_DRAIN.wait + Duration::from_secs(1), "took {took:?}, the limit is {:?}", SMALL_DRAIN.wait);
     }
 
     /// G53 (a security bound): a slow client that sends a frame just before each idle limit cannot hold the connection
