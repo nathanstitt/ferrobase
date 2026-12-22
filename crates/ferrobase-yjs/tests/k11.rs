@@ -2,7 +2,8 @@
 //! a few bytes must not make it touch a large block (a `HashMap` writes its control bytes) or reserve a very large one
 //! (vendor/yrs/VENDORED.md, change 4). Each case runs in a child process (this binary again, with `K11_CASE` set on
 //! the child command only), which prints its peak memory (`getrusage`) and its time; the child asserts that the decode
-//! is `InvalidUpdate` and that the peak stays below 64 MiB.
+//! is `InvalidUpdate` and that the peak stays below 64 MiB. See `CASES` for which sites of change 4 the peak rule
+//! can see.
 //!
 //! The update bytes come from the builders of `record_tests.rs` (`item_update`, `var_uint`, `var_string`), which use
 //! no `yrs` type, so the same bytes can feed another engine (the spike `engines` subcommand runs them in y-octo).
@@ -10,6 +11,8 @@ use std::process::Command;
 use std::time::Instant;
 
 use ferrobase_yjs::{DocError, YDoc};
+use yrs::sync::awareness::AwarenessUpdate;
+use yrs::updates::decoder::Decode;
 
 use crate::record_tests::{item_update, var_string, var_uint};
 
@@ -83,6 +86,18 @@ fn case(name: &str) -> Vec<u8> {
             var_uint(0, &mut out);
             out
         }
+        // A state vector (the sync step 1 of a client, read by `YDoc::encode_diff`): 2^26 clients, with no client.
+        "state_vector_clients_2_26" => {
+            let mut out = Vec::new();
+            var_uint(1 << 26, &mut out);
+            out
+        }
+        // An awareness update: 2^26 clients, with no client.
+        "awareness_clients_2_26" => {
+            let mut out = Vec::new();
+            var_uint(1 << 26, &mut out);
+            out
+        }
         // The twin: a map of 3 entries, with its 3 entries.
         "twin_map_3" => {
             any.push(118);
@@ -97,15 +112,23 @@ fn case(name: &str) -> Vec<u8> {
     }
 }
 
-const CASES: [&str; 8] = [
-    "any_map_2_26",
-    "any_array_2_31",
-    "any_nested_maps_4x2_26",
-    "any_nested_maps_128x2_26_at_size_limit",
-    "content_any_2_31",
-    "content_json_2_30",
-    "update_clients_2_26",
-    "update_blocks_2_31",
+/// The cases, with the site of change 4 (vendor/yrs/VENDORED.md) that each one reaches. The peak rule sees a site
+/// whose reservation is a `HashMap` (sites 1, 3, 7, 8: the map writes its control bytes at the reservation). A `Vec`
+/// reservation (sites 2, 4, 5, 6) is not written, so neither macOS nor Linux counts it in the resident memory: those
+/// cases check the result only, and the mutation check of the Task 4b fix report shows that they stay green without
+/// their cap. Counting the requested bytes needs a counting `#[global_allocator]`, which is `unsafe` code (an
+/// `unsafe impl GlobalAlloc`) and is forbidden in this workspace without the owner's approval.
+const CASES: [&str; 10] = [
+    "update_clients_2_26",                    // site 1
+    "update_blocks_2_31",                     // site 2
+    "any_map_2_26",                           // site 3
+    "any_nested_maps_4x2_26",                 // site 3, nested
+    "any_nested_maps_128x2_26_at_size_limit", // site 3, at the depth and size limits
+    "any_array_2_31",                         // site 4
+    "content_json_2_30",                      // site 5
+    "content_any_2_31",                       // site 6
+    "state_vector_clients_2_26",              // site 7
+    "awareness_clients_2_26",                 // site 8
 ];
 
 /// The peak memory of this process in KiB (`ru_maxrss` is in bytes on macOS, in KiB on Linux).
@@ -142,7 +165,14 @@ fn child_body(name: &str) {
     let before = peak_kib();
     let start = Instant::now();
     let doc = YDoc::new();
-    let result = doc.apply(&update);
+    let result = if name.starts_with("state_vector_") {
+        doc.encode_diff(&update).map(|_| ())
+    } else if name.starts_with("awareness_") {
+        // `ferrobase-yjs` has no awareness function yet: the decode of `yrs` itself, mapped to the same error.
+        AwarenessUpdate::decode_v1(&update).map(|_| ()).map_err(|_| DocError::InvalidUpdate)
+    } else {
+        doc.apply(&update)
+    };
     let micros = start.elapsed().as_micros();
     let peak = peak_kib();
     println!("k11 case={name} bytes={} result={result:?} micros={micros} peak_kib_before={before} peak_kib={peak}", update.len());

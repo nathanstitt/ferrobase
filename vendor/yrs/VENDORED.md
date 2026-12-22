@@ -115,7 +115,9 @@ needs a new approval.
 - Why: the upstream `try_reserve(count)` fails only when the allocator refuses. A `HashMap` writes its control bytes
   at the reservation, so a count of 2^26 in 4 bytes touched about 128 MiB, and nested maps add up: 4 levels gave
   515 MiB from 41 bytes, and 128 levels gave 8.1 GiB from an update of 262,144 bytes (the update limit of the spec).
-  A `Vec` reservation is only address space on macOS (no resident memory); on Linux it depends on overcommit.
+  A `Vec` reservation is only address space: macOS and Linux both map a large block lazily, so it adds no resident
+  memory until written (with strict overcommit Linux refuses it, which is also `invalid_update`). The cap still
+  matters there: it keeps an input from making the allocator reserve gigabytes of address space.
 - Evidence before the change (`crates/ferrobase-yjs/tests/k11.rs`, debug test build, macOS, peak of the child
   process): `any_map_2_26` 134,112 KiB; `any_nested_maps_4x2_26` 527,520 KiB; `any_nested_maps_128x2_26_at_size_limit`
   8,500,416 KiB; `update_clients_2_26` 134,032 KiB (limit 65,536 KiB). With the cap at one byte for each map entry
@@ -124,8 +126,11 @@ needs a new approval.
   of 8 nested maps in a 64 MiB input gave a peak of 724,320 KiB (199,472 KiB before the decode). A caller must keep
   its own size limit for each input (update 262,144 bytes; the larger transfer and state inputs are not bounded by
   this change).
-- Tests: K11 `a_huge_count_is_invalid_update` (8 cases, each `invalid_update` with a child peak below 64 MiB) and its
-  twin `a_normal_count_applies`, in `crates/ferrobase-yjs/tests/k11.rs`.
+- Tests: K11 `a_huge_count_is_invalid_update` (10 cases, each `invalid_update` with a child peak below 64 MiB) and its
+  twin `a_normal_count_applies`, in `crates/ferrobase-yjs/tests/k11.rs`. The peak rule proves the `HashMap` sites
+  (1, 3, 7, 8): with its cap removed, each one's case goes over 64 MiB. It does not prove the `Vec` sites (2, 4, 5,
+  6): with their caps removed, their cases stay green, because the reservation is never written. A check of those
+  needs a counting global allocator, which is `unsafe` code and waits for the owner's approval.
 
 ### At an upgrade
 
