@@ -8,7 +8,7 @@
 //! (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
 use std::{collections::BTreeMap, fmt};
 
-use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
+use ferrobase_config::{AppKey, KeySpec, Layers, Level, NotAnObject, Place, Raw, Registry, Source, app_key, unknown_app_key};
 use ipnet::IpNet;
 use serde_json::Value;
 use url::Url;
@@ -583,26 +583,20 @@ fn provider_secrets(env: &EnvValues) -> AuthResult<ProviderSecrets> {
     Ok(ProviderSecrets(found))
 }
 
-/// The keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`) and the build's options
-/// (`reactCompiler`, `nativeAppName`, `nativeFiles`), and the packages that come from a source (`packages`, read by the
-/// base set of the app). A new key of the build goes here too.
-const PACKAGE_KEYS: [&str; 6] = ["auth", "http", "reactCompiler", "nativeAppName", "nativeFiles", "packages"];
-
-/// The shape of `"ferrobase"` in `package.json`: a key that no part of Ferrobase reads, a secret at any depth and an
-/// unknown setting are refused. The layers read the values; the places of the keys (a deployment value) are theirs.
+/// The shape of `"ferrobase"` in `package.json`: a `ferrobase` that is not an object, a key that is not in
+/// [`AppKey::ALL`], a secret at any depth and an unknown setting are refused. The layers read the values; the places of
+/// the keys (a deployment value) are theirs.
 fn check_package_shape(package_json: &Value) -> AuthResult<()> {
-    let Some(ferrobase) = package_json.get("ferrobase") else { return Ok(()) };
+    let not_an_object = |_: NotAnObject| AuthError::storage("package.json ferrobase must be an object");
     // Each key that a part of Ferrobase reads; another key is a mistake, such as a setting in the wrong place.
-    if let Some(unknown) = ferrobase.as_object().and_then(|keys| keys.keys().find(|key| !PACKAGE_KEYS.contains(&key.as_str()))) {
-        return Err(AuthError::storage(format!(
-            "package.json ferrobase.{unknown} is not a known key (the keys are {})",
-            PACKAGE_KEYS.join(", ")
-        )));
+    if let Some(unknown) = unknown_app_key(package_json).map_err(not_an_object)? {
+        let names: Vec<&str> = AppKey::ALL.iter().map(|key| key.name()).collect();
+        return Err(AuthError::storage(format!("package.json ferrobase.{unknown} is not a known key (the keys are {})", names.join(", "))));
     }
-    if let Some(auth) = ferrobase.get("auth") {
+    if let Some(auth) = app_key(package_json, AppKey::Auth).map_err(not_an_object)? {
         package_leaves("auth", auth)?;
     }
-    if let Some(http) = ferrobase.get("http") {
+    if let Some(http) = app_key(package_json, AppKey::Http).map_err(not_an_object)? {
         let Some(fields) = http.as_object() else {
             return Err(AuthError::storage("package.json ferrobase.http must be an object"));
         };

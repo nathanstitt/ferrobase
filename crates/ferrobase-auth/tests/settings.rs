@@ -7,7 +7,7 @@ use ferrobase_auth::{
     secrets::EnvValues,
     settings::{AuthSettings, SignInWith},
 };
-use ferrobase_config::Layers;
+use ferrobase_config::{AppKey, Layers};
 use serde_json::{Value, json};
 
 const PUBLIC: &str = "https://app.example.test";
@@ -559,9 +559,24 @@ fn open_proxy_ranges_are_named_and_unknown_package_keys_are_refused() {
     assert!(load(&layers(&[("http.trustedProxy", "10.0.0.0/8")], &[], &[], Value::Null)).open_trusted_proxies().is_empty());
     let message = refused(&layers(&[], &[], &[], json!({ "ferrobase": { "nope": 1 } })));
     assert!(message.contains("package.json") && message.contains("ferrobase.nope"), "{message}");
-    // The positive control: the keys that other parts of Ferrobase read.
-    let known = json!({ "ferrobase": { "auth": {}, "http": {}, "reactCompiler": false, "nativeAppName": "Notes", "nativeFiles": {}, "packages": [] } });
-    load(&layers(&[], &[], &[], known));
+    // The positive control: each key of the one list of the keys that parts of Ferrobase read.
+    let known: serde_json::Map<String, Value> = AppKey::ALL.iter().map(|key| (key.name().to_string(), json!({}))).collect();
+    load(&layers(&[], &[], &[], json!({ "ferrobase": known })));
+}
+
+/// Fix G: the keys of `ferrobase` in package.json that other parts of Ferrobase read (`pkg`, `iosBundleId`, `seed`)
+/// do not stop the load, and a `ferrobase` that is not an object is refused.
+#[test]
+fn package_json_keys_that_ferrobase_reads_load() {
+    for value in [
+        json!({ "ferrobase": { "pkg": {} } }),
+        json!({ "ferrobase": { "iosBundleId": "org.example.app" } }),
+        json!({ "ferrobase": { "seed": { "clock": "today" } } }),
+    ] {
+        load(&layers(&[], &[], &[], value));
+    }
+    let message = refused(&layers(&[], &[], &[], json!({ "ferrobase": [] })));
+    assert!(message.contains("package.json ferrobase must be an object"), "{message}");
 }
 
 /// Settings review 9: the `.env` file is opened one time and checked on the open file, as the key file is: no

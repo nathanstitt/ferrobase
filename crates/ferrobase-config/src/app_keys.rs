@@ -1,0 +1,134 @@
+//! The one list of the top keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`, `seed`),
+//! the settings of the packages (`pkg`), the packages that come from a source (`packages`), the build's options
+//! (`reactCompiler`, `nativeAppName`, `nativeFiles`) and the bundle id of `dev` on iOS (`iosBundleId`). Each reader
+//! names a variant, so a reader cannot read a key that the list does not have, and the start refuses each other key.
+//! A new key is a new variant.
+
+use serde_json::Value;
+
+/// A top key of `"ferrobase"` in `package.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppKey {
+    /// `auth`: the settings of the sign-in.
+    Auth,
+    /// `http`: the settings of the HTTP server.
+    Http,
+    /// `seed`: the settings of the seed.
+    Seed,
+    /// `pkg`: the settings of the packages.
+    Pkg,
+    /// `packages`: the packages of the app that come from a source, and the section of the package deployment keys.
+    Packages,
+    /// `reactCompiler`: the build's React Compiler option.
+    ReactCompiler,
+    /// `nativeAppName`: the name of the native app.
+    NativeAppName,
+    /// `nativeFiles`: the native files of the build.
+    NativeFiles,
+    /// `iosBundleId`: the bundle id that `dev` starts on iOS.
+    IosBundleId,
+}
+
+/// `"ferrobase"` in `package.json` is not an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotAnObject;
+
+impl AppKey {
+    /// Each key, in the order of the docs.
+    pub const ALL: [AppKey; 9] = [
+        AppKey::Auth,
+        AppKey::Http,
+        AppKey::Seed,
+        AppKey::Pkg,
+        AppKey::Packages,
+        AppKey::ReactCompiler,
+        AppKey::NativeAppName,
+        AppKey::NativeFiles,
+        AppKey::IosBundleId,
+    ];
+
+    /// The name of the key in `package.json`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            AppKey::Auth => "auth",
+            AppKey::Http => "http",
+            AppKey::Seed => "seed",
+            AppKey::Pkg => "pkg",
+            AppKey::Packages => "packages",
+            AppKey::ReactCompiler => "reactCompiler",
+            AppKey::NativeAppName => "nativeAppName",
+            AppKey::NativeFiles => "nativeFiles",
+            AppKey::IosBundleId => "iosBundleId",
+        }
+    }
+
+    /// The key of `name`, or `None` for a name that is not in the list.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|key| key.name() == name)
+    }
+}
+
+/// The object `"ferrobase"` of `package_json`, or `None` when there is none.
+fn section(package_json: &Value) -> Result<Option<&serde_json::Map<String, Value>>, NotAnObject> {
+    match package_json.get("ferrobase") {
+        None => Ok(None),
+        Some(ferrobase) => ferrobase.as_object().map(Some).ok_or(NotAnObject),
+    }
+}
+
+/// The value of `ferrobase.<key>` in `package_json`, or `None` when it is not there.
+///
+/// # Errors
+///
+/// [`NotAnObject`] when `ferrobase` is there and is not an object.
+pub fn app_key(package_json: &Value, key: AppKey) -> Result<Option<&Value>, NotAnObject> {
+    Ok(section(package_json)?.and_then(|keys| keys.get(key.name())))
+}
+
+/// The first key of `ferrobase` in `package_json` that is not in [`AppKey::ALL`], or `None`.
+///
+/// # Errors
+///
+/// [`NotAnObject`] when `ferrobase` is there and is not an object.
+pub fn unknown_app_key(package_json: &Value) -> Result<Option<&str>, NotAnObject> {
+    Ok(section(package_json)?.and_then(|keys| keys.keys().map(String::as_str).find(|name| AppKey::from_name(name).is_none())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::{AppKey, NotAnObject, app_key, unknown_app_key};
+
+    #[test]
+    fn each_name_gives_its_key() {
+        for key in AppKey::ALL {
+            assert_eq!(AppKey::from_name(key.name()), Some(key));
+        }
+        assert_eq!(AppKey::from_name("nope"), None);
+    }
+
+    #[test]
+    fn the_names_are_unique() {
+        let names: BTreeSet<&str> = AppKey::ALL.iter().map(|key| key.name()).collect();
+        let expected: BTreeSet<&str> =
+            ["auth", "http", "seed", "pkg", "packages", "reactCompiler", "nativeAppName", "nativeFiles", "iosBundleId"].into();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn the_accessor_reads_only_an_object() {
+        let package = json!({ "ferrobase": { "seed": { "clock": "today" }, "nope": 1 } });
+        assert_eq!(app_key(&package, AppKey::Seed), Ok(Some(&json!({ "clock": "today" }))));
+        assert_eq!(app_key(&package, AppKey::Pkg), Ok(None));
+        assert_eq!(unknown_app_key(&package), Ok(Some("nope")));
+        assert_eq!(app_key(&json!({}), AppKey::Auth), Ok(None));
+        assert_eq!(unknown_app_key(&json!({ "ferrobase": { "auth": {} } })), Ok(None));
+        assert_eq!(app_key(&json!({ "ferrobase": [] }), AppKey::Auth), Err(NotAnObject));
+        assert_eq!(unknown_app_key(&json!({ "ferrobase": "x" })), Err(NotAnObject));
+    }
+}
