@@ -773,8 +773,8 @@ fn check_slots(ctx: &Ctx, slots: &BTreeMap<String, Vec<SlotEntry>>) -> Checked<(
                 "a slot key is <package>.<name>, and the name must match ^[a-z][a-zA-Z0-9]{0,63}$",
             ));
         }
-        if entries.len() > MAX_SLOT_ENTRIES {
-            return Err(ctx.err("manifest_client", &field, format!("more than {MAX_SLOT_ENTRIES} entries")));
+        if !(1..=MAX_SLOT_ENTRIES).contains(&entries.len()) {
+            return Err(ctx.err("manifest_client", &field, format!("a slot key needs 1 to {MAX_SLOT_ENTRIES} entries")));
         }
         let mut seen = BTreeSet::new();
         for (index, entry) in entries.iter().enumerate() {

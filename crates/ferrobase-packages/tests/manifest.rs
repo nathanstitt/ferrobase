@@ -432,6 +432,8 @@ fn client_slot_values_are_checked() {
     let list = |count: usize| entries(Value::Array((0..count).map(|n| json!(format!("lib/e{n}"))).collect()));
     ok(&list(16));
     assert_eq!(field(list(17)), "client.slots.core.steps");
+    assert_eq!(field(list(0)), "client.slots.core.steps");
+    ok(&list(1));
 }
 
 #[test]
