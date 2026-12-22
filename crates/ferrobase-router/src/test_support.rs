@@ -372,7 +372,7 @@ async fn close(body: &[u8], shared: &Shared) -> Result<Response<Full<Bytes>>, In
 async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn Timer>) -> Result<Response<Full<Bytes>>, Infallible> {
     let (method, path) = (request.method().clone(), request.uri().path().to_string());
     let org = request.headers().get(ORG_HEADER).and_then(|value| value.to_str().ok()).map(str::to_string);
-    let body = request.into_body().collect().await.map(http_body_util::Collected::to_bytes).unwrap_or_default();
+    let body = request.into_body().collect().await.map_or_default(http_body_util::Collected::to_bytes);
     let now = u64::try_from(timer.now_ms()).unwrap_or(0);
     {
         let mut state = lock(&shared);
@@ -524,7 +524,7 @@ async fn http_answer(mut request: Request<Incoming>, shared: Arc<Shared>) -> Res
         _ => {
             let headers = header_pairs(request.headers());
             let collected = request.into_body().collect().await.map_err(std::io::Error::other)?;
-            let trailers = collected.trailers().map(header_pairs).unwrap_or_default();
+            let trailers = collected.trailers().map_or_default(header_pairs);
             let body = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
             let echo = serde_json::json!({ "line": line, "headers": headers, "body": body, "trailers": trailers });
             let mut response = http_response(200, full_body(serde_json::to_vec(&echo).unwrap_or_default()));

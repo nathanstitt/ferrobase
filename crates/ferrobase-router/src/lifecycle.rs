@@ -1491,7 +1491,7 @@ impl Inner {
             None => {
                 // No answer: the open can still succeed in the shard, so the shard holds the org (and its directory)
                 // until a close or its end says otherwise (checklist 4).
-                let error = answer.as_ref().err().map(ToString::to_string).unwrap_or_default();
+                let error = answer.as_ref().err().map_or_default(ToString::to_string);
                 tracing::error!(org = %slug, shard = %handle.name, error = %error, "the open of the org has no answer; the shard holds the org until a close");
                 self.placement.failed(slug);
                 Tried::Failed("no_answer")

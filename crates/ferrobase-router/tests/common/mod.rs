@@ -139,7 +139,7 @@ pub fn wait_child_gone(pid: u32) {
 #[cfg(target_os = "linux")]
 pub fn assert_killed(pid: u32) {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return };
-    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim).unwrap_or_default().to_string();
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map_or_default(str::trim).to_string();
     let state = field("State:");
     let pending = |name: &str| u64::from_str_radix(&field(name), 16).is_ok_and(|mask| mask & (1 << 8) != 0);
     assert!(

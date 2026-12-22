@@ -267,7 +267,7 @@ impl OrgFiles {
             Scheme::Http => "http",
             Scheme::Https => "https",
         };
-        let port = settings.public_port.map(|port| format!(":{port}")).unwrap_or_default();
+        let port = settings.public_port.map_or_default(|port| format!(":{port}"));
         format!("{scheme}://{slug}.{}{port}", settings.base_domain)
     }
 
@@ -289,7 +289,7 @@ impl OrgFiles {
             if !group.used(&plan.set, env) {
                 continue;
             }
-            let base = plan.set.get(group.prefix_key).map(|base| base.trim_matches('/')).unwrap_or_default();
+            let base = plan.set.get(group.prefix_key).map_or_default(|base| base.trim_matches('/'));
             let prefix = if base.is_empty() { row.id.clone() } else { format!("{base}/{}", row.id) };
             set.insert(group.prefix_key.to_string(), prefix);
         }

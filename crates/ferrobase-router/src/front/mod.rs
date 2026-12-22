@@ -297,7 +297,7 @@ impl Conn {
             HostRoute::Foreign => pages::unknown_host(),
             HostRoute::Reserved => pages::not_found(),
             HostRoute::Www => {
-                let port = settings.public_port.map(|port| format!(":{port}")).unwrap_or_default();
+                let port = settings.public_port.map_or_default(|port| format!(":{port}"));
                 let path = request.uri().path_and_query().map_or("/", |path| path.as_str());
                 let location = format!("{}://{}{port}{path}", scheme_text(settings.public_scheme), settings.base_domain);
                 pages::redirect(StatusCode::PERMANENT_REDIRECT, &location).unwrap_or_else(pages::bad_request)

@@ -126,7 +126,7 @@ async fn write_note(world: &World, slug: &str, name: &str) -> String {
 /// The bytes of a request `method path` with the JSON `body`, and a `Host` header of `host` (none for `None`).
 fn request(host: Option<&str>, method: &str, path: &str, body: &Value) -> Vec<u8> {
     let body = body.to_string();
-    let host = host.map(|host| format!("Host: {host}\r\n")).unwrap_or_default();
+    let host = host.map_or_default(|host| format!("Host: {host}\r\n"));
     format!(
         "{method} {path} HTTP/1.1\r\n{host}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -144,7 +144,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, bytes: &[u8]
     };
     let answer = String::from_utf8(tokio::time::timeout(HANG_GUARD, run).await.expect("the answer came")).unwrap();
     let status = answer.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or_else(|| panic!("no status: {answer}"));
-    let body = answer.split_once("\r\n\r\n").map(|(_, body)| dechunk(body)).unwrap_or_default();
+    let body = answer.split_once("\r\n\r\n").map_or_default(|(_, body)| dechunk(body));
     (status, body)
 }
 
@@ -783,8 +783,7 @@ fn e5_a_job_at_sigterm_is_reaped_and_restored_at_the_next_start() {
     let gates = parent.path().join("gates");
     let deploy = root.join("control/deploy/a1");
     let entries = |dir: &Path| -> Vec<PathBuf> {
-        let mut found: Vec<PathBuf> =
-            std::fs::read_dir(dir).map(|names| names.flatten().map(|entry| entry.path()).collect()).unwrap_or_default();
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir).map_or_default(|names| names.flatten().map(|entry| entry.path()).collect());
         found.sort();
         found
     };
@@ -915,7 +914,7 @@ async fn e6_e1_and_e5_over_the_root_helper() {
     let clean_up = crate::org_ops::KillAtDrop(job, job_start);
     assert!(!crate::org_ops::gone(job, job_start), "the held job runs");
     let job_files: Vec<PathBuf> =
-        std::fs::read_dir(world.root.join("run/jobs")).map(|names| names.flatten().map(|entry| entry.path()).collect()).unwrap_or_default();
+        std::fs::read_dir(world.root.join("run/jobs")).map_or_default(|names| names.flatten().map(|entry| entry.path()).collect());
     assert_eq!(job_files, Vec::<PathBuf>::new(), "Helper mode writes no job pid file");
     // The test ends the held job with SIGKILL (the drop of its guard), not with the time limit: the router arms the
     // limit after the helper's answer to the spawn, so a move of the clock can come before it.
@@ -949,7 +948,7 @@ async fn e2e_numbers() {
     let world = World::start(Mode::Direct).await;
     let status = |pid: u32| {
         let text = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-        let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).map(str::trim).unwrap_or_default().to_string();
+        let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).map_or_default(str::trim).to_string();
         format!("VmRSS {}, VmHWM {}, Threads {}", field("VmRSS:"), field("VmHWM:"), field("Threads:"))
     };
     world.create("acme", "basic").await;

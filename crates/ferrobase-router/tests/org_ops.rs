@@ -330,7 +330,7 @@ impl World {
     /// The HTTP status and body of `method path` (with the JSON `body`) of the org `slug`, through the router's front:
     /// the path of a client. The client is an in-memory stream with a loopback peer (no port).
     pub(crate) async fn http(&self, slug: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, String) {
-        let body = body.map(Value::to_string).unwrap_or_default();
+        let body = body.map_or_default(Value::to_string);
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {slug}.example.test\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -347,7 +347,7 @@ impl World {
         };
         let answer = String::from_utf8(tokio::time::timeout(HANG_GUARD, exchange).await.expect("the answer came")).unwrap();
         let status = answer.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap();
-        let body = answer.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
+        let body = answer.split_once("\r\n\r\n").map_or_default(|(_, body)| body.to_string());
         (status, body)
     }
 
@@ -1103,7 +1103,7 @@ fn g6_a_stop_after_the_build_keeps_the_operation() {
 #[cfg(target_os = "linux")]
 pub(crate) fn alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
-    let state = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().chars().next()).unwrap_or_default();
+    let state = stat.rsplit_once(')').map_or_default(|(_, rest)| rest.trim_start().chars().next());
     !matches!(state, Some('Z' | 'X'))
 }
 

@@ -130,9 +130,8 @@ impl Running {
             let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM);
         }
         let waited = wait_guarded(&mut self.child);
-        let text = |pipe: Option<JoinHandle<Vec<u8>>>| {
-            String::from_utf8_lossy(&pipe.map(|pipe| pipe.join().unwrap()).unwrap_or_default()).into_owned()
-        };
+        let text =
+            |pipe: Option<JoinHandle<Vec<u8>>>| String::from_utf8_lossy(&pipe.map_or_default(|pipe| pipe.join().unwrap())).into_owned();
         let (stdout, stderr) = (text(self.stdout.take()), text(self.stderr.take()));
         if let Err(message) = waited {
             panic!("{message}\n{stderr}");
@@ -237,7 +236,7 @@ fn code_of(answer: &Value) -> &str {
 
 /// The keys of the object `value`.
 fn keys(value: &Value) -> BTreeSet<String> {
-    value.as_object().map(|object| object.keys().cloned().collect()).unwrap_or_default()
+    value.as_object().map_or_default(|object| object.keys().cloned().collect())
 }
 
 /// The arguments of `user.create` of a member with the email `email`.
