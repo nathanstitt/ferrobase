@@ -430,6 +430,50 @@ fn env_file_rules() {
     assert!(error.message.contains("line 2") && !error.message.contains("SECRET_NO_EQUALS"), "{}", error.message);
 }
 
+/// A `.env` file that breaks a rule (its place, mode, type, names, size, text or lines) is a mistake in the
+/// configuration: `invalid_config` (400), not a fault of the storage.
+#[test]
+fn a_bad_env_file_is_invalid_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = dir.path().join("app");
+    let data = dir.path().join("data");
+    for each in [&app, &data] {
+        std::fs::create_dir(each).expect("mkdir");
+    }
+    let mut cases = Vec::new();
+    let open = data.join("open.env");
+    write(&open, "FERROBASE_A=1\n", 0o644);
+    cases.push(open);
+    let inside = app.join(".env");
+    write(&inside, "FERROBASE_A=1\n", 0o600);
+    cases.push(inside);
+    cases.push(data.clone());
+    let linked = data.join("linked.env");
+    write(&linked, "FERROBASE_A=1\n", 0o600);
+    std::fs::hard_link(&linked, data.join("second-name.env")).expect("a hard link");
+    cases.push(linked);
+    let large = data.join("large.env");
+    write(&large, &"#".repeat(1024 * 1024 + 1), 0o600);
+    cases.push(large);
+    let binary = data.join("binary.env");
+    std::fs::write(&binary, [0xff, 0xfe, b'\n']).expect("write");
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    cases.push(binary);
+    for (name, text) in [("no-equals.env", "FERROBASE_A\n"), ("no-name.env", "1A=x\n")] {
+        let bad = data.join(name);
+        write(&bad, text, 0o600);
+        cases.push(bad);
+    }
+    for path in &cases {
+        let error = envfile::read(path, &app, None).expect_err("a bad .env file was taken");
+        assert_eq!((error.code, error.status), ("invalid_config", 400), "{}: {}", path.display(), error.message);
+    }
+    // The twin: a file that keeps the rules is read.
+    let good = data.join("good.env");
+    write(&good, "FERROBASE_A=1\n", 0o600);
+    envfile::read(&good, &app, None).expect("the positive control");
+}
+
 // ---- The settings review of Task 4 ----
 
 /// A CSP for `script-src` with the one source `item`, in package.json.

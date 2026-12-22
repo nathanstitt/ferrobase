@@ -27,7 +27,8 @@ crates/ferrobase-packages/src/manifest.rs
 # app_keys.rs: the one accessor.
 # set.rs, manifest.rs: "ferrobase" is the peer name in the `peerVersions` of a package manifest, not the app's key.
 
-call='\.(get|get_mut|contains_key|remove|entry|pointer|pointer_mut)[[:space:]]*\([[:space:]]*"/?ferrobase'
+# The key ends at the quote, or at the `/` of a pointer: "ferrobase_x" and "ferrobase-auth" are other keys.
+call='\.(get|get_mut|contains_key|remove|entry|pointer|pointer_mut)[[:space:]]*\([[:space:]]*"/?ferrobase["/]'
 index='[]A-Za-z0-9_)][[:space:]]*\[[[:space:]]*"ferrobase"[[:space:]]*\]'
 field='^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(r#)?ferrobase[[:space:]]*:([^:]|$)'
 serde='(rename|alias)[[:space:]]*=[[:space:]]*"ferrobase"'
