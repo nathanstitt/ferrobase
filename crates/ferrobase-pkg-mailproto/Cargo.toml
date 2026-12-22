@@ -40,6 +40,8 @@ tempfile = { workspace = true, optional = true }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 zeroize = { workspace = true, optional = true }
 ferrobase-packages = { path = "../ferrobase-packages" }
+# `ConvertError` of a background call of the convert service: the adapter maps it to a reason kind (ruling 21).
+ferrobase-convert.workspace = true
 # `RegistryDecl` and `ValueFault` of the four registries.
 ferrobase-js = { path = "../ferrobase-js" }
 # The rules of the relay host, as `mail.smtp.*` of the core (`host_fault`, `is_loopback_host`).

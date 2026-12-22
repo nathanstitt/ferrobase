@@ -5,6 +5,7 @@
 
 pub mod backfill;
 pub mod dns;
+pub mod extract;
 pub mod folders;
 pub mod http;
 pub mod ids;

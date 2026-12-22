@@ -104,6 +104,7 @@ mod mail_app;
 mod mail_serve;
 mod mail_smtp;
 mod mailproto;
+mod mailproto_extract;
 mod mailproto_migration;
 mod memory_check;
 mod migrate;
