@@ -509,6 +509,79 @@ async fn an_asset_module_is_made_again_when_one_of_its_scale_files_is_deleted() 
     dev.close().await.unwrap();
 }
 
+/// An Android engine on `app`: Android keeps every scale of an asset (iOS keeps 1, 2 and 3 only).
+async fn start_android(app: &App) -> (DevNative, NativeTask) {
+    DevNative::start(&app.root, NativeDevOptions { fast_refresh: true, ..options(Platform::Android) }).await.unwrap()
+}
+
+/// Copies the fixture's `assets/<from>` to `assets/<to>` in `app`, as bytes.
+fn copy_asset(app: &App, from: &str, to: &str) -> PathBuf {
+    let path = app.root.join("assets").join(to);
+    std::fs::copy(app.root.join("assets").join(from), &path).unwrap();
+    path
+}
+
+/// Imports `assets/<name>.png` in the home page; the Android registration of the asset after that change.
+async fn import_on_android(app: &App, dev: &DevNative, name: &str) -> String {
+    let home = app.read("app/index.tsx");
+    let changed = app.write("app/index.tsx", format!("import asset from '../assets/{name}.png'\n{home}\nexport const usedAsset = asset\n"));
+    let task = dev.change(&[update(changed)]).await;
+    registration(&output(Platform::Android, &task).chunk, name)
+}
+
+/// Plan nb-g40, R12 (review item 1): the scale files of an asset are the files beside the import, also when one scale
+/// file is a link to a file in another directory, so a new scale file beside the import makes the module again.
+#[tokio::test]
+async fn a_new_scale_file_beside_an_import_whose_scale_is_a_link_makes_the_module_again() {
+    let app = App::new();
+    copy_asset(&app, "pixel.png", "linked.png");
+    std::fs::create_dir_all(app.root.join("shared")).unwrap();
+    std::fs::copy(app.root.join("assets/pixel@2x.png"), app.root.join("shared/small.png")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("shared/small.png"), app.root.join("assets/linked@0.75x.png")).unwrap();
+    let (dev, _) = start_android(&app).await;
+    let before = import_on_android(&app, &dev, "linked").await;
+    // The chunk is lowered: the scale 0.75 is printed as `.75`.
+    assert!(before.contains("scales:[.75,1],"), "{before}");
+    let created = copy_asset(&app, "pixel@2x.png", "linked@2x.png");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    let after = registration(&output(Platform::Android, &task).chunk, "linked");
+    assert!(after.contains("scales:[.75,1,2],"), "{after}");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, R12 (review ruling 2): any `@<n>x` scale that the asset takes makes the module again, not only the
+/// scales of Metro's `assetResolutions`: a new `@0.75x` file (Android's `ldpi`).
+#[tokio::test]
+async fn a_new_scale_file_of_any_scale_makes_the_module_again() {
+    let app = App::new();
+    copy_asset(&app, "pixel.png", "anyscale.png");
+    copy_asset(&app, "pixel@3x.png", "anyscale@3x.png");
+    let (dev, _) = start_android(&app).await;
+    let before = import_on_android(&app, &dev, "anyscale").await;
+    assert!(before.contains("scales:[1,3],"), "{before}");
+    let created = copy_asset(&app, "pixel@2x.png", "anyscale@0.75x.png");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    let after = registration(&output(Platform::Android, &task).chunk, "anyscale");
+    assert!(after.contains("scales:[.75,1,3],"), "{after}");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40 (review item 3): a deleted file below a class-scan directory of the style module, which is no module,
+/// gives a good build (the build after the HMR stage would scan the deleted path as an entry), and the style module is
+/// made again without the classes of the file.
+#[tokio::test]
+async fn a_deleted_class_file_that_is_no_module_makes_the_style_module_again() {
+    let app = App::new();
+    // A value that is in no other text of the chunk.
+    let classes = app.write("lib/unused-classes.tsx", "export const unused = 'pt-[7919357px]'\n");
+    let (dev, task) = start(&app).await;
+    assert!(output(Platform::Ios, &task).chunk.contains("7919357"), "the scan did not read lib/unused-classes.tsx");
+    std::fs::remove_file(&classes).unwrap();
+    let task = dev.change(&[change(classes, ChangeKind::Delete)]).await;
+    assert!(!output(Platform::Ios, &task).chunk.contains("7919357"), "the style module keeps the class of the deleted file");
+    dev.close().await.unwrap();
+}
+
 /// The lib modules of the missing-export tests: `lib/y.ts` lacks `nope`; `lib/a.ts` imports it; the home page uses
 /// `lib/a.ts`.
 fn with_a_missing_export(app: &App) {

@@ -84,6 +84,9 @@ pub(crate) struct NativeAsset {
     pub(crate) files: Vec<PathBuf>,
     /// Each file as the app shows it, for errors.
     pub(crate) shown: Vec<String>,
+    /// The canonical directory of the import, where `asset_module` looks for the scale files (a scale file that is a
+    /// link has its canonical file in `files`, which can be in another directory).
+    pub(crate) source_dir: PathBuf,
 }
 
 impl NativeAsset {
@@ -359,23 +362,17 @@ pub(crate) fn scaled_file(target: &Path) -> Option<PathBuf> {
     RESOLUTIONS.iter().map(|scale| target.with_file_name(format!("{stem}@{scale}x.{ext}"))).find(|path| path.is_file())
 }
 
-/// The files whose create, edit or delete can change the module of `asset` for `platform`, for the watch of the
-/// module in dev: each file of the asset, and each name that Metro's `assetResolutions` gives (`RESOLUTIONS` and the
-/// plain name, each with and without the platform), also when no such file exists, so that a new scale file makes the
-/// module again (plan nb-g40, R12).
-pub(crate) fn watch_files(asset: &NativeAsset, platform: Platform) -> Vec<PathBuf> {
-    let mut files = asset.files.clone();
-    let Some(dir) = asset.files.first().and_then(|file| file.parent()) else { return files };
-    let (name, kind) = (&asset.name, &asset.kind);
-    for platform_part in [String::new(), format!(".{}", platform.as_str())] {
-        files.push(dir.join(format!("{name}{platform_part}.{kind}")));
-        for scale in RESOLUTIONS {
-            files.push(dir.join(format!("{name}@{scale}x{platform_part}.{kind}")));
-        }
-    }
-    files.sort();
-    files.dedup();
-    files
+/// Whether a create, edit or delete of `path` can change the module of `asset` for `platform` (plan nb-g40, R12): `path`
+/// is in the directory of the import and its name is a file of the asset by the rule of `asset_module`
+/// (`buildAssetMap`: the same name and type, any `@<n>x` scale, with or without the platform). Names only: no file is
+/// read or checked.
+pub(crate) fn is_file_of(asset: &NativeAsset, path: &Path, platform: Platform) -> bool {
+    path.parent() == Some(asset.source_dir.as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| parse_asset_name(name, platform))
+            .is_some_and(|parsed| parsed.name == asset.name && parsed.kind == asset.kind)
 }
 
 /// The module of the asset `file` (an import's resolved path) for `platform`, and the asset.
@@ -471,8 +468,15 @@ pub(crate) fn asset_module(app: &Path, file: &Path, platform: Platform) -> Resul
         None
     };
 
-    let asset =
-        NativeAsset { dir: asset_dir(app, &canonical)?, name: requested.name, kind: requested.kind, scales, files, shown: shown_files };
+    let asset = NativeAsset {
+        dir: asset_dir(app, &canonical)?,
+        name: requested.name,
+        kind: requested.kind,
+        scales,
+        files,
+        shown: shown_files,
+        source_dir: dir_path.to_path_buf(),
+    };
     let text = |value: &str| serde_json::Value::String(value.to_string()).to_string();
     let scales_text: Vec<String> = asset.scales.iter().map(|s| js_number(*s)).collect();
     let size_text = size.map_or_else(String::new, |(w, h)| format!(", width: {}, height: {}", js_number(w), js_number(h)));
@@ -664,27 +668,33 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
-    /// Plan nb-g40, R12: the watch of an asset module names each file of the asset and each scale name that Metro
-    /// looks for, also an absent one, with and without the platform.
+    /// Plan nb-g40, R12: a file of an asset is a file in the directory of the import with the name and type of the
+    /// asset, any scale, with or without the platform; the directory of a linked scale file does not count.
     #[test]
-    fn the_watch_files_of_an_asset_are_its_files_and_each_scale_name() {
+    fn a_file_of_an_asset_is_any_scale_beside_the_import() {
         let asset = NativeAsset {
             dir: "assets".into(),
             name: "pixel".into(),
             kind: "png".into(),
-            scales: vec![1.0, 2.5],
-            files: vec![PathBuf::from("/app/assets/pixel.png"), PathBuf::from("/app/assets/pixel@2.5x.png")],
+            scales: vec![0.75, 1.0],
+            files: vec![PathBuf::from("/app/shared/small.png"), PathBuf::from("/app/assets/pixel.png")],
             shown: Vec::new(),
+            source_dir: PathBuf::from("/app/assets"),
         };
-        let found: std::collections::BTreeSet<PathBuf> = watch_files(&asset, Platform::Ios).into_iter().collect();
-        let mut expected: std::collections::BTreeSet<PathBuf> = asset.files.iter().cloned().collect();
-        for platform in ["", ".ios"] {
-            expected.insert(PathBuf::from(format!("/app/assets/pixel{platform}.png")));
-            for scale in ["1", "1.5", "2", "3", "4"] {
-                expected.insert(PathBuf::from(format!("/app/assets/pixel@{scale}x{platform}.png")));
-            }
+        for name in ["pixel.png", "pixel@2x.png", "pixel@0.75x.png", "pixel@2.5x.png", "pixel.ios.png", "pixel@3x.ios.png"] {
+            assert!(is_file_of(&asset, &Path::new("/app/assets").join(name), Platform::Ios), "{name}");
         }
-        assert_eq!(found, expected);
+        let others = [
+            "/app/assets/pixel.jpg",
+            "/app/assets/pixel.android.png",
+            "/app/assets/pixels@2x.png",
+            "/app/assets/pixel@2x.png.txt",
+            "/app/shared/pixel@2x.png",
+            "/app/assets/sub/pixel.png",
+        ];
+        for path in others {
+            assert!(!is_file_of(&asset, Path::new(path), Platform::Ios), "{path}");
+        }
     }
 
     /// A dev server serves each registered scale at the URL that React Native's `AssetSourceResolver` asks for, on
@@ -697,6 +707,7 @@ mod tests {
             kind: "png".into(),
             files: scales.iter().map(|s| PathBuf::from(format!("/a/{s}"))).collect(),
             shown: Vec::new(),
+            source_dir: PathBuf::from("/a"),
             scales,
         };
         assert_eq!(

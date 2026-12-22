@@ -25,8 +25,11 @@ use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
-    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
-    entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
+    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform,
+    assets::{self, NativeAsset},
+    bundler_options, dev_stubs,
+    entry::NativeEntry,
+    maps, native_app_name, notice, plugin, swc, worklets_version,
 };
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
@@ -570,6 +573,7 @@ impl Core {
 
     /// The body of [`DevNative::change`].
     async fn change(&self, changes: &[FileChange]) -> NativeTask {
+        let changes = &self.with_asset_modules(changes);
         let changed: FxIndexMap<PathBuf, WatcherChangeKind> = changes
             .iter()
             .map(|change| {
@@ -609,9 +613,40 @@ impl Core {
         self.take_task().await
     }
 
-    /// Whether `changes` delete a file that a module of the last build watches (a scale file of an asset, plan nb-g40
-    /// R12). The HMR stage makes the module again, but the build after it scans the deleted path as an entry, as it does
-    /// a deleted module, so the same full build follows.
+    /// `changes`, with each change of a file of a used asset that is no module (a scale file, which `asset_module`
+    /// reads and Rolldown does not load) in place of an `Update` of the asset's module, so that Rolldown loads the
+    /// module again (plan nb-g40, R12). The path itself is not given to the engine: the build would scan it as an
+    /// entry, and a deleted one could not be resolved.
+    fn with_asset_modules(&self, changes: &[FileChange]) -> Vec<FileChange> {
+        let record = lock(&self.assets);
+        let mut out: Vec<FileChange> = Vec::new();
+        for change in changes {
+            let owners: Vec<PathBuf> = if self.engine.get_module_info(&change.path.to_string_lossy()).is_some() {
+                Vec::new()
+            } else {
+                record
+                    .used
+                    .iter()
+                    .filter(|(_, asset)| assets::is_file_of(asset, &change.path, self.platform))
+                    .map(|(module, _)| PathBuf::from(module.split('?').next().unwrap_or(module)))
+                    .collect()
+            };
+            if owners.is_empty() {
+                out.push(change.clone());
+            }
+            for path in owners {
+                let named = |c: &FileChange| c.path == path;
+                if !changes.iter().any(named) && !out.iter().any(named) {
+                    out.push(FileChange { path, kind: ChangeKind::Update });
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `changes` delete a file that a module of the last build watches (a file below a class-scan directory of
+    /// the style module). The HMR stage makes the module again, but the build after it scans the deleted path as an
+    /// entry, as it does a deleted module, so the same full build follows.
     async fn deletes_a_watched_file(&self, changes: &[FileChange]) -> bool {
         let deleted: Vec<&Path> =
             changes.iter().filter(|change| change.kind == ChangeKind::Delete).map(|change| change.path.as_path()).collect();
@@ -943,6 +978,8 @@ impl Core {
         let mut record = lock(&self.assets);
         // A module of the retry list that the entry no longer reaches is not read again.
         record.retry.retain(|(module, _)| reachable.contains(module));
+        record.used.extend(loaded.iter().cloned());
+        record.used.retain(|module, _| reachable.contains(module));
         record.take(loaded, errors);
     }
 
@@ -1019,6 +1056,9 @@ struct AssetRecord {
     /// The asset modules with a file that could not be read: not in `kept`, and read again at the next build (an
     /// incremental build does not load a module that did not change).
     retry: Vec<(String, NativeAsset)>,
+    /// The asset of each asset module that the entry reaches, by module id: a change of one of its files that is no
+    /// module (a scale file) is an `Update` of its module (plan nb-g40, R12).
+    used: BTreeMap<String, NativeAsset>,
 }
 
 impl AssetRecord {
@@ -1200,6 +1240,7 @@ mod tests {
             kind: "png".into(),
             scales: vec![1.0, 2.0],
             shown: files.iter().map(|f| f.display().to_string()).collect(),
+            source_dir: PathBuf::new(),
             files,
         }
     }
