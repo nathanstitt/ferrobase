@@ -27,43 +27,67 @@ check() { # check <name> <0 when good>
     fi
 }
 
-# shellcheck source=maestro.sh
+# shellcheck source=SCRIPTDIR/maestro.sh
 source "$HERE/maestro.sh" || exit 1
 
-# connect.py <port>...: one line per port, `<port> <errno name, or connected>`, for a TCP connection to localhost.
+# connect.py <port>...: two lines per port, `<host> <port> <errno name, or connected>`, for a TCP connection to the
+# IPv4 loopback and one to the IPv6 loopback (each family on its own: `localhost` would try one of them only).
 cat > "$WORK/connect.py" << 'PY'
 import errno, socket, sys
 for port in sys.argv[1:]:
-    try:
-        socket.create_connection(('localhost', int(port))).close()
-        print(port, 'connected')
-    except OSError as error:
-        print(port, errno.errorcode.get(error.errno, error.errno))
+    for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+        connection = socket.socket(family)
+        try:
+            connection.connect((host, int(port)))
+            print(host, port, 'connected')
+        except OSError as error:
+            print(host, port, errno.errorcode.get(error.errno, error.errno))
+        finally:
+            connection.close()
 PY
 
 echo "== the sandbox of Maestro on iOS"
 # A listener of this test, on a port that the system gives: the sandbox allows each port but the adb ones. Each
 # stand-in writes its port to a FIFO and closes it; the read of the line is the wait.
 mkfifo "$WORK/port"
+# It listens on the IPv4 and the IPv6 loopback, on one port.
 python3 -I -c '
-import socket, sys
-server = socket.socket()
-server.bind(("127.0.0.1", 0))
-server.listen(8)
-with open(sys.argv[1], "w") as fifo:
-    print(server.getsockname()[1], file=fifo)
+import socket, sys, threading
 while True:
-    server.accept()[0].close()
+    server4 = socket.socket(socket.AF_INET)
+    server4.bind(("127.0.0.1", 0))
+    port = server4.getsockname()[1]
+    server6 = socket.socket(socket.AF_INET6)
+    try:
+        server6.bind(("::1", port))
+    except OSError:
+        server4.close()
+        server6.close()
+        continue
+    break
+def serve(server):
+    server.listen(8)
+    while True:
+        server.accept()[0].close()
+for server in (server4, server6):
+    threading.Thread(target=serve, args=(server,), daemon=True).start()
+with open(sys.argv[1], "w") as fifo:
+    print(port, file=fifo)
+threading.Event().wait()
 ' "$WORK/port" &
 STANDIN=$!
 read -r FREE_PORT < "$WORK/port"
-OUT=$(sandbox-exec -p "$(maestro_sandbox_profile)" python3 -I "$WORK/connect.py" 5037 5554 5555 5580 5581 5684 5685 "$FREE_PORT")
+OUT=$(/usr/bin/sandbox-exec -p "$(maestro_sandbox_profile)" python3 -I "$WORK/connect.py" 5037 5554 5555 5580 5581 5684 5685 "$FREE_PORT")
 for port in 5037 5554 5555 5580 5581 5684 5685; do
-    grep -qx "$port EPERM" <<< "$OUT"
-    check "port $port is refused in the sandbox" $?
+    for host in 127.0.0.1 ::1; do
+        grep -qx "$host $port EPERM" <<< "$OUT"
+        check "port $port of $host is refused in the sandbox" $?
+    done
 done
-grep -qx "$FREE_PORT connected" <<< "$OUT"
-check "another port is allowed" $?
+for host in 127.0.0.1 ::1; do
+    grep -qx "$host $FREE_PORT connected" <<< "$OUT"
+    check "another port of $host is allowed" $?
+done
 kill "$STANDIN" 2> /dev/null
 wait "$STANDIN" 2> /dev/null
 STANDIN=
@@ -71,9 +95,16 @@ STANDIN=
 echo "== the environment of Maestro"
 mkdir -p "$WORK/sdk/platform-tools" "$WORK/bin"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/sdk/platform-tools/adb"
-# The stand-in Maestro: it writes its arguments, the adb it finds and the SDK variables.
-printf '#!/bin/sh\necho "args $*"\necho "adb $(command -v adb || echo none)"\necho "sdk ${ANDROID_HOME:-none} ${ANDROID_SDK_ROOT:-none}"\n' \
-    > "$WORK/bin/maestro"
+# The stand-in Maestro: it writes its arguments, the adb it finds, what that adb does, the SDK variables and the PATH.
+cat > "$WORK/bin/maestro" << 'SH'
+#!/bin/sh
+echo "args $*"
+echo "adb $(command -v adb || echo none)"
+adb -P 5037 start-server > /dev/null 2>&1
+echo "start-server exit $?"
+echo "sdk ${ANDROID_HOME:-none} ${ANDROID_SDK_ROOT:-none}"
+echo "path $PATH"
+SH
 chmod +x "$WORK/sdk/platform-tools/adb" "$WORK/bin/maestro"
 run_standin() { # run_standin <platform>
     PLATFORM="$1" DEVICE=the-device MAESTRO="$WORK/bin/maestro" ANDROID_HOME="$WORK/sdk" ANDROID_SDK_ROOT="$WORK/sdk" \
@@ -82,17 +113,21 @@ run_standin() { # run_standin <platform>
 OUT=$(run_standin ios)
 grep -qx "args --device the-device test flow.yaml" <<< "$OUT"
 check "ios: Maestro gets --device and the arguments" $?
-grep -qx "adb none" <<< "$OUT"
-check "ios: no adb on the PATH of Maestro" $?
+grep -qx "adb $MAESTRO_NO_ADB_DIR/adb" <<< "$OUT"
+check "ios: the first adb on the PATH of Maestro is the one that refuses" $?
+grep -qx "start-server exit 1" <<< "$OUT"
+check "ios: an adb start-server of Maestro fails" $?
 grep -qx "sdk none none" <<< "$OUT"
 check "ios: no ANDROID_HOME or ANDROID_SDK_ROOT" $?
+grep -qx "path $MAESTRO_NO_ADB_DIR:$WORK/sdk/platform-tools:/usr/bin:/bin" <<< "$OUT"
+check "ios: the PATH keeps each directory, in order, after the one of the adb that refuses" $?
 OUT=$(run_standin android)
 grep -qx "args --device the-device test flow.yaml" <<< "$OUT"
 check "android: Maestro gets --device and the arguments" $?
 grep -qx "adb $WORK/sdk/platform-tools/adb" <<< "$OUT"
 check "android: Maestro keeps adb" $?
-grep -qx /usr/bin:/bin <<< "$(path_without_adb "/usr/bin::$WORK/sdk/platform-tools:/bin")"
-check "path_without_adb keeps the other directories in order" $?
+grep -qx "path $WORK/sdk/platform-tools:/usr/bin:/bin" <<< "$OUT"
+check "android: the PATH does not change" $?
 
 echo "== the installed Maestro on iOS"
 MAESTRO_BIN=$(command -v maestro || echo "$HOME/.maestro/bin/maestro")
