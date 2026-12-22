@@ -6,9 +6,10 @@
 //!   `group_members` (ruling 29), and after a new `mailboxes` row (its special folders, task S6).
 //!
 //! A task writes its summaries first and its cursor after, so a stop or a crash between the two does the batch again:
-//! each step is a recompute. A batch with a deleted row of the task (`row: None`: no old value is given), a follow below
-//! the horizon, a change of the followed collections and a lagged receiver all have one path (ruling 45): a full pass of
-//! the task, from the newest sequence number read before the pass, then the follow goes on.
+//! each step is a recompute. A follow below the horizon, a change of the followed collections and a lagged receiver all
+//! have one path (ruling 45): a full pass of the task, from the newest sequence number read before the pass, then the
+//! follow goes on. A deleted state row (`row: None`: no old value is given) is not a step: every state delete computes
+//! its summary in the same transaction (see `threads_batch`).
 //!
 //! At the start, the follower reads the newest number, runs the start reconcile, then runs the full pass of each task
 //! whose cursor is absent, above the newest number (a copy of an older database), or of another database (the database
@@ -403,14 +404,23 @@ fn full_pass_blocking(inst: &MailInstance, task: FollowTask, stopped: &dyn Fn() 
 }
 
 /// Blocking. One batch of the thread task: the summary of each thread of a changed `states` row, computed again (a draft
-/// has no thread and changes no summary); a deleted state row starts a full pass (ruling 45). Then the cursor.
+/// has no thread and changes no summary). Then the cursor.
+///
+/// A deleted state row is not a step of the task: every state delete computes its summary in the same transaction (S3/S4
+/// review item 4). The paths that delete a state row are `delete_message` (the state goes by cascade, and the summary
+/// of its thread is computed again in its write), the delete of a folder (only an empty folder, which holds no state),
+/// and the delete of a mailbox or a thread (its summaries go by cascade too). The delete of a user takes only the
+/// state rows of its drafts, which are in no summary. A new path that deletes a state row must keep this invariant.
 fn threads_batch(inst: &MailInstance, batch: &ChangeBatch, after: u64, stopped: &dyn Fn() -> bool) -> Result<Step, Failed> {
     let mut threads = BTreeSet::new();
     for change in changes_in(batch, after, &[STATES]) {
-        let Some(row) = &change.row else {
-            // Ruling 45: a delete gives no old row, so its thread is not known.
-            return full_pass_blocking(inst, FollowTask::Threads, stopped);
-        };
+        // A delete gives no old row; its summary was computed in its own write (see above).
+        let Some(row) = &change.row else { continue };
+        if let Some(mailbox) = text(row, "mailbox")
+            && inst.threads_fault(mailbox)
+        {
+            return Err(Failed("mail_threads_failed".to_string()));
+        }
         if let Some(thread) = text(row, "thread") {
             threads.insert(thread.to_string());
         }

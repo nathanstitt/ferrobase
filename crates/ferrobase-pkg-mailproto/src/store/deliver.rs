@@ -704,7 +704,9 @@ fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
 /// Blocking. Deletes the index row `message` for each member of its mailbox (the state is shared); in the same batch its
 /// state row goes (cascade), the counters of its mailbox and its thread go down (each with the `_version` that was read),
 /// so the quota is free at once, and the one `thread_states` row of its thread is computed again. The last message of a
-/// thread deletes the thread. A draft has no thread: only the row and the counters change. The blob is not deleted: the delete frees the `raw` and `html` files,
+/// thread deletes the thread. A draft has no thread: only the row and the counters change. Every state delete computes
+/// its summary in the same transaction: the thread task of the follower ignores a state delete, so the summary write here
+/// is the only one. The blob is not deleted: the delete frees the `raw` and `html` files,
 /// and the files trim removes a blob that no row names (ruling 31). A `Stale` answer reads again, at most
 /// [`MAX_RETRIES`] times.
 ///

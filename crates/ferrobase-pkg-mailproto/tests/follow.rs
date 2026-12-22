@@ -22,7 +22,9 @@ use ferrobase_pkg_mailproto::follower::{EVENTS, FollowCounts, FollowTask, cursor
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
-use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
+use ferrobase_pkg_mailproto::store::deliver::{
+    CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, delete_message, store_copy,
+};
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
 use tokio::task::JoinHandle;
@@ -519,10 +521,29 @@ async fn an_unstamped_write_is_not_missed() {
     started.stop().await;
 }
 
-/// F8 (fix round 2, item 1; security T8b): bob's state row of `m1` is deleted, so the thread task does a full pass. The
-/// pass fails for `support` one time (the test seam writes nothing, so the horizon stays). The pass writes no cursor: the
-/// stored cursor is not past the delete, and bob keeps the summary of the deleted row. The next event gives a full pass
-/// again, and the summary is gone.
+/// S3/S4 review item 4: every state delete computes its summary in the same transaction (`delete_message`), so the
+/// thread task ignores a state delete and runs no full pass for it. After a delete of `m2`, the summary of the thread is
+/// right (one message), and the thread task ran no full pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_delete_needs_no_full_pass() {
+    let fx = fixture().await;
+    let one = fx.deliver("m1", "plan", T0).await;
+    let two = fx.deliver("m2", "Re: plan", T0 + 1).await;
+    assert_eq!(one.thread, two.thread, "the reply joins the thread");
+    let started = fx.start().await;
+    assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "total"), 2);
+    let before = *started.inst.follow_counts().borrow();
+
+    delete_message(&fx.system(), &test_id("m2")).expect("the delete");
+    let counts = started.wait_cursor(FollowTask::Threads, fx.marker("d-marker")).await;
+    assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "total"), 1, "the summary of the message that stays");
+    assert_eq!(counts.threads.full_passes, before.threads.full_passes, "no full pass for a state delete: {counts:?}");
+    started.stop().await;
+}
+
+/// F8 (fix round 2, item 1; security T8b): bob marks `m1` seen, a batch of the thread task. The step fails for `support`
+/// one time (the test seam writes nothing, so the horizon stays). The step writes no cursor: the stored cursor is not
+/// past the change, and the summary is stale. The next event gives a full pass, and the summary has the change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_pass_writes_no_cursor() {
     let fx = fixture().await;
@@ -537,29 +558,28 @@ async fn a_failed_pass_writes_no_cursor() {
     let before = *started.inst.follow_counts().borrow();
     let horizon = fx.h.database().horizon().expect("the horizon");
     let below = fx.h.database().seq().expect("the sequence number");
-    fx.system().delete(STATES, &one.bob_state, None).expect("the delete");
-    let counts = started
-        .wait(|counts| counts.threads.failures > before.threads.failures || counts.threads.full_passes > before.threads.full_passes)
-        .await;
-    assert!(!armed.load(Ordering::SeqCst), "the pass met the fault");
+    let changed = fx.bob_sets(&one.bob_state, "seen");
+    // The step of the change fails, or (with no fault) the cursor passes the change.
+    let counts = started.wait(|counts| counts.threads.failures > before.threads.failures || counts.threads.cursor >= changed).await;
+    assert!(!armed.load(Ordering::SeqCst), "the step met the fault");
     let stored = fx.stored_cursor(FollowTask::Threads).expect("a cursor");
-    assert!(stored <= below, "the failed pass wrote no cursor past the delete: {stored} {below}");
-    assert!(fx.bob_summary(&one.thread).is_some(), "the failed pass left the summary");
+    assert!(stored <= below, "the failed step wrote no cursor past the change: {stored} {below}");
+    assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "unread"), 1, "the failed step left the summary");
     assert_eq!(counts.threads.failures, before.threads.failures + 1, "{counts:?}");
     assert_eq!(fx.h.database().horizon().expect("the horizon"), horizon, "the fault did not raise the horizon");
 
     let seq = fx.marker("d-marker");
     let counts = started.wait_cursor(FollowTask::Threads, seq).await;
-    assert!(fx.bob_summary(&one.thread).is_none(), "the next pass removed the summary");
+    assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "unread"), 0, "the next pass has the change");
     assert_eq!(int_of(&fx.bob_summary(&two.thread).expect("the summary"), "unread"), 1, "bob keeps the summary of m2");
     assert!(counts.threads.full_passes > before.threads.full_passes, "the next event gave a full pass: {counts:?}");
     started.stop().await;
 }
 
-/// F8b (fix round 3): the summaries of `support` fail at each pass. Bob's state row of `m1` is deleted, and the thread task is
+/// F8b (fix round 3): the summaries of `support` fail at each step. Bob's state row of `m1` changes, and the thread task is
 /// held at that batch while more events wait. After the release, one full pass covers each waiting event: the failed
-/// passes are 2 (the batch of the delete, then one for the rest), not one for each event. With the fault gone, the next
-/// event gives a full pass, and the summary of the deleted row is gone.
+/// steps are 2 (the batch of the change, then one pass for the rest), not one for each event. With the fault gone, the
+/// next event gives a full pass, and the summary has the change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_events_share_one_full_pass() {
     const WAITING: usize = 10;
@@ -581,9 +601,9 @@ async fn waiting_events_share_one_full_pass() {
     let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
     let (release, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));
-    let deleted = one.bob_state.clone();
+    let changed = one.bob_state.clone();
     started.inst.set_batch_hook(Arc::new(move |task, batch| {
-        if task == FollowTask::Threads && batch.changes.iter().any(|change| change.id == deleted) {
+        if task == FollowTask::Threads && batch.changes.iter().any(|change| change.id == changed) {
             let _ = held_tx.send(());
             // A failure path only: the test sends the release.
             let released = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
@@ -592,7 +612,7 @@ async fn waiting_events_share_one_full_pass() {
     }));
     let before = *started.inst.follow_counts().borrow();
     let mut receiver = started.inst.changes();
-    fx.system().delete(STATES, &one.bob_state, None).expect("the delete");
+    fx.system().update(STATES, &one.bob_state, row(&[("seen", Value::Bool(true))]), None).expect("the change of m1");
     tokio::time::timeout(HANG_GUARD, held.recv()).await.expect("the thread task is held").expect("the hook");
     for number in 0..WAITING {
         // The value changes at each write (an equal value writes nothing): false first, true last.
@@ -610,12 +630,12 @@ async fn waiting_events_share_one_full_pass() {
     let counts = started.wait(|counts| counts.threads.failures >= before.threads.failures + 2).await;
     assert_eq!(counts.threads.failures, before.threads.failures + 2, "one full pass covers the waiting events: {counts:?}");
     assert_eq!(counts.threads.full_passes, before.threads.full_passes, "{counts:?}");
-    assert!(fx.bob_summary(&one.thread).is_some(), "the failed passes left the summary");
+    assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "unread"), 1, "the failed steps left the summary");
 
     faulty.store(false, Ordering::SeqCst);
     let seq = toggle(false);
     let counts = started.wait_cursor(FollowTask::Threads, seq).await;
-    assert!(fx.bob_summary(&one.thread).is_none(), "the pass after the fault removed the summary");
+    assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "unread"), 0, "the pass after the fault has the change");
     assert_eq!(counts.threads.full_passes, before.threads.full_passes + 1, "{counts:?}");
     assert_eq!(counts.threads.failures, before.threads.failures + 2, "{counts:?}");
     started.stop().await;

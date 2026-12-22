@@ -50,7 +50,8 @@ pub struct MailInstance {
     /// A test seam (feature `test-support`): it runs before each batch of a task of the follow.
     #[cfg(feature = "test-support")]
     batch_hook: Mutex<Option<BatchHook>>,
-    /// A test seam (feature `test-support`): the summaries of a full pass fail for each mailbox for which it gives `true`.
+    /// A test seam (feature `test-support`): the summaries of the thread task fail for each mailbox for which it gives
+    /// `true` (see [`ThreadsFault`]).
     #[cfg(feature = "test-support")]
     threads_fault: Mutex<Option<ThreadsFault>>,
     /// What the extraction task did (Task 12).
@@ -73,8 +74,8 @@ pub struct MailInstance {
 #[cfg(feature = "test-support")]
 pub type BatchHook = Arc<dyn Fn(FollowTask, &ChangeBatch) + Send + Sync>;
 
-/// The test seam of the full thread pass: it gets the id of a mailbox, and `true` makes the summaries of that mailbox
-/// fail.
+/// The test seam of the thread task: it gets the id of a mailbox, and `true` makes the summaries of that mailbox fail, in
+/// a full pass and in a batch with a changed state row of the mailbox.
 /// It writes nothing, so it does not change the horizon of the database.
 #[cfg(feature = "test-support")]
 pub type ThreadsFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -286,13 +287,13 @@ impl MailInstance {
         let _ = (task, batch);
     }
 
-    /// Sets the test seam of the full thread pass (feature `test-support`): see [`ThreadsFault`].
+    /// Sets the test seam of the thread task (feature `test-support`): see [`ThreadsFault`].
     #[cfg(feature = "test-support")]
     pub fn set_threads_fault(&self, fault: ThreadsFault) {
         *self.threads_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
     }
 
-    /// Whether the test seam makes the summaries of `mailbox` in a full pass fail (feature `test-support`; else `false`).
+    /// Whether the test seam makes the summaries of `mailbox` fail (feature `test-support`; else `false`).
     pub(crate) fn threads_fault(&self, mailbox: &str) -> bool {
         #[cfg(feature = "test-support")]
         {
