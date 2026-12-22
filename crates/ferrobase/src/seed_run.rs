@@ -30,11 +30,11 @@ use ferrobase_data::{
     Database, HookTimer, PackageName, SystemClock,
     files::Files,
     package_scope::{PackageDb, PackageScope},
-    seed::{SeedClock, SeedSource, seed_user_id},
+    seed::{SeedClock, SeedSource, day_text, seed_user_id},
 };
 use ferrobase_js::{
     CallError, Class, Jobs, Pool, PoolSettings, SeedTimers,
-    seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
+    seed::{SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
 };
 use ferrobase_packages::rust_package::{RustPackage, SeedContext};
 use zeroize::Zeroizing;
@@ -246,6 +246,7 @@ async fn fresh(
 ) -> anyhow::Result<SeedReport> {
     let FreshPool { settings, counts } = pool;
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
+    let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);
@@ -274,7 +275,7 @@ async fn fresh(
         jobs: started.jobs.clone(),
         clock: Some(source.clock()),
         env,
-        utc_offset_minutes,
+        anchor,
         limit,
     };
     let report = drive.run().await;
@@ -295,6 +296,7 @@ async fn in_place(
     terms: Terms,
 ) -> anyhow::Result<SeedReport> {
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
+    let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit);
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
@@ -324,7 +326,7 @@ async fn in_place(
         jobs: handles.jobs.clone(),
         clock: None,
         env,
-        utc_offset_minutes,
+        anchor,
         limit,
     };
     let report = drive.run().await;
@@ -347,8 +349,9 @@ struct Drive<'a> {
     /// The seed clock of a fresh run, which the drain moves; `None` in place.
     clock: Option<Arc<SeedClock>>,
     env: SeedEnv,
-    /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
-    utc_offset_minutes: i16,
+    /// The anchor of `ctx.clock`: the UTC day of the start of the seed clock and `seed.utcOffsetMinutes`. It is the same for
+    /// each package of the run.
+    anchor: SeedClockInfo,
     limit: Duration,
 }
 
@@ -381,7 +384,7 @@ impl Drive<'_> {
                     event = "seed_done",
                     env = %report.env,
                     run,
-                    utc_offset_minutes = self.utc_offset_minutes,
+                    utc_offset_minutes = self.anchor.utc_offset_minutes,
                     deleted = report.deleted,
                     kept = report.kept,
                     released = report.released,
@@ -418,7 +421,7 @@ impl Drive<'_> {
         let with_seed = self.pool.registrations();
         let mut seeded = Vec::new();
         for package in &self.app.packages {
-            let info = SeedRunInfo { env: self.env.clone(), run };
+            let info = SeedRunInfo { env: self.env.clone(), run, clock: self.anchor.clone() };
             if let Some(rust) = package.rust() {
                 if !rust.decl().has_seed {
                     continue;

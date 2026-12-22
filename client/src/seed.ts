@@ -2,6 +2,7 @@
 // The imports of `ferrobase:server` are types only. The one import at run time is `./seed-clock.js`, a pure module with no
 // import of its own, so a seed bundle, a browser and a Node test can all load this module.
 import type { db, files, log } from 'ferrobase:server'
+import type { DaySpec, SeedInterval } from './seed-clock.js'
 
 export { at, dayAt } from './seed-clock.js'
 export type { DaySpec, SeedAnchor, SeedInterval } from './seed-clock.js'
@@ -35,12 +36,35 @@ export interface SeedUserRecord {
 }
 
 /**
+ * The seed clock of a run (`ctx.clock`). It is frozen, and it is the same for each package of the run: it does not change
+ * when `Date` moves. It fits `SeedAnchor`, so `at(interval, ctx.clock)` of this module gives the same value as
+ * `ctx.clock.at(interval)`.
+ */
+export interface SeedClock {
+    /** The anchor day, `YYYY-MM-DD`: the UTC day of the seed clock (`seed.clock`). For `seed.clock = fixed` it is `2026-01-01`. */
+    readonly day: string
+    /** Midnight of the anchor day is UTC midnight minus this number of minutes (`seed.utcOffsetMinutes`, -840 to 840). */
+    readonly utcOffsetMinutes: number
+    /**
+     * The moment (ms since the epoch, a whole minute) that `interval` gives from midnight of the anchor day, such as
+     * `-1d`, `+10m` or `+1d10m`. `day` (`YYYY-MM-DD`) replaces the anchor day; the offset stays. For example, 10:00 on
+     * the first day of last month is `ctx.clock.at('+10h', ctx.clock.dayAt({ months: -1, day: 1 }))`. A bad interval or
+     * day throws `invalid_seed_date`.
+     */
+    at(interval: SeedInterval, day?: string): number
+    /** The day (`YYYY-MM-DD`) that `spec` gives from the anchor day. A bad spec throws `invalid_seed_date`. */
+    dayAt(spec: DaySpec): string
+}
+
+/**
  * What a seed gets. A seed gives the same rows at each run, so it has no network, no timer, no mail and no push:
  * `fetch`, `setTimeout`, `setInterval`, `mail.send` and `push.send` throw `unavailable_here`.
  */
 export interface SeedContext {
     /** The name of the environment (ruling 13), such as `test` or `demo`. */
     env: string
+    /** The seed clock of the run: dates relative to the anchor day. */
+    clock: SeedClock
     /** A stable id for `key` in this package and environment (ruling 31). A key that is empty, over 200 bytes or has a control character throws `seed_id_key`. */
     id(key: string): string
     /**

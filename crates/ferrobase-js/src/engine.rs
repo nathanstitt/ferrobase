@@ -33,6 +33,7 @@ use crate::runtime::{
     Budget, Control, JS_STACK_BYTES, Message, Open, Start, State, load_error, note_kept, rejection_tracker, set_natives,
     set_package_natives,
 };
+use crate::seed_clock::{SEED_CLOCK_MODULE, SEED_CLOCK_TEXT};
 use crate::table::MAX_REGISTRATIONS;
 use crate::web::INSTANCE_MODULE;
 use crate::{Bundle, BundlePackage, LoadError, RawRegistration, RegistrationKind, TraceContext};
@@ -298,12 +299,16 @@ impl Unit {
         Ok(raw)
     }
 
-    /// Sets the shared natives and evaluates `ferrobase:runtime` (its synchronous part). Gives the function `stage` of the
-    /// module, read from its namespace: no code of a package can import the module, so only Rust holds it.
+    /// Sets the shared natives, declares `ferrobase:seed-clock`, and evaluates `ferrobase:runtime` (its synchronous part),
+    /// which imports it. Gives the function `stage` of the module, read from its namespace: no code of a package can import
+    /// the module, so only Rust holds it.
     async fn start_runtime(&self) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
         self.context
             .with(|ctx| -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
                 set_natives(&ctx, &self.state)?;
+                // Declared, not evaluated: it is evaluated as the import of the runtime module, the one module that the
+                // resolver lets import it. The loader never serves it.
+                Module::declare(ctx.clone(), SEED_CLOCK_MODULE, SEED_CLOCK_TEXT).map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
                 let (declared, promise) = Module::declare(ctx.clone(), RUNTIME_MODULE, crate::web::runtime_module())
                     .and_then(Module::eval)
                     .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
