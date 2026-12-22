@@ -32,6 +32,7 @@ The signatures and the attachment bytes are not real:
 | `own-ar.eml` | Two `Authentication-Results` headers of `mx.example.test` (one folded, with a comment), one of `other.test` |
 | `dkim-signed.eml` | A `DKIM-Signature` header (folded) |
 | `smime-signed.eml` | `multipart/signed` with a preamble and a `application/pkcs7-signature` part |
+| `search-docx.eml` | `multipart/mixed` (Task 13): a text part and a real DOCX that holds the word `quarterly` and not the word `quarter` (`docs/a.docx` with "the first quarter of" changed to "the first season of"); the from name `Wilhelmina` and the subject word `Budget` are in no other field |
 | `served.eml` | `multipart/mixed` (Task 10): a text part, an inline SVG with a script, an inline HTML part that is not the body, and a text attachment whose RFC 2231 name has CR, LF and NUL |
 
 ## Documents of the extraction adapter (`docs/`, Task 11b)

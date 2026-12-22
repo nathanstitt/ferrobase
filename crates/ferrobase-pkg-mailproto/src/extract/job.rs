@@ -65,7 +65,7 @@ fn stopped_failure() -> PackageError {
 }
 
 /// The parse limits of the settings of `inst`.
-fn parse_limits(inst: &MailInstance) -> ParseLimits {
+pub(crate) fn parse_limits(inst: &MailInstance) -> ParseLimits {
     let settings = &inst.settings;
     ParseLimits {
         max_parts: usize::try_from(settings.max_indexed_parts).unwrap_or(usize::MAX),

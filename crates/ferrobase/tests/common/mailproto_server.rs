@@ -15,6 +15,7 @@ use std::{
 };
 
 use ferrobase_data::test_id;
+use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::{Value, json};
 
 use super::common::{EXAMPLE, PUBLIC_URL, Server, auth_json, ferrobase_test};
@@ -230,14 +231,74 @@ impl MailServer {
         for (name, value) in headers {
             request = request.set(name, value);
         }
-        let response = match request.send_string(body) {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(error) => panic!("{method} {path}: {error}"),
-        };
-        let status = response.status();
-        let content_type = response.header("content-type").unwrap_or("").to_string();
-        Answer { status, content_type, body: response.into_string().unwrap() }
+        answer_of(request.send_string(body), &format!("{method} {path}"))
+    }
+
+    /// Delivers the fixture file `fixture` of `crates/ferrobase-pkg-mailproto/tests/fixtures/` to the personal mailbox of
+    /// `user` (an id of [`MailServer::make_user`]) with the test route `POST /api/mailproto/_test/deliver/{user}` (an
+    /// inbound copy; the route sends the id to the extraction job); gives the id of the message.
+    pub fn deliver_fixture(&self, user: &str, fixture: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-mailproto/tests/fixtures").join(fixture);
+        let raw = std::fs::read(&path).unwrap_or_else(|error| panic!("the fixture {}: {error}", path.display()));
+        let url = format!("{}/api/mailproto/_test/deliver/{user}", self.url());
+        let answer = answer_of(ureq::post(&url).timeout(HANG_GUARD).send_bytes(&raw), &url);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let messages = answer.json()["messages"].as_array().cloned().unwrap_or_default();
+        assert_eq!(messages.len(), 1, "one copy: {}", answer.body);
+        messages[0].as_str().unwrap_or_else(|| panic!("an id: {}", answer.body)).to_string()
+    }
+
+    /// Waits until the extraction job wrote the text of at least `count` messages (the test route
+    /// `GET /api/mailproto/_test/extracted/{count}`); gives the count that the job wrote.
+    pub fn extracted(&self, count: u64) -> u64 {
+        let url = format!("{}/api/mailproto/_test/extracted/{count}", self.url());
+        let answer = answer_of(ureq::get(&url).timeout(HANG_GUARD).call(), &url);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        answer.json()["done"].as_u64().unwrap_or_else(|| panic!("a count: {}", answer.body))
+    }
+
+    /// The ids of the rows of `collection` that a sync subscription of `session` with the search `text` gives (`prefix`:
+    /// the last word is a prefix), newest id first.
+    pub fn search(&self, session: &Session, collection: &str, text: &str, prefix: bool) -> Vec<String> {
+        let port = self.port_of_url();
+        let search = json!({ "text": text, "prefix": prefix });
+        let order = json!([{ "field": "id", "direction": "desc", "nulls": "last" }]);
+        let answer = in_runtime(async move {
+            let (mut client, ready) = Client::connect_with_token(port, &session.token).await;
+            assert_eq!(ready["t"], "ready", "{ready}");
+            client.sub_search("search", collection, Value::Null, search, order, 100).await
+        });
+        assert_eq!(answer["t"], "snapshot", "{answer}");
+        let rows = answer["rows"].as_array().unwrap_or_else(|| panic!("rows: {answer}"));
+        rows.iter().map(|row| row["id"].as_str().unwrap_or_else(|| panic!("an id: {row}")).to_string()).collect()
+    }
+
+    /// The rows of `collection` that a sync subscription of `session` with no filter gives.
+    pub fn rows(&self, session: &Session, collection: &str) -> Vec<Value> {
+        let port = self.port_of_url();
+        let answer = in_runtime(async move {
+            let (mut client, ready) = Client::connect_with_token(port, &session.token).await;
+            assert_eq!(ready["t"], "ready", "{ready}");
+            client.send(json!({ "t": "sub", "id": "rows", "collection": collection, "where": null })).await;
+            client.answer_of("rows").await
+        });
+        assert_eq!(answer["t"], "snapshot", "{answer}");
+        answer["rows"].as_array().cloned().unwrap_or_else(|| panic!("rows: {answer}"))
+    }
+
+    /// The `writeResult` of a sync write of `ops` by `session`.
+    pub fn sync_write(&self, session: &Session, ops: Value) -> Value {
+        let port = self.port_of_url();
+        in_runtime(async move {
+            let (mut client, ready) = Client::connect_with_token(port, &session.token).await;
+            assert_eq!(ready["t"], "ready", "{ready}");
+            client.write("write", ops).await
+        })
+    }
+
+    /// The port of the HTTP server.
+    fn port_of_url(&self) -> u16 {
+        self.url().rsplit(':').next().and_then(|port| port.parse().ok()).unwrap_or_else(|| panic!("a port in {}", self.url()))
     }
 
     /// Stops the server in order, and gives its whole log.
@@ -245,6 +306,24 @@ impl MailServer {
         drop(self.server.take());
         self.log.take().map_or_default(|log| log.join().unwrap())
     }
+}
+
+/// The [`Answer`] of a ureq result; an error status is an answer too. `what` names the request in a panic.
+fn answer_of(result: Result<ureq::Response, ureq::Error>, what: &str) -> Answer {
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{what}: {error}"),
+    };
+    let status = response.status();
+    let content_type = response.header("content-type").unwrap_or("").to_string();
+    Answer { status, content_type, body: response.into_string().unwrap() }
+}
+
+/// The output of `step` in a runtime of its own; `HANG_GUARD` is a failure.
+fn in_runtime<T>(step: impl Future<Output = T>) -> T {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, step).await.expect("the sync step ends within HANG_GUARD") })
 }
 
 impl Drop for MailServer {

@@ -6,6 +6,8 @@
 pub(crate) mod decode;
 pub mod html;
 pub mod parts;
+#[cfg(feature = "test-support")]
+mod test_routes;
 
 use std::sync::Arc;
 
@@ -41,6 +43,9 @@ pub fn routes(inst: Arc<MailInstance>) -> Router {
             router = router.route(&format!("{path}/{{*rest}}"), any(not_served));
         }
     }
+    // The test routes (feature `test-support`; a release build has none): loopback peers only (security T13).
+    #[cfg(feature = "test-support")]
+    let router = router.merge(test_routes::routes());
     router.with_state(inst)
 }
 
