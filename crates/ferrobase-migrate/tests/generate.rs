@@ -789,6 +789,41 @@ fn a_new_yjs_field_needs_no_backfill() {
     assert_shape(&conn, &text_field);
 }
 
+/// Ruling I3d (Task 6): a type change to or from `yjs` is refused, also with `--allow-cast`: no conversion maps values to
+/// document ids or back. The twin: a rename that keeps the type moves the documents, and a drop drops them (I4).
+#[test]
+fn a_type_change_to_or_from_yjs_is_refused() {
+    let yjs = |name: &str| notes(&format!(r#"{TITLE}, "{name}": {{"type": "yjs", "required": true, "protectedKeys": []}}"#), "");
+    let text = notes(&format!(r#"{TITLE}, "body": {{"type": "text", "required": false}}"#), "");
+    let conn = database(&text, "");
+    for flags in [&[][..], &["--allow-cast notes.body", "--allow-lossy notes.body"][..]] {
+        assert_eq!(
+            error(&conn, &yjs("body"), flags),
+            "notes.body changes its type from text to yjs: a field cannot change to or from yjs; drop the field and add it again"
+        );
+    }
+    let conn = database(&yjs("body"), "");
+    assert_eq!(
+        error(&conn, &text, &["--allow-cast notes.body"]),
+        "notes.body changes its type from yjs to text: a field cannot change to or from yjs; drop the field and add it again"
+    );
+    // The twins: the same type under a new name, and a drop.
+    let m = migration(&conn, &yjs("content"), &["--rename notes.body:notes.content"]);
+    assert_eq!(
+        m.files_on_up.iter().map(FileStep::line).collect::<Vec<_>>(),
+        ["-- This step moves the documents of: notes/notes.body to notes/notes.content"]
+    );
+    assert_eq!(
+        m.files_on_down.iter().map(FileStep::line).collect::<Vec<_>>(),
+        ["-- This step moves the documents of: notes/notes.content to notes/notes.body"]
+    );
+    let none = notes(TITLE, "");
+    let m = migration(&conn, &none, &["--allow-drop notes.body"]);
+    assert_eq!(m.files_on_up.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step drops the documents of: notes/notes.body"]);
+    // The down adds the field again with a new document for each row.
+    assert_eq!(m.files_on_down.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step makes the documents of: notes/notes.body"]);
+}
+
 #[test]
 fn two_decisions_for_one_path_are_an_error() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");

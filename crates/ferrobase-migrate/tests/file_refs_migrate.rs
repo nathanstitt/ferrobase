@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use ferrobase_data::files::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
 use ferrobase_data::{
-    CollectionName, Database, Durability, Op, Options, PackageName, Row, RowId, Schema, TestClock, Value, test_id, test_user,
+    AppendBatch, BatchSource, CollectionName, Database, DocTarget, DocumentId, Durability, Op, Options, PackageName, Row, RowId, Schema,
+    TestClock, Value, test_id, test_user,
 };
 use ferrobase_migrate::{Decisions, MigrationFile, PackageMigrations, down, generate, read_shape, render, up};
+use rusqlite::OptionalExtension;
 
 const NOW: i64 = 1_796_860_800_000;
 
@@ -27,6 +29,20 @@ fn schema(collection: &str, field: Option<&str>) -> Schema {
     let text = format!(
         r#"{{ "formatVersion": 7, "collections": {{ "{collection}": {{
             "fields": {{ {file} "title": {{ "type": "text", "required": false }} }},
+            "indexes": [], {RULES} }} }} }}"#
+    );
+    Schema::from_compiled(&package(), &text).unwrap()
+}
+
+/// The schema of the package with one collection `collection`: the `yjs` field `field` (none for `None`), the `file`
+/// field `photo` and the text field `title`.
+fn yjs_schema(collection: &str, field: Option<&str>) -> Schema {
+    let yjs = field.map_or_else(String::new, |field| format!(r#""{field}": {{ "type": "yjs", "required": true, "protectedKeys": [] }},"#));
+    let text = format!(
+        r#"{{ "formatVersion": 7, "collections": {{ "{collection}": {{
+            "fields": {{ {yjs}
+                "photo": {{ "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] }},
+                "title": {{ "type": "text", "required": false }} }},
             "indexes": [], {RULES} }} }} }}"#
     );
     Schema::from_compiled(&package(), &text).unwrap()
@@ -111,6 +127,60 @@ impl Fx {
             Ok(FilesAnswer::Hashes(hashes)) => hashes,
             other => panic!("the trash page gave {other:?}"),
         }
+    }
+
+    /// Inserts the rows `records` into `demo/notes` as the user `u1`; each gets a new document.
+    fn insert_notes(&self, records: &[&str]) {
+        let user = test_user(test_id("u1"), "member");
+        for record in records {
+            let row: Row = [("id".to_string(), Value::Text(test_id(record)))].into_iter().collect();
+            self.db.write(&user, vec![Op::Insert { collection: name("notes"), row }]).unwrap();
+        }
+    }
+
+    /// The document of the row `record` of `collection` in `field`, from the table of documents.
+    fn document(&self, collection: &str, record: &str, field: &str) -> Option<String> {
+        let (collection, record, field) = (name(collection).to_string(), test_id(record), field.to_string());
+        self.db
+            .with_writer(move |conn| {
+                conn.query_row(
+                    "SELECT id FROM _yjs_documents WHERE collection = ?1 AND record = ?2 AND field = ?3",
+                    [collection, record, field],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The count of rows of each of the four tables of the store.
+    fn store_rows(&self) -> [i64; 4] {
+        self.db
+            .with_writer(|conn| {
+                let count = |sql: &str| conn.query_row(sql, [], |row| row.get(0));
+                Ok::<_, rusqlite::Error>([
+                    count("SELECT COUNT(*) FROM _yjs_documents")?,
+                    count("SELECT COUNT(*) FROM _yjs_updates")?,
+                    count("SELECT COUNT(*) FROM _yjs_checkpoints")?,
+                    count("SELECT COUNT(*) FROM _yjs_versions")?,
+                ])
+            })
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Appends one update of server code to `document`.
+    fn append(&self, document: &str) {
+        let batch = AppendBatch {
+            document: DocumentId::from(document.to_string()),
+            data: b"update".to_vec(),
+            source: BatchSource::Server { notify_from: None },
+            expect_seq: None,
+            version: None,
+        };
+        let appended = self.db.yjs_append(vec![batch]).unwrap();
+        assert!(appended.iter().all(|one| one.outcome.is_ok()), "{appended:?}");
     }
 
     /// Uploads `file` as the user `u1` and attaches it to the record `n1` of `collection` in `field`.
@@ -276,6 +346,94 @@ fn a_migration_that_adds_a_yjs_field_gives_each_row_a_document() {
         assert_eq!(record.as_deref(), Some(id.as_str()), "the document row of {id}");
     }
     assert_ne!(rows[0].1, rows[1].1, "each row has its own document");
+    // The down drops the field and its documents (review I4).
+    fx.down_one();
+    assert_eq!(fx.store_rows(), [0, 0, 0, 0]);
+}
+
+/// Review I4: a migration that drops a `yjs` field deletes its documents with their content. A row delete after the drop
+/// leaves no document content, and the field can be added again under the same name: each row gets a new document.
+#[test]
+fn a_dropped_yjs_field_drops_its_documents_and_can_be_added_again() {
+    let mut fx = Fx::new(yjs_schema("notes", Some("body")));
+    fx.insert_notes(&["n1", "n2"]);
+    let first = fx.document("notes", "n2", "body").expect("the document of n2");
+    fx.append(&first);
+    assert_eq!(fx.store_rows(), [2, 1, 0, 0]);
+    fx.migrate(yjs_schema("notes", None), &["--allow-drop", "notes.body"]);
+    assert_eq!(fx.store_rows(), [0, 0, 0, 0], "the migration dropped the documents with their content");
+    let (mut fx, _) = fx.restart(yjs_schema("notes", None));
+    fx.db
+        .write(&test_user(test_id("u1"), "member"), vec![Op::Delete { collection: name("notes"), id: RowId::from(test_id("n1")) }])
+        .unwrap();
+    assert_eq!(fx.store_rows(), [0, 0, 0, 0]);
+    // The twin: the field comes back under the same name, with a new document for the row that is left.
+    fx.migrate(yjs_schema("notes", Some("body")), &[]);
+    let second = fx.document("notes", "n2", "body").expect("a new document of n2");
+    assert_ne!(second, first);
+    assert_eq!(fx.store_rows(), [1, 0, 0, 0]);
+}
+
+/// Review I4: a migration that renames a `yjs` field and its collection moves the documents: the document is found
+/// under the new name, with its content, and the down moves it back.
+#[test]
+fn a_renamed_yjs_field_keeps_its_documents() {
+    let mut fx = Fx::new(yjs_schema("notes", Some("body")));
+    fx.insert_notes(&["n1"]);
+    let document = fx.document("notes", "n1", "body").expect("the document of n1");
+    fx.append(&document);
+    fx.migrate(yjs_schema("memos", Some("content")), &["--rename", "notes:memos", "--rename", "notes.body:memos.content"]);
+    let (mut fx, _) = fx.restart(yjs_schema("memos", Some("content")));
+    let target = |collection: &str, field: &str| DocTarget {
+        collection: name(collection),
+        record: RowId::from(test_id("n1")),
+        field: field.to_string(),
+    };
+    let id = DocumentId::from(document.clone());
+    assert_eq!(fx.db.yjs_document_of(&target("memos", "content")).unwrap(), Some(id.clone()));
+    assert_eq!(fx.db.yjs_document_of(&target("notes", "body")).unwrap(), None);
+    let loaded = fx.db.yjs_load(&id).unwrap();
+    assert_eq!((loaded.target, loaded.log), (target("memos", "content"), vec![(1, b"update".to_vec())]));
+    fx.down_one();
+    assert_eq!(fx.document("notes", "n1", "body"), Some(document));
+}
+
+/// Review I3b and I3c: a hand-written step of documents is checked before it runs. A make of the documents names a
+/// `yjs` column after the SQL (not a `file` or a text column, whose shape it once shared), and a document id of another
+/// row is an error, never a silent skip; a drop names no `yjs` column, and a move goes from no `yjs` column to one. A
+/// refused step fails the migration, which changes nothing.
+#[test]
+fn a_document_step_that_does_not_fit_is_refused() {
+    let mut fx = Fx::new(yjs_schema("notes", Some("body")));
+    fx.insert_notes(&["n1", "n2"]);
+    let (n1, n2) = (test_id("n1"), test_id("n2"));
+    let refusals = [
+        ("-- This step makes the documents of: demo/notes.photo\nSELECT 1;".to_string(), "is not a yjs field"),
+        ("-- This step makes the documents of: demo/notes.title\nSELECT 1;".to_string(), "is not a yjs field"),
+        (
+            format!(
+                "-- This step makes the documents of: demo/notes.body\n\
+                 UPDATE demo_notes SET body = (SELECT body FROM demo_notes WHERE id = '{n1}') WHERE id = '{n2}';"
+            ),
+            "is the id of a document of another row",
+        ),
+        ("-- This step drops the documents of: demo/notes.body\nSELECT 1;".to_string(), "is still a yjs field"),
+        (
+            "-- This step moves the documents of: demo/notes.body to demo/notes.title\n\
+             ALTER TABLE demo_notes RENAME COLUMN body TO old_body;"
+                .to_string(),
+            "is not a yjs field",
+        ),
+    ];
+    for (section, reason) in &refusals {
+        let error = fx.hand_written(section).expect_err(section);
+        let line = section.lines().next().unwrap();
+        assert!(error.contains(line) && error.contains(reason), "{section}: {error}");
+        assert_eq!(fx.store_rows(), [2, 0, 0, 0], "{section}");
+    }
+    // The twin: the step on the `yjs` field, with no change, passes and makes nothing new.
+    fx.hand_written("-- This step makes the documents of: demo/notes.body\nSELECT 1;").unwrap();
+    assert_eq!(fx.store_rows(), [2, 0, 0, 0]);
 }
 
 /// The twin of m7: a hand-written rename with its move line passes the checks and keeps the file.

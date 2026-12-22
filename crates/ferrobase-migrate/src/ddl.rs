@@ -112,6 +112,11 @@ pub(crate) fn range_check(column: &str, max: i64) -> String {
     format!("{column} BETWEEN -{max} AND {max}")
 }
 
+/// The check of a `yjs` column (`column` is quoted): a document id of 26 characters whose first character is 0-7.
+pub(crate) fn yjs_check(column: &str) -> String {
+    format!("length({column}) = 26 AND {column} GLOB '[0-7]*'")
+}
+
 /// The name of the `CHECK` constraint of a field.
 fn check_name(table: &str, field: &str) -> String {
     format!("ck_{table}_{field}")
@@ -178,7 +183,10 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
         FieldType::Date => Some(range_check(&column, MAX_DATE)),
         // A file id and a document id are ULIDs of 26 characters; there is no foreign key, as a file or a document is
         // not a row of a collection.
-        FieldType::File(_) | FieldType::Yjs(_) => Some(format!("length({column}) = 26")),
+        FieldType::File(_) => Some(format!("length({column}) = 26")),
+        // A document id also starts with 0-7, as a ULID does. The check differs from the check of a file column, so the
+        // shape of a table tells a `yjs` column apart: the migration runner checks a step of documents on it (Task 6, I3c).
+        FieldType::Yjs(_) => Some(yjs_check(&column)),
         FieldType::Text | FieldType::Real | FieldType::Relation { .. } => None,
     };
     if let Some(check) = check {

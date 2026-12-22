@@ -4628,6 +4628,10 @@ fn writer_loop(
                     died = true;
                     break;
                 }
+                // A store commit grows the WAL as a record commit does (fact B1): the ceiling sees it.
+                if answer.is_ok() {
+                    wal.after_commit();
+                }
                 let _ = reply.send(answer);
             }
             WriterCommand::Watch { package, watches, span, reply } => {
@@ -6311,7 +6315,7 @@ impl Database {
     /// Sends a write of the Yjs store to the writer and waits for its answer.
     pub(crate) fn yjs_command(&self, op: crate::yjs::YjsOp) -> Result<crate::yjs::YjsAnswer, crate::yjs::StoreError> {
         // A call from the writer thread would wait for itself.
-        self.not_on_writer().map_err(|_| crate::yjs::StoreError::Busy)?;
+        self.not_on_writer().map_err(|_| crate::yjs::StoreError::OnWriterThread)?;
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Yjs { op: Box::new(op), span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| crate::yjs::StoreError::Busy)?;

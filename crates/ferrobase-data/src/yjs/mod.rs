@@ -7,43 +7,108 @@ mod store;
 pub(crate) use settle::{fill_new, settle, yjs_fields};
 pub(crate) use store::{YjsAnswer, YjsOp, append_on, yjs_alone};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::names::{CollectionName, RowId, UserId};
 use crate::scalar::User;
 
-/// The step of a migration that adds a `yjs` field to a collection (controller ruling, 2026-12-22): each row whose
-/// document id has no `_yjs_documents` row gets one. The SQL of the migration gave each row its own id. It runs in the
-/// transaction of the migration, after its SQL. Gives the count of rows made; 0 on a database with no table of documents
-/// (a scratch database).
-///
-/// The caller checks that `field` is a column of the table of `collection` after the SQL (the step check of the
-/// migration runner); both names are identifiers that the step line allows (`[a-z][a-z0-9_]*` and a parsed collection
-/// address), so they are safe as quoted identifiers. Every value is bound.
+/// Why a document step of a migration failed.
+#[derive(Debug, thiserror::Error)]
+pub enum DocumentsError {
+    /// The document id of a row is the id of a document of another row or field (review I3b): the step never skips it.
+    #[error("the document id {document} of the row {record} is the id of a document of another row or field")]
+    Taken {
+        /// The row.
+        record: String,
+        /// The document id.
+        document: String,
+    },
+    /// SQLite failed.
+    #[error("a statement of the document step failed")]
+    Storage(#[from] rusqlite::Error),
+}
+
+/// True when the database has the tables of the store: a scratch database of the migration tools has none, and has no
+/// document.
+fn has_store(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_yjs_documents')")?
+        .query_row([], |row| row.get(0))
+}
+
+/// The step of a migration that adds a `yjs` field to a collection (controller ruling, 2026-12-22): each row gets the
+/// `_yjs_documents` row of its document. The SQL of the migration gave each row its own id; the migration runner reads
+/// the pairs `(record, document)` of the field after the SQL and gives them here. A row whose document row exists with
+/// the same collection, record and field is skipped (a second run of the step); a document id that another row or field
+/// has is an error, never a silent skip. Runs in the transaction of the migration. Gives the count of rows made; 0 on a
+/// database with no store (a scratch database). Every statement is constant text with bound values.
 ///
 /// # Errors
 ///
-/// SQLite's error, such as a document id that another document has.
-pub fn make_documents(conn: &Connection, collection: &CollectionName, field: &str, now_ms: i64) -> rusqlite::Result<usize> {
-    let exists: bool = conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_yjs_documents')")?
-        .query_row([], |row| row.get(0))?;
-    if !exists {
+/// [`DocumentsError::Taken`] for a document id of another document; SQLite's error.
+pub fn make_documents(
+    conn: &Connection,
+    collection: &CollectionName,
+    field: &str,
+    rows: &[(String, String)],
+    now_ms: i64,
+) -> Result<usize, DocumentsError> {
+    if !has_store(conn)? {
         return Ok(0);
     }
-    let identifier = |name: &str| name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !name.is_empty();
-    let table = collection.table();
-    if !identifier(&table) || !identifier(field) {
-        return Err(rusqlite::Error::InvalidParameterName(format!("{collection}.{field}")));
+    let collection = collection.to_string();
+    let mut made = 0;
+    for (record, document) in rows {
+        let owner: Option<(String, String, String)> = conn
+            .prepare_cached("SELECT collection, record, field FROM _yjs_documents WHERE id = ?1")?
+            .query_row([document], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        match owner {
+            Some(owner) if owner == (collection.clone(), record.clone(), field.to_string()) => {}
+            Some(_) => return Err(DocumentsError::Taken { record: record.clone(), document: document.clone() }),
+            None => {
+                made += conn
+                    .prepare_cached("INSERT INTO _yjs_documents (id, collection, record, field, created_at) VALUES (?1, ?2, ?3, ?4, ?5)")?
+                    .execute(rusqlite::params![document, collection, record, field, now_ms])?;
+            }
+        }
     }
-    // Allowed text built from a variable: the table and the column are checked identifiers (above), quoted; every value
-    // is bound.
-    let sql = format!(
-        "INSERT INTO _yjs_documents (id, collection, record, field, created_at)
-         SELECT \"{field}\", ?1, id, ?2, ?3 FROM \"{table}\" AS r
-         WHERE \"{field}\" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM _yjs_documents d WHERE d.id = r.\"{field}\")"
-    );
-    conn.execute(&sql, rusqlite::params![collection.to_string(), field, now_ms])
+    Ok(made)
+}
+
+/// The step of a migration that drops a `yjs` field, alone or with its collection (review I4): the documents of the
+/// field are deleted with their updates, checkpoints and versions. Gives the count of documents deleted; 0 on a database
+/// with no store. Every statement is constant text with bound values.
+///
+/// # Errors
+///
+/// SQLite's error.
+pub fn drop_documents(conn: &Connection, collection: &CollectionName, field: &str) -> rusqlite::Result<usize> {
+    if !has_store(conn)? {
+        return Ok(0);
+    }
+    let collection = collection.to_string();
+    for sql in [
+        "DELETE FROM _yjs_updates WHERE document IN (SELECT id FROM _yjs_documents WHERE collection = ?1 AND field = ?2)",
+        "DELETE FROM _yjs_checkpoints WHERE document IN (SELECT id FROM _yjs_documents WHERE collection = ?1 AND field = ?2)",
+        "DELETE FROM _yjs_versions WHERE document IN (SELECT id FROM _yjs_documents WHERE collection = ?1 AND field = ?2)",
+    ] {
+        conn.prepare_cached(sql)?.execute(rusqlite::params![collection, field])?;
+    }
+    conn.prepare_cached("DELETE FROM _yjs_documents WHERE collection = ?1 AND field = ?2")?.execute(rusqlite::params![collection, field])
+}
+
+/// The step of a migration that renames a `yjs` field or its collection (review I4): the documents of the field move to
+/// the new name, with their ids and content. Gives the count of documents moved; 0 on a database with no store.
+///
+/// # Errors
+///
+/// SQLite's error, such as a document row that the new name has already.
+pub fn move_documents(conn: &Connection, from: (&CollectionName, &str), to: (&CollectionName, &str)) -> rusqlite::Result<usize> {
+    if !has_store(conn)? {
+        return Ok(0);
+    }
+    conn.prepare_cached("UPDATE _yjs_documents SET collection = ?3, field = ?4 WHERE collection = ?1 AND field = ?2")?
+        .execute(rusqlite::params![from.0.to_string(), from.1, to.0.to_string(), to.1])
 }
 
 /// The DDL of the four tables (spec 10.2), run by the writer at open after the tables of files.
@@ -175,6 +240,9 @@ pub enum AppendRefusal {
         /// The document sequence.
         seq: u64,
     },
+    /// The `before_apply` version of the batch has the id of a version that exists (code `conflict`). Only this batch is
+    /// left out (ruling 13).
+    VersionTaken,
 }
 
 /// The outcome of one batch.
@@ -268,6 +336,10 @@ pub enum StoreError {
     /// The writer has stopped. Code `server_busy`.
     #[error("the server is busy")]
     Busy,
+    /// A store write was called from the writer thread itself: it would wait for an answer that only it can give. Code
+    /// `server_error`.
+    #[error("the Yjs store was called from the writer thread; the call would wait for itself")]
+    OnWriterThread,
     /// A failure of SQLite, or a value out of range. Code `storage`.
     #[error("the store failed: {0}")]
     Storage(String),
@@ -284,6 +356,7 @@ impl StoreError {
             StoreError::VersionTaken(_) => "conflict",
             StoreError::ReadOnly => "read_only",
             StoreError::Busy => "server_busy",
+            StoreError::OnWriterThread => "server_error",
             StoreError::Storage(_) => "storage",
         }
     }

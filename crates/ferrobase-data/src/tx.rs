@@ -279,8 +279,20 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     /// commits for an appended batch, and the writer gives the outcomes to `Options::on_yjs_append` after the commit. A
     /// refused batch writes nothing and leaves the transaction usable; a failure of SQLite is fatal.
     fn yjs_append(&mut self, batch: crate::yjs::AppendBatch) -> TxReply {
+        // Only the commit of an explicit transaction gives the outcomes to `on_yjs_append`: an append of a hook of a
+        // plain write would reach no room (review I5).
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs append works only in an explicit transaction (db.transaction)");
+        }
         let now = self.w.clock.now_ms();
         match crate::yjs::append_on(self.w.conn, self.w.schema, &batch, now) {
+            // A used version id leaves this batch out, and the transaction goes on (ruling 13).
+            Ok(Err(crate::yjs::AppendRefusal::VersionTaken)) => TxReply::Failed(DbError {
+                code: "conflict",
+                message: "the before_apply version of the batch has the id of a version that exists".into(),
+                field: None,
+                reason: None,
+            }),
             Ok(outcome) => {
                 let appended = crate::yjs::Appended { document: batch.document, outcome };
                 self.w.batch.yjs_appended.push(appended.clone());

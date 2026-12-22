@@ -43,7 +43,7 @@ enum Step {
     /// A new row holds it.
     Made { collection: CollectionName, record: String, field: String, document: String },
     /// Its row was deleted.
-    Gone { document: String },
+    Gone { collection: CollectionName, record: String, field: String, document: String },
 }
 
 /// The document steps of the batch in the capture (in `finish_batch`, after the files): a new row makes its document
@@ -92,8 +92,14 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
                     }
                 }
                 (Some(old), None) => {
-                    if let Some(document) = text_of(old) {
-                        steps.push(Step::Gone { document: document.to_string() });
+                    let record = change.old.as_deref().and_then(|values| id_in(values, names));
+                    if let (Some(document), Some(record)) = (text_of(old), record) {
+                        steps.push(Step::Gone {
+                            collection: collection.clone(),
+                            record: record.to_string(),
+                            field: field.clone(),
+                            document: document.to_string(),
+                        });
                     }
                 }
                 (None, None) => {}
@@ -117,7 +123,9 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
                     Err(error) => return Err(write_storage(error)),
                 }
             }
-            Step::Gone { document } => delete_document(conn, &document).map_err(write_storage)?,
+            Step::Gone { collection, record, field, document } => {
+                delete_document(conn, &document, (&collection, &record, &field)).map_err(write_storage)?;
+            }
         }
     }
     Ok(())
@@ -131,13 +139,21 @@ fn text_of(value: &Stored) -> Option<&str> {
     }
 }
 
-/// Deletes the rows of the four tables of a document.
-fn delete_document(conn: &Connection, document: &str) -> rusqlite::Result<()> {
+/// Deletes the rows of the four tables of a document, only when its `_yjs_documents` row belongs to the deleted row
+/// `(collection, record, field)`: a raw SQL row that names the document of another row does not delete that document
+/// (review I3a).
+fn delete_document(conn: &Connection, document: &str, owner: (&CollectionName, &str, &str)) -> rusqlite::Result<()> {
+    let (collection, record, field) = owner;
+    let deleted = conn
+        .prepare_cached("DELETE FROM _yjs_documents WHERE id = ?1 AND collection = ?2 AND record = ?3 AND field = ?4")?
+        .execute(rusqlite::params![document, collection.to_string(), record, field])?;
+    if deleted == 0 {
+        return Ok(());
+    }
     for sql in [
         "DELETE FROM _yjs_updates WHERE document = ?1",
         "DELETE FROM _yjs_checkpoints WHERE document = ?1",
         "DELETE FROM _yjs_versions WHERE document = ?1",
-        "DELETE FROM _yjs_documents WHERE id = ?1",
     ] {
         conn.prepare_cached(sql)?.execute([document])?;
     }

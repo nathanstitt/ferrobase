@@ -56,8 +56,7 @@ pub use aggregate::{
 };
 pub use authority::{Authority, CheckOperation};
 #[cfg(any(test, feature = "test-support"))]
-pub use checkpoint::CheckpointMode;
-pub use checkpoint::{CheckpointEvent, OnCheckpoint};
+pub use checkpoint::{CheckpointEvent, CheckpointMode, OnCheckpoint};
 pub use cron::CronRow;
 pub use database::{
     BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,

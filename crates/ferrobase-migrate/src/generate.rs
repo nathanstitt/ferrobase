@@ -174,7 +174,10 @@
 //!
 //! A `file` column that a rename keeps (a field rename, a collection rename, or both) gets a move step, and a `file`
 //! column that the plan drops (alone or with its table) or casts to another kind gets a free step, in `files_on_up`;
-//! the down plan gives `files_on_down` the same way ([`crate::FileStep`]).
+//! the down plan gives `files_on_down` the same way ([`crate::FileStep`]). A `yjs` column (its check is
+//! [`yjs_check`]) that a rename keeps gets a move of its documents, one that the plan drops gets a drop of its
+//! documents, and one that the plan adds to a table gets a new document id for each row and a make of the documents. A
+//! type change to or from `yjs` is refused ([`GenerateError::YjsTypeChange`], Task 6 ruling I3d).
 use std::collections::{BTreeMap, BTreeSet};
 
 use ferrobase_data::{CollectionName, Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, Value};
@@ -184,7 +187,7 @@ use crate::{
     ddl::{
         DOC_COLUMN, DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definitions, create_table_statement, index_statement,
         index_statements, range_check, schema_field, schema_index, search_statements, seq_index_name, seq_index_statement,
-        shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape,
+        shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape, yjs_check,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
     file_steps::{FileField, FileStep},
@@ -289,6 +292,16 @@ pub enum GenerateError {
     /// The DDL of the migration cannot be written.
     #[error("cannot write the statements of the migration")]
     Ddl(#[source] DdlError),
+    /// A type change to or from `yjs` (Task 6, ruling I3d): no conversion maps values to document ids or back.
+    #[error("{path} changes its type from {from} to {to}: a field cannot change to or from yjs; drop the field and add it again")]
+    YjsTypeChange {
+        /// The field.
+        path: Path,
+        /// The old kind.
+        from: String,
+        /// The new kind.
+        to: String,
+    },
     /// A backfill value or an enum value has no SQL literal.
     #[error("{flag}: the value cannot be written as SQL")]
     Literal {
@@ -738,15 +751,8 @@ impl Source<'_> {
                 // A `yjs` column is filled by a rebuild: each row needs its own document id.
                 name => schema_field(schema, table, name).is_some_and(|field| addable_in_place(field) && !is_yjs(field)),
             },
-            Source::Shape(_) => shape_column_addable(column),
-        }
-    }
-
-    /// True for a `yjs` field of the schema. The old shape of a down has no field types, so it has none.
-    fn yjs(&self, table: &str, column: &str) -> bool {
-        match self {
-            Source::Schema(schema) => schema_field(schema, table, column).is_some_and(is_yjs),
-            Source::Shape(_) => false,
+            // The down of a drop of a `yjs` field adds it again by a rebuild too.
+            Source::Shape(_) => shape_column_addable(column) && Kind::of(column) != Kind::Yjs,
         }
     }
 }
@@ -817,6 +823,11 @@ pub(crate) fn is_file_column(column: &Column) -> bool {
     Kind::of(column) == Kind::File
 }
 
+/// True when the column is the column of a `yjs` field: `TEXT` with the check of a document id ([`yjs_check`]).
+pub(crate) fn is_yjs_column(column: &Column) -> bool {
+    Kind::of(column) == Kind::Yjs
+}
+
 /// The kind of a column, as the cast matrix sees it (see the module documentation).
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
@@ -829,6 +840,7 @@ enum Kind {
     Json,
     Relation,
     File,
+    Yjs,
     Other(String),
 }
 
@@ -841,6 +853,7 @@ impl Kind {
             "TEXT" if column.references.is_some() => Kind::Relation,
             "TEXT" if is(format!("json_valid({name})")) => Kind::Json,
             "TEXT" if is(format!("length({name}) = 26")) => Kind::File,
+            "TEXT" if is(yjs_check(&name)) => Kind::Yjs,
             "TEXT" => check.and_then(|check| enum_values(check, &column.name)).map_or(Kind::Text, Kind::Enum),
             "INTEGER" if is(format!("{name} IN (0, 1)")) => Kind::Bool,
             "INTEGER" if is(range_check(&name, MAX_DATE)) => Kind::Date,
@@ -861,6 +874,7 @@ impl Kind {
             Kind::Json => "json",
             Kind::Relation => "relation",
             Kind::File => "file",
+            Kind::Yjs => "yjs",
             Kind::Other(sql_type) => sql_type,
         }
     }
@@ -911,12 +925,16 @@ fn enum_values(check: &str, column: &str) -> Option<Vec<String>> {
 
 /// The expression that converts `column` (quoted) from one kind to another, and whether it can lose values.
 fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
-    use Kind::{Bool, Date, Enum, File, Int, Json, Other, Real, Relation, Text};
+    use Kind::{Bool, Date, Enum, File, Int, Json, Other, Real, Relation, Text, Yjs};
     let cast = |sql_type: &str| format!("CAST({column} AS {sql_type})");
     let copy = column.to_string();
     // json_quote(NULL) is the text 'null': null stays null.
     let quote = format!("CASE WHEN {column} IS NULL THEN NULL ELSE json_quote({column}) END");
     match (from, to) {
+        (Yjs, Yjs) => (copy, false),
+        // `Planner::convert` refuses a type change to or from `yjs` before it asks for a conversion (ruling I3d); a
+        // document id in no document row would be a stray value, so the column would start null.
+        (Yjs, _) | (_, Yjs) => ("NULL".to_string(), true),
         // A file id with no reference in the tables of files would be a stray value that frees or shows another
         // user's file (plan ruling 4), so the new column starts null.
         (File, File) => (copy, false),
@@ -1113,7 +1131,8 @@ impl Planner<'_> {
             match source {
                 None if offered.contains(&column.name) => {}
                 // Each row gets its own document: an id from the SQL, and its document row from the step after the SQL.
-                None if self.source.yjs(new, &column.name) => {
+                // The down of a drop adds the column again the same way.
+                None if Kind::of(column) == Kind::Yjs => {
                     copies.push((column.name.clone(), NEW_DOCUMENT_ID.to_string()));
                     if let Some(field) = self.names.file_field(new, &column.name) {
                         self.plan.files.push(FileStep::Documents(field));
@@ -1127,13 +1146,23 @@ impl Planner<'_> {
                 None => {}
                 Some(source) => {
                     copies.push((column.name.clone(), self.convert(&key, source, column)?));
-                    if Kind::of(column) != Kind::File {
-                        self.free_files(old, source);
-                    } else if Kind::of(source) == Kind::File
-                        && (old != new || source.name != column.name)
-                        && let (Some(from), Some(to)) = (self.names.file_field(old, &source.name), self.names.file_field(new, &column.name))
-                    {
-                        self.plan.files.push(FileStep::Move { from, to });
+                    let (from_kind, to_kind) = (Kind::of(source), Kind::of(column));
+                    let moved = old != new || source.name != column.name;
+                    let fields = || Some((self.names.file_field(old, &source.name)?, self.names.file_field(new, &column.name)?));
+                    match (from_kind, to_kind) {
+                        (Kind::File, Kind::File) => {
+                            if let Some((from, to)) = fields().filter(|_| moved) {
+                                self.plan.files.push(FileStep::Move { from, to });
+                            }
+                        }
+                        // `convert` refused a type change to or from `yjs`: both are `yjs` here.
+                        (Kind::Yjs, _) => {
+                            if let Some((from, to)) = fields().filter(|_| moved) {
+                                self.plan.files.push(FileStep::MoveDocuments { from, to });
+                            }
+                        }
+                        (_, Kind::File) => {}
+                        _ => self.free_files(old, source),
                     }
                 }
             }
@@ -1161,12 +1190,16 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// A free of the files of `column` of the old table `table`, when it is a `file` column.
+    /// A free of the files of `column` of the old table `table`, when it is a `file` column; a drop of its documents,
+    /// when it is a `yjs` column (review I4).
     fn free_files(&mut self, table: &str, column: &Column) {
-        if Kind::of(column) == Kind::File
-            && let Some(field) = self.names.file_field(table, &column.name)
-        {
-            self.plan.files.push(FileStep::Free(field));
+        let step: fn(FileField) -> FileStep = match Kind::of(column) {
+            Kind::File => FileStep::Free,
+            Kind::Yjs => FileStep::DropDocuments,
+            _ => return,
+        };
+        if let Some(field) = self.names.file_field(table, &column.name) {
+            self.plan.files.push(step(field));
         }
     }
 
@@ -1301,6 +1334,11 @@ impl Planner<'_> {
                 alternatives: Vec::new(),
             });
             return Ok(ident(&source.name));
+        }
+        // Ruling I3d (Task 6): a changed field gives no safe way to map the old values to document ids, or the ids to other
+        // values. The author drops the field and adds it again.
+        if from != to && (from == Kind::Yjs || to == Kind::Yjs) {
+            return Err(GenerateError::YjsTypeChange { path, from: from.name().to_string(), to: to.name().to_string() });
         }
         if !from.same(&to) {
             // The down (no explicit decisions) uses the inverse of the up's conversion where one exists.

@@ -2,19 +2,35 @@
 //! 10.2, 11.2, 11.3, 13.3; rulings 12-14 and 19). Each check that keeps a caller inside its rights has its test here: the
 //! update rule of each user of a batch (A4), the share row (A10), the fixed document id (S4), a used document id (S3), and a
 //! row that is gone (A5).
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use ferrobase_data::{
-    AppendBatch, AppendRefusal, Appended, Authority, BatchSource, CollectionName, Database, DocTarget, DocumentId, Op, Options, Origin,
-    PackageName, Row, RowId, Schema, StoreError, TxReply, TxRequest, User, Value, VersionKind, VersionRow, WriteError, YjsAppendFault,
-    test_id,
+    AppendBatch, AppendRefusal, Appended, Authority, BatchSource, CollectionName, DEFAULT_WAL_CEILING, Database, DocTarget, DocumentId,
+    HookCall, HookError, HookKind, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, QueryError, Row, RowId,
+    Schema, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind, VersionRow, WriteError, YjsAppendFault, test_id,
 };
 
-use crate::scripted::Scripted;
+use crate::events;
+use crate::scripted::{Script, Scripted, record_of};
 use crate::search_fixture::search_db;
+
+/// A statement that never ends: only an interrupt or the progress handler stops it.
+const FOR_EVER: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+
+/// The longest wait for an event that must come; a test that waits longer has hung, and fails.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+const MIB: u64 = 1024 * 1024;
+
+/// The state of the large compaction of the WAL tests: two times the ceiling of 1 MiB.
+const LARGE_STATE: usize = 2 * 1024 * 1024;
 
 /// `demo/docs` as in the plan: the owner reads and updates a row; `demo/shares` holds the share rows of A10.
 const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {
@@ -66,7 +82,7 @@ fn insert(name: &str, owner: &str, body: Option<&str>) -> Op {
 
 /// A database of `schema()`, with the commits that `on_commit` got and the notices of `on_yjs_append`.
 struct Fx {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     db: Database,
     commits: Arc<AtomicUsize>,
     notices: Arc<Mutex<Vec<Vec<Appended>>>>,
@@ -85,7 +101,7 @@ fn fx_with(more: impl FnOnce(&mut Options)) -> Fx {
     };
     more(&mut options);
     let (dir, db) = search_db(schema(), options);
-    Fx { _dir: dir, db, commits, notices }
+    Fx { dir, db, commits, notices }
 }
 
 fn fx() -> Fx {
@@ -349,10 +365,35 @@ fn a_version_with_the_append_is_atomic() {
         ("v1", 1, VersionKind::BeforeApply, Some("apply"))
     );
     assert_eq!(fx.db.yjs_version_state(&document, "v1").unwrap(), (1, b"before".to_vec()));
-    // A version that cannot be written leaves the update out too: the call fails as a whole.
-    let error = fx.db.yjs_append(vec![server(&document, b"c"), with_version("v1")]).unwrap_err();
-    assert_eq!(error.code(), "conflict");
-    assert_eq!((fx.db.yjs_load(&document).unwrap().seq, fx.rows(&document)[1]), (2, 2));
+    // A version that cannot be written leaves its update out too, and only its own batch (ruling 13, review M2): the
+    // batch before it is appended.
+    assert_eq!(
+        fx.append(vec![server(&document, b"c"), with_version("v1")]),
+        vec![ok(&document, 3), refused(&document, AppendRefusal::VersionTaken)]
+    );
+    assert_eq!((fx.db.yjs_load(&document).unwrap().seq, fx.rows(&document)[1]), (3, 3));
+    assert_eq!(fx.db.yjs_versions(&document).unwrap().len(), 1);
+    // The twin: a new version id is taken with its batch.
+    assert_eq!(fx.append(vec![with_version("v2")]), vec![ok(&document, 4)]);
+}
+
+/// Review M2: in an explicit transaction a used version id is `conflict` for its batch only; the transaction goes on, and
+/// its next append and its commit work.
+#[test]
+fn a_used_version_id_in_a_transaction_is_conflict_for_its_batch() {
+    let fx = fx();
+    let document = fx.doc("d1", "alice", "b1");
+    let with_version =
+        |id: &str| AppendBatch { version: Some((id.to_string(), b"before".to_vec(), "apply".into())), ..server(&document, b"b") };
+    assert_eq!(fx.append(vec![with_version("v1")]), vec![ok(&document, 1)]);
+    let tx = fx.db.transaction(origin("yjs-version"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
+    let taken = tx.request(TxRequest::YjsAppend(with_version("v1")));
+    assert!(matches!(&taken, TxReply::Failed(error) if error.code == "conflict"), "{taken:?}");
+    // The twin: a new id in the same transaction.
+    assert_eq!(tx.request(TxRequest::YjsAppend(with_version("v2"))), TxReply::YjsAppended(ok(&document, 2)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!((fx.db.yjs_load(&document).unwrap().seq, fx.db.yjs_versions(&document).unwrap().len()), (2, 2));
+    assert_eq!(*fx.notices.lock().unwrap(), vec![vec![ok(&document, 2)]]);
 }
 
 /// The origin of an explicit transaction of the tests.
@@ -527,4 +568,185 @@ fn the_append_fault_fails_the_nth_append_once() {
     assert_eq!(fx.db.yjs_append(vec![server(&document, b"z")]).map_err(|error| error.code()), Err("storage"));
     assert_eq!(fx.db.yjs_load(&document).unwrap().seq, 4);
     assert_eq!(fx.append(vec![server(&document, b"z")]), vec![ok(&document, 5)]);
+}
+
+/// Review I2: a batch of users with no user has no one whose right the rule could check, so it is refused. The twin: one
+/// user who passes the rule.
+#[test]
+fn a_batch_with_no_user_is_not_allowed() {
+    let fx = fx();
+    let document = fx.doc("d1", "alice", "b1");
+    assert_eq!(fx.append(vec![by_users(&document, b"a", Vec::new())]), vec![refused(&document, AppendRefusal::NotAllowed)]);
+    assert_eq!(fx.rows(&document)[1], 0);
+    assert_eq!(fx.append(vec![by_users(&document, b"a", vec![user("alice")])]), vec![ok(&document, 1)]);
+}
+
+/// Review I3a: the delete of a row deletes a document only when the document row names that row and field. A row that
+/// raw SQL pointed at the document of another row does not delete it. The twin: the delete of the owner row does.
+#[test]
+fn a_delete_deletes_only_the_document_of_its_own_row() {
+    let fx = fx();
+    fx.doc("d1", "alice", "b1");
+    let other = fx.doc("d2", "alice", "b2");
+    fx.append(vec![server(&other, b"a")]);
+    // Raw SQL, with no capture: the row d1 now names the document of d2.
+    let (body, record) = (test_id("b2"), test_id("d1"));
+    fx.db.with_writer(move |conn| conn.execute("UPDATE demo_docs SET body = ?1 WHERE id = ?2", [body, record])).unwrap().unwrap();
+    fx.db.write(&user("alice"), vec![Op::Delete { collection: docs(), id: RowId::from(test_id("d1")) }]).unwrap();
+    assert_eq!(fx.rows(&other), [1, 1, 0, 0], "the document of d2 stays");
+    assert_eq!(fx.db.yjs_document_of(&target("d2")).unwrap(), Some(other.clone()));
+    fx.db.write(&user("alice"), vec![Op::Delete { collection: docs(), id: RowId::from(test_id("d2")) }]).unwrap();
+    assert_eq!(fx.rows(&other), [0, 0, 0, 0]);
+}
+
+/// Review I1 (fact B1): a commit of the store grows the WAL as a record commit does, so the writer runs the stop round of
+/// the WAL ceiling after it. A read that holds the WAL while a large compaction commits above a ceiling of 1 MiB is
+/// stopped with `server_busy`. The twin: the same compaction under the default ceiling stops no read.
+#[test]
+fn a_store_commit_above_the_wal_ceiling_stops_the_reads() {
+    events::start();
+    let fx = fx_with(|options| options.wal_ceiling = MIB);
+    let document = fx.doc("d1", "alice", "b1");
+    fx.append(vec![server(&document, b"a")]);
+    let db = Arc::new(fx.db);
+    let (began, running) = mpsc::channel();
+    let (result, ended) = mpsc::channel();
+    let reader = db.clone();
+    let thread = ferrobase_spawn::spawn_thread(move || {
+        let read = reader.read_for_tests(|conn| {
+            conn.query_row("SELECT count(*) FROM demo_docs", [], |r| r.get::<_, i64>(0))?;
+            began.send(()).unwrap();
+            conn.query_row(FOR_EVER, [], |r| r.get::<_, i64>(0))
+        });
+        result.send(read).unwrap();
+    });
+    running.recv_timeout(HANG_GUARD).expect("the read began");
+    done(db.yjs_compact(&document, 1, vec![7; LARGE_STATE]));
+    let read = ended.recv_timeout(HANG_GUARD).expect("the stop round after the store commit ends the read");
+    thread.join().unwrap();
+    assert_eq!(read, Err(QueryError::Stopped));
+    let wal = fx.dir.path().join("data").join("data.sqlite-wal");
+    let rounds: Vec<_> = events::with_field("wal", &wal.display().to_string())
+        .into_iter()
+        .filter(|event| event.fields.get("event").is_some_and(|value| value == "reads_stopped"))
+        .collect();
+    assert!(!rounds.is_empty(), "a stop round ran");
+}
+
+/// The twin of `a_store_commit_above_the_wal_ceiling_stops_the_reads`: under the default ceiling the same compaction
+/// leaves the read alone, and it ends with its own view.
+#[test]
+fn a_store_commit_below_the_wal_ceiling_stops_no_read() {
+    events::start();
+    let fx = fx_with(|options| options.wal_ceiling = DEFAULT_WAL_CEILING);
+    let document = fx.doc("d1", "alice", "b1");
+    fx.append(vec![server(&document, b"a")]);
+    let db = Arc::new(fx.db);
+    let (began, running) = mpsc::channel();
+    let (gate, opened) = mpsc::channel::<()>();
+    let (result, ended) = mpsc::channel();
+    let reader = db.clone();
+    let thread = ferrobase_spawn::spawn_thread(move || {
+        let read = reader.read_for_tests(|conn| {
+            let count = |conn: &rusqlite::Connection| conn.query_row("SELECT count(*) FROM _yjs_checkpoints", [], |r| r.get::<_, i64>(0));
+            count(conn)?;
+            began.send(()).unwrap();
+            opened.recv().unwrap();
+            count(conn)
+        });
+        result.send(read).unwrap();
+    });
+    running.recv_timeout(HANG_GUARD).expect("the read began");
+    done(db.yjs_compact(&document, 1, vec![7; LARGE_STATE]));
+    gate.send(()).unwrap();
+    let read = ended.recv_timeout(HANG_GUARD).expect("the read ends");
+    thread.join().unwrap();
+    assert_eq!(read, Ok(0), "the read keeps its view from before the compaction");
+    let wal = fx.dir.path().join("data").join("data.sqlite-wal");
+    let rounds: Vec<_> = events::with_field("wal", &wal.display().to_string())
+        .into_iter()
+        .filter(|event| event.fields.get("event").is_some_and(|value| value == "reads_stopped"))
+        .collect();
+    assert!(rounds.is_empty(), "{rounds:?}");
+}
+
+fn script(
+    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, Instant) -> Result<HookReply, HookError> + Send + Sync + 'static,
+) -> Script {
+    Arc::new(f)
+}
+
+/// A `before` hook on the create of a doc that appends one batch of server code to `document` and records the reply.
+fn appending_hook(document: &DocumentId, replies: &Arc<Mutex<Vec<TxReply>>>) -> Script {
+    let (document, sink) = (document.clone(), replies.clone());
+    script(move |call, tx, session, _| {
+        sink.lock().unwrap().push(tx.serve(TxRequest::YjsAppend(server(&document, b"h")), session));
+        Ok(HookReply::Record(record_of(call).expect("a create hook")))
+    })
+}
+
+/// A hook table with the hook 0 as a `before` hook of the create of a doc.
+fn before_create() -> HookTable {
+    let mut table = HookTable::default();
+    table.before.insert((docs(), Operation::Create), vec![0]);
+    table
+}
+
+/// Review I5: a hook of a plain write cannot append: only the commit of an explicit transaction gives the outcomes to
+/// `on_yjs_append`, so the room of the document would never get the update. The twin: the same hook in an explicit
+/// transaction appends, and the commit gives the notice.
+#[test]
+fn a_hook_of_a_plain_write_cannot_append() {
+    let fx = fx();
+    let document = fx.doc("d1", "alice", "b1");
+    let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
+    let (session, _) = Scripted::boxed(before_create(), vec![appending_hook(&document, &replies)]);
+    fx.db
+        .write_keyed_with(&Authority::User(user("alice")), origin("plain"), None, vec![insert("d2", "alice", None)], Some(session))
+        .unwrap();
+    {
+        let replies = replies.lock().unwrap();
+        assert!(matches!(&replies[..], [TxReply::Failed(error)] if error.code == "unavailable_here"), "{replies:?}");
+    }
+    assert_eq!(fx.db.yjs_load(&document).unwrap().seq, 0);
+    assert!(fx.notices.lock().unwrap().is_empty());
+    // The twin.
+    replies.lock().unwrap().clear();
+    let (session, _) = Scripted::boxed(before_create(), vec![appending_hook(&document, &replies)]);
+    let tx = fx.db.transaction(origin("explicit"), session).unwrap();
+    let wrote = tx.request(TxRequest::Write { authority: Authority::User(user("alice")), ops: vec![insert("d3", "alice", None)] });
+    assert!(matches!(wrote, TxReply::Written(_)), "{wrote:?}");
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(*replies.lock().unwrap(), vec![TxReply::YjsAppended(ok(&document, 1))]);
+    assert_eq!(*fx.notices.lock().unwrap(), vec![vec![ok(&document, 1)]]);
+}
+
+/// Review I7: a guard reads only, so its append is `unavailable_here`, also in an explicit transaction where a hook may
+/// append. The twin: the `before` hook of the same write appends.
+#[test]
+fn a_guard_cannot_append_and_its_before_hook_twin_can() {
+    let fx = fx();
+    let document = fx.doc("d1", "alice", "b1");
+    let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
+    let sink = replies.clone();
+    let guarded = document.clone();
+    let guard = script(move |_, tx, session, _| {
+        sink.lock().unwrap().push(tx.serve(TxRequest::YjsAppend(server(&guarded, b"g")), session));
+        Ok(HookReply::Done)
+    });
+    let mut table = before_create();
+    table.guard.insert((docs(), Operation::Create), vec![1]);
+    let (session, seen) = Scripted::boxed(table, vec![appending_hook(&document, &replies), guard]);
+    let tx = fx.db.transaction(origin("guarded"), session).unwrap();
+    let wrote = tx.request(TxRequest::Write { authority: Authority::User(user("alice")), ops: vec![insert("d2", "alice", None)] });
+    assert!(matches!(wrote, TxReply::Written(_)), "{wrote:?}");
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(seen.count(), 2);
+    let kinds: Vec<HookKind> = seen.calls().iter().map(|(call, ..)| call.kind).collect();
+    let replies = replies.lock().unwrap();
+    let guard_reply = &replies[kinds.iter().position(|kind| *kind == HookKind::Guard).expect("a guard call")];
+    assert!(matches!(guard_reply, TxReply::Failed(error) if error.code == "unavailable_here"), "{guard_reply:?}");
+    let before_reply = &replies[kinds.iter().position(|kind| *kind == HookKind::Before).expect("a before call")];
+    assert_eq!(*before_reply, TxReply::YjsAppended(ok(&document, 1)));
+    assert_eq!(fx.db.yjs_load(&document).unwrap().seq, 1);
 }

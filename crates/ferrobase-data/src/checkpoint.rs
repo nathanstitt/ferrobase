@@ -29,6 +29,7 @@ thread_local! {
 
 /// One checkpoint of the task (test-support notice): the frames that the writer's commit left, the mode, and the result
 /// row of `PRAGMA wal_checkpoint` (busy, log, checkpointed), or `None` when it failed.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointEvent {
     /// The frame count of the commit that asked.
@@ -40,6 +41,7 @@ pub struct CheckpointEvent {
 }
 
 /// A callback that gets each checkpoint of the task (test-support).
+#[cfg(any(test, feature = "test-support"))]
 pub type OnCheckpoint = Box<dyn Fn(&CheckpointEvent) + Send>;
 
 /// How the writer checkpoints (test-support): the controlled checkpoint, or SQLite's own auto-checkpoint as before ruling
@@ -54,16 +56,20 @@ pub enum CheckpointMode {
     SqliteDefault,
 }
 
-/// The test-support settings of the checkpoint task, taken from `Options` at the open.
+/// The test-support settings of the checkpoint task, taken from `Options` at the open. A product build has none.
 #[derive(Default)]
 pub(crate) struct TaskSettings {
     /// Gets each checkpoint of the task.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) on_checkpoint: Option<OnCheckpoint>,
     /// The task waits for one message before each checkpoint.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) gate: Option<Receiver<()>>,
     /// The busy wait of the checkpoint connection in place of [`CHECKPOINT_BUSY_MS`].
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) busy_timeout_ms: Option<u32>,
-    /// Called at the first busy call of each checkpoint (test-support).
+    /// Called at the first busy call of each checkpoint.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) on_busy: Option<Box<dyn Fn() + Send>>,
 }
 
@@ -170,16 +176,23 @@ impl CheckpointTask {
     pub(crate) fn start(path: &Path, asks: Asks, settings: TaskSettings) -> Result<CheckpointTask, crate::OpenError> {
         let setup = |source| crate::OpenError::Setup { path: path.to_path_buf(), source };
         let conn = crate::connection::open(path).map_err(setup)?;
-        let busy_ms = settings.busy_timeout_ms.unwrap_or(CHECKPOINT_BUSY_MS);
-        conn.busy_timeout(Duration::from_millis(u64::from(busy_ms))).map_err(setup)?;
-        let TaskSettings { on_checkpoint, gate, on_busy, .. } = settings;
         #[cfg(any(test, feature = "test-support"))]
-        let busy = on_busy.map(|hook| busy::State { hook, timeout_ms: busy_ms, waited_ms: 0 });
+        let busy_ms = settings.busy_timeout_ms.unwrap_or(CHECKPOINT_BUSY_MS);
         #[cfg(not(any(test, feature = "test-support")))]
-        let busy: Option<()> = on_busy.map(|_| ());
-        let thread = ferrobase_spawn::thread("ferrobase-checkpoint")
-            .spawn(move || run(&conn, &asks, on_checkpoint.as_deref(), gate.as_ref(), busy))
-            .map_err(crate::OpenError::Spawn)?;
+        let busy_ms = CHECKPOINT_BUSY_MS;
+        conn.busy_timeout(Duration::from_millis(u64::from(busy_ms))).map_err(setup)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let work = {
+            let TaskSettings { on_checkpoint, gate, on_busy, .. } = settings;
+            let busy = on_busy.map(|hook| busy::State { hook, timeout_ms: busy_ms, waited_ms: 0 });
+            move || run(&conn, &asks, on_checkpoint.as_deref(), gate.as_ref(), busy)
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let work = {
+            let TaskSettings {} = settings;
+            move || run(&conn, &asks)
+        };
+        let thread = ferrobase_spawn::thread("ferrobase-checkpoint").spawn(work).map_err(crate::OpenError::Spawn)?;
         Ok(CheckpointTask { thread: Some(thread) })
     }
 
@@ -212,9 +225,10 @@ fn run(
             let _ = gate.recv();
         }
         busy::start_checkpoint();
-        let event = checkpoint(conn, asks.frames());
+        let asked_frames = asks.frames();
+        let (restart, result) = checkpoint(conn, asked_frames);
         if let Some(notice) = on_checkpoint {
-            notice(&event);
+            notice(&CheckpointEvent { asked_frames, restart, result });
         }
         asks.drain();
     }
@@ -223,21 +237,17 @@ fn run(
 /// The loop of the task: it waits only on its channel. For each ask it runs one checkpoint for the frame count of the last
 /// ask, then drops the asks that came while it ran: the next commit asks again when the WAL still has the frames.
 #[cfg(not(any(test, feature = "test-support")))]
-fn run(
-    conn: &Connection,
-    asks: &Asks,
-    _on_checkpoint: Option<&(dyn Fn(&CheckpointEvent) + Send)>,
-    _gate: Option<&Receiver<()>>,
-    _busy: Option<()>,
-) {
+fn run(conn: &Connection, asks: &Asks) {
     while asks.next().is_some() {
         checkpoint(conn, asks.frames());
         asks.drain();
     }
 }
 
-/// One checkpoint: `RESTART` from [`RESTART_FRAMES`], else `PASSIVE` (two constant texts). A failure is logged.
-fn checkpoint(conn: &Connection, frames: i32) -> CheckpointEvent {
+/// One checkpoint: `RESTART` from [`RESTART_FRAMES`], else `PASSIVE` (two constant texts). A failure is logged. Gives the
+/// mode (true: `RESTART`) and the result row of `PRAGMA wal_checkpoint` (busy, log, checkpointed), or `None` when it
+/// failed.
+fn checkpoint(conn: &Connection, frames: i32) -> (bool, Option<(i32, i32, i32)>) {
     let restart = frames >= RESTART_FRAMES;
     let sql = if restart { "PRAGMA wal_checkpoint(RESTART)" } else { "PRAGMA wal_checkpoint(PASSIVE)" };
     let result = conn.query_row(sql, [], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)));
@@ -251,7 +261,7 @@ fn checkpoint(conn: &Connection, frames: i32) -> CheckpointEvent {
     if let Some((busy, log, checkpointed)) = result {
         tracing::debug!(frames, restart, busy, log, checkpointed, "a WAL checkpoint ran");
     }
-    CheckpointEvent { asked_frames: frames, restart, result }
+    (restart, result)
 }
 
 /// The test-support busy handler of the checkpoint connection: the busy handler of rusqlite 0.37 is a bare `fn`, so its

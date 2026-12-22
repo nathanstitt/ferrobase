@@ -1514,14 +1514,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             drop(claim);
             answered
         }
-        // Outside a transaction a batch is its own store transaction (`Database::yjs_append`).
-        TxRequest::YjsAppend(batch) => {
-            blocking(move || {
-                let mut appended = database.yjs_append(vec![batch]).map_err(|cause| error(cause.code(), cause.to_string()))?;
-                appended.pop().map(TxReply::YjsAppended).ok_or_else(|| error("server_error", "the store gave no outcome for the batch"))
-            })
-            .await
-        }
+        TxRequest::YjsAppend(_) => Err(append_outside_transaction()),
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
         // `parse` makes these only as `Request::Seed`, which `serve_parsed` serves on the handle of a seed's transaction.
         TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
@@ -1529,6 +1522,13 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
         }
     };
     answer.unwrap_or_else(TxReply::Failed)
+}
+
+/// The refusal of a Yjs append of a call outside a transaction: a store write there would go around the room of the
+/// document, and its clients would not get the update (review I6). Task 15 routes it through `Rooms::server_append` and
+/// removes this refusal.
+fn append_outside_transaction() -> DbError {
+    unavailable("yjs", "an append outside a transaction must go through the room of the document")
 }
 
 /// A record write of a call: who writes, where it comes from, its ops, and the key of a write of a job run.
@@ -1732,6 +1732,7 @@ fn appended_value(appended: &ferrobase_data::Appended) -> Value {
         Ok(seq) => json!({ "appended": { "document": document, "seq": seq } }),
         Err(ferrobase_data::AppendRefusal::NotAllowed) => json!({ "appended": { "document": document, "refused": "not_allowed" } }),
         Err(ferrobase_data::AppendRefusal::Gone) => json!({ "appended": { "document": document, "refused": "unknown_document" } }),
+        Err(ferrobase_data::AppendRefusal::VersionTaken) => json!({ "appended": { "document": document, "refused": "conflict" } }),
         Err(ferrobase_data::AppendRefusal::Stale { seq }) => {
             json!({ "appended": { "document": document, "refused": "stale_revision", "seq": seq } })
         }
@@ -1807,6 +1808,15 @@ mod tests {
         assert_eq!(hook_code("route"), "unavailable_here");
         assert_eq!(hook_code("admin"), "unavailable_here");
         assert_eq!(hook_code("ctx"), "capability_missing");
+    }
+
+    /// Review I6: a Yjs append of a call outside a transaction is `unavailable_here` until Task 15 routes it through the
+    /// room. The JS half makes no such request today, so the test holds the refusal that `outside_request` gives.
+    #[test]
+    fn a_yjs_append_outside_a_transaction_is_unavailable_here() {
+        let refusal = append_outside_transaction();
+        assert_eq!(refusal.code, "unavailable_here");
+        assert!(refusal.message.contains("room"), "{}", refusal.message);
     }
 
     /// `channels.publish` in a guard, a `before` or `beforeCommit` hook (both are `CallScope::Hook`) and a data step is

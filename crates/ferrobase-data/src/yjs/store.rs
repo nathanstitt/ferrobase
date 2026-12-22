@@ -99,6 +99,8 @@ fn refusal_of(
 ) -> Result<Option<AppendRefusal>, StoreError> {
     match source {
         BatchSource::Server { .. } => Ok(None),
+        // A batch with no user has no one whose right the rule could check: it is refused, never let pass.
+        BatchSource::Users(users) if users.is_empty() => Ok(Some(AppendRefusal::NotAllowed)),
         BatchSource::Users(users) => {
             let Ok(collection) = CollectionName::parse(&target.0) else { return Ok(Some(AppendRefusal::Gone)) };
             let Some(spec) = schema.collections.get(&collection) else { return Ok(Some(AppendRefusal::Gone)) };
@@ -144,14 +146,20 @@ pub(crate) fn append_on(
         return Ok(Err(AppendRefusal::Stale { seq: row.seq }));
     }
     if let Some((id, state, label)) = &batch.version {
-        insert_version(
+        let inserted = insert_version(
             conn,
             batch.document.as_str(),
             id,
             (row.seq, state),
             (VersionKind::BeforeApply, Some(label.as_str()), None),
             now_ms,
-        )?;
+        );
+        match inserted {
+            Ok(()) => {}
+            // The failed statement wrote nothing, and the transaction goes on: only this batch is left out.
+            Err(StoreError::VersionTaken(_)) => return Ok(Err(AppendRefusal::VersionTaken)),
+            Err(error) => return Err(error),
+        }
     }
     let next = row.seq + 1;
     let length = i64::try_from(batch.data.len()).map_err(storage)?;

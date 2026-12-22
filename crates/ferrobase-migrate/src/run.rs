@@ -31,9 +31,11 @@
 //!   rows of the tables that reference it, and the commit succeeds), runs
 //!   `PRAGMA foreign_key_check` before the commit, and turns foreign keys on again on every path out.
 //! - The file steps of a section ([`crate::FileStep`]) run right after its statements, in the same transaction, with
-//!   bound values: a rename of a `file` field moves its references, a drop frees its files. Each step is checked first
-//!   ([`RunError::FileStep`]): its collections are of the package of the file, a free names no `file` column of the
-//!   tables after the SQL, and a move goes from no `file` column to a `file` column.
+//!   bound values: a rename of a `file` field moves its references, a drop frees its files; a new `yjs` field makes its
+//!   documents, a rename moves them, a drop deletes them. Each step is checked first ([`RunError::FileStep`]): its
+//!   collections are of the package of the file, a free names no `file` column of the tables after the SQL, a move goes
+//!   from no `file` column to a `file` column, and the steps of documents check `yjs` columns the same way. A make of
+//!   the documents that finds a document id of another document fails too.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -49,7 +51,7 @@ use crate::{
     compare::{Difference, compare},
     ddl::wanted_shape,
     file::{FileError, down_loss_entries, down_section, parse, parse_down},
-    file_steps::FileStep,
+    file_steps::{FileStep, StepError},
     lex,
     read::{ShapeError, read_shape},
     shape::ObjectKind,
@@ -1352,18 +1354,22 @@ fn run_items(
         // checked against the tables that the SQL of the section left first: a step that does not fit fails it all.
         if !item.file_steps.is_empty() {
             let shape = read_shape(conn).map_err(RunError::StepShape)?;
+            let refused = |file_step: &FileStep, reason| RunError::FileStep {
+                package: item.package.clone(),
+                file: item.name.clone(),
+                step: file_step.line(),
+                reason,
+            };
             for file_step in &item.file_steps {
-                file_step.check(&item.package, &shape).map_err(|reason| RunError::FileStep {
-                    package: item.package.clone(),
-                    file: item.name.clone(),
-                    step: file_step.line(),
-                    reason,
-                })?;
+                file_step.check(&item.package, &shape).map_err(|reason| refused(file_step, reason))?;
             }
-        }
-        for file_step in &item.file_steps {
-            let count = file_step.run(conn, applied_at).map_err(failed)?;
-            tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");
+            for file_step in &item.file_steps {
+                let count = file_step.run(conn, &shape, applied_at).map_err(|error| match error {
+                    StepError::Refused(reason) => refused(file_step, reason),
+                    StepError::Sql(source) => failed(source),
+                })?;
+                tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");
+            }
         }
         if let Some(held_before) = before.as_ref().filter(|_| held) {
             let after = snapshot(conn)?;

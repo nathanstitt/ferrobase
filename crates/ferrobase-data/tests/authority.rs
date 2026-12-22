@@ -738,6 +738,16 @@ const ENTRIES: &[(&str, Bound)] = &[
             "the step of a migration that adds a `yjs` field: makes the document rows of the ids that its SQL gave, on a raw connection",
         ),
     ),
+    (
+        "yjs::drop_documents",
+        Bound::Unruled("the step of a migration that drops a `yjs` field: deletes the rows of its documents, on a raw connection"),
+    ),
+    (
+        "yjs::move_documents",
+        Bound::Unruled(
+            "the step of a migration that renames a `yjs` field or its collection: moves the document rows to the new name, on a raw connection",
+        ),
+    ),
     ("database::Database::writer_autocheckpoint_read_back", Bound::NoRows),
 ];
 

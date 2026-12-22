@@ -152,14 +152,20 @@ fn a_call_from_the_writer_thread_is_an_error_at_once() {
         let answer = outer.with_writer(move |_| {
             let again = inner.with_writer(|_| ()).map_err(|error| error.to_string());
             let system = inner.system_write(Vec::new(), |_| Ok(())).map(|_| ()).map_err(|error| error.to_string());
-            (again, system)
+            // A write of the Yjs store has its own error (review M3, I7), not `server_busy`.
+            let yjs = inner.yjs_mark_text(&ferrobase_data::DocumentId::from(ferrobase_data::test_id("nothing")), 1);
+            (again, system, yjs)
         });
         let _ = sent.send(answer);
     });
-    let (again, system) = got.recv_timeout(HANG_GUARD).expect("the call from the writer thread hangs").expect("writer");
+    let (again, system, yjs) = got.recv_timeout(HANG_GUARD).expect("the call from the writer thread hangs").expect("writer");
     assert!(again.as_ref().is_err_and(|error| error.contains("called from the writer thread")), "{again:?}");
     assert!(system.as_ref().is_err_and(|error| error.contains("called from the writer thread")), "{system:?}");
-    // The positive control: the same calls from another thread pass.
+    assert_eq!(yjs, Err(ferrobase_data::StoreError::OnWriterThread));
+    // The positive control: the same calls from another thread pass (the store answers for the document that it does not
+    // have).
     db.with_writer(|_| ()).expect("with_writer");
     db.system_write(Vec::new(), |_| Ok(())).expect("system_write");
+    let unknown = ferrobase_data::DocumentId::from(ferrobase_data::test_id("nothing"));
+    assert_eq!(db.yjs_mark_text(&unknown, 1), Err(ferrobase_data::StoreError::UnknownDocument(unknown.clone())));
 }
