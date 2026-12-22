@@ -30,10 +30,39 @@ struct Fixture {
     _keep: Box<dyn std::any::Any>,
 }
 
+/// Writes `text` to `root/relative` (also for [`fake_package`]). Refuses a target whose real path leaves the temporary
+/// directories of the tests (the system's and Cargo's `CARGO_TARGET_TMPDIR`): a write through a link into a shared
+/// fixture, or into the package store that its files are hard links of, fails here and changes nothing.
 fn write(root: &Path, relative: &str, text: &str) {
     let file = root.join(relative);
+    let bases = [std::env::temp_dir(), PathBuf::from(env!("CARGO_TARGET_TMPDIR"))].map(|base| base.canonicalize().unwrap());
+    assert!(bases.iter().any(|base| stays_in(base, &file)), "a test write leaves the temporary directories: {}", file.display());
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, text).unwrap();
+}
+
+/// Whether the real path of `file` is inside `base` (a real path): the real path of `file` when it exists, else of its
+/// nearest existing ancestor, so that no directory is made before the check.
+fn stays_in(base: &Path, file: &Path) -> bool {
+    let existing = file.ancestors().find(|path| std::fs::symlink_metadata(path).is_ok()).unwrap();
+    existing.canonicalize().is_ok_and(|real| real.starts_with(base))
+}
+
+/// The guard of [`write`]: a path through a link to a directory outside the base leaves it, also when the file and
+/// its directories do not exist yet; a path with no link stays.
+#[test]
+fn a_test_write_through_a_link_out_of_its_directory_is_refused() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let top = dir.path().canonicalize().unwrap();
+    let base = top.join("app");
+    std::fs::create_dir_all(base.join("node_modules")).unwrap();
+    std::fs::create_dir_all(top.join("shared/react-db")).unwrap();
+    std::fs::write(top.join("shared/react-db/package.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(top.join("shared/react-db"), base.join("node_modules/react-db")).unwrap();
+    assert!(!stays_in(&base, &base.join("node_modules/react-db/package.json")));
+    assert!(!stays_in(&base, &base.join("node_modules/react-db/new/index.js")));
+    assert!(stays_in(&base, &base.join("node_modules/widget/index.js")));
+    assert!(stays_in(&base, &base.join("app/index.tsx")));
 }
 
 /// An app for `mode`, where `@ferrobase/client/schema` resolves from the app.
@@ -1138,4 +1167,60 @@ async fn a_dev_build_takes_the_new_entry_file_of_a_one_copy_package() {
     dev.close().await.unwrap();
     result.unwrap_or_else(|errors| panic!("the build after the rename failed: {errors:#?}"));
     assert!(text.contains("MARKER_DB_NEXT"), "the build after the rename did not take the new import file");
+}
+
+/// G47, in a dev session: an edit that brings in an npm package with its own copy of `@tanstack/db` stops the task.
+/// The scan after the edit resolves only the changed and new modules: the app's copy was resolved by an unchanged
+/// route (`app/db-user.tsx`), so the backstop must keep the roots of the session over a partial scan.
+#[tokio::test]
+async fn a_dev_edit_that_brings_in_a_nested_copy_stops_the_task() {
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(
+        root,
+        "app/db-user.tsx",
+        "import * as db from '@tanstack/db'\nexport default function DbUser() { return String(Object.keys(db).length) }\n",
+    );
+    write(root, "app/index.tsx", "export default function Page() { return 'MARKER_HOME' }\n");
+    fake_package(root, "widget", "MARKER_WIDGET");
+    let widget = root.join("node_modules/widget");
+    write(&widget, "index.js", "import * as db from '@tanstack/db'\nexport const marker = ['MARKER_WIDGET', db]\n");
+    fake_package(&widget, "@tanstack/db", "MARKER_OWN_COPY");
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    write(root, "app/index.tsx", "import { marker } from 'widget'\nexport default function Page() { return String(marker) }\n");
+    let task = dev.change(&[FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update }]).await;
+    dev.close().await.unwrap();
+    let errors = task.build.err().unwrap_or_else(|| panic!("the task took two copies"));
+    assert_first(Mode::DevNative, &errors, "client_package_two_copies", &["@tanstack/db", "node_modules/widget/node_modules/@tanstack/db"]);
+}
+
+/// G47, dev web: the roots of the one-copy backstop live as long as the session's engine. A route compiled lazily
+/// resolves the app's `@tanstack/db`; a change task and the compile itself queue partial scans; a later route brings in
+/// an npm package with its own copy, and its compile stops with `client_package_two_copies`. A partial scan resolves
+/// only the changed and new modules, so roots that it emptied would miss the first copy.
+#[tokio::test]
+async fn a_dev_route_that_brings_in_a_nested_copy_after_other_scans_stops() {
+    let fixture = app(Mode::DevWeb);
+    let root = &fixture.root;
+    fake_react(root, "APP");
+    fake_package(root, "@tanstack/db", "MARKER_APP_DB");
+    fake_package(root, "widget", "MARKER_WIDGET");
+    let widget = root.join("node_modules/widget");
+    write(&widget, "index.js", "import * as db from '@tanstack/db'\nexport const marker = ['MARKER_WIDGET', db]\n");
+    fake_package(&widget, "@tanstack/db", "MARKER_OWN_COPY");
+    write(root, "app/a.tsx", "import * as db from '@tanstack/db'\nexport default function A() { return String(Object.keys(db).length) }\n");
+    write(root, "app/b.tsx", "import { marker } from 'widget'\nexport default function B() { return String(marker) }\n");
+    let (dev, first) = DevWeb::start(root, DevOptions::default()).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    dev.register_client("c1").await;
+    let a = dev.lazy("app/a.tsx?rolldown-lazy=1", "c1").await;
+    write(root, "app/index.tsx", "export default function Page() { return 'MARKER_SHELL_HOME_2' }\n");
+    let task = dev.change(&[FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update }]).await;
+    let b = dev.lazy("app/b.tsx?rolldown-lazy=1", "c1").await;
+    dev.close().await.unwrap();
+    assert!(a.is_ok(), "the route a failed");
+    task.build.unwrap_or_else(|errors| panic!("the change failed: {errors:#?}"));
+    let Err(LazyError::Failed(errors)) = b else { panic!("the route b took a second copy") };
+    assert_first(Mode::DevWeb, &errors, "client_package_two_copies", &["@tanstack/db", "node_modules/widget/node_modules/@tanstack/db"]);
 }
