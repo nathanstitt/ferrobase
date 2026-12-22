@@ -1246,6 +1246,11 @@ impl Inner {
             row = self.rebuild(entry, &row, app_dir, &stamp).await?;
             rebuilt = true;
         }
+        // B4: a build of these inputs that failed in the retry time (also on the stale path, whose stamp the row holds
+        // already) refuses the open before the loop, so no shard gets the directory only to give it back.
+        if !rebuilt && let Some(refusal) = self.recent_failure(entry, slug, &stamp) {
+            return Err(refusal);
+        }
         self.write_files(&row, &contents).await?;
         let mut stale = false;
         let mut nexts = 0;
@@ -1286,6 +1291,9 @@ impl Inner {
                 Tried::Stale if !rebuilt => stale = true,
                 Tried::Stale => {
                     tracing::error!(org = %slug, "the shard refused the new build of the org (prebuilt_mismatch); it does not open");
+                    // B4: the next open in the retry time is refused before the loop, with no build and no shard.
+                    let failed = FailedBuild { stamp: stamp.clone(), code: PREBUILT_MISMATCH.to_string(), at: self.timer.now_ms() };
+                    entry.state().failed_build = Some(failed);
                     return Err(Refusal::new(PREBUILT_MISMATCH));
                 }
                 Tried::Failed(reason) => return Err(Refusal::new(reason)),
@@ -1295,18 +1303,26 @@ impl Inner {
         Err(Refusal::new("no_room"))
     }
 
+    /// The refusal of an open of `slug` when the last build of the stamp `stamp` (or the open of its build) failed in
+    /// [`BUILD_RETRY`]: `build_failed:<code>`, with no new build.
+    fn recent_failure(&self, entry: &Entry, slug: &str, stamp: &str) -> Option<Refusal> {
+        let now = self.timer.now_ms();
+        let retry_ms = i64::try_from(BUILD_RETRY.as_millis()).unwrap_or(i64::MAX);
+        let failed =
+            entry.state().failed_build.clone().filter(|failed| failed.stamp == stamp && now < failed.at.saturating_add(retry_ms))?;
+        tracing::info!(org = %slug, code = %failed.code, "the last build of these inputs failed; no new build before its retry time");
+        Some(Refusal::build_failed(&failed.code))
+    }
+
     /// Builds the org `row` with the stamp `stamp` at its open (R-11-1), and gives its row with the new build. A failed
     /// build is recorded in `entry`: an open with the same stamp in [`BUILD_RETRY`] starts no build and is refused with
     /// the same code. A build that could not start (busy, no slot) is not recorded.
     async fn rebuild(&self, entry: &Entry, row: &OrgRow, app_dir: &Path, stamp: &str) -> Result<OrgRow, Refusal> {
         let slug = row.slug.as_str();
-        let now = self.timer.now_ms();
-        let retry_ms = i64::try_from(BUILD_RETRY.as_millis()).unwrap_or(i64::MAX);
-        let recent = entry.state().failed_build.clone().filter(|failed| failed.stamp == stamp && now < failed.at.saturating_add(retry_ms));
-        if let Some(failed) = recent {
-            tracing::info!(org = %slug, code = %failed.code, "the last build of these inputs failed; no new build before its retry time");
-            return Err(Refusal::build_failed(&failed.code));
+        if let Some(refusal) = self.recent_failure(entry, slug, stamp) {
+            return Err(refusal);
         }
+        let now = self.timer.now_ms();
         match self.builds.build_for(row, app_dir).await {
             Ok(key) => {
                 entry.state().failed_build = None;

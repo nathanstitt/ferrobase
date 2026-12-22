@@ -71,7 +71,12 @@ echo "$*" >> "$gates/args"
 case "$1" in
 build)
     if [ -f "$gates/fail-build" ]; then echo '{"ok":false,"error":{"code":"compile_error"}}'; exit 1; fi
-    if [ -p "$gates/hold-build" ]; then echo started > "$gates/build-started"; read line < "$gates/hold-build"; fi ;;
+    if [ -p "$gates/hold-build" ]; then echo started > "$gates/build-started"; read line < "$gates/hold-build"; fi
+    if [ -f "$gates/change-app-after-build" ]; then
+        REAL "$@"; code=$?
+        echo "// a change after the build" >> "$(cat "$gates/change-app-after-build")"
+        exit $code
+    fi ;;
 package)
     if [ -f "$gates/fail-package" ]; then echo '{"ok":false,"error":{"code":"package_failed"}}'; exit 1; fi
     if [ -f "$gates/refuse-package" ]; then cat "$gates/refuse-package"; exit 1; fi
@@ -1975,6 +1980,70 @@ async fn g21_a_failed_build_gives_unavailable_with_its_code() {
     world.clock.advance(ferrobase_router::lifecycle::BUILD_RETRY);
     assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 404, "the org opens");
     assert_eq!(builds_run(world.parent.path()), built + 2);
+}
+
+/// The gives of the org directory of `slug` to a slot among `requests` (the in-process helper's record).
+fn gives_to_a_slot(requests: &[Request], slug: &str) -> usize {
+    requests
+        .iter()
+        .filter(|request| matches!(request, Request::Give { target: GiveTarget::Org(org), to: Owner::Slot(_) } if org == slug))
+        .count()
+}
+
+/// Appends a route to the demo package of the app of `world` (a change of the app directory, which the router does
+/// not hash); gives the path of the changed file.
+fn change_app(world: &World) -> PathBuf {
+    let server = world.parent.path().join("fixture/app/packages/demo/server/index.ts");
+    let mut code = std::fs::read_to_string(&server).unwrap();
+    code.push_str("\nroutes.get('/stamp', async () => new Response('v2'), { public: true })\n");
+    std::fs::write(&server, code).unwrap();
+    server
+}
+
+/// G21 (B4): after a change of the app directory, the shard refuses the build (`prebuilt_mismatch`) and the build of
+/// the stale path fails. A second request in the retry time is refused with the same code before the loop of the
+/// shards: no build, and no give of the directory to a shard. The twin: the first request gave the directory to a
+/// shard.
+#[tokio::test]
+async fn g21_a_failed_stale_build_refuses_the_next_request_with_no_shard() {
+    let mut world = World::start(Mode::Helper).await;
+    world.create("acme", "basic").await;
+    world.lifecycle.close("acme").await.unwrap();
+    change_app(&world);
+    world.gate("fail-build");
+    world.requests();
+    let built = builds_run(world.parent.path());
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503);
+    assert_eq!(builds_run(world.parent.path()), built + 1, "the stale path built once");
+    assert!(gives_to_a_slot(&world.requests(), "acme") > 0, "the first request gave the directory to a shard");
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503);
+    assert_eq!(builds_run(world.parent.path()), built + 1, "no new build in the retry time");
+    assert_eq!(gives_to_a_slot(&world.requests(), "acme"), 0, "no shard got the directory");
+    let refused: Vec<_> = events_from(&world, "acme", 0).await.into_iter().filter(|(kind, _)| kind == "refused").collect();
+    // The same reason twice in a row is one event.
+    assert_eq!(refused, [("refused".to_string(), Some("build_failed:compile_error".to_string()))]);
+}
+
+/// G21 (B4): a shard that refuses the new build too (a second `prebuilt_mismatch`: the app changed again after the
+/// build) gives a refusal, and a request in the retry time is refused before the loop of the shards: no build and no
+/// give of the directory to a shard.
+#[tokio::test]
+async fn g21_a_second_prebuilt_mismatch_is_refused_and_not_tried_again() {
+    let mut world = World::start(Mode::Helper).await;
+    world.create("acme", "basic").await;
+    world.lifecycle.close("acme").await.unwrap();
+    let server = change_app(&world);
+    std::fs::write(world.gates.join("change-app-after-build"), server.display().to_string()).unwrap();
+    world.requests();
+    let built = builds_run(world.parent.path());
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503);
+    assert_eq!(builds_run(world.parent.path()), built + 1, "the stale path built once");
+    let refused: Vec<_> = events_from(&world, "acme", 0).await.into_iter().filter(|(kind, _)| kind == "refused").collect();
+    assert_eq!(refused, [("refused".to_string(), Some("prebuilt_mismatch".to_string()))]);
+    world.requests();
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503);
+    assert_eq!(builds_run(world.parent.path()), built + 1, "no new build in the retry time");
+    assert_eq!(gives_to_a_slot(&world.requests(), "acme"), 0, "no shard got the directory");
 }
 
 /// The `set.json` of the org `slug`.
