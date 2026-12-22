@@ -553,6 +553,51 @@ async fn a_bad_email_name_gets_no_address() {
     assert!(lines.iter().any(|line| line.field("id") == Some(bob_profile.as_str())), "{lines:?}");
 }
 
+/// Sets the `email_name` of the profile of `user`, as the manager `ann`.
+fn set_email_name(fx: &Fx, user: &str, name: &str) {
+    let profile = fx.rows(PROFILES, eq("user", user)).remove(0);
+    fx.h.as_user(&fx.ann)
+        .update(PROFILES, text_of(&profile, "id"), row(&[("email_name", text(name))]), Some(int_of(&profile, "_version")))
+        .expect("a manager sets the email name");
+}
+
+/// Fix round 3, item 1: a held `rule` row stays only on a domain whose coverage still has the user, else it is a stale
+/// grant. Bob is held (`*`) with `bob@a` (everyone) and `bob@b` (the group `team`); he leaves the team, so `bob@b`
+/// goes. The twin: `bob@a`, which the coverage still gives him, stays.
+#[tokio::test]
+async fn a_held_row_goes_with_its_coverage() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let bob_box = fx.personal(&fx.bob);
+    set_email_name(&fx, &fx.bob, "*");
+    fx.remove_bob_from_team();
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!((count.added, count.moved, count.removed), (0, 0, 1), "{count:?}");
+    let rules = fx.rule_addresses();
+    assert!(!rules.contains(&("bob".to_string(), fx.b.clone(), bob_box.clone())), "the stale grant goes: {rules:?}");
+    assert!(rules.contains(&("bob".to_string(), fx.a.clone(), bob_box)), "the twin: {rules:?}");
+}
+
+/// Fix round 3, item 2: a wanted address wins over a held row. Bob is held (`*`) with `bob@a`; the manager sets the
+/// name of Ann to `bob`, so the row `bob@a` moves to the mailbox of Ann, with no `mail_address_taken` line. The twin:
+/// `bob@b`, which no one else wants, stays Bob's.
+#[tokio::test]
+async fn a_wanted_address_wins_over_a_held_row() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let (ann_box, bob_box) = (fx.personal(&fx.ann), fx.personal(&fx.bob));
+    set_email_name(&fx, &fx.bob, "*");
+    set_email_name(&fx, &fx.ann, "bob");
+    let (log, count) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Changes)).await;
+    let rules = fx.rule_addresses();
+    assert!(rules.contains(&("bob".to_string(), fx.a.clone(), ann_box)), "Ann gets bob@a: {rules:?} {count:?}");
+    assert!(rules.contains(&("bob".to_string(), fx.b.clone(), bob_box)), "the twin: {rules:?}");
+    let taken = log.events.iter().filter(|event| event.field("event") == Some("mail_address_taken")).count();
+    assert_eq!(taken, 0, "{:?}", log.events);
+    let again = fx.run(ReconcileReason::Changes).await;
+    assert_eq!(again, ReconcileCount::default(), "the next run changes nothing");
+}
+
 /// Fix 3: a profile whose `email_name` is null gets the generated name again (its own addresses do not count as taken),
 /// and its addresses stay. The twin is C1: a new profile gets a name.
 #[tokio::test]

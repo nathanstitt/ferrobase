@@ -12,7 +12,8 @@
 //! A user who becomes a guest keeps the profile and the personal mailbox, because a change of role must not destroy mail;
 //! only the `rule` addresses of the user are removed. An `email_name` that a manager set to a reserved name or to a form
 //! that [`email_name`] never gives gets no address: the reconciler logs the id of the profile and keeps the old `rule`
-//! addresses of the user as they are.
+//! addresses of the user on each domain whose coverage still has the user. When the coverage gives the same address to
+//! another user, the row moves to the mailbox of that user.
 //!
 //! Each write is a `system()` write. The rows that the reconciler writes are derived from rows that were already
 //! validated: the users (the core collection), the profiles, the domains, their groups and the core group members. A
@@ -485,12 +486,27 @@ impl World {
     fn coverage(&mut self, data: &PackageData, ids: &dyn RowIds, count: &mut ReconcileCount) -> Result<(), DataError> {
         let (wanted, held) = self.wanted(data)?;
         let mut deleted = BTreeSet::new();
+        let mut given = BTreeSet::new();
         for (key, address) in self.addresses.iter().filter(|(_, address)| address.rule) {
             let mailbox = address.mailbox.as_deref();
             if mailbox.is_some() && wanted.get(key).map(String::as_str) == mailbox {
                 continue;
             }
-            if mailbox.is_some_and(|mailbox| held.contains(mailbox)) {
+            let is_held = mailbox.is_some_and(|mailbox| held.contains(&(mailbox.to_string(), key.1.clone())));
+            if is_held {
+                // A wanted address wins over a held row: the row moves to the mailbox that the coverage gives the name
+                // to, in one write, so the address is never missing and the run after this one sees no clash.
+                if let Some(owner) = wanted.get(key) {
+                    let set = row_of(vec![("mailbox", Value::Text(owner.clone()))]);
+                    match data.update(ADDRESSES, &address.id, set, address.version) {
+                        Ok(_) => {
+                            count.added += 1;
+                            count.removed += 1;
+                            given.insert(key.clone());
+                        }
+                        Err(error) => address_failed(&error, &address.id),
+                    }
+                }
                 continue;
             }
             // A row of a mailbox that the coverage of the same domain still wants, under another name: the email name of
@@ -514,6 +530,9 @@ impl World {
         }
         for ((local, domain), mailbox) in &wanted {
             let key = (local.clone(), domain.clone());
+            if given.contains(&key) {
+                continue;
+            }
             if let Some(held) = self.addresses.get(&key).filter(|_| !deleted.contains(&key)) {
                 if held.mailbox.as_ref() != Some(mailbox) {
                     // Another row (a manual address, a group) holds the name: the user gets no address on that domain.
@@ -542,9 +561,10 @@ impl World {
     }
 
     /// The `rule` addresses that the coverage gives: (email name, domain id) to the personal mailbox of the user, for each
-    /// user who is not a guest and has a profile with an email name and a personal mailbox. Also the personal mailboxes
-    /// whose `rule` rows stay as they are: those of each user who is not a guest and whose profile has no email name or
-    /// one that [`is_email_name`] refuses (logged with the id of the profile, never the name).
+    /// user who is not a guest and has a profile with an email name and a personal mailbox. Also the held pairs (personal
+    /// mailbox, domain id) whose `rule` rows stay as they are: for each user who is not a guest and whose profile has no
+    /// email name or one that [`is_email_name`] refuses (logged with the id of the profile, never the name), each domain
+    /// whose coverage still has the user.
     fn wanted(&self, data: &PackageData) -> Result<Wanted, DataError> {
         let domains: Vec<(String, String)> = find_all(data, DOMAINS, every_row())?
             .iter()
@@ -564,7 +584,7 @@ impl World {
             let Some(mailbox) = self.personal.get(&user.id) else { continue };
             let Some(profile) = self.profiles.get(&user.id) else { continue };
             let name = match &profile.email_name {
-                Some(name) if is_email_name(name) => name.clone(),
+                Some(name) if is_email_name(name) => Some(name.clone()),
                 Some(_) => {
                     tracing::warn!(
                         event = "mail_email_name_invalid",
@@ -572,14 +592,10 @@ impl World {
                         id = profile.id.as_str(),
                         "the email name of a profile gets no address"
                     );
-                    held.insert(mailbox.clone());
-                    continue;
+                    None
                 }
                 // The profile step failed for this user and logged it: its addresses stay until a run names it.
-                None => {
-                    held.insert(mailbox.clone());
-                    continue;
-                }
+                None => None,
             };
             for (domain, coverage) in &domains {
                 let covered = match coverage.as_str() {
@@ -591,8 +607,16 @@ impl World {
                         .any(|group| in_groups.get(group).is_some_and(|users| users.contains(&user.id))),
                     _ => false,
                 };
-                if covered {
-                    wanted.insert((name.clone(), domain.clone()), mailbox.clone());
+                // A held row stays only on a domain whose coverage still has the user: on another domain it would be a
+                // grant that the coverage no longer gives.
+                match (&name, covered) {
+                    (Some(name), true) => {
+                        wanted.insert((name.clone(), domain.clone()), mailbox.clone());
+                    }
+                    (None, true) => {
+                        held.insert((mailbox.clone(), domain.clone()));
+                    }
+                    (_, false) => {}
                 }
             }
         }
@@ -611,9 +635,9 @@ impl World {
     }
 }
 
-/// The `rule` addresses that the coverage wants, by (local part, domain id), to their mailbox; and the mailboxes whose
-/// `rule` rows stay as they are.
-type Wanted = (BTreeMap<(String, String), String>, BTreeSet<String>);
+/// The `rule` addresses that the coverage wants, by (local part, domain id), to their mailbox; and the (mailbox, domain
+/// id) pairs whose `rule` rows stay as they are.
+type Wanted = (BTreeMap<(String, String), String>, BTreeSet<(String, String)>);
 
 /// The `warn` line of an address write that failed: its code and the id of the row (or of its mailbox), no address.
 fn address_failed(error: &DataError, id: &str) {
