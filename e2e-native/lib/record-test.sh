@@ -20,7 +20,7 @@ check() { # check <name> <0 when good>
     fi
 }
 
-# shellcheck source=record.sh
+# shellcheck source=SCRIPTDIR/record.sh
 source "$HERE/record.sh" || { echo "  FAIL lib/record.sh does not load"; exit 1; }
 
 OVERLAY="$WORK/debug"

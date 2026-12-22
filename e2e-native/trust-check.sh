@@ -186,7 +186,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== the dev server with --tls"
-NONCE=$(uuidgen | tr 'A-Z' 'a-z')
+NONCE=$(uuidgen | tr '[:upper:]' '[:lower:]')
 stream_open "$RUN/stream"
 # Alice (part 1c: the server makes no user); the lab of the fixture signs in as her.
 mkdir -p "$RUN/data"
@@ -312,5 +312,5 @@ else
 fi
 
 echo "$PLATFORM: $PASSED checks ok, $FAILED failed" | tee -a "$RESULT"
-if [ "$FAILED" = 0 ] && [ "$PASSED" = 4 ]; then exit 0; fi
-exit 1
+# The status of the script is that of its last command: the EXIT trap does not change it.
+[ "$FAILED" = 0 ] && [ "$PASSED" = 4 ]

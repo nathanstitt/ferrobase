@@ -182,6 +182,14 @@ read_window() {
     fi
 }
 
+# windows_begin: no step has a window yet, and the first window starts at the runner's begin marker (written next).
+# Call it after log_reader_start (also lib/ota.sh).
+windows_begin() {
+    STEP_LOGS=()
+    PREV_MARKER="e2e-runner begin $NONCE"
+    PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+}
+
 # check_lines <name> <messages file> <check ...>: runs the checker; an exit other than "all evaluated" (0: all pass,
 # 3: one failed) is a failed check.
 check_lines() {
@@ -424,10 +432,10 @@ OFF_UPDATE_ID=$(sed -n 3p <<< "$COMPILER_FACTS")
 echo "== the release binary"
 BINARY_RV=$(binary_runtime_version) || fail_setup "cannot read the runtime version of $BINARY"
 [ -n "$BINARY_RV" ] || fail_setup "no release binary of the fixture for $PLATFORM: run e2e-native/build-binaries.sh $PLATFORM"
-[ -f "$RECORD" ] || fail_setup "the release binary has no record $RECORD: run e2e-native/build-binaries.sh $PLATFORM"
+[ -f "$BINARY.record" ] || fail_setup "the release binary has no record $BINARY.record: run e2e-native/build-binaries.sh $PLATFORM"
 binary_record "$PLATFORM" "$RV" "$RUN/bundle" > "$RUN/binary.record" || fail_setup "cannot compute the binary record of this build"
-if ! cmp -s "$RECORD" "$RUN/binary.record"; then
-    diff "$RECORD" "$RUN/binary.record" > "$RUN/binary.record.diff" || true
+if ! cmp -s "$BINARY.record" "$RUN/binary.record"; then
+    diff "$BINARY.record" "$RUN/binary.record" > "$RUN/binary.record.diff" || true
     fail_setup "the release binary is stale: its record differs from this build ($(grep -c '^[<>]' "$RUN/binary.record.diff") lines, \
 first: $(grep -m1 '^[<>]' "$RUN/binary.record.diff"); see $RUN/binary.record.diff); run e2e-native/build-binaries.sh $PLATFORM"
 fi
@@ -537,8 +545,7 @@ install_clean "$RUN/copy"
 # bound of the first iOS read; the windows are cut at the markers, and the next lower bound is the store's own time
 # of the last marker.
 log_reader_start
-PREV_MARKER="e2e-runner begin $NONCE"
-PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+windows_begin
 runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
 start_line() { # start_line <update id>: the start line of an embedded launch of that bundle (a regex)
@@ -552,7 +559,6 @@ MARK=0
 LAUNCHES=0
 STEPS_RUN=0
 STOPPED=
-STEP_LOGS=()
 
 # step <name> <flow> <launches: 0|1> [NAME=value ...] -- <check ...>
 # Each flow gets QUERY, the query of the start link (maestro/open.yaml); QUERY=<text> sets it for the step only.

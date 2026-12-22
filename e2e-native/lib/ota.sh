@@ -36,7 +36,8 @@ EXPECTED_CHECKS_OTA=155
 # check: the wait ends on its event, and a wait that the guard ends is a failed check that names the line. It is the
 # second named exception of the plan's Global Constraints (review 20), with Maestro's `extendedWaitUntil … timeout`:
 # it only fails a run that hangs; it is not an assertion on time.
-HANG_GUARD=120
+# Exported: the log waits of lib/android.sh and lib/ios.sh read it.
+export HANG_GUARD=120
 
 # The number of checks of each step: the Maestro flow, the mark line, the app log checks and the server checks.
 ota_expected_checks() {
@@ -112,9 +113,9 @@ ota_query() {
 # ota_bundle <label> <fail mode, or empty>: builds the bundle of the label into bundle-<label>; prints its update id
 # and bytecode version.
 ota_bundle() {
-    local out="$RUN/bundle-$1" build_env=("${BUILD_ENV[@]}" FERROBASE_PUBLIC_E2E_LABEL="$1")
-    [ -z "$2" ] || build_env+=(FERROBASE_PUBLIC_E2E_FAIL="$2")
-    "${build_env[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$out" --fingerprint "$RV" \
+    local out="$RUN/bundle-$1" bundle_env=("${BUILD_ENV[@]}" FERROBASE_PUBLIC_E2E_LABEL="$1")
+    [ -z "$2" ] || bundle_env+=(FERROBASE_PUBLIC_E2E_FAIL="$2")
+    "${bundle_env[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$out" --fingerprint "$RV" \
         --json > "$out.json" 2> "$out.err" \
         || fail_setup "ferrobase build-native of bundle $1 failed: $(grep -m3 -E '^error' "$out.err" | tr '\n' ' ')"
     python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["updateId"], r["bytecodeVersion"])' "$out.json" \
@@ -144,8 +145,8 @@ ota_setup() {
             H) facts=$(ota_bundle H hang) || fail_setup "the bundle H was not built" ;;
             *) facts=$(ota_bundle "$label" '') || fail_setup "the bundle $label was not built" ;;
         esac
-        ID[$label]=${facts% *}
-        DIR[$label]="$RUN/bundle-$label"
+        ID[label]=${facts% *}
+        DIR[label]="$RUN/bundle-$label"
         versions+=("$label:${facts#* }")
         ids+=("${ID[$label]}")
     done
@@ -167,10 +168,10 @@ ota_setup() {
     echo "== the release binary and its copy with bundle E"
     BINARY_RV=$(binary_runtime_version) || fail_setup "cannot read the runtime version of $BINARY"
     [ -n "$BINARY_RV" ] || fail_setup "no release binary of the fixture for $PLATFORM: run e2e-native/build-binaries.sh $PLATFORM"
-    [ -f "$RECORD" ] || fail_setup "the release binary has no record $RECORD: run e2e-native/build-binaries.sh $PLATFORM"
+    [ -f "$BINARY.record" ] || fail_setup "the release binary has no record $BINARY.record: run e2e-native/build-binaries.sh $PLATFORM"
     binary_record "$PLATFORM" "$RV" "${DIR[E]}" > "$RUN/binary.record" || fail_setup "cannot compute the binary record of bundle E"
-    if ! cmp -s "$RECORD" "$RUN/binary.record"; then
-        diff "$RECORD" "$RUN/binary.record" > "$RUN/binary.record.diff" || true
+    if ! cmp -s "$BINARY.record" "$RUN/binary.record"; then
+        diff "$BINARY.record" "$RUN/binary.record" > "$RUN/binary.record.diff" || true
         fail_setup "the release binary is stale: its record differs from this build (first: $(grep -m1 '^[<>]' "$RUN/binary.record.diff"); see $RUN/binary.record.diff); run e2e-native/build-binaries.sh $PLATFORM"
     fi
     [ "$BINARY_RV" = "$RV" ] \
@@ -221,7 +222,7 @@ print(index["channels"]["production"][sys.argv[1]][sys.argv[2]]["current"])' "$P
     PROBE="/ota/v1/production/hbc-99/$PLATFORM/$PROBE_FINGERPRINT/manifest\\.json\$"
     local label_hash
     for label_hash in A B C T H V; do
-        LAUNCH[$label_hash]="$PAIR/assets/$(ota_launch_hash "${DIR[$label_hash]}")\$"
+        LAUNCH[label_hash]="$PAIR/assets/$(ota_launch_hash "${DIR[$label_hash]}")\$"
     done
 }
 
@@ -542,7 +543,6 @@ ota_killed_step() {
 ota_main() {
     STEPS_RUN=0
     STOPPED=
-    STEP_LOGS=()
     MARK=0
     SERVER_FROM=(0 0 0 0)
     trap ota_cleanup EXIT
@@ -554,8 +554,7 @@ ota_main() {
     appearance light
     install_clean "$RUN/copy" > "$RUN/install.log" 2>&1 || fail_setup "the install of the copy failed (see $RUN/install.log)"
     log_reader_start
-    PREV_MARKER="e2e-runner begin $NONCE"
-    PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+    windows_begin
     runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
     ota_steps

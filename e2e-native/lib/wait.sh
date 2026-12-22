@@ -22,6 +22,9 @@
 # event of the file).
 
 WAIT_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The failure line of the last wait_event. Exported: only the callers read it, and a check of this file alone
+# (shellcheck) then sees that it is used outside it.
+export WAIT_FAILURE=
 
 stream_open() {
     WAIT_FILE="$1"
