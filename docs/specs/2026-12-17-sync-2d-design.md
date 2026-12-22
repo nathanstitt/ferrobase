@@ -1347,7 +1347,7 @@ A user-input loss is not small, but it is local and can be made visible; a serve
 
 ### Owner gate (Task 4d)
 
-The owner answered items 1-4 and 6-8, and the proposed rule of item 2, on 2026-12-22 (each "Decided" line). Item 5 is decided for yrs only (yrs is removed); its y-octo part is open. The plan (`docs/plans/2026-12-18-sync-2d-3-yjs.md`, "Owner answers at the short gate after Task 4d") maps each answer to its rulings and tasks.
+The owner answered items 1-8, and the proposed rule of item 2, on 2026-12-22 (each "Decided" line). The plan (`docs/plans/2026-12-18-sync-2d-3-yjs.md`, "Owner answers at the short gate after Task 4d") maps each answer to its rulings and tasks.
 
 1. **The engine.** Approve y-octo (above), or keep yrs. The precondition of the old gate (a committed 64 MiB and 128 MiB K11 probe for both engines) is done: "K11 at the transfer and state sizes". With y-octo, items 2, 3 and 4 follow. With yrs: count limits (a vendored change in the decoder, or a scan with limits in our wrapper), a fix for the chain rows (a vendored change of the squash, or a wrapper scan that refuses long chains, with no vendored change), a fix for the split by origins (cause not read), a constant cap at the change-4 sites, the V2 guard, a poison on each error after the decode, and a ruling on the K9 order.
    **Decided (owner, 2026-12-22):** y-octo, vendored, with patches (a) and (b) approved for production. yrs is removed from production: `ferrobase-yjs` uses y-octo, and part 2 replaces `vendor/yrs`, its changes 1-4, its VENDORED.md, its hash test and the K tests that name yrs with the y-octo equivalents (plan Task 4i). Our crates keep `forbid(unsafe_code)`. The spike workspace stays as evidence.
@@ -1360,7 +1360,7 @@ The owner answered items 1-4 and 6-8, and the proposed rule of item 2, on 2026-1
 4. **The atomic apply of y-octo:** poison the document on each apply error after the size check (our wrapper; a room reload for each malformed update), or approve a vendored change that makes the batch decoder public.
    **Decided (owner, 2026-12-22):** the wrapper poison; the room reloads (section 11.2 step 3). No vendored change (plan ruling 27).
 5. **The K11 proof gap:** yrs change-4 sites 2, 4, 5 and 6 rest on code reading; the capped preallocations of y-octo have the same limit (an inference: K11 measures resident memory). Approve a test-only counting allocator (an `unsafe impl GlobalAlloc` in a test binary), or accept code reading.
-   **Partly decided:** the yrs part is closed (yrs is removed, item 1). The y-octo part has no owner answer; it is open (plan, open owner item 2). Until the answer, the capped preallocations of y-octo rest on code reading and on the resident-memory tests K11 and K12.
+   **Decided (owner, 2026-12-22): moot** (yrs is not kept; item 1). The `Vec` sites that rested on code reading were in yrs change 4 only. No counting allocator and no `unsafe` are added. For y-octo, `ReadLimits` refuse an input before it allocates; plan test K12 (Task 4i) proves it with the 64 MiB shapes in a child process, and the ported K11 bounds the peak of each counted shape.
 6. **S3 fails on both engines** (yrs round 2 by 11.718 ms; y-octo round 1 by 1.119 ms and the all-runs rule by 0.167 ms). Approve mitigation (a) (the state read outside the room lock) for part 2, or change the bound.
    **Decided (owner, 2026-12-22):** part 2 measures one mitigation, an import in smaller slices (plan Task 4g), then sets the bound from the results. Until then the bound stays the baseline + 70 ms (section 20 row S3).
 7. **The S4 max** (no spec bound): 154 to 271 ms at each 17 MB compaction, and one 404 ms checkpoint while the disk was slow. Accept it with the part-2 mitigations of S4, or set a bound.
@@ -1374,7 +1374,7 @@ Decided by the owner (recorded):
 - `synchronous` = NORMAL (owner, 2026-12-22; S6).
 - S5 production rows: one read-only run of a closed backup (owner, 2026-12-22). Done; the result is in S5.
 - The engine is settled by test (owner, 2026-12-22): Tasks 4b and 4c; this section is the result.
-- At the gate of Task 4d (owner, 2026-12-22): the engine is y-octo with (a) and (b), and no yrs in production; the `octo-prod` `ReadLimits`; no (c) and no (d); the wrapper poison; S3 and S4 each measure one mitigation, then the bounds are set; a client delete set beyond the server id's state is `invalid_update`; an `invalid_update` of a client update is refused for good; the `scan_update` rulings stand (items 1-4 and 6-9 above).
+- At the gate of Task 4d (owner, 2026-12-22): the engine is y-octo with (a) and (b), and no yrs in production; the `octo-prod` `ReadLimits`; no (c) and no (d); the wrapper poison; S3 and S4 each measure one mitigation, then the bounds are set; a client delete set beyond the server id's state is `invalid_update`; an `invalid_update` of a client update is refused for good; the `scan_update` rulings stand; the K11 proof gap is moot (items 1-9 above).
 
 Results of the spikes (not owner rulings):
 - The fallback of risk 1 (a separate SQLite file for the Yjs tables) is not needed: S4 passes on both engines.
