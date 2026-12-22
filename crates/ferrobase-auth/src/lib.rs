@@ -9,6 +9,7 @@ compile_error!(
 
 pub mod account;
 pub mod api_tokens;
+pub mod app_link;
 pub mod app_passwords;
 pub mod authenticator;
 pub mod basic;
