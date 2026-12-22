@@ -90,7 +90,7 @@ pub(crate) fn group_members(group: u32) -> Vec<Killed> {
 /// time, or it is a zombie (`Z`) or dead (`X`) with no thread left but its leader. The state is that of the leader
 /// thread only: a killed process with threads shows `Z` while its other threads still end, and its descriptors (the
 /// lock of a data directory) close only with its last thread.
-fn is_gone(killed: &Killed) -> bool {
+pub(crate) fn is_gone(killed: &Killed) -> bool {
     #[cfg(target_os = "linux")]
     {
         let Some(fields) = stat_fields(killed.pid) else { return true };

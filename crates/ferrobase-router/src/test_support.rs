@@ -599,3 +599,11 @@ async fn echo_socket(upgrade: hyper::upgrade::OnUpgrade, shared: Arc<Shared>) {
         }
     }
 }
+
+/// The reap's own test of the end of a process (`reap::is_gone`): true when the process `pid` (with the start time
+/// `start`, when it is known) counts as gone, so that the reap stops its wait for it. The test of the g13 lock race
+/// reads it for a process whose leader thread is a zombie while another of its threads still holds the data lock.
+#[must_use]
+pub fn reap_counts_as_gone(pid: u32, start: Option<u64>) -> bool {
+    crate::reap::is_gone(&crate::reap::Killed { pid, start })
+}

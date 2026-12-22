@@ -34,6 +34,7 @@ use ferrobase_router::{
     settings::{COPY_MAX_MB_FACTOR, PrivMode, RouterSettings},
     store::{NewOrg, OrgChange, OrgStatus, STORE_FILE, Store},
     supervise::Shards,
+    test_support::reap_counts_as_gone,
     uids::{GiveTarget, Owner},
 };
 use ferrobase_sync::{
@@ -570,6 +571,8 @@ async fn g16_a_failed_package_command_gives_its_own_code() {
     let cases = [
         (r#"{"status":"error","code":"data_dir_locked","message":"in use","details":[]}"#, "data_dir_locked"),
         (r#"{"status":"error","failures":[{"code":"manifest_invalid","package":"extra","message":"x"}]}"#, "manifest_invalid"),
+        (r#"{"status":"error","message":"server_unreachable: a server holds the data directory"}"#, "server_unreachable"),
+        (r#"{"status":"error","message":"the start failed: no code"}"#, "build_failed"),
     ];
     for (line, code) in cases {
         private_file(&world.gates.join("refuse-package"), &format!("{line}\n"));
@@ -829,6 +832,159 @@ async fn g15_the_reap_kills_and_waits_for_a_shard_that_does_not_answer() {
     assert!(gone(pid, start.parse().ok()), "the reap ended before the end of the shard it killed");
     assert!(!shard_run.join("7.pid").exists());
     shard.wait().unwrap();
+}
+
+/// The program of [`DyingHolder`]: it takes the data directory lock of a core server (`flock` with `LOCK_EX` on
+/// `<data>/lock`, the lock that `lock_data_dir` of crates/ferrobase/src/lib.rs takes with `File::try_lock`), starts a
+/// thread that holds it until the FIFO `release` ends, and ends its leader thread alone (`pthread_exit`): the leader is
+/// then a zombie (`Z`) while the other thread, and its open file, live on.
+#[cfg(target_os = "linux")]
+const DYING_HOLDER: &str = r#"import ctypes, fcntl, sys, threading
+lock = open(sys.argv[1], "a")
+fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+def hold():
+    with open(sys.argv[2]) as release:
+        release.read()
+threading.Thread(target=hold).start()
+ctypes.CDLL(None).pthread_exit(None)
+"#;
+
+/// A process in the state of a shard that dies after SIGKILL, with no timing: its leader thread is a zombie, and a
+/// second thread holds the data directory lock until [`DyingHolder::release`]. It leads its own process group, as a
+/// shard does.
+#[cfg(target_os = "linux")]
+struct DyingHolder {
+    child: std::process::Child,
+    pid: u32,
+    start: u64,
+    release: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl DyingHolder {
+    /// Starts the holder of the lock of `data` (files in `dir`), and ends when its leader is a zombie with one other
+    /// thread: the lock is held from then on.
+    fn start(dir: &Path, data: &Path) -> DyingHolder {
+        use std::os::unix::process::CommandExt as _;
+        let script = dir.join("dying-holder.py");
+        private_file(&script, DYING_HOLDER);
+        let release = dir.join("dying-holder-release");
+        nix::unistd::mkfifo(&release, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let child = std::process::Command::new("python3")
+            .arg("-I")
+            .arg(&script)
+            .arg(data.join("lock"))
+            .arg(&release)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // A poll that ends on the event (the zombie leader with one live thread), bounded by HANG_GUARD only.
+        let since = std::time::Instant::now();
+        let start = loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let fields: Vec<String> = stat.rsplit_once(')').unwrap().1.split_whitespace().map(str::to_string).collect();
+            let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+            if fields[0] == "Z" && threads == 2 {
+                break fields[19].parse::<u64>().unwrap();
+            }
+            assert!(since.elapsed() < HANG_GUARD, "the holder did not come to its state: {stat}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        DyingHolder { child, pid, start, release }
+    }
+
+    /// Ends the thread that holds the lock: the process then ends (its last thread ends).
+    fn release(&self) {
+        drop(std::fs::OpenOptions::new().write(true).open(&self.release).unwrap());
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DyingHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// G17, the g13 lock race (fix round 4): a killed shard whose leader is already a zombie still holds the data
+/// directory lock in its other threads. The reap must not count it as gone while a thread lives (a reap that did let
+/// the next open meet the lock), and a package command that meets the lock must give its own code, never
+/// `build_failed`. The twin: when the last thread ends, the process counts as gone, and the install passes.
+#[cfg(target_os = "linux")]
+#[test]
+fn g17_a_dying_holder_of_the_data_lock_is_not_gone_and_gives_its_code() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        world.create("acme", "basic").await;
+    });
+    drop(first);
+    wait_stopped_children(parent.path());
+    let holder = DyingHolder::start(parent.path(), &parent.path().join("root/orgs/acme/data"));
+    let gone_while_held = reap_counts_as_gone(holder.pid, Some(holder.start));
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        let error = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap_err();
+        let job_lines: Vec<String> = capture
+            .all()
+            .into_iter()
+            .filter(|event| event.message.starts_with("a job failed"))
+            .map(|event| format!("{:?}", event.fields))
+            .collect();
+        // The package command finds the lock held and no server that answers on the control socket of the data
+        // directory: the core gives `server_unreachable` (crates/ferrobase/src/package_command.rs).
+        let code =
+            ["server_unreachable", "data_dir_locked", "build_failed"].into_iter().find(|code| error.message.contains(&format!("({code})")));
+        assert_eq!(
+            (gone_while_held, code),
+            (false, Some("server_unreachable")),
+            "the reap's view of the holder, and the code of the answer: {error}\nthe log of the job: {job_lines:#?}"
+        );
+
+        // The twin: the last thread ends, the process counts as gone, and the install passes.
+        holder.release();
+        let since = std::time::Instant::now();
+        while !reap_counts_as_gone(holder.pid, Some(holder.start)) {
+            assert!(since.elapsed() < HANG_GUARD, "the holder did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+        assert_eq!(done["operation"]["state"], OPERATION_DONE);
+        assert_eq!(world.hello("acme").await, "extra 1.0.0");
+    });
+}
+
+/// G17, the reap: the dying holder of G17 left as a shard of a killed router (its pid file has its pid and start
+/// time). The next start kills it, waits for the end of its last thread, and the install passes: the start never meets
+/// the lock.
+#[cfg(target_os = "linux")]
+#[test]
+fn g17_the_reap_waits_for_a_dying_holder_and_the_install_passes() {
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        world.create("acme", "basic").await;
+    });
+    drop(first);
+    wait_stopped_children(parent.path());
+    let holder = DyingHolder::start(parent.path(), &parent.path().join("root/orgs/acme/data"));
+    let shard_run = parent.path().join("root/run/shard-0123456789ab-1");
+    std::fs::create_dir_all(shard_run.join("7")).unwrap();
+    private_file(&shard_run.join("7.pid"), &format!("{} {}", holder.pid, holder.start));
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        assert!(reap_counts_as_gone(holder.pid, Some(holder.start)), "the start waited for the end of the holder");
+        let done = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+        assert_eq!(done["operation"]["state"], OPERATION_DONE);
+        assert_eq!(world.hello("acme").await, "extra 1.0.0");
+    });
 }
 
 /// The twin of the group check: a process with the start time of the pid file that does not lead its own process

@@ -242,15 +242,22 @@ impl Drop for RunGuard<'_> {
 
 /// The code of a failed job from its JSON result line, else [`BUILD_FAILED`] (also for a kill). A build gives
 /// `{"error":{"code":…}}`; a package command gives `{"status":"error","code":…}` or
-/// `{"status":"error","failures":[{"code":…},…]}` (the first failure).
+/// `{"status":"error","failures":[{"code":…},…]}` (the first failure), or, for an error of the command itself,
+/// `{"status":"error","message":"<code>: <text>"}` (crates/ferrobase/src/main.rs; for example `server_unreachable`
+/// when a process holds the data directory lock and answers on no control socket).
 fn failure_code(last: Option<&str>, killed: bool) -> String {
     let code = last
         .filter(|_| !killed)
         .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .and_then(|value| {
-            ["/error/code", "/code", "/failures/0/code"]
+            let named = ["/error/code", "/code", "/failures/0/code"]
                 .into_iter()
-                .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_string))
+                .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_string));
+            let in_message = || {
+                let message = value.pointer("/message").and_then(serde_json::Value::as_str)?;
+                message.split_once(':').map(|(code, _)| code.to_string())
+            };
+            named.or_else(in_message)
         })
         .filter(|code| !code.is_empty() && code.len() <= 64 && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
     code.unwrap_or_else(|| BUILD_FAILED.to_string())
@@ -638,17 +645,19 @@ impl Builds {
             _ => {
                 let code = failure_code(last.as_deref(), killed);
                 let exit_code = exit.and_then(|exit| exit.code);
-                self.log_stderr_tail(slug, kind, &code, exit_code, tail).await;
+                let mut result = StderrTail::default();
+                result.push(last.unwrap_or_default());
+                self.log_stderr_tail(slug, kind, &code, exit_code, tail, &result).await;
                 Err(BuildError::Failed { code })
             }
         }
     }
 
-    /// Logs the tail of the stderr of a failed job at `error`, so that the failure has its cause in the log. The
-    /// output can echo a value of the org's env file or `set`, or a token: each value of them with at least
-    /// [`MIN_REDACTED`] characters and each `fb_` token form is replaced first. When the values cannot be read, the
-    /// text is not logged.
-    async fn log_stderr_tail(&self, slug: &str, kind: &str, code: &str, exit_code: Option<i32>, tail: StderrTail) {
+    /// Logs the tail of the stderr of a failed job, and its last stdout line (its JSON result, at most [`TAIL_BYTES`]),
+    /// at `error`, so that the failure has its cause in the log. The output can echo a value of the org's env file or
+    /// `set`, or a token: each value of them with at least [`MIN_REDACTED`] characters and each `fb_` token form is
+    /// replaced first. When the values cannot be read, the text is not logged.
+    async fn log_stderr_tail(&self, slug: &str, kind: &str, code: &str, exit_code: Option<i32>, tail: StderrTail, result: &StderrTail) {
         let lines = tail.lines.len();
         let secrets = match self.org_values(slug).await {
             Ok(secrets) => secrets,
@@ -658,7 +667,8 @@ impl Builds {
             }
         };
         let text = redact(&tail.text(), &secrets);
-        tracing::error!(org = %slug, kind, code, exit_code, lines, stderr = %text, "a job failed; the end of its stderr follows");
+        let result = redact(&result.text(), &secrets);
+        tracing::error!(org = %slug, kind, code, exit_code, lines, stderr = %text, result = %result, "a job failed; the end of its stderr follows");
     }
 
     /// The values of the org files of `slug` (the `set` and the lines of `operator.env`), for [`redact`].
