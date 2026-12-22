@@ -69,13 +69,13 @@ impl UpdateScan {
 /// with the document's own read limits, so the scan that [`apply_with_roots`](crate::apply_with_roots) reads is always
 /// the scan of the bytes that it applies, under the limits of the document:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use ferrobase_yjs::{ScannedUpdate, UpdateScan};
 /// // The fields are private: a scan of another update cannot be put with these bytes.
 /// let mixed = ScannedUpdate { update: &[0, 0], scan: UpdateScan::default() };
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0624
 /// use ferrobase_yjs::{PRODUCTION_READ_LIMITS, ScannedUpdate};
 /// // `new` is private to the crate: no caller scans with limits other than the document's (fix round 4, M-b).
 /// let scanned = ScannedUpdate::new(&[0, 0], &PRODUCTION_READ_LIMITS);
