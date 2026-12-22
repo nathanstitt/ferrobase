@@ -242,11 +242,27 @@ fn line_with<'a>(text: &'a str, part: &str) -> Option<(usize, &'a str)> {
     text.lines().enumerate().find(|(_, line)| line.contains(part))
 }
 
+/// Removes the JS seeds of the fixture (`demo` and `extra`), so that the run has no JS seed.
+fn without_js_seeds(app: &Path) {
+    for name in ["demo", "extra"] {
+        let dir = app.join("packages").join(name);
+        std::fs::remove_file(dir.join("seed.ts")).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("manifest.ts")).unwrap();
+        let kept = manifest.replace("    seed: 'seed.ts',\n", "");
+        assert_ne!(kept, manifest, "the manifest of {name} names its seed");
+        std::fs::write(dir.join("manifest.ts"), kept).unwrap();
+    }
+}
+
 /// `seed.limitMs` ends a Rust seed whose blocking work goes on: the run stops that work (each later put fails with
 /// `seed_ended`) and waits for it before it records the run `failed`. No row comes after the stop.
+///
+/// The limit applies to each seed of the run, and the call of a JS seed can take more than 300 ms on a loaded host (it
+/// failed with `Timeout(Call)` on `demo`); so the app has no JS seed, and the probe is the only seed that meets the limit.
 #[test]
 fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
     let app = app_with(&["fbtest"]);
+    without_js_seeds(app.path());
     let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path()));
     install(app.path(), &["fbtest", "fbstopprobe"]);
