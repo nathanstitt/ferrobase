@@ -263,6 +263,12 @@ pub struct Options {
     /// Gets each commit on the writer thread, before `Database::write` returns. It must not block:
     /// every write waits for it. A panic in it is logged and does not fail the write.
     pub on_commit: Box<dyn Fn(Arc<Commit>) + Send>,
+    /// Gets the new number of each raise (rows changed with no `_seq`: a `with_writer` closure, an operation, a down step,
+    /// an uninstall) on the writer thread, before the next command, so before any later commit reaches `on_commit`. A
+    /// raise is not a commit. A live feed that holds rows from before the raise must end here: a later commit would move
+    /// its number past the new horizon, and the rows that the raise changed (with their old `_seq`) would never come. It
+    /// must not block. A panic in it is logged.
+    pub on_raise: Box<dyn Fn(u64) + Send>,
     /// How long the trim keeps a tombstone ([`DEFAULT_TOMBSTONE_RETENTION`]).
     pub tombstone_retention: Duration,
     /// How long the trim keeps a write key ([`DEFAULT_WRITE_KEY_RETENTION`]).
@@ -417,6 +423,7 @@ impl Default for Options {
             #[cfg(any(test, feature = "test-support"))]
             request_fault: None,
             on_commit: Box::new(|_| {}),
+            on_raise: Box::new(|_| {}),
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
             failed_job_retention: DEFAULT_FAILED_JOB_RETENTION,
@@ -3141,25 +3148,46 @@ fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<u64> {
 }
 
 /// The `_meta` key of the marker of a `with_writer` closure that has not ended. The writer sets it
-/// before the closure, and clears it after the closure in the transaction that raises the horizon. An
-/// open that finds it (a crash between the two) raises the horizon itself.
+/// before the closure, and clears it after the closure in the transaction that moves the number up and
+/// raises the horizon. An open that finds it (a crash between the two) does the raise itself.
 const DIRTY: &str = "dirty";
 
-/// Clears the marker of a `with_writer` closure, and raises the horizon first when `raise` is set, in
-/// one transaction: the marker never goes while the horizon is low.
-fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<()> {
+/// Clears the marker of a `with_writer` closure, and first, when `raise` is set, moves the sequence number up by 1 and
+/// raises the horizon to it (`raise_unstamped`), in one transaction: the marker never goes while the horizon is low.
+/// Gives the new number when it raised.
+fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<Option<u64>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if raise {
-        raise_horizon(&tx)?;
-    }
+    let raised = if raise { Some(raise_unstamped(&tx)?) } else { None };
     tx.execute("DELETE FROM _meta WHERE key = ?1", [DIRTY])?;
-    tx.commit()
+    tx.commit()?;
+    Ok(raised)
+}
+
+/// Marks changes that have no `_seq` (raw SQL of a `with_writer` closure, an operation, a down step, an uninstall, a
+/// restore by another tool): moves the sequence number up by 1 with no stamp on a row, and raises the horizon and each
+/// horizon of `_horizons` to the new number (`raise_horizon`). Gives the new `_meta.seq` (the value of the commit watch;
+/// it is not a commit, and `on_commit` does not get it: `wake_raised`). A cursor
+/// at the old number or below is then refused (a delta, a follow, a DAV token), so its client reads in full and sees
+/// the changes; without the move up, a cursor at the current number would be at the horizon, and get an empty delta.
+///
+/// The caller runs it on the writer's connection inside a transaction: the one of the changes (or of the clear of their
+/// marker), so the number and the horizon move with them or not at all. In autocommit the two moves would commit apart,
+/// and a reader between them would see the new number with the old horizon.
+///
+/// # Errors
+///
+/// A SQLite failure.
+pub fn raise_unstamped(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.execute("UPDATE _meta SET value = value + 1 WHERE key = 'seq'", [])?;
+    raise_horizon(conn)?;
+    read_meta(conn, "seq")
 }
 
 /// Sets the horizon, and each horizon of `_horizons` (plan dav-1b, ruling 16), to the current sequence number; none
 /// goes down. Each path that raises the horizon after changes with no stamp (a `with_writer` closure, an operation, an
-/// open after a closure that did not end, `Database::raise_horizon`) comes here, so no departure that such a change
-/// did not write can be missed by a scope read from below it.
+/// open after a closure that did not end, `Database::raise_horizon`) comes here through `raise_unstamped`, which first
+/// moves the number up by 1, so no departure that such a change did not write can be missed by a scope read from below
+/// it, and no cursor at the number before the change gets an empty delta.
 fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
     conn.execute("UPDATE _meta SET value = max(value, (SELECT value FROM _meta WHERE key = 'seq')) WHERE key = 'horizon'", [])?;
     conn.execute("UPDATE _horizons SET seq = max(seq, (SELECT value FROM _meta WHERE key = 'seq'))", [])?;
@@ -3711,7 +3739,9 @@ pub struct Database {
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
     wake: Arc<tokio::sync::watch::Sender<u64>>,
-    /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`.
+    /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`,
+    /// and to the new `_meta.seq` after a closure that moved it (a raise after changes with no `_seq`, `raise_unstamped`:
+    /// a row change of the closure, a down, an uninstall, `Database::raise_horizon`).
     commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// The fallback count of the ids of jobs and operations when the system gives no random bytes; the writer thread holds
     /// the same count. It belongs to the database, so two databases of one process never share it.
@@ -3848,7 +3878,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
             .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     }
     // A `with_writer` closure did not end: it may have changed rows with no `_seq` and no tombstone,
-    // so no delta may start below the current number.
+    // so the number moves up by 1 and the horizon follows it: no delta may start at the current number.
     let dirty: Option<i64> = conn
         .query_row("SELECT value FROM _meta WHERE key = ?1", [DIRTY], |r| r.get(0))
         .optional()
@@ -3985,13 +4015,17 @@ enum ClosureEnd<R> {
     NotRun(WriterError),
     /// The connection cannot be restored: the writer stops.
     Died,
-    /// The closure ran: its result (or its panic), and the end of the closure (the horizon and the marker).
-    Ran { ran: std::thread::Result<R>, raised: Result<(), WriterError> },
+    /// The closure ran: its result (or its panic), the end of the closure (the horizon and the marker), and `moved`:
+    /// the `_meta.seq` after the closure when it is above the number before it (a raise of `end_closure`, or one that
+    /// the closure made itself: a down, an uninstall, `Database::raise_horizon`), for the commit watch.
+    Ran { ran: std::thread::Result<R>, raised: Result<(), WriterError>, moved: Option<u64> },
 }
 
 /// The closure path of the writer (`Database::with_writer`, `Database::operation`): `job` runs with change capture off,
 /// between the marker of a closure and its end. `in_scope` runs `job` in the auth scope (an operation). After `job`, also
-/// when it panicked, the connection is restored (`restore_writer`), the horizon rises when `job` changed a row, the chain
+/// when it panicked, the connection is restored (`restore_writer`), the number moves up by 1 and the horizon rises to it
+/// when `job` changed a row, `moved` holds the new number when `_meta.seq` went up (by that raise or by one that `job`
+/// made itself, for the commit watch), the chain
 /// of the authorizer is set again, the changes of `users` that `job` wrote go out, and the job runner wakes when `job`
 /// wrote `_jobs`. The caller reads the columns.
 fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool, job: impl FnOnce(&mut Connection) -> R) -> ClosureEnd<R> {
@@ -4012,6 +4046,9 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     }
     // The last change row before the closure: after it, the rows that its raw SQL added are given.
     let mark = changes_before(conn, auth);
+    // The number before the closure: a raise that the closure makes itself (`raise_unstamped` after a down or in an
+    // uninstall) is not a counted change, and the commit watch must still follow it.
+    let seq_before = read_meta(conn, "seq");
     let ran = {
         let _scope = in_scope.then(|| scope.enter());
         std::panic::catch_unwind(AssertUnwindSafe(|| job(conn)))
@@ -4033,17 +4070,26 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     }
     capture.set_enabled(true);
     capture.clear();
-    // The closure's row changes have no `_seq` and no tombstone: no delta may start below
-    // them, so the horizon rises here, also when the closure panicked after a change.
-    // This runs on the writer thread right after the closure and before any other
-    // command, so no batch commits in between. The raise and the clear of the marker are
-    // one transaction; a crash before it leaves the marker, and the next open raises the
-    // horizon (`open_writer_connection`).
+    // The closure's row changes have no `_seq` and no tombstone: no delta may start at or
+    // below the number before them, so the number moves up by 1 and the horizon rises to it
+    // here, also when the closure panicked after a change. This runs on the writer thread
+    // right after the closure and before any other command, so no batch commits in between.
+    // The raise and the clear of the marker are one transaction; a crash before it leaves
+    // the marker, and the next open raises (`open_writer_connection`).
     let changed = capture.take_unrecorded() > 0;
-    let raised = end_closure(conn, changed).map_err(|error| {
+    let raised = end_closure(conn, changed).map(|_| ()).map_err(|error| {
         tracing::error!(error = %error, changed, "the closure's marker was not cleared");
         WriterError::Storage(error)
     });
+    let moved = match (seq_before, read_meta(conn, "seq")) {
+        (Ok(before), Ok(after)) => (after > before).then_some(after),
+        (before, after) => {
+            // With no number to compare, the watch takes the stored number when it can read it: a watch that wakes
+            // with no change costs one read of each follow, and a watch behind `_meta.seq` would hide a raise.
+            tracing::error!(before = ?before, after = ?after, "the number around a closure cannot be read");
+            after.ok()
+        }
+    };
     // The closure may have set another authorizer, or none: once the auth crate gave the guard, the chain is
     // set again with the guard as its layer (spec 5.5 of 1c; the chain of 3a). With no guard the chain stays
     // as the closures left it: a layer that a closure installed stays for later statements.
@@ -4057,7 +4103,7 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     if capture.take_jobs_unrecorded() > 0 {
         wake.send_modify(|count| *count += 1);
     }
-    ClosureEnd::Ran { ran, raised }
+    ClosureEnd::Ran { ran, raised, moved }
 }
 
 /// The status of a closure after its columns were read: a panic, the error of the columns, or the end of the closure.
@@ -4082,6 +4128,23 @@ fn closure_status<R>(
         }
         (Ok(_), Err(error)) => Err(WriterError::Columns(error)),
     }
+}
+
+/// After a closure that moved `_meta.seq` (a raise of `end_closure`, or one that the closure made itself), the commit
+/// watch takes the new number, so that it stays equal to `_meta.seq` as at open, and each follow that waits wakes and
+/// meets the new horizon. Runs on the writer thread, after the commit of the raise and before the next command.
+///
+/// A raise is not a commit: `on_commit` does not get it, so no sync session takes the raised number as its own. A
+/// commit frame of the raise would put a client's number at the horizon, and the rows that the closure changed (with
+/// their old `_seq`) would never come. `on_raise` gets the number first, before any later commit: the sync hub ends each
+/// live feed there, so that no later commit moves a client's number past the horizon while it holds the old rows. At its
+/// next connect its number is below the horizon, and it reads in full.
+fn wake_raised(on_raise: &(dyn Fn(u64) + Send), commit_wake: &tokio::sync::watch::Sender<u64>, moved: Option<u64>) {
+    let Some(seq) = moved else { return };
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_raise(seq))) {
+        tracing::error!(seq, panic = %panic_message(payload), "the on_raise callback panicked");
+    }
+    commit_wake.send_replace(seq);
 }
 
 /// What the trim keeps, and for how long (`Options`).
@@ -4178,6 +4241,7 @@ fn writer_loop(
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
+        on_raise,
         tombstone_retention,
         write_key_retention,
         failed_job_retention,
@@ -4197,6 +4261,7 @@ fn writer_loop(
     let (
         Options {
             on_commit,
+            on_raise,
             tombstone_retention,
             write_key_retention,
             failed_job_retention,
@@ -4243,6 +4308,11 @@ fn writer_loop(
     let mut file_fields = crate::files::refs::file_fields(&schema);
     // The number of the generation of the writer (`Served::stamp`).
     let mut stamp = served.stamp.load(std::sync::atomic::Ordering::SeqCst);
+    // The number of the newest commit that `on_commit` got: `_meta.seq` at open (the watch holds it now), then the number
+    // of each commit. A raise moves `_meta.seq` and not this. A write with no net change, or with no op, answers this
+    // number: each sync session gets a `commit` frame of it, so a client that settles at `seq >= answer` settles; an
+    // answer of a raised number would wait for the next real commit.
+    let mut published: u64 = *commit_wake.borrow();
     while let Ok(command) = commands.recv() {
         // The read-only mode (plan 9-1, ruling 14): the one check of each write of the app, at the one place that commits.
         let command = if read_only.is_on() {
@@ -4270,7 +4340,7 @@ fn writer_loop(
             }
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
             WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() && write.also.is_none() => {
-                let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
+                let _ = write.reply.send(Ok(Written { seq: published, records: Vec::new() }));
             }
             WriterCommand::Write(write) => {
                 let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, expect, also, span, reply } =
@@ -4341,8 +4411,11 @@ fn writer_loop(
                         capture.clear();
                         Ok(Written { seq, records })
                     }
-                    Ok((Applied::Unchanged(seq), records)) => {
+                    Ok((Applied::Unchanged(current), records)) => {
                         capture.clear();
+                        // The number of the last commit, not `_meta.seq`: after a raise they differ (`published`). The key
+                        // stores the same number, so a repeat gets it too.
+                        let seq = current.min(published);
                         if let Some(keyed) = &key {
                             match job_answer(Some(keyed), &records) {
                                 Ok(answer) => store_unchanged(&mut conn, keyed, seq, answer.as_deref(), now),
@@ -4356,6 +4429,7 @@ fn writer_loop(
                         // The session lives until the listeners have the commit: its generation is still held when
                         // the `after` hooks of the commit are queued.
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
+                        published = seq;
                         wal.after_commit();
                         Ok(Written { seq, records })
                     }
@@ -4497,6 +4571,7 @@ fn writer_loop(
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
+                        published = seq;
                         wal.after_commit();
                         drop(session);
                         let _ = reply.send(TxReply::Committed(seq));
@@ -4504,7 +4579,8 @@ fn writer_loop(
                     Ended::Unchanged { seq, reply } => {
                         capture.clear();
                         drop(session);
-                        let _ = reply.send(TxReply::Committed(seq));
+                        // The number of the last commit, as for a batch with no net change (`published`).
+                        let _ = reply.send(TxReply::Committed(seq.min(published)));
                     }
                     Ended::RolledBack => {
                         capture.clear();
@@ -4547,6 +4623,7 @@ fn writer_loop(
                 let answer = match result {
                     Ok((Some(seq), rows)) => {
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &command.origin);
+                        published = seq;
                         wal.after_commit();
                         Ok((Some(seq), rows))
                     }
@@ -4573,7 +4650,10 @@ fn writer_loop(
                         break;
                     }
                     // The closure may have made or changed tables, also when it panicked after that.
-                    ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
+                    ClosureEnd::Ran { ran, raised, moved } => {
+                        wake_raised(&*on_raise, &commit_wake, moved);
+                        closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
+                    }
                 };
                 reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
@@ -4589,7 +4669,7 @@ fn writer_loop(
                         died = true;
                         break;
                     }
-                    ClosureEnd::Ran { ran: Ok(true), raised } => {
+                    ClosureEnd::Ran { ran: Ok(true), raised, moved } => {
                         // The work committed its transaction: the database now has the tables of `next`, so each
                         // value that the schema fixes follows it (fact B7), also when the end of the closure failed.
                         let NextGeneration { schema: next_schema, access } = *next;
@@ -4612,11 +4692,16 @@ fn writer_loop(
                         served.install((schema.clone(), packages.clone()));
                         // A write that the hub decided before this point carries an older number: it is refused below.
                         stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        // The commit watch keeps its number (the operation made no commit) but wakes each follow that
-                        // waits, so that it sees the new schema (fix round 2 of mail-1b Task 6).
+                        // The commit watch wakes each follow that waits, so that it sees the new schema (fix round 2 of
+                        // mail-1b Task 6). The operation made no commit: the watch keeps its number, or takes the new
+                        // `_meta.seq` when the work raised (a row change, a down, an uninstall).
                         commit_wake.send_modify(|_| {});
-                        // On the writer thread, before the next command: no command sees the old values after it.
-                        match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
+                        // On the writer thread, before the next command: no command sees the old values after it. The
+                        // swap runs before the raise: a socket that the swap closes (4005) does not get the close of
+                        // the raise, and a socket that the swap keeps does.
+                        let swapped = std::panic::catch_unwind(AssertUnwindSafe(swap));
+                        wake_raised(&*on_raise, &commit_wake, moved);
+                        match swapped {
                             Ok(()) => raised,
                             Err(payload) => {
                                 let message = panic_message(payload);
@@ -4628,8 +4713,11 @@ fn writer_loop(
                         }
                     }
                     // The work gave `Err` (its transaction rolled back) or panicked: nothing is installed and the swap
-                    // does not run.
-                    ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
+                    // does not run. A work that changed a row and then panicked still raised.
+                    ClosureEnd::Ran { ran, raised, moved } => {
+                        wake_raised(&*on_raise, &commit_wake, moved);
+                        closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
+                    }
                 };
                 reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
@@ -4673,11 +4761,14 @@ fn writer_loop(
                     Ok(Ok((seq, committed))) => {
                         if committed {
                             publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &plain_origin(None));
+                            published = seq;
                             wal.after_commit();
+                            Ok(seq)
                         } else {
                             capture.clear();
+                            // The number of the last commit, as for a batch with no net change (`published`).
+                            Ok(seq.min(published))
                         }
-                        Ok(seq)
                     }
                     Ok(Err(error)) => {
                         capture.clear();
@@ -5312,10 +5403,17 @@ fn scope_condition<'a>(schema: &'a Schema, collection: &CollectionName, column: 
 /// The statement of a scope read and its bound values: the id and `_seq` of each row of the condition whose `_seq` is above
 /// `after`, ordered by `_seq` then id, at most `limit`. The order is on `_seq` so that SQLite reads the index of `_seq` in
 /// order and stops at the limit. Only this text is new; the source, the rule and the filter are the compiler's.
-fn scope_statement(condition: &Condition<'_>, after: u64, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+///
+/// `after` = `None` is a read from the start: it binds -1, so that a row with `_seq` 0 (raw SQL in a migration or in
+/// `with_writer` writes no number) is also listed. The text is the same for both reads.
+fn scope_statement(condition: &Condition<'_>, after: Option<u64>, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
     let Condition { source, sql, params, .. } = condition;
     let mut values = params.clone();
-    values.push(Scalar::Int(i64::try_from(after).map_err(storage)?));
+    let after = match after {
+        Some(after) => i64::try_from(after).map_err(storage)?,
+        None => -1,
+    };
+    values.push(Scalar::Int(after));
     values.push(sql_limit(limit));
     let text = format!(
         "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" > ? ORDER BY {ROW_ALIAS}.\"_seq\", {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?"
@@ -5339,29 +5437,45 @@ fn scope_rows(conn: &Connection, text: &str, params: &[Scalar]) -> Result<(Vec<(
     Ok((rows, statement.get_status(rusqlite::StatementStatus::FullscanStep)))
 }
 
-/// The live rows of one scope after `after`, with `newest`, on `conn` (a reader's transaction): `newest` is read first, so
-/// that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the steps of full table scan.
+/// One page of a scope read (`Database::scope_changes`).
+#[derive(Clone, Copy)]
+pub(crate) struct ScopePage {
+    /// The rows above this number; `None` for all of them, also the rows with `_seq` 0.
+    pub(crate) after: Option<u64>,
+    /// The rows of the page before the rest of its last commit.
+    pub(crate) limit: usize,
+    /// When set, the page has at most `most` + 1 rows in all, also when the rest of the last commit has more: a caller
+    /// that gets more than `most` rows knows that the page was cut.
+    pub(crate) most: Option<usize>,
+}
+
+/// The live rows of one scope after `page.after`, with `newest`, on `conn` (a reader's transaction): `newest` is read
+/// first, so that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the steps of full
+/// table scan.
 pub(crate) fn scope_changes_on(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
     column: &str,
     scope: &RowId,
-    after: u64,
-    limit: usize,
+    page: ScopePage,
 ) -> Result<(ScopeChanges, i32), QueryError> {
+    let ScopePage { after, limit, most } = page;
     let condition = scope_condition(schema, collection, column, scope)?;
     let (text, params) = scope_statement(&condition, after, limit)?;
     let newest = read_seq(conn)?;
     let (mut rows, scans) = scope_rows(conn, &text, &params)?;
-    // A full page may end inside one commit: the rest of that commit's rows follow, so that `after` = the last number loses none.
-    if let Some((last_id, last_seq)) = rows.last().filter(|_| rows.len() >= limit).cloned() {
+    // A full page may end inside one commit: the rest of that commit's rows follow, so that `after` = the last number loses
+    // none. The rest has a bound: the rows that raw SQL wrote all have `_seq` 0, so one number can hold each row of a scope.
+    let rest = most.map_or(usize::MAX, |most| most.saturating_add(1).saturating_sub(rows.len()));
+    if let Some((last_id, last_seq)) = rows.last().filter(|_| rows.len() >= limit && rest > 0).cloned() {
         let Condition { source, sql, params, .. } = &condition;
         let mut values = params.clone();
         values.push(Scalar::Int(i64::try_from(last_seq).map_err(storage)?));
         values.push(Scalar::Text(last_id.to_string()));
+        values.push(sql_limit(rest));
         let text = format!(
-            "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" = ? AND {ROW_ALIAS}.\"id\" > ? ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY"
+            "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" = ? AND {ROW_ALIAS}.\"id\" > ? ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?"
         );
         rows.extend(scope_rows(conn, &text, &values)?.0);
     }
@@ -6490,10 +6604,14 @@ impl Database {
         self.wake.subscribe()
     }
 
-    /// A receiver of the `_meta.seq` of the newest commit that published changes (at open, the stored
-    /// `_meta.seq`). A rolled-back write does not change it. The value moves after the commit is durable and after
-    /// `on_commit` returned. When the database closes, the sender drops and `changed()` returns `Err`: a follower
-    /// treats that as the end of the stream.
+    /// A receiver of `_meta.seq`: the number of the newest commit that published changes (at open, the stored
+    /// `_meta.seq`), or of the newest raise after changes with no `_seq` ([`raise_unstamped`]). The raises: a closure
+    /// of [`Database::with_writer`] or [`Database::operation`] that changed a row (also when it panicked after the
+    /// change), a down step of a migration, an uninstall (`uninstall::uninstall_on`), and [`Database::raise_horizon`].
+    /// The writer reads `_meta.seq` before and after each closure, so a raise that the closure made itself moves the
+    /// watch too. A rolled-back write does not change it. After a commit the value moves when the commit is durable and
+    /// `on_commit` returned; after a raise, when the closure ended (the raise committed). When the database
+    /// closes, the sender drops and `changed()` returns `Err`: a follower treats that as the end of the stream.
     #[must_use]
     pub fn commit_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.commit_wake.subscribe()
@@ -6728,8 +6846,12 @@ impl Database {
     /// Runs `work` on the writer thread with its connection, between two write batches, and returns
     /// its result. For the migration runner and set-up; not for serving clients.
     ///
-    /// Change capture is off while `work` runs: its writes make no commit, do not move the sequence
-    /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
+    /// Change capture is off while `work` runs: its writes make no commit of their rows, get no `_seq`, and
+    /// leave nothing for the next commit. After a change of a row of a collection, the sequence number
+    /// moves up by 1 and the horizon follows it ([`raise_unstamped`]), so each older cursor gets a full
+    /// read and not an empty delta; the commit watch takes the number. The raise is not a commit: `on_commit`
+    /// does not get it, and a write with no net change still answers the number of the last commit.
+    /// A closure that changes no such row moves neither. Afterwards, also when
     /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
     /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
     /// made or changed. When `work` wrote `_jobs`, the job runner wakes (`Database::job_wake`) before the call returns.
@@ -7835,7 +7957,9 @@ impl Database {
             // An empty batch has no collection to name; the core `writes` name stands for the batch itself.
             let collection = match ops.first() {
                 Some(Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. }) => collection.clone(),
-                None => CollectionName::new(&PackageName::core(), "writes").map_err(|error| WriteError::ServerError(error.to_string()))?,
+                None => {
+                    CollectionName::new(&PackageName::builtin(), "writes").map_err(|error| WriteError::ServerError(error.to_string()))?
+                }
             };
             return Err(WriteError::InvalidRow {
                 collection,
@@ -8311,6 +8435,20 @@ impl Database {
         self.served.snapshot()
     }
 
+    /// Runs `work` on a second connection to the database file, outside the writer: a stored value that goes bad behind
+    /// the server (a disk fault, another tool), for the tests of values that do not convert. The writer does not see the
+    /// change, so, as for a real fault, the number and the horizon do not move and `on_raise` is not called. A change
+    /// that the server makes goes through `with_writer` instead.
+    ///
+    /// # Panics
+    ///
+    /// When the file does not open.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn behind_the_writer<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+        let conn = crate::connection::open(db_path(&self.dir)).expect("a second connection to the database file");
+        work(&conn)
+    }
+
     /// The sequence number of the last commit.
     ///
     /// # Errors
@@ -8393,16 +8531,29 @@ impl Database {
         }
     }
 
-    /// Sets the horizon to the current sequence number and returns it. [`Database::with_writer`]
+    /// Moves the sequence number up by 1, sets the horizon to the new number, and returns it
+    /// ([`raise_unstamped`]): each cursor at the old number or below is then refused. [`Database::with_writer`]
     /// calls the same code itself after a closure that changed a row of a collection, so a caller of
     /// `with_writer` does not need this; it is for a change that the database cannot see, such as
-    /// a restore of a backup by another tool.
+    /// a restore of a backup by another tool. The commit watch takes the new number.
     ///
     /// # Errors
     ///
     /// A stopped writer, or a SQLite failure ([`WriterError::Storage`]).
     pub fn raise_horizon(&self) -> Result<u64, WriterError> {
-        let horizon = self.with_writer(|conn| raise_horizon(conn))?.map_err(WriterError::Storage)?;
+        // One transaction: in autocommit the move of the number and the raise of the horizon would commit apart, and a
+        // reader between them would see the new number with the old horizon, and give a cursor at the new number with
+        // no refusal. The closure changes no row of a collection, so the closure path does not raise again; it sees
+        // `_meta.seq` move and gives the commit watch the new number.
+        let horizon = self
+            .with_writer(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                raise_unstamped(&tx)?;
+                let horizon = read_meta(&tx, "horizon")?;
+                tx.commit()?;
+                Ok(horizon)
+            })?
+            .map_err(WriterError::Storage)?;
         tracing::info!(horizon, "the horizon is raised");
         Ok(horizon)
     }
@@ -8498,7 +8649,7 @@ mod tests {
 
     #[test]
     fn the_open_mark_commits_with_full_before_the_connection_changes_to_normal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let mut conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
         assert_eq!(mark_open(&mut conn, Durability::Normal).unwrap(), None, "a new database was not open");
@@ -8518,7 +8669,7 @@ mod tests {
     /// event `transaction_left_open` is absent), so the function itself is tested here with one left open.
     #[test]
     fn close_open_transaction_closes_a_transaction_that_an_end_path_left_open_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         assert_eq!(close_open_transaction(&conn, "unit"), Ok(false), "nothing to close");
         conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO _meta (key, value) VALUES ('left', 1);").unwrap();
@@ -8532,7 +8683,7 @@ mod tests {
     #[test]
     fn a_commit_waits_for_the_disk_by_the_durability_of_the_options() {
         let synchronous = |options: Options| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ferrobase_testlog::private_tempdir();
             let schema =
                 Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
             let db = Database::open(dir.path(), schema, options).unwrap();
@@ -8545,7 +8696,7 @@ mod tests {
 
     #[test]
     fn the_writer_and_each_reader_enforce_foreign_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), 1);
         assert_eq!(pragma(&open_reader(dir.path()).unwrap().conn), 1);
@@ -8555,7 +8706,7 @@ mod tests {
     #[test]
     fn the_writer_and_each_reader_have_double_quoted_text_off() {
         use rusqlite::config::DbConfig;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let quotes = |conn: &Connection| {
             (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
         };
@@ -8568,7 +8719,7 @@ mod tests {
 
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
@@ -8581,7 +8732,7 @@ mod tests {
     #[test]
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
@@ -8608,7 +8759,7 @@ mod tests {
     fn the_readers_of_the_options_size_the_pool() {
         use std::os::unix::fs::PermissionsExt as _;
         const BURST: usize = 20;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let readers = Readers { open: 3, max_idle: 5 };
@@ -8634,13 +8785,13 @@ mod tests {
     /// caller can report it. The second call has nothing to wait for.
     #[test]
     fn shutdown_reports_a_writer_thread_that_panicked() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.kill_writer_for_tests();
         assert!(matches!(db.shutdown(), Err(WriterPanicked)));
         assert!(db.shutdown().is_ok(), "the second call");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.shutdown().is_ok(), "a writer that did not panic");
@@ -8650,7 +8801,7 @@ mod tests {
     /// after it still works, on a connection that closes when the read ends.
     #[test]
     fn shutdown_waits_for_a_reader_in_use_and_leaves_no_connection_open() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.open_connections() >= 2, "the writer and the readers of the pool are open");
@@ -8837,7 +8988,7 @@ mod tests {
     /// whole table. A field with no index scans the table once in each statement.
     #[test]
     fn a_window_on_an_indexed_field_reads_the_index_and_not_the_whole_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
         let name = CollectionName::parse("demo/items").unwrap();
@@ -8908,7 +9059,7 @@ mod tests {
     /// source. With no index on the field, the children query scans the table (which `expand_plan` refuses).
     #[test]
     fn an_expansion_reads_a_forward_node_by_primary_key_and_a_back_node_by_the_index_on_its_field() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
@@ -8967,7 +9118,7 @@ mod tests {
     /// the table, whatever the number of values.
     #[test]
     fn a_key_read_searches_the_primary_key_or_the_index_of_its_relation_and_never_scans_the_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
@@ -9020,7 +9171,7 @@ mod tests {
             CREATE TABLE "dep_tasks" ("id" TEXT PRIMARY KEY, "note" TEXT NOT NULL REFERENCES "dep_notes"("id") ON DELETE CASCADE,
                 "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
             CREATE INDEX "ix_dep_tasks:note" ON "dep_tasks" ("note");"#;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let mut schema = Schema::from_compiled(&crate::PackageName::parse("dep").unwrap(), SCHEMA).unwrap();
         schema.validate().unwrap();
         let tasks = CollectionName::parse("dep/tasks").unwrap();
@@ -9064,7 +9215,7 @@ mod tests {
     /// from the `(collection, seq)` index. Neither reads the whole table.
     #[test]
     fn a_delta_reads_the_seq_index_and_the_tombstone_index() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
         let name = CollectionName::parse("demo/items").unwrap();
@@ -9097,7 +9248,7 @@ mod tests {
     /// comes before its parent (a fault of the server, never `UnknownSegment`).
     #[test]
     fn check_plan_refuses_an_unindexed_back_field_and_a_parent_after_its_node() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();

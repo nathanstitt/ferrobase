@@ -63,7 +63,7 @@ const PROBE: &str = "-- ferrobase migration, format 1\n-- up\nUPDATE \"notes_not
 fn a_lost_package_stops_the_start() {
     let app = example_copy();
     write_manifest(app.path(), "crm", &[("notes", "*")]);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let before = ledger(data.path());
     assert!(before.iter().any(|(package, _, _)| package == "notes"), "{before:?}");
@@ -89,7 +89,7 @@ fn a_lost_package_stops_the_start() {
 #[test]
 fn list_after_a_start() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let first = updated(data.path());
     // `drive` needs the Rust package `dav`: the start installs it too.
@@ -128,7 +128,7 @@ fn list_after_a_start() {
 #[test]
 fn list_says_so_when_no_package_is_recorded() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap().execute("DELETE FROM _packages", []).unwrap();
     let plain = run(&["package", "list", "--data", text(data.path())]);
@@ -140,7 +140,7 @@ fn list_says_so_when_no_package_is_recorded() {
 
 #[test]
 fn list_needs_a_database() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let refused = run(&["package", "list", "--data", text(data.path())]);
     refused.assert_code(1);
     assert!(refused.stderr.contains("no database"), "{}", refused.stderr);

@@ -30,6 +30,7 @@ zeroize.workspace = true
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The router and the listener of the package run against a real database in `tests/runtime.rs`.
 tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 tower.workspace = true
 
 [[test]]

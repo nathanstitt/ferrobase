@@ -221,7 +221,7 @@ fn seeded_on(
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),

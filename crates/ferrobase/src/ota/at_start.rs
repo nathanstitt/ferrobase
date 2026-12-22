@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn a_native_platform_with_no_compiler_is_refused_and_a_prebuilt_one_is_not() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let ios = prebuilt(work.path(), "ios");
         let android = prebuilt(work.path(), "android");
         // A platform to build, and no compiler.

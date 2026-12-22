@@ -124,7 +124,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let behaviour = Arc::new(Behaviour::default());
     let clock = TestClock::default();
     let commits = Arc::new(Mutex::new(Vec::new()));
@@ -475,7 +475,7 @@ fn write_benchmark() {
     let median = |keyed: bool| {
         let mut times: Vec<f64> = (0..5)
             .map(|_| {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = ferrobase_testlog::private_tempdir();
                 let db = open(dir.path(), Options::default());
                 let ops: Vec<Op> = (0..1000).map(|i| parent(&format!("p{i:05}"), "p")).collect();
                 let start = Instant::now();

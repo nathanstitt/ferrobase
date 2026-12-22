@@ -13,7 +13,7 @@ fn repo() -> PathBuf {
 
 /// An app in a private temporary directory whose `node_modules/@ferrobase/client` links to the client of the repository.
 fn app() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::create_dir_all(dir.path().join("node_modules/@ferrobase")).unwrap();
     std::os::unix::fs::symlink(repo().join("client"), dir.path().join("node_modules/@ferrobase/client")).unwrap();
@@ -161,7 +161,7 @@ async fn a_directory_that_is_not_a_package_name_is_refused_before_any_file_is_re
 async fn the_builder_is_supplied_by_ferrobase_and_never_resolved_from_node_modules() {
     // `node_modules/@ferrobase/client` of the app, and of the package, link to a directory with another `defineManifest`.
     let app = app_with_manifest(&manifest(""));
-    let evil = tempfile::tempdir().unwrap();
+    let evil = ferrobase_testlog::private_tempdir();
     write(evil.path(), "package.json", r#"{"name":"@ferrobase/client","exports":{"./manifest":"./manifest.js"}}"#);
     write(evil.path(), "manifest.js", "export function defineManifest() { return { name: 'EVIL' } }\n");
     std::fs::remove_file(app.path().join("node_modules/@ferrobase/client")).unwrap();
@@ -176,7 +176,7 @@ async fn the_builder_is_supplied_by_ferrobase_and_never_resolved_from_node_modul
     );
 
     // The same with no node_modules at all.
-    let bare = tempfile::tempdir().unwrap();
+    let bare = ferrobase_testlog::private_tempdir();
     write(bare.path(), "packages/crm/manifest.ts", &manifest(""));
     assert!(build_manifest_bundle_with_files(bare.path(), "crm").await.0.is_ok());
 }

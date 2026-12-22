@@ -131,7 +131,7 @@ pub const INSECURE_TRANSPORT: &str =
 
 /// The check of an API token on its route (spec 12.7, 22), before the body is read: on a route of [`ROUTES`] that
 /// reads a bearer, an API token is `not_allowed` where the route's `api_token` column is `No`; else the token is checked
-/// (an unknown, revoked or expired token is `invalid_token`), it needs the scope of the column (`insufficient_scope`),
+/// (an unknown, revoked or expired token is `invalid_token`), it needs the scopes of the column (`insufficient_scope`),
 /// and the scope `admin` needs a user who is a superuser now (`forbidden`). The route checks the token again.
 async fn api_token_policy(state: &HttpState, found: Option<(Zeroizing<String>, &'static super::RouteInfo)>) -> AuthResult<()> {
     let Some((text, route)) = found else { return Ok(()) };
@@ -140,7 +140,7 @@ async fn api_token_policy(state: &HttpState, found: Option<(Zeroizing<String>, &
     }
     let found = state.auth.blocking(move |auth| auth.api_token_find(&text, false).map_err(|error| refusal(&error))).await?;
     super::api_token_allows(route.id, found.identity.scopes.unwrap_or_default())?;
-    if route.api_token == ApiTokenUse::Admin && !found.superuser {
+    if route.api_token.needs_admin() && !found.superuser {
         return Err(AuthError::new("forbidden", 403, "the scope admin works only while the user is a superuser"));
     }
     Ok(())

@@ -228,12 +228,6 @@ mod system {
     mod tests {
         use super::*;
 
-        /// A private folder of the test (mode 0700).
-        fn private_dir() -> tempfile::TempDir {
-            use std::os::unix::fs::PermissionsExt;
-            tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("the folder is made")
-        }
-
         fn write(path: &Path, text: &str) {
             std::fs::write(path, text).expect("the file is written");
         }
@@ -246,7 +240,7 @@ mod system {
         // `xdg`, and a file outside the roots. The twin: an absolute `<dir>` and an include of the system folder count.
         #[test]
         fn a_home_or_xdg_entry_adds_nothing() {
-            let root = private_dir();
+            let root = ferrobase_testlog::private_tempdir();
             let (etc, share, outside) = (root.path().join("etc"), root.path().join("share"), root.path().join("outside"));
             let (fonts, xdg_fonts, home_fonts) = (root.path().join("fonts"), root.path().join("xdg"), root.path().join("home"));
             for dir in [&etc, &share, &outside, &fonts, &xdg_fonts, &home_fonts, &etc.join("conf.d")] {
@@ -279,7 +273,7 @@ mod system {
         // refused. The twin: a link to a deep folder is followed and counts.
         #[test]
         fn a_wide_folder_is_refused() {
-            let root = private_dir();
+            let root = ferrobase_testlog::private_tempdir();
             let (etc, share, deep, tmp) =
                 (root.path().join("etc"), root.path().join("share"), root.path().join("a/b"), root.path().join("t"));
             for dir in [&etc, &share, &deep, &tmp.join("w")] {

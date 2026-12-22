@@ -415,7 +415,7 @@ const RAW: &str = r#"{ pub fn fake(db: &Database) {} "#;
 
 #[test]
 fn rust_files_walks_sub_directories() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
     for file in ["lib.rs", "a/mod.rs", "a/b/c.rs", "a/notes.txt"] {
         std::fs::write(dir.path().join(file), "").unwrap();

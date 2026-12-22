@@ -11,7 +11,7 @@ autotests = false
 [features]
 # The test helpers of the auth crate (a test server with a clock that the test moves), for its tests and the tests of
 # the crates that serve it. Later tasks add to it.
-test-support = ["dep:tempfile", "dep:ferrobase-migrate", "dep:futures-util", "ferrobase-sync/test-support", "ferrobase-data/test-support", "ferrobase-config/test-support"]
+test-support = ["dep:tempfile", "dep:ferrobase-testlog", "dep:ferrobase-migrate", "dep:futures-util", "ferrobase-sync/test-support", "ferrobase-data/test-support", "ferrobase-config/test-support"]
 # The test route `POST /api/auth/_test/echo` of the test server (`TestAuth`), for the tests of the HTTP layer. Only the
 # tests of this crate turn it on. The router of the binary never has the route, and the binary `ferrobase-test` is
 # never built with this feature.
@@ -59,6 +59,8 @@ ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 # The ID token checks and the JWK sets of the providers (spec 20.3).
 jsonwebtoken.workspace = true
 tempfile = { workspace = true, optional = true }
+# The temporary directories of the test helpers, mode 0700 (feature `test-support`).
+ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 # The streamed body of the test provider (a body with no length).
 futures-util = { workspace = true, optional = true }

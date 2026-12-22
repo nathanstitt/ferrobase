@@ -29,6 +29,7 @@ tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

@@ -231,7 +231,8 @@ async fn scope_read_only() {
 }
 
 /// Spec 22 and 28 `scope_admin`: a user who is not a superuser cannot make an `admin` token (`invalid_scope`); a
-/// superuser's `admin` token calls R39; after the user loses `superuser`, the token is `forbidden` there.
+/// superuser's `read` and `admin` token calls R39 (its answer carries data, so it needs `read` too); after the user loses
+/// `superuser`, the token is `forbidden` there.
 #[tokio::test]
 async fn scope_admin() {
     let auth =
@@ -242,7 +243,7 @@ async fn scope_admin() {
     assert_eq!(answer(&refused), (422, "invalid_scope".to_string()), "{refused:?}");
     let root = auth.make_superuser().await;
     let other_root = auth.make_superuser().await;
-    let (_, admin) = token_of(&auth, &root, &["admin"]).await;
+    let (_, admin) = token_of(&auth, &root, &["read", "admin"]).await;
     let users = auth.http().with_bearer(&admin.token).get("/api/auth/admin/users").await;
     assert_eq!(users.status, 200, "the positive control: {users:?}");
     let by = auth.sign_in(&other_root).await;
@@ -262,6 +263,50 @@ async fn scope_admin() {
     assert_eq!(answer(&refused), (403, "forbidden".to_string()), "{refused:?}");
 }
 
+/// Fix H, the coordinator ruling on R7: an admin answer that carries data needs `read` and `admin`. An `admin`-only token
+/// of a superuser gets 403 `insufficient_scope` on each admin route that answers data (the users, the user row after a
+/// change, the events, the settings, the providers, and the invite token of R40 and R41, a credential). It still does an
+/// admin write that answers no data (R47, 204). The twin: a token with `read` and `admin` reads the users and makes a
+/// user.
+#[tokio::test]
+async fn an_admin_only_token_reads_no_admin_data() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let target = auth.make_user("member").await;
+    let (_, admin) = token_of(&auth, &root, &["admin"]).await;
+    let client = auth.http().with_bearer(&admin.token);
+    for path in ["/admin/users", "/admin/events", "/admin/settings", "/admin/providers"] {
+        let reply = client.get(&format!("/api/auth{path}")).await;
+        assert_eq!(answer(&reply), (403, "insufficient_scope".to_string()), "{path}: {reply:?}");
+    }
+    let patch = client
+        .send(
+            "PATCH",
+            &format!("/api/auth/admin/users/{}", target.id),
+            Some("application/json"),
+            serde_json::to_vec(&json!({"name": "renamed"})).expect("json"),
+        )
+        .await;
+    assert_eq!(answer(&patch), (403, "insufficient_scope".to_string()), "R43 answers the user row: {patch:?}");
+    // R40 and R41 answer an invite token: a credential that becomes a session with every scope.
+    let invite = json!({"id": ferrobase_data::test_id("invited"), "email": "invited@example.test", "role": "member", "sendMail": false});
+    let created = client.post("/api/auth/admin/users", &invite).await;
+    assert_eq!(answer(&created), (403, "insufficient_scope".to_string()), "R40 answers an invite token: {created:?}");
+    let again = client.post(&format!("/api/auth/admin/users/{}/invite", target.id), &json!({})).await;
+    assert_eq!(answer(&again), (403, "insufficient_scope".to_string()), "R41 answers an invite token: {again:?}");
+    let signed_out = client.post(&format!("/api/auth/admin/users/{}/sign-out", target.id), &json!({})).await;
+    assert_eq!(signed_out.status, 204, "R47 answers no data: {signed_out:?}");
+
+    let (_, both) = token_of(&auth, &root, &["read", "admin"]).await;
+    let users = auth.http().with_bearer(&both.token).get("/api/auth/admin/users").await;
+    assert_eq!(users.status, 200, "the twin: {users:?}");
+    let created = auth.http().with_bearer(&both.token).post("/api/auth/admin/users", &invite).await;
+    assert_eq!(created.status, 200, "the twin of R40: {created:?}");
+    let invited = created.json()["user"]["id"].as_str().expect("the id of the invited user").to_string();
+    let again = auth.http().with_bearer(&both.token).post(&format!("/api/auth/admin/users/{invited}/invite"), &json!({})).await;
+    assert_eq!(again.status, 200, "the twin of R41: {again:?}");
+}
+
 /// The request of the route `info` with the bearer `client`, on the target `target` (a user id) or the session
 /// `session` where the path has an id.
 async fn call_route(client: &HttpClient, method: &str, path: &str, target: &str, session: &str) -> Reply {
@@ -271,8 +316,8 @@ async fn call_route(client: &HttpClient, method: &str, path: &str, target: &str,
 }
 
 /// Spec 22 and 28 `api_token_limits`: the test reads `ROUTES`. With a token of each set of scopes (of a superuser), each
-/// route that reads a bearer is refused (`not_allowed`, or `insufficient_scope` when the route takes another scope),
-/// except where its `api_token` column allows a scope of the token. R6 and R39 pass with the right scopes; R30 (a token
+/// route that reads a bearer is refused (`not_allowed`, or `insufficient_scope` when the token lacks a scope that the
+/// route takes), except where the token has each scope of its `api_token` column. R6 and R39 pass with the right scopes; R30 (a token
 /// cannot make a token), each `step` route, R9 and R12 are refused.
 #[tokio::test]
 async fn api_token_limits() {
@@ -291,21 +336,22 @@ async fn api_token_limits() {
     for id in ["R6", "R9", "R12", "R29", "R30", "R31", "R32", "R39"] {
         assert!(routes.iter().any(|route| route.id == id), "{id}");
     }
-    for scopes in [vec!["read"], vec!["write"], vec!["admin"], vec!["read", "write", "admin"]] {
+    for scopes in [vec!["read"], vec!["write"], vec!["admin"], vec!["read", "admin"], vec!["read", "write", "admin"]] {
         let (_, made) = token_of(&auth, &root, &scopes).await;
         let client = auth.http().with_bearer(&made.token);
         for route in &routes {
             let reply = call_route(&client, route.method.as_str(), route.path, &target.id, &target_session).await;
             let (status, code) = answer(&reply);
             let what = format!("{} {} with {scopes:?}", route.id, route.path);
-            let needed = match route.api_token {
+            let needed: Option<&[&str]> = match route.api_token {
                 ApiTokenUse::No => None,
-                ApiTokenUse::Read => Some("read"),
-                ApiTokenUse::Admin => Some("admin"),
+                ApiTokenUse::Read => Some(&["read"]),
+                ApiTokenUse::Admin => Some(&["admin"]),
+                ApiTokenUse::ReadAdmin => Some(&["read", "admin"]),
             };
             match needed {
                 None => assert_eq!((status, code.as_str()), (403, "not_allowed"), "{what}: {reply:?}"),
-                Some(scope) if !scopes.contains(&scope) => {
+                Some(needed) if !needed.iter().all(|scope| scopes.contains(scope)) => {
                     assert_eq!((status, code.as_str()), (403, "insufficient_scope"), "{what}: {reply:?}");
                 }
                 Some(_) => {

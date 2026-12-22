@@ -206,7 +206,7 @@ fn database_with_two_notes(dir: &std::path::Path) -> Arc<Database> {
 
 #[test]
 fn a_guard_reads_as_the_user_and_cannot_write() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let pool = pool_with(
         "hooks.guard('notes/notes', 'create', async ({ db }) => {
     const found = await db.find('notes/notes')

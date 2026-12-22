@@ -97,7 +97,7 @@ const REACT_NATIVE_NAMES: &[&str] = &[
 /// resolution made it. Two importers reach it: `app/index.tsx` by its name, and uniwind's
 /// `components/web/index.js` by `react-native`, which uniwind's rule resolves to it.
 fn uniwind_app() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     let fixture = manifest_dir().join("tests/fixture-uniwind");
     assert!(
@@ -150,7 +150,7 @@ fn uniwind_app() -> tempfile::TempDir {
 
 async fn build_web_in(app: &Path, order: &[&str]) -> Vec<(String, Vec<u8>)> {
     let _order = force_module_order(order);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = ferrobase_build::BuildOptions { minify: true, ..Default::default() };
     ferrobase_build::build_web(app, out.path(), &options).await.unwrap_or_else(|e| panic!("{e}"));
     read_all(out.path())
@@ -197,7 +197,7 @@ fn orders<'a>(items: &[&'a str]) -> Vec<Vec<&'a str>> {
 /// A copy of `tests/fixture-uniwind` that is a whole One app (as in `tests/tailwind.rs`): the example's
 /// `node_modules`, a copy of uniwind, and links to tailwindcss and uniwind's `culori`.
 fn one_app() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     let fixture = manifest_dir().join("tests/fixture-uniwind");
     copy_tree(&fixture, &app);
@@ -246,7 +246,7 @@ fn the_web_build_of_a_one_app_with_uniwind_does_not_depend_on_the_order_of_its_m
 #[test]
 fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
     run(async {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join("app");
         generate_app::generate_app(&app, &generate_app::Spec { routes: generate_app::KIND_ROUTES, seed: 1 }).unwrap();
         generate_app::link_node_modules(&app, &manifest_dir().join("../..")).unwrap();
@@ -276,7 +276,7 @@ fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
             let mut outputs = Vec::new();
             for order in orders(&routes) {
                 let _order = force_module_order(&order);
-                let out = tempfile::tempdir().unwrap();
+                let out = ferrobase_testlog::private_tempdir();
                 let built = build_native(&app, &out.path().join("native"), &options).await.unwrap_or_else(|e| panic!("{e}"));
                 assert!(built.react_compiler.compiled_files > 0, "{platform:?}: {:?}", built.react_compiler);
                 outputs.push((order, read_all(out.path())));
@@ -292,7 +292,7 @@ fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
 
 /// A small app with no uniwind: a stand-in `one` package and the given files.
 fn small_app(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     write(&app, "package.json", "{\"name\": \"small\", \"type\": \"module\"}");
     write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
@@ -306,7 +306,7 @@ fn small_app(files: &[(&str, &str)]) -> tempfile::TempDir {
 const PAGE: &str = "export default function P() { return null }\n";
 
 async fn try_build_web(app: &Path) -> Result<(), ferrobase_build::BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(app, out.path(), &ferrobase_build::BuildOptions::default()).await.map(drop)
 }
 

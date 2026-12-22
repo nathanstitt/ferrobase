@@ -20,10 +20,7 @@ use ferrobase_data::SystemClock;
 use ferrobase_sync::test_support::HANG_GUARD;
 use ferrobase_tls::test_acme::AcmeServer;
 use reqwest::header::{LOCATION, STRICT_TRANSPORT_SECURITY};
-use tls::{
-    PUBLIC_URL, connect_tls, files, files_toml, host_address, plain_client, private_dir, serve_example, served_serial, test_ca,
-    write_private,
-};
+use tls::{PUBLIC_URL, connect_tls, files, files_toml, host_address, plain_client, serve_example, served_serial, test_ca, write_private};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use common::{EXAMPLE, exit_output, serve_command_public};
@@ -61,8 +58,8 @@ fn b9_the_host_has_an_outside_address() {
 async fn a_peer_that_is_not_loopback_reaches_serve_over_tls() {
     let host = host_address();
     let ca = test_ca();
-    let dir = private_dir();
-    let data = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     let (cert, key) = files(dir.path(), &ca.leaf(&["a.test"], 1));
     let (server, ready, _log) = serve_example(data.path(), &files_toml(&cert, &key, host), &[]);
     let tls_port = port_of(&ready["tls"]["port"]);
@@ -90,7 +87,7 @@ async fn a_peer_that_is_not_loopback_reaches_serve_over_tls() {
 #[tokio::test]
 async fn tls_off_changes_nothing() {
     let host = host_address();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, ready, mut log) = serve_example(data.path(), "", &[]);
     assert!(ready.get("tls").is_none(), "{ready}");
     // The warning of an unused key comes in `start`, before the "listening" line: once that line is read, absence means it.
@@ -107,7 +104,7 @@ async fn tls_off_changes_nothing() {
 /// A `tls.*` key beside `tls.mode = off` gives one `tls_keys_unused` warning, and still no TLS listener.
 #[tokio::test]
 async fn a_tls_key_with_the_mode_off_warns() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (_server, ready, mut log) = serve_example(data.path(), "tls.port = 8443\n", &[]);
     assert!(ready.get("tls").is_none(), "{ready}");
     let line = log.wait_for("tls_keys_unused").await;
@@ -134,8 +131,8 @@ fn root_file(dir: &std::path::Path, acme: &AcmeServer) -> String {
 async fn port_80_from_an_outside_peer() {
     let host = host_address();
     let acme = AcmeServer::start(Arc::new(SystemClock)).await;
-    let dir = private_dir();
-    let data = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     let toml = acme_toml(&acme.directory_url(), "http-01", host, "tls.httpPort = 0\n");
     let (_server, ready, mut log) = serve_example(data.path(), &toml, &["--test-acme-root", &root_file(dir.path(), &acme)]);
     let (tls_port, http_port) = (port_of(&ready["tls"]["port"]), port_of(&ready["tls"]["httpPort"]));
@@ -188,8 +185,8 @@ fn public_key_of(leaf: &[u8]) -> Vec<u8> {
 async fn tls_alpn_01_through_serve() {
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let acme = AcmeServer::start(Arc::new(SystemClock)).await;
-    let dir = private_dir();
-    let data = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     let toml = acme_toml(&acme.directory_url(), "tls-alpn-01", loopback, "");
     let args = ["--test-acme-root", &root_file(dir.path(), &acme)];
     let (server, ready, mut log) = serve_example(data.path(), &toml, &args);
@@ -236,8 +233,8 @@ async fn read_all<S: tokio::io::AsyncRead + Unpin>(mut stream: S) -> Vec<u8> {
 async fn the_tls_listener_cuts_http2() {
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let ca = test_ca();
-    let dir = private_dir();
-    let data = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     let (cert, key) = files(dir.path(), &ca.leaf(&["a.test"], 1));
     let (_server, ready, _log) = serve_example(data.path(), &files_toml(&cert, &key, loopback), &[]);
     let address = SocketAddr::new(loopback, port_of(&ready["tls"]["port"]));
@@ -263,8 +260,8 @@ async fn the_tls_listener_cuts_http2() {
 async fn files_mode_refuses_bad_files_at_start() {
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let ca = test_ca();
-    let dir = private_dir();
-    let data = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     let (cert, key) = files(dir.path(), &ca.leaf(&["a.test"], 1));
     write_private(&data.path().join("ferrobase.toml"), files_toml(&cert, &key, loopback).as_bytes());
     let run = |data: &std::path::Path| {
@@ -280,7 +277,7 @@ async fn files_mode_refuses_bad_files_at_start() {
     assert!(stderr.contains("the group and others must have no access"), "{stderr}");
 
     std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let other = private_dir();
+    let other = ferrobase_testlog::private_tempdir();
     let (other_cert, other_key) = files(other.path(), &ca.leaf(&["b.test"], 2));
     write_private(&data.path().join("ferrobase.toml"), files_toml(&other_cert, &other_key, loopback).as_bytes());
     let output = run(data.path());
@@ -298,7 +295,7 @@ async fn files_mode_refuses_bad_files_at_start() {
 async fn a_bind_failure_names_the_address_and_the_key() {
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let ca = test_ca();
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (cert, key) = files(dir.path(), &ca.leaf(&["a.test"], 1));
     let taken = std::net::TcpListener::bind((loopback, 0)).expect("a port");
     let port = taken.local_addr().unwrap().port();
@@ -309,7 +306,7 @@ async fn a_bind_failure_names_the_address_and_the_key() {
         (acme_toml("https://acme.invalid/directory", "http-01", loopback, &format!("tls.httpPort = {port}\n")), "tls.httpPort"),
     ];
     for (toml, want) in cases {
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         write_private(&data.path().join("ferrobase.toml"), toml.as_bytes());
         let output = exit_output(serve_command_public(std::path::Path::new(EXAMPLE), data.path(), PUBLIC_URL).arg("--test-held-limits"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -318,7 +315,7 @@ async fn a_bind_failure_names_the_address_and_the_key() {
         assert!(stderr.contains(want), "the key {want}: {stderr}");
     }
 
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let toml = files_toml(&cert, &key, loopback).replace("tls.port = 0", &format!("tls.port = {free}"));
     let (_server, ready, _log) = serve_example(data.path(), &toml, &[]);
     assert_eq!(port_of(&ready["tls"]["port"]), free, "the twin starts: {ready}");
@@ -330,8 +327,8 @@ async fn a_bind_failure_names_the_address_and_the_key() {
 async fn files_mode_reloads_at_sighup() {
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let ca = test_ca();
-    let dir = private_dir();
-    let data = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     let (cert, key) = files(dir.path(), &ca.leaf(&["a.test"], 1));
     let (server, ready, mut log) = serve_example(data.path(), &files_toml(&cert, &key, loopback), &[]);
     let address = SocketAddr::new(loopback, port_of(&ready["tls"]["port"]));

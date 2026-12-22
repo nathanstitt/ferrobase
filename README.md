@@ -45,7 +45,7 @@ Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser k
 
 A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server/index.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 
-The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`.
+The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`. No `RUST_LOG` lifts the fixed levels of the dependencies: only the log targets of Ferrobase (`ferrobase…`) write `trace` lines. Each other target writes `debug` at most, `lettre` writes `info` at most, and `rustls` writes `error` at most, because their lower lines can hold bytes of a connection (a frame, a request, a host name, an SMTP command).
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
@@ -88,6 +88,37 @@ cargo run --release -p ferrobase -- auth app-password list --data /tmp/ferrobase
 cargo run --release -p ferrobase -- auth app-password revoke --data /tmp/ferrobase-data --user alice@example.test --all
 ```
 
+### The scopes of an API token
+
+An API token has the scopes that it was made with: `read`, `write` and `admin` (spec 22). A session has each scope. The rule is the same at each entry point: an answer that carries data needs `read`. A write needs `write`, and an admin route needs `admin`. A write that gives back only a receipt (an id, a sequence number, `204`) needs no `read`. A missing scope is `insufficient_scope` (HTTP 403, or the frame's own answer on the socket), and the request does not run.
+
+| Entry point | Needs |
+|---|---|
+| Socket `sub`, `agg`, `keys`, `chsub` | `read` |
+| Socket `write` (`writeResult`: `ok`, `seq`) | `write` |
+| Socket `chpub` (no answer) | `write` |
+| Socket `call` of a `read` function | `read` (checked before the name is looked up) |
+| Socket `call` of a `write` function | `read` and `write` |
+| `ctx.db` of a function, a route or a listener: each request that is not a write or a `begin`, also in its transaction | `read` |
+| `ctx.db`: a write, `db.transaction` (`begin`) | `write` |
+| `ctx.authenticate` of a listener | `read` |
+| `RustCall::db()`: `get`, `find` | `read` |
+| `RustCall::db()`: `write` | `write` |
+| A route of a package, `GET` or `HEAD` | `read` |
+| A route of a package, each other method | `read` and `write` (the route can write through `ctx.admin.db`) |
+| `POST /api/files` (the answer is the receipt of the upload) | `write` |
+| `POST /api/files/sign`, `GET /api/files/<id>`, a thumbnail | `read` |
+| `GET /api/packages/help-values` | `read` |
+| `POST /api/push/devices` (the answer is the stored row) | `read` and `write` |
+| `GET /api/push/devices` | `read` |
+| `DELETE /api/push/devices/{id}` (`204`) | `write` |
+| `GET /api/auth/me` (R6) | `read` |
+| `GET /api/auth/admin/users` (R39), `POST /api/auth/admin/users` (R40), `POST /api/auth/admin/users/{id}/invite` (R41), `PATCH /api/auth/admin/users/{id}` (R43), `GET /api/auth/admin/events` (R48), `GET /api/auth/admin/settings` (R49), `GET /api/auth/admin/providers` (R51) | `read` and `admin` (R40 and R41 answer an invite token, which is a credential) |
+| `DELETE /api/auth/admin/users/{id}/invite` (R42), `POST /api/auth/admin/users/{id}/sign-out` (R47) | `admin` (`204`) |
+| Each other route of `/api/auth` | an API token is refused (`not_allowed`) |
+
+`ctx.admin.db` and `RustCall::admin()` have full authority and no scope check: the check at the entry point is what keeps a token from them. The `admin` scope works only while the user is a superuser. A write that needs no `read` still tells one bit: an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists, as a `writeResult` tells whether a rule passed.
+
 ### App passwords
 
 The spec is section 8.1 of `docs/specs/2026-12-17-dav-package-design.md`.
@@ -120,7 +151,7 @@ Part 1e-1 gives each setting of `serve` that an operator sets for a deployment o
 2. the process environment (`FERROBASE_SERVER_CODE_WRITE_RUNTIMES`);
 3. the file `<data>/.env`, or `--env-file <path>`;
 4. the configuration file;
-5. the key `"ferrobase"` of the `package.json` of the app (the app settings only);
+5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed` and `pkg`);
 6. for a secret key only: the stored secret (see below);
 7. the default.
 
@@ -779,8 +810,10 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 ### The `ferrobase` key of `package.json`
 
 ```json
-{ "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false } }
+{ "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false, "iosBundleId": "org.example.fixture", "seed": { "clock": "today" } } }
 ```
+
+The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
 
 `reactCompiler` turns React Compiler on (`true`, the default) or off (`false`) for `build`, `build-native` and `serve`. Another value is the error `react_compiler_config`. See "React Compiler".
 
@@ -1152,7 +1185,7 @@ export default defineManifest({
 ```
 
 - `name`, `version`, `description` and `peerVersions` are required. `peerVersions` has the key `ferrobase` (the range of the binary). Each other key is a package that this package needs. `optionalPeers` names the keys that can be absent. An unknown field is the error `manifest_field`.
-- `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `core`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
+- `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `ferrobase`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
 - `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
 - A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
 - Each error of a manifest has a code that starts with `manifest_` (for example `manifest_range`, `manifest_path`, `manifest_import`, `manifest_eval` and `manifest_bundle_failed`) and names the package, the file and the field.
@@ -1699,7 +1732,7 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 - The counts (`ListenerCounts`: `open`, `accepted`, `refused_open`, `refused_peer`, `refused_throttle`, `closed_idle`, `closed_handshake`, `closed_stop`, `dropped_before_tls`) are read with `Listener::counts`.
 - **The places of the handshakes.** A listener has 256 places for handshakes, for all its sockets. An `Implicit` listener takes a place before each accept. `start_tls` of a `StartTls` connection takes a place after it wrote its reply, and it waits when each place is taken. A handshake that lasts more than 10 s closes the connection. A failed handshake is one `debug` line with a fixed reason and the peer address, and no text of the client. A silent client holds a place for 10 s at most.
 - **Idle.** The handler sets the idle limit and the closing text with `Conn::read_idle(limit, close)` (for example `421 4.4.2 idle`), and reads with `Conn::read_line(max)`. A read that waits past the limit writes the text and closes the connection. The limit is for each wait of a read: a client that sends one byte in each period keeps the connection open. A handler that cancels a raw read (`AsyncRead`) must call `read_idle` again.
-- **No log line holds a byte of a connection.** The peer address is in `debug` lines only. The server holds the log target `rustls` at `error`, because a `warn` line of `rustls` can hold text that the client sent (a server name).
+- **No log line holds a byte of a connection.** The peer address is in `debug` lines only. The server holds the log targets of its dependencies at fixed levels, whatever `RUST_LOG` or `log.sqliteLevel` says. `rustls` is held at `error`, because a `warn` line of `rustls` can hold text that the client sent (a server name). `lettre` is held at `info`, because its `debug` lines hold the SMTP commands. Each other dependency is held at `debug`, because its `trace` lines can hold the payload of a frame or a request. Only the targets of Ferrobase write `trace` lines.
 - **`stop`.** At a stop the layer stops accepting, tells each handler (`Conn::stopping`), waits 5 s, and aborts the connections that are still open. No write of a handler has a time limit of the layer, the reply of `start_tls` included: a client that does not read holds its connection until the stop. The caps bound the number of such connections, and a protocol handler sets a time limit on its own writes.
 
 **STARTTLS and the injection rule.** A client can send bytes after the STARTTLS command in the same packet, and a server that keeps them reads them as commands inside TLS (the fault of CVE-2011-0411). `Conn::start_tls(reply)` stops this. The handler gives the reply of its protocol (for example `220 go\r\n`) and does not write it. The layer checks the mode (`NotStartTls`, `AlreadyTls` and `NoTls` are refusals that write nothing), then drops the bytes of the read buffer of the `Conn` and each byte that the socket has ready (at most 64 KiB), counts them in `dropped_before_tls`, then writes the reply, then runs the handshake. A byte that the client sends after it reads the reply (its ClientHello) is never dropped. The limit: the layer can see its own buffer only. A handler that reads with its own buffer, and not with `Conn::read_line`, must drop that buffer itself before it calls `start_tls`. After the handshake, the `Conn` is a TLS connection with an empty buffer, and `Conn::tls()` gives the server name, the version and the cipher suite.
@@ -1721,7 +1754,7 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 
 **Registry types.** A Rust package can give the types of its registries to JS packages. The trait method is `RustPackage::registry_types(&self) -> Option<&'static str>`. The default gives `None`. The text is a module augmentation. After optional lines of `//` comments, it starts with `declare module 'ferrobase:server' {` and holds `interface Registries {`, with its closing `}` on a line of its own. A member inside has a quoted name, and the name must be a registry of the package's declaration. The start refuses another form or another name with `manifest_registry_types`, so the types of a package never name the registry of another package. `ferrobase types` adds, for each Rust peer (required or optional) of a JS package that gives a text, one comment line `// The registries of the Rust package <peer>.` and the text at the end of the declaration file of that JS package. A JS package that has no such peer does not get them. The build sees a change of the text as a stale declaration file (`server_types_stale`). A member type must not have a line that is only `}`.
 
-**Private tables.** A Rust package can make private tables, with names `_<package>_<name>`. Its migrations can create, change and drop them. Server code in JS cannot read or write them. The SQL of a Rust package runs through a handle that refuses each other table that starts with `_`, and each collection table of a package that it cannot address. The handle can read the columns of `users`. It cannot write the guarded columns of `users`, such as the role and the password. A trigger on a private table is part of the schema, and the check does not judge what its body writes. This is a known gap.
+**Private tables.** A Rust package can make private tables, with names `_<package>_<name>`. Its migrations can create, change and drop them. Server code in JS cannot read or write them. The SQL of a Rust package runs through a handle that refuses each other table that starts with `_`, and each collection table of a package that it cannot address. The handle can read the columns of `users`. It cannot write the guarded columns of `users`: `superuser`, `disabled`, `email` and `username`. Only auth writes them. A trigger on a private table is part of the schema, and the check does not judge what its body writes. This is a known gap.
 
 **Functions.** A Rust package defines functions that a client calls over the sync socket, as a JS package does with `rpc.define` (see "The exports of `ferrobase:server`" and "Calls of server functions"). The package returns them from `RustPackage::functions`. This method has no context argument, so `ferrobase types` can read the list without a started package. The default is no function. Each `RustFunction` has four parts:
 
@@ -1790,8 +1823,8 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 
 - `watch(watches)` replaces the live watches of the package. Each watch is a collection, a scope column (a `relation` or `text` field) and a retention of 1 to 365 days. The call is all or nothing. The errors are `collection_not_addressable`, `unknown_collection`, `watch_column`, `watch_retention`, `watch_duplicate`, `watch_taken`, `server_busy` and `storage`. A collection that the package cannot address is `collection_not_addressable`, also when it does not exist. A (collection, column) that a live watch of another package holds is `watch_taken`. A stopped writer is `server_busy`. The watches are stored, so they work at each start before the package calls `watch`.
 - A row that is deleted, or that moves to another scope or to no scope in a watched column, leaves a departure. The server writes it in the transaction of the cause.
-- `changed(collection, column, scope, after, limit)` gives the live rows of a scope after a sequence number. `departed(...)` gives the rows that left the scope. A page never splits the rows of one commit, so it can pass `limit` by the rows of one commit. `newest_in_scope`, `newest_seq` and `database_id` give the other numbers.
-- `horizon(collection, column)` is the lowest number that a token can have: each departure above it is kept, so a token at the horizon is valid and a token below it is not. A trim raises it. It also rises when a data step of a migration changes rows with no capture. It is `None` for a pair that no watch ever named, after an uninstall deleted the rows of the collection, and for a watch that ended. An ended watch writes no departure, so no token is valid for it. A watch that comes back after it ended starts at the current number.
+- `changed(collection, column, scope, after, limit)` gives the live rows of a scope after a sequence number. With `after` = `None`, it gives all the live rows of the scope, also a row that raw SQL wrote (with sequence number 0). `departed(...)` gives the rows that left the scope. A page never splits the rows of one commit, so it can pass `limit` by the rows of one commit. `newest_in_scope`, `newest_seq` and `database_id` give the other numbers.
+- `horizon(collection, column)` is the lowest number that a token can have: each departure above it is kept, so a token at the horizon is valid and a token below it is not. A trim raises it. It also rises when a data step of a migration changes rows with no capture, when a migration (up or down) changes rows, when a `with_writer` closure changes rows, when a down step runs (also at an uninstall of a package with no collections whose migrations have downs), and at an uninstall of a package that has collections. Each of these raises moves the database's sequence number up by 1 first, and the horizon goes to that number. A raise is not a commit: no `commit` frame names its number. Each sync socket closes with 1012 (`data_changed`), so the client connects again below the horizon and takes snapshots. A write with no net change answers the number of the last commit. It is `None` for a pair that no watch ever named, after an uninstall deleted the rows of the collection, and for a watch that ended. An ended watch writes no departure, so no token is valid for it. A watch that comes back after it ended starts at the current number.
 - The trim keeps the departures of a watch, and the tombstones of its collection, for the longer of the core retention and the retention of the watch. Each other collection keeps them for the core retention. An uninstall removes the departures, the horizons and the watches of its collections. It also ends the live watches of the package on the collections of other packages.
 
 **Core handles.** `PackageContext` gives a Rust package these handles. As the data handles, each of `seal()`, `mac()`, `push()` and `users()` is `None` when the binary gave no parts. `clock()` is always there.
@@ -1820,7 +1853,7 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
   - A `Follow` covers the collections of the package and the core collections `user_groups` and `group_members`. It does not cover `users`. It has no old value. A package that needs the old scope of a row uses `changes().departed`.
   - A batch has at most 1,000 changes (`FOLLOW_LIMIT`), in the order of `(seq, collection, id)`. The batch ends at a commit edge. When the first commit has more changes than the limit, the batch has all of them. `through` is the sequence number up to which the batch is complete. The next batch starts after it. With no change, `next` waits for a commit and reads again. A dropped future loses nothing. The task that calls `next` must end at the stop of the package.
   - A batch has one entry for each collection and id: the newest one, at its newest `seq`. A row that was deleted and made again in one window is one live row. A row that was made and then deleted is one delete.
-  - `FollowError::BelowHorizon { horizon }`: `after` is below the horizon of the database. The package keeps `horizon`, reads its state again from the rows, and then follows from `horizon`. A follow from a larger number can lose changes. `FollowError::CollectionsChanged`: an install or an upgrade added a followed collection, removed one, or changed the columns of one. The package makes a new `Follow` with `cx.follow(after)`, reads its state again from the rows and goes on. The old `Follow` gives the same error again. `FollowError::Storage`: a read failed.
+  - `FollowError::BelowHorizon { horizon }`: `after` is below the horizon of the database. A trim, a data step of a migration, a migration (up or down) that changes rows, a `with_writer` change, a down step and an uninstall raise the horizon. The package keeps `horizon`, reads its state again from the rows, and then follows from `horizon`. A follow from a larger number can lose changes. `FollowError::CollectionsChanged`: an install or an upgrade added a followed collection, removed one, or changed the columns of one. The package makes a new `Follow` with `cx.follow(after)`, reads its state again from the rows and goes on. The old `Follow` gives the same error again. `FollowError::Storage`: a read failed.
 - **`clock()`** gives the clock of the database of the package. A test clock moves it.
 - **Typed handles.** A Rust package gives values to other Rust packages by type. `RustPackage::handles(&self, cx)` returns a `PackageHandles`, built with `PackageHandles::default().with(arc)`. `T` can be a `dyn` trait. The binary calls `handles` once after a successful `start`, and removes the values before the package stops. Another package reads one with `cx.pool()?.handle::<T>("<package>")`. The result is `None` when the package is not installed, is inactive, failed to start, stopped, is a JS package, or gives no `T`. A package that asks in its own `start` for the handle of a package that starts later gets `None`. Ask again at each use, and keep no handle after the use. A giver must refuse work after its own stop, because a caller can hold an old `Arc`. A JS package cannot give or take a handle: there is no binding for it.
 - **The module `ferrobase_packages::itip`** holds types and traits only: `ItipTransport` (`mail` gives it; `send` gives the `ItipStatus` of each recipient), `ItipReceiver` (`dav` gives it; `receive` takes an `ItipIncoming` or gives an `ItipRefusal`), `ItipOutgoing`, `ItipIncoming`, `ItipMethod` (`Request`, `Reply`, `Cancel`, `Counter`, `DeclineCounter`, `Refresh`, `Add`, `Publish`) and `ItipStatus` (`Pending`, `Delivered`, `Refused { code }`, `NotPermitted`). The core does nothing with them. A package does not check who takes a handle, because Rust packages are trusted code.
@@ -1939,7 +1972,8 @@ registries.provide('dav.hooks', async (input) => {
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
 - A dead property is private to the user who set it. A resource has at most 64, each value at most 4 KiB, each name at most 1 KiB. Above it: 507. A daily trim removes the properties of rows that are gone (the first trim 1 hour after the start).
 - A lock lives in memory: a restart loses each lock. A lock binds DAV clients only. The web app and server code do not see it. A write to a locked row with no token in its `If` header is 423.
-- A sync token is `urn:ferrobase:dav:sync:<database id>:<entry>:<folder id>:<seq>`. A token below the horizon, or of another database, entry or folder, is 403 `DAV:valid-sync-token`, and the client syncs again from the start. A restore of a backup makes each token invalid.
+- A sync token is `urn:ferrobase:dav:sync:<database id>:<entry>:<folder id>:<seq>`. A token below the horizon, or of another database, entry or folder, is 403 `DAV:valid-sync-token`, and the client syncs again from the start. The horizon rises after a trim, and after a change with no sequence number (a migration, an uninstall). A restore of a backup makes each token invalid.
+- The `getctag` of a folder is `<database id>-<seq>`: the largest of the newest number of its rows and departures, the number of the folder row, and the horizon. A rise of the horizon thus changes the ctag, and the client syncs.
 - A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
 
 **Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
@@ -2068,7 +2102,7 @@ The connection of the shell, for the code of packages:
 - `createFerrobaseContext(connection, userId)` makes the value. It holds the connection, the user id and one collection for each (package, collection).
 - `FerrobaseProvider` gives the value to the routes and screens below it. The shell mounts it in `app/_layout.tsx`.
 - `useFerrobase()` gives the value. Outside a provider, it throws `FerrobaseError` with the code `ferrobase_provider_missing`.
-- `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'core'` is refused.
+- `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'ferrobase'` is refused.
 - `usePackage(name)` binds one package: `usePackage('notes').collection(schema.notes)`.
 
 The value holds one connection. When the shell makes a new `Connection` (a reconnect with a new object, a reload after 4005), it makes a new value and gives it to the provider. React is an optional peer of `@ferrobase/client`.
@@ -2250,7 +2284,7 @@ const tasks = collection({
 export default defineSchema({ projects, members, tasks })
 ```
 
-The other collection can be a collection of the same package, or `core.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
+The other collection can be a collection of the same package, or `ferrobaseTables.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
 
 `fieldRules` gives one field its own read rule and write rule:
 
@@ -2352,11 +2386,11 @@ The names are not "groups" and "group" because `GROUP` and `GROUPS` are SQLite k
 - **Cascades:** a deleted user leaves each group, and a deleted group loses its members. The rows go in the same commit as the delete, and each subscribed client gets the deletes.
 - **Reserved package names:** `group`, `groups` and `user`. A package with such a name would own the tables `group_members` or `user_groups`. The error is `manifest_name`.
 
-A rule of a package tests membership with `exists` on `core.group_members`. This read rule shows a row only to a member of its group:
+A rule of a package tests membership with `exists` on `ferrobaseTables.group_members`. This read rule shows a row only to a member of its group:
 
 ```ts
 rules: {
-    read: (row) => exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
+    read: (row) => exists(ferrobaseTables.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
 }
 ```
 
@@ -2397,7 +2431,7 @@ Examples:
 {"starts": {"_lt": {"_field": "ends"}}}
 ```
 
-`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; a value is never a `null` literal. When the value of the row's field is null, the pair matches a null of the other collection. Each entry is an equality, and all entries must hold. `_exists` is never unknown. `_collection` is a collection of the same package, or `core/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
+`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; a value is never a `null` literal. When the value of the row's field is null, the pair matches a null of the other collection. Each entry is an equality, and all entries must hold. `_exists` is never unknown. `_collection` is a collection of the same package, or `ferrobase/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
 
 ```json
 {"_exists": {"_collection": "members", "_on": {"project": {"_field": "project"}, "user": {"_user": "id"}}}}
@@ -3447,7 +3481,7 @@ A new secret has effect at the next send, with no restart. A platform with no se
 
 ### The routes of devices
 
-The app registers the token of its phone for the signed-in user. Each route needs a bearer (a session or an API token; scope `read` for `GET`, `write` for the others) and the rule of plain HTTP of `serve`: a bearer over plain HTTP from a peer that is not loopback and not in `http.trustedProxy` gets 403 `insecure_transport`.
+The app registers the token of its phone for the signed-in user. Each route needs a bearer (a session or an API token; scope `read` for `GET`, `read` and `write` for `POST`, `write` for `DELETE`) and the rule of plain HTTP of `serve`: a bearer over plain HTTP from a peer that is not loopback and not in `http.trustedProxy` gets 403 `insecure_transport`.
 
 ```bash
 curl -X POST https://app.example/api/push/devices -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -3629,7 +3663,7 @@ Each key is a deployment value (see "Configuration"). A key has no flag. A bad v
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `log.sqliteLevel` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The lowest level that goes to the log database. `off` makes no log database |
+| `log.sqliteLevel` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The lowest level that goes to the log database. `off` makes no log database. At `trace`, the held targets of dependencies stay held (`debug` at most; `lettre` `info`, `rustls` `error`) |
 | `log.keepDays` | 14 | 1 to 3 650 | How long a line stays in the log database |
 | `log.sentry.dsn` | none | a secret | The DSN of the Sentry project. With no DSN, there is no Sentry |
 | `log.sentry.environment` | `production` | 1 to 64 characters of `A-Z a-z 0-9 _ . -` | The environment that Sentry shows |
@@ -4101,7 +4135,7 @@ A client calls a server function with a `call` frame. A function is a `rpc.defin
 - **Known limit: registry functions.** A registry function that a function calls is its own top call, as it is from a route. Its writes are not in the `seq` of the call, and the server does not check them again as the caller.
 - **A swap.** A call runs on the generation of the server code that it started on. A swap during the call does not stop it. The close 4005 of the swap ends the socket, and the answer is lost (`unknown_outcome`).
 
-A frame that is not valid gives an `error` frame with the id of the call (`invalid_message`, `rate_limited`, `not_ready`). The other refusals are in a `callResult` with `ok` false: `unknown_function`, `too_many_calls`, `id_in_use` and `not_allowed`. So are the failures of the function (see "Sync errors"). The error of a function has one of the codes of a route. These are `rejected` (with its `reason` and `field`), `invalid_row`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`, `server_busy`, `hook_timeout` and `session_ended`. Any other error is `server_error` with a fixed message, also an error of the server that the function did not make. The log has the full text.
+A frame that is not valid gives an `error` frame with the id of the call (`invalid_message`, `rate_limited`, `not_ready`). The other refusals are in a `callResult` with `ok` false: `insufficient_scope`, `unknown_function`, `too_many_calls` and `id_in_use`. So are the failures of the function (see "Sync errors"). The error of a function has one of the codes of a route. These are `rejected` (with its `reason` and `field`), `invalid_row`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`, `server_busy`, `hook_timeout` and `session_ended`. Any other error is `server_error` with a fixed message, also an error of the server that the function did not make. The log has the full text.
 
 ### Channels
 
@@ -4139,7 +4173,7 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 - The build makes one module for each package, and the server loads each module with its own `ferrobase:server`. The packages load in dependency order: the hooks of `notes` register before the hooks of a package that needs `notes`.
 - A package file cannot import a file of another package. The build refuses it with `server_cross_package_import`. A file that is no file of a package (an npm module, or a file of the app outside `packages/`) cannot import `ferrobase:server`: the build refuses it with `server_import_outside_package`. A file outside `packages/` that does not import `ferrobase:server`, such as `lib/x.ts`, can be shared. Packages meet through collections and registries only.
 - A package can address its own collections, the core collections, the collections of its required peers, and the collections of its optional peers that are installed. A hook, a record call of `db` and a raw `sql` statement that name any other collection or table are refused (`collection_not_a_peer`, `sql_not_a_peer`). A write is checked against the package whose code makes it. Keys of `kv`, jobs, cron schedules, route codes, tokens and log lines are by package: two packages can use the same name and do not meet.
-- A route of a package answers below `/api/<package>/`. Package `notes` with `routes.get('/hello', …)` answers `GET /api/notes/hello`. One route handler of the server reads the first path segment after `/api/`: a package of the app gets its routes, and the core paths (`/api/auth/…`, `/api/files/…`, `/api/push/…`) keep their own answers. Other first segments, and a package name that does not exist, get a 404 JSON answer. A package cannot answer at a core segment: the core names, and `app`, are reserved package names.
+- A route of a package answers below `/api/<package>/`. Package `notes` with `routes.get('/hello', …)` answers `GET /api/notes/hello`. An API token needs the scope `read` for each route (the answer carries data), and also `write` for a method that is not `GET` or `HEAD` (see "The scopes of an API token"). One route handler of the server reads the first path segment after `/api/`: a package of the app gets its routes, and the core paths (`/api/auth/…`, `/api/files/…`, `/api/push/…`) keep their own answers. Other first segments, and a package name that does not exist, get a 404 JSON answer. A package cannot answer at a core segment: the core names, and `app`, are reserved package names.
 - A reload on `SIGHUP` and a change of the packages: a reload does not load another set of packages or other versions. The reload that finds one is refused with `base_set_changed`, and a change of the peers with `peers_changed`. The running build serves. Restart the server.
 - The entry can import other files and npm modules that are pure JavaScript. A module that needs a Node built-in or a native addon does not build.
 - A web module must not import a file of the server code of a package: a file under `packages/<package>/server/`, the entry that the manifest names (`server`, any file of the package), a data step, a file of the package that one of them imports by a relative path, or the module `ferrobase:server`.
@@ -4175,12 +4209,12 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
 
 ```ts
 import { eq } from '@ferrobase/client/filter'
-import { db, hooks, reject } from 'ferrobase:server'
+import { hooks, reject } from 'ferrobase:server'
 import { fields } from './ferrobase-fields.ts'
 
 const note = fields['notes/notes']
 
-hooks.beforeCommit('notes/notes', async ({ changes }) => {
+hooks.beforeCommit('notes/notes', async ({ changes, db }) => {
     for (const change of changes) {
         const owner = (change.record ?? change.old)?.owner
         if (owner === undefined) continue
@@ -4189,6 +4223,23 @@ hooks.beforeCommit('notes/notes', async ({ changes }) => {
     }
 })
 ```
+
+A hook gets its `db` in its context. The imported `db` throws `unavailable_here` there (see the table below).
+
+The imported `db` and `ctx.db` work in these places:
+
+| Where the code runs | The imported `db` | `ctx.db` |
+|---|---|---|
+| A job | Full authority | The same object as `db` |
+| An `after` hook | Full authority | The same object as `db` |
+| A guard | Throws `unavailable_here` | `get` and `find` only, with the rules of the user of the write |
+| A `before` or `beforeCommit` hook | Throws `unavailable_here` | Full authority, in the transaction of the write. It has no `transaction` |
+| A route | Throws `unavailable_here` | The rights of the caller. A read needs the `read` scope of an API token, and a write needs `write`. With no caller, it throws `unavailable_here`. `ctx.admin.db` has full authority |
+| A function (`rpc.define`) | Throws `unavailable_here` | The rights of the caller. A read needs the `read` scope of an API token, and a write needs `write`. `ctx.admin.db` has full authority |
+| A function rule of a channel | Throws `unavailable_here` | The rights of the user. A rule has no `ctx.admin` |
+| A listener | Throws `unavailable_here` | The rights of the user of the connection. It throws `unavailable_here` until the call after a successful `ctx.authenticate`. `ctx.admin.db` has full authority |
+
+While a `db.transaction` of the call is open, `db`, `ctx.db` and `ctx.admin.db` throw `unavailable_here`: use `tx`.
 
 A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back.
 
@@ -4246,7 +4297,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 - **The context** is `{ user, db, admin: { db }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
-- **`scope`** is `'write'` by default: a call with an API token that has no `write` scope gets `not_allowed`. A function with `{ scope: 'read' }` can be called with a read token, and needs no `read` scope. A write through `ctx.db` is still refused for a token with no `write` scope.
+- **`scope`** is `'write'` by default. The answer of a call carries data, so each call with an API token needs the `read` scope, and a `write` function also needs the `write` scope. Else the call gets `insufficient_scope` and does not run. A token with no `read` scope gets `insufficient_scope` before the name is looked up, also for a name that does not exist. A function with `{ scope: 'read' }` can be called with a token that has only `read`. In the function, a read through `ctx.db` needs `read`, and a write through `ctx.db` needs `write`.
 - **The arguments** are not checked against the TypeScript types. A function checks its own input (with zod, for example).
 - A function that is not exported from `server/rpc.ts` still works. Its call has the types `unknown`.
 
@@ -4444,7 +4495,7 @@ A frame reaches the function as a `Uint8Array`. A line longer than `maxLine`, or
 
 **The state.** Rust keeps the `state` of a connection and gives it to the next call as `ctx.state` (`null` before the first state). A result with no `state` keeps the old one. The state ends with the connection and is not stored. Rust never reads it. A state that holds a user id gives that user no right.
 
-**The identity.** A connection has no user until `ctx.authenticate(token)` succeeds. Before that, `ctx.user` is `null` and `ctx.db` throws `unavailable_here`. `ctx.admin.db` has full authority, as in a route. `authenticate` takes an API token or an access token, as a route takes its bearer. A mail client signs in with an API token (an app password): an access token ends after 10 minutes, which is short for a long connection. A wrong token throws `invalid_token` and counts one failure in the throttle class T for the address of the peer. An address over the limit of class T gets no check of its token: the call throws `invalid_token`, and the refusal does not count again. The identity applies from the next call: in the call that authenticates, `ctx.user` and `ctx.db` do not change. Rust holds the identity, never the state. Before each call, and before each write, `begin` and commit of a call, Rust checks it again. An ended session, a disabled user, a revoked token or a role that changed drops the identity: the next call has `ctx.user` `null`, and a write of the call that is running fails with `session_ended`. An API token with only the scope `read` cannot write.
+**The identity.** A connection has no user until `ctx.authenticate(token)` succeeds. Before that, `ctx.user` is `null` and `ctx.db` throws `unavailable_here`. `ctx.admin.db` has full authority, as in a route. `authenticate` takes an API token or an access token, as a route takes its bearer. A mail client signs in with an API token (an app password): an access token ends after 10 minutes, which is short for a long connection. A wrong token throws `invalid_token` and counts one failure in the throttle class T for the address of the peer. An address over the limit of class T gets no check of its token: the call throws `invalid_token`, and the refusal does not count again. The identity applies from the next call: in the call that authenticates, `ctx.user` and `ctx.db` do not change. Rust holds the identity, never the state. Before each call, and before each write, `begin` and commit of a call, Rust checks it again. An ended session, a disabled user, a revoked token or a role that changed drops the identity: the next call has `ctx.user` `null`, and a write of the call that is running fails with `session_ended`. An API token with only the scope `read` cannot write. A valid token with no `read` scope cannot sign in: `authenticate` throws `insufficient_scope`, the connection keeps the identity that it had, and the throttle counts no failure (the token is valid).
 
 **Output.** `ctx.write(data)` sends a text (UTF-8) or bytes to this connection only. It resolves when the server has the bytes in the output buffer of the connection (256 KiB). When the buffer or the total of `listeners.bufferMb` is full, `write` waits for the peer to read. A peer that reads nothing holds the call until the call limit, and then the connection closes. A write of more than 1 MiB at one time goes out in pieces. Await each `write`: a write that is not awaited when the call ends fails the call. The rest of the output after a call must go out in `listeners.frameMs`, or the connection is cut. In `db.transaction`, `write` and `authenticate` throw `unavailable_here`.
 
@@ -4490,7 +4541,7 @@ The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sectio
 
 `log.debug`, `log.info`, `log.warn` and `log.error` take a context (a short, stable text), a message and an optional `extra` value. The server writes one event for each call, and a span for each guard, hook and job run, with the package (`app`), the kind, the outcome and the request id. The log goes to stderr. A thrown error has its stack mapped to your TypeScript source.
 
-`--log-format json` writes one JSON object for each event, with the current span and the list of spans. The default, `text`, writes one line for each event. `RUST_LOG` sets the filter.
+`--log-format json` writes one JSON object for each event, with the current span and the list of spans. The default, `text`, writes one line for each event. `RUST_LOG` sets the filter. No `RUST_LOG` lifts the fixed levels of the dependencies: only the targets of Ferrobase write `trace` lines. Each other target writes `debug` at most, `lettre` `info` at most, and `rustls` `error` at most, because their lower lines can hold bytes of a connection (a frame, a request, a host name, an SMTP command).
 
 ### `SIGHUP`
 
@@ -4594,7 +4645,7 @@ The two connection limits count a socket from its upgrade (and for its user from
 
 A socket that still sends its close frame (at most 500 ms) or reads and drops the rest of a frame over the limit (at most 2 s) holds only the socket, and takes one place of the closing budget (`--max-closing-sockets`). So the server holds at most `--max-connections` + `--max-closing-sockets` WebSockets (10 000 + 1024 by default). Ferrobase does not bound the TCP connections before the upgrade; put a proxy in front, or use the file limit of the operating system, to bound them.
 
-Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID; 4005 the client is stale (`generation_changed`: an operation or a `SIGHUP` changed the server, and the client build or schema is not the current one). The client connects again after every close except 4001, 4002 and 4005. After 4005 its state is `stale` (see `onStale` in `client/README.md`).
+Close codes: 1009 frame too large; 1012 `data_changed` (rows changed with no sequence number: a migration, an operation, an uninstall; the client connects again and takes snapshots); 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID; 4005 the client is stale (`generation_changed`: an operation or a `SIGHUP` changed the server, and the client build or schema is not the current one). The client connects again after every close except 4001, 4002 and 4005. After 4005 its state is `stale` (see `onStale` in `client/README.md`).
 
 Flags of `serve`:
 
@@ -4841,7 +4892,7 @@ Orgs of one shard can have different server JS, with these four conditions:
 3. A package operation from inside an org (`install`, `upgrade`, `downgrade`, `uninstall`, `grant`, `revoke`) is refused with `package_ops_supervised`. The supervisor closes the org, runs `ferrobase package install … --data <data>` with no server, builds, and opens the org again. The org is offline during this time.
 4. Each org has the small fixed sizes above.
 
-The Rust packages are the same in each org, because the binary is one. Each org chooses which of the compiled-in packages it installs. An org with a JS listener cannot open in a shard (`listener_in_shard`): it needs its own `serve`. An org binds no TCP or TLS socket: its Rust package listeners get their connections only from the listener socket.
+The Rust packages are the same in each org, because the binary is one. Each org chooses which of the compiled-in packages it installs. An org with a JS listener cannot open in a shard (`listener_in_shard`): it needs its own `serve`. The shard refuses the open before the database of the org opens, so a connection for a JS listener name never reaches the org. An org binds no TCP or TLS socket: its Rust package listeners get their connections only from the listener socket.
 
 ### Measured numbers
 
@@ -4927,7 +4978,6 @@ A `call()` of the client rejects with a `FerrobaseError`. The code is one of the
 | `too_many_calls` | `callResult` | The connection already has `rpc.maxInFlight` calls with no answer |
 | `result_too_large` | `callResult`, with `seq` when a write stayed | The answer does not fit in one frame. The writes of the call stay committed |
 | `id_in_use` | `callResult` | A call with this id has no answer yet |
-| `not_allowed` | `callResult` | The API token of the connection has no `write` scope, and the function is a `write` function |
 | `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms`. The writes that committed stay |
 | `server_busy` | `callResult` | No place in `--route-wait-ms`; or a fault of the check of the caller before a write |
 | `invalid_request` | `callResult` | The arguments do not fit the type of a Rust function. The handler did not run |
@@ -4952,7 +5002,7 @@ A refusal of a `chsub` or a `chpub` is an `error` frame with the id of the subsc
 | `not_found` | `chclosed` | The row of a row rule was deleted |
 | `server_busy`, `storage` | `chclosed` | The check of a row rule after a commit failed. The subscription ends; subscribe again |
 | `channel_changed` | `chclosed`; `chsub` | A swap of the server code or the stop of a Rust package took the channel away or changed its definition. The subscription ends (a `chsub` whose function rule still runs gets an `error`); subscribe again, under the new rule |
-| `insufficient_scope` | `chsub`, `chpub` | The API token of the connection has no `read` scope (`chsub`) or no `write` scope (`chpub`) |
+| `insufficient_scope` | `chsub`, `chpub`, `call` | The API token of the connection has no `read` scope (`chsub`, any `call`) or no `write` scope (`chpub`, a `call` of a `write` function). A `call` gets a `callResult` |
 | `not_subscribed` | `chpub` | The id is not a live channel subscription |
 | `message_too_large` | `chpub`; `channels.publish` | The JSON text of `data` is larger than the `maxBytes` of the channel |
 | `rate_limited` | `chsub`, `chpub`; `channels.publish` | The message rate of the connection, or the publish rate of the subscription. The client sends a refused `chsub` again after 1 s. For `channels.publish`: one `db.transaction` holds `channels.queueMessages` publishes already |

@@ -14,7 +14,7 @@ use ferrobase_migrate::create_statements;
 use ferrobase_sync::test_support::CORE_SCHEMA;
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).expect("the core schema");
     schema.validate().expect("valid");
     schema
 }
@@ -135,7 +135,7 @@ fn flags(db: &Database, name: &str) -> (bool, bool) {
 /// any name goes on `users`.
 #[test]
 fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     for sql in [
         "DROP TRIGGER users_auth_columns_insert",
@@ -187,7 +187,7 @@ fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
 /// Review item 1: a migration runs before the guard, so it can rebuild `users`; `install` then makes the triggers again.
 #[test]
 fn ddl_before_the_guard_passes() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     drop(open(dir.path()));
     let (db, _) = open_bare(dir.path());
     raw_batch(&db, "DROP TRIGGER users_auth_columns_insert; CREATE INDEX users_name ON users (name); DROP INDEX users_name")
@@ -200,7 +200,7 @@ fn ddl_before_the_guard_passes() {
 /// trigger's.
 #[test]
 fn a_view_cannot_take_the_name_of_a_listed_trigger() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     refused(&db, "CREATE VIEW users_auth_change_delete AS SELECT email, password FROM _credentials", "users_auth_change_delete");
     refused(&db, "CREATE TEMP VIEW users_auth_change_role AS SELECT email FROM _credentials", "users_auth_change_role");
@@ -224,7 +224,7 @@ fn a_view_cannot_take_the_name_of_a_listed_trigger() {
 /// its reads would pass as the trigger's.
 #[test]
 fn install_refuses_another_object_with_a_listed_name() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open_bare(dir.path());
     raw_batch(&db, "CREATE VIEW users_auth_change_delete AS SELECT 1").expect("before the guard");
     let error = install(&db).expect_err("a view with a listed name");
@@ -234,7 +234,7 @@ fn install_refuses_another_object_with_a_listed_name() {
 /// Review item 3 (probe P3): outside the scope, the id of a user cannot change.
 #[test]
 fn the_id_of_a_user_is_immutable_outside_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     refused_with(&db, "UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = ?1", &[&id("mallory")], "users.id");
     refused_with(&db, "UPDATE users SET id = ?1 WHERE id = ?2", &[&id("mallory"), &id("root")], "users.id");
@@ -260,7 +260,7 @@ fn the_id_of_a_user_is_immutable_outside_the_scope() {
 /// needs pass.
 #[test]
 fn state_pragmas_are_refused_outside_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     for sql in [
         "PRAGMA recursive_triggers = OFF",
@@ -330,7 +330,7 @@ fn state_pragmas_are_refused_outside_the_scope() {
 /// Review item 5 (probe P8): no private table counts in `sqlite_sequence`, and server code cannot write the counters.
 #[test]
 fn sqlite_sequence_holds_no_private_counter() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     db.system_write(
         vec![Op::Update {
@@ -388,7 +388,7 @@ fn server_sql(db: &Database, sql: &str, params: &[&str]) -> Result<usize, String
 /// a raw statement of server code (with its own layer on the chain) runs, and after it.
 #[test]
 fn a_refusal_of_the_guard_holds_during_and_after_raw_sql() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     let promote = "UPDATE users SET superuser = 1 WHERE id = ?";
     // During: the raw layer lets a write of `users` through, and the guard refuses the column.
@@ -409,7 +409,7 @@ fn a_refusal_of_the_guard_holds_during_and_after_raw_sql() {
 /// An upsert that changes the role of the user reaches auth (its change row).
 #[test]
 fn raw_sql_inserts_and_upserts_a_user() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     let insert = "INSERT INTO users (id, name, role) VALUES (?, 'Ann', 'member')";
     assert_eq!(server_sql(&db, insert, &[&id("ann")]), Ok(0), "raw SQL that inserts a user");
@@ -423,13 +423,44 @@ fn raw_sql_inserts_and_upserts_a_user() {
     assert_eq!(given(&changes), [(id("ann"), "role".to_string())]);
 }
 
+/// Fix B: only auth writes `users.username`, as for `users.email`. Sign-in reads `_credentials`, so a name that server
+/// code sets on `users` would show a name that does not sign in. Raw SQL of server code cannot change the username of a
+/// user, and cannot insert a user with one (`auth_column`). The positive control: raw SQL changes the name of the row.
+#[test]
+fn raw_sql_cannot_write_the_username_of_a_user() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, changes) = open(dir.path());
+    // Auth (a system write, in the scope) gives mallory the username `mal` in both tables, as an auth insert does.
+    let mallory = id("mallory");
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute("UPDATE users SET username = 'mal' WHERE id = ?1", [&mallory])?;
+        tx.execute("UPDATE _credentials SET username = 'mal' WHERE user = ?1", [&mallory])?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("auth sets the username");
+    changes.lock().expect("lock").clear();
+    let rename =
+        server_sql(&db, "UPDATE users SET username = 'ann2' WHERE id = ?", &[&id("mallory")]).expect_err("raw SQL that sets the username");
+    assert!(rename.contains("auth guard") && rename.contains("users.username"), "{rename}");
+    let insert = server_sql(&db, "INSERT INTO users (id, username) VALUES (?, 'ann')", &[&id("eve")])
+        .expect_err("raw SQL that inserts a user with a username");
+    assert!(insert.contains("auth_column"), "{insert}");
+    assert!(!exists(&db, "eve"));
+    let user = id("mallory");
+    let name: Option<String> =
+        db.auth_read(move |c| c.query_row("SELECT username FROM users WHERE id = ?1", [user], |r| r.get(0))).expect("read");
+    assert_eq!(name.as_deref(), Some("mal"), "the username stays");
+    assert_eq!(given(&changes), []);
+    server_sql(&db, "UPDATE users SET name = 'M' WHERE id = ?", &[&id("mallory")]).expect("raw SQL that sets the name");
+}
+
 /// Follow-up of item 4 of the final review of 1c: raw SQL refuses a replace of a `users` row (`REPLACE`, `INSERT OR
 /// REPLACE`, `UPDATE OR REPLACE`): a replace deletes the old row first, and with it the user's credentials. The message
 /// names `ON CONFLICT DO UPDATE` as the way. The user and the credentials stay, and no change reaches auth. The positive
 /// control: a replace of a row of an app table works.
 #[test]
 fn raw_sql_refuses_a_replace_of_a_user() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     let mallory = id("mallory");
     for sql in [
@@ -459,7 +490,7 @@ fn raw_sql_refuses_a_replace_of_a_user() {
 /// that trigger, not only a table that the statement does not name.
 #[test]
 fn raw_sql_changes_a_role_and_deletes_a_user() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     let mallory = id("mallory");
     assert_eq!(server_sql(&db, "UPDATE users SET role = 'admin' WHERE id = ?", &[&mallory]), Ok(0), "a raw role change");
@@ -483,7 +514,7 @@ fn raw_sql_changes_a_role_and_deletes_a_user() {
 /// the guard does not know (`_jobs`) is refused by the raw layer alone.
 #[test]
 fn a_refusal_of_raw_sql_holds_with_the_guard_on_the_chain() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let write = server_sql(&db, "DELETE FROM _jobs", &[]).expect_err("raw SQL that deletes the jobs");
     assert!(write.contains("raw SQL") && write.contains("_jobs"), "{write}");
@@ -497,7 +528,7 @@ fn a_refusal_of_raw_sql_holds_with_the_guard_on_the_chain() {
 /// an older refusal of the other layer.
 #[test]
 fn each_refusal_names_its_own_layer_on_one_thread() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     for _ in 0..2 {
         let raw_refusal = server_sql(&db, "DELETE FROM _jobs", &[]).expect_err("raw");
@@ -511,7 +542,7 @@ fn each_refusal_names_its_own_layer_on_one_thread() {
 /// Review item 6: a read of a table with no column (`count(*)`) names the table alone.
 #[test]
 fn a_refused_read_with_no_column_names_the_table() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let error = db.reader_read(|c| c.query_row("SELECT count(*) FROM _credentials", [], |r| r.get::<_, i64>(0))).expect_err("reader");
     let text = error.to_string();
@@ -541,7 +572,7 @@ fn rows(db: &Database, table: &'static str) -> i64 {
 /// Part 1e-7 (ruling 4): the push tokens are private. Server code cannot read or write `_push_devices`.
 #[test]
 fn raw_sql_cannot_read_push_devices() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     refused(&db, "SELECT token FROM _push_devices", "_push_devices");
     refused(&db, "UPDATE _push_devices SET token = 'x'", "_push_devices");
@@ -555,7 +586,7 @@ fn raw_sql_cannot_read_push_devices() {
 /// listed trigger use one.
 #[test]
 fn an_app_trigger_cannot_read_a_private_table_in_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     raw_batch(
         &db,
@@ -587,7 +618,7 @@ fn an_app_trigger_cannot_read_a_private_table_in_the_scope() {
 /// and with an app trigger that writes `users` in the scope.
 #[test]
 fn an_app_trigger_cannot_write_a_private_table_or_users_in_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     raw_batch(
         &db,
@@ -651,7 +682,7 @@ fn app_password_triggers(db: &Database) -> Vec<String> {
 /// trigger) pass.
 #[test]
 fn the_app_password_trigger_and_its_table_are_kept_outside_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     db.system_write(Vec::new(), |tx| {
         tx.execute_batch("CREATE TRIGGER app_passwords_other AFTER INSERT ON app_passwords BEGIN SELECT 1; END").map_err(WriteError::from)
@@ -706,7 +737,7 @@ fn ap1_user(db: &Database) -> Option<String> {
 /// The twins: an update of the other columns passes on both paths, and a system write (the scope) sets `last_used`.
 #[test]
 fn the_id_and_user_of_an_app_password_are_fixed_outside_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let (mallory, root) = (id("mallory"), id("root"));
     raw(&db, "INSERT INTO app_passwords (id, user, name, scopes, created) VALUES (?1, ?2, 'a phone', 'dav', 1)", &[AP1, &mallory])
@@ -763,7 +794,7 @@ fn the_id_and_user_of_an_app_password_are_fixed_outside_the_scope() {
 /// trigger. The twins: a temp table and a view with other names pass.
 #[test]
 fn no_object_takes_the_name_of_app_passwords_outside_the_scope() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     for sql in [
         "CREATE TEMP TABLE app_passwords (id TEXT, user TEXT)",
@@ -803,7 +834,7 @@ fn group_triggers(db: &Database) -> Vec<String> {
 #[test]
 fn the_group_name_trigger_and_its_table_are_kept_outside_the_scope() {
     assert!(ferrobase_auth::schema::AUTH_GUARD.trigger_tables.contains(&"user_groups"), "user_groups is a guarded trigger table");
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let before = group_triggers(&db);
     assert_eq!(before, ["user_groups_name_check_insert", "user_groups_name_check_update"]);
@@ -839,7 +870,7 @@ fn the_group_name_trigger_and_its_table_are_kept_outside_the_scope() {
 /// Review 7, items 2 and 3: each name compare of the guard ignores ASCII case, as SQLite's names do.
 #[test]
 fn the_guard_compares_names_in_any_letter_case() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     // `sqlite_sequence` exists after the first table with `AUTOINCREMENT`.
     raw_batch(&db, "CREATE TABLE log (n INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT)").expect("an app table");
@@ -876,14 +907,14 @@ fn the_guard_compares_names_in_any_letter_case() {
 /// of another text is made again.
 #[test]
 fn install_finds_listed_names_in_any_letter_case() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open_bare(dir.path());
     raw_batch(&db, "CREATE VIEW USERS_AUTH_CHANGE_DELETE AS SELECT 1").expect("before the guard");
     let error = install(&db).expect_err("a view with a listed name");
     assert!(error.message.contains("USERS_AUTH_CHANGE_DELETE"), "{}", error.message);
     drop(db);
 
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     drop(open(dir.path()));
     let (db, _) = open_bare(dir.path());
     raw_batch(

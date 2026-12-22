@@ -10,13 +10,13 @@ use std::{
 use common::{
     EXAMPLE, PUBLIC_URL, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase,
     in_process::{backup_in, serve_counted},
-    private_dir, serve_command, serve_command_public, start_app, start_app_with, start_command, wait_guarded,
+    serve_command, serve_command_public, start_app, start_app_with, start_command, wait_guarded,
 };
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
 fn start() -> (Server, tempfile::TempDir) {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     (start_on(data.path()), data)
 }
 
@@ -56,7 +56,7 @@ async fn serve_gives_no_http2_answer() {
 /// without them. The flags are put together, so that no file names them (`readme.rs`, `no_file_names_the_dev_mode`).
 #[test]
 fn dev_flags_are_gone() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let base = ["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", "0", "--public-url", PUBLIC_URL];
     let alice = test_id("alice");
     let (user_flag, auth_flag) = (["--dev", "-user"].concat(), ["--insecure", "-dev-auth"].concat());
@@ -71,7 +71,7 @@ fn dev_flags_are_gone() {
 
 #[test]
 fn build_writes_index_html_and_assets() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["build", "--app", EXAMPLE, "--out", out.path().to_str().unwrap()]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(out.path().join("index.html").is_file());
@@ -81,7 +81,7 @@ fn build_writes_index_html_and_assets() {
 
 #[test]
 fn build_accepts_a_relative_app_path() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["build", "--app", "example", "--out", out.path().to_str().unwrap()])
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .output()
@@ -100,7 +100,7 @@ fn fails_with(args: &[&str], needle: &str) {
 
 #[test]
 fn serve_names_a_missing_app_directory() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     fails_with(
         &["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--public-url", PUBLIC_URL],
         "/no/such/app",
@@ -109,7 +109,7 @@ fn serve_names_a_missing_app_directory() {
 
 #[test]
 fn serve_refuses_keepalive_times_below_100_ms_or_a_ping_interval_not_below_the_idle_time() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let data = data.path().to_str().unwrap();
     let base = ["serve", "--app", EXAMPLE, "--data", data, "--port", "0"];
     let with = |more: &[&'static str]| -> Vec<&str> { base.iter().copied().chain(more.iter().copied()).collect() };
@@ -128,7 +128,7 @@ fn rename_tables(package: &Path, from: &str, to: &str) {
 }
 
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let port = port.to_string();
     let output = exit_output(&mut ferrobase(&[
         "serve",
@@ -154,7 +154,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
     let app = example_copy();
     let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
     std::fs::write(app.path().join("packages/notes/migrations/0006_bad.sql"), bad).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -218,7 +218,7 @@ fn serve_names_a_migration_file_with_a_bad_name() {
 
 /// A shape mismatch prints each difference on its own line and the command to run for the package.
 fn mismatch_stderr(app: &Path) -> String {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_command(app, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -230,7 +230,7 @@ fn mismatch_stderr(app: &Path) -> String {
 /// wait: `exit_output` stops the server, so a second server can then take the same data directory.
 #[test]
 fn a_server_that_starts_fails_a_refusal_test_and_is_stopped() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let failure = std::panic::catch_unwind(|| exit_output(&mut serve_command(Path::new(EXAMPLE), data.path())))
         .expect_err("a server that starts must fail exit_output");
     let message = failure.downcast_ref::<String>().map_or("", String::as_str);
@@ -300,7 +300,7 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     std::fs::remove_dir_all(&journal).unwrap();
     // A start stops at `package_removed` while `_packages` still names the package (`package_command.rs`, P2). The row goes
@@ -329,7 +329,7 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
 /// `hello` (spec 9.3).
 #[tokio::test]
 async fn a_note_stays_over_a_restart_and_a_token_that_does_not_verify_is_refused() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_on(data.path());
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     let ok = alice.write("w1", note("n1", "alice")).await;
@@ -368,7 +368,7 @@ fn start_and_stop(data: &Path, more: &[&str]) {
 /// A data directory of a binary before roles: only core's `0001_users.sql` is applied, with users in it.
 #[test]
 fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(data.path().join("db")).unwrap();
     let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
@@ -383,7 +383,7 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     assert_eq!(roles(data.path()), pairs(&[("dave", "member"), ("erin", "member")]));
     let status = ferrobase(&["migrate", "status", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(json["packages"][0]["package"], "core");
+    assert_eq!(json["packages"][0]["package"], "ferrobase");
     let applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(
         applied,
@@ -416,7 +416,7 @@ fn note(id: &str, owner: &str) -> serde_json::Value {
 /// old rows get 0, and the horizon is the sequence number at that start, so no delta crosses the migration.
 #[tokio::test]
 async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_rows_at_0_and_the_horizon_at_its_number() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(data.path().join("db")).unwrap();
     let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
@@ -462,7 +462,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
         entry["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(
-        applied("core"),
+        applied("ferrobase"),
         ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
     );
     assert_eq!(applied("notes"), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql", "0005_author_note_count.sql"]);
@@ -470,7 +470,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
 
 #[test]
 fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     for flag in ["--tombstone-retention-days", "--write-key-retention-days"] {
         for bad in ["0", "-1", "x"] {
             let output = exit_output(serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")));
@@ -522,7 +522,7 @@ async fn sigterm_closes_each_sync_socket_with_1001_before_the_database_closes() 
 #[test]
 fn sigterm_during_the_start_is_an_orderly_stop() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     stop_with_sigterm(start_app(app.path(), data.path()));
     let a = database_id(data.path());
 
@@ -572,7 +572,7 @@ fn sigterm_during_the_start_is_an_orderly_stop() {
 #[test]
 fn a_writer_that_dies_stops_the_server_with_a_failure_status() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut child = serve_command(app.path(), data.path())
         .arg("--test-kill-writer")
         .stdin(Stdio::piped())
@@ -609,7 +609,7 @@ fn a_writer_that_dies_stops_the_server_with_a_failure_status() {
 #[cfg(unix)]
 #[test]
 fn a_server_whose_stderr_closed_stops_in_order() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut child = serve_command(Path::new(EXAMPLE), data.path())
         .env("RUST_LOG", "info")
         .stdout(Stdio::piped())
@@ -646,7 +646,7 @@ fn a_server_whose_stderr_closed_stops_in_order() {
 #[cfg(unix)]
 #[test]
 fn a_panic_at_the_stop_ends_the_process_with_a_failure_status() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &["--test-panic-at-stop"]);
     let (status, text) = log.stop_with(server, |_| {});
     assert!(!status.success(), "a panic at the stop ends serve with a failure status: {status:?}\n{text}");
@@ -663,7 +663,7 @@ fn a_panic_at_the_stop_ends_the_process_with_a_failure_status() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_stop_while_a_job_run_ends_is_an_orderly_stop() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &["--test-hold-job-ends"]);
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
@@ -696,7 +696,7 @@ fn database_id(data: &Path) -> i64 {
 #[test]
 fn serve_keeps_the_database_id_over_sigterm_and_changes_it_over_a_kill() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     stop_with_sigterm(start_app(app.path(), data.path()));
     let a = database_id(data.path());
     assert!(!open_mark(data.path()), "an orderly stop removes the row `open`");
@@ -721,7 +721,7 @@ fn serve_keeps_the_database_id_over_sigterm_and_changes_it_over_a_kill() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_full() {
     let app = example_copy();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let counts = ferrobase_js::EngineCounts::new();
     let (server, url, _stop) = serve_counted(app.path(), data.path(), &counts);
     let url = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, url).await.expect("the server is ready").unwrap();
@@ -754,7 +754,7 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
 async fn the_kept_bound_of_one_serve_does_not_stop_another() {
     let guard = ferrobase_sync::test_support::HANG_GUARD;
     let (app_a, app_b) = (example_copy(), example_copy());
-    let (data_a, data_b) = (private_dir(), private_dir());
+    let (data_a, data_b) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (counts_a, counts_b) = (ferrobase_js::EngineCounts::new(), ferrobase_js::EngineCounts::new());
     let (server_a, url_a, _stop_a) = serve_counted(app_a.path(), data_a.path(), &counts_a);
     let (server_b, url_b, stop_b) = serve_counted(app_b.path(), data_b.path(), &counts_b);
@@ -802,7 +802,7 @@ fn leaking_example() -> tempfile::TempDir {
 async fn a_runtime_that_a_serve_keeps_counts_in_the_counts_of_that_serve() {
     let guard = ferrobase_sync::test_support::HANG_GUARD;
     let (app_a, app_b) = (leaking_example(), leaking_example());
-    let (data_a, data_b) = (private_dir(), private_dir());
+    let (data_a, data_b) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (counts_a, counts_b) = (ferrobase_js::EngineCounts::new(), ferrobase_js::EngineCounts::new());
     let (server_a, url_a, stop_a) = serve_counted(app_a.path(), data_a.path(), &counts_a);
     let (server_b, url_b, stop_b) = serve_counted(app_b.path(), data_b.path(), &counts_b);
@@ -831,7 +831,7 @@ async fn a_runtime_that_a_serve_keeps_counts_in_the_counts_of_that_serve() {
 
 #[test]
 fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let flag = "--aggregate-interval-ms";
     for bad in ["-1", "x", "0.5"] {
         let output = exit_output(serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")));
@@ -859,7 +859,7 @@ async fn live_count_after_a_write(data: &Path, interval: &str) -> (Server, Clien
 /// change comes in a second (the default of 250 ms would send it).
 #[tokio::test]
 async fn the_aggregate_interval_flag_sets_the_time_between_the_queries_of_an_aggregate() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, mut alice) = live_count_after_a_write(data.path(), "0").await;
     let change = alice.next().await;
     assert_eq!(
@@ -869,7 +869,7 @@ async fn the_aggregate_interval_flag_sets_the_time_between_the_queries_of_an_agg
     );
     drop((alice, server));
 
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, mut alice) = live_count_after_a_write(data.path(), "3600000").await;
     alice.expect_none(std::time::Duration::from_secs(1)).await;
     drop((alice, server));
@@ -916,14 +916,14 @@ fn printed_once(stderr: &str, needles: &[&str]) {
 
 /// `serve` and `build` of `app` both fail and name each needle once, and `serve` prints no ready line.
 fn serve_and_build_fail(app: &Path, needles: &[&str]) {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_command(app, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     printed_once(&stderr, needles);
 
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -989,7 +989,7 @@ fn hooks_for_a_collection_that_the_schema_does_not_declare_stop_serve_and_build(
 fn a_schema_json_beside_schema_ts_is_ignored() {
     let app = example_copy();
     std::fs::write(app.path().join("packages/notes/schema.json"), "this is not json").unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let _server = start_app(app.path(), data.path());
 }
 
@@ -1068,7 +1068,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     for collection in ["notes/notes", "journal/notes"] {
@@ -1101,7 +1101,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 ",
     )
     .unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
@@ -1160,7 +1160,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
 }
 
 fn build_fails(app: &Path, needles: &[&str]) {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -1225,7 +1225,7 @@ fn serve_escapes_the_control_and_format_characters_of_a_build_error() {
     let index = std::fs::read_to_string(Path::new(EXAMPLE).join("app/index.tsx")).unwrap();
     let page = format!("import missingFile from './no\u{1b}[31m\u{202e}-file'\n{index}\nexport const probe = missingFile\n");
     std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(
         ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
             .args(["--public-url", PUBLIC_URL]),
@@ -1271,7 +1271,7 @@ fn map_files(web: &Path) -> Vec<String> {
 
 #[test]
 fn serve_builds_into_the_build_directory_of_the_data_directory() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut child = serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -1288,7 +1288,7 @@ fn serve_builds_into_the_build_directory_of_the_data_directory() {
 
 #[test]
 fn serve_publishes_no_source_maps_unless_asked() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_with(data.path(), &[]);
     assert_eq!(map_files(&data.path().join("build")), Vec::<String>::new());
     let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
@@ -1302,7 +1302,7 @@ fn serve_publishes_no_source_maps_unless_asked() {
 
 #[test]
 fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_modules() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_with(data.path(), &["--source-maps"]);
     let maps = map_files(&data.path().join("build"));
     assert!(!maps.is_empty());
@@ -1343,10 +1343,10 @@ fn files_below(dir: &Path) -> Vec<std::path::PathBuf> {
 /// next start reads the entries.
 #[test]
 fn serve_fills_the_cache_of_its_data_directory() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-react-compiler"), app.path());
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let log = log_of_a_start(app.path(), data.path());
     let cache = data.path().join("cache");
     assert_eq!(files_below(&cache.join("react-compiler")).len(), 4, "{log}");
@@ -1365,15 +1365,6 @@ fn serve_fills_the_cache_of_its_data_directory() {
 fn compiler_app_in(app: &Path) {
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-react-compiler"), app);
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
-}
-
-/// A data directory with mode 0700, as `serve` wants it (auth spec 1, review 11 item 2): a temporary directory can
-/// have another mode under some umask, and `serve` then sets 0700 with one more warning.
-fn private_data_dir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt as _;
-    let data = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    data
 }
 
 /// Removes the group and other bits below `dir`, as `serve` does at start (review 12, item 6), so that a test that
@@ -1419,9 +1410,9 @@ fn assert_one_cache_warning(log: &str, reason: &str) {
 /// A file at `<data>/cache` does not stop `serve`: one warning, and the build runs with no cache.
 #[test]
 fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     compiler_app_in(app.path());
-    let data = private_data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     std::fs::write(data.path().join("cache"), "a file").unwrap();
     make_private(data.path());
     let log = log_of_a_start(app.path(), data.path());
@@ -1435,7 +1426,7 @@ fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
 /// or `node_modules/`, is refused for the web output `<data>/web` before the cache, as before the cache existed.)
 #[test]
 fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
-    let data = private_data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let app = data.path().join("cache");
     compiler_app_in(&app);
     make_private(data.path());
@@ -1453,13 +1444,13 @@ async fn ready_of_alice(server: &Server, data: &Path) -> serde_json::Value {
 /// two data directories; the session also holds the database id, which differs between data directories.
 #[tokio::test]
 async fn the_schema_version_and_the_session_of_ready_are_stable_across_a_restart() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let first = ready_of_alice(&start_on(data.path()), data.path()).await;
     let version = first["schemaVersion"].as_str().unwrap();
     assert!(version.len() == 32 && version.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{first}");
     let again = ready_of_alice(&start_on(data.path()), data.path()).await;
     assert_eq!((again["schemaVersion"].clone(), again["session"].clone()), (first["schemaVersion"].clone(), first["session"].clone()));
-    let other = tempfile::tempdir().unwrap();
+    let other = ferrobase_testlog::private_tempdir();
     let elsewhere = ready_of_alice(&start_on(other.path()), other.path()).await;
     assert_eq!(elsewhere["schemaVersion"], first["schemaVersion"]);
     assert_ne!(elsewhere["session"], first["session"]);
@@ -1469,7 +1460,7 @@ async fn the_schema_version_and_the_session_of_ready_are_stable_across_a_restart
 
 #[tokio::test]
 async fn allow_origin_lets_that_origin_in_and_refuses_a_look_alike_and_the_local_origins_stay() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(
         Path::new(EXAMPLE),
         data.path(),
@@ -1497,7 +1488,7 @@ const REMOTE_PUBLIC_URL: &str = "https://app.example.test:8443";
 /// public URL may open a socket.
 #[tokio::test]
 async fn public_url_origin_is_accepted() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve_command_public(Path::new(EXAMPLE), data.path(), REMOTE_PUBLIC_URL));
     assert_eq!(Client::try_connect_raw(server.port(), Some("https://app.example.test:8443")).await.map(|_| ()), Ok(()));
 }
@@ -1505,7 +1496,7 @@ async fn public_url_origin_is_accepted() {
 /// Only the exact origin of the public URL: another host, port or scheme, or a host that starts with it, is refused.
 #[tokio::test]
 async fn other_origin_is_refused() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve_command_public(Path::new(EXAMPLE), data.path(), REMOTE_PUBLIC_URL));
     let port = server.port();
     for origin in
@@ -1524,7 +1515,7 @@ fn serve_without_public_url(data: &Path) -> std::process::Command {
 
 #[test]
 fn serve_needs_public_url() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = serve_without_public_url(data.path()).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1540,7 +1531,7 @@ fn serve_needs_public_url() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn serve_reads_the_layers_one_time_and_auth_takes_them() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let path = data.path().join("ferrobase.toml");
     write_env_file(&path, "[auth]\npasswordMinLength = 20\n", 0o600);
     let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
@@ -1596,7 +1587,7 @@ fn serve_without_port(data: &Path) -> std::process::Command {
 /// file. The twin: port 0 in the file gives a free port, so the ready line comes.
 #[test]
 fn s5_serve_reads_the_configuration_file() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let path = data.path().join("ferrobase.toml");
     write_env_file(&path, "[sync]\nmaxConnections = 0\n", 0o600);
     let output = exit_output(&mut serve_command(Path::new(EXAMPLE), data.path()));
@@ -1629,12 +1620,12 @@ fn start_fails(command: &mut std::process::Command, needles: &[&str]) {
 #[test]
 fn env_file_at_start() {
     // `<data>/.env` gives a setting: here the public URL, so that the start needs no flag.
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     write_env_file(&data.path().join(".env"), &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
     drop(start_command(&mut serve_without_public_url(data.path())));
     // `--env-file` wins over `<data>/.env`, which is then not read: its wrong value stops nothing.
-    let data = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
+    let other = ferrobase_testlog::private_tempdir();
     write_env_file(&data.path().join(".env"), "FERROBASE_AUTH_OTP_MINUTES=99\n", 0o600);
     let chosen = other.path().join("chosen.env");
     write_env_file(&chosen, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
@@ -1645,13 +1636,13 @@ fn env_file_at_start() {
     let app = example_copy();
     let inside = app.path().join(".env");
     write_env_file(&inside, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_fails(
         serve_command(app.path(), data.path()).args(["--env-file", inside.to_str().unwrap()]),
         &[inside.to_str().unwrap(), "app directory"],
     );
     // A `.env` that another user can read stops the start.
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let open = data.path().join(".env");
     write_env_file(&open, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o644);
     start_fails(&mut serve_command(Path::new(EXAMPLE), data.path()), &[open.to_str().unwrap(), "0600"]);
@@ -1663,7 +1654,7 @@ fn env_file_at_start() {
 fn env_values_that_are_not_utf8() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let not_utf8 = OsStr::from_bytes(b"\xff\xfe");
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     start_fails(
         serve_command(Path::new(EXAMPLE), data.path()).env("FERROBASE_AUTH_OTP_MINUTES", not_utf8),
         &["FERROBASE_AUTH_OTP_MINUTES", "UTF-8"],
@@ -1676,7 +1667,7 @@ fn env_values_that_are_not_utf8() {
 /// left, and no other file.
 #[test]
 fn stale_temporary_key_files_are_removed_at_start() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     for name in ["secret.key.new-0123456789abcdef", "secret.key.newer"] {
         std::fs::write(data.path().join(name), b"x").unwrap();
     }
@@ -1693,7 +1684,7 @@ async fn without_the_flag_only_the_local_origins_are_let_in() {
 
 #[test]
 fn a_bad_limit_or_origin_is_a_usage_error() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let missing = data.path().join("no-app");
     // The text of each is the reason that the value is refused, not only the name of the flag.
     let cases: [(&[&str], &str); 8] = [
@@ -1718,7 +1709,7 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
 
 #[tokio::test]
 async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(
         Path::new(EXAMPLE),
         data.path(),
@@ -1796,7 +1787,7 @@ async fn the_example_guard_refuses_an_update_to_another_users_author() {
 /// stderr of the server is kept to its end, and a stop that fails prints it.
 #[tokio::test]
 async fn the_example_job_runs() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &[]);
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());

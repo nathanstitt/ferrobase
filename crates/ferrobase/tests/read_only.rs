@@ -2,10 +2,11 @@
 //! `read_only`: HTTP answers 503 with `Retry-After: 2`, and a sync `write` gets the error `read_only`. Reads still pass, no
 //! job starts, and the sequence number does not move. `leave` restores each write.
 //!
-//! Each test opens a supervised `Instance` of a copy of the example with the server code of `tests/fixtures/read_only` and
-//! the Rust package `fbtest`. HTTP requests go to its router with `oneshot`; the sync socket goes to the same router, served
-//! on a loopback listener of port 0. The write paths are: a route of server code (`ctx.admin.db.create`), a
-//! `db.transaction` of server code, a sync `write`, a write of the Rust package (`fbtest`, `system()`), and an upload.
+//! Each test opens a supervised `Instance` of a copy of the example with no JS listener, with the server code of
+//! `tests/fixtures/read_only` and the Rust package `fbtest`. HTTP requests go to its router with `oneshot`; the sync
+//! socket goes to the same router, served on a loopback listener of port 0. The write paths are: a route of server
+//! code (`ctx.admin.db.create`), a `db.transaction` of server code, a sync `write`, a write of the Rust package
+//! (`fbtest`, `system()`), and an upload.
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, a frame, the hold of the writer or a count of
 //! the job runner; `HANG_GUARD` is a failure path only. Each refusal has a twin that sees the same write pass.
@@ -22,9 +23,10 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 use common::{
-    copy_dir, example_copy,
+    copy_dir,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of},
-    private_dir, token_for,
+    shard::example_copy_with_no_js_listener,
+    token_for,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
 use ferrobase_js::EngineCounts;
@@ -95,7 +97,7 @@ impl App {
 
 /// A copy of the example with the server code of the fixture `read_only` and the Rust package `fbtest`.
 fn read_only_example() -> tempfile::TempDir {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/read_only"), app.path());
     let index = app.path().join("packages/notes/server/index.ts");
     let source = std::fs::read_to_string(&index).unwrap();
@@ -109,7 +111,7 @@ fn read_only_example() -> tempfile::TempDir {
 
 /// Opens a supervised instance of [`read_only_example`], serves its router on a loopback listener, and makes [`USER`].
 async fn open() -> App {
-    let (app, data) = (read_only_example(), private_dir());
+    let (app, data) = (read_only_example(), ferrobase_testlog::private_tempdir());
     // The secret of `fbtest` makes the package active. It is in the `.env` of the data directory: a test does not set an
     // environment variable of its own process.
     let env = data.path().join(".env");
@@ -117,7 +119,7 @@ async fn open() -> App {
     std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
     // The public URL comes from the `set` of the supervisor (plan 9-1, ruling 7), whose env file is in its own private
     // directory; a shard never builds (ruling 2b), so the app is built first.
-    let (supervisor, prebuilt) = (private_dir(), prebuilt_of(app.path()));
+    let (supervisor, prebuilt) = (ferrobase_testlog::private_tempdir(), prebuilt_of(app.path()));
     let settings = Settings { backup: backup_in(data.path()), ..Settings::default() };
     let spec = InstanceSpec {
         app_dir: app.path(),

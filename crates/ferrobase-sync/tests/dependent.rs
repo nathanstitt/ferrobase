@@ -586,8 +586,7 @@ async fn a_visible_row_that_does_not_convert_closes_the_connection_and_the_next_
     // Text that is not UTF-8, written outside capture.
     server
         .database
-        .with_writer(|conn| conn.execute("UPDATE notes_notes SET title = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]))
-        .unwrap()
+        .behind_the_writer(|conn| conn.execute("UPDATE notes_notes SET title = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]))
         .unwrap();
     // A change of membership makes a full query, which reads n1.
     commit(&server, &carol(), json!([member(&test_id("a2"), &test_id("p2"), &test_id("alice"))]));

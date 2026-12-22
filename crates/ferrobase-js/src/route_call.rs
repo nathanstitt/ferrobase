@@ -80,6 +80,48 @@ pub struct RouteScopes {
     pub write: bool,
 }
 
+/// What an entry point needs of an API token (fix H): an answer that carries data needs `read`. A closed set, so that no
+/// entry point can need nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeNeed {
+    /// An answer with data and no write.
+    Read,
+    /// A write whose answer is a receipt only, with no data.
+    Write,
+    /// A write whose answer carries data.
+    ReadWrite,
+}
+
+impl ScopeNeed {
+    /// True when the need has `read`.
+    #[must_use]
+    pub fn reads(self) -> bool {
+        matches!(self, ScopeNeed::Read | ScopeNeed::ReadWrite)
+    }
+
+    /// True when the need has `write`.
+    #[must_use]
+    pub fn writes(self) -> bool {
+        matches!(self, ScopeNeed::Write | ScopeNeed::ReadWrite)
+    }
+}
+
+impl RouteScopes {
+    /// The first scope of `needed` that `scopes` does not have, `read` before `write`. `None` scopes are a session,
+    /// which has each scope: the answer is `None`.
+    #[must_use]
+    pub fn lacking(scopes: Option<RouteScopes>, needed: ScopeNeed) -> Option<&'static str> {
+        let scopes = scopes?;
+        if needed.reads() && !scopes.read {
+            Some("read")
+        } else if needed.writes() && !scopes.write {
+            Some("write")
+        } else {
+            None
+        }
+    }
+}
+
 /// The body of a route request, which the HTTP side fills. The HTTP side ends it with a `BodyEnd` when it did not read
 /// the whole body: a sender that is dropped with no `BodyEnd` is a body that ended clean.
 pub struct RouteBody {

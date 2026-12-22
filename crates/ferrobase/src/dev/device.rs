@@ -250,7 +250,11 @@ fn bundle_id(args: &DeviceArgs) -> Result<String, BundleIdError> {
     let Some(app) = &args.app else { return Err(missing()) };
     let text = std::fs::read_to_string(app.join("package.json")).map_err(|_| missing())?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|_| missing())?;
-    let id = json.pointer("/ferrobase/iosBundleId").and_then(serde_json::Value::as_str).ok_or_else(missing)?;
+    let id = ferrobase_config::app_key(&json, ferrobase_config::AppKey::IosBundleId)
+        .ok()
+        .flatten()
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(missing)?;
     if is_bundle_id(id) {
         Ok(id.to_string())
     } else {
@@ -461,7 +465,7 @@ mod tests {
     }
 
     fn package_json(text: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::write(dir.path().join("package.json"), text).unwrap();
         dir
     }

@@ -289,7 +289,7 @@ fn median(times: &mut [Duration]) -> (f64, f64, f64) {
 /// The database of `build` in a temporary directory, with the extra objects that `writer_extra` makes, and a
 /// reader as `open_reader` makes it: default page cache (2 MB), no mmap.
 fn measured_database(writer_extra: &str) -> (tempfile::TempDir, Connection) {
-    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("data.db");
     println!("database: {}", path.display());
     println!("SQLite {}", rusqlite::version());
@@ -787,7 +787,7 @@ fn the_size_of_an_index_on_text_with_common_words() {
     ];
     for (name, analyzer, prefix_index) in cases {
         let objects = engine().objects("t", &SearchIndex { fields: vec!["title".to_owned(), "body".to_owned()], analyzer, prefix_index });
-        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let dir = ferrobase_testlog::private_tempdir();
         let conn = ferrobase_data::connection::open(dir.path().join("zipf.db")).expect("open");
         conn.execute_batch(
             r#"PRAGMA journal_mode = WAL; PRAGMA recursive_triggers = ON;

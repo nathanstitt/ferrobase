@@ -73,7 +73,7 @@ fn status(data: &Path) -> Index {
 
 #[test]
 fn publish_status_rollback_and_retire_work_with_json() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let a = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     assert_eq!(keys(&a), ["changed", "channel", "copied", "fingerprint", "platform", "retired", "updateId"]);
@@ -132,7 +132,7 @@ fn publish_status_rollback_and_retire_work_with_json() {
 
 #[test]
 fn publish_id_moves_an_update_from_staging_to_production() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let staged = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &["--channel", "staging"]);
     let id = staged["updateId"].as_str().unwrap();
@@ -151,7 +151,7 @@ fn publish_id_moves_an_update_from_staging_to_production() {
 
 #[test]
 fn each_error_has_its_code_and_exit_1() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let fails = |args: &[&str], code: &str| {
         let mut all = args.to_vec();
@@ -191,7 +191,7 @@ fn each_error_has_its_code_and_exit_1() {
 /// status` reads only and writes nothing (final review, S3).
 #[test]
 fn each_command_reconciles_a_stale_generation_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     let file = data.join("ota/generation");
@@ -213,7 +213,7 @@ fn each_command_reconciles_a_stale_generation_file() {
 
 #[test]
 fn a_bad_channel_is_exit_2() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let dir = bundle(work.path(), "a", "android", Some(FINGERPRINT));
     let usage = [
@@ -234,7 +234,7 @@ fn a_bad_channel_is_exit_2() {
 
 #[test]
 fn two_publishes_at_the_same_time_both_end_in_the_list() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let dirs = [bundle(work.path(), "a", "android", Some(FINGERPRINT)), bundle(work.path(), "b", "android", Some(FINGERPRINT))];
     let children: Vec<_> = dirs
@@ -264,7 +264,7 @@ fn two_publishes_at_the_same_time_both_end_in_the_list() {
 
 #[test]
 fn the_commands_work_beside_a_running_server() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let server = start_app(Path::new(EXAMPLE), &data);
     assert!(data.join("lock").exists(), "the server holds <data>/lock");
@@ -276,7 +276,7 @@ fn the_commands_work_beside_a_running_server() {
 
 #[test]
 fn the_text_status_marks_the_current_release() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let output = ota(&["status", "--data", text(&data)]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -300,7 +300,7 @@ fn the_text_status_marks_the_current_release() {
 /// still work, and a publish is refused.
 #[test]
 fn the_status_marks_a_damaged_line_and_retire_still_works() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let a = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     publish(&data, &bundle(work.path(), "b", "android", Some(FINGERPRINT)), &[]);
@@ -332,7 +332,7 @@ fn the_status_marks_a_damaged_line_and_retire_still_works() {
 /// Review of Task 13, finding 5: `register --replace` replaces a damaged record, with a warning and an audit line.
 #[test]
 fn register_replace_replaces_a_damaged_record() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let record = work.path().join("record.json");
     std::fs::write(&record, r#"{"groups": [], "frameworks": []}"#).unwrap();
@@ -358,7 +358,7 @@ fn register_replace_replaces_a_damaged_record() {
 /// and its stderr has one warning line that names each of them; a publish to an existing line warns nothing.
 #[test]
 fn a_publish_of_a_new_line_names_each_line_that_it_retires() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     const THIRD: &str = "fedcba9876543210fedc";
     let quiet = |dir: &Path| {
@@ -394,7 +394,7 @@ fn a_publish_of_a_new_line_names_each_line_that_it_retires() {
 /// `RUST_LOG=error` hides the log's warning.
 #[test]
 fn the_result_of_a_publish_names_the_lines_that_it_retired() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let first = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     assert_eq!(first["retired"], serde_json::json!([]), "{first}");
@@ -433,7 +433,7 @@ fn the_result_of_a_publish_names_the_lines_that_it_retired() {
 /// links every group, so an iOS update of any set then passes the record of that fingerprint.
 #[test]
 fn register_replace_with_all_warns() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let record = work.path().join("record.json");
     std::fs::write(&record, r#"{"groups": ["maps"], "frameworks": []}"#).unwrap();
     let all = work.path().join("all.json");
@@ -455,7 +455,7 @@ fn register_replace_with_all_warns() {
 /// `--replace` does.
 #[test]
 fn register_with_all_warns() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let all = work.path().join("all.json");
     std::fs::write(&all, "\"all\"").unwrap();
     let data = work.path().join("data");
@@ -472,7 +472,7 @@ fn register_with_all_warns() {
 /// that a running server loads the record.
 #[test]
 fn register_again_moves_the_generation() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let record = work.path().join("record.json");
     std::fs::write(&record, r#"{"groups": ["maps"], "frameworks": []}"#).unwrap();
     let data = work.path().join("data");
@@ -512,7 +512,7 @@ fn tree(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
 /// nothing.
 #[test]
 fn a_missing_index_of_a_store_that_had_a_change_is_ota_store_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let a = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     let a_id = a["updateId"].as_str().unwrap().to_string();
@@ -539,7 +539,7 @@ fn a_missing_index_of_a_store_that_had_a_change_is_ota_store_invalid() {
 /// is written before the first update enters `updates/`).
 #[test]
 fn a_missing_index_of_a_store_that_holds_updates_is_ota_store_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     std::fs::remove_file(data.join("ota/index.json")).unwrap();
@@ -564,7 +564,7 @@ fn a_missing_index_of_a_store_that_holds_updates_is_ota_store_invalid() {
 /// read command does not reconcile it).
 #[test]
 fn status_does_not_reconcile_the_generation() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     std::fs::write(data.join("ota/generation"), "7 0123456789abcdef\n").unwrap();

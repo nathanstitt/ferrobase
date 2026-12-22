@@ -470,10 +470,10 @@ fn disabled_check(refusal: &Refusal, user: &str) -> impl FnOnce(&Transaction<'_>
     }
 }
 
-/// Sets the password hash of `user` in `tx`; the `_credentials` row is made from `users` when the user has none. When
-/// the user has no row and the row of another user holds its email or username (server code changed `users` and left
-/// the old row), the write is refused with `address_taken` through `refusal`, before any write (final wave of mail-1b,
-/// item R26(a)): else the unique index gives a storage error.
+/// Sets the password hash of `user` in `tx`; the `_credentials` row is made from `users` when the user has none. An
+/// existing row keeps its names: only the password changes. When the user has no row and the row of another user holds
+/// its email or username (data written outside the runtime), the write is refused with `address_taken` through
+/// `refusal`, before any write (final wave of mail-1b, item R26(a)): else the unique index gives a storage error.
 fn set_password_in(tx: &Transaction<'_>, refusal: &Refusal, user: &str, phc: &str, now: i64) -> Result<(), WriteError> {
     let taken: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM users u JOIN _credentials c ON c.user <> u.id \

@@ -6,7 +6,7 @@ import { renderToString } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { createFerrobaseContext, FerrobaseProvider, useFerrobase, useFerrobaseCollection, usePackage } from '../src/react.ts'
-import { coreSchema } from '../src/schema.ts'
+import { and, collection, defineSchema, ferrobaseSchema, text } from '../src/schema.ts'
 import { fakeSockets, fakeToken } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
 
@@ -58,9 +58,9 @@ describe('the provider and hooks of packages', () => {
         const second = createFerrobaseContext(makeConnection(), 'user-2')
         expect(second.collection({ package: 'expand', collection: schema.notes })).not.toBe(notes)
 
-        // A core collection has no package (ruling 57): one object, and not a package collection.
-        const users = value.collection({ collection: coreSchema.users })
-        expect(value.collection({ collection: coreSchema.users })).toBe(users)
+        // A built-in collection has no package (ruling 57): one object, and not a package collection.
+        const users = value.collection({ collection: ferrobaseSchema.users })
+        expect(value.collection({ collection: ferrobaseSchema.users })).toBe(users)
         expect(users).not.toBe(notes)
         expect(value.collection({ package: 'expand', collection: schema.authors })).not.toBe(users)
     })
@@ -76,10 +76,19 @@ describe('the provider and hooks of packages', () => {
         expect(value.collection({ package: 'expand', collection: schema.notes })).toBe(notes)
     })
 
-    it('core_is_no_package_name', () => {
+    it('ferrobase_is_no_package_name', () => {
         const value = createFerrobaseContext(makeConnection(), 'user-1')
-        expect(() => value.collection({ package: 'core', collection: coreSchema.users })).toThrow(FerrobaseError)
-        expect(() => value.collection({ package: 'core', collection: coreSchema.users })).toThrow(/core/)
+        expect(() => value.collection({ package: 'ferrobase', collection: ferrobaseSchema.users })).toThrow(FerrobaseError)
+        expect(() => value.collection({ package: 'ferrobase', collection: ferrobaseSchema.users })).toThrow(/ferrobase/)
+    })
+
+    it('core_is_a_package_name', () => {
+        // The built-in schema is named `ferrobase`, so a package can be named `core`.
+        const value = createFerrobaseContext(makeConnection(), 'user-1')
+        const packageSchema = defineSchema({ things: collection({ fields: { title: text() }, rules: { read: () => and() } }) })
+        const things = value.collection({ package: 'core', collection: packageSchema.things })
+        const info: unknown = things.utils.ferrobase
+        expect(info).toMatchObject({ address: 'core/things' })
     })
 
     it('a_new_connection_needs_a_new_value', () => {

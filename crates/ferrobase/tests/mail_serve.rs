@@ -62,7 +62,7 @@ fn stopped_stderr(server: Server, reader: std::thread::JoinHandle<String>) -> St
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_sends_the_mail_of_auth_over_smtp() {
     let sink = SmtpSink::start(sink_options("u", "pw-marker-v1")).await.unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = serve_command(Path::new(EXAMPLE), data.path());
     command
         .env("FERROBASE_MAIL_TRANSPORT", "smtp")
@@ -101,7 +101,7 @@ async fn serve_sends_the_mail_of_auth_over_smtp() {
 fn capture_on_a_public_host_warns() {
     let warning = "mail.transport is capture";
     for (url, warns) in [("https://a.example", true), (common::PUBLIC_URL, false)] {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let (server, stderr) = start_with_stderr(&mut serve_command_public(Path::new(EXAMPLE), data.path(), url));
         let log = stopped_stderr(server, stderr);
         assert!(log.contains("mail is captured"), "{url}: the warning of 1c: {log}");
@@ -117,8 +117,8 @@ fn a_bad_template_stops_serve_and_build() {
     let dir = app.path().join("mail");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("welcome.txt"), "Hello").unwrap();
-    let data = tempfile::tempdir().unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
+    let out = ferrobase_testlog::private_tempdir();
     let served = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&served.stderr);
     assert_eq!(served.status.code(), Some(1), "{stderr}");
@@ -166,7 +166,7 @@ fn smtp_settings(port: u16, username: Option<&str>) -> MailSettings {
 }
 
 fn service(settings: &MailSettings, credentials: &Arc<AuthCredentials>) -> Arc<MailService> {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let templates = Arc::new(Templates::load(None, AUTH_TEMPLATES).unwrap());
     MailService::open(settings, data.path(), templates, "a.example", credentials.clone(), Arc::new(ferrobase_data::SystemClock)).unwrap()
 }
@@ -271,7 +271,7 @@ fn a_route_sends_a_mail() {
     let mut text = std::fs::read_to_string(&index).unwrap();
     text.push_str("\nimport './mail_route'\n");
     std::fs::write(index, text).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve_command(app.path(), data.path()));
 
     let (status, body) = key_routes::call_json("POST", &format!("{}/api/notes/mail/reset", server.url));

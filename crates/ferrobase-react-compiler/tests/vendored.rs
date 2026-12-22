@@ -71,8 +71,8 @@ fn vendored_copy_is_the_recorded_copy() {
 
 #[test]
 fn a_changed_added_or_deleted_file_changes_the_hash() {
-    let root = std::env::temp_dir().join(format!("ferrobase-vendored-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let dir = ferrobase_testlog::private_tempdir();
+    let root = dir.path().to_path_buf();
     let write = |path: &str, text: &str| {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap_or(&root)).unwrap_or_else(|e| panic!("{e}"));
@@ -116,7 +116,6 @@ fn a_changed_added_or_deleted_file_changes_the_hash() {
     // A deleted file.
     std::fs::remove_file(root.join("oxc_react_compiler/src/lib.rs")).unwrap_or_else(|e| panic!("{e}"));
     assert_ne!(hash(&root), with_config);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The patch file of the two recorded local changes (`VENDORED.md`, "Local changes"), from `vendor/`.
@@ -194,14 +193,13 @@ fn reverse(root: &Path, patch: &str) {
 /// patch file removed, `vendor/` has the hash of the exact copy of the tag. No network is used.
 #[test]
 fn the_copy_is_upstream_after_the_patch_file_is_reversed() {
-    let work = std::env::temp_dir().join(format!("ferrobase-vendored-upstream-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
+    let dir = ferrobase_testlog::private_tempdir();
+    let work = dir.path().to_path_buf();
     copy(&vendor(), &work);
     let patch = std::fs::read_to_string(work.join(PATCH)).unwrap_or_else(|e| panic!("{PATCH}: {e}"));
     reverse(&work.join("oxc_react_compiler"), &patch);
     std::fs::remove_file(work.join(PATCH)).unwrap_or_else(|e| panic!("{e}"));
     let upstream = hash(&work);
-    let _ = std::fs::remove_dir_all(&work);
     assert_eq!(upstream, UPSTREAM_HASH, "vendor/ with LOCAL-CHANGES.patch reversed is not the copy of the tag");
 }
 

@@ -10,7 +10,7 @@ fn repo() -> PathBuf {
 
 /// An app directory with `files` (paths relative to the app), each a route with a default export.
 fn tree(files: &[&str]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     for name in files {
         let file = dir.path().join(name);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -259,7 +259,7 @@ fn copy_app(fixture: &Path, to: &Path) {
 
 /// An app with the example's `node_modules` and `files` (path, source).
 fn app_with(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::write(dir.path().join("package.json"), "{\"name\": \"t\", \"type\": \"module\"}").unwrap();
     std::os::unix::fs::symlink(repo().join("example/node_modules"), dir.path().join("node_modules")).unwrap();
     for (name, source) in files {
@@ -319,9 +319,9 @@ fn assert_no_machine_path(files: &[(String, String)], roots: &[&Path]) {
 }
 
 async fn build_fixture() -> Built {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), app.path());
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
         .await
         .unwrap();
@@ -431,7 +431,7 @@ async fn importing_server_code_from_the_app_is_a_build_error_that_names_the_impo
     ] {
         let files: Vec<(&str, &str)> = files.iter().map(|(n, s)| (*n, s.as_str())).collect();
         let app = app_with(&files);
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let error =
             ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
                 .await
@@ -452,7 +452,7 @@ async fn a_web_error_and_a_server_module_error_are_reported_together_web_first()
         ("app/index.tsx", "import hooks from '../packages/notes/server/index'\nexport default function Page() { return String(hooks) }\n"),
         ("packages/notes/server/index.ts", "import { readFileSync } from 'node:fs'\nexport default { notes: {}, read: readFileSync }\n"),
     ]);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap_err();
@@ -464,7 +464,7 @@ async fn a_web_error_and_a_server_module_error_are_reported_together_web_first()
 
 /// An app whose `node_modules` is a real directory with a link to each entry of the example's, so that a test can add a package.
 fn app_with_modules(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::write(dir.path().join("package.json"), "{\"name\": \"t\", \"type\": \"module\"}").unwrap();
     let modules = dir.path().join("node_modules");
     std::fs::create_dir(&modules).unwrap();
@@ -496,7 +496,7 @@ async fn a_library_that_imports_server_code_is_refused_whether_installed_or_link
         let canonical = app.path().canonicalize().unwrap();
         let library_source = format!("export * from '{}/packages/notes/server/index'\n", canonical.display());
         let package = r#"{"name": "shared", "version": "1.0.0", "type": "module", "main": "index.ts"}"#;
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let library = if linked {
             let dir = outside.path().join("shared");
             std::fs::create_dir(&dir).unwrap();
@@ -511,7 +511,7 @@ async fn a_library_that_imports_server_code_is_refused_whether_installed_or_link
         if linked {
             std::os::unix::fs::symlink(&library, app.path().join("node_modules/shared")).unwrap();
         }
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let error =
             ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
                 .await
@@ -525,7 +525,7 @@ async fn a_library_that_imports_server_code_is_refused_whether_installed_or_link
 
         // The same library without the import builds, and the marker is in no served file (the server bundle has it).
         std::fs::write(library.join("index.ts"), "export const DB = 'public value'\n").unwrap();
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
             .await
             .unwrap();
@@ -543,7 +543,7 @@ async fn server_code_reached_through_a_link_is_refused() {
         ("app/index.tsx", "import { DB } from '@acme/notes'\nexport default function Page() { return String(DB) }\n"),
         ("package.json", "{\"name\": \"t\", \"type\": \"module\"}"),
     ]);
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     let shared = outside.path().join("notes");
     std::fs::create_dir(&shared).unwrap();
     std::fs::write(shared.join("package.json"), r#"{"name": "@acme/notes", "version": "1.0.0", "type": "module", "main": "index.ts"}"#)
@@ -553,7 +553,7 @@ async fn server_code_reached_through_a_link_is_refused() {
     std::os::unix::fs::symlink(&shared, app.path().join("packages/notes/server")).unwrap();
     std::fs::create_dir_all(app.path().join("node_modules/@acme")).unwrap();
     std::os::unix::fs::symlink(&shared, app.path().join("node_modules/@acme/notes")).unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions::default()).await.unwrap_err();
     // The server module refuses `server/`, a link out of the app, so the error has the two parts, the web part first.
     let BuildError::WebAndServer { web, server } = &error else { panic!("{error}") };
@@ -580,7 +580,7 @@ async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a
         ("../packages/notes/server/index", "export default function Page() { return import('../packages/notes/server/index') }\n"),
     ] {
         let app = app_with(&[("app/index.tsx", source), ("packages/notes/server/index.ts", server), ("tsconfig.json", tsconfig)]);
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let error =
             ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
                 .await
@@ -593,7 +593,7 @@ async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a
     // A type import is erased: allowed, and the server file is in no served file (only in the server bundle).
     let source = "import type { Hooks } from '../packages/notes/server/index'\nexport default function Page(): string { const h: Hooks | null = null; return String(h) }\n";
     let app = app_with(&[("app/index.tsx", source), ("packages/notes/server/index.ts", server), ("tsconfig.json", tsconfig)]);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();
@@ -615,7 +615,7 @@ async fn a_route_file_without_a_component_is_a_warning() {
         ("app/index.tsx", "export default function Page() { return null }\n"),
         ("app/helpers.ts", "export const twice = (n: number) => n * 2\n"),
     ]);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();
@@ -658,7 +658,7 @@ async fn a_route_conflict_stops_the_web_build() {
         ("app/notes.tsx", "export default function A() { return null }\n"),
         ("app/notes/index.tsx", "export default function B() { return null }\n"),
     ]);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap_err();
@@ -688,7 +688,7 @@ async fn server_code_imported_with_other_letter_case_is_refused() {
     for import in ["../packages/notes/Server/index", "../packages/notes/server/INDEX.ts", "../packages/notes/SERVER/Index"] {
         let source = format!("import hooks from '{import}'\nexport default function Page() {{ return String(hooks) }}\n");
         let app = app_with(&[("app/index.tsx", source.as_str()), ("packages/notes/server/index.ts", server)]);
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let result =
             ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
                 .await;
@@ -706,7 +706,7 @@ async fn server_code_imported_with_other_letter_case_is_refused() {
 // A route file or directory that is a link is refused: the route tree is the app's own files.
 
 fn link_error(setup: impl FnOnce(&Path, &Path)) -> BuildError {
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     std::fs::write(outside.path().join("secret.tsx"), "export default function S() { return 'MARKER_OUTSIDE_ROUTE' }\n").unwrap();
     let dir = tree(&["app/index.tsx"]);
     setup(dir.path(), outside.path());
@@ -750,20 +750,20 @@ fn a_link_inside_the_route_tree_is_refused_too() {
 
 #[test]
 fn an_app_directory_that_is_a_link_is_refused() {
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     std::fs::write(outside.path().join("index.tsx"), "export default function S() { return null }\n").unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::os::unix::fs::symlink(outside.path(), dir.path().join("app")).unwrap();
     assert_link_refused(&scan_routes(dir.path()).unwrap_err(), "app");
 }
 
 #[tokio::test]
 async fn a_build_with_a_linked_route_fails_and_writes_nothing() {
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     std::fs::write(outside.path().join("secret.tsx"), "export default function S() { return 'MARKER_OUTSIDE_ROUTE' }\n").unwrap();
     let dir = tree(&["app/index.tsx"]);
     std::os::unix::fs::symlink(outside.path(), dir.path().join("app/shared")).unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let error = ferrobase_build::build_web(dir.path(), &target, &ferrobase_build::BuildOptions::default()).await.unwrap_err();
     assert!(matches!(error, BuildError::InvalidRouteFile { ref file, .. } if file == "app/shared"), "{error}");
@@ -778,11 +778,11 @@ async fn an_app_below_a_node_modules_directory_builds() {
         ("app/index.tsx", "export default function Page() { return 'MARKER_HOME' }\n"),
         ("package.json", "{\"name\": \"t\", \"type\": \"module\"}"),
     ]);
-    let holder = tempfile::tempdir().unwrap();
+    let holder = ferrobase_testlog::private_tempdir();
     let moved = holder.path().join("node_modules/inner-app");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
     std::fs::rename(app.path(), &moved).unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let built = ferrobase_build::build_web(&moved, out.path(), &ferrobase_build::BuildOptions::default()).await;
     let output = built.unwrap_or_else(|e| panic!("{e}"));
     assert!(output.manifest.routes.contains_key("/index"));
@@ -803,7 +803,7 @@ async fn an_import_inside_a_data_url_module_is_refused_in_the_web_build() {
         (".private/key.js", "export const secret = 'MARKER_HIDDEN_FILE'\n"),
         ("tsconfig.json", r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"]}}}"#),
     ]);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let result =
         ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
     assert!(read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_HIDDEN_FILE")), "the marker is in an output file");
@@ -812,7 +812,7 @@ async fn an_import_inside_a_data_url_module_is_refused_in_the_web_build() {
 
     let source = "import x from 'data:text/javascript,export default 7'\nexport default function Page() { return String(x) }\n";
     let app = app_with(&[("app/index.tsx", source)]);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();

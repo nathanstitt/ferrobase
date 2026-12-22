@@ -16,7 +16,7 @@ use std::process::Stdio;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, header};
-use common::{PUBLIC_URL, Server, auth_json, example_copy, ferrobase_test, private_dir, start_command};
+use common::{PUBLIC_URL, Server, auth_json, example_copy, ferrobase_test, start_command};
 use data_encoding::BASE64;
 use dev::{Harness, repo};
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -125,7 +125,7 @@ fn app_password(url: &str, name: &str) -> (String, String) {
 #[test]
 fn the_route_verifies_an_app_password() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start(app.path(), data.path(), "");
     create_user(data.path());
     let (id, text) = app_password(&server.url, "a phone");
@@ -152,7 +152,7 @@ fn the_route_verifies_an_app_password() {
 #[test]
 fn no_header_and_bearer_get_the_challenge() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start(app.path(), data.path(), "");
     let undecodable = "Basic !!!not-base64!!!".to_string();
     let no_colon = format!("Basic {}", BASE64.encode(b"a name with no colon"));
@@ -176,7 +176,7 @@ fn no_header_and_bearer_get_the_challenge() {
 fn the_throttle_gives_429_with_retry_after() {
     const LIMIT: usize = 3;
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start(app.path(), data.path(), &format!("[auth.throttle]\naccountFailures = {LIMIT}\n"));
     create_user(data.path());
     let (_, text) = app_password(&server.url, "a phone");
@@ -220,7 +220,7 @@ async fn send(router: axum::Router, mut request: Request<Body>, peer: &str) -> (
 /// same two requests from loopback run the route (200 and `basic_signin`; 401 and `sign_in.failed`).
 #[tokio::test]
 async fn basic_over_plain_http_from_a_remote_peer_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let env_file = dir.path().join("token.env");
     std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();

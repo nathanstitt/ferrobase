@@ -1,6 +1,5 @@
 //! `Database::write_checked`: the versions that the caller read, beside the ops. A row whose `_version` is another one
 //! is `stale`; a row that the user cannot see stays `not_found` with any version (no existence oracle).
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use ferrobase_data::{Authority, CollectionName, Database, Op, Options, Origin, PackageName, Row, RowId, Schema, User, Value, test_id};
@@ -94,12 +93,6 @@ fn version(db: &Database, name: &str) -> Value {
     stored(db, name).unwrap()["_version"].clone()
 }
 
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A database with alice's row `n1` at `_version` 1.
 fn seeded(dir: &Path) -> Database {
     let db = open(dir);
@@ -110,7 +103,7 @@ fn seeded(dir: &Path) -> Database {
 
 #[test]
 fn a_matching_version_writes() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = seeded(dir.path());
     let before = db.seq().unwrap();
     let seq = checked(&db, &Authority::User(alice()), vec![update("n1", "second")], vec![Some(1)]).unwrap();
@@ -121,7 +114,7 @@ fn a_matching_version_writes() {
 
 #[test]
 fn a_changed_row_is_stale_and_nothing_is_written() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = seeded(dir.path());
     db.write(&alice(), vec![update("n1", "second")]).unwrap();
     assert_eq!(version(&db, "n1"), Value::Int(2));
@@ -143,7 +136,7 @@ fn a_changed_row_is_stale_and_nothing_is_written() {
 
 #[test]
 fn a_batch_is_all_or_nothing() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = seeded(dir.path());
     db.write(&alice(), vec![update("n1", "second")]).unwrap();
     let error = checked(&db, &Authority::User(alice()), vec![insert("x1", &alice(), "new"), update("n1", "third")], vec![None, Some(1)])
@@ -155,7 +148,7 @@ fn a_batch_is_all_or_nothing() {
 
 #[test]
 fn a_hidden_row_is_not_found_with_any_version() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = seeded(dir.path());
     for want in [99, 1] {
         let error = checked(&db, &Authority::User(bob()), vec![update("n1", "mine")], vec![Some(want)]).unwrap_err();
@@ -169,7 +162,7 @@ fn a_hidden_row_is_not_found_with_any_version() {
 
 #[test]
 fn a_wrong_length_is_invalid_row() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = seeded(dir.path());
     let seq = db.seq().unwrap();
     let error = checked(&db, &Authority::User(alice()), vec![update("n1", "a"), update("n1", "b")], vec![Some(1)]).unwrap_err();
@@ -180,7 +173,7 @@ fn a_wrong_length_is_invalid_row() {
 
 #[test]
 fn an_insert_with_a_version_is_invalid_row() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = seeded(dir.path());
     let seq = db.seq().unwrap();
     let error = checked(&db, &Authority::User(alice()), vec![insert("x1", &alice(), "new")], vec![Some(1)]).unwrap_err();
@@ -194,7 +187,7 @@ fn an_insert_with_a_version_is_invalid_row() {
 
 #[test]
 fn no_list_is_no_check() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = seeded(dir.path());
     db.write(&alice(), vec![update("n1", "second")]).unwrap();
     checked(&db, &Authority::User(alice()), vec![update("n1", "third")], Vec::new()).unwrap();

@@ -138,7 +138,7 @@ async fn status(port: u16, path: &str) -> u16 {
 /// session has `--tls` (TLS review, item 8), so the path of the CA certificate is a path that exists.
 #[tokio::test]
 async fn a_peer_that_is_not_listed_gets_403_on_every_path() {
-    let ca_dir = dev::private_tempdir();
+    let ca_dir = ferrobase_testlog::private_tempdir();
     let ca = ferrobase::dev::ca::DevCa::load_or_create(&ca_dir.path().join("dev-ca"), time::OffsetDateTime::now_utc()).unwrap();
     let ca_pem = ca.cert_pem().to_string();
     let h = Harness::start_native(&[Platform::Ios], &[], move |options| {

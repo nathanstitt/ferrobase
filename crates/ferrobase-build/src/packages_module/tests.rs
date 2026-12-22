@@ -118,7 +118,7 @@ fn the_lazy_id_of_a_help_module_is_read_from_its_literal() {
 /// passes.
 #[test]
 fn a_cross_package_refusal_names_the_importing_module() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     let root = app.path().canonicalize().unwrap();
     for file in ["packages/notes/help/a.png", "packages/extra/help/b.png", "packages/extra/x.tsx"] {
         std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();

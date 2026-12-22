@@ -100,6 +100,8 @@ async fn result_of(client: &mut Client, id: &str) -> Json {
 #[tokio::test]
 async fn two_connections_of_one_user_that_send_one_key_at_once_apply_it_once() {
     let (server, calls) = serve().await;
+    // The users of the start are raw SQL: they moved the number with no commit.
+    let base = server.database.seq().unwrap();
     let mut first = Client::connect(server.port, &test_id("alice")).await;
     let mut second = Client::connect(server.port, &test_id("alice")).await;
     let frame = |id: &str| json!({"t": "write", "id": id, "key": KEY, "ops": insert(&test_id("n1"), "a", &test_id("alice"))});
@@ -108,38 +110,40 @@ async fn two_connections_of_one_user_that_send_one_key_at_once_apply_it_once() {
     let (one, two) = (result_of(&mut first, "a1").await, result_of(&mut second, "b1").await);
     assert_eq!((one["ok"].as_bool(), two["ok"].as_bool()), (Some(true), Some(true)), "{one} {two}");
     assert_eq!(one["seq"], two["seq"]);
-    assert_eq!(one["seq"], 1);
+    assert_eq!(one["seq"], base + 1);
     assert_eq!(rows(&server), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the batch ran once");
-    assert_eq!(server.database.seq().unwrap(), 1);
+    assert_eq!(server.database.seq().unwrap(), base + 1);
 }
 
 #[tokio::test]
 async fn a_repeat_on_a_new_connection_gets_the_original_seq_and_makes_no_commit() {
     let (server, calls) = serve().await;
+    let base = server.database.seq().unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
-    assert_eq!(first["seq"], 1);
+    assert_eq!(first["seq"], base + 1);
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    assert_eq!(bob.write("w2", insert(&test_id("n2"), "b", &test_id("bob"))).await["seq"], 2);
-    // Alice's socket is gone; she sends the write again on a new one, and the ready has seq 2.
+    assert_eq!(bob.write("w2", insert(&test_id("n2"), "b", &test_id("bob"))).await["seq"], base + 2);
+    // Alice's socket is gone; she sends the write again on a new one, and the ready has seq base + 2.
     drop(alice);
     let mut again = Client::connect(server.port, &test_id("alice")).await;
     let repeat = again.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
-    assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(1)), "{repeat}");
-    assert_eq!(server.database.seq().unwrap(), 2);
+    assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(base + 1)), "{repeat}");
+    assert_eq!(server.database.seq().unwrap(), base + 2);
     assert_eq!(calls.load(Ordering::SeqCst), 2, "no hook ran for the repeat");
     // A marker commit after the repeat: its commit frame is the first frame that the new connection gets.
-    assert_eq!(bob.write("w3", insert(&test_id("n3"), "c", &test_id("bob"))).await["seq"], 3);
-    assert_eq!(again.next().await, json!({"t": "commit", "seq": 3}));
+    assert_eq!(bob.write("w3", insert(&test_id("n3"), "c", &test_id("bob"))).await["seq"], base + 3);
+    assert_eq!(again.next().await, json!({"t": "commit", "seq": base + 3}));
 }
 
 #[tokio::test]
 async fn the_key_of_another_user_is_a_separate_key() {
     let (server, _calls) = serve().await;
+    let base = server.database.seq().unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    assert_eq!(alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], 1);
+    assert_eq!(alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], base + 1);
     // Bob's write with the same key and the same ops runs as his own: the create rule denies it for him.
     let same = bob.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
     assert_eq!((same["ok"].as_bool(), same["error"]["code"].as_str()), (Some(false), Some("rule_denied")), "{same}");
@@ -148,11 +152,12 @@ async fn the_key_of_another_user_is_a_separate_key() {
 #[tokio::test]
 async fn another_user_with_the_same_key_and_other_ops_is_no_key_reused() {
     let (server, _calls) = serve().await;
+    let base = server.database.seq().unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    assert_eq!(alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], 1);
+    assert_eq!(alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], base + 1);
     let other = bob.write_keyed("w2", KEY, insert(&test_id("n2"), "b", &test_id("bob"))).await;
-    assert_eq!((other["ok"].as_bool(), other["seq"].as_u64()), (Some(true), Some(2)), "{other}");
+    assert_eq!((other["ok"].as_bool(), other["seq"].as_u64()), (Some(true), Some(base + 2)), "{other}");
 }
 
 #[tokio::test]
@@ -169,6 +174,7 @@ async fn the_same_key_with_other_ops_is_key_reused() {
 #[tokio::test]
 async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
     let (server, calls) = serve().await;
+    let base = server.database.seq().unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
     assert_eq!(first["error"]["code"], "rejected", "{first}");
@@ -177,7 +183,7 @@ async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
     let again = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
     assert_eq!(again["error"], first["error"]);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook did not run for the repeat");
-    assert_eq!(server.database.seq().unwrap(), 0);
+    assert_eq!(server.database.seq().unwrap(), base, "a refusal makes no commit");
 }
 
 /// A batch whose changes cancel out (an insert, then a delete of the row) has no change: its `writeResult` has the
@@ -186,20 +192,21 @@ async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
 #[tokio::test]
 async fn a_batch_whose_changes_cancel_out_answers_the_current_seq_and_sends_no_commit() {
     let (server, _calls) = serve().await;
+    let base = server.database.seq().unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    assert_eq!(alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], 1);
+    assert_eq!(alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], base + 1);
     let mut gone = insert(&test_id("n2"), "b", &test_id("alice"));
     gone.as_array_mut().unwrap().push(json!({"op": "delete", "collection": "notes/notes", "id": test_id("n2")}));
     let result = alice.write_keyed("w2", KEY, gone.clone()).await;
-    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(1)), "{result}");
-    assert_eq!(server.database.seq().unwrap(), 1);
-    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(base + 1)), "{result}");
+    assert_eq!(server.database.seq().unwrap(), base + 1);
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": base + 1}));
     // A marker commit: its frame is the next one, so no frame came for the batch with no change.
-    assert_eq!(alice.write("w3", insert(&test_id("n3"), "c", &test_id("alice"))).await["seq"], 2);
-    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
+    assert_eq!(alice.write("w3", insert(&test_id("n3"), "c", &test_id("alice"))).await["seq"], base + 2);
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": base + 2}));
     // The key holds the first answer: a resend gets it, and the key with another payload is `key_reused`.
     let again = alice.write_keyed("w4", KEY, gone).await;
-    assert_eq!((again["ok"].as_bool(), again["seq"].as_u64()), (Some(true), Some(1)), "{again}");
+    assert_eq!((again["ok"].as_bool(), again["seq"].as_u64()), (Some(true), Some(base + 1)), "{again}");
     let other = alice.write_keyed("w5", KEY, insert(&test_id("n4"), "d", &test_id("alice"))).await;
     assert_eq!(other["error"]["code"], "key_reused", "{other}");
     assert_eq!(rows(&server), 2);
@@ -267,12 +274,13 @@ impl ServerCode for Racing {
 async fn the_resend_of_a_committed_write_gets_its_answer_when_the_pool_is_full() {
     let code = Arc::new(Racing::default());
     let server = start_with_server_code(SCHEMA, code.clone()).await;
+    let base = server.database.seq().unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
-    assert_eq!(first["seq"], 1, "{first}");
+    assert_eq!(first["seq"], base + 1, "{first}");
     code.busy.store(true, Ordering::SeqCst);
     let repeat = alice.write_keyed("w2", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
-    assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(1)), "{repeat}");
+    assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(base + 1)), "{repeat}");
     assert_eq!(rows(&server), 1);
 }
 
@@ -284,8 +292,9 @@ async fn a_guard_error_after_the_twin_committed_gives_the_stored_answer() {
     let code = Arc::new(Racing::default());
     let server = start_with_server_code(SCHEMA, code.clone()).await;
     *code.racer.lock().unwrap() = Some(server.database.clone());
+    let base = server.database.seq().unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let result = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
-    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(1)), "{result}");
+    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(base + 1)), "{result}");
     assert_eq!(rows(&server), 1);
 }

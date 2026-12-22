@@ -178,7 +178,7 @@ fn write_plain_js_output(dir: &Path) {
 
 #[test]
 fn the_manifest_is_the_same_for_two_directories() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let (one, two) = (work.path().join("one"), work.path().join("two/deeper"));
     write_plain_js_output(&one);
     write_plain_js_output(&two);
@@ -189,7 +189,7 @@ fn the_manifest_is_the_same_for_two_directories() {
 
 #[test]
 fn a_plain_js_manifest_has_no_bytecode_version() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     write_plain_js_output(work.path());
     let json = update_manifest_json(&update_manifest(&read_native_manifest(work.path()).unwrap()).unwrap());
     assert!(!json.contains("bytecodeVersion"), "{json}");
@@ -254,7 +254,7 @@ fn two_assets_with_one_path_are_refused() {
 /// directory of an extra name, or a file whose name has a backslash.
 #[test]
 fn an_extra_name_is_a_plain_file_name() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let dir = work.path();
     write_plain_js_output(dir);
     for extra in ["assets/manifest.json", "a\\manifest.json", "", ".", ".."] {
@@ -272,7 +272,7 @@ fn an_extra_name_is_a_plain_file_name() {
 
 #[test]
 fn an_extra_file_is_permitted_only_by_name() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let dir = work.path();
     write_plain_js_output(dir);
     std::fs::write(dir.join("manifest.json"), "{}").unwrap();

@@ -4,7 +4,6 @@
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time; no random input; each test has its own 0700
 //! tempdir; a fault is a switch of the test store.
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,12 +30,6 @@ impl FileUrlKey for Key {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
-}
-
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 /// A local store with the identity of an S3 store, counts of its calls, and a switch that fails its next `put` calls.
@@ -126,7 +119,7 @@ fn target_identity() -> StoreIdentity {
 }
 
 fn fixture() -> Fx {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { durability: Durability::Off, ..Options::default() };
     let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());

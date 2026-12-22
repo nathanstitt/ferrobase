@@ -38,7 +38,7 @@ struct App {
 impl App {
     /// A copy of `tests/fixture-dev-styles` (plain Tailwind) with a link to the Tailwind of the uniwind fixture.
     fn plain() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         copy_tree(&manifest_dir().join("tests/fixture-dev-styles"), dir.path());
         std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
         std::os::unix::fs::symlink(uniwind_fixture().join("node_modules/tailwindcss"), dir.path().join("node_modules/tailwindcss"))
@@ -50,7 +50,7 @@ impl App {
     /// A copy of `tests/fixture-uniwind` with its own `node_modules`: a copy of uniwind (its build code reads its own
     /// files, which must be inside the app, as in `tests/tailwind.rs`), and a link to each other package.
     fn uniwind() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         copy_tree(&uniwind_fixture(), dir.path());
         let modules = dir.path().join("node_modules");
         std::fs::create_dir_all(&modules).unwrap();

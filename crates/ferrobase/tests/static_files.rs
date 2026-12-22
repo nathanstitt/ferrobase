@@ -49,7 +49,7 @@ fn prebuilt() -> &'static Path {
         // The package `notes` of the example has `server/` with the generated type files of `ferrobase types`.
         assert!(app.path().join("packages/notes/server").is_dir());
         std::fs::write(app.path().join("packages/notes/server/index.ts"), SERVER_CODE).unwrap();
-        let root = common::private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         let out = root.path().join("prebuilt");
         let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.to_str().unwrap()]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -60,7 +60,7 @@ fn prebuilt() -> &'static Path {
 
 /// A private copy of the prebuilt directory, for a test that changes it.
 fn prebuilt_copy() -> tempfile::TempDir {
-    let copy = tempfile::tempdir().unwrap();
+    let copy = ferrobase_testlog::private_tempdir();
     copy_dir(prebuilt(), copy.path());
     copy
 }
@@ -78,7 +78,7 @@ fn serve_prebuilt_command(app: &Path, dir: &Path, data: &Path) -> std::process::
 }
 
 fn start_prebuilt_with(app: &Path, dir: &Path) -> Started {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut child = serve_prebuilt_command(app, dir, data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -229,7 +229,7 @@ fn each_html_answer_names_the_build() {
 /// global `__FERROBASE_SCHEMA_VERSION__` to fill `hello`).
 #[tokio::test]
 async fn the_build_knows_the_schema_version() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(Path::new(EXAMPLE), data.path());
     let (_alice, ready) = connect_as(server.port(), data.path(), "alice", None).await;
     let version = ready["schemaVersion"].as_str().expect("a schema version in ready").to_string();
@@ -256,7 +256,7 @@ fn the_build_id_of_a_prebuilt_directory_is_escaped_in_the_ready_line_and_the_log
     let dir = prebuilt_copy();
     let hostile = "id\u{1b}[31m\u{202e}\u{9b}";
     rewrite_manifest(dir.path(), |m| m["buildId"] = serde_json::json!(hostile));
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut child =
         serve_prebuilt_command(Path::new(EXAMPLE), dir.path(), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
@@ -464,7 +464,7 @@ fn build_does_not_copy_env() {
     std::fs::create_dir_all(public.join(".well-known")).unwrap();
     std::fs::write(public.join(".env"), "FERROBASE_Y=1\n").unwrap();
     std::fs::write(public.join(".well-known/ok.txt"), "ok\n").unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let mut files = Vec::new();
@@ -508,7 +508,7 @@ fn ones_preload_requests_get_stubs_and_the_websocket_still_works() {
 
 /// `serve --prebuilt dir` must stop with exit code 1, print nothing on stdout, and say each needle.
 fn refused(dir: &Path, needles: &[&str]) {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_prebuilt_command(Path::new(EXAMPLE), dir, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -531,7 +531,7 @@ fn rewrite_manifest(dir: &Path, change: impl FnOnce(&mut serde_json::Value)) {
 fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_the_reason() {
     let name = |dir: &tempfile::TempDir| dir.path().to_str().unwrap().to_string();
 
-    let empty = tempfile::tempdir().unwrap();
+    let empty = ferrobase_testlog::private_tempdir();
     refused(empty.path(), &[&name(&empty), "build.json"]);
 
     for value in [5, 1] {
@@ -618,7 +618,7 @@ fn the_server_writes_nothing_into_a_prebuilt_directory() {
 
 #[test]
 fn source_maps_with_prebuilt_is_a_usage_error() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path()).arg("--source-maps"));
     assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stdout.is_empty());
@@ -626,7 +626,7 @@ fn source_maps_with_prebuilt_is_a_usage_error() {
 
 #[test]
 fn a_build_at_start_is_served_by_the_same_handler() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut child = serve_command(Path::new(EXAMPLE), data.path()).arg("--source-maps").stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -681,7 +681,7 @@ fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
 }
 
 fn start_prebuilt_args(dir: &Path, args: &[&str]) -> Started {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = serve_prebuilt_command(Path::new(EXAMPLE), dir, data.path());
     command.args(args);
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -744,7 +744,7 @@ fn html_headers() {
     drop(added);
 
     // `'unsafe-inline'` for `script-src` stops the start and names the key.
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path());
     command.args(["--set", r#"http.csp={"script-src":["'unsafe-inline'"]}"#]);
     let output = exit_output(&mut command);
@@ -809,7 +809,7 @@ fn the_binary_has_no_test_route() {
 
 #[test]
 fn a_build_at_start_lists_no_source_map_and_serves_none_by_default() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(Path::new(EXAMPLE), data.path());
     let manifest = manifest_of(&data.path().join("build"));
     assert!(manifest.files.keys().all(|p| !p.ends_with(".map")));
@@ -849,7 +849,7 @@ fn example_with_a_second_server_package() -> tempfile::TempDir {
 #[tokio::test]
 async fn a_prebuilt_output_of_two_packages_loads_both() {
     let app = example_with_a_second_server_package();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
@@ -896,7 +896,7 @@ async fn a_chunk_of_the_files_of_one_package_gets_the_instance_of_its_package() 
     let hooks = "import { hooks } from 'ferrobase:server'\n\nhooks.before('crm/things', 'create', ({ record }) => {\n    record.label = record.label.trim()\n})\n";
     package_server::write_server(app.path(), "crm", "lazy.ts", hooks);
     package_server::write_server(app.path(), "crm", "index.ts", "await import('./lazy.ts')\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
@@ -924,7 +924,7 @@ async fn a_chunk_of_the_files_of_one_package_gets_the_instance_of_its_package() 
 #[test]
 fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
     let app = example_with_a_second_server_package();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_prebuilt_command(app.path(), prebuilt(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -935,7 +935,7 @@ fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
 /// `build` of the app with two server packages, and the directory of its output (kept by the returned handles).
 fn built_with_a_second_package() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
     let app = example_with_a_second_server_package();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
@@ -946,7 +946,7 @@ fn built_with_a_second_package() -> (tempfile::TempDir, tempfile::TempDir, std::
 #[test]
 fn a_prebuilt_output_with_the_packages_of_the_app_in_another_order_is_refused() {
     let (app, _out, target) = built_with_a_second_package();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     rewrite_manifest(&target, |m| m["server"]["packages"].as_array_mut().unwrap().reverse());
     let output = exit_output(&mut serve_prebuilt_command(app.path(), &target, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -961,7 +961,7 @@ fn a_prebuilt_output_with_the_packages_of_the_app_in_another_order_is_refused() 
 fn a_prebuilt_output_of_another_version_of_a_package_is_refused() {
     let (app, _out, target) = built_with_a_second_package();
     rewrite_manifest(&target, |m| m["server"]["packages"][0]["version"] = serde_json::json!("9.9.9"));
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_prebuilt_command(app.path(), &target, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");

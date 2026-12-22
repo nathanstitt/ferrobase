@@ -62,7 +62,7 @@ impl Scene {
         let config = S3Config::new(&server.endpoint(), REGION, BUCKET, PREFIX, true, key).expect("a config");
         let dynamic: Arc<dyn S3Secret> = Arc::new(FixedSecret(secret.to_string()));
         let store = S3Blobs::new(config, dynamic, Arc::new(clock.clone())).expect("a store").with_limits(S3Limits::default());
-        let dir = tempfile::tempdir().expect("a tempdir");
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode 0700");
         let local = LocalBlobs::at(&dir.path().join("files")).expect("a local store for the temp files");
         Scene { server, clock, store: Arc::new(store), local, _dir: dir }

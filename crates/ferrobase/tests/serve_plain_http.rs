@@ -9,7 +9,6 @@
 use crate::common;
 
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -19,12 +18,6 @@ use common::{EXAMPLE, Server, serve_command};
 const OPEN_RANGE: &str = "the trusted proxy range holds each address";
 /// What the warning says about plain HTTP.
 const PLAIN_HTTP: &str = "send a token over plain HTTP";
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
 
 /// Starts `command`, reads its ready line, stops the server in order (SIGTERM), and gives the ready line and the
 /// whole stderr.
@@ -49,7 +42,7 @@ fn ready_and_stderr(command: &mut Command) -> (serde_json::Value, String) {
 /// over plain HTTP.
 #[test]
 fn an_open_trusted_proxy_range_warns_about_plain_http() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = serve_command(Path::new(EXAMPLE), data.path());
     command.args(["--trusted-proxy", "0.0.0.0/0", "--trusted-proxy", "::/0"]);
     let (_, stderr) = ready_and_stderr(&mut command);
@@ -62,7 +55,7 @@ fn an_open_trusted_proxy_range_warns_about_plain_http() {
 /// start-time check) depends.
 #[test]
 fn the_range_of_a_proxy_gets_no_warning_and_serve_listens_on_loopback() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = serve_command(Path::new(EXAMPLE), data.path());
     command.args(["--trusted-proxy", "10.0.0.0/8"]);
     let (ready, stderr) = ready_and_stderr(&mut command);

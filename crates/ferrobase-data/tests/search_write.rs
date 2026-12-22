@@ -18,7 +18,7 @@ const TABLE: &str = r#"
 "#;
 
 fn open() -> (TempDir, Database) {
-    let dir = TempDir::new().expect("temporary directory");
+    let dir = ferrobase_testlog::private_tempdir();
     let db = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     (dir, db)
 }

@@ -40,7 +40,7 @@ fn seed_cli(app: &Path, data: &Path, env: &str, more: &[&str]) -> Command {
 /// A fixture copy, and a data directory that `ferrobase seed` made from it.
 fn seeded() -> (tempfile::TempDir, tempfile::TempDir) {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
     (app, data)
 }
@@ -223,7 +223,7 @@ fn person(data: &Path, email: &str, role: &str, superuser: bool) -> String {
 #[test]
 fn seed_a_new_data_directory() {
     let app = fixture_app();
-    let (data, reference) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (data, reference) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
     assert_eq!(report["seeded"], json!(["demo", "extra"]), "{report}");
     assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(1), Some("done")), "{report}");
@@ -244,7 +244,7 @@ fn seed_a_new_data_directory() {
 async fn the_demo_reset_on_a_running_server() {
     let app = fixture_app();
     demo_reset_seed(app.path());
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
     assert_eq!(report["run"], 1, "{report}");
     let server = start_command(&mut serve_command(app.path(), data.path()));
@@ -329,7 +329,7 @@ async fn a_second_pool_writes_to_a_live_database() {
 #[test]
 fn a_production_directory_needs_the_flag() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_command(&mut serve_command(app.path(), data.path())));
     let db = db_of(data.path());
     let (key, id) = (std::fs::read(data.path().join("secret.key")).unwrap(), meta(&db, "database_id"));
@@ -426,7 +426,7 @@ fn a_reload_holds_the_seed_op() {
 fn a_failed_new_directory_stays_empty() {
     let app = fixture_app();
     std::fs::write(app.path().join(EXTRA_SEED), "export default async () => { throw new Error('broken seed') }\n").unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
     assert!(!output.status.success());
     assert!(stderr_of(&output).contains("seed_failed"), "{}", stderr_of(&output));
@@ -440,14 +440,14 @@ fn a_failed_new_directory_stays_empty() {
 fn a_new_directory_keeps_its_env_key() {
     let app = fixture_app();
     let key = data_encoding::BASE64URL_NOPAD.encode(&[7_u8; 32]);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     report_of(&run(seed_cli(app.path(), data.path(), "test", &[]).env(SECRET_KEY_ENV, &key)));
     assert!(!data.path().join("secret.key").exists(), "the key is in the environment only");
     let server = start_command(serve_command(app.path(), data.path()).env(SECRET_KEY_ENV, &key));
     assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 200);
     drop(server);
 
-    let plain = tempfile::tempdir().unwrap();
+    let plain = ferrobase_testlog::private_tempdir();
     report_of(&run(&mut seed_cli(app.path(), plain.path(), "test", &[])));
     let mode = std::fs::metadata(plain.path().join("secret.key")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -456,7 +456,7 @@ fn a_new_directory_keeps_its_env_key() {
 /// A data directory that a restore left cut in the middle of its switch: the marker, the restored key and a restored file,
 /// and no database.
 fn cut_restore_directory() -> tempfile::TempDir {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(data.path().join("restore")).unwrap();
     std::fs::write(data.path().join("restore/switching"), "set1\nreplace=false\nfrom=target\n").unwrap();
     std::fs::write(data.path().join("secret.key"), "restored key").unwrap();
@@ -483,7 +483,7 @@ fn a_cut_restore_is_refused_before_any_removal() {
 #[test]
 fn a_bad_setting_is_refused_before_any_removal() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     std::fs::write(data.path().join("secret.key"), "a key").unwrap();
     std::fs::create_dir_all(data.path().join("files")).unwrap();
     std::fs::write(data.path().join("files/keep"), "a file").unwrap();
@@ -499,7 +499,7 @@ fn a_bad_setting_is_refused_before_any_removal() {
 #[test]
 fn the_op_needs_the_production_flag() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let _server = start_command(&mut serve_command(app.path(), data.path()));
     let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());

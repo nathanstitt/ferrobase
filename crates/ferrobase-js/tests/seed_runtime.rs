@@ -193,7 +193,7 @@ jobs.define('issue', async () => codes.issue({ purpose: 'login', subject: 'u', t
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("no directory: {error}"));
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer,

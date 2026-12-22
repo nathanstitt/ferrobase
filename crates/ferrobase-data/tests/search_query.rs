@@ -43,7 +43,7 @@ fn ruled_schema() -> Schema {
             }}
         }} }}"#
     );
-    let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("core schema");
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).expect("core schema");
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").expect("package"), &app).expect("app schema")).expect("merge");
     schema.validate().expect("valid");
     schema

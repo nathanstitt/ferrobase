@@ -118,7 +118,7 @@ fn thread_stacks(pid: u32) -> String {
 /// external program, so any tool on the machine, in any directory, stays out of reach.
 fn empty_path_dir() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
+    let dir = DIR.get_or_init(ferrobase_testlog::private_tempdir);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the PATH directory of the no-Node proof must stay empty");
     dir.path()
 }
@@ -341,7 +341,7 @@ pub fn start_command_ready(command: &mut Command) -> (Server, serde_json::Value)
 /// that changes a file. Ferrobase does not read `vite.config.ts`, and with it each build of the copy (and each
 /// start of a server on it) gives the warning `vite_config_ignored`.
 pub fn example_copy() -> tempfile::TempDir {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
@@ -357,15 +357,6 @@ pub fn example_copy() -> tempfile::TempDir {
     // The copy needs the example's dependencies to build.
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     app
-}
-
-/// A temporary directory of mode 0700 (the umask of the Linux build machine is 002).
-#[allow(dead_code, reason = "only a part of the test binaries make a private directory with it")]
-pub fn private_dir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 pub fn copy_dir(from: &Path, to: &Path) {

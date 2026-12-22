@@ -24,10 +24,6 @@ const KEY_ID: &str = "mk-key-l5";
 const S3_SECRET: &str = "secret-of-the-l5-backups";
 const FIXED_SET: &str = "20261214T030000Z-manual-00000000";
 
-fn private_dir() -> tempfile::TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// A settings file with mode 0600: the commands refuse one that the group or others can write, and a plain write has the
 /// mode of the umask.
 fn write_config(path: &Path, body: &str) {
@@ -127,8 +123,8 @@ fn deployment(owner: &str) -> Deployment {
 
 /// A deployment whose `backup.dir` is `sets`, or a private directory of its own.
 fn deployment_in(owner: &str, sets: Option<&Path>) -> Deployment {
-    let data = private_dir();
-    let own = sets.is_none().then(private_dir);
+    let data = ferrobase_testlog::private_tempdir();
+    let own = sets.is_none().then(ferrobase_testlog::private_tempdir);
     let sets_path = sets.map_or_else(|| own.as_ref().unwrap().path().to_path_buf(), Path::to_path_buf);
     write_config(&data.path().join("ferrobase.toml"), &format!("[backup]\ndir = {:?}\n", sets_path.display().to_string()));
     set_secret(data.path(), "a-stored-secret");
@@ -251,7 +247,7 @@ fn now_list_restore_local() {
     let line = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(line.starts_with(&format!("{id}  manual  ")) && line.contains(" bytes  2 blobs"), "{line}");
 
-    let restored = private_dir();
+    let restored = ferrobase_testlog::private_tempdir();
     let config = deployment.config();
     let output = exit_output(&mut json_command("restore", &[&id, "--config", text(&config)], restored.path()));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
@@ -266,7 +262,7 @@ fn now_list_restore_local() {
     assert_ne!(new_id, source_id, "the restored database has a new id");
 
     // The text form names the command and each loss of a restore with another master key, and the old target.
-    let again = private_dir();
+    let again = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut backup(&["restore", &id, "--data", text(again.path()), "--config", text(&config)]));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
     assert_clean(&output, &[]);
@@ -347,7 +343,7 @@ fn list_reads_the_target_beside_a_server() {
     assert_eq!(status_of(&id), Some(Value::from("ok")), "{listed}");
     assert_eq!(status_of(damaged), Some(Value::from("damaged")), "{listed}");
 
-    let empty = private_dir();
+    let empty = ferrobase_testlog::private_tempdir();
     let config = empty.path().join("elsewhere.toml");
     write_config(&config, &format!("[backup]\ndir = {:?}\n", empty.path().join("none").display().to_string()));
     let output = exit_output(&mut json_command("list", &["--config", text(&config)], deployment.data()));
@@ -469,8 +465,8 @@ async fn an_s3_target() {
     // Ruling 4 of the final review: the restore decrypts each object straight into its staging directory; it needs no
     // write below the system temp directory (here one that nobody can write), and leaves no work directory in the data
     // directory.
-    let restored = private_dir();
-    let system_temp = private_dir();
+    let restored = ferrobase_testlog::private_tempdir();
+    let system_temp = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(system_temp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
     let mut restore = json_command("restore", &[&id], restored.path());
     s3_env(&mut restore, &s3, Some(&key), Some(S3_SECRET)).env("TMPDIR", system_temp.path());
@@ -482,7 +478,7 @@ async fn an_s3_target() {
     assert!(in_temp.is_empty(), "the restore wrote below the system temp directory: {in_temp:?}");
     assert!(!restored.path().join("restore").exists(), "the restore left its work directory");
 
-    let wrong = private_dir();
+    let wrong = ferrobase_testlog::private_tempdir();
     let mut restore = json_command("restore", &[&id], wrong.path());
     s3_env(&mut restore, &s3, Some(&other_key), Some(S3_SECRET));
     let output = run(restore).await;
@@ -491,7 +487,7 @@ async fn an_s3_target() {
     assert_clean(&output, &secrets);
     assert!(!wrong.path().join("db").exists(), "another key restores nothing");
 
-    let nokey = private_dir();
+    let nokey = ferrobase_testlog::private_tempdir();
     let mut restore = json_command("restore", &[&id], nokey.path());
     s3_env(&mut restore, &s3, None, Some(S3_SECRET));
     let output = run(restore).await;
@@ -501,7 +497,7 @@ async fn an_s3_target() {
     assert!(refused["error"]["message"].as_str().unwrap().contains("FERROBASE_BACKUP_KEY"), "{refused}");
     assert!(!nokey.path().join("db").exists());
 
-    let nosecret = private_dir();
+    let nosecret = ferrobase_testlog::private_tempdir();
     let mut restore = json_command("restore", &[&id], nosecret.path());
     s3_env(&mut restore, &s3, Some(&key), None);
     let output = run(restore).await;
@@ -524,7 +520,7 @@ async fn an_s3_target() {
 /// differ; it makes no file; the guidance is on stderr and holds no key.
 #[test]
 fn new_key_prints_one_key_once() {
-    let empty = private_dir();
+    let empty = ferrobase_testlog::private_tempdir();
     let run = || {
         let mut command = backup(&["new-key"]);
         command.current_dir(empty.path());
@@ -551,7 +547,7 @@ fn new_key_prints_one_key_once() {
 /// `not_sealed`.
 #[test]
 fn a_bad_set_argument() {
-    let new = private_dir();
+    let new = ferrobase_testlog::private_tempdir();
     for bad in ["../../etc", "../x/20261214T030000Z-manual-00000000", "", "ETC", "a b"] {
         let mut command = backup(&["restore", "--data", text(new.path()), "--json", "--"]);
         command.arg(bad);
@@ -585,7 +581,7 @@ fn add_migration(app: &Path, data: &Path, file: &str, marker: &str) {
 #[test]
 fn a_pre_migration_set() {
     let app = example_copy();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_command(&mut serve_command(app.path(), data.path())));
     add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     drop(start_command(&mut serve_command(app.path(), data.path())));
@@ -630,7 +626,7 @@ fn list_is_read_only_and_checks_the_owner() {
     let output = exit_output(&mut json_command("list", &[], first.data()));
     assert_eq!(json_of(&output)["sets"][0]["id"], id.as_str(), "the twin: the owner lists it");
 
-    let empty = private_dir();
+    let empty = ferrobase_testlog::private_tempdir();
     let config = empty.path().join("elsewhere.toml");
     write_config(&config, &format!("[backup]\ndir = {:?}\n", empty.path().join("none").display().to_string()));
     let output = exit_output(&mut json_command("list", &["--config", text(&config)], second.data()));
@@ -664,7 +660,7 @@ fn a_cut_restore_blocks_now_and_the_same_restore_finishes() {
     assert!(!data.join("restore/switching").exists(), "the switch is finished");
     // The twin: the data directory opens again. The restored database has a new id, so the old target refuses it (the
     // restore said so); a new target takes its sets.
-    let fresh = private_dir();
+    let fresh = ferrobase_testlog::private_tempdir();
     let config = fresh.path().join("fresh.toml");
     write_config(&config, &format!("[backup]\ndir = {:?}\n", fresh.path().join("sets").display().to_string()));
     let output = exit_output(&mut json_command("now", &["--public-url", PUBLIC_URL, "--config", text(&config)], data));

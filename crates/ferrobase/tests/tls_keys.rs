@@ -22,7 +22,7 @@ fn start(dir: &Path, public_url: &str, text: &str) -> AuthStart {
 }
 
 fn resolve_at(public_url: &str, text: &str) -> anyhow::Result<TlsSettings> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = ferrobase::serve_settings::registry().unwrap();
     let layers = ferrobase::serve_settings::layers(dir.path(), None, None, &start(dir.path(), public_url, text))?;
     layers.check(&registry)?;
@@ -206,7 +206,7 @@ fn the_email_is_not_printed() {
 /// G4: the env names `FERROBASE_TLS_*` are read, a typo stops the start, and a `tls.*` key with the mode off is noted.
 #[test]
 fn env_names_and_unused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = ferrobase::serve_settings::registry().unwrap();
     let layers_with = |name: &str, value: &str| {
         let mut layers = ferrobase::serve_settings::layers(dir.path(), None, None, &start(dir.path(), "https://a.example", "")).unwrap();
@@ -254,7 +254,7 @@ fn refusal_of(source: &ferrobase_tls::service::FileSource) -> String {
 /// by the test, so the result does not depend on the umask.
 #[test]
 fn the_files_source_checks_each_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let cert = dir.path().join("chain.pem");
     let key = dir.path().join("key.pem");

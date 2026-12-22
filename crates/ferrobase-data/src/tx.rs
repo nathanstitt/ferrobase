@@ -711,7 +711,7 @@ mod tests {
     }
 
     fn open() -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(
             &PackageName::parse("demo").unwrap(),
             r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],

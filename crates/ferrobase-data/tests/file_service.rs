@@ -51,7 +51,7 @@ fn open_files(root: &Path, db: &Arc<Database>) -> Files {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(NOW);
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { clock: Arc::new(clock.clone()), durability: Durability::Off, ..Options::default() };
@@ -126,7 +126,7 @@ async fn read_all(mut stream: BlobStream) -> Vec<u8> {
 
 #[test]
 fn b1_a_path_is_only_from_a_hash() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let blobs = LocalBlobs::at(dir.path()).unwrap();
     let hash = "a".repeat(64);
     let path = blobs.path_of(&hash).unwrap();

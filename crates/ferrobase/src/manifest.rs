@@ -184,7 +184,7 @@ mod tests {
 
     /// An app in a private temporary directory whose `node_modules/@ferrobase/client` links to the client of the repository.
     fn app() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let client = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client").canonicalize().unwrap();
         std::fs::create_dir_all(dir.path().join("node_modules/@ferrobase")).unwrap();

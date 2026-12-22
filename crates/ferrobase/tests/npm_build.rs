@@ -34,7 +34,7 @@ impl Case {
     }
 
     fn made(data_below_app: bool) -> Case {
-        let parent = tempfile::tempdir().expect("tempdir");
+        let parent = ferrobase_testlog::private_tempdir();
         fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).expect("mode");
         let case = Case { parent, data_below_app };
         for dir in [case.app(), case.data()] {
@@ -420,7 +420,7 @@ struct WebClientBuild {
 /// The web build of `app` with the client part of `crm`: its entry has the key of the route, and no file names the data
 /// directory.
 async fn web_client_build(case: &Case, app: &Path) -> WebClientBuild {
-    let out = tempfile::tempdir().expect("out");
+    let out = ferrobase_testlog::private_tempdir();
     let watch = ferrobase_build::CompileWatch::default().with_client_packages(vec![crm_client(case)]);
     let options = ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() };
     if let Err(error) = ferrobase_build::build_web(app, out.path(), &options).await {

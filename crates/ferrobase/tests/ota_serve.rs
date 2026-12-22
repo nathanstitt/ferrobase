@@ -215,7 +215,7 @@ fn prebuilt(app: &Path, platform: &str, fingerprint: &str, out: &Path) -> Value 
 
 #[test]
 fn serve_starts_on_the_generated_app() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let log = work.path().join("log");
     let (server, ready) = start(&app, &work.path().join("data"), &[], &log).ready(&log);
@@ -232,7 +232,7 @@ fn serve_starts_on_the_generated_app() {
 
 #[test]
 fn the_ready_line_has_the_update_of_each_platform() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     let ios = register_ios(&app, &data, work.path());
@@ -250,7 +250,7 @@ fn the_ready_line_has_the_update_of_each_platform() {
 
 #[test]
 fn the_files_of_the_manifest_have_their_hashes() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     let ios = register_ios(&app, &data, work.path());
@@ -272,7 +272,7 @@ fn the_files_of_the_manifest_have_their_hashes() {
 
 #[test]
 fn a_second_start_runs_no_hermes_step() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     register_ios(&app, &data, work.path());
@@ -291,7 +291,7 @@ fn a_second_start_runs_no_hermes_step() {
 
 #[test]
 fn a_start_after_a_rollback_keeps_the_rollback() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     let ios = register_ios(&app, &data, work.path());
@@ -313,7 +313,7 @@ fn a_start_after_a_rollback_keeps_the_rollback() {
 /// fingerprint keeps its update until the operator retires its line (`ota retire`), and then gets 426.
 #[test]
 fn a_new_fingerprint_keeps_the_old_line_until_it_is_retired() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     let log = work.path().join("log");
@@ -332,7 +332,7 @@ fn a_new_fingerprint_keeps_the_old_line_until_it_is_retired() {
 /// The ruling of 2026-12-10: a server that builds A, then B, then A again gives its own binary of A its update.
 #[test]
 fn a_return_to_an_old_fingerprint_gives_it_its_update() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     let both = ["--native", "ios", "--native", "android"];
@@ -362,7 +362,7 @@ fn a_return_to_an_old_fingerprint_gives_it_its_update() {
 
 #[test]
 fn a_prebuilt_directory_with_a_changed_file_stops_the_start() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let dir = work.path().join("android-bundle");
     prebuilt(&app, "android", &binary_fingerprint(&app, "android"), &dir);
@@ -380,7 +380,7 @@ fn a_prebuilt_directory_with_a_changed_file_stops_the_start() {
 
 #[test]
 fn a_prebuilt_directory_is_released_and_nothing_is_built_for_its_platform() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     let ios = register_ios(&app, &data, work.path());
@@ -396,7 +396,7 @@ fn a_prebuilt_directory_is_released_and_nothing_is_built_for_its_platform() {
 
 #[test]
 fn two_prebuilt_directories_of_one_platform_stop_the_start() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let first = work.path().join("first");
     prebuilt(&app, "android", &binary_fingerprint(&app, "android"), &first);
@@ -414,7 +414,7 @@ fn two_prebuilt_directories_of_one_platform_stop_the_start() {
 
 #[test]
 fn the_native_channel_flag_names_the_channel() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     let ios = register_ios(&app, &data, work.path());
@@ -430,7 +430,7 @@ fn the_native_channel_flag_names_the_channel() {
 /// (which has no `ios/one-link-set.json` here).
 #[test]
 fn a_server_with_no_link_set_file_still_refuses_by_the_record() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     std::fs::write(
         app.join("app/audio.tsx"),
@@ -454,7 +454,7 @@ fn a_server_with_no_link_set_file_still_refuses_by_the_record() {
 /// An iOS start whose fingerprint has no record stops (fail closed), and the message names `ferrobase ota register`.
 #[test]
 fn an_ios_start_with_no_record_stops() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let log = work.path().join("log");
     let Start::Stopped(code) = start(&app, &work.path().join("data"), &["--native", "ios"], &log) else {
@@ -471,7 +471,7 @@ fn an_ios_start_with_no_record_stops() {
 /// binary has.
 #[test]
 fn an_ios_start_whose_link_set_file_is_not_the_bundles_names_both_fingerprints() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let data = work.path().join("data");
     // The binary's record is registered, but the binary links another set than the app's code uses now.

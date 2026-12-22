@@ -15,7 +15,7 @@ const client = resolve(import.meta.dirname, '..')
 const readme = readFileSync(join(client, '..', 'README.md'), 'utf8')
 const MARKER = '<!-- test: readme-rules -->'
 const BUILDER = join(client, 'src', 'schema.ts')
-const IMPORTS = `import { and, bool, collection, core, defineSchema, enumOf, eq, exists, inList, int, isNull, ne, not, or, relation, text, user, type RuleExpr } from '${BUILDER}'`
+const IMPORTS = `import { and, bool, collection, defineSchema, enumOf, eq, exists, ferrobaseTables, inList, int, isNull, ne, not, or, relation, text, user, type RuleExpr } from '${BUILDER}'`
 
 /** The text of the README's "Rules" section, up to the next section of the same level. */
 function rulesSection(): string {

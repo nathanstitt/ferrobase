@@ -56,7 +56,7 @@ const CORE_SCHEMA: &str = r#"{
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&name("notes"), NOTES_SCHEMA).unwrap();
     schema.merge(Schema::from_compiled(&name("crm"), NOTES_SCHEMA).unwrap()).unwrap();
-    schema.merge(Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap()).unwrap();
     schema
 }
 
@@ -217,7 +217,7 @@ fn stack(notes: &str, crm: &str) -> Stack {
     bundle.grants = PackageGrants::app_code([name("notes"), name("crm")]);
     let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings(), timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     let options = Options {
         durability: Durability::Off,

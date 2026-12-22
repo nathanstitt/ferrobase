@@ -54,6 +54,12 @@ const READ_ONLY_API_TOKEN: &str = "api_token_read";
 /// The kind of a test token of an API token with the scope `write` only ([`TestAuthenticator::write_only_api_token`]).
 const WRITE_ONLY_API_TOKEN: &str = "api_token_write";
 
+/// The kind of a test token of an API token with no scope ([`TestAuthenticator::no_scope_api_token`]).
+const NO_SCOPE_API_TOKEN: &str = "api_token_none";
+
+/// The kind of a test token of an API token with the scope `admin` only ([`TestAuthenticator::admin_only_api_token`]).
+const ADMIN_ONLY_API_TOKEN: &str = "api_token_admin";
+
 /// What a test changed in a [`TestAuthenticator`].
 #[derive(Debug, Default)]
 struct AuthState {
@@ -90,6 +96,18 @@ impl TestAuthenticator {
     #[must_use]
     pub fn write_only_api_token(user: &str, token: &str) -> String {
         format!("test:{user}:{WRITE_ONLY_API_TOKEN}:0:{token}")
+    }
+
+    /// The API token `token` of `user` with no scope.
+    #[must_use]
+    pub fn no_scope_api_token(user: &str, token: &str) -> String {
+        format!("test:{user}:{NO_SCOPE_API_TOKEN}:0:{token}")
+    }
+
+    /// The API token `token` of `user` with the scope `admin` only.
+    #[must_use]
+    pub fn admin_only_api_token(user: &str, token: &str) -> String {
+        format!("test:{user}:{ADMIN_ONLY_API_TOKEN}:0:{token}")
     }
 
     /// Sets the database whose `users` rows give the roles. It holds the database weakly, so a restart can close it.
@@ -133,17 +151,20 @@ impl TestAuthenticator {
         self.state().issued.clone()
     }
 
-    /// The parts of a token: the user, the kind, the MFA state, and the scopes `read` and `write` of an API token.
-    fn parse(token: &str) -> Option<(&str, SessionKind, bool, (bool, bool))> {
+    /// The parts of a token: the user, the kind, the MFA state, and the scopes of an API token.
+    fn parse(token: &str) -> Option<(&str, SessionKind, bool, Scopes)> {
+        let all = Scopes { read: true, write: true, admin: false };
         let mut parts = token.strip_prefix("test:")?.split(':');
         let user = parts.next()?;
-        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, (true, true))) };
+        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, all)) };
         let (kind, scopes) = match kind {
-            "user" => (SessionKind::User, (true, true)),
-            "api_token" => (SessionKind::ApiToken, (true, true)),
-            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, (true, false)),
-            WRITE_ONLY_API_TOKEN => (SessionKind::ApiToken, (false, true)),
-            "impersonation" => (SessionKind::Impersonation, (true, true)),
+            "user" => (SessionKind::User, all),
+            "api_token" => (SessionKind::ApiToken, all),
+            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, Scopes { write: false, ..all }),
+            WRITE_ONLY_API_TOKEN => (SessionKind::ApiToken, Scopes { read: false, ..all }),
+            NO_SCOPE_API_TOKEN => (SessionKind::ApiToken, Scopes::default()),
+            ADMIN_ONLY_API_TOKEN => (SessionKind::ApiToken, Scopes { admin: true, ..Scopes::default() }),
+            "impersonation" => (SessionKind::Impersonation, all),
             _ => return None,
         };
         let mfa = match parts.next()? {
@@ -176,7 +197,7 @@ impl Authenticator for TestAuthenticator {
         if let Some(refusal) = self.state().refusals.get(token) {
             return Err(refusal.clone());
         }
-        let Some((user, kind, mfa, (read, write))) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        let Some((user, kind, mfa, token_scopes)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
         if self.state().ended.contains(token) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -185,7 +206,7 @@ impl Authenticator for TestAuthenticator {
             return Err(AuthRefusal::UserDisabled);
         }
         let (scopes, binding) = match kind {
-            SessionKind::ApiToken => (Some(Scopes { read, write, admin: false }), Binding::ApiToken(token.to_string())),
+            SessionKind::ApiToken => (Some(token_scopes), Binding::ApiToken(token.to_string())),
             SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
         };
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
@@ -1632,7 +1653,7 @@ fn single(schema_json: &str) -> Vec<Part> {
 
 /// The server's schema: the packages of `parts`, merged with the core schema.
 fn test_schema(parts: &[Part]) -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
     for (package, json, peers) in parts {
         schema.merge(Schema::from_compiled_with_peers(&PackageName::parse(package).unwrap(), json, peers).unwrap()).unwrap();
     }
@@ -1719,13 +1740,14 @@ async fn start_with_options(
     tombstone_retention: Option<Duration>,
     code: Option<Code<'_>>,
 ) -> TestServer {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
     let (pool, hook_timer) = code.map_or((None, None), |(pool, timer)| (Some(pool), timer));
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
         on_commit: on_commit(&hub, pool),
+        on_raise: hub.on_raise(),
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),
@@ -1788,7 +1810,7 @@ impl TestServer {
         let authenticator = authenticate(&hub, &self.database);
         let (port, serve, current) = listen(&hub).await;
         let database = self.database.clone();
-        TestServer { port, hub, database, authenticator, serve, current, reopen: None, _dir: tempfile::tempdir().unwrap() }
+        TestServer { port, hub, database, authenticator, serve, current, reopen: None, _dir: ferrobase_testlog::private_tempdir() }
     }
 
     /// Starts the backend again in the process, as `ferrobase dev` does: the hub closes each socket with
@@ -1807,6 +1829,7 @@ impl TestServer {
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
+            on_raise: hub.on_raise(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,
@@ -1905,6 +1928,7 @@ impl TestServer {
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: on_commit(&hub, Some(&pool)),
+            on_raise: hub.on_raise(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             hook_timer: timer,
@@ -1936,6 +1960,7 @@ impl TestServer {
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
+            on_raise: hub.on_raise(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,

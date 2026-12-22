@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn an_id_outside_the_app_gets_a_stable_name_and_the_same_length() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let app = root.join("far/away/app");
         std::fs::create_dir_all(&app).unwrap();
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn a_longer_or_taken_name_is_made_up() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let app = root.join("app");
         std::fs::create_dir_all(app.join("node_modules/x")).unwrap();
@@ -178,7 +178,7 @@ mod tests {
     /// The plain `// <id>` line that heads a lazy proxy module, with its query, gets the page name and keeps the query.
     #[test]
     fn the_head_line_of_a_lazy_proxy_module_gets_its_page_name() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let app = root.join("app");
         std::fs::create_dir_all(&app).unwrap();

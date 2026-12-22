@@ -78,7 +78,7 @@ fn maps_file_below_src_is_unchanged() {
 /// when `None`), and a `lib/module/package.json` with no name, as the real package has. Gives the
 /// directory and the ids of its `src` and `lib` files.
 fn gesture_package(package_json: Option<&str>) -> (tempfile::TempDir, String, String) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let root = work.path().join("app/node_modules/react-native-gesture-handler");
     std::fs::create_dir_all(root.join("lib/module")).unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
@@ -279,7 +279,7 @@ fn drift_counts_a_second_entry_of_one_module_and_an_empty_list() {
 
 /// A generated app with its `node_modules`, in a new temporary directory.
 fn app() -> (tempfile::TempDir, PathBuf) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     write_app(&app, &Spec { routes: KIND_ROUTES, seed: 1 }).unwrap();
     link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {
@@ -306,7 +306,7 @@ fn options() -> NativeOptions {
 
 /// The plain JavaScript of the native bundle of `app`: `bundle.js` of a build into a new directory.
 async fn bundle(app: &Path, options: &NativeOptions) -> Result<String, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("native");
     build_native(app, &dir, options).await?;
     Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
@@ -367,7 +367,7 @@ async fn bundle_with_a_stale_gesture_handler_fails_with_the_file() {
 
 #[tokio::test]
 async fn web_build_gets_the_react_native_web_export_and_writes_nothing_to_node_modules() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     let write = |relative: &str, text: &str| {
         let file = app.path().join(relative);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -386,7 +386,7 @@ async fn web_build_gets_the_react_native_web_export_and_writes_nothing_to_node_m
     );
     let index = app.path().join("node_modules/react-native-web/dist/index.js");
     let before = std::fs::read(&index).unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();

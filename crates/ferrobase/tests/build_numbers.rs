@@ -62,8 +62,8 @@ fn build_with(app: &Path, out: &Path, empty_path: &Path, extra: &[&std::ffi::OsS
 #[test]
 #[ignore = "prints numbers for a 300-route build; run with --ignored in release mode"]
 fn the_build_of_300_routes_prints_its_numbers() {
-    let work = tempfile::tempdir().unwrap();
-    let empty_path = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
+    let empty_path = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     generate_app::generate_app(&app, &generate_app::Spec { routes: ROUTES, seed: 1 }).unwrap();
     generate_app::link_node_modules(&app, &repo_root()).unwrap();

@@ -133,12 +133,6 @@ fn private_subdir(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn no_env() -> EnvValues {
     EnvValues::new(BTreeMap::new(), BTreeMap::new())
 }
@@ -173,7 +167,7 @@ impl Scene {
         let files = Files::open(&root, auth.database().clone(), Arc::new(Key), limits(), "https://a.example".into()).unwrap();
         let held = HeldStore::at(&root);
         let files = Arc::new(files.with_store(held.clone()));
-        let target = private_dir();
+        let target = ferrobase_testlog::private_tempdir();
         let service = BackupService::open(
             &settings(schedule, &target.path().join("sets"), keep),
             auth.data_dir(),
@@ -688,8 +682,8 @@ async fn control_call(data: &Path, op: &str) -> Value {
 /// S8: a child `serve` answers `backup.now` and `backup.list` on its control socket, and the set is on the disk.
 #[tokio::test]
 async fn the_control_op() {
-    let data = private_dir();
-    let target = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
+    let target = ferrobase_testlog::private_tempdir();
     let dir = target.path().join("sets");
     let dir_text = dir.to_str().unwrap().to_string();
     let server = common::start_app_with(Path::new(common::EXAMPLE), data.path(), &["--set", &format!("backup.dir={dir_text}")]);

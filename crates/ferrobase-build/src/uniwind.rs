@@ -932,7 +932,7 @@ mod tests {
     /// A stand-in uniwind package (canonical) in `<tmp>/node_modules/uniwind`, whose `@tailwindcss/node` (in
     /// `place`: `own` or `sibling`) depends on `tailwindcss` `dependency`; no `@tailwindcss/node` for `None`.
     fn uniwind_with_tailwind_node(place: &str, dependency: Option<&str>) -> (tempfile::TempDir, Uniwind) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let modules = dir.path().canonicalize().unwrap().join("node_modules");
         let package = modules.join("uniwind");
         std::fs::create_dir_all(&package).unwrap();
@@ -1067,7 +1067,7 @@ globalThis.__isolation = () => {
 
     /// An app in `<tmp>/app` (canonical) with a hidden `.env` and a stylesheet; a file beside the app.
     fn app_with_secrets() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap().join("app");
         std::fs::create_dir_all(app.join("styles")).unwrap();
         std::fs::write(app.join(".env"), "TOKEN=abc").unwrap();

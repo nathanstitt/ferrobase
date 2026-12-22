@@ -91,12 +91,6 @@ impl BlobSource for Fixed {
     }
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn private_subdir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -111,7 +105,7 @@ struct Scene {
 
 impl Scene {
     fn new() -> Scene {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let data = dir.path().join("data");
         let db_dir = data.join("db");
         private_subdir(&db_dir);

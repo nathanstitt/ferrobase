@@ -801,23 +801,11 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<DataDirLock> {
 }
 
 /// The lock of a data directory from [`lock_data_dir`]: an exclusive flock(2) of `<data>/lock`, which its drop unlocks
-/// before the close.
-///
-/// A close alone is not sufficient. A flock belongs to the open file description, and a child that another thread
-/// spawns (`posix_spawn` or fork) gets a copy of the descriptor until its exec closes it (`FD_CLOEXEC`). If the last
-/// close of this process comes in that window, the copy keeps the lock, and the next lock of the directory fails with
-/// "in use". An unlock through any descriptor of the description ends the lock at once, also for the copies.
+/// before the close ([`ferrobase_log::spawn::FileLock`] says why a close alone is not sufficient).
 #[derive(Debug)]
 pub(crate) struct DataDirLock {
-    file: std::fs::File,
-}
-
-impl Drop for DataDirLock {
-    fn drop(&mut self) {
-        if let Err(error) = self.file.unlock() {
-            tracing::warn!(error = %error, "the lock of the data directory was not unlocked before its close");
-        }
-    }
+    #[cfg_attr(not(test), expect(dead_code, reason = "a guard: only its drop uses it; a test reads it to copy the descriptor"))]
+    file: ferrobase_log::spawn::FileLock,
 }
 
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
@@ -842,7 +830,7 @@ pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> an
         }
     }
     // Before the check of the marker: its refusal drops the lock, and the drop unlocks.
-    let lock = DataDirLock { file };
+    let lock = DataDirLock { file: ferrobase_log::spawn::FileLock::held(file) };
     // After the lock: a restore that runs holds it, and its marker is then not a fault.
     if let Some(cut) = ferrobase_data::restore_marker::cut_restore(data).filter(|_| refuse_cut_restore) {
         bail!(
@@ -1424,8 +1412,9 @@ struct StartParts {
 
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
 /// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
-/// supervisor can give) refuses the start, and each listener of an active Rust package gets a channel source that the
-/// listener socket of the shard feeds (plan 9-1, rulings 19 and 20).
+/// supervisor can give) refuses the start, a JS listener of the bundle refuses it with `listener_in_shard`, and each
+/// listener of an active Rust package gets a channel source that the listener socket of the shard feeds (plan 9-1,
+/// rulings 19 and 20).
 async fn start(
     app_dir: &Path,
     data: &Path,
@@ -1623,6 +1612,14 @@ async fn start(
     // The second check of the binds (plan 3c-2, ruling 7): the JS listeners are known now that the bundle loaded. It runs
     // before the database opens, so a bad bind of a JS name changes nothing.
     let js_defined = pool.registrations().listeners.clone();
+    // An org of a shard serves no JS listener (plan 9-1, ruling 20): the shard has no door to it, so its open is refused
+    // here, before the database opens, and nothing of the org's data changes.
+    if port.is_none() && !js_defined.is_empty() {
+        let names = js_defined.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let message =
+            format!("the app defines the JS listeners {names}, and an org of a shard serves no JS listener; it needs its own serve");
+        return Err(StartRefusal::new("listener_in_shard", message).into());
+    }
     listener_settings::check_js_binds(&inputs.app, &requested_binds, http_port, &settings.tls, &js_defined)?;
     // The change of the base set (rulings 8, 9 and 15 of plan 4c): one `base_set` operation of actor `start`, with its backup,
     // before the backend opens. Its pool is the pool of the start, which runs the data steps.
@@ -1874,7 +1871,8 @@ async fn start(
     let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
     let packages_started = async {
         // `test-server` binds each JS listener that no value names on 127.0.0.1 with a free port (plan 3c-2, ruling 5;
-        // spec 8.13); `serve` binds only the values. A supervised instance binds no socket (plan 9-1, ruling 20).
+        // spec 8.13); `serve` binds only the values. A supervised instance binds no socket and has no JS listener: a bundle
+        // with one was refused before the database opened (plan 9-1, ruling 20).
         let binds = if settings.js_listener_defaults && port.is_some() {
             listener_settings::with_defaults(&requested_binds, &js_defined)
         } else {
@@ -2236,7 +2234,7 @@ mod tests {
     /// A restore that was cut in its switch leaves its marker, and the lock refuses until a restore finishes it.
     #[test]
     fn a_cut_restore_stops_every_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let data = dir.path().join("data");
         super::lock_data_dir(&data).expect("a data directory with no marker is locked");
         std::fs::create_dir_all(data.join("restore")).unwrap();
@@ -2255,31 +2253,16 @@ mod tests {
     }
 
     /// A child that holds a copy of the descriptor of the lock does not keep the lock after the drop. A child that
-    /// another thread spawns holds such a copy until its exec; here the copy is its stdin, so it stays until the kill.
+    /// another thread spawns holds such a copy until its exec; here the copy stays until the kill.
     #[test]
     fn a_child_with_a_copy_of_the_descriptor_does_not_keep_the_lock() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        /// Kills and waits for the child also when the test panics, so that no `sleep` stays.
-        struct Reaped(std::process::Child);
-        impl Drop for Reaped {
-            fn drop(&mut self) {
-                // The child can be gone already; the kill then fails, and the wait still reaps it.
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = dir.path().join("data");
         let lock = super::lock_data_dir(&data).unwrap();
-        let copy = lock.file.try_clone().unwrap();
-        let child = {
-            let mut command = std::process::Command::new("/bin/sleep");
-            command.arg("600").stdin(copy).stdout(std::process::Stdio::null());
-            Reaped(command.spawn().unwrap())
-        };
+        let child = ferrobase_testlog::ChildWithCopy::start(&lock.file);
         drop(lock);
         let again = super::lock_data_dir(&data).map(drop).map_err(|error| error.to_string());
         drop(child);
@@ -2322,11 +2305,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_build_past_a_bound_of_react_compiler_logs_one_restart_warning() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         copy_dir(&manifest.join("../ferrobase-build/tests/fixture-react-compiler"), app.path());
         std::os::unix::fs::symlink(manifest.join("../../example/node_modules").canonicalize().unwrap(), app.path().join("node_modules"))
             .unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         // A build of a fresh app: no data directory, so no operator rows.
@@ -2355,7 +2338,7 @@ mod tests {
     /// are 503).
     #[test]
     fn a_release_that_the_load_does_not_find_is_an_error_line_not_a_stop() {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         std::fs::create_dir_all(data.path().join("ota")).unwrap();
         std::fs::write(data.path().join("ota/index.json"), "{").unwrap();
         let log = crate::test_log::Capture::start();
@@ -2379,7 +2362,7 @@ mod tests {
     #[test]
     fn ota_v1_is_reserved_only_with_a_native_flag_or_a_line() {
         let service = |index: Option<&str>| {
-            let data = tempfile::tempdir().unwrap();
+            let data = ferrobase_testlog::private_tempdir();
             if let Some(index) = index {
                 std::fs::create_dir_all(data.path().join("ota")).unwrap();
                 std::fs::write(data.path().join("ota/index.json"), index).unwrap();

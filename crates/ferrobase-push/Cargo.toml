@@ -51,7 +51,7 @@ tracing.workspace = true
 nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
-tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The fact test B3 and the tests of the test servers (ES256 and RS256 with the test keys).
 p256.workspace = true
 rcgen.workspace = true

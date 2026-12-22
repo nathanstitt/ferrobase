@@ -116,7 +116,7 @@ fn example_user_ids() -> Vec<String> {
 
 #[tokio::test]
 async fn the_quick_start_of_the_readme_signs_in_its_first_user() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let users = quick_start_create_users();
     let ids: Vec<String> = users.iter().map(|user| value_of(&user.args, "--id")).collect();
     assert_eq!(ids, example_user_ids(), "the quick start creates the fixed users of the example");
@@ -708,7 +708,7 @@ fn the_code_blocks_of_the_server_code_section_compile() {
     assert!(blocks.len() > 5, "the section has {} blocks of code", blocks.len());
     let client = Path::new(ROOT).join("client");
     let fixture = client.join("tests/fixtures/server");
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_tree(&fixture, app.path());
     std::fs::create_dir_all(app.path().join("node_modules/@ferrobase")).unwrap();
     std::os::unix::fs::symlink(client.canonicalize().unwrap(), app.path().join("node_modules/@ferrobase/client")).unwrap();

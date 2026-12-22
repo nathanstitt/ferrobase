@@ -330,7 +330,7 @@ mod tests {
             format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{mappings}"}}"#)
         };
         let code = "x".repeat(500_000);
-        let bundle = |map: String| crate::Bundle::single(ferrobase_data::PackageName::core(), code.clone(), Some(map), "b");
+        let bundle = |map: String| crate::Bundle::single(ferrobase_data::PackageName::builtin(), code.clone(), Some(map), "b");
         let over = bundle(tokens(2_000_001));
         let (logs, read) = ferrobase_testlog::capture(|| StackMap::of_bundle(&over));
         assert!(matches!(read, Ok(None)), "the map was read: {:?}", read.map(|map| map.map(|map| map.token_count())));

@@ -73,7 +73,7 @@ async fn start(native: bool) -> (Harness, TestCa) {
 
 /// As [`start`], with the options that `edit` changes.
 async fn start_with(native: bool, edit: impl FnOnce(&mut ferrobase::dev::session::SessionOptions)) -> (Harness, TestCa) {
-    let ca_dir = dev::private_tempdir();
+    let ca_dir = ferrobase_testlog::private_tempdir();
     let (ca, certificate) = prepare(&ca_dir.path().join("dev-ca"), None, time::OffsetDateTime::now_utc()).unwrap();
     let key_pem = std::fs::read_to_string(ca_dir.path().join("dev-ca/ca.key")).unwrap();
     let ca_key_text = key_pem.lines().find(|line| !line.starts_with("-----")).unwrap().to_string();
@@ -164,7 +164,7 @@ async fn https_and_wss_work_with_the_ca() {
 async fn a_client_that_does_not_trust_the_ca_fails_the_handshake() {
     let (h, _ca) = start(false).await;
     let port = h.tls_port.unwrap();
-    let other = dev::private_tempdir();
+    let other = ferrobase_testlog::private_tempdir();
     let other_ca = DevCa::load_or_create(&other.path().join("dev-ca"), time::OffsetDateTime::now_utc()).unwrap();
     let error = handshake(&connector(other_ca.cert_der(), rustls::DEFAULT_VERSIONS), port, "localhost").await.expect_err("a handshake");
     // The two CAs have one subject, so rustls finds the other CA and refuses its signature.
@@ -176,7 +176,7 @@ async fn a_client_that_does_not_trust_the_ca_fails_the_handshake() {
 /// a client of each version gets that version.
 #[tokio::test]
 async fn the_server_config_has_tls_1_2_and_1_3_only() {
-    let ca_dir = dev::private_tempdir();
+    let ca_dir = ferrobase_testlog::private_tempdir();
     let (ca, certificate) = prepare(&ca_dir.path().join("dev-ca"), None, time::OffsetDateTime::now_utc()).unwrap();
     let config = server_config(certificate).unwrap();
     let text = format!("{config:?}");
@@ -375,7 +375,7 @@ where
 /// already; this is the second wall.)
 #[test]
 fn a_tls_start_with_a_public_address_is_refused() {
-    let ca_dir = dev::private_tempdir();
+    let ca_dir = ferrobase_testlog::private_tempdir();
     let error = prepare(&ca_dir.path().join("dev-ca"), Some("8.8.8.8".parse().unwrap()), time::OffsetDateTime::now_utc())
         .expect_err("a public address");
     let text = format!("{error:#}");

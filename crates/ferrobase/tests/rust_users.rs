@@ -11,7 +11,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::Stdio;
 
-use common::{PUBLIC_URL, Server, example_copy, ferrobase, ferrobase_test, private_dir, start_command};
+use common::{PUBLIC_URL, Server, example_copy, ferrobase, ferrobase_test, start_command};
 use serde_json::{Value, json};
 
 const PASSWORD: &str = "a long password of a cli user";
@@ -90,7 +90,7 @@ fn disable_events(data: &Path, user: &str) -> Vec<(Option<String>, Value)> {
 /// are the enabled owner and admin, by id.
 #[test]
 fn the_handle_disables_and_lists_admins() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path());
     let owner = create(data.path(), "owner@example.test", "owner");
     let admin = create(data.path(), "admin@example.test", "admin");

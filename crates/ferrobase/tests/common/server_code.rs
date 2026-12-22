@@ -95,8 +95,7 @@ pub fn fixture_copy(fixture: &str) -> tempfile::TempDir {
 /// installs the packages of the boards fixture, and its links are relative): the copy links the example's, which has
 /// the same packages.
 pub fn fixture_copy_of(dir: &Path) -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt as _;
-    let app = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         if entry.file_name() == "node_modules" {

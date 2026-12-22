@@ -121,7 +121,7 @@ fn a_record_takes_an_update_whose_groups_and_frameworks_it_links() {
 /// A generated app with its `node_modules` (the example's One, with its catalog) and a route that reads
 /// `One.Location` (the group `maps`).
 fn app() -> (tempfile::TempDir, PathBuf) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     write_app(&app, &Spec { routes: KIND_ROUTES, seed: 1 }).unwrap();
     link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {
@@ -159,7 +159,7 @@ fn options(platform: Platform, fingerprint: Option<String>) -> NativeOptions {
 }
 
 async fn build(app: &Path, platform: Platform, fingerprint: Option<String>) -> Result<ferrobase_build::NativeManifest, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     build_native(app, &out.path().join("native"), &options(platform, fingerprint)).await.map(|o| o.manifest)
 }
 
@@ -170,7 +170,7 @@ fn write_route(app: &Path, file: &str, read: &str) {
 
 /// The plain JavaScript of a build of `app` for `platform` (not minified).
 async fn bundle_code(app: &Path, platform: Platform) -> String {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("native");
     build_native(app, &dir, &options(platform, None)).await.unwrap();
     std::fs::read_to_string(dir.join("bundle.js")).unwrap()
@@ -199,7 +199,7 @@ async fn the_member_rewrite_runs_in_the_ios_bundle_only() {
     assert!(ios.contains("watchPosition"), "the iOS bundle lost the location namespace, which the app reads");
     let android = bundle_code(&app, Platform::Android).await;
     assert!(android.contains("printPdf"), "the Android bundle has no One object: it was rewritten");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let web =
         ferrobase_build::build_web(&app, out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await.unwrap();
     let scripts: Vec<String> =

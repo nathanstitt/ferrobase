@@ -11,7 +11,7 @@ use crate::common;
 
 use std::path::Path;
 
-use common::{PUBLIC_URL, Server, auth_json, example_copy, ferrobase_test, private_dir, start_command, token_for};
+use common::{PUBLIC_URL, Server, auth_json, example_copy, ferrobase_test, start_command, token_for};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
 use serde_json::{Value, json};
 
@@ -112,7 +112,7 @@ fn changes(seen: &Value) -> Vec<(String, String)> {
 /// and no change of `users`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_package_follows_group_writes() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path());
     create(data.path(), "admin", "admin");
     let mut boss = socket(&server, data.path(), "admin").await;
@@ -155,7 +155,7 @@ fn deletes(seen: &Value) -> Vec<(String, String)> {
 /// batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_package_follows_cascade_deletes_of_memberships() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path());
     create(data.path(), "admin", "admin");
     let mut boss = socket(&server, data.path(), "admin").await;
@@ -194,7 +194,7 @@ async fn a_package_follows_cascade_deletes_of_memberships() {
 /// of `next` with no batch. The test writes an item after it sees that; the first batch then holds the item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follow_waits_for_a_commit() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path());
     let mut bob = socket(&server, data.path(), "bob").await;
 

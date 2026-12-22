@@ -47,7 +47,7 @@ fn names(dir: &Path) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_dropped_after_any_number_of_polls_leaves_no_staging_directory_and_the_output_as_it_was() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let parent = work.path().join("site");
     std::fs::create_dir(&parent).unwrap();
@@ -88,7 +88,7 @@ async fn a_build_dropped_after_any_number_of_polls_leaves_no_staging_directory_a
 /// is written, no staging directory is left, and an earlier output is as it was.
 #[tokio::test]
 async fn a_cancelled_token_stops_the_build_before_the_swap_and_leaves_nothing() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let parent = work.path().join("site");
     std::fs::create_dir(&parent).unwrap();

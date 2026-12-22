@@ -116,7 +116,7 @@ fn server_before(
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     let job_settings = change(JobSettings::for_pool(&settings));
     let options = Options {

@@ -28,7 +28,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use common::{PUBLIC_URL, copy_dir, ferrobase, guarded_output, private_dir, serve_command, start_app, start_command_ready};
+use common::{PUBLIC_URL, copy_dir, ferrobase, guarded_output, serve_command, start_app, start_command_ready};
 use ferrobase::shard::{OpenRequest, OrgName, Shard, serve_http};
 use ferrobase_sync::test_support::HANG_GUARD;
 use http_body_util::{BodyExt as _, Full};
@@ -52,7 +52,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
@@ -224,11 +224,11 @@ impl Org {
     }
 
     fn with_set(name: &str, more: &[(&str, &str)]) -> Org {
-        let supervisor = private_dir();
+        let supervisor = ferrobase_testlog::private_tempdir();
         write_private(&supervisor.path().join("supervisor.env"), "");
         let mut set: BTreeMap<String, String> = more.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect();
         set.insert("http.publicUrl".to_string(), PUBLIC_URL.to_string());
-        Org { name: name.to_string(), data: private_dir(), supervisor, set }
+        Org { name: name.to_string(), data: ferrobase_testlog::private_tempdir(), supervisor, set }
     }
 
     fn org(&self) -> OrgName {
@@ -268,7 +268,7 @@ impl Org {
 async fn prebuilt(app: &Path, org: &Org) -> tempfile::TempDir {
     let (app, data, flags) = (app.to_path_buf(), org.data().to_path_buf(), org.build_flags());
     blocking(move || {
-        let out = private_dir();
+        let out = ferrobase_testlog::private_tempdir();
         let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
         built(&app, &data, out.path(), &flags);
         out
@@ -286,7 +286,7 @@ struct Scene {
 impl Scene {
     fn start() -> Scene {
         let shard = Arc::new(Shard::new(Default::default(), ferrobase_log::LogRoutes::new(false), common::in_process::convert_worker()));
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let socket = dir.path().join("http.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         ferrobase_log::spawn(serve_http(listener, Arc::clone(&shard)));
@@ -355,19 +355,19 @@ async fn opened_once(scene: &Scene, app: &Path, org: &Org) {
 #[test]
 fn build_with_data_matches_the_serve_build() {
     let fixture = Fixture::new();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     write_private(&data.path().join(".env"), &format!("{PUBLIC_NAME}=hello\n"));
     drop(start_app(&fixture.app(), data.path()));
     package(Some(&fixture.app()), data.path(), &["install", &fixture.spec("extra-1.0.0")]).done();
     let (server, served) = serve_with_build_id(&fixture.app(), data.path(), &[]);
     // A data directory that a server holds is refused: its set can change while the build reads it.
-    let held = build_data(&fixture.app(), data.path(), private_dir().path(), &[]);
+    let held = build_data(&fixture.app(), data.path(), ferrobase_testlog::private_tempdir().path(), &[]);
     assert_eq!((held.code, held.json()["error"]["code"].as_str()), (Some(1), Some("data_dir_locked")), "{}", held.stdout);
     drop(server);
     let written: Value = serde_json::from_slice(&std::fs::read(data.path().join("build/build.json")).unwrap()).unwrap();
     assert_eq!(written["buildId"].as_str(), Some(served.as_str()), "serve wrote its build into <data>/build");
 
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let mut command = ferrobase(&["build", "--app", path_text(&fixture.app()), "--data", path_text(data.path())]);
     command.args(["--out", path_text(out.path()), "--json"]).env(PUBLIC_NAME, "from the process").env("FERROBASE_PUBLIC_OTHER", "x");
     let run = Run::of(&mut command);
@@ -380,12 +380,12 @@ fn build_with_data_matches_the_serve_build() {
 
     // The twin of the env: another value in <data>/.env is another build, for serve and for build --data alike.
     write_private(&data.path().join(".env"), &format!("{PUBLIC_NAME}=another\n"));
-    let other = built(&fixture.app(), data.path(), private_dir().path(), &[]);
+    let other = built(&fixture.app(), data.path(), ferrobase_testlog::private_tempdir().path(), &[]);
     assert_ne!(other["buildId"].as_str(), Some(served.as_str()), "the value of <data>/.env is in the build");
     let (_, served_other) = serve_with_build_id(&fixture.app(), data.path(), &[]);
     assert_eq!(other["buildId"].as_str(), Some(served_other.as_str()), "serve reads the same value");
 
-    let (empty, base_out) = (private_dir(), private_dir());
+    let (empty, base_out) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let base = built(&fixture.app(), empty.path(), base_out.path(), &[]);
     assert_ne!(base["buildId"].as_str(), Some(served.as_str()), "the base set alone is another build");
 
@@ -394,7 +394,7 @@ fn build_with_data_matches_the_serve_build() {
     let app = fixture.app();
     for option in ["--no-minify", "--no-react-compiler", "--source-maps"] {
         let mut args = vec!["build", "--app", path_text(&app), "--data", path_text(empty.path()), "--out"];
-        let (out, maps) = (private_dir(), private_dir());
+        let (out, maps) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
         args.extend([path_text(out.path()), option]);
         if option == "--source-maps" {
             args.push(path_text(maps.path()));
@@ -402,7 +402,7 @@ fn build_with_data_matches_the_serve_build() {
         assert_eq!(Run::of(&mut ferrobase(&args)).code, Some(2), "{option}");
     }
     for more in [&["--set", "auth.managerRoles=admin"][..], &["--env-file", "/x"], &["--allow-acl"]] {
-        let out = private_dir();
+        let out = ferrobase_testlog::private_tempdir();
         let mut args = vec!["build", "--app", path_text(&app), "--out", path_text(out.path())];
         args.extend(more);
         assert_eq!(Run::of(&mut ferrobase(&args)).code, Some(2), "{more:?} with no --data");
@@ -501,7 +501,7 @@ async fn a_build_of_other_inputs_is_refused() {
     scene.open(&beta, &fixture.app(), with_roles.path()).await;
 
     // A build of `ferrobase build` (no data directory) has no inputs.
-    let (app, out) = (fixture.app(), private_dir());
+    let (app, out) = (fixture.app(), ferrobase_testlog::private_tempdir());
     let out_path = out.path().to_path_buf();
     let run =
         blocking(move || Run::of(&mut ferrobase(&["build", "--app", path_text(&app), "--out", path_text(&out_path), "--json"]))).await;
@@ -578,7 +578,7 @@ async fn a_package_operation_in_a_shard_is_refused() {
     scene.stop().await;
 
     // The twin: `serve` of the app source runs the same install live, through its control socket.
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(&fixture.app(), data.path());
     package(Some(&fixture.app()), data.path(), &["install", &extra]).done();
     drop(server);
