@@ -251,6 +251,24 @@ fn a_direct_reach_does_not_stay_locked_by_a_child() {
     assert_eq!(again, "direct", "the copy of the descriptor in the child kept the lock after the drop");
 }
 
+/// A direct reach (the first step of a CLI command such as `ferrobase seed`) makes the data directory and its lock file
+/// for this user only, whatever the umask of the process: a later start found them open to the group and to others,
+/// closed them, and logged a warning.
+#[test]
+fn a_direct_reach_makes_a_private_data_directory_and_lock() {
+    let base = ferrobase_testlog::private_tempdir();
+    let data = base.path().join("a").join("data");
+    let short = short_base();
+    std::fs::set_permissions(short.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let dirs = vec![short.path().join("s")];
+    let Ok(control::Reach::Direct(lock)) = control::reach_with(&data, &dirs) else {
+        panic!("no server runs, so the reach is direct");
+    };
+    let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).expect("a path").permissions().mode() & 0o777;
+    assert_eq!((mode(&base.path().join("a")), mode(&data), mode(&data.join("lock"))), (0o700, 0o700, 0o600));
+    drop(lock);
+}
+
 /// Review 19, item 2 (probe R2): the server and the CLI decide "long" or "short" from the canonical data path. A
 /// server started with a long path that is a link to a short directory binds `<data>/control.sock` of the short
 /// directory, and the CLI reaches it by the short path and by the long path.

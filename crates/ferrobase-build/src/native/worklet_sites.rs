@@ -27,7 +27,8 @@
 //!
 //! At a version change of `swc_react_native_worklets`:
 //! 1. Diff `src/hooks.rs`, `src/gestures.rs`, `src/autoworkletization.rs`, `src/referenced_worklets.rs` and
-//!    `src/directives.rs` of the new version against the old one, and apply each change here.
+//!    `src/directives.rs` of the new version against the old one, and apply each change here. The gate of the
+//!    worklets pass ([`may_have_sites`]) reads the same tables: a new kind of position needs its words there too.
 //! 2. Read the order of the passes in `WorkletsVisitor::visit_mut_module` and `visit_mut_script`
 //!    (`src/worklet_pass.rs`): the resolver, then `Definitions`, then `add_directives_to_known_callbacks`, after the
 //!    file directive and the worklet classes. A new pass before the detection must be here too.
@@ -96,6 +97,32 @@ const FUNCTION_HOOKS: &[(&str, &[usize])] = &[
     ("runOnRuntimeSyncWithId", &[1]),
     ("scheduleOnRuntimeWithId", &[1]),
 ];
+
+/// Whether `code` can hold an auto-worklet position, by its words (runs of `[A-Za-z0-9_$]`): a function hook or an
+/// object hook name; a gesture builder method with the words `Gesture` and a gesture object; or `withCallback` with a
+/// layout animation. The gate of the worklets pass reads it (`swc::needs_worklets`): the transform marks no function
+/// in a text with none of these words, so a file that it refuses gets no change from the pass. A word in a string or
+/// a comment counts too: the gate takes more files than the transform marks, never fewer.
+pub(crate) fn may_have_sites(code: &str) -> bool {
+    let (mut gesture_method, mut gesture, mut gesture_object, mut callback, mut animation) = (false, false, false, false, false);
+    for word in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
+        if word.is_empty() {
+            continue;
+        }
+        if FUNCTION_HOOKS.iter().any(|(hook, _)| *hook == word) || is_object_hook(word) {
+            return true;
+        }
+        gesture_method |= GESTURE_BUILDER_METHODS.contains(&word);
+        gesture |= word == "Gesture";
+        gesture_object |= GESTURE_OBJECTS.contains(&word);
+        callback |= LAYOUT_ANIM_CALLBACKS.contains(&word);
+        animation |= LAYOUT_ANIMATIONS.contains(&word);
+        if (gesture_method && gesture && gesture_object) || (callback && animation) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Hooks whose worklet argument is an object literal of handlers.
 fn is_object_hook(name: &str) -> bool {
@@ -641,5 +668,40 @@ impl Visit for Edits<'_> {
             }
         }
         arrow.visit_children_with(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_have_sites;
+
+    #[test]
+    fn a_word_is_a_whole_run_of_identifier_characters() {
+        assert!(may_have_sites("x=useAnimatedStyle(f)"));
+        assert!(may_have_sites("R.runOnUI(f)"));
+        assert!(!may_have_sites("$useAnimatedStyle(f)"));
+        assert!(!may_have_sites("useAnimatedStyle$(f)"));
+        assert!(!may_have_sites("_runOnUI(f)"));
+        assert!(!may_have_sites("runOnUI_(f)"));
+        assert!(!may_have_sites("myuseAnimatedStyle(f)"));
+        assert!(may_have_sites("Gesture.Pan().onUpdate(f)"));
+        assert!(!may_have_sites("Gesture.Pan().xonUpdate(f)"));
+        assert!(!may_have_sites("Gesture.Pan$().onUpdate(f)"));
+        assert!(!may_have_sites("_Gesture.Pan().onUpdate(f)"));
+        assert!(may_have_sites("FadeIn.withCallback(f)"));
+        assert!(!may_have_sites("FadeIn.withCallback_(f)"));
+        assert!(!may_have_sites(""));
+    }
+
+    #[test]
+    fn a_gesture_needs_all_three_words_and_an_animation_both() {
+        assert!(!may_have_sites("Gesture.Pan()"));
+        assert!(!may_have_sites("Other.Pan().onUpdate(f)"));
+        assert!(!may_have_sites("Gesture.Other().onUpdate(f)"));
+        // The words may come in any order and anywhere in the text.
+        assert!(may_have_sites("x.onEnd(f)\nconst g = Gesture\nTap"));
+        assert!(!may_have_sites("withCallback(f)"));
+        assert!(!may_have_sites("FadeIn.duration(1)"));
+        assert!(may_have_sites("LinearTransition\nwithCallback"));
     }
 }

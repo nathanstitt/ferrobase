@@ -6,10 +6,11 @@
 # else the AVD FERROBASE_E2E_AVD (default Medium_Phone) on port FERROBASE_E2E_EMULATOR_PORT (default 5554), started
 # with no window and stopped at the end.
 
+# The values below that only the runners read (run.sh, run-dev.sh, trust-check.sh) are exported: they are the
+# interface of this file, and a check of this file alone (shellcheck) sees that they are used outside it.
 BINARY="$HERE/bin/fixture-release.apk"
-RECORD="$BINARY.record"
 # The debug binary (build-binaries.sh android debug): no embedded bundle; it loads its bundle from the dev server.
-DEBUG_BINARY="$HERE/bin/fixture-debug.apk"
+export DEBUG_BINARY="$HERE/bin/fixture-debug.apk"
 ANDROID_AVD="${FERROBASE_E2E_AVD:-Medium_Phone}"
 # The end of the app's process in a step's window (the ActivityManager line, or a Java crash). An ActivityManager
 # line is in the system buffer and can come after the end marker (main buffer), so the runner also asks the device
@@ -18,10 +19,10 @@ APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPT
 # A fatal error of the app. The log has all processes (a crash of Google Play services on the emulator was seen in a
 # run), so a Java crash counts by the `Process: <app id>, PID:` line that follows its FATAL EXCEPTION line, and React
 # Native's own fatal lines by their tag.
-APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
+export APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
 # The host's loopback as the app reaches it (the sync and update servers of run.sh): the emulator's alias of the
 # host's 127.0.0.1.
-HOST_LOOPBACK=10.0.2.2
+export HOST_LOOPBACK=10.0.2.2
 
 platform_tools() {
     [ -n "${ANDROID_HOME:-}" ] || fail_setup "set ANDROID_HOME to the Android SDK"
@@ -136,10 +137,14 @@ install_clean() {
 # host for the whole run keeps them: it starts before the runner's begin marker and replays the buffers from their
 # start, so it cannot miss a line by a late connect. console.error is the logcat tag ReactNativeJS; React Native's
 # own errors are ReactNative, a crash is AndroidRuntime, and the end of the app's process is an ActivityManager line.
+# The lines of Maestro's driver (its instrumentation: AndroidJUnitRunner, TestRunner; the driver: Maestro) are kept
+# too: in the first diagnosis run of G39 the instrumentation ended at once after `start instr` and Maestro waited for
+# the driver until its timeout, and the log had nothing that said why.
 LOG_READER_PID=
 log_reader_start() {
     LOG_FILE="$RUN/logcat.txt"
-    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
+    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I AndroidJUnitRunner:V \
+        TestRunner:V Maestro:V '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
     LOG_READER_PID=$!
 }
 # The wait takes the end of the reader here, so that bash does not print its job notice ("Terminated") later into

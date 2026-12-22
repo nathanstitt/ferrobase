@@ -1686,13 +1686,19 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ferrobase_convert::worker::WORKER_ARG)) {
         return ferrobase_convert::worker::run();
     }
+    // Server JS runs on UTC (lane js-utc): with any other `TZ`, the binary execs itself with `TZ=UTC` here, before any
+    // thread and any descriptor. The worker above runs no JS and keeps its empty environment, so it is not started again.
+    if let Some(code) = ferrobase::utc_zone::exec_on_utc() {
+        return code;
+    }
     // A shard closes each inherited descriptor above 2 before its runtime, with one thread and before any package or JS
     // code: an org's code, a convert worker or another child must not get a descriptor that the parent leaked (plan 9-2,
     // checklist 41, ruling R-6-D1b). The router passes no descriptor on purpose (the shard binds its own sockets), so
     // there is no list of descriptors to keep; a parent that passes one later must add that list here.
     // The order of the first steps of `main` (plan 9-2, R-9-UTC): the convert-worker check, then the re-exec with
-    // `TZ=UTC` of the lane js-utc, then this close. An exec keeps the inherited descriptors, so the close still sees
-    // them. The router starts each shard with `TZ=UTC`, so a shard skips that exec.
+    // `TZ=UTC` above, then this close. The exec of `exec_on_utc` (`Command::exec`) keeps each inherited descriptor as it
+    // is (it sets no close-on-exec flag on one and closes none), so after an exec the close still sees them. The router
+    // starts each shard with `TZ=UTC`, so a shard of the router does not exec there.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("shard"))
         && let Err(error) = ferrobase_spawn::close_inherited_fds()
     {

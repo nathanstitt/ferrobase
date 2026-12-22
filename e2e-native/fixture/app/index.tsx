@@ -70,6 +70,9 @@ export default function Home() {
             <Link testID="go-packages" href="/packages">
                 <Text>Packages</Text>
             </Link>
+            <Link testID="go-safe-area" href="/safe-area">
+                <Text>Safe area</Text>
+            </Link>
         </View>
     )
 }

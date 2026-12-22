@@ -1163,9 +1163,17 @@ pub fn reach_with(data: &Path, dirs: &[PathBuf]) -> AuthResult<Reach> {
     if let Some(stream) = connect()? {
         return Ok(Reach::Socket(stream));
     }
-    std::fs::create_dir_all(data).map_err(|error| AuthError::storage(format!("cannot make {}: {error}", data.display())))?;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    // For this user only, whatever the umask: the command's check of the data directory comes later, and would else find
+    // the directory and the lock open to others, close them and warn.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data)
+        .map_err(|error| AuthError::storage(format!("cannot make {}: {error}", data.display())))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .truncate(false)
         .write(true)

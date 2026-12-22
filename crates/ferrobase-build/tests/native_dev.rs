@@ -1004,3 +1004,34 @@ async fn the_footer_does_not_move_a_source_position() {
     }
     dev.close().await.unwrap();
 }
+
+/// G42 in dev: an app that does not list `react-native-safe-area-context` gets One's own copy, as One aliases it.
+#[tokio::test]
+async fn safe_area_unlisted_resolves_to_ones_copy_in_dev() {
+    let app = App::new();
+    // Not `app/safe-area.tsx`: the fixture has the routes of `app/safe-area/` (e2e-native/maestro/safe-area.yaml).
+    app.write(
+        "app/safe-area-probe.tsx",
+        "import { Stack, useSafeAreaInsets as oneInsets } from 'one'
+import { useSafeAreaInsets as npmInsets } from 'react-native-safe-area-context'
+export default function SafeAreaProbe() {
+    console.log('MARKER_SAFE_AREA_PROBE', npmInsets === oneInsets)
+    return <Stack />
+}
+",
+    );
+    let (dev, task) = start(&app).await;
+    // `chunk` fails with the errors of the task when it has any.
+    let chunk = chunk(Platform::Ios, &task);
+    assert!(chunk.contains("MARKER_SAFE_AREA_PROBE"), "the route is not in the chunk");
+    assert!(!chunk.contains("RNCSafeAreaProvider"), "the chunk has RNCSafeAreaProvider of the npm package");
+    // The dev chunk has no `//#region` lines: Rolldown puts a `// <module id>` line before the code of each module.
+    let ids: Vec<&str> =
+        chunk.lines().filter_map(|line| line.strip_prefix("// ")).filter(|rest| rest.contains('/') && !rest.contains(' ')).collect();
+    assert!(ids.contains(&"app/safe-area-probe.tsx"), "no module line of the route among {} module lines", ids.len());
+    let safe: Vec<&&str> = ids.iter().filter(|id| id.contains("safe")).collect();
+    assert!(ids.iter().any(|id| id.contains("one/dist/esm/safe-area-context/")), "no module of One's safe area copy: {safe:?}");
+    let npm: Vec<&&str> = ids.iter().filter(|id| id.contains("react-native-safe-area-context")).collect();
+    assert!(npm.is_empty(), "modules of the npm package: {npm:?}");
+    dev.close().await.unwrap();
+}

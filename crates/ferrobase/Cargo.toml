@@ -149,9 +149,10 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only. `fs` and `user`: the umask and the owner of the data
-# directory (review 11, item 2); `user` is also the owner of the directory of the development CA.
+# directory (review 11, item 2); `user` is also the owner of the directory of the development CA. `process`: the
+# safe `prctl(PR_SET_NAME)` of `utc_zone`, which names the process after its binary again after the exec.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user"] }
+nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user", "process"] }
 
 [dev-dependencies]
 rquickjs.workspace = true

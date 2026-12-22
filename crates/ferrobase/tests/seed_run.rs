@@ -119,7 +119,7 @@ fn a_job_that_fails() {
     assert!(jobs.iter().all(|job| job["state"] == "failed" && job["attempts"] == 1), "{jobs:?}");
 }
 
-/// R5: `seed.clock = today` starts `Date` at the midnight of the day of the system; the ids do not change.
+/// R5: `seed.clock = today` starts `Date` at UTC noon of the day of the system; the ids do not change.
 #[test]
 fn today_dates() {
     let app = fixture_app();
@@ -131,7 +131,7 @@ fn today_dates() {
     let notes = table(&db_of(today.path()), "demo_notes");
     for note in &notes {
         let stamp = note["stamp"].as_i64().unwrap();
-        assert!((1_798_934_400_000..=1_798_934_401_000).contains(&stamp), "{note:?}");
+        assert!((1_798_977_600_000..=1_798_977_601_000).contains(&stamp), "{note:?}");
     }
     assert_eq!(column(&notes, "id"), column(&table(&db_of(fixed.path()), "demo_notes"), "id"));
     assert_eq!(column(&table(&db_of(today.path()), "users"), "id"), column(&table(&db_of(fixed.path()), "users"), "id"));

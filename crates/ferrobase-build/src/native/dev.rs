@@ -28,6 +28,7 @@ use super::{
     Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
     entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
@@ -229,8 +230,9 @@ impl std::ops::Deref for Core {
 
 /// The lowering step for a whole chunk or a patch: the ESM text of the dev engine becomes the script that Hermes runs
 /// (`swc::hermes_dev_text`: no `export`, no `import.meta`, the runtime's `import()` through the shell's loader, the
-/// modules in a function scope after the prelude), and block scoping becomes function scoping, so that a closure made
-/// in a loop of Hermes reads the value of its own turn. The notice of the prelude stays the first line.
+/// modules in a function scope after the prelude), async functions and generators become generators that helpers
+/// wrap, because Hermes has no async generators, and block scoping becomes function scoping, so that a closure made in
+/// a loop of Hermes reads the value of its own turn. The notice of the prelude stays the first line.
 ///
 /// # Errors
 ///
@@ -459,6 +461,7 @@ impl Core {
         let (native_name, name_warning) = if plain.is_some() { (app_name(&app), None) } else { native_app_name(&app)? };
         let defines = client_defines(target, &native_name, &public, EnvMode::Development);
         let worklets_version = worklets_version(&app)?;
+        let absorbed = AbsorbedAliases::of_app(&app, Side::Native)?;
         let uniwind = Uniwind::detect(&app)?;
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
@@ -495,6 +498,7 @@ impl Core {
             defines: &defines,
             worklets_version: worklets_version.as_deref(),
             uniwind: uniwind.as_ref(),
+            absorbed: &absorbed,
             css_entries: &css_entries,
             styles: &styles,
             resolutions: &resolutions,

@@ -1,4 +1,5 @@
-# react-native-gesture-handler: a tap gesture on the box counts one tap.
+# react-native-gesture-handler: a tap gesture on the box counts one tap. A swipe on the pan box counts one pan; the
+# pan's callbacks run on the UI runtime, so this step fails when a worklet of gesture-handler is not a worklet (G43).
 appId: ${APP_ID}
 ---
 - clearState
@@ -10,4 +11,10 @@ appId: ${APP_ID}
 - tapOn:
     id: "gesture-box"
 - assertVisible: "tap:1"
+- assertVisible: "pan:0"
+- swipe:
+    from:
+      id: "pan-box"
+    direction: RIGHT
+- assertVisible: "pan:1"
 - runFlow: mark.yaml

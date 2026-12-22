@@ -327,6 +327,8 @@ export default defineManifest({
 <app>/
     package.json            # "ferrobase": { "packages": ["mail", "@acme/ferrobase-crm"] }
     app/                    # the shell's own client routes (One file routes)
+    users.ts                # optional: the extra fields of the built-in collection users
+    migrations/             # the app's own migrations: only the extra fields of users
     packages/
         notes/
             manifest.ts
@@ -342,6 +344,7 @@ export default defineManifest({
 - Each directory of `packages/` with a `manifest.ts` is a package of the base set, of source `local`. A directory with no `manifest.ts` is an error (`manifest_missing`): a package that has no manifest is a mistake, not a choice.
 - `ferrobase.packages` in `package.json` lists the other packages of the base set. An entry with `@` or `/` is an npm package that the developer installed into `node_modules` with the package manager of the app. A bare name is a Rust package of the binary.
 - `<app>/server/` is removed. Its code moves into the server entry of a package. The example app's `server/` moves to `example/packages/notes/server/`.
+- `users.ts` declares the extra fields of `users`; `ferrobase migrate generate --package app` writes their migrations into `migrations/`; the ledger owner is `app`; built-in files run first, then the app files, then the packages. An app file may only add or drop its own columns of `users` (`app_file_refused`). The name `app` is reserved, so no package has it. The main README has the section "Extra fields of users".
 
 ### 11.2 The data directory
 
@@ -557,7 +560,7 @@ export default defineSeed(async (ctx) => {
 
 ### 15.3 Determinism
 
-- **The clock.** The seed clock starts at `2026-01-01T00:00:00.000Z` and moves 1 ms at each read. A test that needs another time sets the server clock with the control endpoint of the test server (sub-project 8).
+- **The clock.** The seed clock starts at `2026-01-01T00:00:00.000Z` (`seed.clock = fixed`, the default; `today` and a day `YYYY-MM-DD` start at 12:00 UTC of their day, see ruling 4 of plan 4d below) and moves 1 ms at each read. A test that needs another time sets the server clock with the control endpoint of the test server (sub-project 8).
 - **The random source.** A ChaCha20 generator for each package, seeded with the SHA-256 of `ferrobase-seed/1/<package>`. `newId()` uses the seed clock and this source, so the ids of one seed are the same at each run.
 - **The writer.** The seeds run on one write runtime, one at a time, so the commit order and the sequence numbers are the same at each run.
 - `after` hooks and jobs that seeds enqueue run to the end before the snapshot is taken, in the order of the job table. A job that fails stops the seeding.
@@ -756,7 +759,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 27. Ruling: uninstall drops the data (master spec), with a backup and a plan that lists rows — the master spec; a kept table would block a reinstall of another version — an operator who wanted the data back restores the backup.
 28. Ruling: protocol 7: `hello.schemaVersion`, `hello.build`, the close code 4005; each swap closes each socket **[hard]** — the master spec refuses old clients; 5c gave this to sub-project 4 — each operation reloads each client one time, also for a server-only change.
 29. Ruling: an operator operation that adds a native module is refused unless `--new-store-binary` — a phone cannot load a bundle that needs a module that it lacks — an operator who wants the module must ask for it.
-30. Ruling: the seed clock starts at `2026-01-01T00:00:00Z` and moves 1 ms at each read; the random source is ChaCha20 for each package from a fixed label **[hard]** — the same ids and data at each run, so tests can name them — seeded dates are old in a demo; tests that compare times must set the server clock.
+30. Ruling: the seed clock starts at `2026-01-01T00:00:00Z` and moves 1 ms at each read; the random source is ChaCha20 for each package from a fixed label **[hard]** — the same ids and data at each run, so tests can name them — seeded dates are old in a demo; tests that compare times must set the server clock. Note (plan 2026-12-22 seed-clock-day): `seed.clock` also takes `today` and a day `YYYY-MM-DD`, which start at 12:00 UTC of that day; the ids stay on the fixed epoch.
 31. Ruling: the seed snapshot key covers the binary version, the ledger, the whole server bundle, the Rust package versions and the mode; snapshots live in `<app>/.ferrobase/cache/seed/` — seeds set off hooks and jobs, so all server code is an input; client code is not — each change of server code makes a new seed (a few seconds in dev).
 32. Ruling: capabilities are `fetch`, `sql` and `listen`; the base set and Rust packages are granted by the app; an operator package needs `--grant` **[hard]** — consent for code from strangers, with no friction for the app's own code — these are guards against surprise, not a sandbox, and the docs must say so.
 33. Ruling: sources in sub-project 4 are local directories, the binary (Rust) and npm; git is a sub-part planned only on need; no Ferrobase registry — the master spec names three sources; npm covers the publish path — an app that needs git waits for 4h.
@@ -918,7 +921,7 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 
 **Clock, ids and random source**
 
-- The seed clock (ruling 4): one counter `ticks`. A read of `Date.now()`, `new Date()` or `newId()` by a seed call adds 1 ms. `seed.clock` is `fixed` (the default: the start is `2026-01-01T00:00:00.000Z`) or `today` (the start is the UTC midnight of the day of the run). The time part of an id does not follow the clock, so ids are the same on each day. A read by the writer or the job runner adds nothing.
+- The seed clock (ruling 4): one counter `ticks`. A read of `Date.now()`, `new Date()` or `newId()` by a seed call adds 1 ms. `seed.clock` is `fixed` (the default: the start is `2026-01-01T00:00:00.000Z`), `today` (the start is 12:00:00.000 UTC of the UTC day of the run) or a day `YYYY-MM-DD` from 1970-01-01 to 9999-12-31 (the start is 12:00:00.000 UTC of that day; plan 2026-12-22 seed-clock-day). Noon and not midnight: the local date is the same day from UTC−11 to UTC+11. Another value is `invalid_config` at the start, with the key and its source. The ready line of `test-server` of an app with a seed has `"seed": {"day", "startMs"}` (`TestServer.seed` of `@ferrobase/client/testing`). The time part of an id does not follow the clock, so ids are the same on each day. A read by the writer or the job runner adds nothing.
 - Ids (ruling 5): `newId()` has the time `2026-01-01T00:00:00.000Z` plus the tick and 10 bytes of the random stream. The id of a user from `ctx.users.create` without `id` comes from the email address only.
 - The random stream (rulings 3 and 34): one ChaCha20 generator for each environment and package, from the SHA-256 of `ferrobase-seed/1/<env>/<package>`. A value at the load of a module is not from the seed source. Codes, tokens and the keys that the server makes stay random from the OS.
 - `ctx.id(key)` (ruling 31) is a stable id from the package, the environment and a key of the seed. The order of the code does not change it.

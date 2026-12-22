@@ -875,6 +875,26 @@ mod tests {
         assert_eq!(key_of(base_app.path(), "test", 1000, "binary-a").await, base, "a file that no seed reads is not in the key");
     }
 
+    /// N2b: the day of `seed.clock` is in the key: two days give two keys, one day the same key at each start.
+    #[tokio::test]
+    async fn the_key_follows_the_day() {
+        let app = app();
+        let registry = crate::serve_settings::registry().unwrap();
+        let start_of = |day: &str| {
+            let env = ferrobase_config::EnvValues::new(
+                std::collections::BTreeMap::from([("FERROBASE_SEED_CLOCK".to_string(), day.to_string())]),
+                std::collections::BTreeMap::new(),
+            );
+            let layers = Layers { env, ..Layers::default() };
+            on_start_of(None, app.path(), &layers, &registry, "test").unwrap().start_ms
+        };
+        let first = key_of(app.path(), "test", start_of("2026-03-15"), "binary-a").await;
+        let again = key_of(app.path(), "test", start_of("2026-03-15"), "binary-a").await;
+        let second = key_of(app.path(), "test", start_of("2026-03-16"), "binary-a").await;
+        assert_eq!(first, again, "one day gives one key");
+        assert_ne!(first, second, "two days give two keys");
+    }
+
     const TABLES: &str = "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
         INSERT INTO _meta (key, value) VALUES ('seq', 0);
         CREATE TABLE users (id TEXT PRIMARY KEY);

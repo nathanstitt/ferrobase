@@ -1,7 +1,7 @@
 //! The SWC passes of the native build: the view-config codegen (the work of
 //! `@react-native/babel-plugin-codegen`), the Flow strip (React Native ships Flow source), the
-//! Reanimated worklets transform, and the lowering of block scoping (Hermes gives a loop one binding
-//! for all its turns).
+//! Reanimated worklets transform, and the lowering for Hermes: async functions and generators (Hermes has
+//! no async generators) and block scoping (Hermes gives a loop one binding for all its turns).
 //!
 //! Each pass parses the text, runs its transform and prints the result. SWC reports through a
 //! thread-local handler; here it prints nothing, and the first error that it records fails the pass
@@ -31,6 +31,7 @@ use swc_ecma_transforms_base::{
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use super::maps::{self, Stepped};
+use super::worklet_sites;
 use crate::error::BuildError;
 use crate::react_compiler::{Insertion, Insertions};
 
@@ -482,18 +483,33 @@ fn strip_types(unresolved: Mark, top_level: Mark) -> impl Pass {
     swc_ecma_transforms_typescript::typescript(config, unresolved, top_level)
 }
 
-/// Whether the native build runs the worklets transform on a module: a script of the app, or of
-/// `react-native-reanimated` or `react-native-worklets` (they ship source that the transform must
-/// see), that names worklets or one of the two packages. Other packages ship transformed code.
+/// The packages that never get the worklets pass, as One's `shouldTransformWorklets` (`@vxrn/compiler`) has them:
+/// React and React Native hold no worklets. One's Vite artifacts (`react-native-prebuilt`, `.vxrn/react-native`) do
+/// not occur here.
+const NO_WORKLETS: &[&str] = &[
+    "/node_modules/react/",
+    "/node_modules/react-dom/",
+    "/node_modules/react-native/",
+    "/node_modules/@react-native/",
+    "/node_modules/react-native-web/",
+];
+
+/// Whether the native build runs the worklets transform on a module: a script (`.ts .tsx .js .jsx .mjs .cjs`) of the
+/// app or of any package but React and React Native ([`NO_WORKLETS`]), whose text names worklets or one of the two
+/// worklets packages, or has the words of an auto-worklet position ([`worklet_sites::may_have_sites`]). A package can
+/// ship worklets in source (react-native-gesture-handler's hooks): One's `shouldTransformWorklets` sends every package
+/// to the pass. The words are the transform's own detection, not One's coarser list (a bare `onChange` would send
+/// most of `node_modules` through an SWC reprint for nothing): the transform marks no function in a text with none
+/// of them. A declaration file (`.d.ts`) holds types only, so it is not a script.
 pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
     let id = id.replace('\\', "/");
-    let is_source = [".ts", ".tsx", ".js", ".jsx"].iter().any(|ext| id.ends_with(ext));
-    let in_other_package = id.contains("/node_modules/")
-        && !id.contains("/node_modules/react-native-reanimated/")
-        && !id.contains("/node_modules/react-native-worklets/");
-    is_source
-        && !in_other_package
-        && (code.contains("worklet") || code.contains("react-native-reanimated") || code.contains("react-native-worklets"))
+    let is_script = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| id.ends_with(ext)) && !id.ends_with(".d.ts");
+    is_script
+        && !NO_WORKLETS.iter().any(|package| id.contains(package))
+        && (code.contains("worklet")
+            || code.contains("react-native-reanimated")
+            || code.contains("react-native-worklets")
+            || worklet_sites::may_have_sites(code))
 }
 
 /// Runs the Reanimated worklets transform (`swc_react_native_worklets`, a Rust port of the official
@@ -580,7 +596,7 @@ pub(crate) fn worklet_directives(file: &str, id: &str, code: &str) -> Result<Opt
                 if is_ts {
                     strip_types(unresolved, top_level).process(&mut read);
                 }
-                Ok(super::worklet_sites::directive_edits(&read, &parsed, source.start_pos))
+                Ok(worklet_sites::directive_edits(&read, &parsed, source.start_pos))
             })
         })
     })?;
@@ -681,7 +697,9 @@ const RUNTIME_IMPORT_PREFIX: &str = "/@vite/lazy?id=";
 ///   package is sloppy code (Review 7). The text is read with no error that only strict mode gives;
 /// - top-level `await` is an error: the function of the module scope is not `async`. In a patch, Rolldown gives the
 ///   factory of a module with a top-level `await` as an `async` function, and that factory is the error;
-/// - block scoping is lowered, as [`lower_block_scoping`] does.
+/// - async functions and generators, and block scoping, are lowered, as [`lower_block_scoping`] does
+///   ([`hermes_lowering`]). The helpers that the lowering uses are put once at the start of the script: of a chunk
+///   before the prelude, and of each patch that uses one (it defines them again with the same text).
 ///
 /// # Errors
 ///
@@ -693,8 +711,8 @@ pub(crate) fn hermes_dev_text(code: &str, kind: HermesText) -> Result<String, Bu
     hermes_dev_text_with(code, kind, false).map(|stepped| stepped.code)
 }
 
-/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering of block scoping are one SWC pass, so its map
-/// covers the removed exports, the rewrites and the module scope).
+/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering for Hermes are one SWC pass, so its map covers
+/// the removed exports, the rewrites, the module scope and the lowered code; the helpers have no source position).
 ///
 /// # Errors
 ///
@@ -709,7 +727,7 @@ pub(crate) fn hermes_dev_text_mapped(code: &str, kind: HermesText) -> Result<Ste
 ///
 /// # Errors
 ///
-/// The errors of [`hermes_dev_text`], but an error of the lowering of block scoping or of the printer.
+/// The errors of [`hermes_dev_text`], but an error of the lowering for Hermes or of the printer.
 pub(crate) fn hermes_dev_check(code: &str, kind: HermesText) -> Result<(), BuildError> {
     transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, false, |_, program| {
         checked_body(program, kind, Mark::new())?;
@@ -747,7 +765,8 @@ fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Step
         let unresolved = Mark::new();
         let mut body = checked_body(program, kind, unresolved)?;
         let mut script = Program::Script(Script { body: std::mem::take(&mut body), ..Script::default() });
-        swc_ecma_transforms_compat::es2015::block_scoping(unresolved).process(&mut script);
+        hermes_lowering(unresolved).process(&mut script);
+        inject_helpers(unresolved).process(&mut script);
         hygiene().process(&mut script);
         fixer(None).process(&mut script);
         *program = script;
@@ -996,16 +1015,36 @@ impl VisitMut for HermesSyntax {
     }
 }
 
-/// Lowers `let` and `const` to `var`, with a function for each loop turn where a closure captures the
-/// binding. Hermes gives a loop one binding, so a closure made in a loop would read the last value.
+/// Lowers async generators (functions and methods) and every async function to generators that SWC's helpers wrap.
+/// Hermes has no async generators (hermesc: "async generators are unsupported"); Metro's preset lowers them and all
+/// async functions (`@react-native/babel-preset`, `src/configs/main.js`, lines 192-197). The async functions must go
+/// too: SWC's lowering of async generators alone leaves an async arrow inside one with the generator's `yield`.
+/// `unresolved` is the mark of the global names.
+fn async_lowering(unresolved: Mark) -> impl Pass {
+    let mut options = swc_ecma_transformer::Options::default();
+    options.unresolved_ctxt = SyntaxContext::empty().apply_mark(unresolved);
+    options.env.es2017.async_to_generator = true;
+    options.env.es2017.async_generator_functions = true;
+    swc_ecma_transformer::hook_pass(swc_ecma_transformer::transform_hook(options))
+}
+
+/// The lowering for Hermes: async functions and generators, then block scoping. The caller injects the helpers once,
+/// after it.
+fn hermes_lowering(unresolved: Mark) -> impl Pass {
+    (async_lowering(unresolved), swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
+}
+
+/// The lowering for Hermes ([`hermes_lowering`]), with the helpers it uses at the start of the script.
+///
+/// It lowers async generators (Hermes has none) and async functions (as Metro's preset does), and it lowers `let` and
+/// `const` to `var`, with a function for each loop turn where a closure captures the binding (Hermes gives a loop one
+/// binding, so a closure made in a loop would read the last value).
 ///
 /// # Errors
 ///
 /// A [`BuildError::NativeTransform`] with the step `block-scoping` when `code` does not parse.
 pub(crate) fn lower_block_scoping(code: &str, minify: bool) -> Result<String, BuildError> {
-    run(BLOCK_SCOPING, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), minify, |_, unresolved, _| {
-        Box::new(swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
-    })
+    run(BLOCK_SCOPING, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), minify, |_, unresolved, _| Box::new(hermes_lowering(unresolved)))
 }
 
 #[cfg(test)]

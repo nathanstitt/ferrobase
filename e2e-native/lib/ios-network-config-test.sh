@@ -21,7 +21,7 @@ check() { # check <name> <0 when good>
     fi
 }
 
-# shellcheck source=ios-network-config.sh
+# shellcheck source=SCRIPTDIR/ios-network-config.sh
 source "$HERE/ios-network-config.sh" || { echo "  FAIL lib/ios-network-config.sh does not load"; exit 1; }
 
 # The Info.plist that One's prebuild writes: ATS on, with the local network exception.

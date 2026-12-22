@@ -209,3 +209,61 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
         .await
         .unwrap();
 }
+
+/// A web app that imports `react-native-safe-area-context`, with One's copy and the npm copy installed; `package` is
+/// the text of its `package.json`.
+fn safe_area_web_app(package: &str) -> tempfile::TempDir {
+    let app =
+        tiny_web_app("import { SAFE_AREA } from 'react-native-safe-area-context'\nexport default function Page() { return SAFE_AREA }\n");
+    write_file(app.path(), "package.json", package);
+    write_file(app.path(), "node_modules/one/dist/esm/safe-area-context/index.mjs", "export const SAFE_AREA = 'MARKER_ONE_SAFE_AREA'\n");
+    write_file(
+        app.path(),
+        "node_modules/react-native-safe-area-context/package.json",
+        "{\"name\":\"react-native-safe-area-context\",\"main\":\"index.js\"}",
+    );
+    write_file(app.path(), "node_modules/react-native-safe-area-context/index.js", "export const SAFE_AREA = 'MARKER_NPM_SAFE_AREA'\n");
+    app
+}
+
+/// The text of every `.js` file below `out`, in the sorted order of their paths.
+fn js_text(out: &Path) -> String {
+    fn walk(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "js") {
+                files.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(out, &mut files);
+    files.sort();
+    files.iter().map(|file| std::fs::read_to_string(file).unwrap()).collect()
+}
+
+/// The JavaScript of the web build of the safe-area app with the `package.json` text `package`.
+async fn safe_area_web_js(package: &str) -> String {
+    let app = safe_area_web_app(package);
+    let out = ferrobase_testlog::private_tempdir();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+    js_text(out.path())
+}
+
+#[tokio::test]
+async fn safe_area_unlisted_is_ones_copy_on_the_web() {
+    let js = safe_area_web_js("{\"name\":\"tiny\"}").await;
+    assert!(js.contains("MARKER_ONE_SAFE_AREA"), "One's copy is in the bundle");
+    assert!(!js.contains("MARKER_NPM_SAFE_AREA"), "the npm copy is not in the bundle");
+}
+
+#[tokio::test]
+async fn safe_area_listed_keeps_its_copy_on_the_web() {
+    let js = safe_area_web_js("{\"name\":\"tiny\",\"devDependencies\":{\"react-native-safe-area-context\":\"5.11.1\"}}").await;
+    assert!(js.contains("MARKER_NPM_SAFE_AREA"), "the npm copy is in the bundle");
+    assert!(!js.contains("MARKER_ONE_SAFE_AREA"), "One's copy is not in the bundle");
+}
