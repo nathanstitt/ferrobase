@@ -73,6 +73,13 @@ build)
     if [ -p "$gates/hold-build" ]; then echo started > "$gates/build-started"; read line < "$gates/hold-build"; fi ;;
 package)
     if [ -f "$gates/fail-package" ]; then echo '{"ok":false,"error":{"code":"package_failed"}}'; exit 1; fi
+    if [ -f "$gates/refuse-package" ]; then cat "$gates/refuse-package"; exit 1; fi
+    if [ -f "$gates/loud-package" ]; then
+        echo "marker: the package failed" >&2
+        cat "$(cat "$gates/loud-package")" >&2
+        echo "a token fb_reset_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA in the output" >&2
+        exit 3
+    fi
     if [ -f "$gates/hang-package" ]; then
         trap '' TERM
         if [ -p "$gates/package-started" ]; then echo $$ > "$gates/package-started"; fi
@@ -288,6 +295,19 @@ impl World {
             copy_tree(&Path::new(FIXTURE).join(name), &to);
         }
         to.canonicalize().unwrap().to_string_lossy().into_owned()
+    }
+
+    /// Moves the test clock to `by` after the later of the test clock and the system clock. The real shard gives the
+    /// last activity of an org on the system clock, and the router compares it with the test clock: the test clock
+    /// starts at the system time of the start of the world and does not move by itself, so on a slow host the system
+    /// clock passes it, and a fixed advance of the test clock would leave too little idle time.
+    fn advance_past_now(&self, by: Duration) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_millis()).unwrap();
+        if now > self.timer.now_ms() {
+            self.clock.set(now);
+        }
+        self.clock.advance(by);
     }
 
     /// An admin op with the hang guard.
@@ -510,6 +530,48 @@ async fn g1_the_env_file_of_the_org_wins_the_reset_link() {
     let url = url::Url::parse(link).unwrap();
     assert_eq!(url.path(), "/own", "{link}");
     assert!(url.fragment().unwrap_or_default().starts_with("t=fb_reset_"), "{link}");
+}
+
+/// G16 (fix round 3): a failed command logs the tail of its stderr at `error`, so a failure has its cause in the log.
+/// The output can echo values of the org's env file and tokens: those are redacted. The command here prints a marker,
+/// the whole `operator.env` of the org (with the reset link of R-9-3), and a `fb_` token, and ends 3 with no JSON.
+#[tokio::test]
+async fn g16_a_failed_command_logs_its_stderr_tail_with_no_secret() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let world = World::start_with(Mode::Direct, Arc::new(private_dir()), true, "", Some("/reset#token={token}")).await;
+    world.create("acme", "basic").await;
+    let env_file = world.root.join("orgs/acme/runtime/operator.env");
+    let env_text = std::fs::read_to_string(&env_file).unwrap();
+    let secret = "https://acme.example.test/reset#token={token}";
+    assert!(env_text.contains(secret), "the planted value is in the env file: {env_text}");
+    private_file(&world.gates.join("loud-package"), &env_file.display().to_string());
+    let error = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap_err();
+    assert!(error.message.contains("command"), "{error}");
+    let texts = log_texts(&capture);
+    assert!(texts.iter().any(|text| text.contains("marker: the package failed")), "the stderr tail is in the log: {texts:#?}");
+    assert!(texts.iter().any(|text| text.contains("FERROBASE_AUTH_URLS_RESET=")), "the env lines are in the tail: {texts:#?}");
+    for text in &texts {
+        assert!(!text.contains(secret), "a value of the env file in the log: {text}");
+        assert!(!text.contains("fb_reset_AAAA"), "a token in the log: {text}");
+    }
+}
+
+/// G16, the code (fix round 3): `ferrobase package … --json` gives a failure as `{"status":"error","code":…}` or as
+/// `{"status":"error","failures":[{"code":…},…]}` (crates/ferrobase/src/package_command.rs, `refusal_outcome` and
+/// `failed`), not as the `{"error":{"code":…}}` of a build. The answer of the operation names that code.
+#[tokio::test]
+async fn g16_a_failed_package_command_gives_its_own_code() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    let cases = [
+        (r#"{"status":"error","code":"data_dir_locked","message":"in use","details":[]}"#, "data_dir_locked"),
+        (r#"{"status":"error","failures":[{"code":"manifest_invalid","package":"extra","message":"x"}]}"#, "manifest_invalid"),
+    ];
+    for (line, code) in cases {
+        private_file(&world.gates.join("refuse-package"), &format!("{line}\n"));
+        let error = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap_err();
+        assert!(error.message.contains(&format!("({code})")), "{code}: {error}");
+    }
 }
 
 /// The twin of the link form: a `resetPath` with a host (or with no `{token}`) is a start error; a path passes.
@@ -967,7 +1029,16 @@ fn g14_a_failed_restore_keeps_the_org_closed_until_a_restore_ends() {
         world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
         world.gate("fail-build");
         world.ops.fail_next_restore();
-        let errors_before = capture.all().into_iter().filter(|event| event.level == tracing::Level::ERROR).count();
+        // The error lines of the operation, apart from the stderr tail of the failed build (G16), which has its own line.
+        let errors = || -> Vec<String> {
+            capture
+                .all()
+                .into_iter()
+                .filter(|event| event.level == tracing::Level::ERROR && !event.message.starts_with("a job failed"))
+                .map(|event| event.message)
+                .collect()
+        };
+        let errors_before = errors().len();
         let error = world.run(package_op("acme", PackageCommand::Upgrade, &[&world.spec("extra-1.1.0")])).await.unwrap_err();
         assert_eq!(error.code, "operation_failed", "{error}");
         let open = world.store.open_operations().await.unwrap();
@@ -975,8 +1046,7 @@ fn g14_a_failed_restore_keeps_the_org_closed_until_a_restore_ends() {
         assert!(pre_op_dir(&world.root, "acme", open[0].id).is_dir(), "the copy stays");
         assert!(matches!(world.lifecycle.get("acme").await.err(), Some(GetError::Unavailable { .. })));
         assert_eq!(world.hello("acme").await, "503");
-        let errors: Vec<String> =
-            capture.all().into_iter().filter(|event| event.level == tracing::Level::ERROR).map(|event| event.message).collect();
+        let errors = errors();
         assert_eq!(errors.len() - errors_before, 1, "one error line: {errors:?}");
     });
     drop(first);
@@ -1226,7 +1296,7 @@ async fn g5_a_park_backs_up_a_due_org_and_a_failed_backup_keeps_it_open() {
     world.create("acme", "backed").await;
     let backups = || world.root.join("orgs/acme/data/backups/local");
     let sets = || std::fs::read_dir(backups()).map_or(0, Iterator::count);
-    world.clock.advance(Duration::from_secs(6 * 60));
+    world.advance_past_now(Duration::from_secs(6 * 60));
     let swept = tokio::time::timeout(HANG_GUARD, world.idle.sweep(world.timer.now_ms())).await.unwrap();
     assert_eq!(swept.parked, BTreeSet::from(["acme".to_string()]));
     let after_first = sets();
@@ -1234,7 +1304,7 @@ async fn g5_a_park_backs_up_a_due_org_and_a_failed_backup_keeps_it_open() {
 
     // A fresh set: no backup.
     world.http("acme", "GET", "/api/extra/hello", None).await;
-    world.clock.advance(Duration::from_secs(6 * 60));
+    world.advance_past_now(Duration::from_secs(6 * 60));
     let swept = tokio::time::timeout(HANG_GUARD, world.idle.sweep(world.timer.now_ms())).await.unwrap();
     assert_eq!(swept.parked, BTreeSet::from(["acme".to_string()]));
     assert_eq!(sets(), after_first, "the set is fresh: no backup");
@@ -1281,7 +1351,7 @@ async fn g11_the_gives_and_the_spawn_come_in_order() {
         std::fs::remove_file(&socket).unwrap();
     }
     world.http("acme", "GET", "/api/extra/hello", None).await;
-    world.clock.advance(Duration::from_secs(6 * 60));
+    world.advance_past_now(Duration::from_secs(6 * 60));
     world.http("acme", "GET", "/api/extra/hello", None).await;
     let swept = tokio::time::timeout(HANG_GUARD, world.idle.sweep(world.timer.now_ms())).await.unwrap();
     assert_eq!(swept.parked, BTreeSet::from(["bk".to_string()]), "the backup of bk ran through the shard");

@@ -240,14 +240,86 @@ impl Drop for RunGuard<'_> {
     }
 }
 
-/// The code of a failed build: the `error.code` of its JSON result line, else [`BUILD_FAILED`] (also for a kill).
+/// The code of a failed job from its JSON result line, else [`BUILD_FAILED`] (also for a kill). A build gives
+/// `{"error":{"code":…}}`; a package command gives `{"status":"error","code":…}` or
+/// `{"status":"error","failures":[{"code":…},…]}` (the first failure).
 fn failure_code(last: Option<&str>, killed: bool) -> String {
     let code = last
         .filter(|_| !killed)
         .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .and_then(|value| value.pointer("/error/code").and_then(serde_json::Value::as_str).map(str::to_string))
+        .and_then(|value| {
+            ["/error/code", "/code", "/failures/0/code"]
+                .into_iter()
+                .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str).map(str::to_string))
+        })
         .filter(|code| !code.is_empty() && code.len() <= 64 && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
     code.unwrap_or_else(|| BUILD_FAILED.to_string())
+}
+
+/// The most stderr lines of a failed job that its log line holds.
+const TAIL_LINES: usize = 40;
+
+/// The most bytes of stderr of a failed job that its log line holds.
+const TAIL_BYTES: usize = 8 * 1024;
+
+/// The shortest value of the org files that [`redact`] replaces: a shorter value (`5`, `UTC`, `true`) holds no secret,
+/// and its replacement would cut the text up.
+const MIN_REDACTED: usize = 6;
+
+/// The last stderr lines of a job: at most [`TAIL_LINES`] lines and [`TAIL_BYTES`] bytes; an older line goes first.
+#[derive(Debug, Default)]
+struct StderrTail {
+    lines: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+
+impl StderrTail {
+    /// Adds the line `text` (its last [`TAIL_BYTES`] bytes when it is longer) and drops the oldest lines over a bound.
+    fn push(&mut self, text: String) {
+        let text = if text.len() > TAIL_BYTES {
+            let mut cut = text.len() - TAIL_BYTES;
+            while !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            text[cut..].to_string()
+        } else {
+            text
+        };
+        self.bytes += text.len();
+        self.lines.push_back(text);
+        while self.lines.len() > TAIL_LINES || self.bytes > TAIL_BYTES {
+            let Some(old) = self.lines.pop_front() else { break };
+            self.bytes -= old.len();
+        }
+    }
+
+    /// The lines, joined with `\n`.
+    fn text(&self) -> String {
+        self.lines.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// `text` with each value of `secrets` of at least [`MIN_REDACTED`] characters replaced by `[redacted]`, and each `fb_`
+/// token form (`fb_` and the letters, digits, `_` and `-` after it) by `fb_[redacted]`. The longer values go first, so
+/// that a value inside another does not leave a part of the longer one.
+fn redact(text: &str, secrets: &[String]) -> String {
+    let mut values: Vec<&str> = secrets.iter().map(String::as_str).filter(|value| value.chars().count() >= MIN_REDACTED).collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    let mut out = text.to_string();
+    for value in values {
+        out = out.replace(value, "[redacted]");
+    }
+    let mut redacted = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(at) = rest.find("fb_") {
+        redacted.push_str(&rest[..at]);
+        let after = &rest[at + 3..];
+        let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(after.len());
+        redacted.push_str("fb_[redacted]");
+        rest = &after[end..];
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 /// A use of a build (an open org): while it lives, no sweep deletes the build.
@@ -529,12 +601,14 @@ impl Builds {
         let mut kill = inner.timer.sleep(Duration::from_secs(builds.seconds).saturating_add(KILL_GRACE));
         self.event(BuildEvent::Running { slug: slug.to_string() });
         let mut last = None;
+        let mut tail = StderrTail::default();
         let mut lines_open = true;
         let mut killed = false;
         let exit = loop {
             tokio::select! {
                 line = child.lines.recv(), if lines_open => match line {
                     Some(ChildLine::Line { stream: Stream::Stdout, text }) => last = Some(text),
+                    Some(ChildLine::Line { stream: Stream::Stderr, text }) => tail.push(text),
                     Some(_) => {}
                     None => lines_open = false,
                 },
@@ -553,14 +627,58 @@ impl Builds {
         };
         // The lines of a child end before its exit goes out: what is left in the channel is the rest of its output.
         while let Ok(line) = child.lines.try_recv() {
-            if let ChildLine::Line { stream: Stream::Stdout, text } = line {
-                last = Some(text);
+            match line {
+                ChildLine::Line { stream: Stream::Stdout, text } => last = Some(text),
+                ChildLine::Line { stream: Stream::Stderr, text } => tail.push(text),
+                ChildLine::Dropped { .. } => {}
             }
         }
         match exit {
             Some(exit) if exit.code == Some(0) && !killed => Ok(()),
-            _ => Err(BuildError::Failed { code: failure_code(last.as_deref(), killed) }),
+            _ => {
+                let code = failure_code(last.as_deref(), killed);
+                let exit_code = exit.and_then(|exit| exit.code);
+                self.log_stderr_tail(slug, kind, &code, exit_code, tail).await;
+                Err(BuildError::Failed { code })
+            }
         }
+    }
+
+    /// Logs the tail of the stderr of a failed job at `error`, so that the failure has its cause in the log. The
+    /// output can echo a value of the org's env file or `set`, or a token: each value of them with at least
+    /// [`MIN_REDACTED`] characters and each `fb_` token form is replaced first. When the values cannot be read, the
+    /// text is not logged.
+    async fn log_stderr_tail(&self, slug: &str, kind: &str, code: &str, exit_code: Option<i32>, tail: StderrTail) {
+        let lines = tail.lines.len();
+        let secrets = match self.org_values(slug).await {
+            Ok(secrets) => secrets,
+            Err(error) => {
+                tracing::error!(org = %slug, kind, code, exit_code, lines, error = %error, "a job failed; its stderr is not logged, because the values to redact cannot be read");
+                return;
+            }
+        };
+        let text = redact(&tail.text(), &secrets);
+        tracing::error!(org = %slug, kind, code, exit_code, lines, stderr = %text, "a job failed; the end of its stderr follows");
+    }
+
+    /// The values of the org files of `slug` (the `set` and the lines of `operator.env`), for [`redact`].
+    async fn org_values(&self, slug: &str) -> Result<Vec<String>, String> {
+        let row = self
+            .inner
+            .store
+            .org_by_slug(slug)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the org is not known".to_string())?;
+        let settings = Arc::clone(&self.inner.settings);
+        let read = ferrobase_spawn::spawn_blocking(move || {
+            let plan = settings.plans.get(&row.plan).ok_or_else(|| "the plan of the org is not known".to_string())?;
+            OrgFiles::contents(&row, plan, &settings).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let env = read.env.lines().filter_map(|line| line.split_once('=').map(|(_, value)| value.to_string()));
+        Ok(read.set.into_values().chain(env).collect())
     }
 
     /// Deletes each build that no org names, that no open org uses, and that has been unnamed for `builds.keepDays` at
