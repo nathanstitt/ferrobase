@@ -532,7 +532,7 @@ Each path is below `/api/auth`. The columns:
 | R30 | POST `/tokens` | step | `{name, scopes, expiresInDays}` (`expiresInDays: null` is "never") | `{token, id, name, scopes, expiresAt}`. `token` is shown this one time | `invalid_scope`, `too_many_tokens` | G |
 | R31 | DELETE `/tokens/:id` | bearer | | 204 | `not_found` | G |
 | R32 | POST `/tokens/revoke-all` | bearer | | 204 | | G |
-| R33 | POST `/impersonate` | superuser, step | `{user}` | `{accessToken, expiresAt, session, user}`. No refresh token and no cookie | `invalid_target`, `forbidden` | G |
+| R33 | POST `/impersonate` | superuser, step | `{user}` | `{accessToken, expiresAt, session, user}`. No refresh token and no cookie | `invalid_target`, `forbidden`, `not_found` (a deleted user, section 6a) | G |
 
 ### 12.6 Provider sign-in
 
