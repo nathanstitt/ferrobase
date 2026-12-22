@@ -13,8 +13,6 @@ use std::time::Duration;
 
 use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, PackageName, UlidMaker};
 use tokio::sync::watch;
-use tracing::Instrument as _;
-use tracing::instrument::WithSubscriber;
 
 use crate::{CronSpec, Pool};
 
@@ -54,9 +52,9 @@ struct Inner {
     /// The waits of the task for the end of the read-only mode.
     read_only_waits: AtomicU64,
     ids: Mutex<UlidMaker>,
-    dispatch: tracing::Dispatch,
-    /// The span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the task runs in it.
-    span: tracing::Span,
+    /// The subscriber and the span of the caller of `start` (in a shard, the `org` span of the app, plan 9-1): the task
+    /// runs in them.
+    trace: crate::TraceContext,
 }
 
 impl Cron {
@@ -98,15 +96,13 @@ impl Cron {
             failures: AtomicU64::new(0),
             read_only_waits: AtomicU64::new(0),
             ids: Mutex::new(UlidMaker::default()),
-            dispatch: tracing::dispatcher::get_default(Clone::clone),
-            span: tracing::Span::current(),
+            trace: crate::TraceContext::capture(),
         });
         inner.sync()?;
-        let task = ferrobase_log::spawn_on(
-            &handle,
-            run_loop(inner.clone(), swaps).instrument(inner.span.clone()).with_subscriber(inner.dispatch.clone()),
-        )
-        .abort_handle();
+        // The path form: `tracing::Instrument` is implemented for every type, so with it in scope (an import added later)
+        // `inner.trace.instrument(..)` would be its by-value method, not the method of `TraceContext`.
+        let task =
+            ferrobase_log::spawn_on(&handle, crate::TraceContext::instrument(&inner.trace, run_loop(inner.clone(), swaps))).abort_handle();
         Ok(Arc::new(Cron { inner, task }))
     }
 

@@ -20,7 +20,7 @@ fn convert_of(server: &common::Server) -> Value {
 #[test]
 fn the_app_object_owns_one_convert() {
     let app = server_code::fixture_copy("rpc");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     {
         let server = common::start_app_with(app.path(), data.path(), &["--convert-workers", "3"]);
         let shown = convert_of(&server);

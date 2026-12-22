@@ -187,7 +187,7 @@ async fn a_read_token_cannot_call_a_write_function() {
     let mut reader = scene.connect_with(&TestAuthenticator::read_only_api_token(&alice_id(), "r1")).await;
     reader.send(call("c1", "notes.add", &json!({ "title": "refused" }))).await;
     let (answer, _) = result_of(&mut reader, "c1").await;
-    assert_eq!(error_code(&answer), "not_allowed");
+    assert_eq!(error_code(&answer), "insufficient_scope");
     assert_eq!(scene.rows("refused"), 0, "the function did not run");
 
     let listed = ok_of(&mut reader, "c2", "notes.list", &json!(null)).await;
@@ -369,7 +369,7 @@ async fn alice_on_binary(port: u16, data: &std::path::Path) -> (Client, Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rpc_max_in_flight_is_a_setting() {
     let app = server_code::fixture_copy("rpc");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app_with(app.path(), data.path(), &["--rpc-max-in-flight", "2"]);
     let (mut client, ready) = alice_on_binary(server.port(), data.path()).await;
     assert_eq!(ready["limits"]["maxCallsInFlight"], 2, "{ready}");

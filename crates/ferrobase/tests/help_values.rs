@@ -58,10 +58,6 @@ fn write(app: &Path, file: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-fn private_dir() -> tempfile::TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// A copy of the example app with `notes` as above.
 fn notes_app() -> tempfile::TempDir {
     let app = example_copy();
@@ -109,7 +105,7 @@ fn expected_values() -> Value {
 #[tokio::test]
 async fn the_help_values_route_is_a_core_route() {
     let app = notes_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
         ferrobase_log::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
@@ -124,7 +120,7 @@ async fn the_help_values_route_is_a_core_route() {
 #[tokio::test]
 async fn another_path_or_verb_is_a_json_error() {
     let app = notes_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
         ferrobase_log::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV], &[])).await.unwrap()
@@ -154,11 +150,11 @@ async fn another_path_or_verb_is_a_json_error() {
 #[tokio::test]
 async fn a_signed_in_user_gets_the_values() {
     let app = notes_app();
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let web = out.path().join("web");
     build(app.path(), &web);
     for prebuilt in [false, true] {
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let server = {
             let (app, data, web) = (app.path().to_owned(), data.path().to_owned(), web.clone());
             ferrobase_log::spawn_blocking(move || {
@@ -184,7 +180,7 @@ async fn a_signed_in_user_gets_the_values() {
 #[tokio::test]
 async fn no_session_no_values() {
     let app = notes_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
         ferrobase_log::spawn_blocking(move || serve(&app, &data, &[HOST_ENV, HIDE_ENV], &[])).await.unwrap()
@@ -200,7 +196,7 @@ async fn no_session_no_values() {
 #[tokio::test]
 async fn a_setting_with_no_value_is_null() {
     let app = notes_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
         ferrobase_log::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()
@@ -216,7 +212,7 @@ async fn a_setting_with_no_value_is_null() {
 #[tokio::test]
 async fn secrets_are_never_answered() {
     let app = notes_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     // The manifest refuses a token that names a secret (`manifest_client`, Task 1), so the secret has a value in the
     // environment of the server and no name in the declared tokens and conditions.
     let server = {
@@ -235,7 +231,7 @@ async fn secrets_are_never_answered() {
 /// package are its own (F4). The unit under test is the one that the start calls.
 #[test]
 fn a_condition_names_a_setting_of_its_own_package_only() {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write(app.path(), "packages/notes/help/own.md", "---\ntitle: Own\nsummary: s\nhiddenWhen: '!pkg.notes.hideTips'\n---\nBody\n");
     write(app.path(), "packages/notes/help/other.md", "---\ntitle: Other\nsummary: s\nhiddenWhen: pkg.mail.hideImap\n---\nBody\n");
     write(app.path(), "packages/mail/help/own.md", "---\ntitle: Mail\nsummary: s\nhiddenWhen: pkg.mail.hideImap\n---\nBody\n");
@@ -323,7 +319,7 @@ fn dev_files() -> Vec<(&'static str, &'static str)> {
 /// (the backend loads again) the values are those of the new load.
 #[tokio::test]
 async fn dev_answers_too() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let env_file = dir.path().join("notes.env");
     std::fs::write(&env_file, format!("{}={}\n{}={}\n", HOST_ENV.0, HOST_ENV.1, HIDE_ENV.0, HIDE_ENV.1)).unwrap();
     std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -371,7 +367,7 @@ async fn dev_answers_too() {
 
 /// The fbclient app: the example that installs `fbclient` with its companion (as `tests/rust_client.rs` makes it).
 fn fbclient_app() -> tempfile::TempDir {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
@@ -410,7 +406,7 @@ fn fbclient_app() -> tempfile::TempDir {
 #[tokio::test]
 async fn a_rust_token() {
     let app = fbclient_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
         ferrobase_log::spawn_blocking(move || serve(&app, &data, &[], &[])).await.unwrap()

@@ -846,7 +846,7 @@ fn post(server: &common::Server, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
 #[test]
 fn a_route_converts_a_docx_to_pdf() {
     let app = server_code::fixture_copy("convert");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app(app.path(), data.path());
     let (status, body) = post(&server, "/pdf", &hello_docx());
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -864,7 +864,7 @@ fn a_route_converts_a_docx_to_pdf() {
 #[test]
 fn a_route_reads_and_writes_the_models() {
     let app = server_code::fixture_copy("convert");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app(app.path(), data.path());
     let worked = serde_json::json!({ "code": "worked" });
     for (path, file) in

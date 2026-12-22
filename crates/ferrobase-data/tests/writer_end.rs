@@ -36,7 +36,7 @@ fn insert(id: &str) -> Vec<Op> {
 /// it runs on a thread that the test waits for with a guard).
 #[test]
 fn a_writer_that_dies_is_seen_and_each_later_write_is_server_busy() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = std::sync::Arc::new(open(dir.path()));
     db.write_as(&Authority::Full, insert("n1")).unwrap();
     let watcher = db.clone();
@@ -54,7 +54,7 @@ fn a_writer_that_dies_is_seen_and_each_later_write_is_server_busy() {
 /// Mutation: a write sent after the orderly stop keeps `storage` → the code is `storage`.
 #[test]
 fn a_write_after_the_orderly_stop_is_server_busy() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     db.close().unwrap();
     assert_eq!(db.wait_for_writer_end(), WriterEnd::Closed);

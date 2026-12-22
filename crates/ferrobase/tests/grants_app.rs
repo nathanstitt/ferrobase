@@ -10,7 +10,6 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -19,16 +18,10 @@ use serde_json::{Value, json};
 
 /// The app of the fixture: its `packages/` and the dependencies of the example.
 fn app() -> tempfile::TempDir {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grants/packages"), &app.path().join("packages"));
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     app
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 /// `serve` of `app`, with the loopback address open to `fetch`.
@@ -75,7 +68,7 @@ fn site() -> Site {
 #[test]
 fn an_app_package_gets_what_its_manifest_asks() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = serve(app.path(), data.path());
     assert_eq!(get_json(&server, "/api/demo/sql"), json!({ "n": 1 }));
     assert_eq!(get_json(&server, "/api/plain/sql"), json!({ "code": "capability_missing" }));
@@ -88,7 +81,7 @@ fn an_app_package_gets_what_its_manifest_asks() {
 #[test]
 fn an_app_fetch_reaches_only_its_hosts() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let site = site();
     let server = serve(app.path(), data.path());
     let port = site.port;
@@ -103,7 +96,7 @@ fn an_app_fetch_reaches_only_its_hosts() {
 #[test]
 fn a_manifest_change_changes_the_app_grant() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = serve(app.path(), data.path());
     assert_eq!(get_json(&server, "/api/plain/sql"), json!({ "code": "capability_missing" }));
     drop(server);
@@ -138,7 +131,7 @@ fn row<'a>(packages: &'a [Value], name: &str) -> &'a Value {
 fn package_list_shows_the_capabilities() {
     let app = app();
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["fbtest"]}}"#).unwrap();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = ferrobase_test(&[
         "serve",
         "--app",

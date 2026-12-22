@@ -29,7 +29,7 @@ use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_data::files::{ByteRange, FileRecord, FileUrlKey, Files, PresignGet, PutError, PutFile, UrlRefusal, check_name, inline_type};
 use ferrobase_data::{Clock, CollectionName, Database, DbError, QueryError, RowId, User, Value, is_ulid};
-use ferrobase_js::CHUNK_BYTES;
+use ferrobase_js::{CHUNK_BYTES, ScopeNeed};
 use futures_util::StreamExt;
 use http_body_util::BodyStream;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -277,7 +277,9 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Ok(None) => return refuse(401, "invalid_token", "sign in to upload a file"),
         Ok(Some(token)) => token,
     };
-    let identity = match caller_with(service.caller.as_ref(), &token, &parts.method).await {
+    // An upload needs `write` only: its answer `{id, size, type, name}` is the receipt of the caller's own bytes, as a
+    // `writeResult` gives `seq` (fix H ruling R5).
+    let identity = match caller_with(service.caller.as_ref(), &token, ScopeNeed::Write).await {
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
@@ -397,9 +399,9 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
         Ok(None) => return refuse(401, "invalid_token", "sign in to sign file URLs"),
         Ok(Some(token)) => token,
     };
-    // Signing reads: the token needs the scope `read`, which the method `GET` asks for (`POST` would ask for `write`). An
-    // impersonation session may sign: it reads under the read rules of the target.
-    let identity = match caller_with(service.caller.as_ref(), &token, &Method::GET).await {
+    // Signing reads: the token needs the scope `read`. An impersonation session may sign: it reads under the read rules of
+    // the target.
+    let identity = match caller_with(service.caller.as_ref(), &token, ScopeNeed::Read).await {
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
@@ -695,7 +697,7 @@ async fn bearer_read(
         // No bearer and no signature: only a file that a public field holds.
         return if record.is_public_and_held() { Ok((record, Access::Anonymous)) } else { Err(Box::new(not_found())) };
     };
-    let identity = caller_with(service.caller.as_ref(), &token, &parts.method).await?;
+    let identity = caller_with(service.caller.as_ref(), &token, ScopeNeed::Read).await?;
     let record = row_of(service, files, id).await?.ok_or_else(|| Box::new(not_found()))?;
     if record.is_public_and_held() {
         return Ok((record, Access::Bearer));

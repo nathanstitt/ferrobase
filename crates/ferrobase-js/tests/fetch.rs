@@ -98,7 +98,7 @@ fn server_of(bundle: Bundle, egress: EgressSettings) -> Server {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         durability: Durability::Off,
         on_commit: Box::new(pool.after_listener()),

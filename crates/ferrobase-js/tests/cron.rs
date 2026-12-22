@@ -70,7 +70,7 @@ struct Stack {
 }
 
 fn disk() -> Disk {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     let options = Options { durability: Durability::Off, clock: Arc::new(clock.clone()), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();

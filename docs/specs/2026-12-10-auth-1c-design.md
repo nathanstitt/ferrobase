@@ -150,13 +150,13 @@ Part 2a left this to 1c (its section 14). `Database::system_write(ops, also)` ru
 Sub-project 3 gives package server code raw SQL on the writer. That code is full trust for the app's data, but it must not make a superuser, enable a user or move an account to another mailbox by accident or through an injection. So the writer connection has guards that hold outside an **auth scope**: a flag of the connection that only `system_write` calls of the auth crate set, for the time of their transaction.
 
 - **Migrations are trusted code; the guard protects against the runtime (server code, rules, clients).** The migrations and `install` run before the guard is set, at each start. So a migration can rebuild `users`, and `install` then makes the triggers again (ruling R-g).
-- An SQLite authorizer on the writer denies, outside the auth scope: an `UPDATE` of `users.id` (ids do not change), `users.superuser`, `users.disabled` or `users.email`; and each read or write of a private auth table of section 5.2. The reader connections that server code gets deny each read of a private auth table.
+- An SQLite authorizer on the writer denies, outside the auth scope: an `UPDATE` of `users.id` (ids do not change), `users.superuser`, `users.disabled`, `users.email` or `users.username`; and each read or write of a private auth table of section 5.2. The reader connections that server code gets deny each read of a private auth table.
 - **Schema changes (review of Task 6, item 1).** Outside the auth scope the authorizer also denies: each `ALTER`, `DROP` or rename of `users` or of a private table; each `CREATE` or `DROP` of an index or a trigger on `users` or on a private table (a trigger on `users` with any name); and a view whose name is the name of an auth trigger. A statement of an auth trigger may read and delete private rows; the guard knows it by the name that SQLite gives as the accessor, and a view with that name would get the same name. `install` refuses to start when an object that is not a trigger has the name of an auth trigger.
 - **Pragmas (review of Task 6, item 3).** Outside the auth scope the authorizer denies each pragma that can change the state of a connection (`recursive_triggers`, `foreign_keys`, `writable_schema`, `journal_mode` and all others). It lets pass a list of reads that the server needs: the shape pragmas (`table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `foreign_key_list`, `foreign_key_check`), and a list of setting pragmas with no value (`recursive_triggers`, `foreign_keys`, `synchronous`, `journal_mode`, `query_only` and others).
 - **Triggers in the auth scope (review of Task 7, item 1).** The scope holds only for a direct statement of the auth code and for a statement of an auth trigger. A system write can set off a trigger of the app (for example through a foreign key action on a table that points to `users`). A statement of such a trigger gets the rules of a statement outside the scope, and it also cannot insert, update or delete a row of `users`. So an app trigger can never read or write a private table, or make a superuser, through a system write. A trigger on `users` that a migration made and that writes `users` therefore stops each system write that sets it off.
 - **Names in any letter case (review of Task 7, item 2).** SQLite takes `"_CREDENTIALS"` as `_credentials`. Each name compare of the guard (`users`, its columns, the private tables, `sqlite_sequence`, the names of the auth triggers) ignores ASCII case, and `install` finds an object with the name of an auth trigger in any letter case (`COLLATE NOCASE`).
 - **`sqlite_sequence`.** No private table has `AUTOINCREMENT`, so no private table has a counter there. Outside the auth scope the authorizer denies each direct write of `sqlite_sequence`; SQLite's own update of a counter does not go through the authorizer.
-- An insert has no column list for the authorizer. A trigger, `BEFORE INSERT ON users`, aborts with `auth_column` when the new row has `superuser` true, `disabled` true or an `email`, and the SQL function `ferrobase_auth_scope()` (a function of the connection) gives 0.
+- An insert has no column list for the authorizer. A trigger, `BEFORE INSERT ON users`, aborts with `auth_column` when the new row has `superuser` true, `disabled` true, an `email` or a `username`, and the SQL function `ferrobase_auth_scope()` (a function of the connection) gives 0.
 - A delete of a `users` row by server code is allowed. The last-superuser trigger (section 6) and the reaction to the commit (section 9.4) apply to it.
 - Server code that needs such a change calls the functions of the auth crate (sub-project 3 gives them to JS).
 - A refused statement fails with a storage error whose message names the column or the table, and no value. SQLite's own text does not name the column of an update, so the guard records what it denied, and Ferrobase's code builds the message.
@@ -273,7 +273,7 @@ Ruling R-a (2026-12-10): "the next version" is the one version that is not relea
 
 **The `token` frame.** The server answers with a new access token of the same session. It does not rotate the refresh token: only R3 does (D11). The frame is refused with `not_allowed` on a connection of an API token or of an impersonation session. It takes a token of the message rate.
 
-**Scopes.** On a connection of an API token, a `sub` without the scope `read` and a `write` without the scope `write` are refused with `insufficient_scope` (an `error` with the id, or a `writeResult`). Nothing else changes for the connection.
+**Scopes.** On a connection of an API token, a `sub` without the scope `read` and a `write` without the scope `write` are refused with `insufficient_scope` (an `error` with the id, or a `writeResult`). A `call` needs `read`, and a call of a `write` function also needs `write` (fix H; a `callResult`; the table of section 22). Nothing else changes for the connection.
 
 ### 9.3 Errors and close codes
 
@@ -508,7 +508,7 @@ Each path is below `/api/auth`. The columns:
 
 ### 12.7 Admin
 
-An API token can call these routes only with the scope `admin`, and never a route that needs step-up.
+An API token can call these routes only with the scope `admin`, and never a route that needs step-up. A route whose answer carries data (R39, R40, R41, R43, R48, R49, R51) also needs `read` (section 22, fix H).
 
 | # | Method and path | Auth | Body | Answer | Errors | Limit |
 |---|---|---|---|---|---|---|
@@ -815,11 +815,32 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 
 | Scope | Allows |
 |---|---|
-| `read` | A `sub` on the socket (queries, key subscriptions, aggregates), and R6 |
-| `write` | A `write` on the socket |
+| `read` | Each answer that carries data: a `sub` on the socket (queries, key subscriptions, aggregates), a `call`, R6, and the admin routes that answer data |
+| `write` | A `write` on the socket, and each other write |
 | `admin` | The routes of section 12.7 that need no step-up. Only a superuser can make a token with it, and it works only while the user is a superuser |
 
 - A token with no scope for an operation gets `insufficient_scope`. Scopes are not rule values (D28): a rule cannot forget them.
+- **One rule (fix H, 2026-12-21; it changes the first form of this section).** An answer that carries data needs `read`, at each entry point. A write that gives back only a receipt (an id, a sequence number, `204`) needs no `read`. Each entry point names its need; a new entry point that forgets it still cannot read through `ctx.db` or `RustCall::db()`, which check `read` themselves. The table of each entry point:
+
+| Entry point | Needs |
+|---|---|
+| Socket `sub`, `agg`, `keys`, `chsub` | `read` |
+| Socket `write` (`writeResult`: `ok`, `seq`), `chpub` (no answer) | `write` |
+| Socket `call`: a `read` function; a `write` function | `read` (checked before the name is looked up); `read` and `write` |
+| `ctx.db` of a function, a route or a listener: each request that is not a write or a `begin`, also in its transaction | `read` |
+| `ctx.db`: a write, a `begin` | `write` |
+| `ctx.authenticate` of a listener | `read` (a valid token with no `read` throws `insufficient_scope`, is not counted by the throttle, and the connection keeps its identity) |
+| `RustCall::db()`: `get`, `find`; `write` | `read`; `write` |
+| A route of a package: `GET`, `HEAD`; each other method | `read`; `read` and `write` (the route can write through `ctx.admin.db`) |
+| `POST /api/files` (the receipt of the upload) | `write` |
+| `POST /api/files/sign`, `GET /api/files/<id>`, a thumbnail, `GET /api/packages/help-values` | `read` |
+| `POST /api/push/devices` (the stored row); `GET`; `DELETE` (`204`) | `read` and `write`; `read`; `write` |
+| The route R6 | `read` |
+| The routes R39, R40, R41, R43, R48, R49, R51 (R40 and R41 answer an invite token, a credential) | `read` and `admin` |
+| The routes R42, R47 (`204`) | `admin` |
+| Each other route of section 12 | refused (`not_allowed`) |
+
+- **What a receipt still tells.** A write tells one bit: a `writeResult` tells whether a rule passed, and an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists. This is part of any write, and it is accepted.
 - **Use.** In `Authorization: Bearer` and in `hello.token`. Each use reads the row by `id`, compares the hash in constant time, and checks the expiry, `revoked_at` and the user (`disabled`). So a revoke is immediate, with no set in memory.
 - **Limits.** Making a token needs step-up (R30). A token cannot make a token, cannot call a `step` route, cannot change credentials, cannot impersonate and cannot read sessions.
 - **Life.** A password change and a password reset do not end API tokens (Q11). R31 revokes one; R32 revokes all; R5 with `apiTokens: true` also revokes all. A disable or a delete of the user ends them at once: a disable revokes each token of the user (its trigger, so on each path, raw SQL too), so a re-enable does not bring them back (review 28, item 2). The trigger has no clock: it writes `revoked_at = 0`, and the change worker writes the time of its run. The trim never deletes a row with `revoked_at = 0`; the keep time counts from the time that the worker writes (review 29). When the user is enabled again before the worker runs (the stale path), the worker also closes each socket of the user that an API token opened (`Sockets::end_user_api_tokens`), so a row that is gone cannot leave a socket open. A token revoked by a disable is `invalid_token`.
@@ -1341,7 +1362,7 @@ An HTTP request with the access token of an ended session is refused at once thr
 |---|---|---|
 | R-a | 1c shares protocol 6 and schema `formatVersion` 5 with the lanes that are not merged; the numbers are read again at the merge | Sections 9.1, 22a |
 | R-b | `User` gets `session`; server code that acts as a user has the kind `server` and `mfa` false | Section 22a |
-| R-c | The last-superuser guard is a trigger; server code cannot write `superuser`, `disabled` or `email`; the reaction to each `users` commit ends the sessions in auth, not only the sockets | Sections 5.5, 6, 9.4 |
+| R-c | The last-superuser guard is a trigger; server code cannot write `superuser`, `disabled`, `email` or `username`; the reaction to each `users` commit ends the sessions in auth, not only the sockets | Sections 5.5, 6, 9.4 |
 | R-d | The client keeps the last user id for an offline cold start; `signOut()` calls the queue's `signOut()`; a 4003 keeps the queue | Section 25 |
 | R-e | `auth-1c` is rebased onto `origin/main` before Task 1 | The plan |
 | R-f | A change of a user reaches auth by triggers and the table `_auth_changes`, which the writer empties after each write path; not by the change capture | Sections 5.2, 9.4 |

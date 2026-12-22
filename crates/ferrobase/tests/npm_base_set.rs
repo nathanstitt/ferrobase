@@ -12,7 +12,6 @@ use crate::common;
 
 use std::{
     collections::BTreeSet,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -22,16 +21,10 @@ use serde_json::{Value, json};
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/npm/app");
 const NOTES2: &str = "node_modules/@acme/ferrobase-notes2";
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A copy of the fixture app. Each entry of the example's `node_modules` (`@ferrobase/client` and what the web build
 /// needs) is linked beside the fixture's `@acme` scope.
 fn app() -> tempfile::TempDir {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     install_app(app.path());
     app
 }
@@ -89,7 +82,7 @@ fn files_below(dir: &Path) -> BTreeSet<PathBuf> {
 #[tokio::test]
 async fn a_manifest_loads_from_a_module_tree_directory() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let dir = data.path().join("packages/modules/@acme+ferrobase-notes2@1.0.0/node_modules/@acme/ferrobase-notes2");
     copy_dir(&app.path().join(NOTES2), &dir);
     let npm = "@acme/ferrobase-notes2";
@@ -126,7 +119,7 @@ async fn a_manifest_loads_from_a_module_tree_directory() {
 #[tokio::test]
 async fn an_npm_package_schema_builds() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let modules = data.path().join("packages/modules/@acme+ferrobase-notes2@1.0.0/node_modules/@acme/ferrobase-notes2");
     copy_dir(&app.path().join(NOTES2), &modules);
     for dir in [app.path().join(NOTES2), modules] {
@@ -149,7 +142,7 @@ fn an_npm_name_of_the_base_set_loads() {
     let notes2 = value["packages"].as_array().unwrap().iter().find(|package| package["name"] == "notes2").cloned();
     assert_eq!(notes2, Some(json!({"name": "notes2", "kind": "js", "source": {"npm": "@acme/ferrobase-notes2", "integrity": null}})));
 
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     let response = ureq::get(&format!("{}/api/notes2/sql", server.url)).call().unwrap();
     let answer: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
@@ -284,7 +277,7 @@ fn lexical_join(dir: &Path, path: &str) -> PathBuf {
 /// starts with `./` or `../`.
 #[tokio::test]
 async fn types_imports_follow_the_lexical_paths() {
-    let root = private_dir();
+    let root = ferrobase_testlog::private_tempdir();
     let real = root.path().join("real");
     install_app(&real.join("app"));
     let linked = root.path().join("applink");
@@ -394,7 +387,7 @@ async fn the_client_part_of_an_npm_package_of_the_base_set_goes_through_its_link
     assert_eq!(notes2.dir, link, "the directory is the link path, not the place in the store");
     assert_eq!(notes2.routes.as_deref(), Some("routes"));
 
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let watch = ferrobase_build::CompileWatch::default().with_client_packages(packages);
     let options = ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() };
     let canonical = app.path().canonicalize().unwrap();

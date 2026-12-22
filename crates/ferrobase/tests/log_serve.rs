@@ -19,10 +19,6 @@ use ferrobase_log::read::{Query, ReadLine, read};
 use ferrobase_log::test_support::SentryServer;
 use ferrobase_sync::test_support::HANG_GUARD;
 
-fn data_dir() -> tempfile::TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// The stderr of a child, read on a thread of its own; each line comes through a channel.
 struct Stderr {
     lines: Receiver<String>,
@@ -143,7 +139,7 @@ fn event_json(server: &SentryServer) -> Vec<serde_json::Value> {
 #[test]
 fn early_lines_go_to_stderr_only() {
     let app = log_route();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) = start_logged(&mut serve_command(app.path(), data.path()));
     assert_eq!(post(&server, "/log/info"), 200);
     let log = stop(server, &stderr);
@@ -159,7 +155,7 @@ fn early_lines_go_to_stderr_only() {
 #[test]
 fn the_level_of_the_file() {
     let app = log_route();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) = start_logged(serve_command(app.path(), data.path()).env("FERROBASE_LOG_SQLITE_LEVEL", "warn"));
     assert_eq!(post(&server, "/log/info"), 200);
     assert_eq!(post(&server, "/log/warn"), 200);
@@ -168,7 +164,7 @@ fn the_level_of_the_file() {
     assert!(any_row_has(&rows, "warn-marker-v"), "the warn line is stored");
     assert!(!any_row_has(&rows, "info-marker-v"), "the info line is not stored");
 
-    let off = data_dir();
+    let off = ferrobase_testlog::private_tempdir();
     let (server, stderr) = start_logged(serve_command(app.path(), off.path()).env("FERROBASE_LOG_SQLITE_LEVEL", "off"));
     stop(server, &stderr);
     assert!(!off.path().join("db/logs.sqlite").exists(), "level off makes no log database");
@@ -179,7 +175,7 @@ fn the_level_of_the_file() {
 #[test]
 fn no_record_value_in_an_envelope() {
     let app = log_route();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let sentry = SentryServer::start();
     let (server, stderr) = start_logged(with_dsn(&mut serve_command(app.path(), data.path()), &sentry.dsn("key-v3")));
     assert_eq!(post(&server, "/log/record"), 500);
@@ -218,7 +214,7 @@ fn no_record_value_in_an_envelope() {
 #[test]
 fn a_new_dsn_through_the_socket() {
     let app = log_route();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (a, b) = (SentryServer::start(), SentryServer::start());
     let (server, stderr) = start_logged(&mut serve_command(app.path(), data.path()));
     set_dsn(data.path(), &a.dsn("key-a"));
@@ -241,7 +237,7 @@ fn a_new_dsn_through_the_socket() {
 #[test]
 fn a_panic_reaches_sentry() {
     let app = example_copy();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let sentry = SentryServer::start();
     let (mut server, _stderr) =
         start_logged(with_dsn(serve_command(app.path(), data.path()).arg("--test-kill-writer"), &sentry.dsn("key-v5")));
@@ -261,7 +257,7 @@ fn a_panic_reaches_sentry() {
 #[test]
 fn no_secret_on_disk_or_in_the_log() {
     let app = example_copy();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let sentry = SentryServer::start();
     let (server, stderr) = start_logged(&mut serve_command(app.path(), data.path()));
     let token_line = stderr.wait_for(&[ferrobase_auth::setup::SETUP_LINE_PREFIX]);
@@ -286,7 +282,7 @@ fn no_secret_on_disk_or_in_the_log() {
 #[test]
 fn a_refused_dsn_does_not_stop_the_server() {
     let app = example_copy();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) = start_logged(with_dsn(&mut serve_command(app.path(), data.path()), "http://key-v7@a.example/1"));
     let log = stop(server, &stderr);
     assert!(log.contains("sentry_dsn_refused") && log.contains("plain_http"), "{log}");
@@ -297,7 +293,7 @@ fn a_refused_dsn_does_not_stop_the_server() {
 #[test]
 fn logs_beside_a_running_server() {
     let app = example_copy();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) = start_logged(&mut serve_command(app.path(), data.path()));
     let names = || {
         let mut names: Vec<_> =
@@ -328,7 +324,7 @@ fn logs_beside_a_running_server() {
 fn the_database_opens_after_the_data_directory_is_secured() {
     use ferrobase_log::database::DatabaseConfig;
     let app = example_copy();
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (delivery, _parts) = ferrobase_log::layer::Delivery::new(std::sync::Arc::new(ferrobase_data::SystemClock));
     delivery.open_database(data.path(), DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: 14 }).unwrap();
     delivery.stop();

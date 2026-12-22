@@ -1,6 +1,7 @@
 //! Temporary directories of the build. `tempfile` makes a directory with the mode of the umask (0755 under 022, in the
 //! world-readable `/tmp`), so every temporary directory of production code comes from here, with mode 0700.
-//! `tools/check-private-tempdir.sh` fails on any other.
+//! Test code uses `ferrobase_testlog::private_tempdir` (also mode 0700). `tools/check-private-tempdir.sh` fails on any
+//! other.
 
 /// A new temporary directory, mode 0700, with a name that starts with `prefix`.
 pub(crate) fn private_tempdir(prefix: &str) -> std::io::Result<tempfile::TempDir> {

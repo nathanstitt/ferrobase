@@ -277,7 +277,7 @@ fn via_splits(segment: &str) -> Vec<usize> {
 
 /// The collection that a back-relation segment names in the package of `current`, or in core for a core collection.
 fn back_child<'a>(schema: &'a Schema, current: &CollectionName, short: &str) -> Option<(CollectionName, &'a Collection)> {
-    let package = current.package().cloned().unwrap_or_else(PackageName::core);
+    let package = current.package().cloned().unwrap_or_else(PackageName::builtin);
     let name = CollectionName::new(&package, short).ok()?;
     let collection = schema.collections.get(&name)?;
     Some((name, collection))

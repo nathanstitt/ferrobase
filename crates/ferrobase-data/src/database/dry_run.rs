@@ -148,8 +148,6 @@ fn written_rows(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
     use crate::{
         names::{PackageName, test_id},
@@ -197,8 +195,7 @@ mod tests {
 
     /// A database whose schema lets each user read `secret`, with the note `n1` and its secret.
     fn open() -> (tempfile::TempDir, Database) {
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(&dir.path().join("data"), notes_schema("{}"), super::super::Options::default()).expect("open");
         db.with_writer(|conn| conn.execute_batch(NOTES_DDL)).expect("writer").expect("table");
         let row = [("id", test_id("n1")), ("title", "old".into()), ("secret", "kept".into())];

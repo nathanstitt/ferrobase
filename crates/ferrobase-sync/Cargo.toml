@@ -10,7 +10,7 @@ autotests = false
 [features]
 # A WebSocket test client and a test server, for the tests of this crate and of the crates that serve it. The test
 # server can run a pool of server code (`start_with_pool`).
-test-support = ["dep:tempfile", "dep:ferrobase-migrate", "dep:ferrobase-js", "ferrobase-data/test-support"]
+test-support = ["dep:tempfile", "dep:ferrobase-testlog", "dep:ferrobase-migrate", "dep:ferrobase-js", "ferrobase-data/test-support"]
 
 [dependencies]
 tracing.workspace = true
@@ -27,6 +27,8 @@ futures-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tempfile = { workspace = true, optional = true }
+# The temporary directories of the test server, mode 0700 (feature `test-support`).
+ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 ferrobase-js = { path = "../ferrobase-js", optional = true }
 # The random part of the request id of a write (a ULID). Cargo.lock pins the version.

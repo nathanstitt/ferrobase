@@ -46,8 +46,8 @@ tokio.workspace = true
 serde_json.workspace = true
 # `deps::no_server_crate` reads the `[dependencies]` of this crate's manifest.
 toml.workspace = true
-# The private configuration directories of the tests (mode 0700).
-tempfile.workspace = true
+# The private configuration directories of the tests (mode 0700, `private_tempdir`).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The TLS server of `http::a_tls_failure_is_not_retried`, with a certificate that no system root signs.
 rcgen.workspace = true
 tokio-rustls.workspace = true

@@ -1089,8 +1089,9 @@ async fn read_line(stream: &mut UnixStream) -> AuthResult<Zeroizing<Vec<u8>>> {
 pub enum Reach {
     /// A server listens on the control socket.
     Socket(std::os::unix::net::UnixStream),
-    /// No server runs: the CLI holds the lock of the data directory (the file), and works directly.
-    Direct(std::fs::File),
+    /// No server runs: the CLI holds the lock of the data directory, and works directly. The drop unlocks it before the
+    /// close (a child's copy of the descriptor cannot keep it).
+    Direct(ferrobase_spawn::FileLock),
     /// The lock is held and the socket does not answer: the CLI writes nothing.
     Unreachable {
         /// Why the server has no control socket, when it wrote the cause ([`CONTROL_REFUSED`]).
@@ -1165,7 +1166,7 @@ pub fn reach_with(data: &Path, dirs: &[PathBuf]) -> AuthResult<Reach> {
         .open(&path)
         .map_err(|error| AuthError::storage(format!("cannot open {}: {error}", path.display())))?;
     match file.try_lock() {
-        Ok(()) => Ok(Reach::Direct(file)),
+        Ok(()) => Ok(Reach::Direct(ferrobase_spawn::FileLock::held(file))),
         Err(std::fs::TryLockError::WouldBlock) => match connect()? {
             Some(stream) => Ok(Reach::Socket(stream)),
             None => Ok(Reach::Unreachable { cause: read_cause(data) }),

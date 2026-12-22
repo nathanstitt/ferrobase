@@ -134,7 +134,7 @@ fn cases(alice: &User, bob: &User) -> Vec<(User, CheckOperation, Record, Option<
 /// `can` gives the answer that the write then proves, and the answer of the table, for each case.
 #[test]
 fn check_agrees_with_the_write_for_each_operation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let (alice, bob) = (member("alice"), member("bob"));
     seed(&db, &alice, "n1");
@@ -169,7 +169,7 @@ fn check_agrees_with_the_write_for_each_operation() {
 
 #[test]
 fn check_of_a_read_runs_the_read_rule_and_a_missing_rule_is_no() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let (alice, bob) = (member("alice"), member("bob"));
     seed(&db, &alice, "n1");
@@ -186,7 +186,7 @@ fn check_of_a_read_runs_the_read_rule_and_a_missing_rule_is_no() {
 
 #[test]
 fn check_of_an_update_without_set_runs_the_rule_on_the_stored_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let (alice, bob) = (member("alice"), member("bob"));
     seed(&db, &alice, "n1");
@@ -197,7 +197,7 @@ fn check_of_an_update_without_set_runs_the_rule_on_the_stored_row() {
 
 #[test]
 fn check_of_an_unknown_collection_is_an_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let other = CollectionName::parse("demo/other").unwrap();
     let error = db.check(&member("alice"), CheckOperation::Read, &other, &note("n1", &member("alice")), None).unwrap_err();
@@ -206,7 +206,7 @@ fn check_of_an_unknown_collection_is_an_error() {
 
 #[test]
 fn full_authority_skips_the_row_rule_and_the_field_write_rules_and_keeps_validation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let (alice, bob) = (member("alice"), member("bob"));
     // The create rule refuses each row for the system (it is no user), and `pinned` needs an admin.
@@ -240,7 +240,7 @@ fn full_authority_skips_the_row_rule_and_the_field_write_rules_and_keeps_validat
 /// row, an id that is taken, an unknown collection and a missing row are refused as for a user.
 #[test]
 fn full_authority_keeps_each_check_of_the_schema_and_of_the_table() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = member("alice");
     seed(&db, &alice, "n1");
@@ -267,7 +267,7 @@ fn full_authority_keeps_each_check_of_the_schema_and_of_the_table() {
 /// client's delta after the earlier number has the row.
 #[test]
 fn a_full_authority_write_is_a_commit_that_clients_see() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits: Arc<Mutex<Vec<Arc<Commit>>>> = Arc::default();
     let sink = commits.clone();
     let on_commit = Box::new(move |commit: Arc<Commit>| sink.lock().unwrap().push(commit));
@@ -288,7 +288,7 @@ fn a_full_authority_write_is_a_commit_that_clients_see() {
 
 #[test]
 fn a_user_authority_write_is_the_write_of_that_user() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let (alice, bob) = (member("alice"), member("bob"));
     let error = db.write_as(&Authority::User(bob.clone()), vec![Op::Insert { collection: notes(), row: note("n1", &alice) }]).unwrap_err();
@@ -346,6 +346,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     (
         "database::Database::with_writer",
         Bound::Unruled("the migration runner and set-up: the raw writer connection, with capture off; not for serving clients"),
+    ),
+    (
+        "database::Database::behind_the_writer",
+        Bound::Unruled("test support only (feature `test-support`): a second connection to the file, a fault behind the server"),
     ),
     ("database::Database::query", Bound::User),
     ("database::Database::query_window", Bound::User),
@@ -552,6 +556,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
     ("database::replace_database_id_in", Bound::Unruled("writes `_meta` only, in the transaction of a migration with a data step")),
+    (
+        "database::raise_unstamped",
+        Bound::Unruled("writes `_meta` and `_horizons` only (the number and the horizons), on a connection that the caller holds"),
+    ),
     ("database::Database::backup_owner_id", Bound::NoRows),
     ("database::backup_owner_id_of", Bound::Unruled("reads `_meta` only: the backup owner id of a database or of a copy")),
     ("database::ensure_backup_owner_id", Bound::Unruled("writes `_meta` only: the backup owner id, at the first backup")),

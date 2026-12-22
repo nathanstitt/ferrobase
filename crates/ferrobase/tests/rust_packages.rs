@@ -28,12 +28,6 @@ fn name_packages(app: &Path, names: &[&str]) {
     std::fs::write(file, package.to_string()).unwrap();
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// The manifest of a JS package with server code, with the peers `peers` and the extra manifest text `extra`.
 fn write_package(app: &Path, name: &str, peers: &[&str], extra: &str, code: &str) {
     let dir = app.join("packages").join(name);
@@ -159,7 +153,7 @@ fn hello_docx() -> Vec<u8> {
 #[test]
 fn a_rust_package_gets_the_convert_service() {
     let app = app_naming(&["fbtest"]);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[("FERROBASE_PKG_FBTEST_TOKEN", "t1")], &[]);
     let (status, text) = post(&logged.server, "/api/fbtest/convert-text", &hello_docx());
     assert_eq!(status, 200, "{text}");
@@ -174,7 +168,7 @@ fn a_rust_package_gets_the_convert_service() {
 #[test]
 fn a_named_rust_package_is_installed() {
     let app = app_naming(&["fbtest"]);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     // The ready line is asserted by `start_command`.
     let logged = start(app.path(), data.path(), &[("FERROBASE_PKG_FBTEST_TOKEN", "t1")], &[]);
     drop(logged.stop());
@@ -193,7 +187,7 @@ fn a_named_rust_package_is_installed() {
     assert!(has_table(data.path(), "_fbtest_sealed"), "the wrapped table of fbtest (plan mail-1b, ruling 17)");
 
     let twin = app_naming(&[]);
-    let twin_data = private_dir();
+    let twin_data = ferrobase_testlog::private_tempdir();
     drop(start(twin.path(), twin_data.path(), &[], &[]).stop());
     assert!(rows(twin_data.path(), "SELECT name FROM _packages WHERE name = 'fbtest'").is_empty());
     assert!(!has_table(twin_data.path(), "_fbtest_tokens") && !has_table(twin_data.path(), "fbtest_items"));
@@ -204,7 +198,7 @@ fn a_named_rust_package_is_installed() {
 #[test]
 fn an_installed_rust_package_that_the_binary_lacks_stops() {
     let app = app_naming(&["fbtest"]);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start(app.path(), data.path(), &[], &[]).stop());
     let before = ledger(data.path());
     assert!(before.iter().any(|row| row[0] == "fbtest"), "{before:?}");
@@ -254,7 +248,7 @@ fn codes(value: &Value) -> Vec<String> {
 /// is not built, are refused with their codes.
 #[test]
 fn names_of_the_binary() {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     let manifest = |name: &str| {
         let dir = app.path().join("packages").join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -305,7 +299,7 @@ routes.get('/peer', async (request, ctx) => {
 fn a_peer_reaches_a_rust_package() {
     let app = app_naming(&[]);
     write_package(app.path(), "crm", &["fbtest"], "", PEER_ROUTE);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[], &[]);
     assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
     let log = logged.stop();
@@ -327,7 +321,7 @@ fn a_peer_reaches_a_rust_package() {
         "",
         "import { registries } from 'ferrobase:server'\nregistries.provide('fbtest.labels', 'x')\n",
     );
-    let (code, stderr) = refused(solo.path(), private_dir().path(), &[], &[]);
+    let (code, stderr) = refused(solo.path(), ferrobase_testlog::private_tempdir().path(), &[], &[]);
     assert_eq!(code, Some(1), "{stderr}");
     // The load error has the text of the refusal `registry_not_a_peer`, not its code.
     assert!(stderr.contains("fbtest.labels") && stderr.contains("is not a peer of solo"), "{stderr}");
@@ -335,7 +329,7 @@ fn a_peer_reaches_a_rust_package() {
     let solo2 = app_naming(&["fbtest"]);
     write_package(solo2.path(), "solo2", &[], "", FIND_ROUTE);
     write_package(solo2.path(), "crm", &["fbtest"], "", FIND_ROUTE);
-    let solo2_data = private_dir();
+    let solo2_data = ferrobase_testlog::private_tempdir();
     let logged = start(solo2.path(), solo2_data.path(), &[], &[]);
     assert_eq!(get(&logged.server, "/api/solo2/peer"), (200, r#"{"error":"collection_not_a_peer"}"#.to_string()));
     assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
@@ -361,7 +355,7 @@ routes.get('/items', answer((db) => db.sql`SELECT count(*) AS n FROM fbtest_item
 ";
     // The routes call `db.sql`, so the package asks for it (ruling 10 of plan 4f).
     write_package(app.path(), "crm", &["fbtest"], ", capabilities: { sql: true }", code);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[], &[]);
     for path in ["/api/crm/read", "/api/crm/delete"] {
         assert_eq!(get(&logged.server, path), (200, r#"{"error":"forbidden_sql"}"#.to_string()), "{path}");
@@ -389,7 +383,7 @@ fn config_file(data: &Path, text: &str) {
 #[test]
 fn settings_of_both_kinds() {
     let app = settings_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     config_file(data.path(), "[pkg.crm]\nsyncDays = 7\n[pkg.fbtest]\ngreeting = \"hi\"\n");
     let log = start(app.path(), data.path(), &[], &[]).stop();
     assert!(!log.contains("unknown_package_setting"), "{log}");
@@ -399,20 +393,20 @@ fn settings_of_both_kinds() {
 #[test]
 fn bad_package_settings() {
     let app = settings_app();
-    let (code, stderr) = refused(app.path(), private_dir().path(), &[("FERROBASE_PKG_FBTEST_GREETNG", "x")], &[]);
+    let (code, stderr) = refused(app.path(), ferrobase_testlog::private_tempdir().path(), &[("FERROBASE_PKG_FBTEST_GREETNG", "x")], &[]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("FERROBASE_PKG_FBTEST_GREETNG"), "{stderr}");
 
-    let (code, stderr) = refused(app.path(), private_dir().path(), &[("FERROBASE_PKG_CRM_SYNC_DAYS", "seven")], &[]);
+    let (code, stderr) = refused(app.path(), ferrobase_testlog::private_tempdir().path(), &[("FERROBASE_PKG_CRM_SYNC_DAYS", "seven")], &[]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("package_setting_invalid") && stderr.contains("pkg.crm.syncDays"), "{stderr}");
     assert!(!stderr.contains("seven"), "the text has no value: {stderr}");
 
     // The twin: a good value starts.
-    drop(start(app.path(), private_dir().path(), &[("FERROBASE_PKG_CRM_SYNC_DAYS", "7")], &[]).stop());
+    drop(start(app.path(), ferrobase_testlog::private_tempdir().path(), &[("FERROBASE_PKG_CRM_SYNC_DAYS", "7")], &[]).stop());
 
     // A package that is not installed is a warning only.
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     config_file(data.path(), "[pkg.nosuch]\nx = 1\n");
     let log = start(app.path(), data.path(), &[], &[]).stop();
     let warned: Vec<&str> = log.lines().filter(|line| line.contains("unknown_package_setting")).collect();
@@ -426,13 +420,13 @@ fn bad_package_settings() {
 #[test]
 fn a_trigger_on_a_private_table_is_not_a_shape_difference() {
     let app = app_naming(&["fbtest"]);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start(app.path(), data.path(), &[], &[]).stop());
     write_database(data.path(), "CREATE TRIGGER fbtest_tokens_note AFTER INSERT ON _fbtest_tokens BEGIN SELECT 1; END");
     let log = start(app.path(), data.path(), &[], &[]).stop();
     assert!(!log.contains("ERROR"), "{log}");
 
-    let twin = private_dir();
+    let twin = ferrobase_testlog::private_tempdir();
     drop(start(app.path(), twin.path(), &[], &[]).stop());
     write_database(twin.path(), "CREATE TRIGGER fbtest_items_note AFTER INSERT ON fbtest_items BEGIN SELECT 1; END");
     let (code, stderr) = refused(app.path(), twin.path(), &[], &[]);
@@ -446,10 +440,10 @@ fn a_trigger_on_a_private_table_is_not_a_shape_difference() {
 fn a_required_rust_peer_that_the_binary_lacks_is_peer_missing() {
     let app = app_naming(&[]);
     write_package(app.path(), "crm", &["fbtest"], "", PEER_ROUTE);
-    let (code, stderr) = refused(app.path(), private_dir().path(), &[], &["--test-without-rust-package", "fbtest"]);
+    let (code, stderr) = refused(app.path(), ferrobase_testlog::private_tempdir().path(), &[], &["--test-without-rust-package", "fbtest"]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("peer_missing") && stderr.contains("fbtest") && stderr.contains("crm"), "{stderr}");
-    drop(start(app.path(), private_dir().path(), &[], &[]).stop());
+    drop(start(app.path(), ferrobase_testlog::private_tempdir().path(), &[], &[]).stop());
 }
 
 const CRM_READS: &str = "import { routes, config, secrets } from 'ferrobase:server'
@@ -484,7 +478,7 @@ fn both_kinds_read_their_own() {
         ", config: { syncDays: { type: 'int', default: 30, description: 'Days' } }, secrets: { apiKey: { description: 'The key' } }",
         CRM_READS,
     );
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     config_file(data.path(), "[pkg.crm]\nsyncDays = 7\n");
     let env = [("FERROBASE_PKG_FBTEST_TOKEN", "fb-token-one"), ("FERROBASE_PKG_CRM_API_KEY", "fb-key-one")];
     let logged = start(app.path(), data.path(), &env, &[]);

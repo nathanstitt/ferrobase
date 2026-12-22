@@ -124,7 +124,7 @@ fn all_refused() -> Vec<(&'static str, String)> {
 /// Mutation: remove the refusal of one command kind (`WriterCommand::writes` gives false for it) → its entry is `ok`.
 #[test]
 fn each_write_command_is_refused_while_the_mode_is_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     assert_eq!(write_each(&db, "before"), all_ok(), "each command passes before the mode");
     let seq = enter(&db);
@@ -146,7 +146,7 @@ fn each_write_command_is_refused_while_the_mode_is_on() {
 /// refused.
 #[test]
 fn the_writes_of_a_hook_pass_and_are_in_the_number_of_the_enter() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = Arc::new(open(dir.path()));
     let before = db.seq().unwrap();
     let (seen, saw) = std::sync::mpsc::channel();
@@ -181,7 +181,7 @@ async fn poll_once<F: std::future::Future>(future: &mut std::pin::Pin<&mut F>) -
 /// stays held.
 #[test]
 fn an_enter_that_is_dropped_or_past_its_limit_undoes_its_hold() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     db.read_only().on_enter(Box::new(|| Box::pin(std::future::pending())));
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -196,7 +196,7 @@ fn an_enter_that_is_dropped_or_past_its_limit_undoes_its_hold() {
     assert!(matches!(limited, Err(WriterError::HooksLimit)), "{limited:?}");
     assert!(!db.read_only().is_held() && !db.read_only().is_on(), "an enter past its limit undoes its hold");
     assert_eq!(db.write_as(&Authority::Full, insert("after-limit")).map(drop).map_err(|error| error.code()), Ok(()));
-    let twin = tempfile::tempdir().unwrap();
+    let twin = ferrobase_testlog::private_tempdir();
     let db = open(twin.path());
     db.read_only().on_enter(Box::new(|| Box::pin(std::future::ready(()))));
     let entered = runtime.block_on(db.enter_read_only_within(Box::pin(std::future::pending()), PastLimit::Fail));
@@ -209,7 +209,7 @@ fn an_enter_that_is_dropped_or_past_its_limit_undoes_its_hold() {
 /// fails. Mutation: `TurnOn` fails as `Fail` does → the enter is an error.
 #[test]
 fn an_enter_of_a_close_past_its_limit_turns_the_mode_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     db.read_only().on_enter(Box::new(|| Box::pin(std::future::pending())));
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -223,7 +223,7 @@ fn an_enter_of_a_close_past_its_limit_turns_the_mode_on() {
 /// the undo restores the state before the enter, not "off".
 #[test]
 fn an_enter_past_its_limit_keeps_a_mode_that_was_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     enter(&db);
     db.read_only().on_enter(Box::new(|| Box::pin(std::future::pending())));

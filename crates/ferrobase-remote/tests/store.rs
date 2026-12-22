@@ -7,8 +7,7 @@ use ferrobase_remote::{
     Exit, RemoteError,
     store::{Credential, CredentialStore, FileStore, KeychainStore, MemoryStore, StoreKind, keychain_available, open_store_with},
 };
-
-use crate::support::private_dir;
+use ferrobase_testlog::private_tempdir;
 
 const ORIGIN: &str = "https://work.example";
 
@@ -47,7 +46,7 @@ fn assert_refused(result: Result<Option<String>, RemoteError>, what: &str) {
 /// temp file that a crash left does not change the read value. The origin is kept with the credential.
 #[test]
 fn the_file_store_is_private() {
-    let home = private_dir();
+    let home = private_tempdir();
     let config = home.path().join("ferrobase");
     let store = FileStore::new(&config);
     store.put("work", ORIGIN, &Credential::new("token-one")).unwrap();
@@ -75,7 +74,7 @@ fn the_file_store_is_private() {
 /// nothing was removed. For the file store and the memory store.
 #[test]
 fn another_origin_leaves_no_old_secret() {
-    let home = private_dir();
+    let home = private_tempdir();
     let config = home.path().join("ferrobase");
     let stores: [(&str, Box<dyn CredentialStore>); 2] =
         [("file", Box::new(FileStore::new(&config))), ("memory", Box::new(MemoryStore::new()))];
@@ -96,7 +95,7 @@ fn another_origin_leaves_no_old_secret() {
 /// K12: a write removes the temp files of an earlier crashed write of the same name, and no other file.
 #[test]
 fn a_write_removes_crashed_temp_files() {
-    let home = private_dir();
+    let home = private_tempdir();
     let config = home.path().join("ferrobase");
     let store = FileStore::new(&config);
     store.put("work", ORIGIN, &Credential::new("token-one")).unwrap();
@@ -138,7 +137,7 @@ fn no_native_keychain_is_refused() {
 /// and no value comes back; twin: mode 0600 in a 0700 directory passes.
 #[test]
 fn a_loose_file_is_refused() {
-    let home = private_dir();
+    let home = private_tempdir();
     let config = home.path().join("ferrobase");
     let store = FileStore::new(&config);
     store.put("work", ORIGIN, &Credential::new("token-work")).unwrap();
@@ -190,7 +189,7 @@ fn memory_store_round_trip() {
 /// `--token-store keychain` gives the error; `--token-store file` does not open the keychain.
 #[test]
 fn open_store_falls_back_to_the_file() {
-    let home = private_dir();
+    let home = private_tempdir();
     let config = home.path().join("ferrobase");
     let failing =
         || -> Result<Box<dyn CredentialStore>, RemoteError> { Err(RemoteError::new("token_store", "no session bus", Exit::Failure)) };

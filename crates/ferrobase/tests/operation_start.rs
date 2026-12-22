@@ -26,13 +26,6 @@ const PUBLIC_URL: &str = "http://localhost";
 /// The id of a row of `_package_ops` that a test writes as a process that died would leave it.
 const CRASHED: &str = "01MA2F0000000000000000CRSH";
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A copy of the fixture (the app and the operator directories) and an empty data directory.
 struct Fixture {
     root: tempfile::TempDir,
@@ -41,11 +34,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
-        Fixture { root, data: private_dir() }
+        Fixture { root, data: ferrobase_testlog::private_tempdir() }
     }
 
     fn app(&self) -> PathBuf {
@@ -543,7 +536,7 @@ async fn sighup_runs_a_base_set_change_as_an_operation() {
 
     // The twin with `--prebuilt`: the build of the app without `more`.
     let fixture = Fixture::new();
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let built = ferrobase(&["build", "--app", fixture.app().to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     let mut serving = fixture.serve(&[], &["--prebuilt", out.path().to_str().unwrap()]);
@@ -607,7 +600,7 @@ fn the_start_removes_only_ulid_directories() {
     let (built, linked) = ("01MA2F0000000000000000ABC1", "01MA2F0000000000000000ABC2");
     std::fs::create_dir(ops.join(built)).unwrap();
     std::fs::write(ops.join(built).join("index.html"), "old").unwrap();
-    let outside = private_dir();
+    let outside = ferrobase_testlog::private_tempdir();
     std::fs::write(outside.path().join("kept.txt"), "kept").unwrap();
     std::os::unix::fs::symlink(outside.path(), ops.join(linked)).unwrap();
     std::fs::create_dir(ops.join("keep")).unwrap();
@@ -793,7 +786,7 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
         .unwrap()
         .execute_batch(
             "DROP TABLE app_passwords; DROP TABLE group_members; DROP TABLE user_groups; \
-             DELETE FROM _migrations WHERE package = 'core' AND name IN ('0005_groups.sql', '0006_app_passwords.sql');",
+             DELETE FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql');",
         )
         .unwrap();
     let groups = |data: &Path| objects(data, "user_groups");
@@ -807,7 +800,7 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
     let ledger = strings(
         &database(fixture.data()),
-        "SELECT name FROM _migrations WHERE package = 'core' AND name IN ('0005_groups.sql', '0006_app_passwords.sql') ORDER BY name",
+        "SELECT name FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql') ORDER BY name",
         [],
     );
     assert_eq!(ledger, [vec!["0005_groups.sql".to_string()], vec!["0006_app_passwords.sql".to_string()]], "core 0005 and 0006 ran");
@@ -817,4 +810,63 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
         "the table and both name triggers"
     );
     assert_eq!(app_passwords(fixture.data()), ["app_passwords", "app_passwords_revoke"], "the table and its revoke trigger");
+}
+
+/// A data directory that an older Ferrobase made (its built-in package was named `core`) stops the start with
+/// `ledger_old_builtin_name` and changes no byte. The app set is unchanged, so the start takes the `after_open` path.
+#[test]
+fn an_old_data_directory_is_refused_at_start() {
+    let fixture = Fixture::new().started();
+    let conn = ferrobase_data::connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = fixture.state();
+    let (status, stderr) = fixture.refused_start(&[], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("ledger_old_builtin_name"), "{stderr}");
+    assert_eq!(fixture.state(), before, "the refused start changed nothing");
+}
+
+/// `package install` with no server on a data directory that an older Ferrobase made is refused in its plan with
+/// `ledger_old_builtin_name`: no operation row, no fetch, no build, and no byte of the database changes.
+#[test]
+fn an_old_data_directory_is_refused_by_a_package_install_with_no_server() {
+    let fixture = Fixture::new().started();
+    let conn = ferrobase_data::connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = fixture.state();
+    let run = fixture.op(&["install", &fixture.spec("extra-1.0.0")]);
+    let value: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}\nstderr: {}", run.stdout, run.stderr));
+    assert_eq!((run.code, value["code"].as_str()), (Some(1), Some("ledger_old_builtin_name")), "{}\nstderr: {}", run.stdout, run.stderr);
+    assert_eq!(fixture.state(), before, "the refused install changed nothing");
+}
+
+/// A package named `core` is a package like any other: its migration runs at start, its table is `core_things`, its
+/// ledger rows are its own (beside those of the built-in `ferrobase`), and `migrate status` lists it as applied.
+#[test]
+fn a_package_core_starts() {
+    let fixture = Fixture::new();
+    fixture.add_package("core", "core");
+    drop(fixture.serve(&[], &[]));
+    let ledger: std::collections::BTreeSet<String> =
+        strings(&database(fixture.data()), "SELECT DISTINCT package FROM _migrations ORDER BY package", [])
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect();
+    let wanted: std::collections::BTreeSet<String> = ["applater", "core", "demo", "ferrobase"].map(String::from).into();
+    assert_eq!(ledger, wanted, "the packages of the ledger");
+    assert!(objects(fixture.data(), "core_things").contains(&"core_things".to_string()), "the table of the package core");
+    let output =
+        ferrobase(&["migrate", "status", "--app", fixture.app().to_str().unwrap(), "--data", fixture.data().to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = status["packages"].as_array().unwrap();
+    let core = packages.iter().find(|entry| entry["package"] == "core").unwrap_or_else(|| panic!("no package core: {status}"));
+    let applied: Vec<&str> = core["applied"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+    assert_eq!(applied, ["0001_init.sql"], "{status}");
+    assert_eq!(core["pending"], json!([]), "{status}");
 }

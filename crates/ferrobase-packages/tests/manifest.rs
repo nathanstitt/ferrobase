@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 /// Makes `<tmp>/packages/notes/` with the named files; a name that ends in `/` is a directory.
 fn package(files: &[&str]) -> (TempDir, PathBuf) {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = ferrobase_testlog::private_tempdir();
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).expect("mode");
     let dir = tmp.path().join("packages").join("notes");
     fs::create_dir_all(&dir).expect("package dir");

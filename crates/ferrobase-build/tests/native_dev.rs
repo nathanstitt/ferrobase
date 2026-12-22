@@ -112,7 +112,7 @@ async fn a_secret_of_env_local_is_not_in_the_chunk() {
 #[tokio::test]
 async fn the_compiler_cache_of_dev_is_not_the_cache_of_production() {
     let app = App::new();
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let cache = work.path().join("cache");
     let production = NativeOptions {
         platform: Platform::Ios,
@@ -504,7 +504,7 @@ fn production_options(platform: Platform) -> NativeOptions {
 async fn a_missing_export_of_app_code_is_the_error_of_production() {
     let app = App::new();
     with_a_missing_export(&app);
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let production =
         build_native(&app.root, &work.path().join("native"), &production_options(Platform::Ios)).await.unwrap_err().diagnostics();
     assert!(production.iter().any(|d| d.code == "missing_export" && d.file.as_deref() == Some("lib/a.ts")), "{production:#?}");
@@ -523,7 +523,7 @@ async fn a_missing_export_of_a_dependency_is_the_warning_of_production() {
     std::fs::write(package.join("index.js"), "import { gone } from './inner.js'\nexport const value = [gone]\n").unwrap();
     std::fs::write(package.join("inner.js"), "export const other = 1\n").unwrap();
     app.write("app/index.tsx", format!("import {{ value }} from 'dep-lacks'\n{}\nexport const used = value\n", app.read("app/index.tsx")));
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let production = build_native(&app.root, &work.path().join("native"), &production_options(Platform::Ios)).await.unwrap();
     let missing = |warnings: &[Diagnostic]| warnings.iter().filter(|w| w.code == "missing_export").cloned().collect::<Vec<_>>();
     let expected = missing(&production.warnings);
@@ -713,7 +713,7 @@ async fn a_syntax_error_of_the_css_entry_has_its_place_in_the_production_build()
     let broken = format!("{}\n.broken {{\n    color: red;\n", app.read("global.css"));
     let line = broken.lines().position(|l| l == ".broken {").unwrap() + 1;
     app.write("global.css", &broken);
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let found = build_native(&app.root, &work.path().join("native"), &production_options(Platform::Ios)).await.unwrap_err().diagnostics();
     assert!(
         found
@@ -729,7 +729,7 @@ async fn a_syntax_error_of_the_css_entry_has_its_place_in_the_production_build()
 async fn a_top_level_await_with_no_client_fails_the_build_and_keeps_the_last_good_bundle() {
     // A plain entry (the reviewer's probe): the entry keeps its `await` at the top level of the chunk. A route module
     // of the One app gets an `async` initializer: the next test.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     let index = root.join("index.js");
     std::fs::write(&index, "globalThis.first = 'v1';\n").unwrap();
@@ -780,7 +780,7 @@ async fn a_top_level_await_in_a_route_is_refused_as_production_refuses_it() {
         let good = app.read(file);
         let with_await = format!("{good}{tla}");
         let path = app.write(file, &with_await);
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let mut place = None;
         for platform in PLATFORMS {
             let production = build_native(&app.root, &work.path().join(platform.as_str()), &production_options(platform))

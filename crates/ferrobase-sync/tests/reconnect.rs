@@ -485,17 +485,21 @@ async fn a_dependent_collection_gets_a_snapshot_and_its_feed_works() {
 #[tokio::test]
 async fn a_delta_of_more_than_10000_entries_gets_a_snapshot() {
     let server = serve().await;
+    // The start's raw SQL moved the number and the horizon: `since` starts there, so the snapshot below comes from the
+    // size of the delta and not from the horizon.
+    let base = server.database.seq().unwrap();
+    assert_eq!(server.database.horizon().unwrap(), base);
     let session = session_of(&server, &test_id("alice")).await;
     let many: Vec<Value> = (0..=MAX_DELTA_ENTRIES).map(|i| note(&test_id(&format!("m{i:05}")), "t", &test_id("bob"), true)).collect();
     write(&server, Value::Array(many));
     // Bob's private rows: alice reads none of them, but each is a delete of the delta.
     let mut client = resumed(&server, &test_id("alice"), &session).await;
-    let answer = sub(&mut client, "s", NOTES, json!({"since": 0})).await;
-    assert_eq!(answer, json!({"t": "snapshot", "sub": "s", "rows": [], "seq": 1}));
+    let answer = sub(&mut client, "s", NOTES, json!({"since": base})).await;
+    assert_eq!(answer, json!({"t": "snapshot", "sub": "s", "rows": [], "seq": base + 1}));
     write(&server, json!([delete(&test_id("m00000"))]));
     // 10 000 entries are a delta.
-    let delta = sub(&mut client, "d", NOTES, json!({"since": 1})).await;
-    assert_eq!(delta, json!({"t": "delta", "sub": "d", "since": 1, "seq": 2, "rows": [], "deletes": [test_id("m00000")]}));
+    let delta = sub(&mut client, "d", NOTES, json!({"since": base + 1})).await;
+    assert_eq!(delta, json!({"t": "delta", "sub": "d", "since": base + 1, "seq": base + 2, "rows": [], "deletes": [test_id("m00000")]}));
 }
 
 #[tokio::test]
@@ -597,4 +601,55 @@ async fn a_cut_inside_a_commit_and_a_cut_during_a_sub_resume_with_a_delta_of_wha
     assert_eq!(delta["rows"], json!([row(&server, &a, &test_id("n2")), row(&server, &a, &test_id("n3"))]), "{delta}");
     held.apply(&delta);
     assert_eq!(held.subs["s"], rows_now(&server, &a, NOTES));
+}
+
+/// A client that holds the snapshot of `NOTES` in `held` while raw SQL changes the title of `n1` (the row keeps its
+/// `_seq`), and then, with `commit_after`, a commit of a new note. It applies each frame until its socket closes, as a
+/// client does, and returns the server, the session and the close code.
+async fn across_a_raw_change(commit_after: bool, held: &mut Held) -> (TestServer, String, Option<u16>) {
+    let server = serve().await;
+    write(&server, json!([note(&test_id("n1"), "a", &test_id("alice"), false)]));
+    let session = session_of(&server, &test_id("alice")).await;
+    let mut first = resumed(&server, &test_id("alice"), &session).await;
+    let snapshot = sub(&mut first, "s", NOTES, json!({})).await;
+    held.apply(&snapshot);
+    server
+        .database
+        .with_writer(|conn| conn.execute("UPDATE notes_notes SET title = 'raw' WHERE id = ?1", [test_id("n1")]))
+        .unwrap()
+        .unwrap();
+    if commit_after {
+        write(&server, json!([note(&test_id("n2"), "b", &test_id("alice"), false)]));
+    }
+    let code = loop {
+        match first.next_or_close().await {
+            Ok(frame) => held.apply(&frame),
+            Err(code) => break code,
+        }
+    };
+    (server, session, code)
+}
+
+/// Fix A: a raw change (rows keep their `_seq`) gives a connected client no frame: the raise closes its socket with 1012
+/// `data_changed`, before any later commit can reach it. Its number stays below the horizon that the raise set, so at
+/// its next connect its `since` gets a snapshot with the new row, not an empty delta that would keep the old row for
+/// good. The twin has a commit after the raw change: it does not reach the closed socket, so the number of the client
+/// does not pass the horizon while it holds the old row.
+#[tokio::test]
+async fn a_client_connected_across_a_raw_change_gets_a_snapshot_at_its_next_connect() {
+    for commit_after in [false, true] {
+        let mut held = Held::default();
+        let (server, session, code) = across_a_raw_change(commit_after, &mut held).await;
+        assert_eq!(code, Some(1012), "commit after: {commit_after}");
+        let since = held.applied("s").unwrap();
+        assert!(since < server.database.horizon().unwrap(), "commit after: {commit_after}: {since} is below the horizon");
+
+        let mut client = resumed(&server, &test_id("alice"), &session).await;
+        held.reconnect();
+        let answer = sub(&mut client, "s", NOTES, json!({"since": since})).await;
+        is_snapshot_of_now(&server, &answer, NOTES);
+        held.apply(&answer);
+        assert_eq!(held.subs["s"], rows_now(&server, &alice(), NOTES), "commit after: {commit_after}");
+        assert_eq!(held.subs["s"][&test_id("n1")]["title"], "raw", "commit after: {commit_after}");
+    }
 }

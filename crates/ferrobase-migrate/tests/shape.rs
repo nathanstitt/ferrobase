@@ -18,7 +18,7 @@ const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"dele
 
 /// Core `users` and `notes/notes` with every field type and option.
 fn every_type() -> Schema {
-    let mut schema = compiled(&PackageName::core(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
+    let mut schema = compiled(&PackageName::builtin(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     let fields = r#"
         "title": {"type": "text", "required": true},
         "count": {"type": "int", "required": false, "default": 0},
@@ -304,12 +304,12 @@ fn a_shape_splits_by_package() {
     let app = shape.for_package(&schema, &PackageName::parse("demo").expect("package"));
     assert_eq!(app.tables.keys().collect::<Vec<_>>(), ["demo_old", "demo_things"]);
     assert_eq!(app.objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["demo_view"]);
-    let core = shape.for_package(&schema, &PackageName::core());
+    let core = shape.for_package(&schema, &PackageName::builtin());
     // `other` is not a package of the schema, so its table counts as core.
     assert_eq!(core.tables.keys().collect::<Vec<_>>(), ["misc", "other_x", "users"]);
     assert_eq!(core.objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["demo_trigger"]);
     let wanted = wanted_shape(&schema).expect("shape");
-    assert_eq!(wanted.for_package(&schema, &PackageName::core()).tables.keys().collect::<Vec<_>>(), ["users"]);
+    assert_eq!(wanted.for_package(&schema, &PackageName::builtin()).tables.keys().collect::<Vec<_>>(), ["users"]);
 }
 
 #[test]

@@ -21,6 +21,7 @@ use ferrobase_remote::{
     },
     store::Credential,
 };
+use ferrobase_testlog::private_tempdir;
 use reqwest::{
     Method,
     header::{HeaderMap, HeaderValue},
@@ -30,7 +31,7 @@ use serde_json::json;
 use crate::{
     HANG_GUARD,
     fake_server::{FakeServer, Reply},
-    support::{Buffer, private_dir},
+    support::Buffer,
 };
 
 /// The credential of the tests. No assertion message holds it.
@@ -524,7 +525,7 @@ fn body_sources() {
 /// H9: a file body streams to the origin with its length and type.
 #[tokio::test]
 async fn a_file_body_streams() {
-    let dir = private_dir();
+    let dir = private_tempdir();
     let path = dir.path().join("upload.bin");
     let bytes: Vec<u8> = (0..200_000_u32).map(|n| u8::try_from(n % 251).unwrap()).collect();
     std::fs::write(&path, &bytes).unwrap();

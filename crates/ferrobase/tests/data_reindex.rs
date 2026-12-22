@@ -54,7 +54,7 @@ impl Fixture {
 }
 
 fn fixture_of(app: tempfile::TempDir) -> Fixture {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     // The owner of the rows below: a plain connection cannot write `users` (its triggers need the auth scope).
     let alice = test_id("alice");
@@ -169,7 +169,7 @@ fn check_passes_on_a_good_index() {
 #[test]
 fn check_writes_nothing_beside_a_wal_that_a_crash_left() {
     let fixture = fixture();
-    let crashed = tempfile::tempdir().unwrap();
+    let crashed = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(crashed.path().join("db")).unwrap();
     // The lock file of the data directory: the command takes it, and it holds no bytes.
     std::fs::write(crashed.path().join("lock"), b"").unwrap();
@@ -392,7 +392,7 @@ async fn the_command_is_refused_while_a_server_holds_the_directory() {
 #[test]
 fn a_directory_with_no_database_is_an_error() {
     let app = example_copy();
-    let empty = tempfile::tempdir().unwrap();
+    let empty = ferrobase_testlog::private_tempdir();
     let missing = reindex(app.path(), empty.path(), &["--check"]);
     assert_eq!(missing.code, Some(1));
     assert!(missing.stderr.contains("db/data.sqlite"), "{}", missing.stderr);
@@ -494,7 +494,7 @@ fn a_repair_that_fails_rolls_back_its_index_only() {
 #[test]
 fn check_writes_nothing_beside_a_crash_image_with_its_wal_index() {
     let image = |fixture: &Fixture, statement: &str| {
-        let crashed = tempfile::tempdir().unwrap();
+        let crashed = ferrobase_testlog::private_tempdir();
         std::fs::create_dir_all(crashed.path().join("db")).unwrap();
         std::fs::write(crashed.path().join("lock"), b"").unwrap();
         let open = connection::open(file(fixture.data())).unwrap();

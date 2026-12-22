@@ -925,7 +925,7 @@ mod tests {
     }
 
     fn app_with(files: &[&str]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         for file in files {
             let path = dir.path().join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
     /// R5, with the twins of ruling 38 and 31.
     #[test]
     fn r5_a_link_inside_a_package_routes_directory_is_refused() {
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         std::fs::write(outside.path().join("secret.tsx"), "export default function S() { return null }\n").unwrap();
         let app = app_with(&["packages/notes/routes/index.tsx"]);
         std::os::unix::fs::symlink(outside.path().join("secret.tsx"), app.path().join("packages/notes/routes/x.tsx")).unwrap();
@@ -1407,7 +1407,7 @@ mod tests {
     fn a_package_directory_below_a_link_to_the_app_is_below_the_app() {
         let app = app_with(&["app/index.tsx", "packages/notes/routes/index.tsx"]);
         let canonical = app.path().canonicalize().unwrap();
-        let via = tempfile::tempdir().unwrap();
+        let via = ferrobase_testlog::private_tempdir();
         let linked = via.path().join("linked-app");
         std::os::unix::fs::symlink(&canonical, &linked).unwrap();
         let packages = [package(&linked, "notes", Some("routes"))];

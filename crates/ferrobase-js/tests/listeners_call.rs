@@ -10,7 +10,6 @@ use crate::support;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -95,9 +94,9 @@ impl CallerCheck for Switch {
     }
 }
 
-/// The fake bearer check: it knows the tokens `alice-token`, `alice-read` (read only), `alice-marked` (an
-/// impersonation session with a mark) and `bob-token`. It counts the tokens that it checked and the failures that Rust
-/// refused before the check.
+/// The fake bearer check: it knows the tokens `alice-token`, `alice-read` (read only), `alice-write` (write only),
+/// `alice-marked` (an impersonation session with a mark) and `bob-token`. It counts the tokens that it checked and the
+/// failures that Rust refused before the check.
 struct Tokens {
     known: BTreeMap<&'static str, (Arc<Switch>, Option<CommitMark>)>,
     asked: AtomicUsize,
@@ -188,7 +187,7 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),
@@ -211,6 +210,7 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
     let known = BTreeMap::from([
         ("alice-token", (alice.clone(), None)),
         ("alice-read", (switch(self::user("alice"), Some(RouteScopes { read: true, write: false })), None)),
+        ("alice-write", (switch(self::user("alice"), Some(RouteScopes { read: false, write: true })), None)),
         ("alice-marked", (switch(acting, None), Some(mark))),
         ("bob-token", (switch(self::user("bob"), None), None)),
     ]);
@@ -480,6 +480,30 @@ fn a_read_only_token_cannot_write() {
     assert_eq!(server.count_notes_of(&test_id("alice")), 1);
 }
 
+/// Fix H ruling R8: `ctx.authenticate` of a valid token with no `read` scope throws `insufficient_scope`; the connection
+/// keeps the identity it had (none, or an earlier user), and no throttle failure is counted (the token is valid). The
+/// twin: `alice-token` reads.
+#[test]
+fn a_token_with_no_read_scope_cannot_sign_in() {
+    let server = server(&on_frame(IDENTITY));
+    server.insert("a1", "alice note", &test_id("alice"));
+    let mut conn = server.conn();
+    let (_, refused) = server.auth.counts();
+    server.call(&mut conn, "AUTH alice-write").unwrap();
+    assert!(conn.written().ends_with("insufficient_scope"));
+    assert_eq!(conn.slot.identity(), None);
+    server.call(&mut conn, "WHO").unwrap();
+    assert_eq!(conn.written(), r#"{"user":null,"read":"unavailable_here"}"#);
+    assert_eq!(server.auth.counts().1, refused, "a valid token is no throttle failure");
+
+    let mut twin = server.conn();
+    server.call(&mut twin, "AUTH alice-token").unwrap();
+    server.call(&mut twin, "AUTH alice-write").unwrap();
+    assert!(twin.written().ends_with("insufficient_scope"));
+    server.call(&mut twin, "WHO").unwrap();
+    assert_eq!(twin.written(), format!(r#"{{"user":{{"id":"{}","role":"member"}},"read":"alice note"}}"#, test_id("alice")));
+}
+
 /// D5 (spec 8.15, test 6): a state that names another user changes nothing: `ctx.user` stays null, `ctx.db` throws, and
 /// Rust refuses a request of the view `route` that names that user. The twin: with that user signed in, Rust reads.
 #[test]
@@ -693,6 +717,54 @@ fn a_listener_request_outside_a_listener_call_is_unavailable_here() {
     let mut conn = server.conn();
     server.call(&mut conn, "RAW").unwrap();
     assert_eq!(conn.written(), r#"{"done":true}"#);
+}
+
+/// Fix L, the table of the two `db`s of the README: the imported `db` throws `unavailable_here` in a listener, also after
+/// `ctx.authenticate`, and Rust refuses a raw request of the global view there. The twin: a job serves the same raw text.
+#[test]
+fn db_table_imported_db_throws_in_a_listener() {
+    let raw = r#"JSON.parse(await __test.request(JSON.stringify({ op: 'get', name: 'db.get', view: 'global', as: null, collection: 'notes/notes', id: 'x' })))"#;
+    let server = server(&format!(
+        "jobs.define('twin', async () => {raw})\n{}",
+        on_frame(&format!(
+            "if (line.startsWith('AUTH ')) {{ await ctx.authenticate(line.slice(5)); return }}
+let thrown = null
+try {{ await db.find('notes/notes', {{}}) }} catch (error) {{ thrown = {{ code: error.code, message: error.message }} }}
+await ctx.write(JSON.stringify({{ thrown, raw: {raw} }}))"
+        ))
+    ));
+    let mut conn = server.conn();
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    server.call(&mut conn, "GLOBAL").unwrap();
+    let body: serde_json::Value = serde_json::from_str(&conn.written()).unwrap();
+    assert_eq!(body["thrown"]["code"], "unavailable_here", "{body}");
+    assert!(body["thrown"]["message"].as_str().unwrap().contains("ctx.db"), "{body}");
+    assert_eq!(body["raw"]["error"]["code"], "unavailable_here", "{body}");
+    assert!(body["raw"]["error"]["message"].as_str().unwrap().contains("ctx.db"), "{body}");
+    let twin = server.runtime.block_on(server.pool.run_for_tests("twin", "null")).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&twin).unwrap(), serde_json::json!({ "record": null }));
+}
+
+/// Fix L, the table: `ctx.admin.db` of a listener has full authority. Alice signs in; in the call of the authenticate
+/// `ctx.db` still throws (the context is frozen at the start of the call). In the next call `ctx.db` reads none of the
+/// notes of bob, and `ctx.admin.db` reads his note.
+#[test]
+fn db_table_admin_db_of_a_listener_has_full_authority() {
+    let server = server(&on_frame(
+        "const titles = async (view) => { try { return (await view.find('notes/notes', {})).map((row) => row.title).join(',') } catch (error) { return error.code } }
+if (line.startsWith('AUTH ')) {
+    await ctx.authenticate(line.slice(5))
+    await ctx.write('same call: ' + (await titles(ctx.db)))
+    return
+}
+await ctx.write(JSON.stringify({ own: await titles(ctx.db), admin: await titles(ctx.admin.db) }))",
+    ));
+    server.insert("b1", "bob note", &test_id("bob"));
+    let mut conn = server.conn();
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    assert_eq!(conn.written(), "same call: unavailable_here", "ctx.db of the call of the authenticate has no user");
+    server.call(&mut conn, "READ").unwrap();
+    assert_eq!(conn.written(), r#"{"own":"","admin":"bob note"}"#);
 }
 
 /// D14: `onConnect` runs only when the table entry has one: a call of `onConnect` for a listener with none fails with a

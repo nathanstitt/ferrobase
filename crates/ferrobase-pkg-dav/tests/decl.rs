@@ -26,7 +26,7 @@ impl PackageSecrets for NoSecrets {
 
 /// A context of `dav` on a real database with the private tables, with `settings`.
 fn context(settings: BTreeMap<String, Option<Value>>) -> (PackageContext, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     let package = PackageName::parse("dav").expect("name");

@@ -3,13 +3,13 @@ import {
     and,
     bool,
     collection,
-    coreSchema,
     date,
     defineSchema,
     type CollectionDefinition,
     enumOf,
     eq,
     exists,
+    ferrobaseSchema,
     type FieldRulesMap,
     type FieldSpec,
     gt,
@@ -362,7 +362,7 @@ describe('part 1b: field rules, inList and exists', () => {
     })
 
     it('types the core users row: id and name for each user, the private fields optional', () => {
-        expectTypeOf<InferRow<typeof coreSchema.users>>().toEqualTypeOf<{
+        expectTypeOf<InferRow<typeof ferrobaseSchema.users>>().toEqualTypeOf<{
             id: string
             name: string
             role?: string

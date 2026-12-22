@@ -152,9 +152,10 @@ export default defineManifest({
 
 - A package name matches `^[a-z][a-z0-9]{0,31}$`. This is the rule of `PackageName` in `ferrobase-data` today, with a length limit of 32. A name has no `_`, so the table `<package>_<collection>` gives its package back with no doubt.
 - **Reserved names.** A package cannot have the name of a part of the core:
-  - `core`, `app`, `ferrobase`, `pkg`, `api`, `admin`, `dev`, `test`, `ota`, `sync`, `ws`, `health`, `metrics`, `assets`, `static`;
+  - `app`, `ferrobase`, `pkg`, `api`, `admin`, `dev`, `test`, `ota`, `sync`, `ws`, `health`, `metrics`, `assets`, `static`;
   - the first segment of each path below `/api/` that the core serves (`auth`, `files`, `push`, and each that a later part adds);
   - the first word of the name of each core table that starts with `_` (`_files` gives `files`, `_route_codes` gives `route`, `_auth_events` gives `auth`, `_kv` gives `kv`, and so on).
+- The built-in schema has the name `ferrobase`; its collections have no package part in their address and table. `core` is not reserved: it is a package name like any other. The client gives the built-in collections as `ferrobaseTables` and the built-in schema as `ferrobaseSchema` (`@ferrobase/client/schema`).
 - A test lists the core tables and the core routes of the binary and fails when a name of them is not reserved. So a later core table cannot take a name from a package by accident.
 - The name is the identity in each place: the table prefix, the route prefix, the key prefix, the log field, the ledger. The npm name of a package (`@acme/ferrobase-crm`) is only its source. Two sources that give the same name are a conflict (`package_name_taken`).
 - A JS package and a Rust package share one namespace. A JS package cannot take the name of a Rust package that the binary contains, also when that Rust package is not installed (`package_name_reserved_by_binary`). So a later install of the Rust package never meets a JS package of its name.
@@ -186,7 +187,7 @@ export default defineManifest({
 | Table | `<package>_<collection>` | Built (1a) |
 | FTS table | `_<package>_<collection>:fts` | Built (1d) |
 | Private table (Rust packages only) | `_<package>_<name>` | New (section 12.5) |
-| Ledger row | `_migrations (package, name)` | Built (1a) |
+| Ledger row | `_migrations (package, name)`; the built-in rows have the package `ferrobase` | Built (1a) |
 | HTTP route | `/api/<package>/<path>` | New. Replaces `/api/app/<path>` (3b, ruling 4) |
 | Top-level path (Rust packages only) | Declared paths, such as `/.well-known/caldav` | New (section 12.6) |
 | Job | `(package, name)` | New: `_jobs.package` |
@@ -205,7 +206,7 @@ export default defineManifest({
 
 ### 7.2 What a package can address
 
-- A package addresses its own collections, the core collections (`users`), and the collections of each package in its `peerVersions` (not `ferrobase`). It addresses no other collection. This holds for relations, `exists`, hooks, the record API of server code and raw SQL (section 16.2).
+- A package addresses its own collections, the built-in collections (`users`), and the collections of each package in its `peerVersions` (not `ferrobase`). It addresses no other collection. The form `ferrobase/<name>` (`ferrobase/users`) is used only in compiled schema text; on the wire and in server code a built-in collection is addressed by its bare name (`users`). This holds for relations, `exists`, hooks, the record API of server code and raw SQL (section 16.2).
 - A collection of an optional peer is addressable only in server code, and only while that peer is installed. A relation or an `exists` to it is refused (`optional_peer_reference`): the table must exist for each instance of the package.
 - No package has a "private" collection that its dependants cannot see. Each collection of a package is part of its public interface for the packages that name it. This is a choice for sub-project 4 (ruling 11).
 
@@ -687,7 +688,7 @@ These places assume the one package `app` or one server directory today. Each ch
 | `crates/ferrobase/src/app.rs` (`packages`) | Each directory of `packages/` is a package, by its name | Packages with a `manifest.ts`, plus `ferrobase.packages`, plus Rust packages |
 | `crates/ferrobase-migrate/src/run.rs` | Core, then packages in name order; a package cannot change a core table | Dependency order; a package cannot change another package's table; the down text in the ledger (4c) |
 | `crates/ferrobase-data/src/schema.rs` (relation and `exists` of another package refused) | Refused for each other package | Allowed for required peers |
-| `crates/ferrobase-data/src/names.rs` (`PackageName::parse`) | `^[a-z][a-z0-9]*$`, not `core` | Up to 32 characters, and the reserved list |
+| `crates/ferrobase-data/src/names.rs` (`PackageName::parse`) | `^[a-z][a-z0-9]*$` | Up to 32 characters, and the reserved list |
 | `crates/ferrobase-data/src/jobs.rs` (`_jobs`) | No package | The column `package`, the key `(package, name, key)` |
 | `_packages` (spec 6.2) | — | A table of the data core made at open (plan 4a-1, ruling 18) |
 | `crates/ferrobase/src/reload.rs` | `SIGHUP` refuses a schema change (`schema_changed`) | 4a-2: `SIGHUP` also refuses a change of the names or the versions of the base set (`base_set_changed`) and of the peers (`peers_changed`). 4c: `SIGHUP` runs a base set change as an operation |
@@ -1142,7 +1143,7 @@ Sub-part 4e (client code) made these decisions. Where one differs from the text 
 
 **The client package**
 
-- Rulings 26 and 57: `@ferrobase/client/react` gives `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase` (`ferrobase_provider_missing`) and `useFerrobaseCollection({ package?, collection })`. The cache is a field of the value. React is an optional peer of `@ferrobase/client`. The final pass: the cache key holds the collection handle, `package: 'core'` is refused, `usePackage(name)` binds one package, and a new connection needs a new value.
+- Rulings 26 and 57: `@ferrobase/client/react` gives `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase` (`ferrobase_provider_missing`) and `useFerrobaseCollection({ package?, collection })`. The cache is a field of the value. React is an optional peer of `@ferrobase/client`. The final pass: the cache key holds the collection handle, `package: 'ferrobase'` is refused (the name of the built-in schema; `core` is a package name), `usePackage(name)` binds one package, and a new connection needs a new value.
 
 **Native modules (14.3)**
 

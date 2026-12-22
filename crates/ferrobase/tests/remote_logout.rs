@@ -2,12 +2,10 @@
 //! revoked, then deleted; a pasted one is only deleted unless `--revoke` is given; with no server the local copy stays
 //! (exit 8) until `--local-only`. A TOTP user with no code gets `mfa_required` and no token.
 
+use ferrobase_testlog::private_tempdir;
 use serde_json::{Value, json};
 
-use crate::{
-    common::private_dir,
-    remote_support::{RemoteApp, credential_file, document, request, run, run_with_stdin, totp_code, totp_step_now},
-};
+use crate::remote_support::{RemoteApp, credential_file, document, request, run, run_with_stdin, totp_code, totp_step_now};
 
 /// The stderr of `output` as text.
 fn stderr(output: &std::process::Output) -> String {
@@ -24,7 +22,7 @@ fn current_code(app: &RemoteApp, token: &str) -> (u16, Value) {
 #[test]
 fn logout_revokes_the_token_that_login_made() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     for context in ["a", "b"] {
         let output = app.login(home.path(), context, "ann", &[]);
         assert_eq!(output.status.code(), Some(0), "login {context}: {}", stderr(&output));
@@ -58,7 +56,7 @@ fn logout_revokes_the_token_that_login_made() {
 #[test]
 fn a_pasted_token_is_revoked_only_with_the_flag() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let token = app.scoped_token("ann", &["read", "write"]);
     let expires = app.token_current(&token).1["token"]["expiresAt"].as_i64().expect("an end date");
     let date = time::OffsetDateTime::from_unix_timestamp(expires / 1000).unwrap().date().to_string();
@@ -87,7 +85,7 @@ fn a_pasted_token_is_revoked_only_with_the_flag() {
 #[test]
 fn a_read_only_login_can_logout() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let output = app.login(home.path(), "r", "ann", &["--read-only"]);
     assert_eq!(output.status.code(), Some(0), "login: {}", stderr(&output));
     let token = RemoteApp::stored_token(home.path(), "r");
@@ -102,7 +100,7 @@ fn a_read_only_login_can_logout() {
 #[test]
 fn logout_with_no_server_keeps_the_copy() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let output = app.login(home.path(), "gone", "ann", &[]);
     assert_eq!(output.status.code(), Some(0), "login: {}", stderr(&output));
     let RemoteApp { app: _app_dir, data: _data, server } = app;
@@ -139,7 +137,7 @@ fn enrol_totp(app: &RemoteApp, name: &str) -> (String, u64) {
 #[test]
 fn mfa_without_a_code() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let email = app.user("tess");
     let (secret, step) = enrol_totp(&app, "tess");
     assert!(app.live_token_ids("tess").is_empty(), "no token before the login");

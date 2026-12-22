@@ -7,8 +7,7 @@ use ferrobase_remote::{
     output::ErrorDoc,
     store::{Credential, CredentialStore, FileStore, MemoryStore, StoreKind},
 };
-
-use crate::support::private_dir;
+use ferrobase_testlog::private_tempdir;
 
 /// A context entry for `url`.
 fn entry(url: &str) -> ContextEntry {
@@ -64,7 +63,7 @@ fn the_order_of_choice() {
 /// K2: after `save`, with a credential in the store of the same directory, the file has no part of the credential.
 #[test]
 fn a_context_file_never_holds_a_secret() {
-    let home = private_dir();
+    let home = private_tempdir();
     let config = home.path().join("ferrobase");
     let secret = "fbt_6Jq2v9Xr0Lw4sTz8YbN1kC3mHd5pGe7a";
     let mut file = ContextsFile { current: Some("work".to_owned()), ..ContextsFile::default() };
@@ -90,7 +89,7 @@ fn parts_in(secret: &str, text: &str) -> usize {
 /// hint or the JSON error document. Twin: the same file with no such line loads.
 #[test]
 fn a_parse_error_holds_no_source_text() {
-    let home = private_dir();
+    let home = private_tempdir();
     let config = home.path().join("ferrobase");
     let secret = "fbt_Q7mZ2xW9kL4pR8vN3cT6yH1jB5dF0gS";
     let valid = "current = \"work\"\n\n[contexts.work]\nurl = \"https://work.example\"\ntoken_store = \"file\"\n";

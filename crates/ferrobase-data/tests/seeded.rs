@@ -67,7 +67,7 @@ struct Fx {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options { clock: Arc::new(FixedClock), durability: ferrobase_data::Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = support::ddl(&schema());
@@ -436,7 +436,7 @@ impl Fx {
 
 /// A database whose commits are counted: each commit is a change that clients get.
 fn open_counting() -> (Fx, Arc<AtomicUsize>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits = Arc::new(AtomicUsize::new(0));
     let counted = commits.clone();
     let options = Options {

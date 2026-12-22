@@ -13,13 +13,9 @@ use tempfile::TempDir;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 
-fn data_dir() -> TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// A data directory whose log database holds the lines of `work`, written by a delivery that is stopped.
 fn filled(start_ms: i64, work: impl FnOnce(&TestClock)) -> TempDir {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(start_ms);
     ferrobase_testlog::keep_call_sites_open();
     let (delivery, parts) = Delivery::new(Arc::new(clock.clone()));
@@ -91,7 +87,7 @@ fn c2_json_shape() {
 
 #[test]
 fn c3_no_log_database() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let output = logs(data.path(), &[]);
     assert_eq!(output.status.code(), Some(1));
     let err = text(&output.stderr);

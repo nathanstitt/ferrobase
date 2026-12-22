@@ -5,7 +5,6 @@
 //! reaches); no random input; each test has its own 0700 tempdir; a held store step is a `Notify` pair that the test
 //! releases.
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,12 +34,6 @@ impl FileUrlKey for Key {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
-}
-
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 /// A store that counts each call, can hold its next `put`, and can answer the next `open` with other bytes.
@@ -170,7 +163,7 @@ struct Fx {
 }
 
 fn fixture() -> Fx {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { durability: Durability::Off, ..Options::default() };
     let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());

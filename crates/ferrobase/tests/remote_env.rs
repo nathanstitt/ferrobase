@@ -1,10 +1,9 @@
 //! Spec test 17 (plan remote-cli-1, Task 8): `--context` with `FERROBASE_REMOTE_TOKEN` set sends the stored credential
 //! to the URL of the context; the token of the environment reaches no server.
 
-use crate::{
-    common::private_dir,
-    remote_support::{FakeServer, PASSWORD, RemoteApp, credential_file, document, not_found, run, run_with_stdin},
-};
+use ferrobase_testlog::private_tempdir;
+
+use crate::remote_support::{FakeServer, PASSWORD, RemoteApp, credential_file, document, not_found, run, run_with_stdin};
 
 /// The token of the environment. A fixed text: an end-to-end test has no random input.
 const ENV_TOKEN: &str = "env-token-that-must-not-leave-this-machine";
@@ -13,7 +12,7 @@ const ENV_TOKEN: &str = "env-token-that-must-not-leave-this-machine";
 #[test]
 fn the_context_flag_ignores_the_env_token() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let output = app.login(home.path(), "work", "ann", &[]);
     assert_eq!(output.status.code(), Some(0), "login: {}", String::from_utf8_lossy(&output.stderr));
     let fake = FakeServer::start(not_found());
@@ -45,7 +44,7 @@ fn the_context_flag_ignores_the_env_token() {
 #[test]
 fn logout_with_the_env_pair_changes_nothing() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let email = app.user("ann");
     let args = ["login", "--url", app.url(), "--email", &email, "--password-stdin", "--json"];
     let output = run_with_stdin(&mut app.remote(home.path(), &args), &format!("{PASSWORD}\n"));

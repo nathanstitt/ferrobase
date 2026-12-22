@@ -7,7 +7,7 @@ use crate::remote_support::{RemoteApp, document, request, run, run_with_stdin, s
 #[test]
 fn status_shows_the_scopes_of_a_write_token() {
     let app = RemoteApp::start();
-    let home = crate::common::private_dir();
+    let home = ferrobase_testlog::private_tempdir();
     let other = app.scoped_token("ann", &["read"]);
     let token = app.scoped_token("ann", &["write"]);
     let (status, current) = app.token_current(&token);
@@ -42,7 +42,7 @@ fn status_shows_the_scopes_of_a_write_token() {
 #[test]
 fn status_of_a_revoked_token_is_a_sign_in_error() {
     let app = RemoteApp::start();
-    let home = crate::common::private_dir();
+    let home = ferrobase_testlog::private_tempdir();
     let output = app.login(home.path(), "gone", "ann", &[]);
     assert_eq!(output.status.code(), Some(0), "login: {}", String::from_utf8_lossy(&output.stderr));
     let token = RemoteApp::stored_token(home.path(), "gone");

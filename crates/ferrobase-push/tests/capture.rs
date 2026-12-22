@@ -24,12 +24,6 @@ const IOS_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const ANDROID_TOKEN: &str = "tok-c1";
 const M3_BODY: &str = r#"{"message":{"token":"tok-c1","notification":{"title":"Hi","body":"There"},"data":{"room":"r1"},"android":{"priority":"HIGH","ttl":"60s","collapse_key":"c1","notification":{"sound":"ping.caf","notification_count":3}}}}"#;
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("a tempdir");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode 0700");
-    dir
-}
-
 fn with_umask_002() {
     umask(Mode::from_bits_truncate(0o002));
 }
@@ -74,7 +68,7 @@ fn lines_of(capture: &Capture) -> Vec<String> {
 #[tokio::test]
 async fn c1_a_capture_line_for_each_device_and_no_token() {
     with_umask_002();
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let capture = Arc::new(Capture::open(dir.path()).expect("the capture"));
     let outcomes = pusher(&capture)
         .push(
@@ -135,7 +129,7 @@ async fn c1_a_capture_line_for_each_device_and_no_token() {
 #[tokio::test]
 async fn c2_the_ring_keeps_100() {
     with_umask_002();
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let capture = Arc::new(Capture::open(dir.path()).expect("the capture"));
     let pusher = pusher(&capture);
     let message = message();
@@ -155,14 +149,14 @@ async fn c2_the_ring_keeps_100() {
 #[test]
 fn c3_a_link_is_refused_and_a_mode_is_set() {
     with_umask_002();
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let real = dir.path().join("elsewhere");
     std::fs::write(&real, "").expect("a real file");
     symlink(&real, dir.path().join(CAPTURE_FILE)).expect("a link");
     assert!(Capture::open(dir.path()).is_err(), "a link must be refused");
     assert_eq!(std::fs::read_to_string(&real).expect("the target"), "", "the target of the link stays as it was");
 
-    let other = private_dir();
+    let other = ferrobase_testlog::private_tempdir();
     let path = other.path().join(CAPTURE_FILE);
     std::fs::write(&path, "").expect("an existing file");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode 0644");
@@ -170,14 +164,14 @@ fn c3_a_link_is_refused_and_a_mode_is_set() {
     let capture = Capture::open(other.path()).expect("an existing file opens");
     assert_eq!(mode_of(capture.path()), 0o600);
 
-    let fresh = private_dir();
+    let fresh = ferrobase_testlog::private_tempdir();
     let capture = Capture::open(fresh.path()).expect("a new file");
     assert_eq!(mode_of(capture.path()), 0o600, "a new file gets 0600 under umask 002");
 }
 
 #[test]
 fn c4_a_write_goes_to_the_file_and_to_the_ring() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let capture = Capture::open(dir.path()).expect("the capture");
     let push = CapturedPush {
         at: T0,
@@ -211,7 +205,7 @@ fn line_size() -> u64 {
 
 #[test]
 fn c5_a_file_that_is_not_regular_is_refused() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join(CAPTURE_FILE);
     mkfifo(&path, Mode::from_bits_truncate(0o600)).expect("a FIFO");
     // A reader makes the open of a FIFO succeed: only the check of the file type refuses it. The reader goes first.
@@ -228,15 +222,15 @@ fn c5_a_file_that_is_not_regular_is_refused() {
     let refused = receiver.recv_timeout(HANG_GUARD).expect("the open of a FIFO returned");
     assert!(refused, "a FIFO with no reader");
 
-    let other = private_dir();
+    let other = ferrobase_testlog::private_tempdir();
     std::fs::create_dir(other.path().join(CAPTURE_FILE)).expect("a directory");
     assert!(Capture::open(other.path()).is_err(), "a directory");
 }
 
 #[test]
 fn c5_a_hard_link_is_refused() {
-    let dir = private_dir();
-    let outside = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let outside = ferrobase_testlog::private_tempdir();
     let target = outside.path().join("elsewhere.txt");
     std::fs::write(&target, "kept\n").expect("a file");
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("mode");
@@ -246,7 +240,7 @@ fn c5_a_hard_link_is_refused() {
     assert_eq!(mode_of(&target), 0o644, "the mode of the linked file did not change");
 
     // The twin: a file with one link is opened.
-    let other = private_dir();
+    let other = ferrobase_testlog::private_tempdir();
     std::fs::write(other.path().join(CAPTURE_FILE), "").expect("a file");
     assert!(Capture::open(other.path()).is_ok(), "a file with one link");
 }
@@ -254,7 +248,7 @@ fn c5_a_hard_link_is_refused() {
 #[test]
 fn c6_the_file_rotates_at_the_cap() {
     with_umask_002();
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let capture = Capture::open_with_cap(dir.path(), line_size() * 2).expect("the capture");
     let old = dir.path().join(format!("{CAPTURE_FILE}.1"));
     let devices = |path: &Path| -> Vec<String> {
@@ -283,7 +277,7 @@ fn c6_the_file_rotates_at_the_cap() {
 
 #[tokio::test]
 async fn c7_a_failed_write_is_a_failed_capture() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let capture = Arc::new(Capture::open_with_cap(dir.path(), line_size()).expect("the capture"));
     // A directory at the old-file path makes the rotation fail.
     std::fs::create_dir(dir.path().join(format!("{CAPTURE_FILE}.1"))).expect("a directory");

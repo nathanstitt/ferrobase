@@ -2,10 +2,9 @@
 //! (`insecure_url`, exit 2) before a connection: a server on that port gets no byte (B7: a connection to
 //! `0.0.0.0:<port>` reaches a listener on `127.0.0.1:<port>`). Twin: `127.0.0.1` is loopback, and the request goes.
 
-use crate::{
-    common::private_dir,
-    remote_support::{FakeServer, document, not_found, remote_command, run},
-};
+use ferrobase_testlog::private_tempdir;
+
+use crate::remote_support::{FakeServer, document, not_found, remote_command, run};
 
 /// The token of the tests. A fixed text: an end-to-end test has no random input.
 const TOKEN: &str = "plain-http-test-token";
@@ -20,7 +19,7 @@ fn status_at(home: &std::path::Path, url: &str) -> std::process::Output {
 /// Spec test 6.
 #[test]
 fn plain_http_to_an_address_that_is_not_loopback_is_refused() {
-    let home = private_dir();
+    let home = private_tempdir();
     let server = FakeServer::start(not_found());
     let output = status_at(home.path(), &format!("http://0.0.0.0:{}", server.port()));
     assert_eq!(output.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&output.stderr));

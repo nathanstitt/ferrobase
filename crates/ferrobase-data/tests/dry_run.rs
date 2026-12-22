@@ -5,12 +5,13 @@
 use crate::scripted;
 use crate::support;
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use ferrobase_data::{
     Authority, CollectionName, Database, HookError, HookInput, HookReply, HookSession, HookTable, NewJob, Op, Operation, Options, Origin,
     PackageName, Row, RowId, Schema, TxReply, TxRequest, User, Value, WriteError, test_id,
 };
+use ferrobase_testlog::private_tempdir;
 use scripted::{Script, Scripted};
 
 /// `notes`: each user reads each note, but only an admin reads `secret`. `drops`: each user can create a drop, and
@@ -90,13 +91,6 @@ fn drop_row(short: &str) -> Op {
 
 fn origin(request_id: &str) -> Origin {
     Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
-}
-
-/// A temporary directory with mode 0700.
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 /// Opens the database with the notes `n0` ("zero") and `n9` ("nine"), as commit 1.

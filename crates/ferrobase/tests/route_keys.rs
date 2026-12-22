@@ -70,7 +70,7 @@ struct Scene {
 
 impl Scene {
     async fn on(built: &Built, auth: TestAuth) -> Scene {
-        let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &built.schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
             write_runtimes: 2,
@@ -187,7 +187,7 @@ async fn a_key_use_after_the_auth_service_is_gone_is_refused_server_busy() {
 fn serve_gives_tokens_and_codes_a_key() {
     let app = common::example_copy();
     key_routes::add_key_routes(app.path());
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app(app.path(), data.path());
     key_routes::assert_keys_work(&format!("{}/api/notes", server.url));
 }
@@ -264,7 +264,7 @@ async fn a_master_key_rotation_makes_old_tokens_and_codes_invalid() {
 #[test]
 fn no_server_code_key_file_is_made() {
     let app = common::example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(common::start_app(app.path(), data.path()));
     assert!(data.path().join("secret.key").exists(), "the positive control: the master key file is made");
     assert!(!data.path().join("server-code.key").exists(), "no file of a key for tokens and codes");

@@ -511,7 +511,7 @@ mod tests {
             let dir = self.root.join(number.to_string());
             Box::pin(async move {
                 std::fs::create_dir_all(&dir).unwrap();
-                let server = Bundle::single(ferrobase_data::PackageName::core(), "", None, number.to_string());
+                let server = Bundle::single(ferrobase_data::PackageName::builtin(), "", None, number.to_string());
                 Ok(Candidate {
                     build_id: number.to_string(),
                     client_build_id: String::new(),
@@ -540,7 +540,7 @@ mod tests {
     /// site. Mutation: the reloader deletes the directory of the build before at once → the same red.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reload_directory_stays_while_a_request_holds_its_site() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let source = Arc::new(Dirs { root: root.path().to_path_buf(), calls: AtomicUsize::new(0) });
         let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
         let reloader = Reloader::new(Box::new(source), Arc::new(SiteOnly(site.clone())), "v".to_string());

@@ -1,4 +1,4 @@
-import { and, collection, core, defineSchema, eq, exists, ne, relation, text, user } from '@ferrobase/client/schema'
+import { and, collection, defineSchema, eq, exists, ferrobaseTables, ne, relation, text, user } from '@ferrobase/client/schema'
 
 // The collections of the test package. A signed-in user reads `items`. A user creates an item whose title is not `locked`:
 // the function `fbtest.addNote` writes with the rules of its caller, and the title `locked` is the write that the rule
@@ -20,7 +20,7 @@ export default defineSchema({
             title: text(),
         },
         rules: {
-            read: (row) => exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
+            read: (row) => exists(ferrobaseTables.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
         },
     }),
 })

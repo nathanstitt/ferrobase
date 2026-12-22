@@ -22,6 +22,7 @@ use ferrobase_auth::secrets::{EnvValues, SECRET_KEY_ENV};
 use ferrobase_backup::copy::{SystemPacer, copy_database, open_source};
 use ferrobase_config::{Layers, Registry};
 use ferrobase_js::seed::SeedEnv;
+use ferrobase_log::spawn::FileLock;
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
 
@@ -331,21 +332,23 @@ impl SeedCache {
     }
 
     /// Takes the lock of the cache, exclusive or shared; a wait is logged first (ruling 41).
-    async fn lock(&self, exclusive: bool) -> anyhow::Result<std::fs::File> {
+    async fn lock(&self, exclusive: bool) -> anyhow::Result<FileLock> {
         let file = open_lock(&self.root)?;
         let tried = if exclusive { file.try_lock() } else { file.try_lock_shared() };
         match tried {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(FileLock::held(file)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 tracing::info!(
                     event = "seed_snapshot_lock_wait",
                     "seed_snapshot_lock_wait: another start holds the lock of the seed cache (it makes a snapshot or copies one); \
                      waiting for it"
                 );
-                ferrobase_log::spawn_blocking(move || if exclusive { file.lock() } else { file.lock_shared() }.map(|()| file))
-                    .await
-                    .context("the wait for the lock of the seed cache did not end")?
-                    .context("cannot take the lock of the seed cache")
+                ferrobase_log::spawn_blocking(move || {
+                    if exclusive { file.lock() } else { file.lock_shared() }.map(|()| FileLock::held(file))
+                })
+                .await
+                .context("the wait for the lock of the seed cache did not end")?
+                .context("cannot take the lock of the seed cache")
             }
             Err(std::fs::TryLockError::Error(error)) => Err(error).context("cannot take the lock of the seed cache"),
         }
@@ -358,7 +361,7 @@ pub(crate) struct Held {
     pub path: PathBuf,
     /// True when this call made the snapshot.
     pub made: bool,
-    _lock: std::fs::File,
+    _lock: FileLock,
 }
 
 /// Removes the scratch directory `path`; a failure is logged (the next prune removes what is left).
@@ -800,7 +803,7 @@ mod tests {
 
     /// A copy of the fixture with a link to the example's `node_modules`.
     fn app() -> tempfile::TempDir {
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), app.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
@@ -819,6 +822,23 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains(from), "{path} holds {from}");
         std::fs::write(file, text.replace(from, to)).unwrap();
+    }
+
+    /// A child that holds a copy of the descriptor does not keep the lock of the seed cache after the drop. A child that
+    /// another thread spawns holds such a copy until its exec; here the copy stays until the kill.
+    #[tokio::test]
+    async fn a_child_with_a_copy_does_not_keep_the_seed_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = ferrobase_testlog::private_tempdir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cache = SeedCache::new(dir.path());
+        let lock = cache.lock(true).await.unwrap();
+        let child = ferrobase_testlog::ChildWithCopy::start(&lock);
+        drop(lock);
+        let again = open_lock(&cache.root).unwrap().try_lock().map_err(|error| error.to_string());
+        drop(child);
+        assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the lock of the seed cache after the drop");
     }
 
     /// N2: each input of the key changes it; a file that no seed reads does not.
@@ -867,7 +887,7 @@ mod tests {
 
     /// A data directory whose database has the tables of `TABLES` and then runs `more`.
     fn data_with(more: &str) -> tempfile::TempDir {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         std::fs::create_dir(data.path().join("db")).unwrap();
         let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
         conn.execute_batch(TABLES).unwrap();
@@ -878,10 +898,10 @@ mod tests {
     /// N9: the cases of an empty database; each twin differs by one row.
     #[test]
     fn is_empty_cases() {
-        let none = tempfile::tempdir().unwrap();
+        let none = ferrobase_testlog::private_tempdir();
         assert!(is_empty(none.path()).unwrap(), "no file");
 
-        let zero = tempfile::tempdir().unwrap();
+        let zero = ferrobase_testlog::private_tempdir();
         std::fs::create_dir(zero.path().join("db")).unwrap();
         std::fs::write(zero.path().join("db/data.sqlite"), b"").unwrap();
         assert!(is_empty(zero.path()).unwrap(), "a file of 0 bytes");
@@ -907,13 +927,13 @@ mod tests {
     #[test]
     fn is_empty_reads_through_a_linked_directory_and_refuses_a_linked_file() {
         let real = data_with("INSERT INTO users (id) VALUES ('u')");
-        let outer = tempfile::tempdir().unwrap();
+        let outer = ferrobase_testlog::private_tempdir();
         let linked = outer.path().join("data");
         std::os::unix::fs::symlink(real.path(), &linked).unwrap();
         assert!(!is_empty(&linked).unwrap(), "the data directory is a link");
 
         let target = data_with("");
-        let holder = tempfile::tempdir().unwrap();
+        let holder = ferrobase_testlog::private_tempdir();
         std::fs::create_dir(holder.path().join("db")).unwrap();
         std::os::unix::fs::symlink(target.path().join("db/data.sqlite"), holder.path().join("db/data.sqlite")).unwrap();
         assert!(is_empty(holder.path()).is_err(), "the database file is a link");
@@ -930,7 +950,7 @@ mod tests {
         assert!(snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, "b").is_ok(), "a cycle is no error");
 
         let out = app();
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         std::fs::write(outside.path().join("secret.txt"), b"x").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), out.path().join("packages/demo/seed-assets/leak.txt")).unwrap();
         let inputs = BackendInputs::load(out.path(), &[], RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
@@ -941,7 +961,7 @@ mod tests {
     /// N3: a prune keeps the current snapshot and the newest ones up to `keep`, and removes each scratch directory.
     #[test]
     fn prune_keeps_five() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         for number in 1..=7 {
             let dir = root.path().join(format!("k{number}"));
             std::fs::create_dir(&dir).unwrap();
@@ -1033,10 +1053,10 @@ mod tests {
         assert_ne!(key(&old), key(&new), "the version of the Rust package is in the key");
 
         // No JS seed here, so only the Rust decl can make a seed.
-        let empty = tempfile::tempdir().unwrap();
+        let empty = ferrobase_testlog::private_tempdir();
         let plain = inputs_with(empty.path(), vec![Arc::new(Plain(&PLAIN))]).await;
         assert!(!has_seed(&plain.app), "a Rust package with has_seed false has no seed");
-        let seeded = tempfile::tempdir().unwrap();
+        let seeded = ferrobase_testlog::private_tempdir();
         let rust = inputs_with(seeded.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest::default())]).await;
         assert!(has_seed(&rust.app), "a Rust package with has_seed true has a seed");
     }
@@ -1045,8 +1065,8 @@ mod tests {
     /// twin is N1, which restores a whole snapshot.
     #[test]
     fn a_broken_snapshot_is_refused() {
-        let cache = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let cache = ferrobase_testlog::private_tempdir();
+        let data = ferrobase_testlog::private_tempdir();
         std::fs::create_dir(data.path().join("files")).unwrap();
         std::fs::write(data.path().join("files/keep"), b"kept").unwrap();
         let snapshot = cache.path().join("k");

@@ -383,7 +383,7 @@ mod tests {
             }),
             Some(Box::new(test_layer)),
         );
-        let data = tempfile::tempdir().expect("a directory");
+        let data = ferrobase_testlog::private_tempdir();
         let config = crate::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::TRACE, keep_days: 14 };
         routes.process().open_database(data.path(), config).expect("the log database opens");
         tracing::dispatcher::with_default(routes.dispatch(), || {
@@ -441,7 +441,7 @@ mod tests {
         let leaver = crate::spawn_thread(move || drop(leaving));
         wait_paused.recv_timeout(HANG_GUARD).expect("the caller that leaves waits at the pause");
 
-        let data = tempfile::tempdir().expect("a directory");
+        let data = ferrobase_testlog::private_tempdir();
         let config = crate::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::DEBUG, keep_days: 14 };
         open.delivery.open_database(data.path(), config).expect("the log database opens");
         go.send(()).expect("the caller still waits");

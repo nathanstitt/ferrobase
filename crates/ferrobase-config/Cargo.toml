@@ -22,7 +22,7 @@ nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"]
 
 [dev-dependencies]
 ferrobase-config = { path = ".", features = ["test-support"] }
-tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"] }

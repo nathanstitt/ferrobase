@@ -492,7 +492,7 @@ fn check(db: &Database, case: &Case, coverage: &Coverage) -> Result<(), TestCase
 
 /// Runs the cases with the given runner and returns what they covered.
 fn run_cases(mut runner: TestRunner) -> Coverage {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let coverage = Coverage::default();
     runner.run(&case(), |case| check(&db, &case, &coverage)).unwrap();
@@ -545,7 +545,7 @@ fn the_model_walks_the_plan_of_section_6_4() {
     for path in PATHS {
         expand_fixture::schema().expand_plan(&name("notes"), &[path.to_string()]).unwrap();
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let data = Data {
         members: vec![(0, 0)],

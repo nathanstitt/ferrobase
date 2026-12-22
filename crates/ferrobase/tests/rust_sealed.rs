@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, ferrobase_test, private_dir, start_command};
+use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, ferrobase_test, start_command};
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::secrets::{EnvValues, KeyFit, MasterKey, PackageKeyError};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
@@ -236,7 +236,7 @@ async fn a_statement_reaches_the_main_database_only() {
 
 /// The key of a fresh directory whose key file holds `byte` 32 times.
 fn other_key(byte: u8) -> MasterKey {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     write_key(dir.path(), byte);
     MasterKey::load(dir.path(), &EnvValues::default(), &[]).expect("the key").0
 }
@@ -332,7 +332,7 @@ const WITHOUT_FBTEST: &[(&str, &str)] = &[("FERROBASE_TEST_WITHOUT_RUST_PACKAGE"
 /// both.
 #[test]
 fn a_direct_operation_needs_each_installed_package() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     drop(start(app.path(), data.path()));
     database(data.path()).execute_batch("INSERT INTO _fbtest_sealed (id, aad, value) VALUES ('s1', x'01', x'02')").expect("the row");
     let key_file = data.path().join("secret.key");
@@ -373,7 +373,7 @@ fn key_files(data: &Path) -> Vec<(String, Vec<u8>)> {
 /// T3), which removes a new stale file and writes a new key file.
 #[test]
 fn a_refused_direct_command_changes_no_key_file() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     drop(start(app.path(), data.path()));
     let stale = data.path().join("secret.key.new-stale");
     std::fs::write(&stale, [5_u8; 32]).expect("a stale key file");
@@ -427,7 +427,7 @@ fn key_of(data: &Path) -> MasterKey {
 /// each seals the value again.
 #[test]
 fn a_cli_rotation_seals_package_values_again() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     drop(start(app.path(), data.path()));
     let first = key_of(data.path());
     let sealed = first.package_wrap("fbtest", "sealed").expect("the sub-key").seal(PACKAGE_TABLE, b"aad-1", PLAIN).expect("a seal");
@@ -460,7 +460,7 @@ const NO_CORE_KEYED_ROWS: &str = "DELETE FROM _signing_keys; DELETE FROM _totp; 
 /// W3 `reset_clears_package_values`: `secrets.reset` sets `value` to NULL in `_fbtest_sealed`.
 #[test]
 fn reset_clears_package_values() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     drop(start(app.path(), data.path()));
     database(data.path()).execute_batch("INSERT INTO _fbtest_sealed (id, aad, value) VALUES ('s1', x'01', x'02')").expect("the row");
     assert!(sealed_row(data.path()).1.is_some(), "the positive control: the row has a value");
@@ -477,7 +477,7 @@ fn reset_clears_package_values() {
 /// message of the keyed rows and makes no key; with no sealed value the start makes a key (the twin).
 #[test]
 fn a_sealed_value_needs_the_key_file() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     drop(start(app.path(), data.path()));
     database(data.path())
         .execute_batch(NO_CORE_KEYED_ROWS)
@@ -537,7 +537,7 @@ fn verify(server: &Server, label: &str, value: &[u8], mac: &[u8]) -> bool {
 /// changed byte, or for its first 31 bytes.
 #[test]
 fn sign_and_verify() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start_active(app.path(), data.path());
     let mac = sign(&server, "a", b"token-1");
     assert_eq!(mac.len(), 32, "a MAC has 32 bytes");
@@ -554,7 +554,7 @@ fn sign_and_verify() {
 /// M2 `labels_separate_macs`: a MAC of label `a` does not verify under label `b`. The twin is M1 (label `a` verifies).
 #[test]
 fn labels_separate_macs() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start_active(app.path(), data.path());
     let mac = sign(&server, "a", b"token-1");
     assert!(verify(&server, "a", b"token-1", &mac), "the positive control: label a verifies");
@@ -566,7 +566,7 @@ fn labels_separate_macs() {
 /// CLI through the socket of the server) seals it again, and the route `keys/open` opens it with the new key.
 #[test]
 fn the_route_seals_a_row_that_rotates() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start_active(app.path(), data.path());
     let stored = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "value": b64(PLAIN) }));
     assert_eq!(stored.0, 204, "the route stores the row");
@@ -599,7 +599,7 @@ fn sealed_ids(data: &Path) -> Vec<String> {
 /// after the rotation is stored (opened and sealed again in the write) and opens with the key.
 #[test]
 fn a_seal_from_before_a_rotation_is_not_stored() {
-    let (app, data) = (fbtest_app(), private_dir());
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
     let server = start_active(app.path(), data.path());
     let stored = post(&server, "/api/fbtest/keys/store", &json!({ "id": "s1", "aad": b64(b"aad-1"), "value": b64(PLAIN) }));
     assert_eq!(stored.0, 204, "the route stores the row s1");

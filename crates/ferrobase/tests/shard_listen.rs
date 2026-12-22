@@ -4,8 +4,8 @@
 //! Each test drives a `Shard` in this process through its lib API, with a `TestClock` as its timer (ruling P1 of the
 //! lane): the 5 s limit of the first line and the 30 s wait of the long poll run on that clock. The listener socket is a
 //! Unix socket in a 0700 directory that `ferrobase::shard::serve_listen` serves; a test connects to it as the supervisor
-//! does. Each org opens a copy of the example app with the test package `fbtest` and one build that all tests share (an
-//! org never builds, ruling 2b); its token in the env file of the supervisor makes `fbtest` active.
+//! does. Each org opens a copy of the example app with no JS listener, with the test package `fbtest` and one build that
+//! all tests share (an org never builds, ruling 2b); its token in the env file of the supervisor makes `fbtest` active.
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, the end of a stream, a count of the clock,
 //! or a counter of the org. `HANG_GUARD` is a failure path only. Each refusal has a twin that passes.
@@ -20,10 +20,9 @@ use std::{
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
-    PUBLIC_URL, example_copy,
+    PUBLIC_URL,
     in_process::{convert_worker, prebuilt_of},
-    private_dir,
-    shard::{guarded, read_all, supervisor_dir, text_of},
+    shard::{example_copy_with_no_js_listener, guarded, read_all, supervisor_dir, text_of},
 };
 use ferrobase::shard::{
     EVENTS_WAIT, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, PREAMBLE_LIMIT, Shard, ShardCode, ShardSeams, config_router,
@@ -51,7 +50,7 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         let file = app.path().join("package.json");
         let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         package["ferrobase"]["packages"] = json!(["fbtest", "fbfrontprobe"]);
@@ -73,7 +72,7 @@ struct Org {
 impl Org {
     fn new(name: &str, active: bool) -> Org {
         let supervisor = supervisor_dir(if active { "FERROBASE_PKG_FBTEST_TOKEN=t1\n" } else { "" });
-        Org { name: name.to_string(), greeting: format!("from-{name}"), data: private_dir(), supervisor }
+        Org { name: name.to_string(), greeting: format!("from-{name}"), data: ferrobase_testlog::private_tempdir(), supervisor }
     }
 
     fn org(&self) -> OrgName {
@@ -112,7 +111,7 @@ impl Harness {
             ShardSeams::default(),
             Arc::new(clock.clone()),
         ));
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let socket = dir.path().join("listen.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&shard)));
@@ -355,7 +354,7 @@ async fn a_close_stops_the_listener_connections_of_its_org_only() {
 /// listener, and its org opens (M1). Mutation: no check of the listeners that a package did not take opens the org.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_package_with_a_socket_listener_refuses_the_open() {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     let file = app.path().join("package.json");
     let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     package["ferrobase"]["packages"] = json!(["fbrawprobe"]);

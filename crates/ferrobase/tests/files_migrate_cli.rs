@@ -29,10 +29,6 @@ use zeroize::Zeroizing;
 const KEY_ID: &str = "mk-key-m";
 const BUCKET: &str = "bkt";
 
-fn data_dir() -> tempfile::TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// Starts `command` and waits for its ready line.
 fn start(command: &mut Command) -> Server {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
@@ -151,7 +147,7 @@ const SECRET: &str = "secret-of-the-migration";
 /// A data directory with two uploads of the local store, made by a `serve` that is then stopped. Gives the data
 /// directory, the S3 server, and the (id, bytes) of each upload.
 async fn local_deployment(name: &str) -> (tempfile::TempDir, S3Server, Vec<(String, Vec<u8>)>) {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server(SECRET).await;
     set_secret(data.path(), SECRET);
     let uploaded = {
@@ -349,7 +345,7 @@ async fn bad_keys_stop_with_a_clear_message() {
 /// C9: no secret in the data directory stops the command before any request, and names the key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_secret_stops_the_command() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server(SECRET).await;
     {
         let server = start(&mut local_serve(data.path()));
@@ -371,7 +367,7 @@ async fn a_missing_secret_stops_the_command() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_restore_stops_the_command() {
     use ferrobase_data::restore_marker::{CutRestore, RESTORE_MARKER};
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server(SECRET).await;
     let set = "20251214T030000Z-manual-00000000";
     std::fs::create_dir_all(data.path().join("restore")).unwrap();
@@ -485,7 +481,7 @@ struct Stalled {
 async fn stalled_scene() -> Stalled {
     let clock = TestClock::at(START_MS);
     let server = S3Server::start(Arc::new(clock.clone()), BUCKET, "us-east-1", KEY_ID, SECRET).await;
-    let dir = data_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
     let database =
         Arc::new(Database::open(&dir.path().join("data"), schema, Options { durability: Durability::Off, ..Options::default() }).unwrap());

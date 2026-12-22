@@ -30,7 +30,7 @@ struct Fixture {
 
 /// A context of `fbtest` with its private table, and the bound socket `greet` when `listener` is given.
 fn fixture(listener: Option<std::net::TcpListener>) -> Fixture {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     database
         .with_writer(|conn| conn.execute_batch("CREATE TABLE _fbtest_tokens (id TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT;"))

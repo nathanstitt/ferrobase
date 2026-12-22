@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn page_errors_have_two_lines_before_and_after_and_read_nothing_outside_the_app() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let base = dir.path().canonicalize().unwrap();
         let app = base.join("app");
         std::fs::create_dir_all(app.join("lib")).unwrap();
@@ -713,7 +713,7 @@ mod tests {
     /// its lines (it is not hidden); a directory gives none.
     #[test]
     fn the_source_lines_of_the_review_are_given_or_not() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let base = dir.path().canonicalize().unwrap();
         let app = base.join(".hidden-parent/app");
         std::fs::create_dir_all(app.join("app")).unwrap();

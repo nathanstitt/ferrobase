@@ -471,7 +471,7 @@ mod native_module_tests {
     /// file by its relative path, and a set with no module reads no file.
     #[test]
     fn an_unreadable_package_json_is_an_io_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path();
         let error = native_modules_of(app, &needing("m")).unwrap_err();
         assert!(matches!(&error, BuildError::Io { action: "read", path, .. } if path == Path::new("package.json")), "{error:?}");
@@ -520,7 +520,7 @@ mod companion_tests {
     /// A workspace `<root>` with the app `<root>/app` (canonical paths) and the companion link `<app>/node_modules/NPM`
     /// to `target`.
     fn workspace(target: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let app = root.join("app");
         write(&app, "package.json");

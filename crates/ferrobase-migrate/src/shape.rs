@@ -36,7 +36,7 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// The part of the shape that belongs to one package (core for [`PackageName::core`]).
+    /// The part of the shape that belongs to one package (core for [`PackageName::builtin`]).
     ///
     /// A table belongs to the package of the schema's collection with that table name. A table that no
     /// collection names belongs to the package named by the text before its first `_`, or to core when
@@ -56,13 +56,13 @@ impl Shape {
 /// The package that a table name belongs to (see `Shape::for_package`).
 fn owner_of(schema: &Schema, table: &str) -> PackageName {
     if let Some(name) = schema.collections.keys().find(|name| name.table() == table) {
-        return name.package().cloned().unwrap_or_else(PackageName::core);
+        return name.package().cloned().unwrap_or_else(PackageName::builtin);
     }
     let packages: BTreeSet<&PackageName> = schema.collections.keys().filter_map(|name| name.package()).collect();
     table
         .split_once('_')
         .and_then(|(prefix, _)| packages.into_iter().find(|package| package.as_str() == prefix).cloned())
-        .unwrap_or_else(PackageName::core)
+        .unwrap_or_else(PackageName::builtin)
 }
 
 /// One table.

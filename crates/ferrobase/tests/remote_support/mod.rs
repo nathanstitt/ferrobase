@@ -18,9 +18,10 @@ use std::{
 };
 
 use ferrobase_sync::test_support::{HANG_GUARD, test_id};
+use ferrobase_testlog::private_tempdir;
 use serde_json::{Value, json};
 
-use crate::common::{self, Server, example_copy, ferrobase, guarded_output, private_dir, start_app, token_for};
+use crate::common::{self, Server, example_copy, ferrobase, guarded_output, start_app, token_for};
 
 /// The password of each user of [`common::token_for`].
 pub const PASSWORD: &str = "a long password of a test user";
@@ -56,7 +57,7 @@ impl RemoteApp {
     pub fn start() -> RemoteApp {
         let app = example_copy();
         common::copy_dir(&fixture(), &app.path().join("packages/rmt"));
-        let data = private_dir();
+        let data = private_tempdir();
         let server = start_app(app.path(), data.path());
         RemoteApp { app, data, server }
     }
@@ -162,7 +163,7 @@ pub fn credential_file(home: &Path, context: &str) -> PathBuf {
 
 /// The output of `command` with `stdin` as its standard input, under the guard of [`guarded_output`].
 pub fn run_with_stdin(command: &mut Command, stdin: &str) -> Output {
-    let path = private_dir();
+    let path = private_tempdir();
     let input = path.path().join("stdin");
     std::fs::write(&input, stdin).unwrap();
     command.stdin(std::fs::File::open(&input).unwrap());

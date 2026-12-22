@@ -19,7 +19,7 @@ fn with_alice(db: &Database) {
 
 #[test]
 fn outside_the_scope_the_guarded_columns_of_users_are_refused_with_their_name() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
     for (sql, column) in [
@@ -38,7 +38,7 @@ fn outside_the_scope_the_guarded_columns_of_users_are_refused_with_their_name() 
 
 #[test]
 fn an_insert_into_users_with_an_auth_column_aborts_outside_the_scope() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     for sql in [
         "INSERT INTO users (id, superuser) VALUES ('01JFAKE0000000000000000001', 1)",
@@ -55,7 +55,7 @@ fn an_insert_into_users_with_an_auth_column_aborts_outside_the_scope() {
 
 #[test]
 fn a_private_table_is_refused_outside_the_scope_and_open_inside_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     for sql in [
         "SELECT count(*) FROM _secrets",
@@ -91,7 +91,7 @@ fn a_private_table_is_refused_outside_the_scope_and_open_inside_it() {
 
 #[test]
 fn a_reader_outside_the_scope_cannot_read_a_private_table() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
     let error = db.reader_read(|conn| conn.query_row("SELECT count(*) FROM _secrets", [], |r| r.get::<_, i64>(0))).expect_err("refused");
@@ -103,7 +103,7 @@ fn a_reader_outside_the_scope_cannot_read_a_private_table() {
 
 #[test]
 fn a_delete_of_a_user_passes_and_its_cascade_runs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
     let note = auth_fixture::row(&[
@@ -118,7 +118,7 @@ fn a_delete_of_a_user_passes_and_its_cascade_runs() {
 
 #[test]
 fn an_update_inside_a_trigger_is_refused_as_fact_b20_found() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
     // A trigger that server code made: its update of a guarded column is refused when it is compiled.
@@ -135,7 +135,7 @@ fn an_update_inside_a_trigger_is_refused_as_fact_b20_found() {
 
 #[test]
 fn the_scope_is_clear_after_a_system_write_whose_closure_panics() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
     let error =
@@ -151,7 +151,7 @@ fn the_scope_is_clear_after_a_system_write_whose_closure_panics() {
 
 #[test]
 fn a_change_of_role_reaches_on_user_changes_on_each_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, seen) = open(dir.path(), true);
     with_alice(&db);
     let alice = id("alice");
@@ -185,7 +185,7 @@ fn a_change_of_role_reaches_on_user_changes_on_each_path() {
 
 #[test]
 fn rows_left_in_the_changes_table_are_given_when_the_guard_is_set() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     {
         let (db, _) = open(dir.path(), false);
         // A stop between the commit and the drain: the row stays in the table.
@@ -219,7 +219,7 @@ fn marks(db: &Database) -> Vec<(i64, String, String, String)> {
 /// another user, or with no guard, is refused and nothing is stored.
 #[test]
 fn a_marked_batch_writes_its_mark_in_its_transaction() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
     let plain_alice = ferrobase_data::test_user(id("alice").as_str(), "member");
@@ -252,7 +252,7 @@ fn a_marked_batch_writes_its_mark_in_its_transaction() {
         |db: &Database| db.reader_read(|conn| conn.query_row("SELECT count(*) FROM demo_notes", [], |r| r.get::<_, i64>(0))).unwrap();
     assert_eq!(count(&db), 2, "the refused batch stored nothing");
 
-    let bare_dir = tempfile::tempdir().unwrap();
+    let bare_dir = ferrobase_testlog::private_tempdir();
     let (bare, _) = open(bare_dir.path(), false);
     with_alice(&bare);
     let unguarded = bare.write_keyed_marked(&alice, &key("0123456789abcde5"), note("n5"), Some(mark));
@@ -265,7 +265,7 @@ fn a_marked_batch_writes_its_mark_in_its_transaction() {
 /// and each record of the hook is in that commit.
 #[test]
 fn an_impersonation_write_through_a_before_hook_commits_with_its_mark() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, seen) = open(dir.path(), true);
     with_alice(&db);
     let acting = impersonating(&ferrobase_data::test_user(id("alice").as_str(), "member"));
@@ -320,7 +320,7 @@ fn an_impersonation_write_through_a_before_hook_commits_with_its_mark() {
 /// mark, and the commit of its run writes none.
 #[test]
 fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job_does_not() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, seen) = open(dir.path(), true);
     with_alice(&db);
     let acting = impersonating(&ferrobase_data::test_user(id("alice").as_str(), "member"));
@@ -407,7 +407,7 @@ fn impersonating(user: &ferrobase_data::User) -> ferrobase_data::User {
 /// impersonation user, and the unmarked write of the plain user.
 #[test]
 fn an_impersonation_write_needs_its_mark() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
     let plain = ferrobase_data::test_user(id("alice").as_str(), "member");

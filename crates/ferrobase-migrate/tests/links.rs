@@ -18,7 +18,7 @@ fn write(path: &Path, text: &str) {
 
 #[test]
 fn a_link_out_of_the_package_is_refused() {
-    let root = tempfile::tempdir().expect("dir");
+    let root = ferrobase_testlog::private_tempdir();
     let package = root.path().join("packages/crm");
     let outside = root.path().join("outside");
     write(&outside.join("0001_init.sql"), FILE);
@@ -57,7 +57,7 @@ fn a_link_out_of_the_package_is_refused() {
 
 #[test]
 fn a_missing_directory_has_no_files_and_a_dangling_link_is_refused() {
-    let root = tempfile::tempdir().expect("dir");
+    let root = ferrobase_testlog::private_tempdir();
     let package = root.path().join("packages/crm");
     write(&package.join("manifest.ts"), "");
     assert!(PackageMigrations::from_dir(crm(), &package.join("migrations")).expect("none").files.is_empty());
@@ -76,7 +76,7 @@ fn a_missing_directory_has_no_files_and_a_dangling_link_is_refused() {
 #[test]
 fn a_dangling_file_link_is_refused() {
     for (link, target) in [("0002_gone.sql", "gone.sql"), ("0001_init.data.ts", "gone.ts")] {
-        let root = tempfile::tempdir().expect("dir");
+        let root = ferrobase_testlog::private_tempdir();
         let package = root.path().join("packages/crm");
         write(&package.join("manifest.ts"), "");
         write(&package.join("migrations/0001_init.sql"), FILE);

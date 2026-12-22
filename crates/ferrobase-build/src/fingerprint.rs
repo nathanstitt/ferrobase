@@ -692,9 +692,10 @@ fn app_tree(app: &Path, import: &str, dir: &Path) -> Result<Vec<(String, Vec<u8>
 
 /// The paths of `ferrobase.nativeFiles.<platform>` in the app's `package.json`; none when it is absent.
 fn native_files(package: &serde_json::Value, platform: Platform) -> Result<Vec<String>, BuildError> {
-    let Some(config) = package.get("ferrobase") else { return Ok(vec![]) };
     let wrong = || fail("package.json: ferrobase.nativeFiles must be { \"ios\": [\"<path in the app>\", …], \"android\": […] }");
-    let Some(files) = config.as_object().ok_or_else(wrong)?.get("nativeFiles") else { return Ok(vec![]) };
+    let Some(files) = ferrobase_config::app_key(package, ferrobase_config::AppKey::NativeFiles).map_err(|_| wrong())? else {
+        return Ok(vec![]);
+    };
     let Some(list) = files.as_object().ok_or_else(wrong)?.get(platform.as_str()) else { return Ok(vec![]) };
     list.as_array().ok_or_else(wrong)?.iter().map(|item| item.as_str().map(String::from).ok_or_else(wrong)).collect()
 }

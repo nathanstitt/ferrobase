@@ -155,12 +155,6 @@ impl BackupSource for Failing {
     }
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn private_subdir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -176,7 +170,7 @@ struct Scene {
 
 impl Scene {
     fn new() -> Scene {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let data = dir.path().join("data");
         let db_dir = data.join("db");
         private_subdir(&db_dir);
@@ -456,7 +450,7 @@ async fn the_sweep_runs_without_a_set() {
 /// refused at each use, so no file is written or read outside the root.
 #[tokio::test]
 async fn a_linked_directory_is_refused() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let outside = dir.path().join("outside");
     private_subdir(&outside);
     for name in ["sets", "blobs"] {
@@ -575,7 +569,7 @@ async fn a_set_holds_nothing_else() {
 /// W6: the root rules.
 #[tokio::test]
 async fn the_root_rules() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let loose = dir.path().join("loose");
     std::fs::create_dir(&loose).unwrap();
     std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o770)).unwrap();
@@ -719,7 +713,7 @@ async fn a_db_only_set() {
 /// The primitives of the local target: names are checked, a stray name is skipped, a delete removes the seal first.
 #[tokio::test]
 async fn the_local_target_primitives() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().join("target");
     let target = LocalTarget::open(&root).unwrap();
     let id = SetId::new(AT_MS, Kind::Manual).unwrap();
@@ -855,7 +849,7 @@ async fn a_read_only_view_works_beside_a_writer() {
 /// R2: a root that does not exist is a target with no set, and the view makes nothing.
 #[tokio::test]
 async fn a_read_only_view_of_a_missing_root_makes_nothing() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().join("none");
     let opened = LocalTarget::open_read_only(&root);
     assert!(opened.is_ok(), "{:?}", opened.as_ref().err());
@@ -871,7 +865,7 @@ async fn a_read_only_view_of_a_missing_root_makes_nothing() {
 /// R3: the root rules hold for the view: a loose root and a link are refused.
 #[tokio::test]
 async fn a_read_only_view_keeps_the_root_rules() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let loose = dir.path().join("loose");
     std::fs::create_dir(&loose).unwrap();
     std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o770)).unwrap();

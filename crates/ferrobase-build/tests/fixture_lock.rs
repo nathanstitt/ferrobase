@@ -95,7 +95,7 @@ fn the_native_fixture_holds_the_lock_of_its_node_modules() {
 
 #[test]
 fn two_holders_of_one_process_share_the_lock_and_the_last_frees_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("out/fixture-node-modules.lock");
     let first = hold(&file, "first").unwrap();
     let second = hold(&file, "second").unwrap();
@@ -110,7 +110,7 @@ fn two_holders_of_one_process_share_the_lock_and_the_last_frees_it() {
 /// Review 18, item 1: a holder in the shell against a taker in Rust.
 #[test]
 fn a_lock_that_the_shell_holds_is_refused_in_rust_with_its_owner() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("lock");
     let mut holder = ShellHolder::start(&file, None);
     let error = hold(&file, "a test").expect_err("the shell holds the lock");
@@ -123,7 +123,7 @@ fn a_lock_that_the_shell_holds_is_refused_in_rust_with_its_owner() {
 /// Review 18, item 1: a holder in Rust against a taker in the shell.
 #[test]
 fn a_lock_that_rust_holds_is_refused_in_the_shell_with_its_owner() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("lock");
     let held = hold(&file, "a rust holder").unwrap();
     let output = shell_take(&file);
@@ -198,7 +198,7 @@ fn readers_in_two_processes_share_the_lock_and_the_shell_lock_excludes_them() {
         drop(held);
         return;
     }
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("lock");
     let (child, answer) = ChildReader::start(&file);
     assert_eq!(answer, "held", "the child reader was refused on a free lock");
@@ -226,7 +226,7 @@ fn readers_in_two_processes_share_the_lock_and_the_shell_lock_excludes_them() {
 /// Review 18, item 1 (probe P23): a holder that is killed with kill -9 frees the lock at once, with no take-over.
 #[test]
 fn a_kill_9_of_the_shell_holder_frees_the_lock() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("lock");
     let mut holder = ShellHolder::start(&file, None);
     assert!(hold(&file, "a test").is_err(), "the shell holds the lock");
@@ -242,7 +242,7 @@ fn a_kill_9_of_the_shell_holder_frees_the_lock() {
 /// can still change the tree still holds the lock; its end frees it.
 #[test]
 fn a_child_of_a_killed_shell_holder_keeps_the_lock_until_it_ends() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("lock");
     // A child that runs until it is killed (it waits on a file that never grows).
     let mut holder = ShellHolder::start(&file, Some("/usr/bin/tail -f /dev/null"));
@@ -295,7 +295,7 @@ fn run_sh_reads_the_fixture_only_with_the_lock() {
 
 #[test]
 fn a_directory_at_the_lock_path_is_refused_with_a_message() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("lock");
     std::fs::create_dir(&file).unwrap();
     let error = hold(&file, "a test").expect_err("a directory is no lock file");

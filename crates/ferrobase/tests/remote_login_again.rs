@@ -3,10 +3,9 @@
 
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _, path::Path};
 
-use crate::{
-    common::private_dir,
-    remote_support::{RemoteApp, credential_file, document},
-};
+use ferrobase_testlog::private_tempdir;
+
+use crate::remote_support::{RemoteApp, credential_file, document};
 
 /// Sets the mode of the directory `dir`.
 fn set_mode(dir: &Path, mode: u32) {
@@ -19,7 +18,7 @@ fn set_mode(dir: &Path, mode: u32) {
 #[test]
 fn a_failed_save_leaves_no_login_token() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let output = app.login(home.path(), "s", "ann", &[]);
     assert_eq!(output.status.code(), Some(0), "login: {}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(app.live_token_ids("ann").len(), 1, "the first login made one token");
@@ -40,7 +39,7 @@ fn a_failed_save_leaves_no_login_token() {
 #[test]
 fn sixty_logins_leave_one_token() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     for round in 0..60 {
         let output = app.login(home.path(), "again", "ann", &[]);
         assert_eq!(output.status.code(), Some(0), "login {round}: {}", String::from_utf8_lossy(&output.stderr));

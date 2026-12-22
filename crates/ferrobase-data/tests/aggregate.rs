@@ -213,7 +213,7 @@ fn a_field_with_a_read_rule_is_refused_for_every_user() {
     let error = check(&query(&["h"], vec![count()])).unwrap_err();
     assert_eq!(error.to_string(), "the field \"h\" has a read rule: it cannot be aggregated");
     // The database refuses it for the owner of every row too, with the code `invalid_aggregate`.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(&db, vec![("x1", vec![("h", Scalar::Int(1)), ("open", Scalar::Int(1))])]);
     for field in ["h", "open"] {
@@ -325,7 +325,7 @@ fn a_null_field_is_refused_when_a_measure_is_parsed() {
 
 #[test]
 fn an_unknown_collection_and_a_refused_filter_are_errors_of_the_query() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let unknown = db.query_aggregate(&alice(), &name("nope"), None, &query(&[], vec![count()])).unwrap_err();
     assert_eq!(unknown.code(), "unknown_collection");
@@ -337,7 +337,7 @@ fn an_unknown_collection_and_a_refused_filter_are_errors_of_the_query() {
 
 #[test]
 fn an_empty_collection_gives_one_group_with_no_group_by_and_none_with_one() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let measures = vec![
         count(),
@@ -359,7 +359,8 @@ fn an_empty_collection_gives_one_group_with_no_group_by_and_none_with_one() {
             ("max", Scalar::Null),
         ],
     );
-    assert_eq!(ungrouped, AggregateSnapshot { groups: vec![expected.clone()], seq: 0 });
+    // The parents that `open` stored by raw SQL moved the number up by 1, with no commit.
+    assert_eq!(ungrouped, AggregateSnapshot { groups: vec![expected.clone()], seq: 1 });
     let grouped = aggregate(&db, &alice(), None, &query(&["t"], measures.clone())).unwrap();
     assert_eq!(grouped.groups, vec![]);
     // Rows that the user may not read are not rows of the aggregate: bob reads none of alice's drafts.
@@ -370,7 +371,7 @@ fn an_empty_collection_gives_one_group_with_no_group_by_and_none_with_one() {
 
 #[test]
 fn null_group_values_make_one_group_that_comes_first() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(
         &db,
@@ -409,7 +410,7 @@ fn null_group_values_make_one_group_that_comes_first() {
 
 #[test]
 fn min_and_max_of_text_and_text_groups_are_by_bytes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(
         &db,
@@ -451,7 +452,7 @@ fn min_and_max_of_text_and_text_groups_are_by_bytes() {
 
 #[test]
 fn min_and_max_of_a_bool_are_bools_and_bool_groups_order_false_first() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(
         &db,
@@ -482,7 +483,7 @@ fn min_and_max_of_a_bool_are_bools_and_bool_groups_order_false_first() {
 /// scan order: the aggregate gives `0.0` for a zero `min` or `max` of a real, never `-0.0`.
 #[test]
 fn a_zero_min_or_max_of_a_real_is_positive_zero() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(&db, vec![("x1", vec![("r", Scalar::Real(-0.0)), ("t", text("a"))]), ("x2", vec![("r", Scalar::Real(0.0)), ("t", text("b"))])]);
     let measures = vec![measure(AggregateFn::Min, Some("r"), "min"), measure(AggregateFn::Max, Some("r"), "max")];
@@ -499,7 +500,7 @@ fn a_zero_min_or_max_of_a_real_is_positive_zero() {
 
 #[test]
 fn numbers_follow_section_8_4() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(
         &db,
@@ -544,7 +545,7 @@ fn numbers_follow_section_8_4() {
 
 #[test]
 fn an_int_sum_outside_the_safe_range_is_an_overflow_that_names_the_measure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(&db, vec![("x1", vec![("n", Scalar::Int(MAX_INT)), ("t", text("a"))]), ("x2", vec![("n", Scalar::Int(1)), ("t", text("b"))])]);
     let request = query(&[], vec![count(), measure(AggregateFn::Sum, Some("n"), "total")]);
@@ -555,7 +556,7 @@ fn an_int_sum_outside_the_safe_range_is_an_overflow_that_names_the_measure() {
     assert!(aggregate(&db, &alice(), None, &query(&["t"], request.measures.clone())).is_ok());
     assert!(aggregate(&db, &alice(), None, &query(&[], vec![measure(AggregateFn::Avg, Some("n"), "mean")])).is_ok());
     // Below the negative bound too.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(&db, vec![("x1", vec![("n", Scalar::Int(-MAX_INT))]), ("x2", vec![("n", Scalar::Int(-1))])]);
     assert_eq!(aggregate(&db, &alice(), None, &request).unwrap_err(), QueryError::AggregateOverflow { measure: "total".into() });
@@ -563,7 +564,7 @@ fn an_int_sum_outside_the_safe_range_is_an_overflow_that_names_the_measure() {
 
 #[test]
 fn sqlite_integer_overflow_is_an_aggregate_overflow() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     // 1025 times MAX_INT passes i64: SQLite raises "integer overflow" for SUM and for the int avg form.
     let rows: Vec<(String, Vec<(&str, Scalar)>)> = (0..1025).map(|i| (format!("x{i:04}"), vec![("n", Scalar::Int(MAX_INT))])).collect();
@@ -581,7 +582,7 @@ fn sqlite_integer_overflow_is_an_aggregate_overflow() {
 /// `too_many_groups`: a group for each row with the `max` of a long text. Under the cap it is answered.
 #[test]
 fn an_answer_over_the_byte_cap_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let long = "x".repeat(60_000);
     let rows: Vec<(String, Vec<(&str, Scalar)>)> =
@@ -600,7 +601,7 @@ fn an_answer_over_the_byte_cap_is_refused() {
 
 #[test]
 fn more_than_max_groups_is_too_many_groups() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let rows: Vec<(String, Vec<(&str, Scalar)>)> =
         (0..=MAX_GROUPS).map(|i| (format!("x{i:04}"), vec![("n", Scalar::Int(i64::try_from(i).unwrap()))])).collect();
@@ -617,7 +618,7 @@ fn more_than_max_groups_is_too_many_groups() {
 
 #[test]
 fn a_filter_on_a_field_with_a_read_rule_sees_null_where_it_is_hidden() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(
         &db,
@@ -651,7 +652,7 @@ fn a_filter_on_a_field_with_a_read_rule_sees_null_where_it_is_hidden() {
 
 #[test]
 fn two_users_aggregate_exactly_the_rows_that_each_may_read() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     insert(
         &db,
@@ -701,7 +702,7 @@ fn tv(value: &str) -> Value {
 
 #[test]
 fn a_dependent_collection_aggregates_only_the_rows_that_its_rule_allows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let projects = ["pa", "pb", "pc"].map(|id| Op::Insert { collection: name("projects"), row: row(&[("id", tv(&test_id(id)))]) });
     let member = |id: &str, project: &str, who: &str| Op::Insert {
@@ -738,7 +739,7 @@ fn a_dependent_collection_aggregates_only_the_rows_that_its_rule_allows() {
 
 #[test]
 fn the_groups_are_the_state_at_their_seq_while_a_writer_commits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = alice();
     db.write(

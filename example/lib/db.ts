@@ -2,7 +2,7 @@ import { connect, ferrobaseAggregate, type FerrobaseRow, ferrobaseSearch } from 
 import { type HelpValues, helpValuesLoader } from '@ferrobase/client/packages'
 import { createFerrobaseContext } from '@ferrobase/client/react'
 import { createCollection } from '@tanstack/react-db'
-import { coreSchema, eq } from '@ferrobase/client/schema'
+import { eq, ferrobaseSchema } from '@ferrobase/client/schema'
 import { checkUpdates, running } from '@ferrobase/client/updates'
 import { createContext, useContext } from 'react'
 import { Platform } from 'react-native'
@@ -63,7 +63,7 @@ function openDb(userId: string) {
 
     // The core `users` collection: a user reads the own row whole (it holds the user's role), and only the id and name
     // of the other rows.
-    const usersCollection = context.collection({ collection: coreSchema.users })
+    const usersCollection = context.collection({ collection: ferrobaseSchema.users })
 
     // The help values of the server (the help tokens and the conditions of hidden topics), asked when a help page first
     // needs them. The answer never rejects. A failure fails open: the help shows with empty values (each token its

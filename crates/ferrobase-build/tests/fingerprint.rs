@@ -76,7 +76,7 @@ fn both(app: &Path) -> (Fingerprint, Fingerprint) {
 
 #[test]
 fn fingerprint_is_20_hex_and_stable() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let (ios, android) = both(&app);
     for found in [&ios, &android] {
@@ -116,7 +116,7 @@ fn fingerprint_is_20_hex_and_stable() {
 
 #[test]
 fn android_only_file_changes_only_the_android_fingerprint() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let (ios, android) = both(&app);
     write(&app, "node_modules/pkg-a/android/src/A.kt", "// android, changed\n");
@@ -136,7 +136,7 @@ fn android_only_file_changes_only_the_android_fingerprint() {
 
 #[test]
 fn js_only_change_does_not_change_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let before = both(&app);
     write(&app, "app/index.tsx", "export default function Index() { return 'changed' }\n");
@@ -148,7 +148,7 @@ fn js_only_change_does_not_change_it() {
 
 #[test]
 fn new_native_package_changes_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let (ios, android) = both(&app);
     // Installed but not a dependency of the app: not linked, no change.
@@ -168,7 +168,7 @@ fn new_native_package_changes_it() {
 
 #[test]
 fn bytecode_version_changes_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     for platform in [Platform::Ios, Platform::Android] {
         let now = fingerprint(&app, platform, BYTECODE_VERSION).unwrap();
@@ -180,7 +180,7 @@ fn bytecode_version_changes_it() {
 
 #[test]
 fn same_app_in_two_directories_has_the_same_fingerprint() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let first = app(&work.path().join("one/app"));
     let second = app(&work.path().join("two/deeper/app"));
     assert_eq!(both(&first), both(&second));
@@ -188,7 +188,7 @@ fn same_app_in_two_directories_has_the_same_fingerprint() {
 
 #[test]
 fn linked_package_is_hashed_through_its_real_directory() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let copy = app(&work.path().join("copy"));
     let linked = app(&work.path().join("linked"));
     // As pnpm links a package: node_modules/pkg-a is a symlink to a directory outside the app.
@@ -201,7 +201,7 @@ fn linked_package_is_hashed_through_its_real_directory() {
 
 #[test]
 fn listed_native_file_that_is_missing_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     std::fs::remove_file(app.join("android-extra/network.xml")).unwrap();
     let error = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap_err();
@@ -215,7 +215,7 @@ fn listed_native_file_that_is_missing_is_an_error() {
 
 #[test]
 fn listed_native_file_outside_the_app_or_hidden_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(work.path(), "secret.xml", "<secret/>\n");
     std::fs::remove_file(app.join("android-extra/network.xml")).unwrap();
@@ -234,7 +234,7 @@ fn listed_native_file_outside_the_app_or_hidden_is_refused() {
 
 #[test]
 fn native_files_of_the_wrong_form_are_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let text = std::fs::read_to_string(app.join("package.json")).unwrap();
     std::fs::write(app.join("package.json"), text.replace("[\"ios-extra/Extra.plist\"]", "\"ios-extra/Extra.plist\"")).unwrap();
@@ -245,7 +245,7 @@ fn native_files_of_the_wrong_form_are_an_error() {
 
 #[test]
 fn build_directories_are_not_inputs() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let before = both(&app);
     for name in [
@@ -352,7 +352,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// equals the binary's runtimeVersion, which the build computed before the prebuild.
 #[test]
 fn a_prebuild_patch_of_a_published_native_file_does_not_change_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let file = with_turbo_module(&app);
     let before = both(&app);
@@ -366,7 +366,7 @@ fn a_prebuild_patch_of_a_published_native_file_does_not_change_it() {
 /// is not trusted: the file counts with its own bytes.
 #[test]
 fn a_published_original_does_not_hide_an_edit_that_is_not_the_patch() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let file = with_turbo_module(&app);
     let clean = both(&app);
@@ -381,7 +381,7 @@ fn a_published_original_does_not_hide_an_edit_that_is_not_the_patch() {
 /// bytes) is not trusted, also when the file is vxrn's patch.
 #[test]
 fn a_symlink_original_is_not_trusted() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let file = with_turbo_module(&app);
     let clean = both(&app);
@@ -400,7 +400,7 @@ fn a_symlink_original_is_not_trusted() {
 /// A published original and vxrn's patch, but another One version than the table's: not trusted.
 #[test]
 fn an_original_of_another_one_version_is_not_trusted() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let file = with_turbo_module(&app);
     one_version(&app, "2.25.0");
@@ -416,7 +416,7 @@ fn an_original_of_another_one_version_is_not_trusted() {
 /// does not hide the edit: the value is that of the edited file, as if no original were there.
 #[test]
 fn a_hand_made_original_does_not_hide_an_edit() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let clean = both(&app);
     let pkg = app.join("node_modules/pkg-a");
@@ -432,7 +432,7 @@ fn a_hand_made_original_does_not_hide_an_edit() {
 /// counts as edited, so the value is that of the file as it is.
 #[test]
 fn a_hand_made_original_with_other_bytes_changes_the_fingerprint() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let file = with_turbo_module(&app);
     let clean = both(&app);
@@ -460,7 +460,7 @@ fn the_published_table_has_the_bytes_of_the_clean_install_and_of_the_patch() {
 
 #[test]
 fn bundled_native_packages_of_one_are_candidates() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let text = std::fs::read_to_string(app.join("package.json")).unwrap();
     std::fs::write(app.join("package.json"), text.replace("\"js-only\": \"1.0.0\"", "\"js-only\": \"1.0.0\", \"one\": \"2.24.0\""))
@@ -508,7 +508,7 @@ fn bundled_native_packages_of_one_are_candidates() {
 
 #[test]
 fn missing_react_native_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     std::fs::remove_dir_all(app.join("node_modules/react-native")).unwrap();
     let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
@@ -566,7 +566,7 @@ fn lines<'a>(found: &'a Fingerprint, prefix: &str) -> Vec<&'a str> {
 
 #[test]
 fn op_sqlite_config_of_the_app_is_an_input_for_both_platforms() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let (ios, android) = both(&app);
     assert!(lines(&ios, "app-package-config").is_empty(), "{:?}", ios.inputs);
@@ -592,7 +592,7 @@ fn op_sqlite_config_of_the_app_is_an_input_for_both_platforms() {
 
 #[test]
 fn op_sqlite_tokenizers_add_the_c_sources_of_the_app() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
     write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
@@ -619,7 +619,7 @@ fn op_sqlite_tokenizers_add_the_c_sources_of_the_app() {
 
 #[test]
 fn tokenizers_header_is_generated_on_ios_and_an_input_on_android() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
     write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
@@ -648,7 +648,7 @@ fn tokenizers_header_is_generated_on_ios_and_an_input_on_android() {
 
 #[test]
 fn tokenizers_value_is_read_as_each_build_reads_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
     // `[null]`: Ruby's `[nil].any?` is false (iOS off); Groovy truth of a non-empty list is true (Android on).
@@ -673,7 +673,7 @@ fn tokenizers_value_is_read_as_each_build_reads_it() {
 fn tokenizers_on_without_c_sources_is_an_error() {
     // Both builds fail: the podspec compiles calls to tokenizer functions that no file defines, and Gradle
     // compiles with a tokenizers.h that is not there.
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
     for platform in [Platform::Ios, Platform::Android] {
@@ -685,7 +685,7 @@ fn tokenizers_on_without_c_sources_is_an_error() {
 
 #[test]
 fn build_directory_of_the_app_is_an_input_and_machine_files_are_not() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
     set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "android": ["android-extra"] } })));
@@ -707,7 +707,7 @@ fn build_directory_of_the_app_is_an_input_and_machine_files_are_not() {
 
 #[test]
 fn gradle_copy_of_c_sources_in_op_sqlite_is_not_an_input() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let text = std::fs::read_to_string(app.join("package.json")).unwrap();
     std::fs::write(
@@ -733,7 +733,7 @@ fn gradle_copy_of_c_sources_in_op_sqlite_is_not_an_input() {
 #[test]
 fn unreadable_package_directory_is_an_error() {
     use std::os::unix::fs::PermissionsExt;
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let dir = app.join("node_modules/pkg-a");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -754,7 +754,7 @@ fn unreadable_package_directory_is_an_error() {
 
 #[test]
 fn scoped_patch_keys_are_read_from_both_files() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let text = std::fs::read_to_string(app.join("package.json")).unwrap();
     std::fs::write(
@@ -781,7 +781,7 @@ fn scoped_patch_keys_are_read_from_both_files() {
 
 #[test]
 fn quoted_patched_dependencies_key_is_read() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let before = both(&app);
     write(&app, "patches/rn.patch", "--- a/React/y.mm\n");
@@ -804,7 +804,7 @@ fn workspace(root: &Path, yaml: &str) -> PathBuf {
 
 #[test]
 fn patch_listed_in_a_workspace_root_above_the_app_changes_both_fingerprints() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let plain = workspace(&work.path().join("plain"), "packages:\n  - apps/*\n");
     let patched = workspace(
         &work.path().join("patched"),
@@ -833,7 +833,7 @@ fn patch_listed_in_a_workspace_root_above_the_app_changes_both_fingerprints() {
 
 #[test]
 fn app_that_is_its_own_repository_gets_the_patches_of_the_workspace_root() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let plain = app(&work.path().join("plain/app"));
     let app = app(&work.path().join("outer/repo/app"));
     write(work.path(), "outer/pnpm-workspace.yaml", "patchedDependencies:\n  react-native: patches/rn.patch\n");
@@ -859,7 +859,7 @@ fn app_that_is_its_own_repository_gets_the_patches_of_the_workspace_root() {
 
 #[test]
 fn workspace_patch_path_out_of_the_workspace_root_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = workspace(&work.path().join("ws"), "patchedDependencies:\n  react-native: ../outside.patch\n");
     write(work.path(), "outside.patch", "--- a/React/y.mm\n");
     let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
@@ -870,7 +870,7 @@ fn workspace_patch_path_out_of_the_workspace_root_is_an_error() {
 
 #[test]
 fn patch_of_react_native_changes_both_fingerprints() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let (ios, android) = both(&app);
     write(&app, "patches/react-native.patch", "--- a/React/Base/RCTBridge.mm\n+++ b/React/Base/RCTBridge.mm\n");
@@ -888,7 +888,7 @@ fn patch_of_react_native_changes_both_fingerprints() {
 
 #[test]
 fn patch_of_a_js_only_package_changes_nothing() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let before = both(&app);
     write(&app, "patches/js-only.patch", "--- a/index.js\n+++ b/index.js\n");
@@ -898,7 +898,7 @@ fn patch_of_a_js_only_package_changes_nothing() {
 
 #[test]
 fn patches_of_the_workspace_file_count_and_a_missing_patch_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let (ios, android) = both(&app);
     write(&app, "patches/pkg-a@1.0.0.patch", "--- a/android/src/A.kt\n");
@@ -939,7 +939,7 @@ fn patches_of_the_workspace_file_count_and_a_missing_patch_is_an_error() {
 
 #[test]
 fn root_build_files_of_a_package_are_inputs_of_their_platform() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let pkg = app.join("node_modules/pkg-a");
     let mut last = both(&app);
@@ -974,7 +974,7 @@ fn root_build_files_of_a_package_are_inputs_of_their_platform() {
 /// named with the name on the disk, on each host.
 #[test]
 fn a_native_directory_is_found_in_any_case_with_its_name_on_the_disk() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let upper = app(&work.path().join("upper"));
     let lower = app(&work.path().join("lower"));
     write(&upper.join("node_modules/pkg-a"), "Common/shared.cpp", "// shared\n");
@@ -1008,7 +1008,7 @@ fn hand_edit(app: &Path, file: &str) -> (bool, bool) {
 /// that compile it.
 #[test]
 fn a_hand_edit_in_each_native_directory_changes_its_platforms() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     // (file, iOS changes, Android changes)
     for (file, ios, android) in [
@@ -1043,7 +1043,7 @@ fn set_codegen(app: &Path, config: Option<serde_json::Value>) {
 /// a hand edit of a spec changes both values; a file outside that directory does not.
 #[test]
 fn the_codegen_specs_of_a_package_are_inputs_of_both_platforms() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
     let without = both(&app);
@@ -1063,7 +1063,7 @@ fn the_codegen_specs_of_a_package_are_inputs_of_both_platforms() {
 
 #[test]
 fn a_codegen_directory_that_is_not_in_the_package_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
     for (dir, wanted) in [
@@ -1096,7 +1096,7 @@ fn the_codegen_directory_is_read_with_normalized_parts() {
         ("src/specs", "src/specs/NativeA.ts"),
         ("src/../src/specs", "src/specs/NativeA.ts"),
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = app(&work.path().join("app"));
         write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
         write(&app.join("node_modules/pkg-a"), "NativeRoot.ts", "export interface Spec {}\n");
@@ -1109,7 +1109,7 @@ fn the_codegen_directory_is_read_with_normalized_parts() {
 /// worklets and gesture-handler), Gradle and CMake include files from other directories.
 #[test]
 fn a_hand_edit_of_a_build_file_at_any_depth_changes_its_platforms() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     for (file, ios, android) in [
         ("scripts/worklets_utils.rb", true, false),
@@ -1133,7 +1133,7 @@ fn a_hand_edit_of_a_build_file_at_any_depth_changes_its_platforms() {
 /// case when a lookup is not exact.
 #[test]
 fn each_name_lookup_is_exact_on_each_file_system() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let before = both(&app);
 
@@ -1173,7 +1173,7 @@ fn each_name_lookup_is_exact_on_each_file_system() {
 
 #[test]
 fn peer_dependencies_of_the_app_are_candidates() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     package(&app, "peer-native", "1.0.0", &[("peer.podspec", "Pod::Spec.new\n"), ("android/build.gradle", "//\n")]);
     let before = both(&app);
@@ -1186,7 +1186,7 @@ fn peer_dependencies_of_the_app_are_candidates() {
 
 #[test]
 fn editor_and_install_files_are_not_inputs() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let before = both(&app);
     for name in [
@@ -1204,7 +1204,7 @@ fn editor_and_install_files_are_not_inputs() {
 
 #[test]
 fn listed_directory_is_hashed_file_by_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "android": ["android-extra"] } })));
     write(&app, "android-extra/values/strings.xml", "<resources/>\n");
@@ -1222,7 +1222,7 @@ fn listed_directory_is_hashed_file_by_file() {
 
 #[test]
 fn listed_path_out_of_the_app_or_absolute_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(work.path(), "outside.xml", "<x/>\n");
     set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "android": ["../outside.xml"] } })));
@@ -1239,7 +1239,7 @@ fn listed_path_out_of_the_app_or_absolute_is_refused() {
 
 #[test]
 fn bundled_package_of_one_that_is_not_installed_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     package(&app, "one", "2.24.0", &[("react-native-config.cjs", "const bundledNativePackages = ['missing-native']\n")]);
     let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
@@ -1249,7 +1249,7 @@ fn bundled_package_of_one_that_is_not_installed_is_an_error() {
 
 #[test]
 fn bundled_list_may_have_line_breaks_around_the_equals_sign() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     package(&app, "one", "2.24.0", &[("react-native-config.cjs", "const bundledNativePackages\n  =\n  [\n 'nitro' ,\n]\n")]);
     package(&app, "nitro", "0.1.0", &[("nitro.podspec", "Pod::Spec.new\n")]);
@@ -1261,7 +1261,7 @@ fn bundled_list_may_have_line_breaks_around_the_equals_sign() {
 
 #[test]
 fn other_vite_config_names_are_inputs() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let mut last = both(&app);
     for name in ["vite.config.mts", "vite.config.cts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"] {
@@ -1277,7 +1277,7 @@ fn other_vite_config_names_are_inputs() {
 #[test]
 fn an_unreadable_native_directory_is_an_error() {
     use std::os::unix::fs::PermissionsExt;
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let ios = app.join("node_modules/pkg-a/ios");
     std::fs::set_permissions(&ios, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1293,7 +1293,7 @@ fn an_unreadable_native_directory_is_an_error() {
 /// `ferrobase.nativeAppName` (else the package name). A new name needs a new binary: the fingerprint changes.
 #[test]
 fn native_app_name_is_an_input_of_both_platforms() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     // The stand-in app has no nativeAppName: the package name counts.
     let (ios, android) = both(&app);
@@ -1331,7 +1331,7 @@ fn native_app_name_is_an_input_of_both_platforms() {
 fn the_debug_network_file_is_not_an_input_of_the_release_fingerprint() {
     // The e2e fixture keeps the release config at e2e-network/network_security_config.xml (listed) and the debug
     // overlay under e2e-network/debug/ (not listed): the overlay only reaches the debug build type.
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app, "android-extra/debug/network_security_config.xml", "<network-security-config/>\n");
     let before = both(&app);
@@ -1361,7 +1361,7 @@ fn added(app: &Path, file: &str) -> (bool, bool) {
 /// and tmpfs do not): two apps whose native files were made in other orders have one value.
 #[test]
 fn the_order_of_a_directory_read_does_not_change_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let first = app(&work.path().join("first"));
     let second = app(&work.path().join("second"));
     let files: Vec<String> = (0..40).map(|i| format!("Core/f{i:02}.cpp")).collect();
@@ -1377,7 +1377,7 @@ fn the_order_of_a_directory_read_does_not_change_it() {
 /// The files of editors and IDEs are no inputs, at any depth, as in the app's own trees.
 #[test]
 fn editor_and_ide_files_are_not_inputs() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     for file in [
         "android/.project",
@@ -1400,7 +1400,7 @@ fn editor_and_ide_files_are_not_inputs() {
 /// an input of both.
 #[test]
 fn every_file_of_a_native_package_is_an_input_unless_the_deny_list_names_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     for (file, ios, android) in [
         ("Core/MMKV.cpp", true, true),
@@ -1444,7 +1444,7 @@ fn every_file_of_a_native_package_is_an_input_unless_the_deny_list_names_it() {
 /// is an input of the platforms that build it; build output, JavaScript and editor copies are not.
 #[test]
 fn native_inputs_of_each_kind_are_inputs_of_their_platforms() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let mut wrong = vec![];
     for (file, want) in [
@@ -1498,7 +1498,7 @@ fn native_inputs_of_each_kind_are_inputs_of_their_platforms() {
 /// a directory holds code of both platforms.
 #[test]
 fn react_native_directories_are_ios_directories_only_in_react_native() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app.join("node_modules/react-native"), "android/build.gradle", "// gradle\n");
     let rn = app.join("node_modules/react-native");
@@ -1516,7 +1516,7 @@ fn react_native_directories_are_ios_directories_only_in_react_native() {
 /// A symlink in a package is followed: its target's content is hashed under the link's path.
 #[test]
 fn a_symlink_in_a_package_is_followed() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app, "shared-src/Real.mm", "// real\n");
     let before = both(&app);
@@ -1535,7 +1535,7 @@ fn a_symlink_in_a_package_is_followed() {
 
 #[test]
 fn a_symlink_out_of_the_workspace_or_a_loop_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(work.path(), "outside/Secret.mm", "// secret\n");
     let link = app.join("node_modules/pkg-a/ios/Secret.mm");
@@ -1565,7 +1565,7 @@ fn symlinks_in_a_package_are_read_once_and_a_dangling_input_is_an_error() {
         (count(&ios), count(&android), ios.value, android.value)
     };
 
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let base = files(&app);
     symlink("nope.m", pkg(&app).join("ios/Gone.m")).unwrap();
@@ -1660,7 +1660,7 @@ fn each_kind_of_file_is_admitted_or_denied_as_the_rules_say() {
         ("android/app/build/generated/x.java", (false, false)),
         ("android/app/build.gradle", (false, true)),
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = app(&work.path().join("app"));
         let got = added(&app, file);
         if got != want {
@@ -1675,7 +1675,7 @@ fn each_kind_of_file_is_admitted_or_denied_as_the_rules_say() {
 fn an_edit_behind_a_link_or_in_a_codegen_source_changes_the_value() {
     use std::os::unix::fs::symlink;
     let edit = |setup: &dyn Fn(&Path), file: &str| {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = app(&work.path().join("app"));
         let pkg = app.join("node_modules/pkg-a");
         setup(&pkg);
@@ -1745,7 +1745,7 @@ fn an_edit_behind_a_link_or_in_a_codegen_source_changes_the_value() {
 fn the_limits_and_links_outside_the_package_give_clear_errors() {
     use std::os::unix::fs::symlink;
     let error = |setup: &dyn Fn(&Path, &Path)| {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = app(&work.path().join("app"));
         setup(work.path(), &app);
         fingerprint(&app, Platform::Ios, BYTECODE_VERSION).map(|found| found.value).map_err(|e| e.to_string())
@@ -1790,7 +1790,7 @@ fn the_limits_and_links_outside_the_package_give_clear_errors() {
 #[test]
 fn a_package_outside_the_workspace_may_link_inside_itself() {
     use std::os::unix::fs::symlink;
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app, "pnpm-workspace.yaml", "packages: []\n");
     let pkg = app.join("node_modules/pkg-a");
@@ -1812,7 +1812,7 @@ fn a_package_outside_the_workspace_may_link_inside_itself() {
 /// A package deeper than the limit, or with more files than the limit, is an error that says so.
 #[test]
 fn a_package_past_the_depth_or_file_limit_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     let deep: String = (0..ferrobase_build::FINGERPRINT_MAX_DEPTH).map(|i| format!("d{i}/")).collect();
     write(&app.join("node_modules/pkg-a"), &format!("{deep}x.cpp"), "x");
@@ -1832,7 +1832,7 @@ fn a_package_past_the_depth_or_file_limit_is_an_error() {
 /// options).
 #[test]
 fn the_codegen_config_of_a_package_is_an_input() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
     set_codegen(&app, Some(serde_json::json!({ "name": "ASpec", "type": "modules", "jsSrcsDir": "src/specs" })));
@@ -1849,7 +1849,7 @@ fn the_codegen_config_of_a_package_is_an_input() {
 /// The app's own `react-native.config.*` (React Native's autolinking reads it) is an input of both platforms.
 #[test]
 fn the_react_native_config_of_the_app_is_an_input() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(&work.path().join("app"));
     for name in ["react-native.config.js", "react-native.config.cjs", "react-native.config.mjs", "react-native.config.ts"] {
         let before = both(&app);
@@ -1865,7 +1865,7 @@ fn the_react_native_config_of_the_app_is_an_input() {
 /// case when its lookup is not exact.
 #[test]
 fn more_name_lookups_are_exact_on_each_file_system() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
 
     // A listed patch file in another case does not exist.
     let app_dir = app(&work.path().join("patch"));
@@ -1950,7 +1950,7 @@ async fn the_binary_and_its_bundle_have_one_fingerprint() {
     let binary = fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
     let line = binary.inputs.iter().find(|i| i.starts_with("ios-link-set ")).expect("the iOS value has the link set");
     assert_eq!(line, "ios-link-set groups=[\"maps\"] frameworks=[]");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = NativeOptions {
         platform: Platform::Ios,
         minify: true,
@@ -1976,7 +1976,7 @@ async fn the_binary_and_its_bundle_have_one_fingerprint() {
 #[tokio::test]
 async fn the_fingerprint_of_the_app_is_computed_after_the_bundle() {
     let fixture = ferrobase_build::fixture_lock::native_fixture();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = |platform, fingerprint| NativeOptions {
         platform,
         minify: true,
@@ -2012,7 +2012,7 @@ async fn the_fingerprint_of_the_app_is_computed_after_the_bundle() {
 /// `node_modules`); `None` when no ancestor has it; an error for a `package.json` with no version.
 #[test]
 fn installed_package_finds_the_package_as_node_does() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("workspace/app");
     std::fs::create_dir_all(&app).unwrap();
     package(&work.path().join("workspace"), "hoisted", "1.2.3", &[]);

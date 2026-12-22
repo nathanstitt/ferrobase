@@ -1,8 +1,10 @@
 //! Spec test 8 (plan remote-cli-1, Task 8): `status`, a refused request (exit 5) and `--verbose` hold no part of the
 //! secret on stdout or stderr.
 
+use ferrobase_testlog::private_tempdir;
+
 use crate::{
-    common::{private_dir, token_for},
+    common::token_for,
     remote_support::{RemoteApp, run, run_with_stdin, secret_parts_in},
 };
 
@@ -15,7 +17,7 @@ fn shown(output: &std::process::Output) -> String {
 #[test]
 fn no_part_of_the_token_is_printed() {
     let app = RemoteApp::start();
-    let home = private_dir();
+    let home = private_tempdir();
     let output = app.login(home.path(), "s", "ann", &["--verbose"]);
     assert_eq!(output.status.code(), Some(0), "login: {}", String::from_utf8_lossy(&output.stderr));
     let token = RemoteApp::stored_token(home.path(), "s");

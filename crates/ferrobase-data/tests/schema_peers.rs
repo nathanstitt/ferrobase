@@ -31,7 +31,7 @@ fn peers(required: &[&str], optional: &[&str]) -> Peers {
 }
 
 fn merged(crm_part: Schema) -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&package("notes"), NOTES).unwrap()).unwrap();
     schema.merge(crm_part).unwrap();
     schema
@@ -91,10 +91,24 @@ fn another_package_cannot() {
     assert_eq!(error.code(), "schema_foreign_collection", "{error}");
 }
 
+/// `core` is a package name like any other: `core/things` from another package is a peer address, never a built-in table.
+#[test]
+fn core_slash_from_another_package_is_a_peer_address() {
+    // The collection `deals` of `notes`: a relation to itself, and an `_exists` on `core/things`.
+    let text = crm("notes/deals", "core/things", "private");
+    let error = Schema::from_compiled_with_peers(&package("notes"), &text, &Peers::default()).unwrap_err();
+    assert!(matches!(error, SchemaError::ForeignCollection { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("core/things") && message.contains("not a required peer of notes"), "{message}");
+    let part = Schema::from_compiled_with_peers(&package("notes"), &text, &peers(&["core"], &[])).unwrap();
+    let rule = part.collections[&ferrobase_data::CollectionName::parse("notes/deals").unwrap()].rules.read.as_ref().unwrap();
+    assert_eq!(rule.dependencies(), BTreeSet::from([ferrobase_data::CollectionName::parse("core/things").unwrap()]));
+}
+
 #[test]
 fn validate_refuses_a_collection_whose_peers_are_not_recorded() {
     let part = Schema::from_compiled_with_peers(&package("crm"), &crm_text(), &peers(&["notes"], &[])).unwrap();
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&package("notes"), NOTES).unwrap()).unwrap();
     // The collections are public: a caller can put them in with no record of the peers.
     schema.collections.extend(part.collections);

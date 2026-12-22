@@ -1,6 +1,7 @@
 //! The configuration of a deployment: the file, the registry of keys and the order of the sources
 //! (docs/specs/2026-12-12-services-1e-design.md, section 5).
 
+mod app_keys;
 mod env;
 #[cfg(unix)]
 mod file;
@@ -8,6 +9,7 @@ mod file;
 mod layers;
 mod registry;
 
+pub use app_keys::{AppKey, NotAnObject, app_key, unknown_app_key};
 pub use env::{EnvSource, EnvValues};
 #[cfg(unix)]
 pub use file::{CONFIG_FILE, ConfigFile, FileRule, FileValue, MAX_CONFIG_BYTES, read_checked_file};

@@ -47,7 +47,7 @@ fn names(dir: &Path) -> Vec<String> {
 #[test]
 fn a_fresh_start_leaves_seq_zero() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let db = db_of(data.path());
     assert_eq!(meta(&db, "seq"), Some(0));
@@ -59,7 +59,7 @@ fn a_fresh_start_leaves_seq_zero() {
 #[test]
 fn a_database_after_a_start_gets_the_snapshot() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let report = report_of(&run(&mut snapshot_command(app.path(), data.path(), "test", &[])));
     assert_eq!(report["inPlace"], false, "{report}");
@@ -72,7 +72,8 @@ fn a_database_after_a_start_gets_the_snapshot() {
 #[test]
 fn a_snapshot_is_made_then_reused() {
     let app = fixture_app();
-    let (one, two, direct) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two, direct) =
+        (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let first = report_of(&run(&mut snapshot_command(app.path(), one.path(), "test", &[])));
     assert_eq!(first["made"], true, "{first}");
     assert_eq!(first["inPlace"], false, "{first}");
@@ -193,7 +194,7 @@ impl Process {
 #[test]
 fn two_makes_at_one_time_run_one_seed() {
     let app = fixture_app();
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let mut maker = Process::spawn(snapshot_command(app.path(), one.path(), "test", &["--test-hold-make"]));
     maker.wait_for("seed_snapshot_lock_held");
     let mut waiter = Process::spawn(snapshot_command(app.path(), two.path(), "test", &[]));
@@ -220,10 +221,10 @@ fn a_prune_cannot_remove_a_snapshot_that_a_start_reuses() {
     let app = fixture_app();
     let mut keys = Vec::new();
     for env in ["e1", "e2", "e3", "e4", "e5"] {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         keys.push(report_of(&run(&mut snapshot_command(app.path(), data.path(), env, &[])))["key"].as_str().unwrap().to_string());
     }
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let mut reuser = Process::spawn(snapshot_command(app.path(), one.path(), "e1", &["--test-hold-restore"]));
     reuser.wait_for("seed_snapshot_restore_held");
     let mut maker = Process::spawn(snapshot_command(app.path(), two.path(), "e6", &[]));
@@ -243,7 +244,8 @@ fn a_prune_cannot_remove_a_snapshot_that_a_start_reuses() {
 #[test]
 fn two_restores_share_the_lock() {
     let app = fixture_app();
-    let (one, two, three) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two, three) =
+        (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     run(&mut snapshot_command(app.path(), one.path(), "test", &[]));
     let mut holder = Process::spawn(snapshot_command(app.path(), two.path(), "test", &["--test-hold-restore"]));
     holder.wait_for("seed_snapshot_restore_held");
@@ -259,7 +261,7 @@ fn two_restores_share_the_lock() {
 #[test]
 fn a_failed_restore_leaves_no_database() {
     let app = fixture_app();
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let key = report_of(&run(&mut snapshot_command(app.path(), one.path(), "test", &[])))["key"].as_str().unwrap().to_string();
     std::os::unix::fs::symlink(one.path(), cache_of(app.path()).join(&key).join("files/link")).unwrap();
     let output = run(&mut snapshot_command(app.path(), two.path(), "test", &[]));
@@ -278,7 +280,7 @@ fn a_failed_prune_does_not_fail_the_start() {
     let stuck = cache_of(app.path()).join("tmp-stuck");
     std::fs::create_dir_all(stuck.join("inner")).unwrap();
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = run(&mut snapshot_command(app.path(), data.path(), "test", &[]));
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(output.status.success(), "{}", stderr_of(&output));
@@ -291,7 +293,7 @@ fn a_failed_prune_does_not_fail_the_start() {
 fn a_failed_make_leaves_nothing() {
     let app = fixture_app();
     std::fs::write(app.path().join(EXTRA_SEED), "export default async () => { throw new Error('broken seed') }\n").unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = run(&mut snapshot_command(app.path(), data.path(), "test", &[]));
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
@@ -305,7 +307,7 @@ fn a_failed_make_leaves_nothing() {
 #[test]
 fn the_server_code_settings_reach_the_make() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = run(&mut snapshot_command(app.path(), data.path(), "test", &["--test-runtime-memory-mb", "1"]));
     let stderr = stderr_of(&output).to_lowercase();
     assert!(!output.status.success(), "{stderr}");
@@ -318,7 +320,7 @@ fn the_server_code_settings_reach_the_make() {
 #[test]
 fn a_key_from_the_env_is_refused() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let key = "A".repeat(43);
     let output = run(snapshot_command(app.path(), data.path(), "test", &[]).env("FERROBASE_SECRET_KEY", key));
     assert!(!output.status.success());
@@ -330,7 +332,7 @@ fn a_key_from_the_env_is_refused() {
 #[test]
 fn a_database_with_data_is_not_restored() {
     let app = fixture_app();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     report_of(&run(&mut seed_command(app.path(), data.path(), "test", &[])));
     let made = auth_json(
         data.path(),

@@ -5,7 +5,6 @@
 use crate::common;
 
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -23,7 +22,7 @@ async fn answer(request: reqwest::RequestBuilder) -> (u16, Value) {
 /// H8: `serve` of the example app has the routes.
 #[tokio::test]
 async fn the_routes_are_in_serve() {
-    let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = {
         let data = data.path().to_owned();
         ferrobase_log::spawn_blocking(move || start_app(Path::new(EXAMPLE), &data)).await.unwrap()
@@ -98,7 +97,7 @@ fn app_with_a_push_route() -> tempfile::TempDir {
 #[tokio::test]
 async fn a_route_of_the_app_sends_a_push_to_the_capture_file() {
     let app = app_with_a_push_route();
-    let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) = {
         let (app, data) = (app.path().to_owned(), data.path().to_owned());
         ferrobase_log::spawn_blocking(move || start_with_stderr(&mut serve_command(&app, &data))).await.unwrap()
@@ -132,7 +131,7 @@ async fn a_route_of_the_app_sends_a_push_to_the_capture_file() {
 fn capture_on_a_public_host_warns() {
     let warning = "push.transport is capture: this public server sends no push";
     for (url, warns) in [("https://push.example", true), (common::PUBLIC_URL, false)] {
-        let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let (server, stderr) = start_with_stderr(&mut serve_command_public(Path::new(EXAMPLE), data.path(), url));
         let log = stopped_stderr(server, stderr);
         assert!(log.contains("push is captured, not sent"), "{url}: the warning of the capture file: {log}");
@@ -149,7 +148,7 @@ fn the_send_transport_warns_at_the_start_about_a_missing_service() {
     let android_off = "the secret push.fcm.serviceAccount is not set: each Android push fails";
     let no_key = "the secret push.apns.key is not";
     let run = |env: &[(&str, &str)]| {
-        let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let mut command = serve_command(Path::new(EXAMPLE), data.path());
         command.env("FERROBASE_PUSH_TRANSPORT", "send");
         for (name, value) in env {

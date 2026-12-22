@@ -40,7 +40,7 @@ fn the_clock() {
     assert_eq!(seed_start_of(&Layers::default(), &registry).unwrap(), SeedStart::Fixed);
     assert_eq!(seed_start_of(&from_env("FERROBASE_SEED_CLOCK", "today"), &registry).unwrap(), SeedStart::Today);
     assert_eq!(seed_start_of(&from_env("FERROBASE_SEED_CLOCK", "fixed"), &registry).unwrap(), SeedStart::Fixed);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let file = from_file(dir.path(), "[seed]\nclock = \"today\"\n");
     file.check(&registry).unwrap();
     assert_eq!(seed_start_of(&file, &registry).unwrap(), SeedStart::Today);

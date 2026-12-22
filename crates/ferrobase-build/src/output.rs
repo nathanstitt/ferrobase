@@ -1433,7 +1433,7 @@ mod tests {
     /// The listing of a step module must be the module of its step: a file elsewhere under `server/` is refused.
     #[test]
     fn a_step_module_listed_at_another_path_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let reader = ManifestReader { dir: dir.path(), name: MANIFEST_NAME };
         check_server_listing(&reader, &step_listing("server/steps/notes/0002_titles.js")).unwrap();
         for file in
@@ -1492,7 +1492,7 @@ mod tests {
 
     #[test]
     fn a_swap_that_fails_puts_the_old_directory_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("site")).unwrap();
         std::fs::write(root.join("site/build.json"), "old").unwrap();
@@ -1509,7 +1509,7 @@ mod tests {
 
     #[test]
     fn a_dropped_staging_directory_is_deleted_and_a_moved_one_is_not() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let destination = Destination::at(&root.join("site")).unwrap();
         let stage = destination.stage().unwrap();

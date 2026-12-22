@@ -1,12 +1,13 @@
 //! A page of an ordered read with a start after a row (`Database::query_page`, plan remote-cli-1, Task 2): pages give
 //! each row once in the order, the range of a start is strict, a hidden order field sorts as null, the filter and the
 //! rules hold, the limit is 1 to 1000, and a start keeps the kind of each value through JSON.
-use std::{cmp::Ordering, collections::BTreeSet, os::unix::fs::PermissionsExt, path::Path};
+use std::{cmp::Ordering, collections::BTreeSet, path::Path};
 
 use ferrobase_data::{
     CollectionName, Database, Direction, Expr, Nulls, Op, Options, OrderError, OrderTerm, PackageName, Page, PageAfter, QueryError, Row,
     RowId, Scalar, Schema, User, Value, page_after_range, test_id,
 };
+use ferrobase_testlog::private_tempdir;
 use serde_json::json;
 
 use crate::support;
@@ -60,13 +61,6 @@ fn alice() -> User {
 
 fn bob() -> User {
     ferrobase_data::test_user(test_id("bob"), "member")
-}
-
-/// A temporary directory with mode 0700.
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 fn open(dir: &Path) -> Database {

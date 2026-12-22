@@ -52,7 +52,7 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), dir.path());
         let root = dir.path().canonicalize().unwrap();
         Self { _dir: dir, root }
@@ -303,7 +303,7 @@ async fn u4_a_missing_export_of_a_dependency_is_shimmed_and_one_of_app_code_is_a
 /// The diagnostics of `ferrobase build` for `app`: its errors (empty when it builds) and its warnings, each with the
 /// code `missing_export` or `import_is_undefined`, sorted.
 async fn production(app: &App) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = ferrobase_build::BuildOptions { minify: false, ..Default::default() };
     match ferrobase_build::build_web_with_report(&app.root, &out.path().join("web"), &options).await {
         Ok(built) => (Vec::new(), of_exports(&built.warnings)),
@@ -629,7 +629,7 @@ async fn u4_the_exporter_fixed_gives_no_error_and_the_fixed_route() {
 #[tokio::test]
 #[ignore = "a measurement: run with --ignored --nocapture"]
 async fn u4_the_parses_of_a_missing_export_in_the_app_of_300_routes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     generate_app::generate_app(&root, &generate_app::Spec { routes: 300, seed: 1 }).unwrap();
     generate_app::link_node_modules(&root, &repo()).unwrap();
@@ -861,7 +861,7 @@ async fn u3_a_missing_export_in_a_lazy_route_is_the_error_of_production() {
 #[tokio::test]
 #[ignore = "a measurement: run with --ignored --nocapture"]
 async fn u3_the_time_of_a_lazy_route_in_the_app_of_300_routes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     generate_app::generate_app(&root, &generate_app::Spec { routes: 300, seed: 1 }).unwrap();
     generate_app::link_node_modules(&root, &repo()).unwrap();
@@ -1545,7 +1545,7 @@ const FOOTER_CALL: &str = "ferrobaseEnd()";
 /// A copy of `e2e/fixture-dev` with the example's `node_modules`, `marked` files ending with the line [`LAST`],
 /// started with `fast_refresh`; the client `c1` registered.
 async fn fixture_dev(fast_refresh: bool, marked: &[&str]) -> (tempfile::TempDir, PathBuf, DevWeb, Task) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().join("app");
     std::fs::create_dir_all(&root).unwrap();
     copy_app(&repo().join("e2e/fixture-dev"), &root);
@@ -1609,7 +1609,7 @@ async fn f3_the_footer_is_the_last_statement_before_the_registrations_in_the_fir
     assert_footer_order(module_text(&lazy.code, "app/index.tsx"));
     dev.close().await.unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-dev-react"), dir.path());
     let root = dir.path().canonicalize().unwrap();
     let (dev, first) =
@@ -1772,7 +1772,7 @@ fn cache_files(cache: &Path) -> usize {
 /// The first build holds no route (U3), so it compiles no app file; a page opens `app/memo.tsx` first.
 #[tokio::test]
 async fn u6_the_compiler_counts_are_of_the_task() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().join("app");
     std::fs::create_dir_all(&root).unwrap();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &root);
@@ -1848,7 +1848,7 @@ fn u9_memo(label: &str) -> String {
 /// A copy of `tests/fixture-react-compiler` with the U9 text of `app/memo.tsx`, started with Fast Refresh (so the dev
 /// footer is in the chain): the engine, the app root and the proxy id of the route.
 async fn u9_start() -> (tempfile::TempDir, PathBuf, DevWeb, String) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().join("app");
     std::fs::create_dir_all(&root).unwrap();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &root);
@@ -2041,7 +2041,7 @@ fn copy_tree(from: &Path, to: &Path) {
 #[tokio::test]
 async fn u9_the_config_module_of_uniwind_keeps_its_mappings() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     copy_tree(&fixture, &app);
     let modules = app.join("node_modules");
@@ -2073,7 +2073,7 @@ fn sorted(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
 
 /// The diagnostics of `ferrobase build` for `app`: each error of any code.
 async fn production_of_all(app: &App) -> Diagnostics {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = ferrobase_build::BuildOptions { minify: false, ..Default::default() };
     match ferrobase_build::build_web_with_report(&app.root, &out.path().join("web"), &options).await {
         Ok(built) => (Vec::new(), of_exports(&built.warnings)),
