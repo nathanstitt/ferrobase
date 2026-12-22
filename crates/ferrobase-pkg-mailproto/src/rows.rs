@@ -18,7 +18,7 @@ pub(crate) const GROUP_MEMBERS: &str = "group_members";
 pub(crate) const USERS: &str = "users";
 
 /// The most literals of one `In` filter (`ferrobase_data::expr::MAX_LITERALS`).
-const IN_CHUNK: usize = 100;
+pub(crate) const IN_CHUNK: usize = 100;
 
 /// The field `name` of the row.
 pub(crate) fn field(name: &str) -> Box<Expr> {
@@ -65,6 +65,29 @@ pub(crate) fn find_all(data: &PackageData, collection: &str, filter: Expr) -> Re
         rows.extend(page);
         if !full || after.is_none() {
             return Ok(rows);
+        }
+    }
+}
+
+/// The rows of `collection` that match `filter`, in id order, `limit` rows at a time: `each` gets each page and answers
+/// `false` to stop. Only one page is in memory at a time.
+pub(crate) fn each_page(
+    data: &PackageData,
+    collection: &str,
+    filter: &Expr,
+    limit: usize,
+    each: &mut dyn FnMut(Vec<Row>) -> Result<bool, DataError>,
+) -> Result<(), DataError> {
+    let limit = limit.clamp(1, MAX_LIMIT);
+    let mut after: Option<String> = None;
+    loop {
+        let mut page_filter = vec![filter.clone()];
+        page_filter.extend(after.as_deref().map(|last| Expr::Gt(field("id"), Box::new(Expr::Value(Scalar::Text(last.to_string()))))));
+        let page = data.find(collection, Some(&Expr::And(page_filter)), &by_id(), Some(limit))?;
+        let full = page.len() == limit;
+        after = page.last().and_then(|row| text(row, "id")).map(str::to_string);
+        if !each(page)? || !full || after.is_none() {
+            return Ok(());
         }
     }
 }

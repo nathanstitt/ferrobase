@@ -18,7 +18,7 @@ use crate::folders::{SpecialIds, ensure_special};
 use crate::ids::RowIds;
 use crate::members::mailbox_users;
 use crate::model::{Direction, SpecialFolder, Verdict};
-use crate::rows::{MESSAGES, STATES, by_id, eq, field, find_all, find_in, int, text};
+use crate::rows::{IN_CHUNK, MESSAGES, STATES, by_id, each_page, eq, field, find_all, int, text};
 use crate::store::deliver::{MAX_RETRIES, row_of, special_id, version_of};
 use crate::threads::{Summary, thread_state_op};
 
@@ -119,39 +119,69 @@ struct Work<'a> {
 }
 
 impl<'a> Work<'a> {
-    /// Each missing row of a member, and each stored row of a user who is not a member.
-    fn of(messages: &'a [MessageInfo], members: &BTreeSet<String>, states: Vec<Row>) -> Work<'a> {
-        let held: BTreeSet<(String, String)> =
-            states.iter().filter_map(|state| Some((text(state, "message")?.to_string(), text(state, "user")?.to_string()))).collect();
-        let mut adds = Vec::new();
-        for message in messages {
-            for user in members {
-                if held.contains(&(message.id.clone(), user.clone())) {
-                    continue;
+    /// The work of the next batch of the page `messages` for `members`: at most [`ROWS_PER_BATCH`] rows, the deletes
+    /// first, then the adds. Each read gives at most [`ROWS_PER_BATCH`] rows, and the memory holds at most one read, the
+    /// rows of the batch and one count for each member, whatever the number of members.
+    ///
+    /// First the state rows of the page are read in pages: a row of a user who is not a member is a delete; a row of a
+    /// member counts for it. Then each member whose count is less than the messages that it gets reads its rows of the
+    /// page, at most [`IN_CHUNK`] messages at a time, and each message with no row is an add.
+    fn of(data: &PackageData, messages: &'a [MessageInfo], members: &BTreeSet<String>) -> Result<Work<'a>, DataError> {
+        let infos: BTreeMap<&str, &MessageInfo> = messages.iter().map(|message| (message.id.as_str(), message)).collect();
+        let ids: Vec<String> = messages.iter().map(|message| message.id.clone()).collect();
+        let mut removes: Vec<Row> = Vec::new();
+        let mut held: BTreeMap<&str, usize> = BTreeMap::new();
+        for chunk in ids.chunks(IN_CHUNK) {
+            each_page(data, STATES, &in_list("message", chunk), ROWS_PER_BATCH, &mut |page| {
+                for state in page {
+                    let (Some(user), Some(message)) = (text(&state, "user"), text(&state, "message")) else { continue };
+                    if let Some(member) = members.get(user) {
+                        if infos.get(message).and_then(|info| info.folder_for(user)).is_some() {
+                            *held.entry(member.as_str()).or_default() += 1;
+                        }
+                    } else if removes.len() < ROWS_PER_BATCH && text(&state, "id").is_some() && text(&state, "thread").is_some() {
+                        removes.push(state);
+                    }
                 }
-                if let Some(folder) = message.folder_for(user) {
-                    adds.push(Add { message, user: user.clone(), folder });
+                Ok(true)
+            })?;
+        }
+        let mut adds = Vec::new();
+        for user in members {
+            let gets: Vec<&MessageInfo> = messages.iter().filter(|message| message.folder_for(user).is_some()).collect();
+            if held.get(user.as_str()).copied().unwrap_or(0) >= gets.len() {
+                continue;
+            }
+            for chunk in gets.chunks(IN_CHUNK) {
+                if removes.len() + adds.len() >= ROWS_PER_BATCH {
+                    return Ok(Work { adds, removes });
+                }
+                let chunk_ids: Vec<String> = chunk.iter().map(|message| message.id.clone()).collect();
+                // The unique index (message, user) holds one row for each message, so the read has at most IN_CHUNK rows.
+                let filter = Expr::And(vec![eq("user", user), in_list("message", &chunk_ids)]);
+                let have: BTreeSet<String> =
+                    find_all(data, STATES, filter)?.iter().filter_map(|state| text(state, "message")).map(str::to_string).collect();
+                for message in chunk.iter().filter(|message| !have.contains(&message.id)) {
+                    if removes.len() + adds.len() >= ROWS_PER_BATCH {
+                        break;
+                    }
+                    if let Some(folder) = message.folder_for(user) {
+                        adds.push(Add { message, user: user.clone(), folder });
+                    }
                 }
             }
         }
-        let removes = states
-            .into_iter()
-            .filter(|state| text(state, "id").is_some() && text(state, "thread").is_some())
-            .filter(|state| text(state, "user").is_some_and(|user| !members.contains(user)))
-            .collect();
-        Work { adds, removes }
-    }
-
-    /// At most [`ROWS_PER_BATCH`] rows: the deletes first, then the adds.
-    fn cut(mut self) -> Work<'a> {
-        self.removes.truncate(ROWS_PER_BATCH);
-        self.adds.truncate(ROWS_PER_BATCH - self.removes.len());
-        self
+        Ok(Work { adds, removes })
     }
 
     fn is_empty(&self) -> bool {
         self.adds.is_empty() && self.removes.is_empty()
     }
+}
+
+/// The field `name` is one of `values` (at most [`IN_CHUNK`]).
+fn in_list(name: &str, values: &[String]) -> Expr {
+    Expr::In(field(name), values.iter().map(|value| Scalar::Text(value.clone())).collect())
 }
 
 /// The changes of one (user, thread) in a batch: the new rows (folder id and time) and the ids of the deleted rows.
@@ -230,7 +260,6 @@ fn fill_page(
     count: &mut BackfillCount,
     between: &mut dyn FnMut(usize) -> bool,
 ) -> Result<bool, DataError> {
-    let message_ids: Vec<String> = messages.iter().map(|message| message.id.clone()).collect();
     let mut folders = BTreeMap::new();
     let mut failed = 0;
     loop {
@@ -240,8 +269,7 @@ fn fill_page(
         // Security T8a: the membership is read again before each batch, so a member who is removed during the run gets
         // no row of this batch.
         let members: BTreeSet<String> = mailbox_users(data, mailbox)?.into_iter().map(|(user, _)| user).collect();
-        let states = find_in(data, STATES, "message", &message_ids)?;
-        let work = Work::of(messages, &members, states).cut();
+        let work = Work::of(data, messages, &members)?;
         if work.is_empty() {
             return Ok(true);
         }

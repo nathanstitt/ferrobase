@@ -12,7 +12,7 @@ use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
 
 use crate::ids::RowIds;
 use crate::model::SpecialFolder;
-use crate::rows::{FOLDERS, STATES, THREAD_STATES, eq, find_all, find_in, int, text};
+use crate::rows::{FOLDERS, STATES, THREAD_STATES, each_page, eq, find_all, find_in, int, text};
 use crate::store::deliver::{MAX_RETRIES, row_of, version_of};
 
 /// The most (user, thread) pairs of one write.
@@ -153,27 +153,47 @@ fn write_pairs(data: &PackageData, ids: &dyn RowIds, pairs: &[(String, String)])
 ///
 /// `data` is a `system()` handle (see the module text).
 ///
+/// `stopped` is read before each batch: `true` ends the call after the batches written so far.
+///
 /// # Errors
 /// The read and write errors of `data`; `Stale` after the last retry of a batch; the errors of `ids`.
-pub fn thread_states_for(data: &PackageData, ids: &dyn RowIds, pairs: &[(String, String)]) -> Result<usize, DataError> {
+pub fn thread_states_for(
+    data: &PackageData,
+    ids: &dyn RowIds,
+    pairs: &[(String, String)],
+    stopped: &dyn Fn() -> bool,
+) -> Result<usize, DataError> {
     let pairs: Vec<(String, String)> = pairs.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
     let mut written = 0;
     for chunk in pairs.chunks(PAIRS_PER_BATCH) {
+        if stopped() {
+            break;
+        }
         written += write_pairs(data, ids, chunk)?;
     }
     Ok(written)
 }
 
 /// Blocking. A full recompute of the summaries of `user`: each thread of a state row of the user and each thread of a
-/// `thread_states` row of the user (a row whose states are gone is deleted), as [`thread_states_for`].
+/// `thread_states` row of the user (a row whose states are gone is deleted), as [`thread_states_for`]. The rows of the
+/// user are read in pages of [`PAIRS_PER_BATCH`] rows, and the distinct threads of each page are computed before the
+/// next page is read, so the memory does not grow with the rows of the user. A thread whose rows are on two pages is
+/// computed two times; the second time writes nothing. `stopped` is read before each page and each batch.
 ///
 /// # Errors
 /// As [`thread_states_for`].
-pub fn thread_states_of_user(data: &PackageData, ids: &dyn RowIds, user: &str) -> Result<usize, DataError> {
-    let mut threads = BTreeSet::new();
+pub fn thread_states_of_user(data: &PackageData, ids: &dyn RowIds, user: &str, stopped: &dyn Fn() -> bool) -> Result<usize, DataError> {
+    let mut written = 0;
     for collection in [STATES, THREAD_STATES] {
-        threads.extend(find_all(data, collection, eq("user", user))?.iter().filter_map(|row| text(row, "thread")).map(str::to_string));
+        each_page(data, collection, &eq("user", user), PAIRS_PER_BATCH, &mut |page| {
+            if stopped() {
+                return Ok(false);
+            }
+            let threads: BTreeSet<&str> = page.iter().filter_map(|row| text(row, "thread")).collect();
+            let pairs: Vec<(String, String)> = threads.into_iter().map(|thread| (user.to_string(), thread.to_string())).collect();
+            written += thread_states_for(data, ids, &pairs, stopped)?;
+            Ok(true)
+        })?;
     }
-    let pairs: Vec<(String, String)> = threads.into_iter().map(|thread| (user.to_string(), thread)).collect();
-    thread_states_for(data, ids, &pairs)
+    Ok(written)
 }

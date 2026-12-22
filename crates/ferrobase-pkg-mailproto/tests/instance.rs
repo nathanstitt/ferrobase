@@ -317,7 +317,7 @@ async fn a_recompute_is_exact() {
     assert_eq!(int_of(&summary()[0], "unread"), 2, "the copies are unread");
 
     // A recompute of a summary that holds already writes nothing.
-    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs).expect("the recompute"), 0);
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| false).expect("the recompute"), 0);
 
     let states = fx.rows(STATES, Expr::And(vec![eq("user", &fx.bob), eq("thread", &thread)]));
     assert_eq!(states.len(), 2);
@@ -332,7 +332,8 @@ async fn a_recompute_is_exact() {
         .expect("a flag and a move");
     assert_eq!(int_of(&summary()[0], "unread"), 2, "a system() write of a state does not change the summary");
 
-    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs).expect("the recompute"), 1);
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| true).expect("a stopped recompute"), 0, "a stop writes nothing");
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| false).expect("the recompute"), 1);
     let rows = summary();
     assert_eq!(rows.len(), 1);
     assert_eq!((int_of(&rows[0], "unread"), int_of(&rows[0], "total"), int_of(&rows[0], "flagged")), (0, 2, 1));
@@ -340,14 +341,14 @@ async fn a_recompute_is_exact() {
     assert_eq!(int_of(&rows[0], "latest_at"), T0 + 1);
 
     // The full recompute of a user gives the same rows.
-    assert_eq!(thread_states_of_user(&fx.system(), &fx.ids, &fx.bob).expect("the recompute"), 0);
+    assert_eq!(thread_states_of_user(&fx.system(), &fx.ids, &fx.bob, &|| false).expect("the recompute"), 0);
 
     // No state row left: the summary row is deleted.
     for id in [&first, &second] {
         fx.system().delete(STATES, id, None).expect("the delete");
     }
     assert_eq!(summary().len(), 1, "a delete of a state does not change the summary");
-    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs).expect("the recompute"), 1);
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| false).expect("the recompute"), 1);
     assert!(summary().is_empty(), "a pair with no state row has no summary");
 }
 
@@ -439,6 +440,103 @@ async fn a_backfilled_row_has_the_folder_of_its_message() {
     let ann_drafts = ensure_special(&fx.system(), &fx.ids, &fx.ann, &fx.support).expect("the folders").drafts;
     assert_eq!(folder_of(&fx.ann, "draft"), Some(ann_drafts), "the writer gets the draft");
     assert_eq!(folder_of(&fx.dan, "draft"), None, "another member does not get the draft");
+}
+
+/// I7: the full recompute of a user reads the user's rows in pages (1,200 state rows, more than one page) and gives each
+/// thread its summary; a stopped recompute writes nothing (twin).
+#[tokio::test]
+async fn a_full_recompute_of_a_user_reads_pages() {
+    let fx = fixture().await;
+    fx.fill().await;
+    fx.add_dan_to_team();
+    backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
+    let summaries = fx.summaries(&fx.dan);
+    assert_eq!(summaries.len(), MESSAGE_COUNT / PER_THREAD);
+    for summary in &summaries {
+        fx.system().delete(THREAD_STATES, text_of(summary, "id"), None).expect("the delete");
+    }
+    assert!(fx.summaries(&fx.dan).is_empty());
+    assert_eq!(thread_states_of_user(&fx.system(), &fx.ids, &fx.dan, &|| true).expect("a stopped recompute"), 0);
+    assert!(fx.summaries(&fx.dan).is_empty(), "a stopped recompute writes nothing");
+    let written = thread_states_of_user(&fx.system(), &fx.ids, &fx.dan, &|| false).expect("the recompute");
+    assert_eq!(written, MESSAGE_COUNT / PER_THREAD);
+    let summaries = fx.summaries(&fx.dan);
+    assert_eq!(summaries.len(), MESSAGE_COUNT / PER_THREAD);
+    for summary in &summaries {
+        assert_eq!((int_of(summary, "total"), int_of(summary, "unread")), (3, 0));
+    }
+}
+
+/// I8: a mailbox whose backfill fails does not stop the pass: the next mailbox gets its rows. The backfill of `broken`
+/// fails because dan cannot get an inbox there: each name that the inbox can take is held by another folder of his.
+#[tokio::test]
+async fn a_failed_mailbox_does_not_stop_the_pass() {
+    let fx = fixture().await;
+    let ids = fx.fill().await;
+    fx.add_dan_to_team();
+    // A test id keeps the order of its name: the pass reads `broken` before `support`.
+    let broken = test_id("box-broken");
+    assert!(broken < fx.support, "broken comes first");
+    fx.insert(MAILBOXES, &[("id", text(&broken)), ("kind", text("shared")), ("name", text("broken"))]);
+    fx.insert(
+        MEMBERS,
+        &[("id", text(&test_id("dan-broken"))), ("mailbox", text(&broken)), ("user", text(&fx.dan)), ("role", text("member"))],
+    );
+    for number in 1..=8 {
+        let name = if number == 1 { "Inbox".to_string() } else { format!("Inbox {number}") };
+        let fields =
+            [("id", text(&test_id(&format!("dan-f{number}")))), ("mailbox", text(&broken)), ("user", text(&fx.dan)), ("name", text(&name))];
+        fx.insert("mailproto/folders", &fields);
+    }
+    let thread = test_id("t-broken");
+    fx.insert(THREADS, &[("id", text(&thread)), ("mailbox", text(&broken))]);
+    let files = fx.h.cx().files().expect("the files service");
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(b"Subject: x\r\n\r\nbody\r\n")), LIMIT).await.expect("the blob");
+    let message = [
+        ("id", text(&test_id("m-broken"))),
+        ("mailbox", text(&broken)),
+        ("thread", text(&thread)),
+        ("raw", text(&blob.id)),
+        ("direction", text("in")),
+        ("received_at", Value::Int(T0)),
+        ("size", Value::Int(1)),
+    ];
+    fx.insert(MESSAGES, &message);
+    // The twin: alone, the backfill of `broken` fails.
+    assert!(backfill_mailbox(&fx.system(), &fx.ids, &broken).is_err(), "the backfill of broken fails");
+
+    let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
+    assert!(instance.pass_with_hook(&mut |_| {}).expect("the pass"), "the pass ends");
+    let all = i64::try_from(ids.len()).expect("a small count");
+    assert_eq!((fx.state_count(&fx.ann), fx.state_count(&fx.dan)), (all, all), "the mailbox after broken gets its rows");
+    assert_eq!(fx.summaries(&fx.dan).len(), MESSAGE_COUNT / PER_THREAD);
+}
+
+/// I9: a stop between two batches ends the pass: no second batch is written.
+#[tokio::test]
+async fn a_stop_ends_the_pass_between_batches() {
+    let fx = fixture().await;
+    fx.fill().await;
+    fx.add_dan_to_team();
+    let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
+    let mut calls = Vec::new();
+    let ended = instance
+        .pass_with_hook(&mut |batches| {
+            calls.push(batches);
+            if batches == 1 {
+                instance.stop();
+            }
+        })
+        .expect("the pass");
+    assert!(!ended, "the stop ended the pass");
+    assert_eq!(calls, [0, 1], "the hook ran before the first and the second batch");
+    let rows = fx.state_count(&fx.ann) + fx.state_count(&fx.dan);
+    assert_eq!(rows, i64::try_from(ROWS_PER_BATCH).expect("a small count"), "one batch only");
+    // The twin: with no stop, the pass ends and writes each row.
+    let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
+    assert!(instance.pass_with_hook(&mut |_| {}).expect("the pass"));
+    let all = i64::try_from(MESSAGE_COUNT).expect("a small count");
+    assert_eq!((fx.state_count(&fx.ann), fx.state_count(&fx.dan)), (all, all));
 }
 
 /// I5 (security T8a): the membership is read again before each batch. Dan is removed after the first batch: no row of

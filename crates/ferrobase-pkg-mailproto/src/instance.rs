@@ -108,17 +108,30 @@ impl MailInstance {
         self.stop.send_replace(true);
     }
 
-    /// The number of start passes that ended and were not stopped: a test waits on it.
+    /// The number of start passes that ended and were not stopped (feature `test-support`): a test waits on it.
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn passes(&self) -> watch::Receiver<u64> {
         self.passes.subscribe()
+    }
+
+    /// Blocking. One start pass in the caller's thread (feature `test-support`): `hook` gets the number of batches that
+    /// the backfill of a mailbox wrote so far before each batch, before the stop is read, so a test can stop the pass
+    /// between two batches. It gives `false` when the stop ended the pass.
+    ///
+    /// # Errors
+    /// None today: a failure of one mailbox or one user is logged and the pass goes on.
+    #[cfg(feature = "test-support")]
+    pub fn pass_with_hook(&self, hook: &mut dyn FnMut(usize)) -> Result<bool, DataError> {
+        let stop = self.stop.subscribe();
+        self.full_pass(&|| *stop.borrow(), hook)
     }
 
     /// The start pass on a blocking thread, then the wait for the stop.
     async fn start_pass(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let instance = Arc::clone(&self);
         let stopped = stop.clone();
-        let pass = ferrobase_spawn::spawn_blocking(move || instance.full_pass(&|| *stopped.borrow()));
+        let pass = ferrobase_spawn::spawn_blocking(move || instance.full_pass(&|| *stopped.borrow(), &mut |_| {}));
         let ended = match pass.await {
             Ok(Ok(ended)) => ended,
             Ok(Err(error)) => {
@@ -137,9 +150,10 @@ impl MailInstance {
         let _ = stop.wait_for(|stopped| *stopped).await;
     }
 
-    /// Blocking. The backfill of each mailbox, then the summaries of each user; `stopped` is read between batches. It
-    /// gives `false` when the stop ended it.
-    fn full_pass(&self, stopped: &dyn Fn() -> bool) -> Result<bool, DataError> {
+    /// Blocking. The backfill of each mailbox, then the summaries of each user; `stopped` is read between batches, after
+    /// `hook` (a test seam; a no-op in production). A failure of one mailbox or one user is logged with its id, and the
+    /// pass goes on with the next. It gives `false` when the stop ended it.
+    fn full_pass(&self, stopped: &dyn Fn() -> bool, hook: &mut dyn FnMut(usize)) -> Result<bool, DataError> {
         // A system() handle: the pass writes only derived rows. The state rows follow the membership that the backfill
         // reads before each batch, and the summaries follow the state rows. The caller is the package itself (its own
         // start), not a user or a request, so no user rule can apply.
@@ -149,7 +163,18 @@ impl MailInstance {
         };
         let ids = ClockIds::new(self.cx.clock());
         for mailbox in ids_of(&data, MAILBOXES)? {
-            backfill_until(&data, &ids, &mailbox, &mut |_| !stopped())?;
+            let run = backfill_until(&data, &ids, &mailbox, &mut |batches| {
+                hook(batches);
+                !stopped()
+            });
+            if let Err(error) = run {
+                tracing::warn!(
+                    event = "mail_pass_mailbox_failed",
+                    code = error.code(),
+                    id = mailbox.as_str(),
+                    "the backfill of a mailbox failed"
+                );
+            }
             if stopped() {
                 return Ok(false);
             }
@@ -158,9 +183,11 @@ impl MailInstance {
             if stopped() {
                 return Ok(false);
             }
-            thread_states_of_user(&data, &ids, &user)?;
+            if let Err(error) = thread_states_of_user(&data, &ids, &user, stopped) {
+                tracing::warn!(event = "mail_threads_failed", code = error.code(), id = user.as_str(), "the summaries of a user failed");
+            }
         }
-        Ok(true)
+        Ok(!stopped())
     }
 }
 
