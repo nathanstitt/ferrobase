@@ -281,11 +281,11 @@ struct Probe {
     joins: Arc<tokio::sync::RwLock<()>>,
     /// The `hello`s that wait at that gate now.
     at_join: AtomicUsize,
-    /// Each task takes a read guard between its read of a client frame and its check of a hub close;
-    /// `Hub::hold_frame_reads` holds the write guard.
-    frames: Arc<tokio::sync::RwLock<()>>,
-    /// The frames that wait at that gate now.
-    at_frame: AtomicUsize,
+    /// Each task takes a read guard between taking a piece of work (a client frame, a queued item, the channel queue)
+    /// and its check of a hub close (`dropped_already`); `Hub::hold_close_checks` holds the write guard.
+    checks: Arc<tokio::sync::RwLock<()>>,
+    /// The tasks that wait at that gate now.
+    at_check: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -305,14 +305,14 @@ async fn wait_at_join(hub: &Hub) {
     hub.slots.changed();
 }
 
-/// Waits while a test holds the gate of the frame reads (`Hub::hold_frame_reads`), and counts the wait.
+/// Waits while a test holds the gate of the close checks (`Hub::hold_close_checks`), and counts the wait.
 #[cfg(feature = "test-support")]
-async fn wait_after_frame_read(hub: &Hub) {
+async fn wait_before_close_check(hub: &Hub) {
     let probe = &hub.slots.probe;
-    probe.at_frame.fetch_add(1, Ordering::SeqCst);
+    probe.at_check.fetch_add(1, Ordering::SeqCst);
     hub.slots.changed();
-    drop(probe.frames.read().await);
-    probe.at_frame.fetch_sub(1, Ordering::SeqCst);
+    drop(probe.checks.read().await);
+    probe.at_check.fetch_sub(1, Ordering::SeqCst);
     hub.slots.changed();
 }
 
@@ -1015,20 +1015,20 @@ impl Hub {
         self.slots.probe.at_join.load(Ordering::SeqCst)
     }
 
-    /// Makes each connection task wait between its read of a client frame and its check of a hub close, until the guard
-    /// is dropped. A test hook: a revoke in that gap must close the connection before the frame is handled (1c spec
-    /// section 9.4).
+    /// Makes each connection task wait between taking a piece of work (a client frame it read, a queued commit or frame,
+    /// the messages of its channel queue) and its check of a hub close, until the guard is dropped. A test hook: a revoke
+    /// in that gap must close the connection before the work reaches the client (1c spec section 9.4).
     #[cfg(feature = "test-support")]
-    pub async fn hold_frame_reads(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        self.slots.probe.frames.clone().write_owned().await
+    pub async fn hold_close_checks(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.checks.clone().write_owned().await
     }
 
-    /// The client frames that wait at the gate of [`Hub::hold_frame_reads`] now. A test reading; [`Hub::until`] sees
+    /// The connection tasks that wait at the gate of [`Hub::hold_close_checks`] now. A test reading; [`Hub::until`] sees
     /// each change.
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn frames_at_gate(&self) -> usize {
-        self.slots.probe.at_frame.load(Ordering::SeqCst)
+    pub fn waits_at_close_check(&self) -> usize {
+        self.slots.probe.at_check.load(Ordering::SeqCst)
     }
 
     /// The connection tasks that wait at the gate of [`Hub::hold_closes`] now: each has sent its close frame. A test
@@ -2051,6 +2051,12 @@ enum QueuedFrame {
     Text(String),
     /// A binary frame: it is refused (`invalid_message`) in its turn.
     Binary,
+}
+
+/// The queued item that a turn of the connection loop takes: a queued commit, or a queued client frame.
+enum Queued {
+    Commit(Arc<Commit>),
+    Frame(QueuedFrame),
 }
 
 /// The query that runs (or waits for its permit) while the connection keeps reading: one slot, taken by a
@@ -4287,7 +4293,7 @@ impl Connection {
     }
 
     /// Drops all that the connection holds but its socket, when the connection ends: the queues, the pending
-    /// query and the waiting commit (and the permits they wait for), the re-run, the session (its
+    /// query and the waiting commit (and the permits they wait for), the re-run, the calls in flight, the session (its
     /// subscriptions and its registration in the hub), the channel of commits, and its places in the limits.
     /// A second call finds nothing left.
     fn release(&mut self) {
@@ -4297,6 +4303,10 @@ impl Connection {
         self.channel_subs.clear();
         self.pending_channels.clear();
         self.channel_rules.abort_all();
+        // A call that started before a revoke must not run on after the connection ended. The drop of the connection
+        // aborts them too (its `JoinSet`); this is earlier, before the close frame and its handshake.
+        self.calls.abort_all();
+        self.call_ids.clear();
         self.session = None;
         self.new_commits = None;
         self.commits = None;
@@ -5052,6 +5062,12 @@ fn dropped_already(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Option<O
     }
 }
 
+/// `outgoing` with no message of the channel queue (`chmsg`, `chgap`): the frames of a turn after a hub close.
+fn without_channel_messages(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
+    outgoing.retain(|frame| !matches!(frame, ServerMessage::ChMsg { .. } | ServerMessage::ChGap { .. }));
+    outgoing
+}
+
 /// The close of a connection that the hub dropped: the code of a revoke, or 1013 for one that fell behind.
 async fn close_dropped(socket: &mut Socket, connection: &mut Connection, revoke: Option<HubClose>, commit_buffer: usize) {
     match revoke {
@@ -5277,22 +5293,26 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             close(&mut socket, &mut connection, CLOSE_IDLE, reason).await;
             break;
         }
+        // Queued work first, one item at a time, so that the frames of one commit go out before the next is
+        // handled: the queued commits, then the queued frames of the client.
+        let queued = match connection.next_queued_commit() {
+            Some(commit) => Some(Queued::Commit(commit)),
+            None => connection.next_queued_frame().map(Queued::Frame),
+        };
+        #[cfg(feature = "test-support")]
+        if queued.is_some() {
+            wait_before_close_check(&connection.hub).await;
+        }
         // The queued work does not pass the select below: a close of the hub goes before it.
         if let Some(revoke) = dropped_already(&mut closed) {
             close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
             break;
         }
-        // Queued work first, one item at a time, so that the frames of one commit go out before the next is
-        // handled: the queued commits, then the queued frames of the client.
-        let queued_work = if let Some(commit) = connection.next_queued_commit() {
-            Some(connection.handle_commit(commit).await)
-        } else if let Some(frame) = connection.next_queued_frame() {
-            Some(match frame {
-                QueuedFrame::Text(text) => connection.on_text(&text).await,
-                QueuedFrame::Binary => vec![error("invalid_message", "send text frames", None)],
-            })
-        } else {
-            None
+        let queued_work = match queued {
+            Some(Queued::Commit(commit)) => Some(connection.handle_commit(commit).await),
+            Some(Queued::Frame(QueuedFrame::Text(text))) => Some(connection.on_text(&text).await),
+            Some(Queued::Frame(QueuedFrame::Binary)) => Some(vec![error("invalid_message", "send text frames", None)]),
+            None => None,
         };
         let busy = connection.busy();
         // A re-run whose aggregate ended (`unsub`, or an id given to a new aggregate) is dropped, and its permit with it.
@@ -5374,7 +5394,9 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
                 #[cfg(feature = "test-support")]
-                wait_after_frame_read(&connection.hub).await;
+                wait_before_close_check(&connection.hub).await;
+                // Before the match on purpose: also a close frame, a read failure or the end of the socket that comes
+                // after a hub close goes through `close_dropped`, so the client gets the code of the revoke.
                 if let Some(revoke) = dropped_already(&mut closed) {
                     close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
                     break;
@@ -5437,6 +5459,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             // message published after a commit that takes a right goes out only after the recheck of that commit (plan ruling
             // 10). A push meanwhile keeps its wake-up.
             () = connection.channel_queue.ready(), if connection.queued.is_empty() && connection.commit_wait.is_none() => {
+                #[cfg(feature = "test-support")]
+                wait_before_close_check(&connection.hub).await;
                 connection.channel_frames()
             }
             () = tokio::time::sleep_until(deadline), if reading => {
@@ -5447,6 +5471,17 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             }
         };
         if connection.closing {
+            break;
+        }
+        // The channel subscriptions stay in the hub's table until `release`, so a message published after a revoke can
+        // be in this turn (the select polled the hub close before the end, see `dropped_already`). No channel message
+        // goes to a revoked client; the other frames of the turn (the `error` of a refused `token` frame) still go
+        // before the close.
+        if let Some(revoke) = dropped_already(&mut closed) {
+            let outgoing = without_channel_messages(outgoing);
+            if send_all(&mut socket, outgoing, limits.idle_timeout).await {
+                close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
+            }
             break;
         }
         let outgoing = connection.with_channel_frames_first(outgoing);

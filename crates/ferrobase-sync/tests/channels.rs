@@ -22,9 +22,9 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::CollectionName;
+use ferrobase_data::{CollectionName, UserId};
 use ferrobase_sync::{
-    auth::SessionKind,
+    auth::{CLOSE_SESSION_ENDED, SessionKind, Sockets},
     channels::{ChannelDef, ChannelRule, RowCan, RuleUse},
     limits::{HubConfig, Limits},
     protocol::ErrorBody,
@@ -547,6 +547,47 @@ async fn an_ended_subscription_gets_no_queued_message() {
     // The twin: a message of the key b reaches the new subscription.
     server.hub.publish("notes.talk", Some("b"), json!("for b"), None, None);
     assert_eq!(client.next().await, chmsg("h1", json!("for b"), None, AT));
+}
+
+/// A revoke between the turn that takes the channel queue and the send (review of the CI fix for
+/// `hello_races_revoke`): a channel subscription stays in the hub's table until the connection releases it, so a
+/// message published after the end enters the queue. Held step: the task waits at its close check with the queue taken
+/// after a first message; the user ends and a second message is published. The client gets no `chmsg`, only the close
+/// 4003.
+#[tokio::test]
+async fn a_revoked_client_gets_no_channel_message() {
+    let channels = channels();
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
+    let gate = server.hub.hold_close_checks().await;
+    server.hub.publish("notes.feed", None, json!("before the end"), None, None);
+    server.hub.until("the channel turn at the close check", |hub| hub.waits_at_close_check() == 1).await;
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id("alice")));
+    server.hub.publish("notes.feed", None, json!("after the end"), None, None);
+    drop(gate);
+    assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
+}
+
+/// The loop-top close check: a client frame that waited in the queue of a busy connection is not handled after a
+/// revoke. Held step: the `sub` that keeps the connection busy ends, the task takes the queued `chsub` and waits at its
+/// close check; the user ends. The client gets the `snapshot` of the `sub`, then the close 4003, and no `chready` of the
+/// queued frame.
+#[tokio::test]
+async fn a_queued_frame_is_not_handled_after_a_revoke() {
+    let server = serve_at(&channels(), &TestClock::at(AT)).await;
+    let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    client.send(chsub("h2", "notes.feed:k")).await;
+    // A busy connection answers a `ping` at once: the `chsub` is in its queue.
+    client.expect_nothing_before_pong().await;
+    let gate = server.hub.hold_close_checks().await;
+    drop(permits);
+    server.hub.until("the queued frame at the close check", |hub| hub.waits_at_close_check() == 1).await;
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id("alice")));
+    drop(gate);
+    assert_eq!(client.next().await["t"], "snapshot");
+    assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
 }
 
 /// P1: a channel with no `publish` rule refuses each `chpub`. The twin: a channel with one passes.

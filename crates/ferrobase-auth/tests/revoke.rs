@@ -616,9 +616,9 @@ async fn a_revoke_between_a_frame_read_and_its_handling_closes_first() {
     let signed = auth.sign_in(&user).await;
     let (mut client, ready) = auth.socket(&signed.access_token).await;
     assert_eq!(ready["t"], "ready", "{ready}");
-    let gate = auth.hub().hold_frame_reads().await;
+    let gate = auth.hub().hold_close_checks().await;
     client.send(json!({"t": "ping"})).await;
-    auth.hub().until("a frame at the gate", |hub| hub.frames_at_gate() == 1).await;
+    auth.hub().until("a frame at the gate", |hub| hub.waits_at_close_check() == 1).await;
     let service = auth.auth().clone();
     let session = signed.session.clone();
     let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
