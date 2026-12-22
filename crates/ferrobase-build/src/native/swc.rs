@@ -449,7 +449,9 @@ pub(crate) fn flow_strip_sources(id: &str, code: &str) -> Result<Vec<String>, Bu
 /// The Flow strip of Metro's Babel (`@babel/plugin-transform-flow-strip-types`): an import goes only when it is
 /// `import type` / `import typeof`, or when each of its names is a type import. A value import stays when the file
 /// uses its names in types only, so the imported module runs as under Metro (React Native's `ScrollView.js` imports
-/// `View` for a type). SWC's type strip alone would drop such an import, as TypeScript does.
+/// `View` for a type). SWC's type strip alone would drop such an import, as TypeScript does. The class fields follow
+/// Babel's rule too (`BabelFlowClassFields`): a field with a type and no value is removed, and a `declare` field is
+/// an error.
 fn strip_flow_types(unresolved: Mark, top_level: Mark) -> impl Pass {
     let config = swc_ecma_transforms_typescript::Config { no_empty_export: true, verbatim_module_syntax: true, ..Default::default() };
     (
@@ -464,10 +466,11 @@ const DECLARE_FIELD: &str = "a `declare` class field is not allowed in Flow: Met
 
 /// The class-field rule of Babel's Flow strip (`@babel/plugin-transform-flow-strip-types` lib/index.js:73-96, with
 /// `allowDeclareFields` off, as Metro's preset sets it in main.js:259-264 next to `preserveClasses`): a `declare`
-/// field is an error, and a field with no value and no decorator goes. SWC's type strip keeps such a field, so the
-/// class transform defines it as `undefined`, and React Native's `VirtualizedList` throws "property is not
-/// configurable". Private fields, accessors and methods stay. This pass runs before the type strip, which clears
-/// `declare`.
+/// field is an error, and a field with no value and no decorator is removed, in each class (a declaration or an
+/// expression, also a nested class). SWC's type strip keeps such a field. Then the class transform defines it as
+/// `undefined`, and React Native's `VirtualizedList` (under `FlatList` and `SectionList`) throws "property is not
+/// configurable". Private fields, accessors and methods stay. This pass runs before the type strip, because the
+/// type strip clears `declare`.
 struct BabelFlowClassFields;
 
 impl swc_ecma_visit::VisitMut for BabelFlowClassFields {
