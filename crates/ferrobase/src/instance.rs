@@ -321,6 +321,7 @@ impl Instance {
             mailer,
             push,
             convert,
+            convert_background,
             backup,
             control,
             tls,
@@ -445,7 +446,7 @@ impl Instance {
         // installs is inactive until a restart, ruling 7 of plan 4c). Each request reads the generation once.
         let rust_source: rust_runtime::RoutesSource = {
             let live = Arc::downgrade(&live);
-            Arc::new(move || live.upgrade().map(|live| live.current().rust_routes.clone()).unwrap_or_default())
+            Arc::new(move || live.upgrade().map_or_default(|live| live.current().rust_routes.clone()))
         };
         // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin. The pool is
         // the one of the live generation (fact C30).
@@ -495,8 +496,11 @@ impl Instance {
         #[cfg(feature = "test-support")]
         let routes = routes
             .merge(live::test_router(Arc::downgrade(&live)))
-            .merge(crate::convert_settings::test_router(Arc::downgrade(&convert)))
+            .merge(crate::convert_settings::test_router(Arc::downgrade(&convert), convert_background))
             .merge(log_test_router());
+        // The Rust packages hold their own clones of the org gate; only the test routes keep this one.
+        #[cfg(not(feature = "test-support"))]
+        drop(convert_background);
         let routes = match harness_control {
             Some(control) => routes.merge(control),
             None => routes,

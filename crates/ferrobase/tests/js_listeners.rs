@@ -834,7 +834,7 @@ fn test_server_command(app: &Path, more: &[&str], log: &str) -> Command {
 
 /// The names of the listeners of a ready line, sorted.
 fn listener_names(ready: &Value) -> Vec<String> {
-    let mut names: Vec<String> = ready["listeners"].as_object().map(|listeners| listeners.keys().cloned().collect()).unwrap_or_default();
+    let mut names: Vec<String> = ready["listeners"].as_object().map_or_default(|listeners| listeners.keys().cloned().collect());
     names.sort();
     names
 }

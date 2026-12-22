@@ -291,7 +291,7 @@ fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
         stopped.zip(failed).is_some_and(|((stop, _), (fail, _))| stop < fail),
         "the work stops before the run records its failure: {stderr}"
     );
-    let line = stopped.map(|(_, line)| line).unwrap_or_default();
+    let line = stopped.map_or_default(|(_, line)| line);
     let puts: usize = line.split("fbstopprobe_stopped: ").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().parse().unwrap();
     assert!(puts >= 1, "the probe meets its limit after its first put: {stderr}");
     let db = db_of(dir.path());

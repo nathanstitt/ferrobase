@@ -98,8 +98,8 @@ pub struct RegistryDecl {
 /// Why a list of declarations is not a catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogueError {
-    /// The name does not match `[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)*` or is longer than 64 bytes.
-    #[error("the registry name `{0}` is not valid: use 1 to 64 bytes of `[a-z][a-z0-9]*(.[a-z][a-z0-9]*)*`")]
+    /// The name does not match `[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)*` or is longer than 64 bytes.
+    #[error("the registry name `{0}` is not valid: use 1 to 64 bytes of `[a-z][a-zA-Z0-9]*(.[a-z][a-zA-Z0-9]*)*`")]
     Name(String),
     /// Two declarations have the same name.
     #[error("the registry `{0}` is declared two times")]
@@ -215,16 +215,12 @@ impl Pool {
             return Err(RegistryError::Form(name.to_string()));
         }
         let registrations = self.registrations();
-        Ok(registrations
-            .registries
-            .get(name)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| entry.value.clone().map(|value| RegistryValue { package: entry.package.clone(), value }))
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(registrations.registries.get(name).map_or_default(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.value.clone().map(|value| RegistryValue { package: entry.package.clone(), value }))
+                .collect()
+        }))
     }
 }
 
@@ -324,12 +320,9 @@ impl Pool {
         }
         let hold = self.hold_current();
         let generation = hold.generation();
-        let indices: Vec<(usize, PackageName)> = hold
-            .registrations()
-            .registries
-            .get(name)
-            .map(|entries| entries.iter().filter(|entry| entry.value.is_none()).map(|entry| (entry.index, entry.package.clone())).collect())
-            .unwrap_or_default();
+        let indices: Vec<(usize, PackageName)> = hold.registrations().registries.get(name).map_or_default(|entries| {
+            entries.iter().filter(|entry| entry.value.is_none()).map(|entry| (entry.index, entry.package.clone())).collect()
+        });
         let limit = self.registry_limit(&decl);
         let mut outcomes = Vec::with_capacity(indices.len());
         for (entry, (index, package)) in indices.into_iter().enumerate() {
@@ -555,14 +548,15 @@ fn read_result(text: &str, decl: &RegistryDecl) -> Result<Value, ValueFault> {
     Ok(value.clone())
 }
 
-/// True when `name` matches `[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)*` and has at most [`MAX_REGISTRY_NAME_BYTES`].
+/// True when `name` matches `[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)*` and has at most [`MAX_REGISTRY_NAME_BYTES`]
+/// (ruling 42 of plan mail-2: `mailproto.beforeSend`). Two names that differ in case only are two registries.
 #[must_use]
 pub fn registry_name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_REGISTRY_NAME_BYTES
         && name.split('.').all(|part| {
             let mut characters = part.chars();
-            matches!(characters.next(), Some('a'..='z')) && characters.all(|c| matches!(c, 'a'..='z' | '0'..='9'))
+            matches!(characters.next(), Some('a'..='z')) && characters.all(|c| c.is_ascii_alphanumeric())
         })
 }
 

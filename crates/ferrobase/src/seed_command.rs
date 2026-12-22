@@ -100,7 +100,7 @@ pub async fn run(args: SeedArgs) -> anyhow::Result<Outcome> {
             serde_json::to_value(done?).context("the report does not serialize")?
         }
         Ok(Reach::Unreachable { cause }) => {
-            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            let cause = cause.map_or_default(|text| format!(": {text}"));
             bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
         }
         Err(error) => bail!("{}: {}", error.code, error.message),
@@ -111,7 +111,7 @@ pub async fn run(args: SeedArgs) -> anyhow::Result<Outcome> {
 
 /// `seeded <n> packages for the environment <env> (run <r>): <names>; deleted <d> rows`.
 fn text_of(report: &Value) -> String {
-    let names: Vec<&str> = report["seeded"].as_array().map(|names| names.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let names: Vec<&str> = report["seeded"].as_array().map_or_default(|names| names.iter().filter_map(Value::as_str).collect());
     format!(
         "seeded {} packages for the environment {} (run {}): {}; deleted {} rows\n",
         names.len(),

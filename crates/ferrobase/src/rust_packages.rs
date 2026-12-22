@@ -77,6 +77,8 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
     let packages: Vec<Arc<dyn RustPackage>> = Vec::new();
     #[cfg(feature = "pkg-dav")]
     let packages = [packages, vec![Arc::new(ferrobase_pkg_dav::Dav::default()) as Arc<dyn RustPackage>]].concat();
+    #[cfg(feature = "pkg-mailproto")]
+    let packages = [packages, vec![Arc::new(ferrobase_pkg_mailproto::Mail::default()) as Arc<dyn RustPackage>]].concat();
     #[cfg(feature = "pkg-fbtest")]
     let packages = [
         packages,
@@ -111,13 +113,20 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
 mod tests {
     use super::compiled_in;
 
+    /// The default build lists `dav` and `mailproto`; with `test-support` the test packages follow.
     #[test]
     fn the_binary_lists_fbtest_with_test_support() {
         let list = compiled_in().expect("each decl passes its check");
+        let names: Vec<&str> = list.names().collect();
+        assert_eq!(names[..2], ["dav", "mailproto"]);
+        assert!(list.find("mailproto").is_some());
+        if cfg!(not(feature = "test-support")) {
+            assert_eq!(names.len(), 2, "{names:?}");
+            return;
+        }
         assert_eq!(
-            list.names().collect::<Vec<_>>(),
+            names[2..],
             [
-                "dav",
                 "fbtest",
                 "fbputprobe",
                 "fbscopeprobe",

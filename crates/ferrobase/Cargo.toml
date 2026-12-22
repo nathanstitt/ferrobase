@@ -9,10 +9,12 @@ license.workspace = true
 autotests = false
 
 [features]
-# `mail` adds `pkg-mail` here (plan 4b, ruling 6). A product build holds `dav`; an app installs it by naming it.
-default = ["pkg-dav"]
+# A product build holds `pkg-dav` and `pkg-mailproto` (plan 4b, ruling 6); an app installs each by naming it.
+default = ["pkg-dav", "pkg-mailproto"]
 # The DAV package.
 pkg-dav = ["dep:ferrobase-pkg-dav"]
+# The mail package `mailproto` (plan mail-2, ruling 60).
+pkg-mailproto = ["dep:ferrobase-pkg-mailproto"]
 # The test package `fbtest`. Only `test-support` turns it on: a product build never has it.
 pkg-fbtest = ["dep:ferrobase-pkg-fbtest"]
 # The binary `ferrobase-test` of the client tests (plan Task 16, fact B24): the test helpers of auth, and the clock route
@@ -29,6 +31,7 @@ test-support = [
     "ferrobase-packages/test-support",
     "ferrobase-pkg-dav?/test-support",
     "ferrobase-pkg-fbtest?/test-support",
+    "ferrobase-pkg-mailproto?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
     "pkg-fbtest",
@@ -87,6 +90,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 ferrobase-packages = { path = "../ferrobase-packages" }
 # The DAV package; `rust_packages.rs` is the one file that names it.
 ferrobase-pkg-dav = { path = "../ferrobase-pkg-dav", optional = true }
+# The mail package; `rust_packages.rs` is the one file that names it.
+ferrobase-pkg-mailproto = { path = "../ferrobase-pkg-mailproto", optional = true }
 # The test package; `rust_packages.rs` is the one file that names it.
 ferrobase-pkg-fbtest = { path = "../ferrobase-pkg-fbtest", optional = true }
 ferrobase-auth = { path = "../ferrobase-auth" }

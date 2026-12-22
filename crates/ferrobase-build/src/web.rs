@@ -164,6 +164,10 @@ pub(crate) struct OneEntryPlugin {
     env_report: Arc<Mutex<EnvReport>>,
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
+    /// The version of the app's `react-native-worklets`, when it has the package: the worklets transform runs.
+    worklets_version: Option<String>,
+    /// Whether the build makes source maps: the transform hook then gives the map of its steps.
+    maps: bool,
     /// The kind of the build.
     mode: Mode,
     /// In dev mode, what each import resolved to (see [`Resolutions`]).
@@ -183,26 +187,32 @@ pub(crate) struct OneEntryPlugin {
 }
 
 impl OneEntryPlugin {
-    /// The edits of the `transform` hook after the compiler step, for a module that the compiler did not change (`code`
-    /// is the text after One's dependency patches, `patched` those patches): uniwind's suffix, or the port of
-    /// `one:remove-server-from-client`, or the patches. `None`: the module stays as it is.
+    /// The edits of the `transform` hook after the compiler step and the worklets transform, for a module that neither
+    /// changed (`code` is the text after One's dependency patches, `patched` those patches): uniwind's suffix, or the
+    /// port of `one:remove-server-from-client`, or the patches. `None`: the module stays as it is.
     ///
     /// Each edit returns `map: null`, never an omitted map: Rolldown takes an omitted map as a broken one, and the module
     /// then has no mappings at all (fact U9, group 3 fixes).
     fn edit(&self, id: &str, code: &str, patched: Option<&str>) -> Option<HookTransformOutput> {
         let output = |code: String| HookTransformOutput { code: Some(code), map: HookTransformOutputMap::Null, ..Default::default() };
+        // The patches of the web (`depfix`) change no line count: an export after the last line, or a field
+        // declaration in place, which moves the columns of that line only.
+        self.edit_text(id, code).or_else(|| patched.map(str::to_string)).map(output)
+    }
+
+    /// Uniwind's suffix or the port of `one:remove-server-from-client` on the text `code` of the module `id`, or `None`
+    /// when neither applies. Neither edit moves a position, so the map of an earlier step stays true.
+    fn edit_text(&self, id: &str, code: &str) -> Option<String> {
         if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(id)) {
             // The suffix follows the last line: no position moves.
-            return Some(output(format!("{code}{suffix}")));
+            return Some(format!("{code}{suffix}"));
         }
         const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
         if !id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
-            // The patches of the web (`depfix`) change no line count: an export after the last line, or a field
-            // declaration in place, which moves the columns of that line only.
-            return patched.map(|code| output(code.to_string()));
+            return None;
         }
         // The class takes the place of the import, padded to its length, so no position moves.
-        Some(output(code.replace(SERVER_IMPORT, &format!("{:<width$}", "class AsyncLocalStorage {}", width = SERVER_IMPORT.len()))))
+        Some(code.replace(SERVER_IMPORT, &format!("{:<width$}", "class AsyncLocalStorage {}", width = SERVER_IMPORT.len())))
     }
 
     /// Whether Fast Refresh is on: the footer (the refresh transform is an option of the build; the refresh runtime is
@@ -893,9 +903,11 @@ impl Plugin for OneEntryPlugin {
 
     /// One's dependency patches of the web build (`crate::depfix`) first, then the env checks of app code (see
     /// `crate::env`: they read the source and change nothing), then React Compiler on app and package source
-    /// (see `crate::react_compiler`), and last the port of `one:remove-server-from-client` (the client has no
-    /// AsyncLocalStorage) or uniwind's `config.js` suffix. The patches and the last two edits are for files of
-    /// `node_modules`, which the compiler never reads. Rolldown removes TypeScript and JSX after this hook.
+    /// (see `crate::react_compiler`) and the Reanimated worklets transform when the app has `react-native-worklets`
+    /// (`native::web_transforms`, the gate and the steps of the native build), and last the port of
+    /// `one:remove-server-from-client` (the client has no AsyncLocalStorage) or uniwind's `config.js` suffix, also on
+    /// the text of those steps. The patches and the last two edits are for files of `node_modules`, which the compiler
+    /// never reads. Rolldown removes TypeScript and JSX after this hook.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         self.transformed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(relative(&self.app, Path::new(args.id)));
         // The module is read again, so its imports are resolved again after this hook: the old ones may be gone.
@@ -919,21 +931,29 @@ impl Plugin for OneEntryPlugin {
                 self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
-        let compiled = match self.react_compiler.as_ref().map(|step| step.run(args.id, code)).transpose() {
-            Ok(compiled) => compiled.flatten(),
+        let transformed = crate::native::web_transforms(
+            &self.app,
+            self.react_compiler.as_deref(),
+            args.id,
+            code,
+            self.worklets_version.as_deref(),
+            self.maps,
+        );
+        let output = match transformed {
+            // Uniwind's suffix and the server-only edit apply to the text of the steps too: they move no position, so
+            // the map of the steps stays true.
+            Ok(Some(stepped)) => {
+                let map = stepped.map.map_or(HookTransformOutputMap::Null, Into::into);
+                let code = self.edit_text(args.id, &stepped.code).unwrap_or(stepped.code);
+                Some(HookTransformOutput { code: Some(code), map, ..Default::default() })
+            }
+            Ok(None) => self.edit(args.id, code, patched.as_deref()),
             Err(error) => {
                 let message = error.to_string();
                 let key = display_name(&self.app, Path::new(args.id));
                 self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
                 return Err(anyhow::anyhow!(message));
             }
-        };
-        let output = match compiled {
-            Some(module) => {
-                let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
-                Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() })
-            }
-            None => self.edit(args.id, code, patched.as_deref()),
         };
         // The dev footer goes last: after the compiler step, so the compiler's cache key does not change, and after
         // uniwind's suffix and each other edit, so that it is the last statement before the registrations of the
@@ -1058,7 +1078,7 @@ pub(crate) fn map_path_transform(app: &Path) -> SourceMapPathTransform {
     let app = app.to_path_buf();
     SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
         let app = app.clone();
-        let map_dir = Path::new(map_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        let map_dir = Path::new(map_path).parent().map_or_default(Path::to_path_buf);
         Box::pin(async move { Ok(sources.iter().map(|source| map_source_name(&app, &map_dir, source)).collect()) })
     }))
 }
@@ -1491,7 +1511,8 @@ pub(crate) fn react_compiler_step(inputs: &BuildInputs<'_>) -> Result<Result<Arc
 ///
 /// # Errors
 ///
-/// A `BuildError::Io` when `<app>/packages` cannot be read.
+/// A `BuildError::Io` when `<app>/packages` or the app's `react-native-worklets/package.json` cannot be read, and a
+/// `BuildError::WebTransform` when that file has no `version` text.
 pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option<Arc<Step>>) -> Result<OneEntryPlugin, BuildError> {
     let BuildInputs { app, tsconfig, public, uniwind, watch, .. } = *inputs;
     Ok(OneEntryPlugin {
@@ -1511,6 +1532,8 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode())),
         env_report: state.env_report.clone(),
         react_compiler: step,
+        worklets_version: crate::native::web_worklets_version(app)?,
+        maps: !matches!(inputs.source_maps, SourceMaps::None),
         mode: inputs.mode,
         resolved: state.resolved.clone(),
         loaded: state.loaded.clone(),
