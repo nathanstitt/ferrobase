@@ -251,6 +251,10 @@ fn comp_filter(element: &Element) -> Result<CompFilter, DavError> {
     if filter.is_not_defined && (filter.time_range.is_some() || !filter.props.is_empty() || !filter.comps.is_empty()) {
         return Err(invalid());
     }
+    // RFC 4791 9.9 gives a time-range a meaning only on these components.
+    if filter.time_range.is_some() && !matches!(filter.name.as_str(), "VEVENT" | "VTODO" | "VJOURNAL" | "VFREEBUSY" | "VALARM") {
+        return Err(invalid());
+    }
     Ok(filter)
 }
 

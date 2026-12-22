@@ -10,7 +10,7 @@ use crate::dav_support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use dav_support::{DavAnswer, DavApp, DavClient};
+use dav_support::{DavAnswer, DavApp, DavClient, hide_titled};
 use ferrobase_pkg_dav::object::etag::etag_of;
 use quick_xml::events::Event;
 use serde_json::{Value, json};
@@ -308,6 +308,33 @@ fn a_shared_calendar_query_reads_through_the_rules() {
     assert_eq!(hrefs(&twin), set(ann, &seeded.work, &["work-series.ics", "work-allday.ics"]), "{}", shown(&twin));
 }
 
+/// Q6b (S1): the rows of a calendar that the user can read are read with the user's authority. A row that the read rule
+/// hides (the title `Hidden`) is not in the answer; the twin, a row with another title, is.
+#[test]
+fn a_row_that_the_rules_hide_is_left_out() {
+    let dav = DavApp::start_edited(hide_titled, &[]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    put(&client, &object(ann, &seeded.work, "hidden.ics"), &fixture("query", "q06-hidden.ics"));
+    put(&client, &object(ann, &seeded.work, "shown.ics"), &fixture("query", "q06-shown.ics"));
+    let answer = query(&client, &calendar(ann, &seeded.work), "<D:getetag/>", &in_range("VEVENT", "20260716T000000Z", "20260717T000000Z"));
+    assert_eq!(hrefs(&answer), set(ann, &seeded.work, &["shown.ics"]), "{}", shown(&answer));
+    assert!(!answer.xml().contains("Hidden") && !answer.xml().contains("q06-hidden"), "{}", shown(&answer));
+}
+
+/// Q1b (ruling 13; Task 4): the zones are found for each text. Two texts with no VTIMEZONE that name different zones
+/// (Europe/Berlin, America/New_York) are both in the answer of one range.
+#[test]
+fn texts_with_named_zones_and_no_vtimezone() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    put(&client, &object(ann, &seeded.work, "berlin.ics"), &fixture("query", "q01-berlin-no-zone.ics"));
+    put(&client, &object(ann, &seeded.work, "new-york.ics"), &fixture("query", "q01-new-york-no-zone.ics"));
+    let answer = query(&client, &calendar(ann, &seeded.work), "<D:getetag/>", &in_range("VEVENT", "20260720T000000Z", "20260721T000000Z"));
+    assert_eq!(hrefs(&answer), set(ann, &seeded.work, &["berlin.ics", "new-york.ics"]), "{}", shown(&answer));
+}
+
 /// Q7 (P10; ruling 19; RFC 4791 9.9): a VTODO with no DTSTART, DUE, COMPLETED or CREATED (its columns `start` and `end`
 /// are 0) matches each range; the seeded task, due on 2026-05-15, does not match a range in 2030.
 #[test]
@@ -401,6 +428,32 @@ fn a_bad_stored_text_is_left_out() {
     assert_eq!(unreadable.len(), 1, "{unreadable:?}");
     assert_eq!(unreadable[0]["fields"]["row"], json!(id), "{}", unreadable[0]);
     assert!(!unreadable[0].to_string().contains("A text that the web app cut"), "{}", unreadable[0]);
+}
+
+/// Q10b (S32): a stored text that parses but names a zone that no table has (the web app wrote it) is left out of the
+/// answer, with one `warn` line `dav_text_unexpandable` that names the row id, and no `dav_text_unreadable` line. The
+/// twin: before the web write, the object is in the answer.
+#[test]
+fn a_stored_text_with_an_unknown_zone_is_left_out() {
+    let (dav, log) = DavApp::start_logged(|_| {});
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    put(&client, &object(ann, &seeded.work, "new.ics"), &fixture("put", "u01-new.ics"));
+    let path = calendar(ann, &seeded.work);
+    let range = in_range("VEVENT", "20260713T000000Z", "20260720T000000Z");
+    let before = query(&client, &path, "<D:getetag/>", &range);
+    assert_eq!(hrefs(&before), set(ann, &seeded.work, &["work-series.ics", "new.ics"]), "{}", shown(&before));
+    let id = event_named(&dav, ann, &seeded.work, "new.ics")["id"].as_str().unwrap_or_default().to_string();
+    let zone = String::from_utf8(fixture("query", "q10-unknown-zone.ics")).unwrap_or_default();
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": id, "set": { "ics": zone } }]));
+    let after = query(&client, &path, "<D:getetag/>", &range);
+    assert_eq!(hrefs(&after), set(ann, &seeded.work, &["work-series.ics"]), "{}", shown(&after));
+    let lines = log.stop(dav);
+    let named = |event: &str| -> Vec<Value> { lines.iter().filter(|line| line["fields"]["event"] == event).cloned().collect() };
+    let unexpandable = named("dav_text_unexpandable");
+    assert_eq!(unexpandable.len(), 1, "{unexpandable:?}");
+    assert_eq!(unexpandable[0]["fields"]["row"], json!(id), "{}", unexpandable[0]);
+    assert!(named("dav_text_unreadable").is_empty(), "the text parses");
 }
 
 /// Q11 (S12): the `calendar-data` of the seeded series, read by an XML reader, is the bytes of its GET, CRLF included:

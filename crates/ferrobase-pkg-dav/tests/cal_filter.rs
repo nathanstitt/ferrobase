@@ -423,6 +423,17 @@ fn filter_limits() {
         ("a root other than VCALENDAR", body("", r#"<C:comp-filter name="VEVENT"/>"#)),
         ("a comp-filter with no name", in_calendar(r#"<C:comp-filter/>"#)),
         (
+            "a time-range on VCALENDAR",
+            body("", &format!(r#"<C:comp-filter name="VCALENDAR">{}</C:comp-filter>"#, time_range("20260101T000000Z", "20260102T000000Z"))),
+        ),
+        (
+            "a time-range on VTIMEZONE",
+            in_calendar(&format!(
+                r#"<C:comp-filter name="VTIMEZONE">{}</C:comp-filter>"#,
+                time_range("20260101T000000Z", "20260102T000000Z")
+            )),
+        ),
+        (
             "is-not-defined with a time-range",
             in_calendar(&format!(
                 r#"<C:comp-filter name="VEVENT"><C:is-not-defined/>{}</C:comp-filter>"#,

@@ -211,10 +211,14 @@ pub(crate) fn response_xml(response: &MsResponse) -> String {
     out
 }
 
-/// The 207 response of a multistatus whose responses are the XML `parts` (each from [`response_xml`]).
-pub(crate) fn multistatus_of_parts(parts: &str) -> Response {
-    let mut out = open_multistatus();
-    out.push_str(parts);
+/// The start of a multistatus body (the prolog and the start tag). A writer of a long answer adds the XML of each
+/// response (from [`response_xml`]) to it and gives it to [`multistatus_close`], so the body is in one buffer.
+pub(crate) fn multistatus_open() -> String {
+    open_multistatus()
+}
+
+/// The 207 response of `out`, a body from [`multistatus_open`] with its responses; this adds the end tag.
+pub(crate) fn multistatus_close(mut out: String) -> Response {
     out.push_str("</D:multistatus>");
     multistatus_response(out.into_bytes())
 }

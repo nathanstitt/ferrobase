@@ -13,7 +13,6 @@
 //! 4. The request keeps no row after its response part is made: each page is consumed row by row.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -43,7 +42,7 @@ use crate::props::{no_text_of_one, prop_values_with};
 use crate::resolve::{Resource, blocking, read_error, text_of};
 use crate::xml::names::{NS_CALDAV, PropName};
 use crate::xml::read::{PropRequest, parse_raw, prop_request_of};
-use crate::xml::write::{MsResponse, PropStat, PropValue, multistatus_of_parts, response_xml};
+use crate::xml::write::{MsResponse, PropStat, PropValue, multistatus_close, multistatus_open, response_xml};
 
 /// The most bytes of the answer body of one REPORT (P6): 64 MiB.
 pub const ANSWER_BYTES: usize = 64 * 1024 * 1024;
@@ -342,73 +341,56 @@ fn query_body(raw: &str, target: &Target<'_>) -> Result<QueryBody, DavError> {
     Ok(QueryBody { props, filter, data, zone })
 }
 
-/// The key of the zones of a text: its VTIMEZONE components as written. Texts with the same key share one
-/// `resolve_zones` in a request (ruling 13).
-fn zones_key(ical: &ICalendar) -> String {
-    let mut key = String::new();
-    for component in &ical.components {
-        if matches!(
-            component.component_type,
-            ICalendarComponentType::VTimezone | ICalendarComponentType::Standard | ICalendarComponentType::Daylight
-        ) {
-            key.push_str(component.component_type.as_str());
-            for entry in &component.entries {
-                // A write into a `String` does not fail.
-                let _ = entry.write_to(&mut key);
-            }
-        }
-    }
-    key
-}
-
 /// What the test of one row gives.
 enum Tested {
     /// The text does not match.
     No,
     /// The text matches; the `calendar-data` when the request asks for it.
     Yes(Option<String>),
-    /// The text cannot be read (S32).
+    /// The text does not parse (S32).
     Unreadable,
+    /// The text parses, but its times cannot be read (a TZID that no VTIMEZONE and no zone table has).
+    Unexpandable,
 }
 
-/// The state that the tests of the rows of one request share: the budget and the zones of each VTIMEZONE text.
-struct Run {
-    budget: Budget,
-    zones: HashMap<String, Zones>,
+/// The `Tested` of a fault of the filter or the expansion: a 400 (the text of this row) leaves the row out; another
+/// fault (507 past the budget, a fault of the server) stops the REPORT.
+fn of_fault(error: DavError) -> Result<Tested, DavError> {
+    match error {
+        DavError::Status { status: 400, .. } => Ok(Tested::Unexpandable),
+        error => Err(error),
+    }
 }
 
-/// The test of one text: the structure check, the parse, the filter and the `calendar-data` (spec 14.3 steps 2-4).
+/// The test of one text: the structure check, the parse, the filter and the `calendar-data` (spec 14.3 steps 2-4). The
+/// zones are found for each text (Task 4 `resolve_zones`: its VTIMEZONEs, the TZIDs it names and its sample year), so no
+/// text uses the zones of another. Gives the test, true when a walk stopped at `maxSeriesInstances`, and the budget left.
 fn test_text(
     text: &[u8],
     filter: &CompFilter,
     data: Option<&DataRequest>,
     zone: Option<chrono_tz::Tz>,
-    run: &mut Run,
-) -> Result<(Tested, bool), DavError> {
-    let Ok(text) = std::str::from_utf8(text) else { return Ok((Tested::Unreadable, false)) };
+    budget: Budget,
+) -> Result<(Tested, bool, Budget), DavError> {
+    let Ok(text) = std::str::from_utf8(text) else { return Ok((Tested::Unreadable, false, budget)) };
     if super::scan::scan(text).is_err() {
-        return Ok((Tested::Unreadable, false));
+        return Ok((Tested::Unreadable, false, budget));
     }
-    let Entry::ICalendar(ical) = Parser::new(text).entry() else { return Ok((Tested::Unreadable, false)) };
-    let zones = run.zones.entry(zones_key(&ical)).or_insert_with(|| resolve_zones(&ical).0).clone();
-    let expander = Expander::new(&ical, &zones, zone, run.budget);
+    let Entry::ICalendar(ical) = Parser::new(text).entry() else { return Ok((Tested::Unreadable, false, budget)) };
+    let (zones, _) = resolve_zones(&ical);
+    let expander = Expander::new(&ical, &zones, zone, budget);
     let tested = match evaluate(&ical, filter, &expander) {
         Ok(false) => Tested::No,
         Ok(true) => match data {
             None => Tested::Yes(None),
             Some(request) => match request.expand.or(request.limit_recurrence_set).map(|window| expander.expanded(window)).transpose() {
                 Ok(expanded) => Tested::Yes(Some(render(text, &ical, request, expanded.as_deref()))),
-                Err(error @ DavError::Status { status: 507, .. }) => return Err(error),
-                Err(_) => Tested::Unreadable,
+                Err(error) => of_fault(error)?,
             },
         },
-        Err(error @ DavError::Status { status: 507, .. }) => return Err(error),
-        // A text that parses but whose times cannot be read (a TZID with no zone): left out, as a text that does not
-        // parse.
-        Err(_) => Tested::Unreadable,
+        Err(error) => of_fault(error)?,
     };
-    run.budget = expander.budget();
-    Ok((tested, expander.walk_cut()))
+    Ok((tested, expander.walk_cut(), expander.budget()))
 }
 
 /// The answer of a `calendar-query` of the calendar of `target` (spec 14.3). `Depth: 1` (or `infinity`) queries the
@@ -424,16 +406,20 @@ pub async fn calendar_query(target: &Target<'_>, headers: &HeaderMap, raw: &str)
     };
     let body = query_body(raw, target)?;
     match headers.get("depth").map(|value| value.to_str().map(str::trim)) {
-        None | Some(Ok("0")) => return Ok(multistatus_of_parts("")),
+        None | Some(Ok("0")) => {
+            // A client that leaves out Depth sees an empty calendar: this line tells why.
+            tracing::debug!(event = "dav_query_depth_0", "a calendar-query with Depth 0 queries the calendar itself: no object");
+            return Ok(multistatus_close(multistatus_open()));
+        }
         Some(Ok("1" | "infinity")) => {}
         _ => return Err(DavError::Status { status: 400, precondition: None, code: "dav_depth_invalid" }),
     }
-    let parts = query_parts(target, calendar, path_user, body).await?;
-    Ok(multistatus_of_parts(&parts))
+    let body = query_body_xml(target, calendar, path_user, body).await?;
+    Ok(multistatus_close(body))
 }
 
-/// The response parts of the objects of `calendar` that match `body`.
-async fn query_parts(target: &Target<'_>, calendar: &CalendarRef, path_user: &str, body: QueryBody) -> Result<String, DavError> {
+/// The multistatus body (with no end tag) of the objects of `calendar` that match `body`, at most [`ANSWER_BYTES`].
+async fn query_body_xml(target: &Target<'_>, calendar: &CalendarRef, path_user: &str, body: QueryBody) -> Result<String, DavError> {
     let Target { state, user, .. } = *target;
     let objects = ObjectEntry::of_calendar(&calendar.entry);
     let data_name = PropName::new(NS_CALDAV, "calendar-data");
@@ -450,20 +436,17 @@ async fn query_parts(target: &Target<'_>, calendar: &CalendarRef, path_user: &st
     let (filter, data) = (Arc::new(filter), Arc::new(data));
     let zone = zone.or_else(|| calendar.zone());
     let settings = &state.settings;
-    let mut run = Some(Run {
-        budget: Budget {
-            hits: settings.max_expand_instances,
-            steps: settings.max_series_instances.saturating_mul(10),
-            walk: settings.max_series_instances,
-        },
-        zones: HashMap::new(),
-    });
+    let mut budget = Budget {
+        hits: settings.max_expand_instances,
+        steps: settings.max_series_instances.saturating_mul(10),
+        walk: settings.max_series_instances,
+    };
     let data_handle = data_of(state, user)?;
     let max_bytes = NonZeroU64::new(PAGE_BYTES).ok_or_else(crate::auth::server_error)?;
     let base = candidates(&objects, &calendar.parent_id, &filter);
     let order = [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }];
     let mut walker = Walker::default();
-    let mut parts = String::new();
+    let mut parts = multistatus_open();
     let asked = Asked { target, calendar, path_user, objects: &objects, filter: &filter, data: &data, props: &props, zone };
     // The first id of the next page: `id >= from` after a byte stop, `id > from` after a full page (P7).
     let mut from: Option<(String, bool)> = None;
@@ -482,11 +465,11 @@ async fn query_parts(target: &Target<'_>, calendar: &CalendarRef, path_user: &st
         let (count, stop) = (page.rows.len(), page.stop);
         let last = page.rows.last().and_then(|row| text_of(row, "id")).map(str::to_string);
         for row in page.rows {
-            let Some(part) = row_part(&asked, row, &mut run, &mut walker).await? else { continue };
-            parts.push_str(&part);
-            if parts.len() > ANSWER_BYTES {
+            let Some(part) = row_part(&asked, row, &mut budget, &mut walker).await? else { continue };
+            if parts.len().saturating_add(part.len()) > ANSWER_BYTES {
                 return Err(too_many());
             }
+            parts.push_str(&part);
         }
         from = match (stop, last) {
             (Some(stop), _) if count == 0 => {
@@ -524,7 +507,7 @@ struct Asked<'a> {
 
 /// The response part of one candidate row, or `None` when it does not match or has no text. The row is dropped when its
 /// part is made.
-async fn row_part(asked: &Asked<'_>, mut row: Row, run: &mut Option<Run>, walker: &mut Walker) -> Result<Option<String>, DavError> {
+async fn row_part(asked: &Asked<'_>, mut row: Row, budget: &mut Budget, walker: &mut Walker) -> Result<Option<String>, DavError> {
     let Asked { target, calendar, path_user, objects, filter, data, props, zone } = *asked;
     let id = text_of(&row, "id").unwrap_or_default().to_string();
     let text = match object_text(target.state, target.user, target.mapping, objects, calendar.zone(), &row).await {
@@ -535,14 +518,10 @@ async fn row_part(asked: &Asked<'_>, mut row: Row, run: &mut Option<Run>, walker
     };
     row.remove(&objects.map.raw);
     let (filter, data) = (filter.clone(), data.clone());
-    let mut state = run.take().ok_or_else(crate::auth::server_error)?;
     let (etag, length, bytes) = (text.etag, text.bytes.len(), text.bytes);
-    let (tested, walk_cut, state) = blocking(move || {
-        let (tested, walk_cut) = test_text(&bytes, &filter, data.as_ref().as_ref(), zone, &mut state)?;
-        Ok((tested, walk_cut, state))
-    })
-    .await?;
-    *run = Some(state);
+    let left = *budget;
+    let (tested, walk_cut, left) = blocking(move || test_text(&bytes, &filter, data.as_ref().as_ref(), zone, left)).await?;
+    *budget = left;
     if walk_cut {
         tracing::warn!(event = "dav_series_walk_cut", entry = %objects.name, row = %id, "a series has more instances than maxSeriesInstances: the query misses the later ones");
     }
@@ -550,6 +529,10 @@ async fn row_part(asked: &Asked<'_>, mut row: Row, run: &mut Option<Run>, walker
         Tested::No => return Ok(None),
         Tested::Unreadable => {
             tracing::warn!(event = "dav_text_unreadable", entry = %objects.name, row = %id, "a stored text does not parse: the query leaves it out");
+            return Ok(None);
+        }
+        Tested::Unexpandable => {
+            tracing::warn!(event = "dav_text_unexpandable", entry = %objects.name, row = %id, "the times of a stored text cannot be read: the query leaves it out");
             return Ok(None);
         }
         Tested::Yes(calendar_data) => calendar_data,

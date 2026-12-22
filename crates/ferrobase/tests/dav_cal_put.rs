@@ -10,7 +10,7 @@ use crate::dav_support;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dav_support::{DavAnswer, DavApp, DavClient};
+use dav_support::{DavAnswer, DavApp, DavClient, hide_titled};
 use ferrobase_pkg_dav::object::IndexValues;
 use ferrobase_pkg_dav::object::etag::etag_of;
 use ferrobase_pkg_dav::object::mark::mark_of;
@@ -218,23 +218,6 @@ fn conditional_puts() {
     assert_eq!(event_named(&dav, ann, &seeded.work, "new.ics").map(|row| row["title"].clone()), Some(json!("Planning moved")));
     let answer = put(&client, &path, &changed, &[("If-Match", &etag)]);
     assert_eq!(answer.status, 412, "the ETag before the write is old now: {}", shown(&answer));
-}
-
-/// The rules of the copy of U4: Ann cannot read an event whose title is `Hidden`.
-fn hide_titled(app: &Path) {
-    replace_in(app, "packages/calendar/schema.ts", "import { and,", "import { and, isNull, ne,");
-    replace_in(
-        app,
-        "packages/calendar/schema.ts",
-        "read: (event): RuleExpr =>\n            or(",
-        "read: (event): RuleExpr =>\n            and(or(isNull(event.title), ne(event.title, 'Hidden')), or(",
-    );
-    replace_in(
-        app,
-        "packages/calendar/schema.ts",
-        "\n            ),\n        create: (event)",
-        "\n            )),\n        create: (event)",
-    );
 }
 
 /// U4 (ruling 9; S4, S5): a PUT of a UID that another readable row of the calendar has is 409 `no-uid-conflict` with the

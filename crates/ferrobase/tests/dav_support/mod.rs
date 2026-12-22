@@ -70,6 +70,32 @@ impl Seeded {
     }
 }
 
+/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
+fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
+    let file = app.join(path);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from), "{path} has no {from}");
+    std::fs::write(&file, text.replace(from, to)).unwrap();
+}
+
+/// An edit for [`DavApp::start_edited`]: the read rule of `calendar/events` hides each event whose title is `Hidden`,
+/// from each user.
+pub fn hide_titled(app: &Path) {
+    replace_in(app, "packages/calendar/schema.ts", "import { and,", "import { and, isNull, ne,");
+    replace_in(
+        app,
+        "packages/calendar/schema.ts",
+        "read: (event): RuleExpr =>\n            or(",
+        "read: (event): RuleExpr =>\n            and(or(isNull(event.title), ne(event.title, 'Hidden')), or(",
+    );
+    replace_in(
+        app,
+        "packages/calendar/schema.ts",
+        "\n            ),\n        create: (event)",
+        "\n            )),\n        create: (event)",
+    );
+}
+
 /// A seeded copy of the example app and a running `serve` (port 0) on it.
 pub struct DavApp {
     /// The copy of the example app (without its `node_modules`, which is a link).
