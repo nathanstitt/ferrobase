@@ -1,21 +1,22 @@
 //! The module `ferrobase:packages` (plan 4e, Task 7, rulings 9, 10, 12 and 24): the client parts of the packages of a
 //! build as one list, with each settings screen and each help topic as a lazy import, so that the app shell makes its
-//! navigation, its settings and its help hub with no package name in its code.
+//! navigation, its settings and its help hub with no package name in its code. It also exports the client slots (spec
+//! 14.5): each entry a lazy import too.
 //!
 //! Three kinds of id:
 //! - `ferrobase:packages` (resolved `\0ferrobase:packages`): the list. Any client code may import it.
 //! - `ferrobase:packages/help/<package>/<topic>` (resolved with a `\0` first): the body and the images of one topic.
 //! - `ferrobase:packages/file/<package>/<path>`: a file of a package. Only the two virtual modules above may import it:
-//!   the list a settings component, a help module an image below the help directory of its own package. The plugin
-//!   resolves the path with the platform files and checks the target as a file of that package (the server-code guard,
-//!   the owner of the file and the read rule of a package's own files).
+//!   the list a settings component or a slot entry, a help module an image below the help directory of its own package.
+//!   The plugin resolves the path with the platform files and checks the target as a file of that package (the
+//!   server-code guard, the owner of the file and the read rule of a package's own files).
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 use crate::{
-    client_packages::{ClientOwners, ClientPackage},
+    client_packages::{ClientOwners, ClientPackage, ClientSlotEntry},
     diagnostic::Diagnostic,
     error::{BuildError, CrossPackageImport},
     help::{HelpTopic, check_help_conditions, check_help_links, check_help_tokens, read_help_topics},
@@ -87,8 +88,79 @@ pub(crate) fn packages_module(packages: &[ClientPackage], topics: &BTreeMap<Stri
         }
         code.push_str("    ],\n  },\n");
     }
-    code.push_str("]\nexport default packages\n");
+    code.push_str("]\n");
+    // Ruling 12: a null-prototype object and `Object.hasOwn`, so a slot name of data (`__proto__`) gives `[]`.
+    code.push_str("export const slots = Object.freeze(Object.assign(Object.create(null), {\n");
+    for (slot, entries) in slot_lists(packages) {
+        code.push_str(&format!("  {}: [\n", json(&slot)));
+        for (package, entry) in entries {
+            let load = json(&format!("{FILE_PREFIX}{package}/{}", entry.module));
+            code.push_str(&format!(
+                "    {{ slot: {}, package: {}, order: {}, load: () => import({load}) }},\n",
+                json(&slot),
+                json(package),
+                entry.order
+            ));
+        }
+        code.push_str("  ],\n");
+    }
+    code.push_str("}))\nexport function slot(name) {\n  return Object.hasOwn(slots, name) ? slots[name] : []\n}\n");
+    code.push_str("export default packages\n");
     code
+}
+
+/// Each slot that an installed package declares, by `<definer>.<name>`, with its entries in ruling 4 order: `order`, then
+/// package name, then the place in the manifest. An entry to a slot that no package of `packages` declares is not in it
+/// (the entry of an absent optional definer; [`check_slots`] refuses each other one).
+fn slot_lists(packages: &[ClientPackage]) -> BTreeMap<String, Vec<(&str, &ClientSlotEntry)>> {
+    let mut lists: BTreeMap<String, Vec<(&str, &ClientSlotEntry)>> = packages
+        .iter()
+        .flat_map(|package| package.slot_types.keys().map(move |name| (format!("{}.{name}", package.name), Vec::new())))
+        .collect();
+    let mut placed: Vec<(i64, &str, usize, &ClientSlotEntry)> = Vec::new();
+    for package in packages {
+        for (place, entry) in package.slots.iter().enumerate() {
+            placed.push((entry.order, &package.name, place, entry));
+        }
+    }
+    placed.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    for (_, package, _, entry) in placed {
+        if let Some(list) = lists.get_mut(&entry.slot) {
+            list.push((package, entry));
+        }
+    }
+    lists
+}
+
+/// Who may give an entry to which slot (ruling 2 and 10): the definer is the package itself or one of its peers, and an
+/// installed definer declares the slot. A definer that is not installed may only be an optional peer; its entries are
+/// then left out.
+///
+/// # Errors
+/// `BuildError::SlotNotAPeer` and `BuildError::SlotUnknown`, for the first entry in package name order.
+fn check_slots(sorted: &[&ClientPackage]) -> Result<(), BuildError> {
+    let by_name: BTreeMap<&str, &ClientPackage> = sorted.iter().map(|package| (package.name.as_str(), *package)).collect();
+    for package in sorted {
+        for entry in &package.slots {
+            let unknown = || BuildError::SlotUnknown { package: package.name.clone(), slot: entry.slot.clone() };
+            let Some((definer, name)) = entry.slot.split_once('.') else { return Err(unknown()) };
+            let peer = |list: &[String]| list.iter().any(|peer| peer == definer);
+            let optional = peer(&package.optional_peers);
+            if definer != package.name && !peer(&package.required_peers) && !optional {
+                return Err(BuildError::SlotNotAPeer {
+                    package: package.name.clone(),
+                    slot: entry.slot.clone(),
+                    definer: definer.to_string(),
+                });
+            }
+            match by_name.get(definer) {
+                Some(found) if found.slot_types.contains_key(name) => {}
+                None if optional => {}
+                _ => return Err(unknown()),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The source of one help topic: its images (and their dark twins that exist) and its body (ruling 24).
@@ -136,6 +208,8 @@ struct ModulePackage {
     help: Option<String>,
     /// (id, component) of each settings screen.
     settings: Vec<(String, String)>,
+    /// (slot, module) of each slot entry of the build: an entry to a slot of an installed definer.
+    slots: Vec<(String, String)>,
 }
 
 /// The modules of the client parts of a build: the text of `ferrobase:packages`, the text of each help module, the help
@@ -189,8 +263,26 @@ pub(crate) struct FileRequest {
     pub(crate) dir: PathBuf,
     /// Whether the package is a Rust package whose files are in a companion npm package.
     pub(crate) companion: bool,
-    /// The id of the settings screen whose component this is; `None` for a help image.
-    pub(crate) setting: Option<String>,
+    /// What the manifest gives the path for.
+    pub(crate) purpose: FilePurpose,
+}
+
+/// What the manifest gives the path of a `file` id for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FilePurpose {
+    /// The component of the settings screen with this id.
+    Settings(String),
+    /// An entry of this slot, `<definer>.<name>`.
+    Slot(String),
+    /// An image of a help topic.
+    HelpImage,
+}
+
+impl FilePurpose {
+    /// Whether the target is a module: a settings component or a slot entry is, a help image is not.
+    fn is_module(&self) -> bool {
+        matches!(self, FilePurpose::Settings(_) | FilePurpose::Slot(_))
+    }
 }
 
 /// Why a resolved `file` id is refused ([`PackageIds::check`]).
@@ -224,6 +316,8 @@ impl PackagesModules {
         check_help_links(&topics)?;
         check_help_tokens(client, &topics)?;
         check_help_conditions(client, &topics)?;
+        check_slots(&sorted)?;
+        let lists = slot_lists(client);
         let mut help = BTreeMap::new();
         for package in &sorted {
             let (Some(dir), Some(list)) = (&package.help, topics.get(&package.name)) else { continue };
@@ -241,6 +335,13 @@ impl PackagesModules {
                     companion: package.companion.is_some(),
                     help: package.help.clone(),
                     settings,
+                    // Only the entries that the module text imports: none of an absent optional definer.
+                    slots: package
+                        .slots
+                        .iter()
+                        .filter(|entry| lists.contains_key(&entry.slot))
+                        .map(|entry| (entry.slot.clone(), entry.module.clone()))
+                        .collect(),
                 };
                 (package.name.clone(), module)
             })
@@ -276,7 +377,7 @@ impl PackageIds {
                         "{} may import only {}",
                         importer.trim_start_matches('\0'),
                         if from_list {
-                            "the settings components of the packages"
+                            "the settings components and the slot entries of the packages"
                         } else {
                             "the images below the help directory of its own package"
                         }
@@ -324,8 +425,11 @@ impl PackageIds {
         if path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
             return None;
         }
-        let setting = match help {
-            None => Some(package.settings.iter().find(|(_, component)| component == path)?.0.clone()),
+        let purpose = match help {
+            None => match package.settings.iter().find(|(_, component)| component == path) {
+                Some((id, _)) => FilePurpose::Settings(id.clone()),
+                None => FilePurpose::Slot(package.slots.iter().find(|(_, module)| module == path)?.0.clone()),
+            },
             Some(key) => {
                 let (owner, _) = key.split_once('/')?;
                 let below = path.strip_prefix(package.help.as_deref()?)?.strip_prefix('/')?;
@@ -336,7 +440,7 @@ impl PackageIds {
                 if owner != name || !image {
                     return None;
                 }
-                None
+                FilePurpose::HelpImage
             }
         };
         Some(Step::File(FileRequest {
@@ -345,7 +449,7 @@ impl PackageIds {
             path: path.to_string(),
             dir: package.dir.clone(),
             companion: package.companion,
-            setting,
+            purpose,
         }))
     }
 
@@ -379,21 +483,25 @@ impl PackageIds {
         let checked = check_package_file(app, &dir, &canonical)
             .map_err(|refusal| FileRefusal::File(Refusal { path: shown(&canonical), reason: refusal.reason }))?;
         let ext = Path::new(&checked).extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
-        let fits = if request.setting.is_some() {
+        let fits = if request.purpose.is_module() {
             crate::web::is_script(&checked.to_string_lossy()) && !ext.is_empty()
         } else {
             IMAGE_EXTENSIONS.contains(&ext.as_str())
         };
         if !fits {
-            let reason = if request.setting.is_some() { "is no script; a settings component is a module" } else { "is no image" };
+            let reason = match request.purpose {
+                FilePurpose::Settings(_) => "is no script; a settings component is a module",
+                FilePurpose::Slot(_) => "is no script; a slot entry is a module",
+                FilePurpose::HelpImage => "is no image",
+            };
             return Err(refused(shown(&checked), reason));
         }
         Ok(checked)
     }
 }
 
-/// The file of the app that declares the screens of the package of `request`: its `manifest.ts`, or the `package.json` of
-/// the companion of a Rust package, whose decl is in the binary.
+/// The file of the app that declares the screens and slot entries of the package of `request`: its `manifest.ts`, or the
+/// `package.json` of the companion of a Rust package, whose decl is in the binary.
 fn declaring_file(app: &Path, request: &FileRequest) -> String {
     if request.companion {
         format!("{}/package.json", crate::client_packages::dir_label(app, &request.dir))
@@ -404,14 +512,20 @@ fn declaring_file(app: &Path, request: &FileRequest) -> String {
 
 /// The error of a `file` id that does not resolve.
 pub(crate) fn missing(app: &Path, request: &FileRequest) -> BuildError {
-    match &request.setting {
-        Some(id) => BuildError::SettingsComponentMissing {
+    match &request.purpose {
+        FilePurpose::Settings(id) => BuildError::SettingsComponentMissing {
             package: request.package.clone(),
             id: id.clone(),
             component: request.path.clone(),
             file: declaring_file(app, request).into(),
         },
-        None => BuildError::FileRefused {
+        FilePurpose::Slot(slot) => BuildError::SlotEntryMissing {
+            package: request.package.clone(),
+            slot: slot.clone(),
+            module: request.path.clone(),
+            file: declaring_file(app, request).into(),
+        },
+        FilePurpose::HelpImage => BuildError::FileRefused {
             importer: PACKAGES_MODULE.to_string(),
             import: format!("{FILE_PREFIX}{}/{}", request.package, request.path),
             path: display(app, &request.dir.join(&request.path)),
