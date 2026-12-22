@@ -434,11 +434,105 @@ mod linux {
             assert!(!program(OWN_PID).expect("the program is built").is_empty());
         }
 
-        // CV1 (B10): each name of the two lists has a number on this architecture and a rule: no name is left out of
-        // the filter. A name with no number is an error (the worker stops with exit 3), never a filter with a hole.
+        // CV1 (B10): each name of the lists has a number on this architecture and a rule: no name is left out of the
+        // filter. A name with no number is an error (the worker stops with exit 3), never a filter with a hole. The
+        // lists of ruling 5, ruling 22 and its fix round 1 are written again here, so that a name that leaves a list
+        // fails this test.
         #[test]
         fn each_denied_call_has_a_number() {
-            assert!(!DENIED_SYSCALLS.is_empty() && !DENIED_FOR_OTHER_PIDS.is_empty());
+            use std::collections::BTreeSet;
+            let always: BTreeSet<&str> = [
+                // The network (ruling 5).
+                "socket",
+                "socketpair",
+                "connect",
+                "bind",
+                "listen",
+                "accept",
+                "accept4",
+                "sendto",
+                "sendmsg",
+                "sendmmsg",
+                "io_uring_setup",
+                "io_uring_enter",
+                "io_uring_register",
+                // Ruling 22 (a).
+                "tkill",
+                "pidfd_open",
+                "pidfd_send_signal",
+                "pidfd_getfd",
+                // Ruling 22 (b).
+                "ptrace",
+                "process_vm_readv",
+                "process_vm_writev",
+                "process_madvise",
+                "kcmp",
+                // Ruling 22 (c).
+                "bpf",
+                "perf_event_open",
+                "userfaultfd",
+                "keyctl",
+                "add_key",
+                "request_key",
+                "kexec_load",
+                "kexec_file_load",
+                "init_module",
+                "finit_module",
+                "delete_module",
+                "mount",
+                "umount2",
+                "pivot_root",
+                "chroot",
+                "setns",
+                "unshare",
+                "open_tree",
+                "move_mount",
+                "fsopen",
+                "fsconfig",
+                "fsmount",
+                "fspick",
+                "mount_setattr",
+                "swapon",
+                "swapoff",
+                "reboot",
+                "acct",
+                "quotactl",
+                "syslog",
+                "settimeofday",
+                "clock_settime",
+                "clock_adjtime",
+                "adjtimex",
+                "personality",
+                "name_to_handle_at",
+                "open_by_handle_at",
+                "fanotify_init",
+                "vhangup",
+                #[cfg(target_arch = "x86_64")]
+                "iopl",
+                #[cfg(target_arch = "x86_64")]
+                "ioperm",
+            ]
+            .into_iter()
+            .collect();
+            let listed: BTreeSet<&str> = DENIED_SYSCALLS.iter().copied().collect();
+            assert_eq!(listed, always, "DENIED_SYSCALLS is not the set of rulings 5 and 22");
+            let other_pids: BTreeSet<&str> = DENIED_FOR_OTHER_PIDS.iter().copied().collect();
+            let expected: BTreeSet<&str> = ["kill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo"].into_iter().collect();
+            assert_eq!(other_pids, expected, "DENIED_FOR_OTHER_PIDS is not the set of ruling 22 (a)");
+            let with_arguments: BTreeSet<&str> = DENIED_WITH_ARGUMENTS.iter().map(|(name, _)| *name).collect();
+            let expected: BTreeSet<&str> = [
+                "fcntl",
+                "prlimit64",
+                "sched_setaffinity",
+                "sched_setscheduler",
+                "sched_setparam",
+                "sched_setattr",
+                "setpriority",
+                "ioprio_set",
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(with_arguments, expected, "DENIED_WITH_ARGUMENTS is not the set of fix round 1");
             let rules = rules(OWN_PID).expect("the rules are built");
             for name in DENIED_SYSCALLS {
                 let number = syscall_number(name).unwrap_or_else(|| panic!("{name} has no number"));
