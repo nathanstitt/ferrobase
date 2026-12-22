@@ -395,8 +395,10 @@ fn split_chars(n: u64) -> Option<usize> {
 /// An honest edit of a document with one long text item: the base state (client 5, one string item of `chars`
 /// characters "a" in the root `t`) and one client update (client 6) with `edits` one-character inserts ("b"), spread
 /// evenly inside the long item (each with the left origin of a character of client 5). A client that types at
-/// `edits` places in a long pasted text, then sends its diff, sends this shape. `None` when `edits` is 0 or larger
-/// than `chars`.
+/// `edits` places in a long pasted text, then sends its diff, sends this shape, except that a Yjs client also sends a
+/// right origin (left origins only here; from the y-octo code, the split cost is the same). The inserts come in the
+/// order of their place, from the start of the item: the worst order for the step budget. `None` when `edits` is 0 or
+/// larger than `chars`.
 pub fn honest_edits(chars: usize, edits: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     if edits == 0 || edits > chars {
         return None;

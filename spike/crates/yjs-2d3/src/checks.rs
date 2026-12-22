@@ -984,10 +984,13 @@ pub fn honest_edits_table(out: &mut String) {
         "The child applies a base state first (not measured): one string item of n characters (a long pasted text). \
          Then it applies one client update of another client with k one-character inserts, spread evenly in the item \
          from its start, each with a left origin inside it (a client that typed at k places, then sent its diff in one \
-         update). Bytes: the update only. Peak before: after the base. y-octo charges each split to its integration step \
-         budget (32 x `max_structs`: 32,000,000 for `octo-prod`, 64,000,000 for `octo`) at about 1 step for each KiB of \
-         the part that it splits, so the cost of the update is about n x k / 2,048 steps and does not depend on its \
-         size. `integration_steps` in the refused column: a refusal by that budget.\n"
+         update). The inserts have left origins only; a Yjs client also sends a right origin, and from the code the \
+         step cost is the same. Bytes: the update only. Peak before: after the base. y-octo charges each split to its \
+         integration step budget (32 x `max_structs`: 32,000,000 for `octo-prod`, 64,000,000 for `octo`) at about 1 \
+         step for each KiB of the part that it splits, so in this order (from the start of the item to its end, the \
+         worst measured order) the cost of the update is about n x k / 2,048 steps and does not depend on its size. \
+         From the code, the reverse order costs about 2 x n / 1,024 steps (not measured). `integration_steps` in the \
+         refused column: a refusal by that budget.\n"
     );
     table(out, &BIG_HEAD, &rows);
 }
