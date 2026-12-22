@@ -283,9 +283,9 @@ struct Probe {
     at_join: AtomicUsize,
     /// For each site of [`CloseCheck`]: each task takes a read guard there, just before its check of a hub close
     /// (`dropped_already`); `Hub::hold_close_checks` holds the write guard.
-    checks: [Arc<tokio::sync::RwLock<()>>; 3],
+    checks: [Arc<tokio::sync::RwLock<()>>; CloseCheck::SITES],
     /// For each site of [`CloseCheck`]: the tasks that wait at its gate now.
-    at_check: [AtomicUsize; 3],
+    at_check: [AtomicUsize; CloseCheck::SITES],
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -314,12 +314,16 @@ pub enum CloseCheck {
     Frame,
     /// After the loop took a queued commit or a queued client frame, before it is handled.
     Queued,
-    /// After a turn made its frames (with the channel messages it drained), before they are sent.
+    /// After a turn made its frames (with the channel messages it drained), before they are sent. Its gate stops every
+    /// turn of every connection (the `hello` turn too), not only the turn that a test aims at.
     Turn,
 }
 
 #[cfg(feature = "test-support")]
 impl CloseCheck {
+    /// The count of sites: the length of the gate arrays in `Probe`.
+    const SITES: usize = 3;
+
     fn slot(self) -> usize {
         match self {
             CloseCheck::Frame => 0,
@@ -5086,10 +5090,11 @@ fn dropped_already(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Option<O
     }
 }
 
-/// The frames of a turn after a hub close (fail closed): only the `error` of a refused `token` frame (an auth refusal
-/// with the id of the frame), which tells the client why it closes. Commits, results, channel messages and all other
-/// frames are dropped: data that the turn made must not reach a revoked client.
-fn only_token_refusals(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
+/// The frames of a turn after a hub close (fail closed): only the `error`s of an auth refusal with a frame id (a
+/// refused `token` frame, or a frame that the actor check refused), which tell the client why it closes. Commits,
+/// results, channel messages and all other frames, other errors too, are dropped: data that the turn made must not reach
+/// a revoked client.
+fn only_auth_refusals(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
     let refusals = [AuthRefusal::SessionEnded, AuthRefusal::UserDisabled, AuthRefusal::InvalidToken, AuthRefusal::TokenExpired];
     outgoing.retain(
         |frame| matches!(frame, ServerMessage::Error { code, id: Some(_), .. } if refusals.iter().any(|refusal| refusal.code() == code)),
@@ -5503,20 +5508,23 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         // The channel messages are drained first, then the close check: a message published after a revoke can be in
         // the queue (a channel subscription stays in the hub's table until `release`), and the select may have polled
         // the hub close before the end (see `dropped_already`). After a hub close the turn fails closed: only the
-        // `error` of a refused `token` frame goes out, before the close; no data that the turn made reaches the client.
+        // `error` of an auth refusal with a frame id goes out, before the close; no data that the turn made reaches the
+        // client. The feed of a `hello` that joined the hub in this turn is installed before the check, so an end
+        // after the join also drops its `ready`. A turn that passed the check before an end can still be written after
+        // it, then closed by the next turn: an accepted residual, as the frame was made before the end.
+        if let Some(feed) = connection.new_commits.take() {
+            connection.commits = Some(feed.commits);
+            closed = Some(feed.closed);
+        }
         let outgoing = connection.with_channel_frames_first(outgoing);
         #[cfg(feature = "test-support")]
         wait_before_close_check(&connection.hub, CloseCheck::Turn).await;
         if let Some(revoke) = dropped_already(&mut closed) {
-            let outgoing = only_token_refusals(outgoing);
+            let outgoing = only_auth_refusals(outgoing);
             if send_all(&mut socket, outgoing, limits.idle_timeout).await {
                 close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
             }
             break;
-        }
-        if let Some(feed) = connection.new_commits.take() {
-            connection.commits = Some(feed.commits);
-            closed = Some(feed.closed);
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes

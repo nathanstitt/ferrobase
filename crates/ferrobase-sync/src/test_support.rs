@@ -101,7 +101,7 @@ impl TestAuthenticator {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// From now on, `token` is refused with `refusal`.
+    /// From now on, `token` is refused with `refusal`: its `hello`, its recheck, and the `token` frame of its session.
     pub fn refuse(&self, token: &str, refusal: AuthRefusal) {
         self.state().refusals.insert(token.to_string(), refusal);
     }
@@ -214,6 +214,9 @@ impl Authenticator for TestAuthenticator {
         let id = match binding {
             Binding::Session(id) | Binding::ApiToken(id) => id,
         };
+        if let Some(refusal) = state.refusals.get(id) {
+            return Err(refusal.clone());
+        }
         if state.ended.contains(id) {
             return Err(AuthRefusal::SessionEnded);
         }
