@@ -268,7 +268,7 @@ fn process_numbers(pid: u32) -> (u64, u64) {
 fn request(socket: &Path, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>) -> (u16, String) {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
-    let body = body.map(Value::to_string).unwrap_or_default();
+    let body = body.map_or_default(Value::to_string);
     let mut head = format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-length: {}\r\n", body.len());
     if !body.is_empty() {
         head.push_str("content-type: application/json\r\n");

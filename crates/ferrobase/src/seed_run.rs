@@ -36,7 +36,10 @@ use ferrobase_js::{
     CallError, Class, Jobs, Pool, PoolSettings, SeedTimers,
     seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
 };
-use ferrobase_packages::rust_package::{RustPackage, SeedContext};
+use ferrobase_packages::{
+    package_data::PackageFiles,
+    rust_package::{RustPackage, SeedContext},
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -260,6 +263,7 @@ async fn fresh(
         services,
         database: started.database.clone(),
         auth: started.auth.clone(),
+        files: started.files.clone(),
         pool: started.pool.clone(),
         jobs: started.jobs.clone(),
         clock: Some(source.clock()),
@@ -310,6 +314,7 @@ async fn in_place(
         services,
         database: handles.database.clone(),
         auth: handles.auth.clone(),
+        files: handles.files.clone(),
         pool: pool.clone(),
         jobs: handles.jobs.clone(),
         clock: None,
@@ -331,6 +336,8 @@ struct Drive<'a> {
     services: Arc<AuthSeedServices>,
     database: Arc<Database>,
     auth: Arc<Auth>,
+    /// The files service of the backend: the seed of a Rust package gets it in its `SeedContext` (plan mail-2, B12).
+    files: Arc<Files>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
     /// The seed clock of a fresh run, which the drain moves; `None` in place.
@@ -469,6 +476,7 @@ impl Drive<'_> {
             self.source.clone(),
             services,
         );
+        let cx = cx.with_files(PackageFiles::new(self.files.clone()));
         let Some(seed) = rust.seed(cx) else {
             bail!("seed_failed: the Rust package {name} says that it has a seed (has_seed) and gives none (seed_missing)");
         };

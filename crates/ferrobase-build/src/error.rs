@@ -219,7 +219,7 @@ pub enum BuildError {
     /// name of Node's built-in list that no package of `node_modules` has.
     #[error(
         "the server bundle imports the Node built-in module {module}{} (import chain: {}); server code runs in Ferrobase's runtime, which has no Node built-ins and no polyfills",
-        package.as_ref().map(|p| format!(" in the package {p}")).unwrap_or_default(),
+        package.as_ref().map_or_default(|p| format!(" in the package {p}")),
         chain.join(" > ")
     )]
     ServerNodeBuiltin {

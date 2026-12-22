@@ -1,0 +1,30 @@
+Message-ID: <attachments-1@example.test>
+Date: Tue, 15 Dec 2026 11:20:00 +0000
+From: Ann Example <ann@example.test>
+To: bob@example.test
+Subject: Three files
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix-boundary"
+
+--mix-boundary
+Content-Type: text/plain; charset=utf-8
+
+The three files are attached.
+--mix-boundary
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJWZha2UgcGRmIGZvciBhIHRlc3QKJSVFT0YK
+--mix-boundary
+Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document; name="notes.docx"
+Content-Disposition: attachment; filename="notes.docx"
+Content-Transfer-Encoding: base64
+
+UEsDBGZha2UgZG9jeCBmb3IgYSB0ZXN0
+--mix-boundary
+Content-Type: application/octet-stream; name="setup.exe"
+Content-Transfer-Encoding: base64
+
+TVqQAGZha2UgZXhlIGZvciBhIHRlc3Q=
+--mix-boundary--

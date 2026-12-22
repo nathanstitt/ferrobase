@@ -1,5 +1,6 @@
 //! The integration tests of ferrobase-packages, in one test binary: each module is one former test file.
 
+mod bearer_caller;
 mod follow;
 mod grants;
 mod manifest;

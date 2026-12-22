@@ -102,7 +102,7 @@ impl Index {
 
 impl SolveIndex for Index {
     fn candidates(&mut self, npm_name: &NpmName) -> Result<Vec<NpmCandidate>, SolveError> {
-        let versions = self.packages.get(npm_name.as_str()).map(Vec::as_slice).unwrap_or_default();
+        let versions = self.packages.get(npm_name.as_str()).map_or_default(Vec::as_slice);
         let latest = self.latest.get(npm_name.as_str());
         let mut listed: Vec<NpmCandidate> = versions
             .iter()
@@ -120,7 +120,7 @@ impl SolveIndex for Index {
     }
 
     fn pick(&mut self, npm_name: &NpmName, request: &Request) -> Result<Option<PackageVersion>, SolveError> {
-        let versions = self.packages.get(npm_name.as_str()).map(Vec::as_slice).unwrap_or_default();
+        let versions = self.packages.get(npm_name.as_str()).map_or_default(Vec::as_slice);
         let picked = versions.iter().find(|(at, _, _)| match request {
             Request::Tag(tag) => self.tags.get(tag).is_none_or(|tagged| tagged == at.as_str()),
             Request::Range(range) => range.satisfies(&NpmVersion::parse(at.as_str()).unwrap()),
@@ -130,7 +130,7 @@ impl SolveIndex for Index {
 
     fn manifest(&mut self, npm_name: &NpmName, at: &PackageVersion) -> Result<CompiledManifest, SolveError> {
         self.loads += 1;
-        let versions = self.packages.get(npm_name.as_str()).map(Vec::as_slice).unwrap_or_default();
+        let versions = self.packages.get(npm_name.as_str()).map_or_default(Vec::as_slice);
         versions
             .iter()
             .find(|(candidate, _, _)| candidate == at)

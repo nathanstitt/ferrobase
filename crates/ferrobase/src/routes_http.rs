@@ -35,6 +35,7 @@ use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
 };
+use ferrobase_packages::package_auth::{bearer_refusal, parse_bearer};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
 use futures_util::StreamExt;
 use http_body_util::{BodyStream, StreamBody};
@@ -183,18 +184,14 @@ impl ferrobase_js::TokenKey for MasterTokenKey {
     }
 }
 
-/// The refusal of a bearer, by its code (fact F36).
+/// The refusal of a bearer, by its code (fact F36): the map that Rust package routes use too.
 fn refusal_of(refusal: &AuthRefusal) -> CallerRefusal {
-    match refusal {
-        AuthRefusal::InvalidToken => CallerRefusal::of("invalid_token", 401, "the token is not valid"),
-        AuthRefusal::TokenExpired => CallerRefusal::of("token_expired", 401, "the token has expired"),
-        AuthRefusal::SessionEnded => CallerRefusal::of("session_ended", 401, "the session has ended"),
-        AuthRefusal::UserDisabled => CallerRefusal::of("user_disabled", 403, "the user is disabled"),
-        AuthRefusal::Busy => CallerRefusal { retry_after: Some(1), ..CallerRefusal::of("server_busy", 503, BUSY_MESSAGE) },
-        AuthRefusal::Storage(detail) => {
-            tracing::error!(%detail, "a route request could not read its session");
-            storage_refusal()
-        }
+    let refusal = bearer_refusal(refusal);
+    CallerRefusal {
+        code: refusal.code(),
+        status: refusal.status(),
+        message: refusal.message().to_string(),
+        retry_after: refusal.retry_after(),
     }
 }
 
@@ -290,8 +287,6 @@ fn gone_of(refusal: AuthRefusal) -> CallerGone {
         AuthRefusal::InvalidToken | AuthRefusal::TokenExpired | AuthRefusal::SessionEnded | AuthRefusal::UserDisabled => CallerGone::Ended,
     }
 }
-
-const BUSY_MESSAGE: &str = "the server is busy; send the request again";
 
 /// The limits of the HTTP side of routes.
 #[derive(Debug, Clone)]
@@ -457,18 +452,10 @@ pub(crate) fn error_answer(status: u16, error: &Value, retry_after: Option<u64>)
 
 /// The `Authorization` header: nothing, a bearer token, or the refusal to answer.
 pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
-    let mut values = headers.get_all(AUTHORIZATION).iter();
-    let Some(value) = values.next() else { return Ok(None) };
-    if values.next().is_some() {
-        return Err(Box::new(refuse(400, "invalid_request", "send at most one Authorization header")));
+    match parse_bearer(headers) {
+        Ok(token) => Ok(token.map(|token| token.as_str().to_owned())),
+        Err(refusal) => Err(Box::new(refuse(refusal.status(), refusal.code(), refusal.message()))),
     }
-    let token = value
-        .to_str()
-        .ok()
-        .and_then(|text| text.split_once(' '))
-        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.contains(' '))
-        .map(|(_, token)| token.to_string());
-    token.map(Some).ok_or_else(|| Box::new(refuse(401, "invalid_token", "the Authorization header is not `Bearer <token>`")))
 }
 
 /// True for a method that reads: `GET` and `HEAD`. A request of such a method takes no body.
@@ -523,16 +510,27 @@ pub(crate) async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl F
 /// loses the answer that the server sent (the lingering close of nginx).
 async fn drain(frames: BodyStream<Body>, service: &RouteService) {
     let settings = &service.settings;
-    drain_with(frames, service.clock.as_ref(), settings.drain_bytes, settings.drain_wait).await;
+    // A route body is small (1 MiB): its drain has no idle limit of its own, only its bounds of bytes and of time.
+    let limits = DrainLimits { bytes: settings.drain_bytes, wait: settings.drain_wait, idle: settings.drain_wait };
+    drain_with(frames, service.clock.as_ref(), limits).await;
+}
+
+/// The bounds of a drain: it ends at the first of `bytes` read, `wait` in all, and `idle` with no frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DrainLimits {
+    pub bytes: u64,
+    pub wait: Duration,
+    pub idle: Duration,
 }
 
 /// [`drain`] with its limits given: the file routes use it with no route service.
-pub(crate) async fn drain_with(mut frames: BodyStream<Body>, clock: &dyn Clock, bytes: u64, wait: Duration) {
+pub(crate) async fn drain_with(mut frames: BodyStream<Body>, clock: &dyn Clock, limits: DrainLimits) {
+    let DrainLimits { bytes, wait, idle } = limits;
     let reading = async {
         let mut seen = 0_u64;
         while seen < bytes {
-            match frames.next().await {
-                Some(Ok(frame)) => seen += frame.data_ref().map_or(0, |data| data.len() as u64),
+            match before(clock, idle, frames.next()).await {
+                Some(Some(Ok(frame))) => seen = seen.saturating_add(frame.data_ref().map_or(0, |data| data.len() as u64)),
                 _ => break,
             }
         }
@@ -547,8 +545,8 @@ fn drain_later(service: &Arc<RouteService>, frames: BodyStream<Body>) {
 }
 
 /// [`drain_later`] with the clock and the limits given: the file routes use it with no route service.
-pub(crate) fn drain_later_with(frames: BodyStream<Body>, clock: Arc<dyn Clock>, bytes: u64, wait: Duration) {
-    ferrobase_log::spawn(async move { drain_with(frames, clock.as_ref(), bytes, wait).await });
+pub(crate) fn drain_later_with(frames: BodyStream<Body>, clock: Arc<dyn Clock>, limits: DrainLimits) {
+    ferrobase_log::spawn(async move { drain_with(frames, clock.as_ref(), limits).await });
 }
 
 /// The bytes of one body that wait for a place: counted in the total of the service until the call has its answer.

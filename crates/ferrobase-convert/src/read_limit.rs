@@ -345,7 +345,8 @@ mod linux {
     ///   (measured on Linux 6.12: the suites of the worker and of the service run under the limit, and the PDF of an
     ///   HTML and of a docx in an installed font is the same with and without the limit). The standard streams are
     ///   open already, so the limit does not apply to them.
-    /// - test-support only: `/proc/self/fd`, the folder that `test.fds` lists. A product build has no such rule.
+    /// - test-support only: `/proc/self/fd`, the folder that `test.fds` lists, and `/proc/self/status`, whose `VmHWM`
+    ///   `test.peak` reads. A product build has no such rule.
     pub(super) fn apply(limit: &ReadLimit) -> Result<Applied, String> {
         let ruleset = match base_ruleset() {
             Ok(ruleset) => ruleset,
@@ -359,6 +360,8 @@ mod linux {
         rules.extend(limit.read_dirs.iter().map(|dir| (dir.clone(), read_rights())));
         #[cfg(feature = "test-support")]
         rules.push((std::path::PathBuf::from("/proc/self/fd"), BitFlags::from(AccessFs::ReadDir)));
+        #[cfg(feature = "test-support")]
+        rules.push((std::path::PathBuf::from("/proc/self/status"), BitFlags::from(AccessFs::ReadFile)));
         let mut created = ruleset.create().map_err(fail)?;
         for (path, rights) in rules {
             let fd = PathFd::new(&path).map_err(|error| format!("the read limit cannot open {}: {error}", path.display()))?;

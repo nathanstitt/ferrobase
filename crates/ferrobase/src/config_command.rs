@@ -293,9 +293,7 @@ fn secret_text(command: &SecretCommand, result: &Value) -> String {
         }
         SecretCommand::Remove { key, .. } if result["removed"] == true => format!("removed the secret {}\n", printable_lines(key)),
         SecretCommand::Remove { key, .. } => format!("no stored value for {}\n", printable_lines(key)),
-        SecretCommand::List { .. } => {
-            result["secrets"].as_array().map(|secrets| secrets.iter().map(secret_line).collect()).unwrap_or_default()
-        }
+        SecretCommand::List { .. } => result["secrets"].as_array().map_or_default(|secrets| secrets.iter().map(secret_line).collect()),
     }
 }
 
@@ -584,6 +582,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "convert.cpuMs" => plain(json!(serve.convert.cpu_ms)),
         "convert.timeoutMs" => plain(millis(serve.convert.timeout)),
         "convert.requireLandlock" => plain(json!(serve.convert.require_landlock)),
+        "convert.backgroundWorkers" => plain(json!(serve.convert.background_workers)),
         "shard.maxOrgs" => plain(json!(crate::shard_settings::DEFAULT_MAX_ORGS)),
         "shard.maxKeptRuntimes" => plain(json!(crate::shard_settings::DEFAULT_MAX_KEPT_RUNTIMES)),
         "shard.memoryMb" => plain(json!(crate::shard_settings::DEFAULT_MEMORY_MB)),

@@ -454,11 +454,12 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (21, "f2c667b72453a083d0e192d6a84be0603a69f155b75f87ea221e71525584dc5e"),
     // 22: the worklets gate of the native build reads the tables of worklet_sites.rs (G43).
     (22, "23054568ad27d1b11271c93e848ae5d6eb3ba92c8a10a969d6aa75b465904edb"),
-    // 23: the web build writes the worklet directives before the compiler too (G52): its key text has
+    // 23: one `map(..).unwrap_or_default()` became `map_or_default(..)` for the Rust 1.98 lints (merge of main into
+    // mail-2); the step is the same.
+    (23, "68ea78d8aae1e087344edd4db0083fead0cb2c3db2067bae13a50efab9948340"),
+    // 24: the web build writes the worklet directives before the compiler too (G52): its key text has
     // `worklet-directives=on`.
-    (23, "471dc857fc970623e2ba644ac5f49e7fe715ed1e10015d415d94ae2ffb5a41ec"),
-    // 24: a doc line of `Build::worklet_directives` (why the flag stays); the step is the same.
-    (24, "cd44ed2675d031cf377861523b62fa42c3b81d1ee91f222656c9a5e60367b534"),
+    (24, "e379c7fb3497065bc08a20d8bc365d43ba7ce16ee7d8bfe83bcbcee0ac590449"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

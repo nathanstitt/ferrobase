@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
-    database::{Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows},
+    database::{Condition, Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows},
     expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
     expr::Expr,
     names::{CollectionName, RowId},
@@ -174,6 +174,30 @@ pub(crate) fn get_on(
     Ok(rows.into_iter().next())
 }
 
+/// The condition of `find_on` after its checks of `filter`, `order` and `limit` (see `find_on`).
+fn find_condition<'a>(
+    schema: &Schema,
+    definition: &'a Collection,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    order: &[OrderTerm],
+    limit: Option<usize>,
+) -> Result<Condition<'a>, QueryError> {
+    if let Some(filter) = filter {
+        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
+    }
+    let order = if order.is_empty() {
+        CheckedOrder::ID
+    } else {
+        definition.checked_order(order, &Extent::All, authority).map_err(QueryError::InvalidOrder)?
+    };
+    if limit.is_some_and(|limit| limit == 0 || limit > MAX_FIND_ROWS) {
+        return Err(QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS }));
+    }
+    condition_in(schema, definition, authority, collection, filter, order)
+}
+
 /// The rows of `collection` that `authority` may read and that match `filter`, in the order of `order`, then
 /// `id` (the order of `id` when `order` is empty), at most `limit` of them (decision D5: a plain `LIMIT`, no
 /// ties past it). The checks are those of a `sub`: `check_filter` (with full authority no field is refused as
@@ -196,18 +220,7 @@ pub(crate) fn find_on(
     limit: Option<usize>,
 ) -> Result<Vec<Row>, QueryError> {
     let definition = definition(schema, collection)?;
-    if let Some(filter) = filter {
-        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
-    }
-    let order = if order.is_empty() {
-        CheckedOrder::ID
-    } else {
-        definition.checked_order(order, &Extent::All, authority).map_err(QueryError::InvalidOrder)?
-    };
-    if limit.is_some_and(|limit| limit == 0 || limit > MAX_FIND_ROWS) {
-        return Err(QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS }));
-    }
-    let condition = condition_in(schema, definition, authority, collection, filter, order)?;
+    let condition = find_condition(schema, definition, authority, collection, filter, order, limit)?;
     // With no limit, one row more than the most tells a full result from one that is too large.
     let rows = select_rows(conn, collection, &condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
     if limit.is_none() && rows.len() > MAX_FIND_ROWS {
@@ -270,7 +283,7 @@ impl Database {
     }
 
     /// The groups of an aggregate of `collection` for `authority`: with a user, the read rule and the field read rules apply
-    /// as for an `agg` frame; with full authority, none.
+    /// as for an `agg` frame; with full authority, none. A text group field groups by bytes: "Foo" and "foo" are two groups.
     ///
     /// # Errors
     ///

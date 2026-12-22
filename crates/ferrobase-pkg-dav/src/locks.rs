@@ -429,7 +429,7 @@ pub fn check_write(table: &LockTable, now: i64, check: &WriteCheck<'_>) -> Resul
     if let Some(header) = check.header {
         judge(&live, check, header)?;
     }
-    let submitted: BTreeSet<&str> = check.header.map(IfHeader::tokens).unwrap_or_default().into_iter().collect();
+    let submitted: BTreeSet<&str> = check.header.map_or_default(IfHeader::tokens).into_iter().collect();
     let mut hrefs: Vec<String> = Vec::new();
     for target in check.targets {
         // The locks of the resource itself make one group; each lock root below a deep target makes its own group.
