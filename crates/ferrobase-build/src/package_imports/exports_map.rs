@@ -132,7 +132,8 @@ fn check_parts(path: &str) -> Result<(), &'static str> {
         if part.starts_with('.') {
             return Err("has a part that starts with . (., .. or a hidden name)");
         }
-        if part == "node_modules" {
+        // Node's check ignores case, and a case-insensitive file system opens `NODE_MODULES` as `node_modules`.
+        if part.eq_ignore_ascii_case("node_modules") {
             return Err("has a part node_modules");
         }
     }
@@ -219,9 +220,10 @@ pub(crate) fn match_export(exports: &PackageExports, entry: &str) -> Option<Vec<
 }
 
 /// Whether a path `./…` that the build reads (a substituted target, or the path of a self-import) stays in its
-/// package: at most 1024 bytes, and the part rules of the static text.
+/// package: at most 1024 bytes, no `?` or `#`, and the part rules of the static text.
 pub(crate) fn path_is_inside(path: &str) -> bool {
-    path.len() <= MAX_PATH && check_parts(path).is_ok()
+    // No `?` or `#`, as in the static text: the resolver would read them as a query or a fragment.
+    path.len() <= MAX_PATH && !path.contains(['?', '#']) && check_parts(path).is_ok()
 }
 
 #[cfg(test)]
@@ -275,9 +277,21 @@ mod tests {
         };
         refused(json!({"ui/x": "./a.ts"}), Some("ui/x"));
         refused(json!({"": "./a.ts"}), Some(""));
-        for target in
-            ["ui/x", "../x", "/x", "./a/../b", "./a/./b", "./a//b", "./.h/x", "./node_modules/x", "./a\\b", "./a?x", "./a#x", "./"]
-        {
+        for target in [
+            "ui/x",
+            "../x",
+            "/x",
+            "./a/../b",
+            "./a/./b",
+            "./a//b",
+            "./.h/x",
+            "./node_modules/x",
+            "./Node_Modules/x",
+            "./a\\b",
+            "./a?x",
+            "./a#x",
+            "./",
+        ] {
             refused(json!({ "./a": target }), Some("./a"));
         }
         refused(json!({"./a/*/*": "./a/*"}), Some("./a/*/*"));
@@ -329,7 +343,19 @@ mod tests {
         let ui = map(json!({"./ui/*": "./ui/*"}));
         let long = format!("./ui/{}", "a".repeat(1020));
         assert_eq!(long.len(), 1025);
-        for entry in ["./ui/../server/x", "./ui/./x", "./ui//x", "./ui/.h/x", "./ui/node_modules/x", "./ui/a\\b", long.as_str()] {
+        let refused = [
+            "./ui/../server/x",
+            "./ui/./x",
+            "./ui//x",
+            "./ui/.h/x",
+            "./ui/node_modules/x",
+            "./ui/NODE_MODULES/dep/x",
+            "./ui/a\\b",
+            "./ui/x?raw",
+            "./ui/x#y",
+            long.as_str(),
+        ];
+        for entry in refused {
             assert_eq!(found(&ui, entry), None, "{entry}");
         }
         // The positive control: the longest path that is read.

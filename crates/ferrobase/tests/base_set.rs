@@ -378,6 +378,13 @@ async fn two_local_packages_with_one_npm_name_stop_the_load() {
     let message = error_of(app.path()).await;
     assert!(message.contains("package_npm_name_taken") && message.contains("@t/notes"), "{message}");
     assert!(message.contains("the package notes") && message.contains("the package extra"), "{message}");
+    // The code is typed: `build --json` finds it by a downcast, not in the text.
+    let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+    let typed = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ferrobase_build::BuildError>())
+        .unwrap_or_else(|| panic!("no BuildError in {error:#}"));
+    assert_eq!(typed.code(), "package_npm_name_taken");
 
     // The twin: one name each.
     write_package_json(app.path(), "extra", &serde_json::json!({ "name": "@t/extra" }));

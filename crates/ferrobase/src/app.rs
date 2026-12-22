@@ -611,7 +611,8 @@ pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Re
         return Err(PackageLoadFailed(failed).into());
     }
     let shell = shell_optional_of(dir)?;
-    ferrobase_build::PackageImports::new(found, shell).map_err(|error| anyhow::anyhow!("{error}"))
+    // Typed: `build --json` finds the code `package_npm_name_taken` by a downcast.
+    ferrobase_build::PackageImports::new(found, shell).map_err(anyhow::Error::new)
 }
 
 /// The installed set: the base set of the app in `dir` ([`base_set`]) and the operator packages that `operator` (the rows

@@ -47,11 +47,24 @@ pub struct PackageImports {
     shell_optional: BTreeMap<String, String>,
 }
 
+/// A package of a map. Only the map gives one ([`PackageImports::owner_of`]), so the importer of a judgement is always
+/// a package that the map has: a package file whose package the map lacks cannot be judged by the old rules in
+/// silence (fail closed by construction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MapPackage<'a>(&'a ImportingPackage);
+
+impl<'a> MapPackage<'a> {
+    /// The package.
+    pub(crate) fn package(self) -> &'a ImportingPackage {
+        self.0
+    }
+}
+
 /// The file that imports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Importer<'a> {
-    /// A file of the package `name`; `label` names the file in an error.
-    Package { name: &'a str, label: &'a str },
+    /// A file of the package `package`; `label` names the file in an error.
+    Package { package: MapPackage<'a>, label: &'a str },
     /// A file of the app outside `packages/`.
     Shell { label: &'a str },
 }
@@ -134,11 +147,12 @@ impl PackageImports {
 
     /// The package whose directory holds the canonical file `canonical` (the deepest directory, for a package inside
     /// another one).
-    pub(crate) fn owner_of(&self, canonical: &Path) -> Option<&ImportingPackage> {
+    pub(crate) fn owner_of(&self, canonical: &Path) -> Option<MapPackage<'_>> {
         self.packages
             .iter()
             .filter(|package| package.dir.is_absolute() && canonical.starts_with(&package.dir))
             .max_by_key(|package| package.dir.components().count())
+            .map(MapPackage)
     }
 
     /// The judgement of the import `specifier` of `importer` (spec 14.4.3, rulings 6-8). `None`: the import names no
@@ -161,8 +175,9 @@ impl PackageImports {
                 };
                 Some(self.optional_entry(&ask, "the app", name, npm))
             }
-            Importer::Package { name, .. } => {
-                let me = self.package(name)?;
+            Importer::Package { package, .. } => {
+                let me = package.package();
+                let name = me.name.as_str();
                 if optional {
                     let peer = me.optional_peers.iter().find(|peer| me.peer_sources.get(peer.as_str()).is_some_and(|source| source == npm));
                     let Some(peer) = peer else { return Some(Err(ask.unknown(name, npm))) };
@@ -317,6 +332,26 @@ mod tests {
         Code(&'static str),
     }
 
+    /// The importer of the file `label` (below `/app`), as the map gives its package.
+    fn importer<'a>(imports: &'a PackageImports, label: &'a str) -> Importer<'a> {
+        let file = Path::new("/app").join(label);
+        let package = imports.owner_of(&file).unwrap_or_else(|| panic!("{label} is no file of a package of the map"));
+        Importer::Package { package, label }
+    }
+
+    /// Ruling of the review of Task 1: an importer package always comes from the map (`MapPackage` has no other
+    /// constructor), so a file of a package that the map lacks has no package importer at all.
+    #[test]
+    fn an_importer_package_comes_from_the_map() {
+        let imports = PackageImports::new(the_set(&[]), BTreeMap::new()).unwrap();
+        let extra = importer(&imports, "packages/extra/routes/index.tsx");
+        let Importer::Package { package, .. } = extra else { panic!("{extra:?}") };
+        assert_eq!(package.package().name, "extra");
+        check(&imports, extra, "@t/notes/forms", Side::Client, &Want::Entry("notes", &["./forms/index"], false));
+        assert_eq!(imports.owner_of(Path::new("/app/packages/missing/routes/index.tsx")), None);
+        assert_eq!(PackageImports::default().owner_of(Path::new("/app/packages/extra/routes/index.tsx")), None);
+    }
+
     fn check(imports: &PackageImports, importer: Importer<'_>, specifier: &str, side: Side, want: &Want) {
         let got = imports.judge(importer, specifier, side);
         let what = format!("{importer:?} {specifier} {side:?}: want {want:?}, got {got:?}");
@@ -339,9 +374,9 @@ mod tests {
     fn the_rule_of_each_import() {
         let sources = [("cal", "@t/cal"), ("gone", "@t/gone")];
         let imports = PackageImports::new(the_set(&sources), BTreeMap::new()).unwrap();
-        let extra = Importer::Package { name: "extra", label: "packages/extra/routes/index.tsx" };
-        let lone = Importer::Package { name: "lone", label: "packages/lone/routes/index.tsx" };
-        let core = Importer::Package { name: "core", label: "packages/core/lib/emoji/index.ts" };
+        let extra = importer(&imports, "packages/extra/routes/index.tsx");
+        let lone = importer(&imports, "packages/lone/routes/index.tsx");
+        let core = importer(&imports, "packages/core/lib/emoji/index.ts");
         let shell = Importer::Shell { label: "app/index.tsx" };
         let schema: &[&str] = &["./schema"];
         let rows: Vec<(Importer<'_>, &str, Side, Want)> = vec![
@@ -382,6 +417,7 @@ mod tests {
 
         // Review Focus 4: an installed optional peer with no `peerSources` entry is unknown.
         let twin = PackageImports::new(the_set(&[("gone", "@t/gone")]), BTreeMap::new()).unwrap();
+        let extra = importer(&twin, "packages/extra/routes/index.tsx");
         check(&twin, extra, "@t/cal/api?optional", Side::Client, &Want::Code("package_import_unknown"));
         check(&twin, extra, "@t/gone/api?optional", Side::Client, &Want::Absent);
     }
@@ -420,7 +456,7 @@ mod tests {
         inner.dir = PathBuf::from("/app/packages/notes/vendor/inner");
         set.push(inner);
         let imports = PackageImports::new(set, BTreeMap::new()).unwrap();
-        let owner = |path: &str| imports.owner_of(Path::new(path)).map(|package| package.name.clone());
+        let owner = |path: &str| imports.owner_of(Path::new(path)).map(|package| package.package().name.clone());
         assert_eq!(owner("/app/packages/notes/ui/card.tsx").as_deref(), Some("notes"));
         assert_eq!(owner("/app/packages/notes/vendor/inner/a.ts").as_deref(), Some("inner"));
         assert_eq!(owner("/app/packages/notesx/a.ts"), None);
