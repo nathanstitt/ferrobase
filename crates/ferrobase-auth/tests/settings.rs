@@ -391,7 +391,7 @@ fn write(path: &Path, text: &str, mode: u32) {
 
 #[test]
 fn env_file_rules() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     let prebuilt = dir.path().join("web");
     let data = dir.path().join("data");
@@ -568,7 +568,7 @@ fn open_proxy_ranges_are_named_and_unknown_package_keys_are_refused() {
 /// link, a regular file, mode 0600 exactly, and no second name (a hard link can be a file of the app).
 #[test]
 fn env_file_is_checked_on_the_open_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     let data = dir.path().join("data");
     for each in [&app, &data] {
@@ -612,7 +612,7 @@ fn env_file_is_checked_on_the_open_file() {
 /// provider) is on one line with `\n` escapes. It is read as it is, with its `=` padding, and it signs a client secret.
 #[test]
 fn apple_key_on_one_line_of_the_env_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (app, data) = (dir.path().join("app"), dir.path().join("data"));
     for each in [&app, &data] {
         std::fs::create_dir(each).expect("mkdir");
@@ -640,7 +640,7 @@ fn config_file(dir: &Path, text: &str) -> ferrobase_config::ConfigFile {
 
 #[test]
 fn the_configuration_file_is_between_dotenv_and_package_json() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut layers = layers(&[], &[], &[], package(json!({"passwordMinLength": 30})));
     layers.flags.retain(|(key, _)| key != "http.publicUrl");
     layers.file = Some(config_file(dir.path(), "[auth]\npasswordMinLength = 20\n[http]\npublicUrl = \"https://file.example\"\n"));
@@ -653,7 +653,7 @@ fn the_configuration_file_is_between_dotenv_and_package_json() {
 
 #[test]
 fn a_secret_of_auth_in_the_file_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut layers = layers(&[], &[], &[], Value::Null);
     layers.file = Some(config_file(dir.path(), "[auth.providers.google]\nclientSecret = \"fb-marker-client-secret-7c22\"\n"));
     let message = refused(&layers);
@@ -663,7 +663,7 @@ fn a_secret_of_auth_in_the_file_is_refused() {
 
 #[test]
 fn the_csp_in_the_file_is_one_json_string() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut layers = layers(&[], &[], &[], Value::Null);
     layers.file = Some(config_file(dir.path(), "[http]\ncsp = '{\"img-src\": [\"https://img.example\"]}'\n"));
     assert_eq!(load(&layers).csp["img-src"], vec!["https://img.example".to_string()]);
@@ -671,7 +671,7 @@ fn the_csp_in_the_file_is_one_json_string() {
 
 #[test]
 fn a_list_of_the_file_for_a_key_of_one_value_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut layers = layers(&[], &[], &[], Value::Null);
     layers.file = Some(config_file(dir.path(), "[auth]\nsignInWith = [\"email\", \"username\"]\n"));
     let message = refused(&layers);

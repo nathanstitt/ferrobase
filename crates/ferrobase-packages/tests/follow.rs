@@ -109,7 +109,7 @@ struct Fx {
 
 /// A database with core, `fb/items` and `fbx/items`, and a context of `fb` with the follow handle.
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let schema = schema(&["items"], &["items"]);
     let db = Arc::new(

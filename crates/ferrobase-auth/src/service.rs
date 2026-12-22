@@ -1331,7 +1331,7 @@ mod tests {
     /// `owner_role_start.rs` (the read passes and writes `owner_role_unheld` or nothing).
     #[test]
     fn a_failed_owner_check_is_logged_and_the_start_goes_on() {
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(&dir.path().join("db"), Schema::default(), Options::default()).expect("open");
         let lines = Lines::default();
         let writer = lines.clone();

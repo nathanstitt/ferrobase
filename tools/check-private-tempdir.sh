@@ -20,25 +20,8 @@ root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 
 pending="
 ferrobase
-ferrobase-auth
-ferrobase-backup
 ferrobase-build
-ferrobase-config
-ferrobase-convert
 ferrobase-data
-ferrobase-js
-ferrobase-log
-ferrobase-mail
-ferrobase-migrate
-ferrobase-packages
-ferrobase-pkg-dav
-ferrobase-pkg-fbtest
-ferrobase-push
-ferrobase-react-compiler
-ferrobase-s3
-ferrobase-spawn
-ferrobase-sync
-ferrobase-thumbs
 "
 
 is_pending() {

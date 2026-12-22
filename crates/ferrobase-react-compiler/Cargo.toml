@@ -35,7 +35,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 # The walk of a large app (examples/corpus.rs) and the trees of its tests.
 walkdir = { workspace = true }
-tempfile = { workspace = true }
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The threads of the tests and of examples/corpus.rs (the lint `disallowed_methods` refuses a plain spawn).
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 

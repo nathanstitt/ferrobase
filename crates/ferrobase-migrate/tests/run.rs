@@ -371,7 +371,7 @@ fn up_refuses_a_file_that_does_not_parse_and_names_it() {
 
 #[test]
 fn from_dir_ignores_other_files_and_names_a_bad_sql_file() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::write(dir.path().join("0001_init.sql"), &notes_file().bytes).expect("write");
     std::fs::write(dir.path().join("README.md"), "notes").expect("write");
     std::fs::write(dir.path().join(".DS_Store"), [0u8, 1, 2]).expect("write");
@@ -900,7 +900,7 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
             sql.push_str(";\n");
         }
     }
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let db = Database::open(dir.path(), schema, Options::default()).expect("open");
     let migrations = vec![notes(vec![file("0001_init.sql", &sql, None)])];
     db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
@@ -926,7 +926,7 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
 /// A migration directory of the package `notes`: `0001_init.sql`, and `0002_title.sql` with the data step
 /// `0002_title.data.ts`.
 fn directory_with_a_data_step() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::write(dir.path().join("0001_init.sql"), &notes_file().bytes).expect("write");
     let second =
         file("0002_title.sql", "ALTER TABLE notes_notes ADD COLUMN title TEXT;", Some("ALTER TABLE notes_notes DROP COLUMN title;"));

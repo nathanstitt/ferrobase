@@ -732,7 +732,7 @@ mod tests {
     /// another thread spawns holds such a copy until its exec; here the copy stays until the kill.
     #[test]
     fn a_child_with_a_copy_does_not_keep_the_spool_lock() {
-        let base = tempfile::tempdir().unwrap();
+        let base = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let work = base.path().join("work");
         let (_dir, lock_path, lock) = super::make_spool(&work).unwrap();

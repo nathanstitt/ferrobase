@@ -114,8 +114,7 @@ fn a_data_step_with_a_down_and_no_module_is_refused() {
 
 #[test]
 fn an_old_ledger_stops_the_runner() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("old.sqlite");
     {
         let conn = ferrobase_data::connection::open(&path).expect("open");

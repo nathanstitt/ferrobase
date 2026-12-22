@@ -129,7 +129,7 @@ impl PackageSecrets for Secrets {
 
 #[test]
 fn a_context_gives_its_parts() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     let package = PackageName::parse("demo").expect("name");
     let scope = PackageScope {
@@ -298,7 +298,7 @@ fn a_wrong_types_text_is_refused() {
 /// the secrets of the packages to a package (`Pool::package_secrets` is not public).
 #[test]
 fn a_context_reads_the_secrets_of_its_own_package_only() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let demo = context_of("demo", &dir);
     let other = context_of("other", &dir);
     assert_eq!(demo.secret("token").expect("secret").as_deref().map(String::as_str), Some("t"));
@@ -309,7 +309,7 @@ fn a_context_reads_the_secrets_of_its_own_package_only() {
 /// handle runs the Basic check of its `Auth`: a name that no user has is `Invalid`.
 #[tokio::test]
 async fn a_context_with_no_auth_gives_none() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let bare = context_of("demo", &dir);
     assert!(bare.auth().is_none(), "no auth was given");
 
@@ -325,7 +325,7 @@ async fn a_context_with_no_auth_gives_none() {
 /// handle; its clock is the clock of its database (a test clock at 1000 gives 1000).
 #[test]
 fn no_key_handles_without_auth() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options { clock: Arc::new(ferrobase_data::TestClock::at(1000)), ..Options::default() };
     let database = Database::open(&dir.path().join("clocked"), Schema::default(), options).expect("open");
     let package = PackageName::parse("demo").expect("name");
@@ -362,7 +362,7 @@ impl ferrobase_js::push::AppPush for NoPush {
 /// context with one gives it.
 #[test]
 fn no_push_without_the_service() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     assert!(context_of("nopush", &dir).push().is_none(), "no push handle was given");
     let handle = ferrobase_packages::package_handles::PackagePush::new(Arc::new(NoPush));
     assert!(context_of("withpush", &dir).with_push(handle).push().is_some(), "the twin: a given handle is there");
@@ -395,7 +395,7 @@ impl Supervisor for Kept {
 /// none (`serve`) drops them.
 #[test]
 fn the_events_of_a_context_go_to_its_supervisor() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let kept = Arc::new(Kept::default());
     let cx = context_of("demo", &dir).with_supervisor(kept.clone());
     let claim = SupervisorEvent::Claim { kind: "mail-domain".to_string(), value: "a.example".to_string() };
@@ -411,7 +411,7 @@ fn the_events_of_a_context_go_to_its_supervisor() {
 /// K1: a bound listener is given one time with its mode, and only `take_bound` reaches a TLS bind.
 #[test]
 fn a_bound_listener_is_taken_one_time() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let greet = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let greet_port = greet.local_addr().expect("addr").port();
     let cx = context_of("demo", &dir).with_bound(BTreeMap::from([("smtp".to_string(), bound(TlsMode::StartTls))]));
@@ -484,7 +484,7 @@ fn tls_names_default_to_none() {
 /// K3: a context made with no `with_tls` has no names handle.
 #[test]
 fn no_tls_handle_without_tls() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     assert!(context_of("demo", &dir).tls().is_none());
 }
 
@@ -739,7 +739,7 @@ fn deals_context(dir: &tempfile::TempDir) -> PackageContext {
 /// for a row that the rules show to the caller. The twin: a token with `read` reads the row.
 #[tokio::test]
 async fn a_write_only_caller_cannot_read_through_call_db() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let cx = Arc::new(deals_context(&dir));
     let call = |read: bool| {
         let identity = RouteIdentity {

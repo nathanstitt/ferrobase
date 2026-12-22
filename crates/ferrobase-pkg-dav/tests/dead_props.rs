@@ -14,7 +14,7 @@ use ferrobase_pkg_dav::xml::{PatchOp, PropName, XmlValue};
 
 /// The database of `dav` with its tables, as the package sees it.
 fn db() -> (PackageDb, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     // The binary applies the migration of the package; this test applies its up part on the writer.

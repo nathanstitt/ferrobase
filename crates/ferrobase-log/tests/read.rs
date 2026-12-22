@@ -26,10 +26,6 @@ fn log_file(data: &Path) -> std::path::PathBuf {
     fs::canonicalize(data).expect("the data directory").join("db").join("logs.sqlite")
 }
 
-fn data_dir() -> TempDir {
-    tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().expect("a data directory")
-}
-
 fn guarded<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
     let (done, wait) = mpsc::channel();
     let thread = ferrobase_log::spawn_thread(move || {
@@ -73,7 +69,7 @@ fn emit_four(clock: &TestClock) {
 
 /// A data directory with `a1` to `a4`, and its delivery stopped.
 fn filled() -> TempDir {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(T);
     with_delivery(&clock, |delivery| {
         open(delivery, data.path());
@@ -139,7 +135,7 @@ fn r1_filters_and_order() {
 
 #[test]
 fn r2_beside_a_live_writer() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(T);
     let db = data.path().join("db");
     with_delivery(&clock, |delivery| {
@@ -195,7 +191,7 @@ fn r4_the_checks_of_the_file() {
     }
     assert_eq!(fs::metadata(&file).expect("metadata").permissions().mode() & 0o777, 0o640, "the reader fixes nothing");
 
-    let linked = data_dir();
+    let linked = ferrobase_testlog::private_tempdir();
     private_db(linked.path());
     let good = filled();
     symlink(log_file(good.path()), log_file(linked.path())).expect("a link");
@@ -204,10 +200,10 @@ fn r4_the_checks_of_the_file() {
         other => panic!("a link is refused: {other:?}"),
     }
 
-    let empty = data_dir();
+    let empty = ferrobase_testlog::private_tempdir();
     private_db(empty.path());
     assert!(matches!(check_file_as(empty.path(), euid), Err(LogError::Missing(_))));
-    let none = data_dir();
+    let none = ferrobase_testlog::private_tempdir();
     assert!(matches!(check_file_as(none.path(), euid), Err(LogError::Missing(_))));
 }
 
@@ -243,7 +239,7 @@ fn r4b_a_loose_db_directory_a_second_name_and_a_link_to_the_data() {
     fs::remove_file(&second).expect("remove");
 
     // A data directory behind a link is the normal case (macOS temporary directories are).
-    let outer = data_dir();
+    let outer = ferrobase_testlog::private_tempdir();
     let door = outer.path().join("door");
     symlink(data.path(), &door).expect("a link");
     let file = check_file_as(&door, euid).expect("a data directory behind a link");
@@ -254,7 +250,7 @@ fn r4b_a_loose_db_directory_a_second_name_and_a_link_to_the_data() {
 #[test]
 fn r4c_the_open_does_not_follow_a_link() {
     let data = filled();
-    let outer = data_dir();
+    let outer = ferrobase_testlog::private_tempdir();
     let door = fs::canonicalize(outer.path()).expect("canonical").join("logs-link.sqlite");
     symlink(log_file(data.path()), &door).expect("a link");
     assert!(matches!(read(&door, &query(Level::TRACE), T), Err(LogError::Sqlite { .. })), "a swap for a link is not followed");
@@ -262,9 +258,9 @@ fn r4c_the_open_does_not_follow_a_link() {
 
 #[test]
 fn r6_a_wal_file_with_no_shm_file() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(T);
-    let copy = data_dir();
+    let copy = ferrobase_testlog::private_tempdir();
     private_db(copy.path());
     with_delivery(&clock, |delivery| {
         open(delivery, data.path());
@@ -293,7 +289,7 @@ fn r6_a_wal_file_with_no_shm_file() {
 
 #[test]
 fn r7_the_bytes_of_a_read_are_bounded() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(T);
     with_delivery(&clock, |delivery| {
         open(delivery, data.path());
@@ -317,7 +313,7 @@ fn r7_the_bytes_of_a_read_are_bounded() {
 
 #[test]
 fn r8_stop_does_not_wait_for_a_reader() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(T);
     with_delivery(&clock, |delivery| {
         // A busy wait of an hour: a stop that waits for the reader hangs, and `stop` fails at the hang guard.

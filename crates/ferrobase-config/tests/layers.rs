@@ -25,7 +25,7 @@ const MARKER: &str = "fb-marker-secret-value-7c21";
 
 #[test]
 fn l1_sources_in_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = Registry::new(test_keys()).unwrap();
     let mut layers = Layers {
         flags: vec![("probe.number".into(), "1".into())],
@@ -70,7 +70,7 @@ fn l2_a_deployment_key_never_reads_package_json() {
 
 #[test]
 fn l3_a_secret_only_from_the_env_and_never_as_a_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = Registry::new(test_keys()).unwrap();
     let wrong = [
         Layers { flags: vec![("probe.secret".into(), MARKER.into())], ..Layers::default() },
@@ -114,7 +114,7 @@ fn l4_repeat_and_unknown_flags() {
 
 #[test]
 fn l5_unknown_names_of_a_section_stop_and_others_pass() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = Registry::new(test_keys()).unwrap();
     let typo = Layers { env: env(&[("FERROBASE_PROBE_NUMBR", "1")], &[]), ..Layers::default() };
     let error = typo.check(&registry).err().unwrap();
@@ -131,7 +131,7 @@ fn l5_unknown_names_of_a_section_stop_and_others_pass() {
 
 #[test]
 fn l6_a_json_key_is_one_string_and_debug_holds_no_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut keys = test_keys();
     keys.push(KeySpec { key: "probe.csp", place: Place::Start, repeat: false, level: Level::Org });
     let registry = Registry::new(keys).unwrap();
@@ -215,7 +215,7 @@ fn l8b_a_set_flag_does_not_take_the_name_of_the_named_flag() {
 
 #[test]
 fn l9_the_shapes_of_a_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut keys = test_keys();
     keys.push(KeySpec { key: "probe.csp", place: Place::Start, repeat: false, level: Level::Org });
     let registry = Registry::new(keys).unwrap();
@@ -269,7 +269,7 @@ fn l12_a_key_of_another_section_in_package_json_is_not_checked_here() {
 
 #[test]
 fn l13_a_name_that_is_not_a_key_is_not_printed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = Registry::new(test_keys()).unwrap();
     let marker = "fb-marker-token-7c23";
     let in_file = Layers { file: Some(file(dir.path(), &format!("{marker} = true\n"))), ..Layers::default() };
@@ -285,7 +285,7 @@ fn l13_a_name_that_is_not_a_key_is_not_printed() {
 /// Final review M4: the refusal of a secret key in the file comes before the other checks of the file.
 #[test]
 fn l14_a_secret_in_the_file_is_refused_before_an_unknown_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = Registry::new(test_keys()).unwrap();
     let layers = Layers { file: Some(file(dir.path(), &format!("aaa.b = 1\n[probe]\nsecret = \"{MARKER}\"\n"))), ..Layers::default() };
     let message = layers.check(&registry).err().unwrap().message;

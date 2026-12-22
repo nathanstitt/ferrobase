@@ -652,7 +652,7 @@ fn mail(n: usize) -> Mail {
 /// line for each mail; the last 100 mails in memory, so the 101st drops the first.
 #[test]
 fn capture_mailer() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let lines = Lines::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();

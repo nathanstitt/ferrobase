@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -64,12 +63,6 @@ const RANGES: [(&str, &str); 5] =
 
 fn name(text: &str) -> NpmName {
     NpmName::parse(text).expect("name")
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("mode");
-    dir
 }
 
 fn fixture_dir() -> PathBuf {
@@ -239,8 +232,8 @@ async fn the_optional_peers_of_zustand_are_not_installed_alone() {
 /// RP3: each recorded tarball goes through the store, and the module tree of the pinned tree is made.
 #[tokio::test]
 async fn the_real_tarballs_unpack() {
-    let data = private_dir();
-    let app = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
+    let app = ferrobase_testlog::private_tempdir();
     let store = Store::open(data.path()).expect("store");
     for (text, version) in TARBALLS {
         let meta = recorded_packument(text).versions.get(version).cloned().expect("recorded version");
@@ -286,7 +279,7 @@ fn the_old_tarball_has_its_shasum() {
 /// The fixture of RP4: a copy of the recorded `ms` packument whose 2011 entry has the sha1 value only (as the registry
 /// served it when the recorder was designed; it has a sha512 value now).
 fn sha1_only_ms() -> tempfile::TempDir {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut packument: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture_dir().join("ms.json")).expect("ms.json")).expect("json");
     let dist = packument["versions"]["0.1.0"]["dist"].as_object_mut().expect("the dist of ms 0.1.0");
@@ -342,8 +335,8 @@ async fn a_real_alias_tree_resolves_and_materializes() {
     let widths: Vec<&str> = resolved.rows.iter().filter(|row| row.name == "string-width").map(|row| row.version.as_str()).collect();
     assert_eq!(widths, ["4.2.3", "5.1.2"]);
 
-    let data = private_dir();
-    let app = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
+    let app = ferrobase_testlog::private_tempdir();
     let store = Store::open(data.path()).expect("store");
     for row in &resolved.rows {
         let bytes = match real.registry.tarball(&name(&row.name), &row.resolved).await {

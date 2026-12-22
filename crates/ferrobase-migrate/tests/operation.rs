@@ -587,18 +587,12 @@ fn notes_database(data: &std::path::Path) -> (ferrobase_data::Database, u64) {
     (db, s)
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("dir");
-    std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("mode");
-    dir
-}
-
 /// Fix A: a down step that changes no row (a `DROP COLUMN`, for which SQLite calls no change hook) still loses data
 /// that no client can get as a delta, so the operation moves the number up by 1 and the horizon follows it. The twin:
 /// an operation with only ups and no data step leaves both as they were.
 #[test]
 fn a_down_raises_the_number_and_the_horizon() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     let s = i64::try_from(notes_database(&data).1).expect("seq");
     let files = notes_files;
@@ -627,7 +621,7 @@ fn a_down_raises_the_number_and_the_horizon() {
 /// `_meta.seq`.
 #[test]
 fn a_down_in_an_operation_moves_the_commit_watch_to_the_new_number() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, s) = notes_database(&dir.path().join("data"));
     assert_eq!(*db.commit_wake().borrow(), s);
     let expected = db.with_writer(|conn| ledger(conn)).expect("writer").expect("ledger");
@@ -651,7 +645,7 @@ fn a_down_in_an_operation_moves_the_commit_watch_to_the_new_number() {
 /// horizon are S + 2; S + 1 is a number that no commit had, and the gap is accepted.
 #[test]
 fn an_uninstall_operation_raises_after_its_downs_and_in_uninstall_on() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     let (db, s) = notes_database(&data);
     // `uninstall_on` deletes the package's secrets: the auth crate makes `_secrets` on a real server.

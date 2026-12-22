@@ -96,7 +96,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let options = Options {
         durability: Durability::Off,

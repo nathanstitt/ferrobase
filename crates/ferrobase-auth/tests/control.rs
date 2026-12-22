@@ -62,7 +62,7 @@ async fn control_socket_file() {
     assert_eq!(mode, 0o600, "the mode of {}", path.display());
     assert!(!auth.data_dir().join("control.sock.d").exists(), "the directory of the bind is gone");
     // A start on a directory with a file of an earlier process, and a clean exit.
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let stale = dir.path().join(CONTROL_SOCKET);
     std::fs::write(&stale, b"left by an earlier process").expect("a stale file");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -106,7 +106,7 @@ fn long_data_dir(base: &std::path::Path) -> std::path::PathBuf {
 #[tokio::test]
 async fn a_long_data_path_binds_in_a_short_private_directory() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    let base = tempfile::tempdir().expect("dir");
+    let base = ferrobase_testlog::private_tempdir();
     let data = long_data_dir(base.path());
     let home = TestHome::new();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -148,7 +148,7 @@ async fn a_long_data_path_binds_in_a_short_private_directory() {
 /// that it made, which it takes again.
 #[test]
 fn the_short_directory_is_private() {
-    let base = tempfile::tempdir().expect("dir");
+    let base = ferrobase_testlog::private_tempdir();
     let own = own_uid();
     let made = control::short_dir(base.path(), own).expect("a new directory");
     assert_eq!(made, base.path().join(format!("ferrobase-{own}")));
@@ -160,7 +160,7 @@ fn the_short_directory_is_private() {
     assert_eq!(refused(base.path(), own), "storage", "a group bit");
     std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o701)).expect("chmod");
     assert_eq!(refused(base.path(), own), "storage", "an other bit");
-    let linked = tempfile::tempdir().expect("dir");
+    let linked = ferrobase_testlog::private_tempdir();
     let target = linked.path().join("private");
     std::fs::create_dir(&target).expect("dir");
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -210,7 +210,7 @@ fn reached(reach: ferrobase_auth::AuthResult<control::Reach>) -> String {
 /// A new directory in `/tmp` for the short directories of a test: a socket path in the platform's temporary directory
 /// can be too long on macOS.
 fn short_base() -> tempfile::TempDir {
-    tempfile::Builder::new().prefix("fb").tempdir_in("/tmp").expect("a directory in /tmp")
+    ferrobase_testlog::private_tempdir_in(std::path::Path::new("/tmp"))
 }
 
 /// Review 19, item 1 (probe R1): a copy of a data directory keeps the pointer file. The CLI on the copy computes the
@@ -220,7 +220,7 @@ fn short_base() -> tempfile::TempDir {
 #[tokio::test]
 async fn a_copied_pointer_is_ignored() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    let base = tempfile::tempdir().expect("dir");
+    let base = ferrobase_testlog::private_tempdir();
     let (one, two) = (long_data_dir(&base.path().join("a")), long_data_dir(&base.path().join("b")));
     let short = short_base();
     let dirs = vec![short.path().join("s")];
@@ -235,7 +235,7 @@ async fn a_copied_pointer_is_ignored() {
 /// that another thread spawns holds such a copy until its exec; here the copy stays until the kill.
 #[test]
 fn a_direct_reach_does_not_stay_locked_by_a_child() {
-    let base = tempfile::tempdir().expect("dir");
+    let base = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
     let data = base.path().join("data");
     let short = short_base();
@@ -257,7 +257,7 @@ fn a_direct_reach_does_not_stay_locked_by_a_child() {
 #[tokio::test]
 async fn the_server_and_the_cli_decide_from_the_canonical_path() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    let base = tempfile::tempdir().expect("dir");
+    let base = ferrobase_testlog::private_tempdir();
     let real = base.path().join("d");
     std::fs::create_dir(&real).expect("the data directory");
     let canonical = real.canonicalize().expect("canonical");
@@ -286,7 +286,7 @@ async fn a_refused_short_directory_is_skipped() {
         assert!(defaults.first().is_some_and(|dir| dir.ends_with("Library/Caches/ferrobase/s")), "{defaults:?}");
     }
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    let base = tempfile::tempdir().expect("dir");
+    let base = ferrobase_testlog::private_tempdir();
     let data = long_data_dir(&base.path().join("a"));
     let short = short_base();
     let (first, second) = (short.path().join("first"), short.path().join("second"));

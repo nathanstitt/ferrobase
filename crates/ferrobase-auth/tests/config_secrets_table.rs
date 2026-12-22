@@ -228,7 +228,7 @@ async fn a_database_with_only_a_certificate_keeps_its_key() {
 /// K5: a value is bound to its row: sealed for one key, it does not open for another.
 #[test]
 fn k5_a_value_cannot_move() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     write_key(&dir.path().join("secret.key"), &[9_u8; 32]);
     let (master, _) = MasterKey::load(dir.path(), &EnvValues::default(), &[]).expect("the key");
     let value = sealed(&master, "a.b", MARKER);

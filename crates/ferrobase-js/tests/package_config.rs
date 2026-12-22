@@ -156,7 +156,7 @@ fn stack() -> Stack {
     let bundle = bundle_of(&[("notes", &format!("{PRELUDE}{NOTES}")), ("crm", &format!("{PRELUDE}{CRM}"))]);
     let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings(), timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer,

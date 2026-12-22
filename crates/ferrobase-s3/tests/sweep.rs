@@ -47,7 +47,7 @@ fn trash(files: &Files) -> Vec<String> {
 
 #[tokio::test]
 async fn a_sweep_clears_the_trash_row_of_a_blob_that_s3_does_not_have() {
-    let dir = tempfile::tempdir().expect("a tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode 0700");
     let clock = TestClock::at(1_797_206_400_000);
     let server = S3Server::start(Arc::new(clock.clone()), "sweep-bucket", "eu-test-1", "AKIASWEEP", "sweep-test-secret").await;
@@ -118,7 +118,7 @@ impl BlobStore for DeadDeletes {
 /// The hourly sweep stops its run at the first connect error: one DELETE, and each trash row stays for the next hour.
 #[tokio::test]
 async fn a_connect_error_stops_the_sweep() {
-    let dir = tempfile::tempdir().expect("a tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode 0700");
     let clock = TestClock::at(1_797_206_400_000);
     let server = S3Server::start(Arc::new(clock.clone()), "sweep-bucket", "eu-test-1", "AKIASWEEP", "sweep-test-secret").await;
