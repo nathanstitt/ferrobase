@@ -1,0 +1,104 @@
+{
+  "roots": {
+    "sheets": {
+      "kind": "map",
+      "value": {
+        "sheet1": {
+          "name": "Budget",
+          "position": 0,
+          "rowCount": 1000,
+          "colCount": 26,
+          "frozenRows": 1,
+          "merges": {
+            "0:0": {
+              "rowSpan": 1,
+              "colSpan": 3
+            }
+          },
+          "conditionalFormats": [
+            {
+              "range": "B2:B20",
+              "kind": "greaterThan",
+              "values": [
+                100,
+                2.5
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "cells": {
+      "kind": "map",
+      "value": {
+        "sheet1:0:0": {
+          "kind": "string",
+          "raw": "Item",
+          "display": "Item"
+        },
+        "sheet1:1:0": {
+          "kind": "string",
+          "raw": "Coffee",
+          "display": "Coffee"
+        },
+        "sheet1:1:1": {
+          "kind": "number",
+          "raw": -7,
+          "display": "-7"
+        },
+        "sheet1:2:1": {
+          "kind": "number",
+          "raw": 1.5,
+          "display": "1.5"
+        },
+        "sheet1:3:1": {
+          "kind": "number",
+          "raw": 4294967297,
+          "display": "4294967297"
+        },
+        "sheet1:4:1": {
+          "kind": "number",
+          "raw": 4294967310.5,
+          "display": "4294967310.5",
+          "formula": "=SUM(B2:B4)",
+          "style": {
+            "font": {
+              "bold": true,
+              "size": 11
+            },
+            "numberFormat": "0.00"
+          }
+        },
+        "sheet1:6:0": {
+          "kind": "string",
+          "raw": "Tea ☕",
+          "display": "Tea ☕",
+          "note": null
+        }
+      }
+    },
+    "workbook": {
+      "kind": "map",
+      "value": {
+        "locale": "en-US"
+      }
+    },
+    "namedRanges": {
+      "kind": "map",
+      "value": {
+        "Total": "sheet1!B5"
+      }
+    }
+  },
+  "stateVector": [
+    [
+      21,
+      51
+    ],
+    [
+      22,
+      7
+    ]
+  ],
+  "updates": 2
+}

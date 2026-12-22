@@ -1,0 +1,88 @@
+{
+  "roots": {
+    "card:c1": {
+      "kind": "xml",
+      "value": [
+        {
+          "tag": "paragraph",
+          "attrs": {},
+          "children": [
+            {
+              "text": [
+                {
+                  "insert": "Fix the ",
+                  "attrs": {}
+                },
+                {
+                  "insert": "login",
+                  "attrs": {
+                    "bold": {},
+                    "italic": {}
+                  }
+                },
+                {
+                  "insert": " page today",
+                  "attrs": {}
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "string": "<paragraph>Fix the <bold><italic>login</italic></bold> page today</paragraph>"
+    },
+    "card:c1:md:notes": {
+      "kind": "xml",
+      "value": [
+        {
+          "tag": "paragraph",
+          "attrs": {},
+          "children": [
+            {
+              "text": [
+                {
+                  "insert": "Notes here",
+                  "attrs": {}
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "string": "<paragraph>Notes here</paragraph>"
+    },
+    "card:c2": {
+      "kind": "xml",
+      "value": [
+        {
+          "tag": "heading",
+          "attrs": {
+            "level": 3
+          },
+          "children": [
+            {
+              "text": [
+                {
+                  "insert": "Second card",
+                  "attrs": {}
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "string": "<heading level=\"3\">Second card</heading>"
+    }
+  },
+  "stateVector": [
+    [
+      31,
+      34
+    ],
+    [
+      32,
+      22
+    ]
+  ],
+  "updates": 4
+}

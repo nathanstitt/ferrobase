@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/spike-build", "crates/fingerprint"]
+members = ["crates/spike-build", "crates/fingerprint", "crates/yjs-2d3"]
 
 [profile.release]
 debug = false

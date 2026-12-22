@@ -1,0 +1,22 @@
+[package]
+name = "yjs-2d3"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Spike of part 2d-3 (Yjs): the engine checks (S7) of two Yjs engines behind one trait, and later S1-S6.
+[dependencies]
+# The yrs side: the server document of the root workspace (vendored yrs 0.28.2 with its local changes).
+ferrobase-yjs = { path = "../../../crates/ferrobase-yjs" }
+# The same vendored yrs, read directly for what ferrobase-yjs does not give: the text of a root (search), merges of
+# test documents, and the peers of the ported K tests.
+yrs = { path = "../../../vendor/yrs" }
+# The second candidate (task-1b-brief.md): the latest crates.io release.
+y-octo = "=0.5.0"
+# The features of the root workspace: yrs reads format values with serde_json, and `arbitrary_precision` changes how
+# it gives a number (K7).
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+# The decode thread of a child process starts through the spawn helper (the raw-spawn lint of clippy.toml).
+ferrobase-spawn = { path = "../../../crates/ferrobase-spawn" }
+# The peak memory of a child process (getrusage), with no unsafe in this crate.
+nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
