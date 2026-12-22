@@ -1195,6 +1195,32 @@ async fn an_importer_that_leaves_the_graph_leaves_the_record() {
     dev.close().await.unwrap();
 }
 
+/// Plan nb-g40, fix round 2 of Task 3 (R3): a module that a failed lazy compile first brought in (the route imports a
+/// new `lib/helper.ts`, which imports a missing file) keeps its pair after a good task of another module, so that the
+/// new file, made later, still repairs the route.
+#[tokio::test]
+async fn a_new_module_of_a_failed_lazy_compile_keeps_its_record_after_another_good_task() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let helper = app.write("lib/helper.ts", "import { freshValue } from './fresh-value'\nexport const helper = () => freshValue\n");
+    notes_importing(&app, "helper", "../../lib/helper");
+    assert!(dev.lazy(&app.id_of("app/notes/index.tsx"), "c1").await.is_err(), "the lazy compile of the broken route built");
+    let fresh = app.root.join("lib/fresh-value.ts");
+    let importers = BTreeSet::from([helper.display().to_string()]);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "{:#?}", dev.missing());
+    let index = app.write("app/index.tsx", home_page(&app, "MARKER_HOME_AFTER_LAZY"));
+    output(&dev.change(&[update(index)]).await);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "the pair of the new module went: {:#?}", dev.missing());
+    let created = app.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    output(&dev.change(&[change(created, ChangeKind::Create)]).await);
+    let route = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    assert!(route.code.contains("MARKER_FRESH_VALUE") || route.output.files.values().any(|f| f.windows(18).any(|w| w == b"MARKER_FRESH_VALUE")));
+    assert_eq!(dev.missing(), MissingSet::default());
+    dev.close().await.unwrap();
+}
+
 /// Plan nb-g40, fix round of Task 3 (R3): a failed import of a lazy route that the page asked for stays in the record
 /// after a good task of another module, so that the new file can still repair it.
 #[tokio::test]

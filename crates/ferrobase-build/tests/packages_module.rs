@@ -616,6 +616,45 @@ async fn a_dev_web_missing_component_records_its_paths() {
     dev.close().await.unwrap();
 }
 
+/// Plan nb-g40, fix round 2 of Task 3 (R2, R3, R5): in a package linked from a directory outside the app, a failed
+/// import of a route file and of a module that it imports records the canonical paths below the package (the form that
+/// the watcher reports), and a `Delete` of the link drops the pairs of each importer below its target.
+#[tokio::test]
+async fn a_dev_native_linked_package_records_canonical_paths_and_its_link_delete_drops_them() {
+    let fixture = native_app();
+    let outside = ferrobase_testlog::private_tempdir();
+    let target = outside.path().canonicalize().unwrap().join("notes");
+    write_notes(&target);
+    write(&target, "package.json", "{ \"name\": \"notes\", \"version\": \"1.0.0\" }\n");
+    write(&target, "routes/index.tsx", "import { freshValue } from './fresh-value'\nexport default function Index() { return freshValue }\n");
+    write(&target, "lib/helper.ts", "import { fresh } from './fresh'\nexport const helper = () => fresh\n");
+    std::fs::create_dir_all(fixture.root.join("packages")).unwrap();
+    let link = fixture.root.join("packages/notes");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let watch = CompileWatch::default().with_client_packages(vec![notes(&link)]);
+    let (dev, first) =
+        DevNative::start(&fixture.root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+    let Err(errors) = &first.build else { panic!("the start built") };
+    assert!(errors.iter().any(|d| d.code == "unresolved_import"), "{errors:#?}");
+    let missing = dev.missing();
+    let absent = none_paths(&target, &missing, &["routes/fresh-value.ts", "routes/fresh-value.ios.ts"]);
+    assert!(absent.is_empty(), "{absent:?}: {missing:#?}");
+
+    // The route imports a module of the package whose own import fails.
+    write(&target, "routes/index.tsx", "import { helper } from '../lib/helper'\nexport default function Index() { return helper }\n");
+    let route = ferrobase_build::dev::FileChange { path: link.join("routes/index.tsx"), kind: ferrobase_build::dev::ChangeKind::Update };
+    assert!(dev.change(&[route]).await.build.is_err());
+    let missing = dev.missing();
+    assert!(none_paths(&target, &missing, &["lib/fresh.ts", "lib/fresh.ios.ts"]).is_empty(), "{missing:#?}");
+
+    std::fs::remove_file(&link).unwrap();
+    dev.change(&[ferrobase_build::dev::FileChange { path: link, kind: ferrobase_build::dev::ChangeKind::Delete }]).await;
+    let missing = dev.missing();
+    let below: Vec<&PathBuf> = missing.paths.keys().filter(|path| path.starts_with(&target)).collect();
+    assert!(below.is_empty(), "{missing:#?}");
+    dev.close().await.unwrap();
+}
+
 /// P8: a package that is a link to a directory outside the app serves its parts as P2 says.
 #[tokio::test]
 async fn a_linked_package_serves_its_parts() {
