@@ -16,7 +16,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 
 use crate::{
-    database::{Database, QueryError, WriterCommand, millis, newest_row_in_scope, scope_changes_on, scope_definition, storage},
+    database::{Database, QueryError, ScopePage, WriterCommand, millis, newest_row_in_scope, scope_changes_on, scope_definition, storage},
     names::{CollectionName, PackageName, RowId},
     schema::{FieldType, Schema},
 };
@@ -448,7 +448,12 @@ impl Database {
         })
     }
 
-    /// The rows of one scope that changed after `after` (ruling 19), in the order of their sequence numbers.
+    /// The rows of one scope that changed after `after` (ruling 19), in the order of their sequence numbers. `None` reads
+    /// from the start, and also lists the rows with `_seq` 0 (written by raw SQL, with no number).
+    ///
+    /// A page holds the rest of the commit of its last row. With `most`, it holds at most `most` + 1 rows in all: the
+    /// rows with `_seq` 0 can be each row of the scope, so a caller with a bound gets more than `most` rows when the scope
+    /// is over it, and never loads the whole scope.
     ///
     /// # Errors
     ///
@@ -459,12 +464,13 @@ impl Database {
         collection: &CollectionName,
         scope_column: &str,
         scope: &RowId,
-        after: u64,
+        after: Option<u64>,
         limit: usize,
+        most: Option<usize>,
     ) -> Result<ScopeChanges, QueryError> {
         let schema = self.schema();
-        let limit = limit.min(MAX_SCOPE_READ);
-        self.with_reader(|conn| scope_changes_on(conn, &schema, collection, scope_column, scope, after, limit).map(|(changes, _)| changes))
+        let page = ScopePage { after, limit: limit.min(MAX_SCOPE_READ), most };
+        self.with_reader(|conn| scope_changes_on(conn, &schema, collection, scope_column, scope, page).map(|(changes, _)| changes))
     }
 
     /// The departures from one scope after `after` (ruling 19), in the order of their sequence numbers.
@@ -547,8 +553,8 @@ impl Database {
     ) -> Result<(Vec<(RowId, u64)>, i32), QueryError> {
         let schema = self.schema();
         self.with_reader(|conn| {
-            scope_changes_on(conn, &schema, collection, scope_column, scope, 0, MAX_SCOPE_READ)
-                .map(|(changes, scans)| (changes.rows, scans))
+            let page = ScopePage { after: None, limit: MAX_SCOPE_READ, most: None };
+            scope_changes_on(conn, &schema, collection, scope_column, scope, page).map(|(changes, scans)| (changes.rows, scans))
         })
     }
 }

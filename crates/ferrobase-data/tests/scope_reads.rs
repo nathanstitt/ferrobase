@@ -121,7 +121,7 @@ impl Fx {
     }
 
     fn changes(&self, scope: &str, after: u64, limit: usize) -> ScopeChanges {
-        self.db.scope_changes(&name("events"), "calendar", &id(scope), after, limit).unwrap()
+        self.db.scope_changes(&name("events"), "calendar", &id(scope), Some(after), limit, None).unwrap()
     }
 
     fn departed(&self, column: &str, scope: &str, after: u64, limit: usize) -> Vec<(RowId, u64)> {
@@ -324,14 +324,55 @@ fn a_bad_name_is_refused() {
     let nothing = name("nothing");
     let scope = id("A");
     let events = name("events");
-    assert_eq!(fx.db.scope_changes(&events, "calendar", &scope, 0, 10).unwrap().rows.len(), 1);
-    assert!(matches!(fx.db.scope_changes(&nothing, "calendar", &scope, 0, 10), Err(QueryError::UnknownCollection(_))));
+    assert_eq!(fx.db.scope_changes(&events, "calendar", &scope, Some(0), 10, None).unwrap().rows.len(), 1);
+    assert!(matches!(fx.db.scope_changes(&nothing, "calendar", &scope, Some(0), 10, None), Err(QueryError::UnknownCollection(_))));
     assert!(matches!(fx.db.departed(&nothing, "calendar", &scope, 0, 10), Err(QueryError::UnknownCollection(_))));
     assert!(matches!(fx.db.newest_in_scope(&nothing, "calendar", &scope), Err(QueryError::UnknownCollection(_))));
     let unknown = |error: Result<_, QueryError>| matches!(error, Err(QueryError::InvalidExpression(ExprError::UnknownField(_))));
-    assert!(unknown(fx.db.scope_changes(&events, "colour", &scope, 0, 10).map(|_| ())));
+    assert!(unknown(fx.db.scope_changes(&events, "colour", &scope, Some(0), 10, None).map(|_| ())));
     assert!(unknown(fx.db.departed(&events, "colour", &scope, 0, 10).map(|_| ())));
     assert!(unknown(fx.db.newest_in_scope(&events, "colour", &scope).map(|_| ())));
     assert!(fx.db.departed(&events, "calendar", &scope, 0, 10).is_ok());
     assert!(fx.db.newest_in_scope(&events, "calendar", &scope).is_ok());
+}
+
+/// Fix A: a row that raw SQL wrote has `_seq` 0. A read from the start (`after` = `None`, a DAV first sync) lists it with
+/// the written row; a read after a number lists only rows above it.
+#[test]
+fn a_read_from_the_start_lists_a_row_with_seq_0() {
+    let fx = open();
+    let (raw, calendar) = (test_id("raw"), test_id("A"));
+    fx.db
+        .with_writer(move |conn| {
+            conn.execute("INSERT INTO cal_events (id, title, calendar) VALUES (?1, 't', ?2)", [raw, calendar]).unwrap();
+        })
+        .unwrap();
+    let seq = fx.write(vec![event("written", "A", None)]);
+    let ids = |changes: ScopeChanges| changes.rows.into_iter().map(|(id, _)| id).collect::<std::collections::BTreeSet<_>>();
+    let read = |after: Option<u64>| ids(fx.db.scope_changes(&name("events"), "calendar", &id("A"), after, 10, None).unwrap());
+    assert_eq!(read(None), [id("raw"), id("written")].into_iter().collect());
+    // The twin: `Some(0)` is a read after 0, which does not list a row with `_seq` 0.
+    assert_eq!(read(Some(0)), [id("written")].into_iter().collect());
+    assert_eq!(read(Some(seq - 1)), [id("written")].into_iter().collect());
+}
+
+/// Fix A: each row that raw SQL wrote has `_seq` 0, so a full page that ends at 0 is followed by the rest of that number,
+/// which can be the whole scope. With `most`, the read stops at `most` + 1 rows; with no bound, it gives each row.
+#[test]
+fn the_rest_of_a_page_at_seq_0_stops_one_row_past_most() {
+    let fx = open();
+    let calendar = test_id("A");
+    fx.db
+        .with_writer(move |conn| {
+            for index in 0..6 {
+                let raw = test_id(&format!("raw{index}"));
+                conn.execute("INSERT INTO cal_events (id, title, calendar) VALUES (?1, 't', ?2)", [raw, calendar.clone()]).unwrap();
+            }
+        })
+        .unwrap();
+    let read = |most: Option<usize>| fx.db.scope_changes(&name("events"), "calendar", &id("A"), None, 2, most).unwrap().rows.len();
+    assert_eq!(read(Some(3)), 4, "a page with a bound of 3 stops at 4 rows");
+    assert_eq!(read(Some(10)), 6, "a bound above the scope gives each row");
+    assert_eq!(read(None), 6, "no bound gives the whole rest of the number");
+    assert_eq!(read(Some(0)), 2, "a page is never cut below its limit");
 }

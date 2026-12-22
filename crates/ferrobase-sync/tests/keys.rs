@@ -794,8 +794,7 @@ async fn keys_a_storage_error_of_an_add_is_storage_with_the_subscription_id_and_
     // Text that is not UTF-8, written outside capture.
     server
         .database
-        .with_writer(|conn| conn.execute("UPDATE notes_items SET title = CAST(x'ff' AS TEXT) WHERE id = ?1", [id("i3")]))
-        .unwrap()
+        .behind_the_writer(|conn| conn.execute("UPDATE notes_items SET title = CAST(x'ff' AS TEXT) WHERE id = ?1", [id("i3")]))
         .unwrap();
     let message = server.rows_of(&alice(), ITEMS, &json!({"team": {"_eq": id("t2")}})).unwrap_err().to_string();
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;
@@ -820,25 +819,30 @@ async fn keys_the_limits_of_a_set_count_each_value_once_and_a_refused_add_change
     let value = |index: usize| id(&format!("v{index}"));
     // Three values of 26 bytes: 78 bytes.
     let server = serve_with(Limits { key_values: 3, key_set_bytes: 80, ..Limits::default() }).await;
+    // No commit comes: the number is the one that the raw SQL of the start left.
+    let start = server.database.seq().unwrap();
     let mut client = Client::connect(server.port, &id("alice")).await;
     let sub =
         |sub: &str, values: Vec<String>| json!({"t": "sub", "id": sub, "collection": ITEMS, "keys": {"field": "team", "values": values}});
     client.send(sub("big", vec![value(1), value(2), value(3), value(4)])).await;
     assert_eq!(client.next().await, limited(failure("invalid_keys", "a key subscription holds at most 3 values", "big"), "set"));
     client.send(sub("k", vec![value(1), value(2), value(1), value(3)])).await;
-    assert_eq!(client.next().await, snapshot("k", json!([]), 0));
+    assert_eq!(client.next().await, snapshot("k", json!([]), start));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": [value(4), value(1)]})).await;
     assert_eq!(client.next().await, limited(keys_failure("invalid_keys", "a key subscription holds at most 3 values", "k", 1), "set"));
     // The limit counts the set after the remove.
     client.send(json!({"t": "keys", "sub": "k", "n": 2, "remove": [value(3)], "add": [value(4), value(4)]})).await;
-    assert_eq!(client.next().await, json!({"t": "keyed", "sub": "k", "n": 2, "seq": 0, "values": [value(4)], "rows": [], "full": true}));
+    assert_eq!(
+        client.next().await,
+        json!({"t": "keyed", "sub": "k", "n": 2, "seq": start, "values": [value(4)], "rows": [], "full": true})
+    );
 
     let server = serve_with(Limits { key_set_bytes: 60, ..Limits::default() }).await;
     let mut client = Client::connect(server.port, &id("alice")).await;
     client.send(sub("big", vec![value(1), value(2), value(3)])).await;
     assert_eq!(client.next().await, limited(failure("invalid_keys", "a key subscription holds at most 60 bytes of values", "big"), "set"));
     client.send(sub("k", vec![value(1), value(2), value(2)])).await;
-    assert_eq!(client.next().await, snapshot("k", json!([]), 0));
+    assert_eq!(client.next().await, snapshot("k", json!([]), server.database.seq().unwrap()));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": [value(3)]})).await;
     assert_eq!(
         client.next().await,
@@ -914,32 +918,34 @@ async fn keys_a_keys_frame_with_lists_at_the_bound_is_handled() {
 #[tokio::test]
 async fn keys_the_key_values_of_a_connection_are_bounded() {
     let server = serve_with(Limits { key_values: 4, connection_key_values: 5, ..Limits::default() }).await;
+    // No commit comes: the number is the one that the raw SQL of the start left.
+    let start = server.database.seq().unwrap();
     let mut client = Client::connect(server.port, &id("alice")).await;
     let message = "the key subscriptions of a connection hold at most 5 values; send unsub or remove values first";
     let sub =
         |sub: &str, values: Vec<String>| json!({"t": "sub", "id": sub, "collection": ITEMS, "keys": {"field": "team", "values": values}});
     client.send(sub("a", other_values("a", 3))).await;
-    assert_eq!(client.next().await, snapshot("a", json!([]), 0));
+    assert_eq!(client.next().await, snapshot("a", json!([]), start));
     client.send(sub("b", other_values("b", 3))).await;
     assert_eq!(client.next().await, limited(failure("invalid_keys", message, "b"), "connection"));
     client.send(sub("b", other_values("b", 2))).await;
-    assert_eq!(client.next().await, snapshot("b", json!([]), 0));
+    assert_eq!(client.next().await, snapshot("b", json!([]), start));
     client.send(json!({"t": "keys", "sub": "a", "n": 1, "add": other_values("c", 1)})).await;
     assert_eq!(client.next().await, limited(keys_failure("invalid_keys", message, "a", 1), "connection"));
     // The count is of the sets after the remove.
     client.send(json!({"t": "keys", "sub": "a", "n": 2, "remove": other_values("a", 1), "add": other_values("c", 1)})).await;
     assert_eq!(
         client.next().await,
-        json!({"t": "keyed", "sub": "a", "n": 2, "seq": 0, "values": other_values("c", 1), "rows": [], "full": true})
+        json!({"t": "keyed", "sub": "a", "n": 2, "seq": start, "values": other_values("c", 1), "rows": [], "full": true})
     );
     client.send(json!({"t": "keys", "sub": "b", "n": 1, "remove": other_values("b", 1)})).await;
     client.send(sub("e", other_values("e", 1))).await;
-    assert_eq!(client.next().await, snapshot("e", json!([]), 0));
+    assert_eq!(client.next().await, snapshot("e", json!([]), start));
     client.send(sub("f", other_values("f", 1))).await;
     assert_eq!(client.next().await, limited(failure("invalid_keys", message, "f"), "connection"));
     client.send(json!({"t": "unsub", "id": "b"})).await;
     client.send(sub("f", other_values("f", 1))).await;
-    assert_eq!(client.next().await, snapshot("f", json!([]), 0));
+    assert_eq!(client.next().await, snapshot("f", json!([]), start));
 }
 
 /// An answer above `MAX_SNAPSHOT_ROWS` is `too_many_rows`: for a `sub` nothing is kept; for an `add` the

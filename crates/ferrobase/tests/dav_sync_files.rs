@@ -356,6 +356,33 @@ fn roots_do_not_sync() {
     assert!(answer.xml().contains("<D:supported-report-set/>"), "{}", answer.xml());
 }
 
+/// Fix A: a migration with only SQL changes rows with no sequence number (a raw UPDATE keeps the old `_seq`, a raw INSERT
+/// writes `_seq` 0). After it, the old token is 403 `valid-sync-token` (the horizon rose), a first sync lists the raw row
+/// beside the other members, and the ctag changes. The database id stays: there is no data step.
+#[test]
+fn an_sql_only_migration_refuses_old_tokens_and_lists_raw_rows() {
+    let dav = DavApp::start();
+    let ann = dav.client(ANN);
+    let base = ann_shared(&dav);
+    let (_, token) = sync(&ann, &base, None);
+    let first_ctag = ctag(&ann, &base);
+    let database = database_id(&dav);
+    let (file_a, raw, owner, folder) = (&dav.seeded.file_a, test_id("raw.txt"), &dav.seeded.ann, &dav.seeded.shared_folder);
+    let migration = format!(
+        "-- ferrobase migration, format 1\n-- up\nUPDATE drive_items SET name = 'renamed.txt' WHERE id = '{file_a}';\n\
+         INSERT INTO drive_items (id, is_folder, name, owner, parent) VALUES ('{raw}', 0, 'raw.txt', '{owner}', '{folder}');\n\
+         -- down\nDELETE FROM drive_items WHERE id = '{raw}';\nUPDATE drive_items SET name = 'a.txt' WHERE id = '{file_a}';\n"
+    );
+    std::fs::write(dav.app.path().join("packages/drive/migrations/0002_raw.sql"), migration).unwrap();
+    let dav = dav.restart(&[]);
+    let ann = dav.client(ANN);
+    assert_refused(&report(&ann, &base, Some(&token), "1", None), 403, "valid-sync-token", "a token from before the migration");
+    let (members, _) = sync(&ann, &base, None);
+    assert_eq!(members, expect(&base, &[("renamed.txt", 200), ("b.txt", 200), ("c.pdf", 200), ("raw.txt", 200)]));
+    assert_ne!(ctag(&ann, &base), first_ctag, "the ctag after the migration");
+    assert_eq!(database_id(&dav), database, "the database id stays");
+}
+
 /// Y6 (spec 17.3): the `getctag` of `Shared/` changes after an update of a child, after a departure and after a change of
 /// the folder row itself, and not after a change in another folder.
 #[test]

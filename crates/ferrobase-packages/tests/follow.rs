@@ -280,3 +280,19 @@ async fn a_waiting_follow_wakes_at_an_install() {
     let ended = tokio::time::timeout(HANG_GUARD, task).await.map(|joined| joined.unwrap());
     assert_eq!(ended, Ok(Err(FollowError::CollectionsChanged)));
 }
+
+/// Fix A: a follow that waits in `next` wakes after a `with_writer` change of a followed row (no `_seq`, no commit) and
+/// gets `BelowHorizon` at the number after the change, so the package reads in full and does not miss it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_follow_wakes_at_a_raw_change_and_is_below_the_horizon() {
+    let fx = open();
+    let seq = fx.write(vec![item("fb/items", "i-1")]);
+    let mut follow = fx.follow();
+    let mut waits = follow.waits();
+    let task = ferrobase_spawn::spawn(async move { follow.next().await });
+    tokio::time::timeout(HANG_GUARD, waits.wait_for(|count| *count >= 1)).await.expect("the follow did not wait").unwrap();
+    let id = test_id("i-1");
+    fx.db.with_writer(move |conn| conn.execute(r#"UPDATE "fb_items" SET "title" = 'x' WHERE "id" = ?1"#, [id]).unwrap()).unwrap();
+    let ended = tokio::time::timeout(HANG_GUARD, task).await.map(|joined| joined.unwrap());
+    assert_eq!(ended, Ok(Err(FollowError::BelowHorizon { horizon: seq + 1 })));
+}
