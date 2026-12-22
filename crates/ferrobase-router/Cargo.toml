@@ -72,6 +72,8 @@ nix = { version = "=0.30.1", default-features = false, features = ["user", "fs",
 ferrobase-router = { path = ".", features = ["test-support"] }
 # `tests/settings.rs`: the `warn` of the uid checks.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# `tests/org_ops.rs` G1: the parts of the one-time link of a create.
+url.workspace = true
 # `tests/admin.rs`: the `TestClock` of the request limit and `HANG_GUARD` (a dev-dependency only, ruling 54: it pulls in
 # `ferrobase-js`).
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }

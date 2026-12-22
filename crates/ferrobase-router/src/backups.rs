@@ -7,17 +7,18 @@
 use std::time::Duration;
 
 use ferrobase_config::CronSpec;
+use ferrobase_sync::time::Timer;
 use serde_json::{Value, json};
 
 use crate::{
     org_files::OrgFiles,
     settings::RouterSettings,
     store::OrgRow,
-    supervise::client::{ShardClient, ShardRefusal},
+    supervise::client::{LONG_LIMIT, ShardClient, ShardRefusal},
 };
 
-/// The longest wait of a park for its backup (the limit of a control op of the shard client).
-pub const BACKUP_WAIT: Duration = Duration::from_secs(600);
+/// The longest wait of a park for its backup: one constant with the limit of a control op of the shard client.
+pub const BACKUP_WAIT: Duration = LONG_LIMIT;
 
 /// The time after a failed backup before the next try (prep R-6).
 pub const BACKUP_RETRY: Duration = Duration::from_secs(30 * 60);
@@ -73,12 +74,27 @@ pub fn schedule_of(row: &OrgRow, settings: &RouterSettings) -> Result<Option<Str
 }
 
 /// The backup of the open org `slug` before its park, with the schedule `schedule` at the clock time `now_ms`: the
-/// newest set of `backup.list`, and `backup.now` when it is due again or there is no set.
+/// newest set of `backup.list`, and `backup.now` when it is due again or there is no set. The whole of it waits at
+/// most [`BACKUP_WAIT`] on `timer` (M3).
 ///
 /// # Errors
 ///
 /// A [`BackupError`]: the org stays open.
-pub async fn before_close(client: &ShardClient, slug: &str, schedule: Option<&str>, now_ms: i64) -> Result<BeforeClose, BackupError> {
+pub async fn before_close(
+    client: &ShardClient,
+    slug: &str,
+    schedule: Option<&str>,
+    now_ms: i64,
+    timer: &dyn Timer,
+) -> Result<BeforeClose, BackupError> {
+    tokio::select! {
+        done = backup_if_due(client, slug, schedule, now_ms) => done,
+        () = timer.sleep(BACKUP_WAIT) => Err(BackupError::Control { op: "backup", code: "timed_out".to_string() }),
+    }
+}
+
+/// [`before_close`] with no bound of its own.
+async fn backup_if_due(client: &ShardClient, slug: &str, schedule: Option<&str>, now_ms: i64) -> Result<BeforeClose, BackupError> {
     let Some(schedule) = schedule else { return Ok(BeforeClose::Off) };
     let spec = CronSpec::parse(schedule).map_err(|error| BackupError::Schedule(error.to_string()))?;
     let list = call(client, slug, "backup.list").await?;

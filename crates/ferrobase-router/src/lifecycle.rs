@@ -773,11 +773,37 @@ impl OrgHold {
     ///
     /// A [`GetError`] of the open.
     pub async fn open(&self) -> Result<ShardHandle, GetError> {
-        let open = self.inner.open_locked(&self.entry, true).await?;
+        self.open_as(Opener::Op).await
+    }
+
+    /// [`OrgHold::open`] by the package operation of the org, whose own row has no end yet: the only open that an
+    /// operation with no end does not stop (I1).
+    ///
+    /// # Errors
+    ///
+    /// A [`GetError`] of the open.
+    pub async fn open_in_operation(&self) -> Result<ShardHandle, GetError> {
+        self.open_as(Opener::OwnOperation).await
+    }
+
+    /// The open of the org by `opener`.
+    async fn open_as(&self, opener: Opener) -> Result<ShardHandle, GetError> {
+        let open = self.inner.open_locked(&self.entry, opener).await?;
         let handle = open.handle.clone();
         self.inner.set_open(&self.entry, open);
         Ok(handle)
     }
+}
+
+/// What opens an org.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    /// A request (or a hook of an admin op that opens the org as a request does).
+    Request,
+    /// An operation of the router (rulings 20 and 21): a `provisioning` org and a hidden org open too.
+    Op,
+    /// The package operation of the org, whose row has no end yet.
+    OwnOperation,
 }
 
 impl Drop for OrgHold {
@@ -842,7 +868,7 @@ async fn run_open(inner: Arc<Inner>, entry: Arc<Entry>, attempt: u64) {
     if !matches!(entry.state().route, Route::Opening(current) if current == attempt) {
         return;
     }
-    match inner.open_locked(&entry, false).await {
+    match inner.open_locked(&entry, Opener::Request).await {
         Ok(open) => inner.set_open(&entry, open),
         Err(error) => entry.fail(attempt, error),
     }
@@ -871,7 +897,7 @@ impl Inner {
         }
         .await;
         let opened = match built {
-            Ok(_) => self.open_locked(&entry, false).await.map_err(|error| HookError(format!("the open failed: {error}"))),
+            Ok(_) => self.open_locked(&entry, Opener::Request).await.map_err(|error| HookError(format!("the open failed: {error}"))),
             Err(error) => Err(error),
         };
         match opened {
@@ -914,17 +940,19 @@ impl Inner {
         } else {
             tracing::warn!(org = %slug, shard = %handle.name, "a shard that still held the org ended; its directory goes back");
         }
+        // The event comes before the release: the stop of the router waits for the release of each org, so after the
+        // stop each end has its event (K5).
+        if let Some(id) = ended_open {
+            // A stop of the router is no crash (C3).
+            let kind = exit.as_ref().map_or("crash", end_kind);
+            self.event(&id, kind, Some(&handle.name)).await;
+        }
         if self.pending().contains_key(slug) {
             self.placement.release(slug, handle.generation);
             self.emit(|| LifeEvent::Released { slug: slug.to_string(), given_back: false });
         } else {
             // A failed give back has its line and keeps the slot taken.
             let _ = self.release(slug, handle).await;
-        }
-        if let Some(id) = ended_open {
-            // A stop of the router is no crash (C3).
-            let kind = exit.as_ref().map_or("crash", end_kind);
-            self.event(&id, kind, Some(&handle.name)).await;
         }
     }
 
@@ -1045,9 +1073,11 @@ impl Inner {
         entry.set(Route::Open(open));
     }
 
-    /// The open of the org of `entry`; the caller holds the org lock. With `for_op` (an operation of the router, rulings
-    /// 20 and 21) a `provisioning` org and a hidden org open too.
-    async fn open_locked(&self, entry: &Entry, for_op: bool) -> Result<OpenParts, GetError> {
+    /// The open of the org of `entry` by `opener`; the caller holds the org lock. For an operation of the router
+    /// (rulings 20 and 21) a `provisioning` org and a hidden org open too. An org with an operation with no end opens
+    /// only for that operation (I1): its restore did not end.
+    async fn open_locked(&self, entry: &Entry, opener: Opener) -> Result<OpenParts, GetError> {
+        let for_op = opener != Opener::Request;
         let slug = entry.slug.as_str();
         if self.halted() {
             tracing::info!(org = %slug, "the root helper is lost or recovers; the org does not open now");
@@ -1066,6 +1096,20 @@ impl Inner {
                 return Err(unavailable());
             }
         };
+        if opener != Opener::OwnOperation {
+            match self.store.has_open_operation(&row.id).await {
+                Ok(false) => {}
+                // The failed restore has its own `error` line; each refused open has an `info` line.
+                Ok(true) => {
+                    tracing::info!(org = %slug, "the org has an operation with no end (its restore did not end); it does not open");
+                    return Err(unavailable());
+                }
+                Err(error) => {
+                    tracing::error!(org = %slug, error = %error, "the store cannot read the operations of an org for its open");
+                    return Err(unavailable());
+                }
+            }
+        }
         let (Some(plan), Some(app_dir)) = (self.settings.plans.get(&row.plan), self.settings.app_dirs.get(&row.app)) else {
             tracing::error!(org = %slug, plan = %row.plan, app = %row.app, "router.toml has no plan or no app of the org; it does not open");
             return Err(unavailable());

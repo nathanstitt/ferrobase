@@ -369,7 +369,7 @@ pub struct Admin {
     timer: Arc<dyn Timer>,
     /// The lock of each slug that an op changes now (the lock of [`AdminHooks`]): the check, the change and the hook of
     /// one op are one step for the other ops on that slug. An entry goes when no op holds or waits for it.
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Arc<SlugLocks>,
     /// The count of the waits for a slug lock that started: a test waits on it.
     lock_waits: tokio::sync::watch::Sender<u64>,
     /// The slugs of the orgs with the status `purging` at the start: their purge goes on (Task 9).
@@ -404,7 +404,7 @@ impl Admin {
             apps: settings.app_dirs.keys().cloned().collect(),
             hooks,
             timer,
-            locks: Mutex::new(HashMap::new()),
+            locks: Arc::new(Mutex::new(HashMap::new())),
             lock_waits: tokio::sync::watch::Sender::new(0),
             resume_purges,
             heads: tokio::sync::watch::Sender::new(0),
@@ -437,25 +437,25 @@ impl Admin {
     }
 
     /// Takes the lock of `slug`: it waits while another op on that slug runs; an op on another slug does not wait.
-    async fn lock_slug(&self, slug: &str) -> SlugLock<'_> {
+    async fn lock_slug(&self, slug: &str) -> SlugLock {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(locks.entry(slug.to_owned()).or_default())
         };
         self.lock_waits.send_modify(|count| *count += 1);
         let guard = lock.lock_owned().await;
-        SlugLock { locks: &self.locks, slug: slug.to_owned(), guard: Some(guard) }
+        SlugLock { locks: Arc::clone(&self.locks), slug: slug.to_owned(), guard: Some(guard) }
     }
 
     /// Takes the lock of `slug` when no other op holds it; `None` else (a package operation is `busy`, ruling 20).
-    fn try_lock_slug(&self, slug: &str) -> Option<SlugLock<'_>> {
+    fn try_lock_slug(&self, slug: &str) -> Option<SlugLock> {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(locks.entry(slug.to_owned()).or_default())
         };
         // A failed try means another op holds the entry: it stays for that op, which removes it at its end.
         let guard = lock.try_lock_owned().ok();
-        Some(SlugLock { locks: &self.locks, slug: slug.to_owned(), guard: Some(guard?) })
+        Some(SlugLock { locks: Arc::clone(&self.locks), slug: slug.to_owned(), guard: Some(guard?) })
     }
 
     /// The slugs of the orgs whose purge a restart cut: the router goes on with each (Task 9).
@@ -530,31 +530,46 @@ impl Admin {
         if !self.apps.contains(app) {
             return Err(AdminError::new("unknown_app", 400, format!("router.toml has no app {app}")));
         }
-        let _lock = self.lock_slug(slug).await;
-        let org = match self.store.org_by_slug(slug).await? {
-            None => {
-                let new = NewOrg { slug: slug.to_owned(), plan: plan.to_owned(), app: app.to_owned(), hidden: false };
-                self.store.create_org(new, self.timer.now_ms()).await?
-            }
-            Some(row) if row.status == OrgStatus::Provisioning && !row.purged && row.plan == plan && row.app == app => row,
-            Some(_) => return Err(StoreError::SlugTaken.into()),
-        };
-        let owner = self.hooks.on_create(&org, owner_email).await?;
-        self.store.change_org(slug, OrgChange::Status(OrgStatus::Active), "created", self.timer.now_ms(), None).await?;
-        Ok(json!({ "org": org_view(&self.org(slug).await?), "owner": owner }))
+        let lock = self.lock_slug(slug).await;
+        let (store, hooks, timer) = (self.store.clone(), Arc::clone(&self.hooks), Arc::clone(&self.timer));
+        let (slug, plan, app, owner_email) = (slug.to_owned(), plan.to_owned(), app.to_owned(), owner_email.to_owned());
+        // M6: the lock of the slug goes with the task of the create, so a client that goes away does not free the org
+        // while the create runs.
+        let task = ferrobase_spawn::spawn(async move {
+            let _lock = lock;
+            let org = match store.org_by_slug(&slug).await? {
+                None => {
+                    let new = NewOrg { slug: slug.clone(), plan: plan.clone(), app: app.clone(), hidden: false };
+                    store.create_org(new, timer.now_ms()).await?
+                }
+                Some(row) if row.status == OrgStatus::Provisioning && !row.purged && row.plan == plan && row.app == app => row,
+                Some(_) => return Err(StoreError::SlugTaken.into()),
+            };
+            let owner = hooks.on_create(&org, &owner_email).await?;
+            store.change_org(&slug, OrgChange::Status(OrgStatus::Active), "created", timer.now_ms(), None).await?;
+            Ok::<Value, AdminError>(json!({ "org": org_view(&org_of(&store, &slug).await?), "owner": owner }))
+        });
+        task.await.map_err(|error| op_stopped(&error))?
     }
 
     /// `org package` (ruling 20) of an `active` org: `busy` while another op on the slug runs.
     async fn package(&self, slug: &str, op: &PackageOp) -> Result<Value, AdminError> {
-        let Some(_lock) = self.try_lock_slug(slug) else {
+        let Some(lock) = self.try_lock_slug(slug) else {
             return Err(AdminError::new("busy", 409, format!("an operation of the org {slug} runs; try again after it")));
         };
-        let org = self.org(slug).await?;
-        if org.purged || org.status != OrgStatus::Active {
-            return Err(AdminError::bad_status(&org, "org package", "active"));
-        }
-        let operation = self.hooks.on_package(&org, op).await?;
-        Ok(json!({ "org": org_view(&self.org(slug).await?), "operation": operation }))
+        let (store, hooks, slug, op) = (self.store.clone(), Arc::clone(&self.hooks), slug.to_owned(), op.clone());
+        // M6: the lock of the slug goes with the task of the operation, so a client that goes away does not free the org
+        // while the operation runs: a second operation stays `busy`.
+        let task = ferrobase_spawn::spawn(async move {
+            let _lock = lock;
+            let org = org_of(&store, &slug).await?;
+            if org.purged || org.status != OrgStatus::Active {
+                return Err(AdminError::bad_status(&org, "org package", "active"));
+            }
+            let operation = hooks.on_package(&org, &op).await?;
+            Ok::<Value, AdminError>(json!({ "org": org_view(&org_of(&store, &slug).await?), "operation": operation }))
+        });
+        task.await.map_err(|error| op_stopped(&error))?
     }
 
     /// The org `slug`.
@@ -615,13 +630,16 @@ impl Admin {
 
 /// The held lock of one slug. Its drop frees the lock, and removes the entry of the slug when no other op holds or
 /// waits for it, so the map does not grow with the slugs of refused requests.
-struct SlugLock<'a> {
-    locks: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+struct SlugLock {
+    locks: Arc<SlugLocks>,
     slug: String,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-impl Drop for SlugLock<'_> {
+/// The lock of each slug that an op changes now.
+type SlugLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+impl Drop for SlugLock {
     fn drop(&mut self) {
         // The guard holds one clone of the lock: it goes first, so the count below sees only the map and the others.
         drop(self.guard.take());
@@ -631,6 +649,16 @@ impl Drop for SlugLock<'_> {
             locks.remove(&self.slug);
         }
     }
+}
+
+/// The org `slug` of `store`.
+async fn org_of(store: &Store, slug: &str) -> Result<OrgRow, AdminError> {
+    Ok(store.org_by_slug(slug).await?.ok_or(StoreError::UnknownOrg)?)
+}
+
+/// The error of an op whose task stopped (the router stops).
+fn op_stopped(error: &tokio::task::JoinError) -> AdminError {
+    AdminError::new("stopped", 503, format!("the operation stopped: {error}"))
 }
 
 /// The error of a failed hook: the change of the store stays.

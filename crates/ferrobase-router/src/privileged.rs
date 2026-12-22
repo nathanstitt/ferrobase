@@ -282,15 +282,24 @@ impl Privileged {
         }
     }
 
-    /// The reap of leftover shards (rulings 19 and 46): `Direct` runs it; `Helper` gives the `reaped` pids of the last
-    /// `Hello` (the helper ran it before that answer).
+    /// The reap of leftover shards (rulings 19 and 46) and, in `Direct` mode, of leftover jobs (R-9-2): `Direct` runs it;
+    /// `Helper` gives the `reaped` pids of the last `Hello` (the helper ran it before that answer, and it ends its jobs
+    /// itself when the router dies, ruling 40). The start runs it before the resume, so before any restore.
     ///
     /// # Errors
     ///
     /// None in this part; the type leaves room for a later error.
     pub async fn reap(&self) -> Result<Vec<u32>, PrivError> {
         match self {
-            Privileged::Direct(direct) => Ok(direct.engine.reap().await),
+            Privileged::Direct(direct) => {
+                let mut reaped = direct.engine.reap().await;
+                let root = Arc::clone(&direct.engine.root);
+                match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root)).await {
+                    Ok(jobs) => reaped.extend(jobs),
+                    Err(error) => tracing::warn!(error = %error, "the reap of leftover jobs stopped"),
+                }
+                Ok(reaped)
+            }
             Privileged::Helper(client) => Ok(client.reaped()),
         }
     }
@@ -398,9 +407,22 @@ impl Direct {
     /// Starts the child of `form`; a drop of its handle stops it.
     fn spawn(&self, form: &SpawnForm) -> Result<ChildHandle, PrivError> {
         let (id, started) = self.engine.spawn(0, form)?;
+        // R-9-2: a build or a package job gets a pid file, so the next start kills it when this router is killed. (A
+        // shard has its own pid file, `run/<shard>/<generation>.pid`.) In `Helper` mode the helper ends its children
+        // when the router dies (ruling 40).
+        let job = !matches!(form, SpawnForm::Shard { .. });
+        if job {
+            match crate::jobs::write(&self.engine.root, started.pid) {
+                Ok(()) => tracing::info!(pid = started.pid, pid_file = cfg!(target_os = "linux"), "a job started"),
+                Err(error) => {
+                    tracing::warn!(pid = started.pid, error = %error, "the pid file of a job cannot be written; a kill of the router can leave the job");
+                }
+            }
+        }
         let (mut exit_tx, exit) = oneshot::channel();
         let control = started.control.clone();
         let mut started_exit = started.exit;
+        let (root, pid) = (Arc::clone(&self.engine.root), started.pid);
         ferrobase_spawn::spawn(async move {
             let ended = tokio::select! {
                 end = &mut started_exit => Some(end),
@@ -414,6 +436,12 @@ impl Direct {
                 None => {
                     let _ = control.send(crate::child::ChildCmd::Stop);
                     let _ = started_exit.await;
+                }
+            }
+            if job {
+                let removed = ferrobase_spawn::spawn_blocking(move || crate::jobs::remove(&root, pid)).await;
+                if !matches!(removed, Ok(Ok(()))) {
+                    tracing::warn!(pid, "the pid file of a job that ended cannot be removed; the next start removes it");
                 }
             }
         });
@@ -615,6 +643,10 @@ impl HelperClient {
             // An exchange in flight holds the lock until its answer or its error.
             let mut stream = old.lock().await;
             let _ = tokio::io::AsyncWriteExt::shutdown(&mut *stream).await;
+            // The helper ends the old session and then closes the connection; a `Hello` before that end gets `busy`.
+            // A lost helper gives the end (or an error) at once.
+            let mut rest = [0_u8; 512];
+            while matches!(tokio::io::AsyncReadExt::read(&mut *stream, &mut rest).await, Ok(1..)) {}
         }
         let mut session = hello(&self.root, &self.want, self.expect).await?;
         let reaped = session.reaped.clone();

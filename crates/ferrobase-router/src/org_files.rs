@@ -1,7 +1,8 @@
 //! The org files (plan 9-2, rulings 7, 10, 11 and 53): `<root>/orgs/<slug>/runtime/set.json` and
 //! `<root>/orgs/<slug>/runtime/operator.env`, which the build and the open of an org read.
 //!
-//! `set` holds the plan's `set`, `http.publicUrl` of the slug, the S3 prefixes of the org, and each process ceiling that
+//! `set` holds the plan's `set`, `http.publicUrl` of the slug, `auth.urls.reset` of the app's `resetPath` on that
+//! origin (when the app has one, and the plan's `set` does not give it), the S3 prefixes of the org, and each process ceiling that
 //! is a key of the org ([`CEILINGS`]): the plan's value, else the default of the core with the sizes of the shard, so
 //! that a file of the org cannot raise it (prep R-4). `operator.env` is `<root>/operator.env` (all orgs) and then
 //! `<root>/control/orgs/<slug>.env` (it wins; ruling 53), with the `FERROBASE_*` names only; the master key
@@ -20,6 +21,9 @@ use crate::{
     settings::{PlanSettings, RouterSettings, Scheme, ShardsSettings},
     store::OrgRow,
 };
+
+/// The key of the URL template of a password reset link of the core.
+pub const RESET_URL_KEY: &str = "auth.urls.reset";
 
 /// The name of the file of `set` in `orgs/<slug>/runtime/`.
 pub const SET_FILE: &str = "set.json";
@@ -226,6 +230,11 @@ impl OrgFiles {
     pub fn set_of(row: &OrgRow, plan: &PlanSettings, settings: &RouterSettings) -> BTreeMap<String, String> {
         let mut set: BTreeMap<String, String> =
             ceiling_defaults(&settings.shards).into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+        // Ruling R-9-3: the reset link of the app on the origin of the org. The plan's `set` and the env file of the org
+        // win, in the order of the core.
+        if let Some(path) = settings.app_reset_paths.get(&row.app) {
+            set.insert(RESET_URL_KEY.to_string(), format!("{}{path}", OrgFiles::public_url(&row.slug, settings)));
+        }
         set.extend(plan.set.iter().map(|(key, value)| (key.clone(), value.clone())));
         // Ruling 7 (prep D5): a plan's prefix is a base only, and each org always gets its own prefix, so that the
         // credentials of the operator never reach the objects of another org, also when a file of the org names a bucket.

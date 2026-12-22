@@ -26,13 +26,13 @@ use ferrobase_router::{
     front::Front,
     helper::{self, GiveFault, HelperConfig, checks::HelloFields, wire::Request},
     idle::Idle,
-    lifecycle::{Lifecycle, RouteState},
+    lifecycle::{GetError, Lifecycle, RouteState},
     packages::{OPERATION_DONE, OPERATION_RESTORED, OrgOps, copy_bound, copy_data, pre_op_dir},
     place::Placement,
     privileged::{Code, Direct, Expect, HelperClient, PrivError, Privileged, sha256_file},
     root::Root,
     settings::{COPY_MAX_MB_FACTOR, PrivMode, RouterSettings},
-    store::{NewOrg, OrgChange, OrgStatus, Store},
+    store::{NewOrg, OrgChange, OrgStatus, STORE_FILE, Store},
     supervise::Shards,
     uids::{GiveTarget, Owner},
 };
@@ -75,7 +75,7 @@ package)
     if [ -f "$gates/fail-package" ]; then echo '{"ok":false,"error":{"code":"package_failed"}}'; exit 1; fi
     if [ -f "$gates/hang-package" ]; then
         trap '' TERM
-        if [ -p "$gates/package-started" ]; then echo started > "$gates/package-started"; fi
+        if [ -p "$gates/package-started" ]; then echo $$ > "$gates/package-started"; fi
         exec sleep 300
     fi ;;
 esac
@@ -98,6 +98,7 @@ struct World {
     settings: Arc<RouterSettings>,
     store: Store,
     lifecycle: Lifecycle,
+    shards: Shards,
     front: Front,
     idle: Idle,
     ops: OrgOps,
@@ -157,6 +158,11 @@ impl World {
 
     /// As [`World::start_in`], with the more lines `builds` of the table `[builds]`.
     async fn start_full(mode: Mode, parent: Arc<tempfile::TempDir>, fresh: bool, builds: &str) -> World {
+        World::start_with(mode, parent, fresh, builds, None).await
+    }
+
+    /// As [`World::start_full`], with `apps.one.resetPath` = `reset_path` when it is given.
+    async fn start_with(mode: Mode, parent: Arc<tempfile::TempDir>, fresh: bool, builds: &str, reset_path: Option<&str>) -> World {
         let root = parent.path().join("root");
         let gates = parent.path().join("gates");
         let app = parent.path().join("fixture").join("app");
@@ -178,13 +184,16 @@ impl World {
         if mode == Mode::Helper {
             shards.push_str(&format!("uidBase = {UID_BASE}\nuidRange = {UID_RANGE}\n"));
         }
+        let one = match reset_path {
+            Some(path) => format!("{{ dir = \"{}\", resetPath = \"{path}\" }}", app.display()),
+            None => format!("\"{}\"", app.display()),
+        };
         let text = format!(
             "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n\
-             [apps]\none = \"{}\"\n\n[plans.basic]\nshared = true\nidleMinutes = 5\n\n\
+             [apps]\none = {one}\n\n[plans.basic]\nshared = true\nidleMinutes = 5\n\n\
              [plans.backed]\nshared = true\nidleMinutes = 5\n[plans.backed.set]\n\"backup.schedule\" = \"0 3 * * *\"\n\n\
              [shards]\n{shards}\n[builds]\nseconds = {SECONDS}\n{builds}\n",
             bin.display(),
-            app.display(),
         );
         let settings = Arc::new(RouterSettings::parse(root.clone(), &text).unwrap());
         let fault = GiveFault::default();
@@ -225,8 +234,14 @@ impl World {
             private_file(&root.join("operator.env"), "FERROBASE_TEST_VALUE=1\n");
         }
         let privileged = Arc::new(privileged);
+        // As the start of `serve`: the reap of leftover shards and jobs before the resume.
+        privileged.reap().await.unwrap();
         let shards = Shards::new(&settings, Arc::clone(&privileged), Arc::clone(&timer)).unwrap();
-        let store = Store::open_file(&parent.path().join("router.sqlite")).unwrap();
+        // In `Direct` mode the store of `serve` (G6, the job twin, runs `ferrobase-router serve` on the same root).
+        let store = match mode {
+            Mode::Direct => Store::open_file(&root.join(STORE_FILE)).unwrap(),
+            Mode::Helper => Store::open_file(&parent.path().join("router.sqlite")).unwrap(),
+        };
         let builds =
             Builds::start(Arc::clone(&settings), Arc::clone(&privileged), shards.clone(), store.clone(), Arc::clone(&timer)).await.unwrap();
         let placement = Placement::new(&settings, shards.clone(), [7; 32], Arc::clone(&timer));
@@ -240,7 +255,7 @@ impl World {
             Arc::clone(&timer),
         );
         lifecycle.give_back_all().await.unwrap();
-        let idle = Idle::new(lifecycle.clone(), placement, shards, store.clone(), Arc::clone(&settings), Arc::clone(&timer));
+        let idle = Idle::new(lifecycle.clone(), placement, shards.clone(), store.clone(), Arc::clone(&settings), Arc::clone(&timer));
         let ops = OrgOps::new(lifecycle.clone(), store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
         let admin = Admin::start(store.clone(), &settings, Arc::new(ops.clone()), Arc::clone(&timer)).await.unwrap();
         tokio::time::timeout(HANG_GUARD, ops.resume(admin.resume_purges())).await.expect("the resume ended");
@@ -254,6 +269,7 @@ impl World {
             settings,
             store,
             lifecycle,
+            shards,
             front,
             idle,
             ops,
@@ -419,25 +435,83 @@ async fn g1_create_gives_the_link_only_in_the_answer() {
     assert_eq!(owner["email"], OWNER);
     let token = token_of(owner);
     let password = passwords.try_recv().expect("the tap got the password");
-
     let mut secrets = vec![token.clone(), password];
     secrets.extend(owner["link"].as_str().map(str::to_string));
-    let id = world.store.org_by_slug("acme").await.unwrap().unwrap().id;
-    let mut texts = log_texts(&capture);
-    texts.extend(world.store.events(&id).await.unwrap().into_iter().filter_map(|event| event.detail));
-    texts.push(std::fs::read_to_string(world.gates.join("args")).unwrap());
-    for text in &texts {
-        for secret in &secrets {
-            assert!(!text.contains(secret.as_str()), "a secret is in: {text}");
-        }
-    }
+    sign_in_once_then_scan(&world, &capture, &token, &secrets).await;
+}
 
-    // The link signs in once: its token sets a password once.
-    let body = json!({ "token": token, "password": "a long new passphrase for the owner 42" });
+/// The token of the owner's link sets a password once, the new password signs in, and then (after the stop of each
+/// shard, so that each line of their output is in the log) no log, no `events` row of `acme` and no command line of a
+/// child holds one of `secrets`.
+async fn sign_in_once_then_scan(world: &World, capture: &ferrobase_testlog::Capturing, token: &str, secrets: &[String]) {
+    let new_password = "a long new passphrase for the owner 42";
+    let body = json!({ "token": token, "password": new_password });
     let first = world.http("acme", "POST", "/api/auth/password/reset/confirm", Some(&body)).await;
     assert_eq!(first.0, 204, "{first:?}");
     let again = world.http("acme", "POST", "/api/auth/password/reset/confirm", Some(&body)).await;
     assert_ne!(again.0, 204, "the token is used: {again:?}");
+    let sign_in = json!({ "name": OWNER, "password": new_password });
+    let signed = world.http("acme", "POST", "/api/auth/sign-in", Some(&sign_in)).await;
+    assert_eq!(signed.0, 200, "the new password signs in: {signed:?}");
+
+    // The output of a shard is in the log when its stop ends.
+    tokio::time::timeout(HANG_GUARD, world.shards.stop_all(Duration::from_secs(30))).await.expect("the shards stopped");
+    assert_eq!(world.shards.live(), 0);
+    let id = world.store.org_by_slug("acme").await.unwrap().unwrap().id;
+    let mut texts = log_texts(capture);
+    assert!(texts.iter().any(|text| text == "shard output"), "the scan reads the output of the shard");
+    texts.extend(world.store.events(&id).await.unwrap().into_iter().filter_map(|event| event.detail));
+    texts.push(std::fs::read_to_string(world.gates.join("args")).unwrap());
+    for text in &texts {
+        for secret in secrets {
+            assert!(!text.contains(secret.as_str()), "a secret is in: {text}");
+        }
+    }
+}
+
+/// G1, the link form (I4, ruling R-9-3): with `apps.one.resetPath`, the owner's answer has the one-time link on the
+/// public origin of the org and its `expiresAt`, with no token and no note. The link sets a password once, and no log
+/// holds the link or its token.
+#[tokio::test]
+async fn g1_with_a_reset_path_the_answer_has_the_link() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let world = World::start_with(Mode::Direct, Arc::new(private_dir()), true, "", Some("/reset#token={token}")).await;
+    let answer = world.create("acme", "basic").await;
+    let owner = &answer["owner"];
+    let link = owner["link"].as_str().unwrap_or_else(|| panic!("a link: {owner}"));
+    assert!(!owner["expiresAt"].is_null(), "{owner}");
+    assert!(owner.get("token").is_none() && owner.get("note").is_none(), "{owner}");
+    let url = url::Url::parse(link).unwrap();
+    assert_eq!(url.scheme(), "https");
+    assert_eq!(url.host_str(), Some("acme.example.test"));
+    assert_eq!(url.port(), None);
+    assert_eq!(url.path(), "/reset");
+    assert_eq!(url.query(), None);
+    let fragment = url.fragment().unwrap_or_default();
+    let token = fragment.strip_prefix("token=").unwrap_or_else(|| panic!("the fragment: {fragment}"));
+    let body = token.strip_prefix("fb_reset_").unwrap_or_else(|| panic!("the token: {token}"));
+    assert!(body.len() == 43 && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "the token: {token}");
+    sign_in_once_then_scan(&world, &capture, token, &[link.to_string(), token.to_string()]).await;
+}
+
+/// The twin of the link form: a `resetPath` with a host (or with no `{token}`) is a start error; a path passes.
+#[test]
+fn g1_a_reset_path_with_a_host_is_a_start_error() {
+    let text = |path: &str| {
+        format!(
+            "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"/bin/true\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n\
+             [apps]\none = {{ dir = \"/srv/app\", resetPath = \"{path}\" }}\n"
+        )
+    };
+    let parse = |path: &str| RouterSettings::parse(PathBuf::from("/srv/root"), &text(path));
+    for bad in
+        ["https://evil.test/reset#token={token}", "//evil.test/reset#token={token}", "/reset", "/r#{token}{token}", "reset#token={token}"]
+    {
+        let error = parse(bad).expect_err(bad).to_string();
+        assert!(error.contains("apps.one.resetPath"), "{bad}: {error}");
+    }
+    let good = parse("/reset#token={token}").unwrap();
+    assert_eq!(good.app_reset_paths.get("one").map(String::as_str), Some("/reset#token={token}"));
 }
 
 /// G2 (ruling 20): a package install closes the org, builds it, opens it, and the new route answers.
@@ -508,6 +582,296 @@ async fn g4_g10_a_command_over_its_time_is_killed_and_a_second_operation_is_busy
     assert_eq!(world.hello("acme").await, "extra 1.0.0", "the twin: no other operation runs, so it passes");
 }
 
+/// G4, the gone client (M6): an admin client that goes away during a package operation does not free the org: the
+/// operation goes on, and a second operation is `busy` until it ends. The twin: after the end an operation passes.
+#[tokio::test]
+async fn g4_a_client_that_goes_away_keeps_the_operation_busy() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    world.gate("hang-package");
+    let started = fifo(&world.gates.join("package-started"));
+    let mut started = tokio::io::BufReader::new(pipe::Receiver::from_file(started).unwrap());
+    let spec = world.spec("extra-1.0.0");
+    {
+        let op = world.run(package_op("acme", PackageCommand::Install, &[&spec]));
+        let mut line = String::new();
+        tokio::select! {
+            ended = op => panic!("the operation ended: {ended:?}"),
+            read = tokio::time::timeout(HANG_GUARD, started.read_line(&mut line)) => read.expect("the command started").unwrap(),
+        };
+    }
+    // The client went away (its future is dropped): the operation still holds the org.
+    let busy = world.run(package_op("acme", PackageCommand::Install, &[&spec])).await.unwrap_err();
+    assert_eq!(busy.code, "busy", "{busy}");
+
+    // The kill at the time limit ends the operation; an op that waits for the lock of the slug comes after its end.
+    world.clock.advance(Duration::from_secs(SECONDS) + KILL_GRACE);
+    world.run(AdminOp::OrgHide { slug: "acme".into() }).await.unwrap();
+    world.run(AdminOp::OrgUnhide { slug: "acme".into() }).await.unwrap();
+    std::fs::remove_file(world.gates.join("hang-package")).unwrap();
+    world.run(package_op("acme", PackageCommand::Install, &[&spec])).await.unwrap();
+    assert_eq!(world.hello("acme").await, "extra 1.0.0");
+}
+
+/// The files and links below `dir` (no socket): the path, and the bytes of a file or the target of a link.
+fn tree_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+            if meta.is_dir() {
+                out.insert(rel, Vec::new());
+                stack.push(path);
+            } else if meta.file_type().is_symlink() {
+                out.insert(rel, std::fs::read_link(&path).unwrap().into_os_string().into_encoded_bytes());
+            } else if meta.is_file() {
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// A runtime of one stop of the router.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+/// Ends when each child of the router of `parent` that the end of its runtime killed has ended: each pid of a pid file
+/// below `root/run/` (the shards, and the jobs of R-9-2). The end of a runtime sends SIGKILL to each child, but a killed
+/// process holds its data directory lock until it is gone, so the next start waits for that end, as a real stop does.
+fn wait_stopped_children(parent: &Path) {
+    let mut stack = vec![parent.join("root/run")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "pid") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let pid = text.split_whitespace().next().and_then(|pid| pid.parse::<u32>().ok());
+                if let Some(pid) = pid {
+                    crate::common::wait_child_gone(pid);
+                }
+            }
+        }
+    }
+}
+
+/// G6, the copy twin (C1): a router that stops during the copy before an operation keeps the data directory as it
+/// was: the cut copy is not complete, so the next start ends the operation `restored` with no change of the data.
+#[test]
+fn g6_a_stop_during_the_copy_keeps_the_data() {
+    let parent = Arc::new(private_dir());
+    let data = parent.path().join("root/orgs/acme/data");
+    let first = runtime();
+    let (before, release) = first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        world.create("acme", "basic").await;
+        world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+        let gate = world.ops.gate_copy();
+        let spec = world.spec("extra-1.1.0");
+        let world = Arc::new(world);
+        let op = Arc::clone(&world);
+        ferrobase_spawn::spawn(async move { op.run(package_op("acme", PackageCommand::Upgrade, &[&spec])).await });
+        tokio::time::timeout(HANG_GUARD, gate.reached).await.expect("the copy started").unwrap();
+        (tree_of(&data), gate.release)
+    });
+    // The stop: the runtime ends with no wait for the copy, which then stops at its gate.
+    first.shutdown_background();
+    drop(release);
+    wait_stopped_children(parent.path());
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        let operations = world.operations("acme").await;
+        assert_eq!(operations.last().unwrap(), &("upgrade".to_string(), OPERATION_RESTORED.to_string()), "{operations:?}");
+        assert!(world.store.open_operations().await.unwrap().is_empty());
+        assert!(tree_of(&data) == before, "the data directory is as it was before the operation");
+        assert!(!world.root.join("control/deploy/acme").read_dir().unwrap().any(|_| true), "no copy stays");
+        assert_eq!(world.hello("acme").await, "extra 1.0.0");
+    });
+}
+
+/// G6, the open twin (M1): a router that stops after a good build and before the open keeps the operation: it is
+/// `built`, so the next start ends it `done` with the new build and the new data, and does not restore it.
+#[test]
+fn g6_a_stop_after_the_build_keeps_the_operation() {
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    let release = first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        world.create("acme", "basic").await;
+        world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+        let gate = world.ops.gate_open();
+        let spec = world.spec("extra-1.1.0");
+        let world = Arc::new(world);
+        let op = Arc::clone(&world);
+        ferrobase_spawn::spawn(async move { op.run(package_op("acme", PackageCommand::Upgrade, &[&spec])).await });
+        tokio::time::timeout(HANG_GUARD, gate.reached).await.expect("the open came").unwrap();
+        gate.release
+    });
+    // The stop: the gate does not go on when its release drops, and the end of the runtime ends the operation there.
+    drop(release);
+    drop(first);
+    wait_stopped_children(parent.path());
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        let operations = world.operations("acme").await;
+        assert_eq!(operations.last().unwrap(), &("upgrade".to_string(), OPERATION_DONE.to_string()), "{operations:?}");
+        assert!(world.store.open_operations().await.unwrap().is_empty());
+        assert!(!world.root.join("control/deploy/acme").read_dir().unwrap().any(|_| true), "no copy stays");
+        assert_eq!(world.hello("acme").await, "extra 1.1.0");
+    });
+}
+
+/// True when the process `pid` lives: `/proc/<pid>/stat` is there, and its state is not `Z` or `X`.
+#[cfg(target_os = "linux")]
+fn alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    let state = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().chars().next()).unwrap_or_default();
+    !matches!(state, Some('Z' | 'X'))
+}
+
+/// Kills the process of its pid at its drop (the clean-up of a test that fails with the process alive).
+#[cfg(target_os = "linux")]
+struct KillAtDrop(u32);
+
+#[cfg(target_os = "linux")]
+impl Drop for KillAtDrop {
+    fn drop(&mut self) {
+        if alive(self.0) {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(i32::try_from(self.0).unwrap()), nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+/// G6, the job twin (ruling R-9-2): a router (a real `ferrobase-router serve` process) that gets SIGKILL while a package
+/// command runs leaves that command (it ignores SIGTERM). The next start kills it before the restore of the operation.
+#[cfg(target_os = "linux")]
+#[test]
+fn g6_a_killed_router_leaves_no_job_at_the_next_start() {
+    let parent = Arc::new(private_dir());
+    let (root, gates) = (parent.path().join("root"), parent.path().join("gates"));
+    let first = runtime();
+    let spec = first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        world.create("acme", "basic").await;
+        world.gate("hang-package");
+        world.spec("extra-1.0.0")
+    });
+    drop(first);
+    wait_stopped_children(parent.path());
+    let second = runtime();
+    let job = second.block_on(async {
+        let started = fifo(&gates.join("package-started"));
+        let mut started = tokio::io::BufReader::new(pipe::Receiver::from_file(started).unwrap());
+        let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+            .args(["serve", "--root"])
+            .arg(&root)
+            .env("RUST_LOG", "info")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdout = tokio::io::BufReader::new(router.stdout.take().unwrap());
+        let mut stderr = tokio::io::BufReader::new(router.stderr.take().unwrap());
+        let mut ready = String::new();
+        tokio::time::timeout(HANG_GUARD, stdout.read_line(&mut ready)).await.expect("a ready line").unwrap();
+        assert!(ready.contains("\"ready\""), "{ready}");
+        let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+            .arg("--root")
+            .arg(&root)
+            .args(["org", "package", "acme", "install", &spec])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(HANG_GUARD, started.read_line(&mut line)).await.expect("the command started").unwrap();
+        let job = line.trim().parse::<u32>().unwrap();
+        // The command can start before the router writes its pid file: the kill comes after the router's line of it.
+        let written = async {
+            let mut text = String::new();
+            loop {
+                text.clear();
+                assert_ne!(stderr.read_line(&mut text).await.unwrap(), 0, "the router's log ended");
+                if text.contains("a job started") && text.contains(&job.to_string()) {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(HANG_GUARD, written).await.expect("the router wrote the pid file of the job");
+        router.kill().await.unwrap();
+        tokio::time::timeout(HANG_GUARD, cli.wait()).await.expect("the CLI ended").unwrap();
+        job
+    });
+    drop(second);
+    let _clean_up = KillAtDrop(job);
+    assert!(alive(job), "the kill of the router leaves the command");
+    std::fs::remove_file(gates.join("hang-package")).unwrap();
+    let capture = ferrobase_testlog::Capturing::start();
+    let third = runtime();
+    third.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        crate::common::assert_killed(job);
+        let messages: Vec<String> = capture.all().into_iter().map(|event| event.message).collect();
+        let reaped = messages.iter().position(|text| text.contains("leftover job")).unwrap_or_else(|| panic!("no reap: {messages:?}"));
+        let restored =
+            messages.iter().position(|text| text.contains("a stop cut was restored")).unwrap_or_else(|| panic!("no restore: {messages:?}"));
+        assert!(reaped < restored, "the reap before the restore: {messages:?}");
+        let operations = world.operations("acme").await;
+        assert_eq!(operations.last().unwrap(), &("install".to_string(), OPERATION_RESTORED.to_string()), "{operations:?}");
+        assert_eq!(world.hello("acme").await, "404");
+    });
+}
+
+/// G14 (I1): a restore that fails keeps the operation open and its copy: the org does not open (a request gets 503),
+/// with one `error` line. The next start restores it, and it opens.
+#[test]
+fn g14_a_failed_restore_keeps_the_org_closed_until_a_restore_ends() {
+    let parent = Arc::new(private_dir());
+    let capture = ferrobase_testlog::Capturing::start();
+    let first = runtime();
+    first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        world.create("acme", "basic").await;
+        world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+        world.gate("fail-build");
+        world.ops.fail_next_restore();
+        let errors_before = capture.all().into_iter().filter(|event| event.level == tracing::Level::ERROR).count();
+        let error = world.run(package_op("acme", PackageCommand::Upgrade, &[&world.spec("extra-1.1.0")])).await.unwrap_err();
+        assert_eq!(error.code, "operation_failed", "{error}");
+        let open = world.store.open_operations().await.unwrap();
+        assert_eq!(open.len(), 1, "the operation stays open");
+        assert!(pre_op_dir(&world.root, "acme", open[0].id).is_dir(), "the copy stays");
+        assert!(matches!(world.lifecycle.get("acme").await.err(), Some(GetError::Unavailable { .. })));
+        assert_eq!(world.hello("acme").await, "503");
+        let errors: Vec<String> =
+            capture.all().into_iter().filter(|event| event.level == tracing::Level::ERROR).map(|event| event.message).collect();
+        assert_eq!(errors.len() - errors_before, 1, "one error line: {errors:?}");
+    });
+    drop(first);
+    wait_stopped_children(parent.path());
+    std::fs::remove_file(parent.path().join("gates/fail-build")).unwrap();
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        let operations = world.operations("acme").await;
+        assert_eq!(operations.last().unwrap(), &("upgrade".to_string(), OPERATION_RESTORED.to_string()), "{operations:?}");
+        assert!(world.store.open_operations().await.unwrap().is_empty());
+        assert_eq!(world.hello("acme").await, "extra 1.0.0");
+        assert!(!world.root.join("control/deploy/acme").read_dir().unwrap().any(|_| true), "no copy stays");
+    });
+}
+
 /// G6 (ruling 20): a router that stops between the command and the build restores the org at its next start.
 #[test]
 fn g6_a_stop_between_the_command_and_the_build_restores_at_the_start() {
@@ -532,6 +896,7 @@ fn g6_a_stop_between_the_command_and_the_build_restores_at_the_start() {
     // The stop: the drop of the runtime kills each child.
     drop(first);
     drop(hold);
+    wait_stopped_children(parent.path());
     std::fs::remove_file(parent.path().join("gates/hold-build")).unwrap();
     let second = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     second.block_on(async {
@@ -592,6 +957,9 @@ async fn g8_the_router_and_the_helper_refuse_a_spec_inside_the_root() {
     let spawned = world.privileged.spawn(form(inside.to_str().unwrap())).await;
     assert_eq!(spawned.map(|child| child.pid).unwrap_err(), PrivError::Code(Code::BadPath));
     assert!(world.requests().iter().any(|request| matches!(request, Request::Spawn { .. })), "the helper got the form");
+    let spawned = world.privileged.spawn(form("--all")).await;
+    assert_eq!(spawned.map(|child| child.pid).unwrap_err(), PrivError::Code(Code::BadName), "the helper refuses a flag as a spec");
+    assert!(world.requests().iter().any(|request| matches!(request, Request::Spawn { .. })), "the helper got the flag");
     let outside = world.spec("extra-1.0.0");
     assert_eq!(check_package(&form(&outside), &world.root), Ok(()), "the twin: a path outside passes");
 
@@ -650,6 +1018,7 @@ fn g13_a_data_directory_above_the_copy_bound_refuses_the_operation() {
         world.create("beta", "basic").await;
     });
     drop(first);
+    wait_stopped_children(parent.path());
     let root = parent.path().join("root");
     let measured = data_size(&root.join("orgs/acme/data")).max(data_size(&root.join("orgs/beta/data")));
     let bound_mb = measured.div_ceil(MIB) + 1;
@@ -710,6 +1079,7 @@ fn g9_a_cut_create_runs_again() {
         assert_eq!(world.store.org_by_slug("acme").await.unwrap().unwrap().status, OrgStatus::Provisioning);
     });
     drop(first);
+    wait_stopped_children(parent.path());
     let second = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     second.block_on(async {
         // The stop killed the shard with the org open: the control socket of the core stays, and the give back of the
@@ -769,10 +1139,10 @@ async fn g5_a_park_backs_up_a_due_org_and_a_failed_backup_keeps_it_open() {
     assert_eq!(sweep(24 * 60).await.unwrap().parked, BTreeSet::new(), "a failed backup: no park");
     assert!(matches!(world.lifecycle.route_state("acme"), RouteState::Open(_)));
     assert_eq!(errors(), 1);
-    assert_eq!(sweep(6).await.unwrap().parked, BTreeSet::new());
+    assert_eq!(sweep(24).await.unwrap().parked, BTreeSet::new());
     assert_eq!(errors(), 1, "no try before 30 minutes");
-    assert_eq!(sweep(30).await.unwrap().parked, BTreeSet::new());
-    assert_eq!(errors(), 2, "the next try after 30 minutes");
+    assert_eq!(sweep(6).await.unwrap().parked, BTreeSet::new());
+    assert_eq!(errors(), 2, "the next try at 30 minutes");
     std::fs::set_permissions(backups(), std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -827,6 +1197,37 @@ async fn g11_the_gives_and_the_spawn_come_in_order() {
     assert_eq!(world.hello("acme").await, "extra 1.0.0", "restored and open");
 }
 
+/// G11, the static half: no code of the router names the control socket of the core (`control.sock`) outside a
+/// comment: each control op goes through the shard's `POST /org/control` (ruling 42).
+#[test]
+fn g11_no_router_code_names_the_control_socket() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![src];
+    let mut found = Vec::new();
+    let mut files = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            files += 1;
+            for (n, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+                let code = line.split_once("//").map_or(line, |(code, _)| code);
+                if code.contains("control.sock") {
+                    found.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+    }
+    assert!(files > 10, "the scan read the sources");
+    assert!(found.is_empty(), "code names control.sock: {found:?}");
+}
+
 /// G12 (ruling 51): a purge deletes the directory of an archived org and sets `purged`; a purge that a stop cut
 /// after `purging` ends at the next start.
 #[test]
@@ -837,22 +1238,32 @@ fn g12_a_purge_deletes_the_directory_and_a_cut_purge_ends_at_the_start() {
         let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
         world.create("acme", "basic").await;
         world.create("beta", "basic").await;
+        // The env file of each org (ruling 53); a purge deletes it too (R-9-4).
+        let env_dir = world.root.join("control/orgs");
+        if !env_dir.exists() {
+            std::fs::create_dir(&env_dir).unwrap();
+            std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for slug in ["acme", "beta"] {
+            private_file(&env_dir.join(format!("{slug}.env")), "FERROBASE_TEST_VALUE=2\n");
             world.run(AdminOp::OrgDelete { slug: slug.into() }).await.unwrap();
         }
         world.run(AdminOp::OrgPurge { slug: "acme".into(), confirm: "acme".into() }).await.unwrap();
         let row = world.store.org_by_slug("acme").await.unwrap().unwrap();
         assert!(row.purged);
         assert!(!world.root.join("orgs/acme").exists(), "the directory is gone");
+        assert!(!env_dir.join("acme.env").exists(), "the env file is gone");
         // The cut purge of beta: the row says `purging`, and the hook did not run.
         world.store.change_org("beta", OrgChange::Status(OrgStatus::Purging), "purging", world.timer.now_ms(), None).await.unwrap();
         assert!(world.root.join("orgs/beta").exists());
     });
     drop(first);
+    wait_stopped_children(parent.path());
     let second = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     second.block_on(async {
         let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
         assert!(world.store.org_by_slug("beta").await.unwrap().unwrap().purged);
         assert!(!world.root.join("orgs/beta").exists(), "the start ended the cut purge");
+        assert!(!world.root.join("control/orgs/beta.env").exists(), "the cut purge deleted the env file");
     });
 }

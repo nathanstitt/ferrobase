@@ -667,6 +667,36 @@ impl Store {
         .await
     }
 
+    /// Sets the state of the running operation `id` to `state`; it stays with no end (M1, I1).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnknownOperation`] when no running operation has the id, or a failure of the store.
+    pub async fn set_operation_state(&self, id: i64, state: &str) -> Result<(), StoreError> {
+        let state = state.to_owned();
+        self.write(move |conn| {
+            let changed =
+                conn.prepare_cached("UPDATE operations SET state = ?2 WHERE id = ?1 AND ended_at IS NULL")?.execute(params![id, state])?;
+            if changed == 1 { Ok(()) } else { Err(StoreError::UnknownOperation) }
+        })
+        .await
+    }
+
+    /// True when the org `org` (an org id) has an operation with no end: the org does not open until it ends (I1).
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn has_open_operation(&self, org: &str) -> Result<bool, StoreError> {
+        let org = org.to_owned();
+        self.read(move |conn| {
+            let found =
+                conn.prepare_cached("SELECT 1 FROM operations WHERE org = ?1 AND ended_at IS NULL LIMIT 1")?.exists(params![org])?;
+            Ok(found)
+        })
+        .await
+    }
+
     /// Each operation of the org `org` (an org id), in the order of their start.
     ///
     /// # Errors

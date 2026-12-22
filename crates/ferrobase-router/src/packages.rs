@@ -39,7 +39,7 @@ use crate::{
     org_files::OrgFiles,
     privileged::{Code, PrivError, Privileged},
     settings::RouterSettings,
-    store::{OrgRow, Store},
+    store::{OperationRow, OrgRow, Store},
     uids::{GiveTarget, Owner},
 };
 
@@ -49,8 +49,12 @@ pub const OPERATION_DONE: &str = "done";
 /// The state of an operation that failed, and whose copy and old build came back.
 pub const OPERATION_RESTORED: &str = "restored";
 
-/// The state of an operation that failed, and whose restore failed too: the next start tries the restore again.
-pub const OPERATION_FAILED: &str = "failed";
+/// The state of an operation with no end whose command and build ended well (M1): a stop after it does not restore
+/// the operation, and the next start ends it `done`.
+pub const OPERATION_BUILT: &str = "built";
+
+/// The state of an operation with no end whose restore runs or failed (I1): the next start restores it again.
+pub const OPERATION_RESTORING: &str = "restoring";
 
 /// The most `FERROBASE_*` names of the env of a package command (the check of the helper, ruling 38).
 const MAX_PACKAGE_ENV: usize = 32;
@@ -70,13 +74,41 @@ pub(crate) struct OpsInner {
 }
 
 /// The test seams of the operations: a tap of the password of each first superuser (so that G1 can search for it in
-/// each log), and a failure of the next open of a package operation (G7). SECURITY: this type must never exist in a
-/// release build; only the feature `test-support` makes it.
+/// each log), a failure of the next open of a package operation (G7), a failure of the next restore (G14), and the
+/// gates in the copy and before the open (the G6 twins). SECURITY: this type must never exist in a release build; only
+/// the feature `test-support` makes it.
 #[cfg(feature = "test-support")]
 #[derive(Default)]
 pub(crate) struct OpsSeams {
     passwords: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     fail_open: std::sync::atomic::AtomicBool,
+    fail_restore: std::sync::atomic::AtomicBool,
+    copy_gate: std::sync::Mutex<Option<GateEnds>>,
+    open_gate: std::sync::Mutex<Option<GateEnds>>,
+}
+
+/// The ends of a gate that the step holds: it says that it came, then it waits for the release.
+#[cfg(feature = "test-support")]
+type GateEnds = (tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+/// A gate of a test in a package operation (the G6 twins): `reached` gets a value when the operation comes to the
+/// step, and the step waits until `release` sends. When `release` drops, the step does not go on, as at a stop of the
+/// router. SECURITY: this type must never exist in a release build; only the feature `test-support` makes it.
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub struct StepGate {
+    /// Gets a value when the operation comes to the step.
+    pub reached: tokio::sync::oneshot::Receiver<()>,
+    /// Lets the step go on.
+    pub release: std::sync::mpsc::Sender<()>,
+}
+
+/// A new gate: the test keeps the [`StepGate`], and the step gets the ends.
+#[cfg(feature = "test-support")]
+fn new_gate() -> (StepGate, GateEnds) {
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    (StepGate { reached, release }, (reached_tx, release_rx))
 }
 
 /// SECURITY: these seams must never exist in a release build; only the feature `test-support` makes them.
@@ -92,6 +124,31 @@ impl OpsInner {
     /// True once after [`OrgOps::fail_next_open`] (a test seam of G7).
     fn open_fails(&self) -> bool {
         self.seams.fail_open.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// True once after [`OrgOps::fail_next_restore`] (a test seam of G14).
+    fn restore_fails(&self) -> bool {
+        self.seams.fail_restore.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The step of the copy gate of [`OrgOps::gate_copy`], once: it runs after the first file of the copy.
+    fn copy_step(&self) -> impl FnMut() -> io::Result<()> + Send + 'static {
+        let mut ends = self.seams.copy_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        move || {
+            let Some((reached, release)) = ends.take() else { return Ok(()) };
+            let _ = reached.send(());
+            release.recv().map_err(|_| io::Error::other("a test stopped the copy"))
+        }
+    }
+
+    /// The open gate of [`OrgOps::gate_open`]: it waits for its release, or forever when the release drops (a stop).
+    async fn open_step(&self) {
+        let ends = self.seams.open_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let Some((reached, release)) = ends else { return };
+        let _ = reached.send(());
+        if !matches!(ferrobase_spawn::spawn_blocking(move || release.recv()).await, Ok(Ok(()))) {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -146,6 +203,33 @@ impl OrgOps {
         self.inner.seams.fail_open.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Makes the next restore of a package operation fail once (a test seam of G14). SECURITY: it must never exist in
+    /// a release build; only the feature `test-support` makes it.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_restore(&self) {
+        self.inner.seams.fail_restore.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A gate after the first file of the next copy of a data directory (a test seam of a G6 twin). SECURITY: it must
+    /// never exist in a release build; only the feature `test-support` makes it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn gate_copy(&self) -> StepGate {
+        let (gate, ends) = new_gate();
+        *self.inner.seams.copy_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ends);
+        gate
+    }
+
+    /// A gate before the open of the next package operation, after its good build (a test seam of a G6 twin).
+    /// SECURITY: it must never exist in a release build; only the feature `test-support` makes it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn gate_open(&self) -> StepGate {
+        let (gate, ends) = new_gate();
+        *self.inner.seams.open_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ends);
+        gate
+    }
+
     /// The work of the start (rulings 20 and 51): each package operation with no end is restored (its copy and its
     /// old build; the org opens at its next request), and each purge that a stop cut ends. A failure has one `error`
     /// line, and the next start tries again.
@@ -157,28 +241,19 @@ impl OrgOps {
                 Vec::new()
             }
         };
-        let orgs = self.inner.store.orgs().await.unwrap_or_default();
+        let orgs = match self.inner.store.orgs().await {
+            Ok(orgs) => orgs,
+            Err(error) => {
+                tracing::error!(error = %error, "the store cannot read the orgs; no operation with no end is restored, and each org of one stays closed");
+                Vec::new()
+            }
+        };
         for operation in operations {
             let Some(row) = orgs.iter().find(|row| row.id == operation.org) else {
-                tracing::error!(operation = operation.id, "an operation with no end names no org; it stays");
+                tracing::error!(operation = operation.id, "an operation with no end names no org that the store gave; it stays");
                 continue;
             };
-            let old = OldBuild::parse(operation.detail.as_deref());
-            let hold = self.inner.lifecycle.hold(&row.slug).await;
-            match restore(&self.inner, &hold, row, &old, operation.id).await {
-                Ok(()) => {
-                    let detail = json!({ "error": "the router stopped during the operation" }).to_string();
-                    let at = self.inner.timer.now_ms();
-                    if let Err(error) = self.inner.store.end_operation(operation.id, OPERATION_RESTORED, at, Some(&detail)).await {
-                        tracing::error!(org = %row.slug, error = %error, "the end of a restored operation cannot be written");
-                    }
-                    remove_copy(&self.inner.settings.root, &row.slug, operation.id).await;
-                    tracing::warn!(org = %row.slug, operation = operation.id, "an operation that a stop cut was restored");
-                }
-                Err(error) => {
-                    tracing::error!(org = %row.slug, operation = operation.id, error = %error.message, "an operation that a stop cut cannot be restored; the next start tries again");
-                }
-            }
+            self.resume_one(row, &operation).await;
         }
         for slug in purges {
             let row = match self.inner.store.org_by_slug(slug).await {
@@ -194,6 +269,63 @@ impl OrgOps {
                 Err(error) => {
                     tracing::error!(org = %slug, error = %error, "a purge that a stop cut cannot end; the next start tries again");
                 }
+            }
+        }
+    }
+}
+
+impl OrgOps {
+    /// The end of the operation `operation` of `row` that a stop cut (rulings 20, C1 and M1). With no complete copy the
+    /// command did not start, so the data is as it was: it ends `restored` with no restore. A `built` operation has its
+    /// new data and its new build: it ends `done`. Else the copy and the old build come back. A failure has one `error`
+    /// line, the operation stays open (the org does not open), and the next start tries again.
+    async fn resume_one(&self, row: &OrgRow, operation: &OperationRow) {
+        let inner = &self.inner;
+        let (root, id) = (&inner.settings.root, operation.id);
+        let end = |state: &'static str, note: &'static str| async move {
+            let detail = json!({ "error": note }).to_string();
+            match inner.store.end_operation(id, state, inner.timer.now_ms(), Some(&detail)).await {
+                Ok(()) => {
+                    remove_copy(root, &row.slug, id).await;
+                    true
+                }
+                Err(error) => {
+                    tracing::error!(org = %row.slug, operation = id, error = %error, "the end of an operation that a stop cut cannot be written; the next start tries again");
+                    false
+                }
+            }
+        };
+        if operation.state == OPERATION_BUILT {
+            if end(OPERATION_DONE, "the router stopped after the build; the org opens with its new build").await {
+                tracing::warn!(org = %row.slug, operation = id, "an operation that a stop cut after its build ended with its new build");
+            }
+            return;
+        }
+        let copy = pre_op_dir(root, &row.slug, id);
+        let complete = ferrobase_spawn::spawn_blocking(move || std::fs::symlink_metadata(copy).map(|meta| meta.is_dir())).await;
+        match complete {
+            Ok(Ok(true)) => {}
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                if end(OPERATION_RESTORED, "the router stopped before the copy was complete; the data did not change").await {
+                    tracing::warn!(org = %row.slug, operation = id, "an operation that a stop cut before its command ended with no change");
+                }
+                return;
+            }
+            other => {
+                tracing::error!(org = %row.slug, operation = id, result = ?other, "the copy of an operation that a stop cut cannot be read; it stays open, and the next start tries again");
+                return;
+            }
+        }
+        let old = OldBuild::parse(operation.detail.as_deref());
+        let hold = inner.lifecycle.hold(&row.slug).await;
+        match restore(inner, &hold, row, &old, id).await {
+            Ok(()) => {
+                if end(OPERATION_RESTORED, "the router stopped during the operation").await {
+                    tracing::warn!(org = %row.slug, operation = id, "an operation that a stop cut was restored");
+                }
+            }
+            Err(error) => {
+                tracing::error!(org = %row.slug, operation = id, error = %error.message, "an operation that a stop cut cannot be restored; the org stays closed, and the next start tries again");
             }
         }
     }
@@ -388,16 +520,32 @@ async fn package(inner: Arc<OpsInner>, org: OrgRow, op: PackageOp) -> Result<Val
     let id = inner.store.start_operation_with(&row.id, command_name(&op.command), inner.timer.now_ms(), &old.detail()).await?;
     let copied = {
         let (data, copy, bound) = (data_dir(&root, &row.slug), pre_op_dir(&root, &row.slug, id), copy_bound(&settings));
-        ferrobase_spawn::spawn_blocking(move || copy_data(&data, &copy, bound)).await.map_err(|error| io::Error::other(error.to_string()))
+        // SECURITY: a test seam; it must never exist in a release build.
+        #[cfg(feature = "test-support")]
+        let mut step = inner.copy_step();
+        #[cfg(not(feature = "test-support"))]
+        let mut step = || -> io::Result<()> { Ok(()) };
+        ferrobase_spawn::spawn_blocking(move || copy_data_with(&data, &copy, bound, &mut step))
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))
     };
     if let Err(error) = copied.and_then(|copied| copied) {
         let too_large = error.kind() == io::ErrorKind::FileTooLarge;
         let code = if too_large { "data_too_large" } else { "copy_failed" };
         tracing::error!(org = %row.slug, operation = id, error = %error, "the copy of the data directory before an operation failed; the operation does not run");
         let detail = json!({ "error": code }).to_string();
-        let _ = inner.store.end_operation(id, OPERATION_RESTORED, inner.timer.now_ms(), Some(&detail)).await;
-        remove_copy(&root, &row.slug, id).await;
-        let _ = hold.open().await;
+        // An end that is not written keeps the org closed: the next start ends the operation with no change.
+        match inner.store.end_operation(id, OPERATION_RESTORED, inner.timer.now_ms(), Some(&detail)).await {
+            Ok(()) => {
+                remove_copy(&root, &row.slug, id).await;
+                if let Err(error) = hold.open().await {
+                    tracing::warn!(org = %row.slug, error = %error, "the org does not open after a refused copy; a request opens it");
+                }
+            }
+            Err(error) => {
+                tracing::error!(org = %row.slug, operation = id, error = %error, "the end of an operation with no copy cannot be written; the org stays closed until the next start");
+            }
+        }
         if too_large {
             let mib = settings.builds.copy_max_mb;
             return Err(AdminError::new(
@@ -410,53 +558,90 @@ async fn package(inner: Arc<OpsInner>, org: OrgRow, op: PackageOp) -> Result<Val
         }
         return Err(AdminError::new(code, 500, "the copy of the data directory failed; the org opens with no change"));
     }
-    let ran = run_steps(&inner, &hold, &row, &app_dir, form).await;
-    match ran {
-        Ok(()) => {
-            inner.store.end_operation(id, OPERATION_DONE, inner.timer.now_ms(), None).await?;
-            remove_copy(&root, &row.slug, id).await;
-            tracing::info!(org = %row.slug, operation = id, "a package operation ended");
-            Ok(json!({ "id": id, "state": OPERATION_DONE }))
-        }
-        Err((step, code)) => {
-            tracing::warn!(org = %row.slug, operation = id, step, code = %code, "a package operation failed; the router restores the org");
-            let detail = json!({ "step": step, "code": code }).to_string();
-            let restored = restore(&inner, &hold, &row, &old, id).await;
-            let reopened = match &restored {
-                Ok(()) => hold.open().await.map(drop).map_err(|error| error.to_string()),
-                Err(error) => Err(error.message.clone()),
-            };
-            let state = if restored.is_ok() { OPERATION_RESTORED } else { OPERATION_FAILED };
-            inner.store.end_operation(id, state, inner.timer.now_ms(), Some(&detail)).await?;
-            if restored.is_ok() {
-                remove_copy(&root, &row.slug, id).await;
-            }
-            if let Err(error) = &reopened {
-                tracing::error!(org = %row.slug, operation = id, error = %error, "the org does not open after the restore");
-            }
-            let open_note = if reopened.is_ok() { "the org is open with its old build" } else { "the org did not open" };
-            let note = if restored.is_ok() { "the data directory and the build of the org were restored" } else { "the restore failed" };
-            Err(AdminError::new("operation_failed", 500, format!("the {step} failed ({code}); {note}; {open_note}")))
-        }
+    let ran = run_steps(&inner, &hold, &row, &app_dir, form, id).await;
+    let Err((step, code)) = ran else {
+        // An end that is not written leaves the operation `built`: the next start ends it `done`.
+        inner.store.end_operation(id, OPERATION_DONE, inner.timer.now_ms(), None).await?;
+        remove_copy(&root, &row.slug, id).await;
+        tracing::info!(org = %row.slug, operation = id, "a package operation ended");
+        return Ok(json!({ "id": id, "state": OPERATION_DONE }));
+    };
+    tracing::warn!(org = %row.slug, operation = id, step, code = %code, "a package operation failed; the router restores the org");
+    // A `built` operation is not restored at the next start: the restore marks it first.
+    if let Err(error) = inner.store.set_operation_state(id, OPERATION_RESTORING).await {
+        tracing::error!(org = %row.slug, operation = id, error = %error, "the state of a failed operation cannot be written; the org stays closed until the next start");
+        return Err(AdminError::new(
+            "operation_failed",
+            500,
+            format!("the {step} failed ({code}); the org stays closed until the next start"),
+        ));
     }
+    if let Err(error) = restore(&inner, &hold, &row, &old, id).await {
+        // I1: the operation stays open with its copy, and the org does not open until a restore ends.
+        tracing::error!(org = %row.slug, operation = id, error = %error.message, "the restore of a failed package operation failed; the operation stays open, the org stays closed, and the next start restores it again");
+        return Err(AdminError::new(
+            "operation_failed",
+            500,
+            format!("the {step} failed ({code}); the restore failed; the org stays closed until the next start restores it"),
+        ));
+    }
+    let detail = json!({ "step": step, "code": code }).to_string();
+    inner.store.end_operation(id, OPERATION_RESTORED, inner.timer.now_ms(), Some(&detail)).await?;
+    remove_copy(&root, &row.slug, id).await;
+    let open_note = match hold.open().await {
+        Ok(_) => "the org is open with its old build",
+        Err(error) => {
+            tracing::warn!(org = %row.slug, operation = id, error = %error, "the org does not open after the restore; a request opens it");
+            "the org did not open; a request opens it"
+        }
+    };
+    Err(AdminError::new(
+        "operation_failed",
+        500,
+        format!("the {step} failed ({code}); the data directory and the build of the org were restored; {open_note}"),
+    ))
 }
 
-/// The steps of a package operation after the copy: the command, the build and the open. Gives the failed step and
-/// its code.
-async fn run_steps(inner: &OpsInner, hold: &OrgHold, row: &OrgRow, app_dir: &Path, form: SpawnForm) -> Result<(), (&'static str, String)> {
+/// The steps of a package operation `id` after the copy: the command, the build, the state `built` (M1) and the open.
+/// Gives the failed step and its code.
+async fn run_steps(
+    inner: &OpsInner,
+    hold: &OrgHold,
+    row: &OrgRow,
+    app_dir: &Path,
+    form: SpawnForm,
+    id: i64,
+) -> Result<(), (&'static str, String)> {
     let failed = |step: &'static str, error: &BuildError| {
         tracing::warn!(org = %row.slug, step, code = error.code(), error = %error, "a step of a package operation failed");
         (step, error.code().to_string())
     };
     inner.builds.run_package(&row.slug, form).await.map_err(|error| failed("command", &error))?;
-    let fresh = inner.store.org_by_slug(&row.slug).await.ok().flatten().ok_or(("build", "store".to_string()))?;
+    let fresh = match inner.store.org_by_slug(&row.slug).await {
+        Ok(Some(fresh)) => fresh,
+        Ok(None) => return Err(("build", "no_org".to_string())),
+        Err(error) => {
+            tracing::warn!(org = %row.slug, error = %error, "the store cannot read the org for its build");
+            return Err(("build", "store".to_string()));
+        }
+    };
     inner.builds.build_for(&fresh, app_dir).await.map_err(|error| failed("build", &error))?;
+    inner.store.set_operation_state(id, OPERATION_BUILT).await.map_err(|error| {
+        tracing::warn!(org = %row.slug, error = %error, "the state built of an operation cannot be written");
+        ("build", "store".to_string())
+    })?;
     // SECURITY: a test seam; it must never exist in a release build.
     #[cfg(feature = "test-support")]
-    if inner.open_fails() {
-        return Err(("open", "open_failed".to_string()));
+    {
+        inner.open_step().await;
+        if inner.open_fails() {
+            return Err(("open", "open_failed".to_string()));
+        }
     }
-    hold.open().await.map(drop).map_err(|_| ("open", "open_failed".to_string()))
+    hold.open_in_operation().await.map(drop).map_err(|error| {
+        tracing::warn!(org = %row.slug, error = %error, "the open after a package operation failed");
+        ("open", "open_failed".to_string())
+    })
 }
 
 /// Restores the org of `row` from the copy of the operation `id`: its directory goes to the router's uid (a stop can
@@ -468,6 +653,11 @@ async fn restore(inner: &OpsInner, hold: &OrgHold, row: &OrgRow, old: &OldBuild,
     hold.close().await.map_err(|error| fail("the close", &error))?;
     if root.join("orgs").join(&row.slug).exists() {
         inner.privileged.give(GiveTarget::Org(row.slug.clone()), Owner::Router).await.map_err(|error| fail("the give back", &error))?;
+    }
+    // SECURITY: a test seam; it must never exist in a release build.
+    #[cfg(feature = "test-support")]
+    if inner.restore_fails() {
+        return Err(fail("the restore", &"a test fault"));
     }
     let (data, copy) = (data_dir(&root, &row.slug), pre_op_dir(&root, &row.slug, id));
     ferrobase_spawn::spawn_blocking(move || restore_data(&data, &copy))
@@ -490,13 +680,14 @@ async fn restore(inner: &OpsInner, hold: &OrgHold, row: &OrgRow, old: &OldBuild,
     Ok(())
 }
 
-/// Removes the copy of the operation `id`, and the directory of the org below `control/deploy/` when it is empty. A
-/// failure has one `warn` line.
+/// Removes the copy of the operation `id`, complete or not. A failure has one `warn` line.
 async fn remove_copy(root: &Path, slug: &str, id: i64) {
     let (root, slug) = (root.to_path_buf(), slug.to_string());
     let removed = ferrobase_spawn::spawn_blocking(move || -> io::Result<()> {
         let deploy = open_dir_path(&root.join("control").join("deploy").join(&slug))?;
-        fsat::remove_tree(&deploy, std::ffi::OsStr::new(&format!("pre-op-{id}")))
+        let name = std::ffi::OsString::from(format!("pre-op-{id}"));
+        fsat::remove_tree(&deploy, &part_of(&name))?;
+        fsat::remove_tree(&deploy, &name)
     })
     .await;
     let error = match removed {
@@ -508,7 +699,8 @@ async fn remove_copy(root: &Path, slug: &str, id: i64) {
 }
 
 /// The purge of an archived org (ruling 51): the org closes, its directory goes to the router's uid, the directory and
-/// the copies of its operations are deleted with no follow of a link, and the row is marked purged.
+/// the copies of its operations and its env file `control/orgs/<slug>.env` (R-9-4) are deleted with no follow of a
+/// link, and the row is marked purged.
 async fn purge(inner: Arc<OpsInner>, org: OrgRow) -> Result<(), HookError> {
     let hold = inner.lifecycle.hold(&org.slug).await;
     hold.close().await.map_err(|error| HookError(format!("the org cannot close: {error}")))?;
@@ -527,6 +719,11 @@ async fn purge(inner: Arc<OpsInner>, org: OrgRow) -> Result<(), HookError> {
         let deploy = root.join("control").join("deploy");
         if deploy.exists() {
             fsat::remove_tree(&open_dir_path(&deploy)?, name)?;
+        }
+        // R-9-4: the env file of the org goes too, so that a new org of the slug does not get its values.
+        let env = crate::org_files::org_env_source(&root, &slug);
+        if let (Some(dir), Some(file)) = (env.parent().filter(|dir| dir.exists()), env.file_name()) {
+            fsat::unlink_at(open_dir_path(dir)?, file)?;
         }
         Ok(())
     })
@@ -565,25 +762,56 @@ pub fn copy_bound(settings: &RouterSettings) -> u64 {
 }
 
 /// Copies the data directory `data` to the new directory `copy` (below `control/deploy/<slug>/`), with no follow of a
-/// link. The sum of the copied file sizes is at most `max_bytes`.
+/// link. The sum of the copied file sizes is at most `max_bytes`. The copy goes into `<copy>.part`; each file and each
+/// directory is synced, and only then the copy gets its name, and its parent is synced (C1).
 ///
 /// # Errors
 ///
 /// An error of the system; `InvalidData` for a special file or a tree deeper than [`MAX_DEPTH`]; `FileTooLarge` when
-/// the files hold more than `max_bytes` (the partial copy stays: the caller removes it).
+/// the files hold more than `max_bytes` (the part copy stays: the caller removes it).
 pub fn copy_data(data: &Path, copy: &Path, max_bytes: u64) -> io::Result<()> {
+    copy_data_with(data, copy, max_bytes, &mut || Ok(()))
+}
+
+/// [`copy_data`] that runs `after_file` after each copied file (the gate of a test).
+fn copy_data_with(data: &Path, copy: &Path, max_bytes: u64, after_file: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
     let slug_dir = copy.parent().ok_or_else(|| io::Error::other("the copy has no parent"))?;
     let deploy = slug_dir.parent().ok_or_else(|| io::Error::other("the copy has no parent"))?;
     private_dir(deploy)?;
     private_dir(slug_dir)?;
-    // A copy that a stop cut goes first.
     let name = copy.file_name().ok_or_else(|| io::Error::other("the copy has no name"))?;
-    fsat::remove_tree(&open_dir_path(slug_dir)?, name)?;
+    let part_name = part_of(name);
+    let part = slug_dir.join(&part_name);
+    // A copy that a stop cut goes first.
+    let slug_fd = open_dir_path(slug_dir)?;
+    fsat::remove_tree(&slug_fd, name)?;
+    fsat::remove_tree(&slug_fd, &part_name)?;
     let source = open_dir_path(data)?;
-    std::fs::create_dir(copy)?;
-    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::create_dir(&part)?;
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o700))?;
     let mut budget = max_bytes;
-    copy_tree(&source, copy, 0, &mut budget)
+    copy_tree(&source, &part, 0, &mut budget, after_file)?;
+    sync_dir(&part)?;
+    // C1: the copy has its name only when each file and directory of it is on the disk, so a stop never leaves a part
+    // copy under the name that the restore reads.
+    std::fs::rename(&part, copy)?;
+    sync_dir(slug_dir)?;
+    sync_dir(deploy)
+}
+
+/// The suffix of a copy that is not complete.
+const PART_SUFFIX: &str = ".part";
+
+/// The name of the copy `name` while it is not complete: `<name>.part`.
+fn part_of(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut part = name.to_os_string();
+    part.push(PART_SUFFIX);
+    part
+}
+
+/// Writes the entries of the directory `path` to the disk (fsync).
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::from(open_dir_path(path)?).sync_all()
 }
 
 /// Puts the copy `copy` back as the data directory `data`: the data directory is deleted with no follow of a link, and
@@ -601,12 +829,12 @@ pub fn restore_data(data: &Path, copy: &Path) -> io::Result<()> {
     std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))?;
     // The copy was in its bound when it was made.
     let mut budget = u64::MAX;
-    copy_tree(&source, data, 0, &mut budget)
+    copy_tree(&source, data, 0, &mut budget, &mut || Ok(()))
 }
 
 /// Copies each entry of the open directory `from` into the directory `to`, at the depth `depth`; `budget` is the count
-/// of bytes that the copy can still write.
-fn copy_tree(from: &OwnedFd, to: &Path, depth: usize, budget: &mut u64) -> io::Result<()> {
+/// of bytes that the copy can still write; `after_file` runs after each copied file.
+fn copy_tree(from: &OwnedFd, to: &Path, depth: usize, budget: &mut u64, after_file: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
     if depth >= MAX_DEPTH {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the tree is deeper than the copy goes"));
     }
@@ -619,7 +847,8 @@ fn copy_tree(from: &OwnedFd, to: &Path, depth: usize, budget: &mut u64) -> io::R
                 let child = fsat::open_dir(from, os)?;
                 std::fs::create_dir(&target)?;
                 std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))?;
-                copy_tree(&child, &target, depth + 1, budget)?;
+                copy_tree(&child, &target, depth + 1, budget, after_file)?;
+                sync_dir(&target)?;
             }
             Kind::File => {
                 let fd = openat(
@@ -641,6 +870,7 @@ fn copy_tree(from: &OwnedFd, to: &Path, depth: usize, budget: &mut u64) -> io::R
                 }
                 *budget -= copied;
                 out.sync_all()?;
+                after_file()?;
             }
             Kind::Link => {
                 let points = readlinkat(from, name.as_c_str()).map_err(fsat::io_error)?;

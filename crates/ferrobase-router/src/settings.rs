@@ -267,6 +267,9 @@ pub struct RouterSettings {
     pub ferrobase_bin: PathBuf,
     /// `apps.<name>`: the absolute path of each app directory, by its name.
     pub app_dirs: BTreeMap<String, PathBuf>,
+    /// `apps.<name>.resetPath`: the path template of the password reset link of each app that has one (ruling
+    /// R-9-3). It holds `{token}` once; the router joins it with the public origin of each org as `auth.urls.reset`.
+    pub app_reset_paths: BTreeMap<String, String>,
     /// `router.shardSentryDsn`: the Sentry DSN that each shard gets in its environment.
     pub shard_sentry_dsn: Option<SentryDsn>,
 }
@@ -417,9 +420,20 @@ impl RouterSettings {
             check_url("router.apexRedirect", url)?;
         }
         check_absolute("router.ferrobaseBin", &router.ferrobase_bin)?;
-        for (name, dir) in &file.apps {
-            check_name("apps", name)?;
-            check_absolute(&format!("apps.{name}"), dir)?;
+        let mut app_dirs = BTreeMap::new();
+        let mut app_reset_paths = BTreeMap::new();
+        for (name, app) in file.apps {
+            check_name("apps", &name)?;
+            let (dir, reset_path) = match app {
+                FileApp::Dir(dir) => (dir, None),
+                FileApp::Table(table) => (table.dir, table.reset_path),
+            };
+            check_absolute(&format!("apps.{name}"), &dir)?;
+            if let Some(path) = reset_path {
+                check_reset_path(&format!("apps.{name}.resetPath"), &path)?;
+                app_reset_paths.insert(name.clone(), path);
+            }
+            app_dirs.insert(name, dir);
         }
         let shard_sentry_dsn = router.shard_sentry_dsn.map(check_dsn).transpose()?;
         let plans = file
@@ -459,7 +473,8 @@ impl RouterSettings {
             shards,
             builds,
             ferrobase_bin: router.ferrobase_bin,
-            app_dirs: file.apps,
+            app_dirs,
+            app_reset_paths,
             shard_sentry_dsn,
         })
     }
@@ -533,13 +548,30 @@ impl RouterSettings {
 struct File {
     router: FileRouter,
     #[serde(default)]
-    apps: BTreeMap<String, PathBuf>,
+    apps: BTreeMap<String, FileApp>,
     #[serde(default)]
     plans: BTreeMap<String, FilePlan>,
     #[serde(default)]
     shards: FileShards,
     #[serde(default)]
     builds: FileBuilds,
+}
+
+/// One entry of `[apps]`: the path of the app directory, or a table with that path (`dir`) and the other values of the
+/// app.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileApp {
+    Dir(PathBuf),
+    Table(FileAppTable),
+}
+
+/// The table form of an entry of `[apps]`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FileAppTable {
+    dir: PathBuf,
+    reset_path: Option<String>,
 }
 
 /// The table `[router]`.
@@ -822,6 +854,22 @@ fn check_url(key: &str, url: &str) -> Result<(), SettingsError> {
     } else {
         Err(SettingsError::BadValue { key: key.to_string(), reason: "it must be an http or https URL".to_string() })
     }
+}
+
+/// The path template of a password reset link (ruling R-9-3): it starts with one `/` (no scheme and no host), holds
+/// `{token}` exactly once, and has no whitespace, no control character and no `\`.
+fn check_reset_path(key: &str, path: &str) -> Result<(), SettingsError> {
+    let bad = |reason: &str| Err(SettingsError::BadValue { key: key.to_string(), reason: reason.to_string() });
+    if !path.starts_with('/') || path.starts_with("//") {
+        return bad("it must be a path that starts with one /, with no scheme and no host");
+    }
+    if path.matches("{token}").count() != 1 {
+        return bad("it must hold {token} exactly once");
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return bad("it must have no whitespace, no control character and no \\");
+    }
+    Ok(())
 }
 
 /// An absolute path.

@@ -254,7 +254,7 @@ impl Idle {
         let settings = Arc::clone(&self.inner.settings);
         let schedule = ferrobase_spawn::spawn_blocking(move || backups::schedule_of(&row, &settings)).await;
         let done = match schedule {
-            Ok(Ok(schedule)) => backups::before_close(client, slug, schedule.as_deref(), now_ms).await,
+            Ok(Ok(schedule)) => backups::before_close(client, slug, schedule.as_deref(), now_ms, self.inner.timer.as_ref()).await,
             Ok(Err(error)) => Err(error),
             Err(error) => Err(backups::BackupError::OrgFiles(error.to_string())),
         };
