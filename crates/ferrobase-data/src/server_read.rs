@@ -345,7 +345,8 @@ impl Database {
     /// # Errors
     ///
     /// As `query_aggregate`, but never `TooManyGroups`; an `after` value that the field cannot compare is
-    /// `invalid_expression`.
+    /// `invalid_expression`. The `after` bound adds nodes to `filter`, so a filter near the node limit can be
+    /// `TooLarge` on a later page only.
     pub fn count_groups(
         &self,
         authority: &Authority,

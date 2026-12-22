@@ -384,7 +384,7 @@ SELECT <g1>, <g2>, COUNT(*), COUNT(r."f"), SUM(r."f"), CAST(SUM(r."f") AS REAL) 
        MIN(r."f" COLLATE BINARY), MAX(r."f")
 FROM <source> AS r
 WHERE (<read rule>) AND (<filter>)
-GROUP BY <g1>, <g2>
+GROUP BY <g1> COLLATE BINARY, <g2> ...                                     -- text kinds collate BINARY
 ORDER BY <g1> COLLATE BINARY ASC NULLS FIRST, <g2> ... ASC NULLS FIRST        -- text kinds collate BINARY
 LIMIT ?                                                                       -- MAX_GROUPS + 1
 ```
