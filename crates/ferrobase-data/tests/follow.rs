@@ -38,7 +38,7 @@ fn core_schema() -> Schema {
         }}
     }}"#
     );
-    Schema::from_compiled(&PackageName::core(), &json).unwrap()
+    Schema::from_compiled(&PackageName::builtin(), &json).unwrap()
 }
 
 fn schema() -> Schema {

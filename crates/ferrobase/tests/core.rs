@@ -313,7 +313,7 @@ fn core_files() -> Vec<MigrationFile> {
 fn shape_after(count: usize) -> Shape {
     let mut conn = ferrobase_data::connection::open_in_memory().expect("database");
     let first =
-        PackageMigrations { package: PackageName::core(), files: core_files().into_iter().take(count).collect(), private_tables: None };
+        PackageMigrations { package: PackageName::builtin(), files: core_files().into_iter().take(count).collect(), private_tables: None };
     up(&mut conn, &[first]).expect("the core migrations run");
     read_shape(&conn).expect("shape")
 }
@@ -331,7 +331,7 @@ fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it(
         files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
         ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
     );
-    let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::core());
+    let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::builtin());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
     assert_file(&Path::new(CORE).join("migrations/0006_app_passwords.sql"), &text, refresh);
 }
@@ -362,7 +362,7 @@ fn the_core_migrations_make_the_tables_that_the_core_schema_wants() {
     let schema = ferrobase::core_package::schema(&[]).expect("valid");
     let made = shape_after(core_files().len());
     let wanted = wanted_shape(&schema).expect("wanted shape");
-    let differences = compare(&made.for_package(&schema, &PackageName::core()), &wanted.for_package(&schema, &PackageName::core()));
+    let differences = compare(&made.for_package(&schema, &PackageName::builtin()), &wanted.for_package(&schema, &PackageName::builtin()));
     assert!(differences.is_empty(), "{differences:?}");
 }
 

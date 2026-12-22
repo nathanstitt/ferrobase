@@ -77,8 +77,8 @@ pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, M
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
 pub use names::{
-    CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker, UserId, first_table_word,
-    is_ulid, job_ulid, new_ulid, table_owner,
+    BUILTIN_PACKAGE, CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker, UserId,
+    first_table_word, is_ulid, job_ulid, new_ulid, table_owner,
 };
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,

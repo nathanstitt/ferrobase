@@ -4,7 +4,7 @@ use ferrobase_data::{CollectionName, Field, FieldType, OnDelete, PackageName, Va
 use ferrobase_migrate::{addable_in_place, column_definition};
 
 fn users() -> CollectionName {
-    CollectionName::new(&PackageName::core(), "users").expect("name")
+    CollectionName::new(&PackageName::builtin(), "users").expect("name")
 }
 
 /// Every field type with each of: nullable, required with no default, and a default.

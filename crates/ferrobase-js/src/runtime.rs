@@ -1133,8 +1133,8 @@ pub(crate) struct State {
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
 
-/// The seed source of a call and the package of the call, whose name is the stream (`core` with no package). It borrows
-/// the package, so a draw makes no `String`.
+/// The seed source of a call and the package of the call, whose name is the stream (the built-in name `ferrobase` with no
+/// package). It borrows the package, so a draw makes no `String`.
 struct SeedCall<'a> {
     source: &'a Arc<SeedSource>,
     package: std::cell::Ref<'a, Option<PackageName>>,
@@ -1142,7 +1142,7 @@ struct SeedCall<'a> {
 
 impl SeedCall<'_> {
     fn stream(&self) -> &str {
-        self.package.as_ref().map_or("core", PackageName::as_str)
+        self.package.as_ref().map_or(ferrobase_data::BUILTIN_PACKAGE, PackageName::as_str)
     }
 }
 
@@ -1239,8 +1239,8 @@ impl State {
     }
 
     /// The seed source and the stream of the call, when a call (not a module load) of a seeded pool runs. The stream
-    /// is the package of the call, and `core` when the call has none (ruling 3 of plan 4d). A load reads the system:
-    /// the number of loads of a run is not fixed.
+    /// is the package of the call, and the built-in name `ferrobase` when the call has none (ruling 3 of plan 4d). A load
+    /// reads the system: the number of loads of a run is not fixed.
     fn seed_of_call(&self) -> Option<SeedCall<'_>> {
         if self.open.get() {
             return None;

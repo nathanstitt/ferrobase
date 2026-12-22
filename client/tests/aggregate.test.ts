@@ -27,7 +27,7 @@ import {
     RATE_RETRY_MS,
     RECONNECT_DELAYS_MS,
 } from '../src/index.ts'
-import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
+import { and, collection, defineSchema, eq, exists, ferrobaseTables, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { connectAs, note, stderrLines, testId, waitFor } from './helpers.ts'
@@ -81,14 +81,14 @@ describe('compileFilter', () => {
             (n: Parameters<Parameters<typeof compile>[0]>[0]) => and(eq(n.private, false), not(eq(user.role, 'admin'))),
             (n: Parameters<Parameters<typeof compile>[0]>[0]) => or(eq(n.private, false), eq(n.owner, user.id)),
             () => inList(user.role, ['admin']),
-            (n: Parameters<Parameters<typeof compile>[0]>[0]) => exists(core.users, (u) => eq(u.id, n.owner)),
-            (n: Parameters<Parameters<typeof compile>[0]>[0]) => and(not(exists(core.users, (u) => eq(u.id, n.owner)))),
+            (n: Parameters<Parameters<typeof compile>[0]>[0]) => exists(ferrobaseTables.users, (u) => eq(u.id, n.owner)),
+            (n: Parameters<Parameters<typeof compile>[0]>[0]) => and(not(exists(ferrobaseTables.users, (u) => eq(u.id, n.owner)))),
         ]
         for (const where of refused) {
             expect(() => compile(where)).toThrow(expect.toSatisfy(isUnsupported))
         }
         expect(() => compile((n) => eq(n.owner, user.id))).toThrow(/user/)
-        expect(() => compile((n) => exists(core.users, (u) => eq(u.id, n.owner)))).toThrow(/exists/)
+        expect(() => compile((n) => exists(ferrobaseTables.users, (u) => eq(u.id, n.owner)))).toThrow(/exists/)
     })
 
     it('refuses a tree with no JSON form with unsupported_expression, and folds two literals', () => {

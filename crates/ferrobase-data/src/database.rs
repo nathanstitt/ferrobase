@@ -7957,7 +7957,9 @@ impl Database {
             // An empty batch has no collection to name; the core `writes` name stands for the batch itself.
             let collection = match ops.first() {
                 Some(Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. }) => collection.clone(),
-                None => CollectionName::new(&PackageName::core(), "writes").map_err(|error| WriteError::ServerError(error.to_string()))?,
+                None => {
+                    CollectionName::new(&PackageName::builtin(), "writes").map_err(|error| WriteError::ServerError(error.to_string()))?
+                }
             };
             return Err(WriteError::InvalidRow {
                 collection,

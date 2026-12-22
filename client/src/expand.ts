@@ -2,7 +2,7 @@
 // connection (see filing.ts): the rows of a level file their link values into the key set of each child node.
 
 import { FerrobaseError } from './protocol.ts'
-import { core, type CompiledCollection } from './schema.ts'
+import { type CompiledCollection, ferrobaseTables } from './schema.ts'
 
 /** One node of an expand list: the related rows of one path, which go into the node's own collection. */
 export interface PlanNode {
@@ -26,7 +26,7 @@ function packageOf(address: string): string | null {
     return slash < 0 ? null : address.slice(0, slash)
 }
 
-const CORE_NAMES: ReadonlySet<string> = new Set(Object.keys(core))
+const CORE_NAMES: ReadonlySet<string> = new Set(Object.keys(ferrobaseTables))
 
 /**
  * The address of the target of a relation of the collection at `from`: a collection of the same package, or a

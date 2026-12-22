@@ -77,7 +77,7 @@ fn core_package() -> Value {
 
 fn schema_of(notes: &Value) -> Schema {
     let compile = |package: PackageName, document: &Value| Schema::from_compiled(&package, &document.to_string()).unwrap();
-    let mut schema = compile(PackageName::core(), &core_package());
+    let mut schema = compile(PackageName::builtin(), &core_package());
     schema.merge(compile(PackageName::parse("notes").unwrap(), notes)).unwrap();
     schema.merge(compile(PackageName::parse("blog").unwrap(), &blog_package())).unwrap();
     schema.validate().unwrap();

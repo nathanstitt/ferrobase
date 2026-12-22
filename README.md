@@ -1185,7 +1185,7 @@ export default defineManifest({
 ```
 
 - `name`, `version`, `description` and `peerVersions` are required. `peerVersions` has the key `ferrobase` (the range of the binary). Each other key is a package that this package needs. `optionalPeers` names the keys that can be absent. An unknown field is the error `manifest_field`.
-- `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `core`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
+- `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `ferrobase`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
 - `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
 - A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
 - Each error of a manifest has a code that starts with `manifest_` (for example `manifest_range`, `manifest_path`, `manifest_import`, `manifest_eval` and `manifest_bundle_failed`) and names the package, the file and the field.
@@ -2102,7 +2102,7 @@ The connection of the shell, for the code of packages:
 - `createFerrobaseContext(connection, userId)` makes the value. It holds the connection, the user id and one collection for each (package, collection).
 - `FerrobaseProvider` gives the value to the routes and screens below it. The shell mounts it in `app/_layout.tsx`.
 - `useFerrobase()` gives the value. Outside a provider, it throws `FerrobaseError` with the code `ferrobase_provider_missing`.
-- `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'core'` is refused.
+- `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'ferrobase'` is refused.
 - `usePackage(name)` binds one package: `usePackage('notes').collection(schema.notes)`.
 
 The value holds one connection. When the shell makes a new `Connection` (a reconnect with a new object, a reload after 4005), it makes a new value and gives it to the provider. React is an optional peer of `@ferrobase/client`.
@@ -2284,7 +2284,7 @@ const tasks = collection({
 export default defineSchema({ projects, members, tasks })
 ```
 
-The other collection can be a collection of the same package, or `core.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
+The other collection can be a collection of the same package, or `ferrobaseTables.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
 
 `fieldRules` gives one field its own read rule and write rule:
 
@@ -2386,11 +2386,11 @@ The names are not "groups" and "group" because `GROUP` and `GROUPS` are SQLite k
 - **Cascades:** a deleted user leaves each group, and a deleted group loses its members. The rows go in the same commit as the delete, and each subscribed client gets the deletes.
 - **Reserved package names:** `group`, `groups` and `user`. A package with such a name would own the tables `group_members` or `user_groups`. The error is `manifest_name`.
 
-A rule of a package tests membership with `exists` on `core.group_members`. This read rule shows a row only to a member of its group:
+A rule of a package tests membership with `exists` on `ferrobaseTables.group_members`. This read rule shows a row only to a member of its group:
 
 ```ts
 rules: {
-    read: (row) => exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
+    read: (row) => exists(ferrobaseTables.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
 }
 ```
 
@@ -2431,7 +2431,7 @@ Examples:
 {"starts": {"_lt": {"_field": "ends"}}}
 ```
 
-`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; a value is never a `null` literal. When the value of the row's field is null, the pair matches a null of the other collection. Each entry is an equality, and all entries must hold. `_exists` is never unknown. `_collection` is a collection of the same package, or `core/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
+`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; a value is never a `null` literal. When the value of the row's field is null, the pair matches a null of the other collection. Each entry is an equality, and all entries must hold. `_exists` is never unknown. `_collection` is a collection of the same package, or `ferrobase/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
 
 ```json
 {"_exists": {"_collection": "members", "_on": {"project": {"_field": "project"}, "user": {"_user": "id"}}}}

@@ -74,6 +74,18 @@ fn the_stream_is_the_chacha20_keystream() {
     assert_eq!(bytes_of(&source, "notes"), expected);
 }
 
+/// The writer stream is the built-in name `ferrobase`, which no package can have; `core` is a package name now.
+#[test]
+fn the_writer_stream_is_the_builtin_name() {
+    let random = |id: &str| id[id.len() - 16..].to_string();
+    let a = SeedSource::new(SEED_EPOCH_MS, "e");
+    let b = SeedSource::new(SEED_EPOCH_MS, "e");
+    let c = SeedSource::new(SEED_EPOCH_MS, "e");
+    let writer = random(&a.writer_id());
+    assert_eq!(writer, random(&b.new_id("ferrobase")));
+    assert_ne!(writer, random(&c.new_id("core")));
+}
+
 /// D0: two environments give two streams of the same name; the twin is D1.
 #[test]
 fn two_envs_give_two_streams() {

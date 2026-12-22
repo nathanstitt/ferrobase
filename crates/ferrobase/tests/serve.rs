@@ -383,7 +383,7 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     assert_eq!(roles(data.path()), pairs(&[("dave", "member"), ("erin", "member")]));
     let status = ferrobase(&["migrate", "status", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(json["packages"][0]["package"], "core");
+    assert_eq!(json["packages"][0]["package"], "ferrobase");
     let applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(
         applied,
@@ -462,7 +462,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
         entry["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(
-        applied("core"),
+        applied("ferrobase"),
         ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
     );
     assert_eq!(applied("notes"), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql", "0005_author_note_count.sql"]);

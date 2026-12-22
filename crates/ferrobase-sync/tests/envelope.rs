@@ -428,7 +428,7 @@ async fn the_session_differs_between_two_databases() {
 }
 
 fn open_database(dir: &std::path::Path) -> Database {
-    let schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+    let schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
     Database::open(dir, schema, Options { on_commit: Box::new(|_| {}), ..Options::default() }).unwrap()
 }
 

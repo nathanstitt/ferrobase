@@ -8,7 +8,10 @@
 //!   hex SHA-256 of its bytes and the time in milliseconds since the epoch, the exact text of its
 //!   `-- down` section and the stored module of the `down` of its data step. The runner creates it in
 //!   the transaction of the first `up`. [`ledger`] reads it; a ledger with no `down` column is
-//!   [`RunError::LedgerOldFormat`].
+//!   [`RunError::LedgerOldFormat`]. A ledger with rows and none of the built-in package `ferrobase` was made by an older
+//!   Ferrobase, which named its built-in package `core`: each entry that runs with the built-in set (`up`, `down_in`,
+//!   [`run_operation`], [`status`]) refuses it with [`RunError::LedgerOldBuiltinName`] before it writes, and
+//!   [`refuse_old_builtin_ledger`] gives the same check to a caller that reads the ledger first.
 //! - Before anything runs, every package is checked: a bad name, a gap or a duplicate number, an
 //!   applied file that changed or is gone, a pending file that sorts before an applied one, and a file
 //!   that [`crate::parse`] refuses. Each error names the package and the file.
@@ -187,7 +190,7 @@ impl DataStep for SkipDataSteps {
 /// The migration files of one package, from its `migrations` directory or embedded in the binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageMigrations {
-    /// The package; [`PackageName::core`] for the core migrations.
+    /// The package; [`PackageName::builtin`] for the core migrations.
     pub package: PackageName,
     /// The files, in any order.
     pub files: Vec<MigrationFile>,
@@ -649,6 +652,12 @@ pub enum RunError {
         "the migration ledger _migrations has no down column: this data directory is older than the ledger of this version of Ferrobase, which has no upgrade path; delete the data directory and start again; nothing was changed"
     )]
     LedgerOldFormat,
+    /// The ledger has rows and none of the built-in package `ferrobase`: an older Ferrobase made it, whose built-in package
+    /// was named `core`.
+    #[error(
+        "the migration ledger _migrations has rows but none of the built-in package ferrobase: this data directory was made by an older Ferrobase, which named it core; there is no upgrade path; use a fresh data directory; nothing was changed"
+    )]
+    LedgerOldBuiltinName,
     /// An applied migration has no down text in the ledger, so it cannot be reversed.
     #[error("package {package}: the applied migration {name} has no down section, so it cannot be reversed; nothing was changed")]
     Irreversible {
@@ -732,6 +741,7 @@ impl RunError {
             RunError::ReadFile { .. } => "read_file",
             RunError::LinkOutside { .. } => "link_outside",
             RunError::LedgerOldFormat => "ledger_old_format",
+            RunError::LedgerOldBuiltinName => "ledger_old_builtin_name",
             RunError::Irreversible { .. } => "irreversible_migration",
             RunError::DowngradeDiverged { .. } => "downgrade_diverged",
             RunError::PlanStale => "plan_stale",
@@ -840,6 +850,47 @@ fn read_ledger(conn: &Connection) -> Result<BTreeMap<String, Vec<LedgerRow>>, Ru
     Ok(by_package)
 }
 
+/// Refuses a ledger that an older Ferrobase made: it has rows, and none of them is of the built-in package
+/// `ferrobase`, while the run has the built-in set with at least one file. The value `core` cannot mark such a ledger,
+/// because `core` is now a valid package name; but the built-in files always run first, in the same transaction as the
+/// first package file, so a ledger of this version with any row has rows of `ferrobase`. A run with no built-in set, or
+/// an empty one, is a test of the runner on package rows alone, and is not refused.
+fn refuse_old_builtin<'a>(ledger_packages: impl IntoIterator<Item = &'a str>, builtin: Option<&PackageMigrations>) -> Result<(), RunError> {
+    if !builtin.is_some_and(|set| set.package.is_builtin() && !set.files.is_empty()) {
+        return Ok(());
+    }
+    let mut has_rows = false;
+    for package in ledger_packages {
+        if package == ferrobase_data::BUILTIN_PACKAGE {
+            return Ok(());
+        }
+        has_rows = true;
+    }
+    if has_rows { Err(RunError::LedgerOldBuiltinName) } else { Ok(()) }
+}
+
+/// The built-in set of the packages of a run, if it has one.
+fn builtin_of(packages: &[PackageMigrations]) -> Option<&PackageMigrations> {
+    packages.iter().find(|migrations| migrations.package.is_builtin())
+}
+
+/// Refuses a ledger that an older Ferrobase made ([`RunError::LedgerOldBuiltinName`]), for a caller that reads the ledger
+/// itself before it calls the runner and always runs with the built-in set: a ledger with rows and none of the built-in
+/// package `ferrobase`. No ledger table, or an empty one, passes.
+///
+/// # Errors
+///
+/// [`RunError::LedgerOldBuiltinName`], [`RunError::LedgerOldFormat`] and [`RunError::Step`].
+pub fn refuse_old_builtin_ledger(conn: &Connection) -> Result<(), RunError> {
+    // Full rows through `ledger` on purpose: a ledger of the older format then gives its own clear code too.
+    let rows = ledger(conn)?;
+    if rows.is_empty() || rows.iter().any(|row| row.package == ferrobase_data::BUILTIN_PACKAGE) {
+        Ok(())
+    } else {
+        Err(RunError::LedgerOldBuiltinName)
+    }
+}
+
 /// A file of a package that passed the checks of [`plan`].
 struct Checked<'a> {
     file: &'a MigrationFile,
@@ -905,7 +956,7 @@ fn stored_down(package: &PackageName, file: &MigrationFile) -> Result<Option<Str
 /// Core first, then the packages in the order that the caller gives: a stable partition, no sort. The order is the
 /// caller's, because only the caller knows the dependencies of the packages.
 fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
-    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_core());
+    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_builtin());
     core.into_iter().chain(others).collect()
 }
 
@@ -1000,7 +1051,7 @@ impl Work {
 /// The names of the tables that core's files make, run alone in a scratch in-memory database. Empty
 /// when `packages` has no core.
 fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunError> {
-    let Some(core) = packages.iter().find(|migrations| migrations.package.is_core()) else {
+    let Some(core) = packages.iter().find(|migrations| migrations.package.is_builtin()) else {
         return Ok(BTreeSet::new());
     };
     let scratch = ferrobase_data::connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
@@ -1281,7 +1332,7 @@ fn run_items(
     // it is read before the first package file; the objects after a file are the objects before the next one.
     let mut before: Option<Snapshot> = None;
     for item in work {
-        let held = !item.package.is_core();
+        let held = !item.package.is_builtin();
         if held && before.is_none() {
             before = Some(snapshot(conn)?);
         }
@@ -1422,6 +1473,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
         tracing::info_span!("migrate_up", packages = packages.len(), pending = tracing::field::Empty, duration_ms = tracing::field::Empty);
     let _entered = span.enter();
     let ledger = read_ledger(conn)?;
+    refuse_old_builtin(ledger.keys().map(String::as_str), builtin_of(packages))?;
     let mut work = Vec::new();
     for migrations in ordered(packages) {
         for checked in plan(migrations, &ledger)?.into_iter().filter(|checked| !checked.applied) {
@@ -1453,10 +1505,10 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
         }
     };
     if !work.is_empty() {
-        let core_tables = if work.iter().any(|item| !item.package.is_core()) { core_tables(packages)? } else { BTreeSet::new() };
+        let core_tables = if work.iter().any(|item| !item.package.is_builtin()) { core_tables(packages)? } else { BTreeSet::new() };
         // Every package that the caller gives, also one with nothing pending: its tables are in the database.
         let run: BTreeSet<PackageName> =
-            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_core()).collect();
+            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_builtin()).collect();
         run_files(conn, &work, &core_tables, &run, steps)?;
     }
     for item in &work {
@@ -1500,8 +1552,8 @@ pub fn down_with(
     down_inner(conn, package, to, Some(steps), None)
 }
 
-/// As [`down_with`] (`steps` is optional), and a down section is also held to core's tables: `core` is the core
-/// package, whose files make the tables that no package may change. A package file of `up` is held to the same rule.
+/// As [`down_with`] (`steps` is optional), and a down section is also held to core's tables: `core` is the built-in
+/// package `ferrobase`, whose files make the tables that no package may change. A package file of `up` is held to the same rule.
 ///
 /// # Errors
 ///
@@ -1526,6 +1578,7 @@ fn down_inner(
     let span = tracing::info_span!("migrate_down", package = %package.package);
     let _entered = span.enter();
     let ledger = read_ledger(conn)?;
+    refuse_old_builtin(ledger.keys().map(String::as_str), core)?;
     let files = plan(package, &ledger)?;
     let applied: Vec<&Checked<'_>> = files.iter().filter(|checked| checked.applied).collect();
     let keep = match to {
@@ -1651,13 +1704,14 @@ pub fn run_operation(
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
         // The plan was read before the hold of the writer: the ledger must be what the plan read, or the plan is void.
         let current = ledger(conn)?;
+        refuse_old_builtin(current.iter().map(|row| row.package.as_str()), Some(core))?;
         if current != expected {
             return Err(RunError::PlanStale);
         }
         // Every refusal comes from `plan_operation`, before the first statement runs.
         let planned = plan_operation(work, &current)?;
         files = planned.downs.iter().chain(&planned.ups).map(Work::applied).collect();
-        let core_tables = if planned.downs.iter().chain(&planned.ups).any(|item| !item.package.is_core()) {
+        let core_tables = if planned.downs.iter().chain(&planned.ups).any(|item| !item.package.is_builtin()) {
             core_tables(std::slice::from_ref(core))?
         } else {
             BTreeSet::new()
@@ -1786,7 +1840,7 @@ fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<P
         .filter_map(|row| PackageName::parse(&row.package).ok())
         .chain(work.ups.iter().map(|migrations| migrations.package.clone()))
         .chain(work.downs.iter().map(|down| down.package.clone()))
-        .filter(|package| !package.is_core())
+        .filter(|package| !package.is_builtin())
         .collect();
     Ok(Planned { downs, ups, run })
 }
@@ -1935,6 +1989,7 @@ pub fn files_with_no_down(applied: &[LedgerEntry], package: &PackageName) -> Vec
 /// A file with a bad name, and a ledger that cannot be read.
 pub fn status(conn: &Connection, packages: &[PackageMigrations]) -> Result<Vec<PackageStatus>, RunError> {
     let ledger = read_ledger(conn)?;
+    refuse_old_builtin(ledger.keys().map(String::as_str), builtin_of(packages))?;
     let mut out = Vec::new();
     for migrations in ordered(packages) {
         let mut files: Vec<(u32, &MigrationFile)> = Vec::new();
@@ -2089,7 +2144,7 @@ impl ShapeMismatch {
     #[must_use]
     pub fn packages(&self) -> Vec<&PackageName> {
         let set: BTreeSet<(bool, &PackageName)> =
-            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (!package.is_core(), package)).collect();
+            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (!package.is_builtin(), package)).collect();
         set.into_iter().map(|(_, package)| package).collect()
     }
 }
@@ -2150,10 +2205,10 @@ fn table_of(difference: &Difference) -> &str {
 /// The package of a table name (see [`Mismatch::package`]).
 fn package_of(schema: &Schema, table: &str) -> Option<PackageName> {
     if let Some(name) = schema.collections.keys().find(|name| name.table() == table) {
-        return Some(name.package().cloned().unwrap_or_else(PackageName::core));
+        return Some(name.package().cloned().unwrap_or_else(PackageName::builtin));
     }
     match table.split_once('_') {
-        None => Some(PackageName::core()),
+        None => Some(PackageName::builtin()),
         Some((prefix, _)) => {
             schema.collections.keys().filter_map(|name| name.package()).find(|package| package.as_str() == prefix).cloned()
         }
@@ -2182,7 +2237,7 @@ pub fn check_shape(
 ) -> Result<(), ShapeCheckError> {
     let mut current = read_shape(conn).map_err(ShapeCheckError::Read)?;
     let core_tables: BTreeSet<String> =
-        schema.collections.keys().filter(|name| name.package().is_none_or(PackageName::is_core)).map(CollectionName::table).collect();
+        schema.collections.keys().filter(|name| name.package().is_none_or(PackageName::is_builtin)).map(CollectionName::table).collect();
     current.objects.retain(|object| {
         let core_private = skip_objects.contains(&object.name.as_str()) && core_tables.contains(&object.table);
         let package_private = private_tables.contains(&object.table.to_ascii_lowercase());

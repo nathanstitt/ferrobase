@@ -950,7 +950,7 @@ mod tests {
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));
         // The hashed core text is the one with the roles filled in.
-        assert_eq!(owners.compiled, [("core".to_string(), compiled_schema(&managers).expect("filled"))]);
+        assert_eq!(owners.compiled, [("ferrobase".to_string(), compiled_schema(&managers).expect("filled"))]);
         assert!(!owners.compiled[0].1.contains(MANAGER_ROLES_MARKER));
     }
 

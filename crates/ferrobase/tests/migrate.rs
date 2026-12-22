@@ -257,12 +257,36 @@ fn generate_refuses_a_name_that_is_not_lower_case_letters_digits_and_underscores
 
 #[test]
 fn generate_refuses_the_core_package_and_a_package_that_is_not_there() {
-    let core = migrate("generate", Path::new(EXAMPLE), &["--package", "core", "--name", "x"]);
+    let core = migrate("generate", Path::new(EXAMPLE), &["--package", "ferrobase", "--name", "x"]);
     core.assert_code(1);
-    assert!(core.stderr.contains("core"), "{}", core.stderr);
+    assert!(core.stderr.contains("the built-in package ferrobase"), "{}", core.stderr);
     let missing = migrate("generate", Path::new(EXAMPLE), &["--package", "tasks", "--name", "x"]);
     missing.assert_code(1);
     assert!(missing.stderr.contains("packages/tasks"), "{}", missing.stderr);
+}
+
+/// A package named `core` (the ops fixture `core`) is a package like any other: `migrate generate --package core` writes
+/// its next migration, and no literal `core` skips it as the built-in package.
+#[test]
+fn generate_writes_a_migration_for_a_package_named_core() {
+    let app = example_copy();
+    let core = app.path().join("packages/core");
+    common::copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/core"), &core);
+    let schema = core.join("schema.ts");
+    let source = std::fs::read_to_string(&schema).unwrap();
+    let from = "name: text({ required: true }),";
+    assert!(source.contains(from), "{from:?} is not in the schema of core");
+    std::fs::write(&schema, source.replace(from, &format!("{from}\n            note: text(),"))).unwrap();
+    let written = migrate("generate", app.path(), &["--package", "core", "--name", "add_note", "--json"]);
+    written.assert_code(0);
+    let json = written.json();
+    assert_eq!(
+        (json["status"].as_str(), json["path"].as_str()),
+        (Some("written"), Some("packages/core/migrations/0002_add_note.sql")),
+        "{json}"
+    );
+    let file = std::fs::read_to_string(core.join("migrations/0002_add_note.sql")).unwrap();
+    assert!(file.contains("ALTER TABLE \"core_things\" ADD COLUMN \"note\""), "{file}");
 }
 
 #[test]
@@ -553,7 +577,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     status.assert_code(0);
     let json = status.json();
     assert_eq!(json["status"], "ok");
-    assert_eq!(json["packages"][0]["package"], "core");
+    assert_eq!(json["packages"][0]["package"], "ferrobase");
     let core_applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(
         core_applied,
@@ -561,7 +585,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     );
     // The example also has `drive` and its peer `dav`, which come before `notes` in the order.
     let listed: Vec<&str> = json["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["core", "dav", "drive", "notes"]);
+    assert_eq!(listed, ["ferrobase", "dav", "drive", "notes"]);
     let notes = notes_status(&json);
     assert_eq!(notes["applied"][0]["checksum"], "ok");
     assert_eq!(notes["pending"], json!([]));
@@ -592,12 +616,12 @@ fn status_shows_the_order() {
     json.assert_code(0);
     let value = json.json();
     // `drive` and its peer `dav` are packages of the example too; `crm` still comes after `notes`.
-    assert_eq!(value["order"], json!(["core", "dav", "drive", "notes", "crm"]), "{value}");
+    assert_eq!(value["order"], json!(["ferrobase", "dav", "drive", "notes", "crm"]), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["core", "dav", "drive", "notes", "crm"]);
+    assert_eq!(listed, ["ferrobase", "dav", "drive", "notes", "crm"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout.lines().next(), Some("order: core, dav, drive, notes, crm"), "{}", plain.stdout);
+    assert_eq!(plain.stdout.lines().next(), Some("order: ferrobase, dav, drive, notes, crm"), "{}", plain.stdout);
 }
 
 /// A set that fails its check does not stop `status`: it names each failure and still lists the migrations.
@@ -616,7 +640,7 @@ fn status_shows_the_errors_of_a_set_that_fails_its_check() {
     assert!(!errors.is_empty() && errors.iter().any(|e| e.as_str().unwrap().contains("ghost")), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
     // With no set, the list is the package directories in name order: the Rust peer `dav` is not in it.
-    assert_eq!(listed, ["core", "crm", "drive", "notes"]);
+    assert_eq!(listed, ["ferrobase", "crm", "drive", "notes"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(1);
     assert!(plain.stdout.starts_with("order: unavailable\nerror: "), "{}", plain.stdout);
@@ -696,9 +720,9 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     let app = example_copy();
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
-    let core = migrate("down", app.path(), &["--data", text(data.path()), "--package", "core", "--to", "none"]);
+    let core = migrate("down", app.path(), &["--data", text(data.path()), "--package", "ferrobase", "--to", "none"]);
     core.assert_code(1);
-    assert!(core.stderr.contains("core"), "{}", core.stderr);
+    assert!(core.stderr.contains("the built-in package ferrobase"), "{}", core.stderr);
     let unknown = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0007_nothing", "--json"]);
     unknown.assert_code(1);
     assert_eq!(unknown.json()["status"], "error");
@@ -719,6 +743,25 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     let nothing = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
     nothing.assert_code(0);
     assert_eq!(nothing.stdout, "nothing to reverse\n");
+}
+
+/// `migrate down` on a data directory that an older Ferrobase made (its built-in package was named `core`) stops with
+/// `ledger_old_builtin_name`, not with a `package_required_by` that names `core`, and writes nothing.
+#[test]
+fn down_refuses_an_old_builtin_ledger() {
+    let app = example_copy();
+    let data = tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let file = data.path().join("db/data.sqlite");
+    let conn = ferrobase_data::connection::open(&file).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = std::fs::read(&file).unwrap();
+    let refused = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("ledger_old_builtin_name"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("older Ferrobase"), "{}", refused.stderr);
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the database file is unchanged");
 }
 
 /// The applied Rust package `dav` (the required peer of the example's `drive`) has no directory in `packages/`: `down`
