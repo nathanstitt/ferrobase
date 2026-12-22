@@ -22,7 +22,7 @@ use tracing::Instrument;
 
 use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
-use crate::client_packages::{ClientOwners, ClientPackage, ClientRefusal, check_client_packages};
+use crate::client_packages::{ByName, ClientOwners, ClientPackage, ClientRefusal, check_client_packages};
 use crate::css;
 use crate::depfix;
 use crate::dev::preamble::{FOOTER, jsx_options};
@@ -30,6 +30,7 @@ use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, ServerFiles, SourceMaps, write_manifest};
+use crate::package_imports::Judged;
 use crate::packages_module::{FileRefusal, PackageIds, PackagesModules, Step as PackagesStep};
 use crate::public::copy_public;
 use crate::react_compiler::{
@@ -474,6 +475,53 @@ impl OneEntryPlugin {
         })
     }
 
+    /// Spec 14.4.3: an import by the npm name of a package of the map. `None`: the map does not judge the import. Else the
+    /// entry file (ruling 3), with the server-code guard and the rule of the package's own files on it, by its canonical
+    /// path: one module for a package that the app links. A refusal is recorded with the others.
+    async fn entry_step(&self, ctx: &PluginContext, importer: &str, specifier: &str) -> Option<HookResolveIdReturn> {
+        let by_name = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.by_name(importer, specifier)?;
+        let ByName { label, query, judged } = by_name;
+        let key = format!("{label}\0{specifier}");
+        let (package, dir, targets) = match judged {
+            Err(error) => return Some(Err(self.record_error(key, error))),
+            Ok(Judged::Absent) => return Some(Err(self.unsupported_as(label, specifier, crate::package_imports::ABSENT_OPTIONAL))),
+            Ok(Judged::Entry { package, dir, targets, .. }) => (package, dir, targets),
+        };
+        let platform_files = crate::package_imports::platform_files(crate::resolve::WEB_EXTENSIONS);
+        let found = match crate::package_imports::resolve_entry(ctx, &dir, &targets, &platform_files).await {
+            Ok(found) => found,
+            Err(error) => return Some(Err(error)),
+        };
+        let Some((resolved, canonical)) = found else {
+            return Some(Err(self.record_error(key, crate::package_imports::entry_missing(&label, specifier, &package))));
+        };
+        let file = canonical.to_string_lossy().into_owned();
+        if self.is_server_file(&file) {
+            return Some(Err(self.refuse_as(label, specifier)));
+        }
+        if let Err(refusal) = crate::sources::check_package_file(&self.app, &dir, &canonical) {
+            return Some(Err(self.refused_file_as(label, specifier, refusal)));
+        }
+        let ext = extension(&file);
+        let url = query == "url" && (ext == "css" || is_asset_extension(&ext));
+        if !query.is_empty() && !url {
+            let reason =
+                format!("the ?{query} form is not supported on the entry of a package; ?url gives the URL of a CSS file or an asset");
+            return Some(Err(self.unsupported_as(label, specifier, &reason)));
+        }
+        let id = if is_script(&file) {
+            file
+        } else {
+            let with_query = if url { format!("{file}?url") } else { file };
+            match self.checked_file(importer, None, specifier, &with_query, Some(canonical)) {
+                Ok(id) => id,
+                Err(error) => return Some(Err(error)),
+            }
+        };
+        self.record(importer, specifier, &id);
+        Some(Ok(Some(with_facts(&resolved, id))))
+    }
+
     /// Ruling 10: the file of a `ferrobase:packages/file/…` id, resolved from the canonical package directory with the
     /// platform files of the web, then judged as a file of that package: the server-code guard first, then the owner and
     /// the read rule of the package's own files (`PackageIds::check`).
@@ -603,7 +651,7 @@ pub(crate) fn split_query(id: &str) -> (&str, &str) {
 /// `package.json` makes a module that has lost its package's `"sideEffects": false`, and a plain import
 /// of the same file keeps it. If two resolutions of one file had different facts, the output would
 /// depend on the importer that the loader saw first.
-fn with_facts(resolved: &ResolvedId, id: String) -> HookResolveIdOutput {
+pub(crate) fn with_facts(resolved: &ResolvedId, id: String) -> HookResolveIdOutput {
     HookResolveIdOutput {
         side_effects: resolved.side_effects,
         package_json_path: resolved.package_json.as_ref().map(|p| p.realpath().to_string_lossy().into_owned()),
@@ -680,6 +728,10 @@ impl Plugin for OneEntryPlugin {
         // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`).
         if let Some(label) = crate::sources::virtual_importer(importer) {
             return Err(self.unsupported(label, args.specifier, crate::sources::VIRTUAL_IMPORTER_REASON));
+        }
+        // Spec 14.4: an import by the npm name of a package of the map, before `node_modules` (ruling 6).
+        if let Some(answer) = self.entry_step(ctx, importer, args.specifier).await {
+            return answer;
         }
         // One aliases an absorbed name that the app does not list to its own copy on the web too, for every importer: in
         // its Vite config (`one.ts:366-376`) and in `one build` (`build.ts:1504`).
@@ -1200,7 +1252,7 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 async fn bundle_web(inputs: &BuildInputs<'_>, collected: &mut Collected) -> Result<Bundled, BuildError> {
     let app = inputs.app;
     // One route table for both runs: it reads the help topics of the packages once, and their warnings join once.
-    let routes = RouteState::of(app, inputs.scan, inputs.client)?;
+    let routes = RouteState::of(app, inputs.scan, inputs.client, inputs.watch.package_imports())?;
     collected.warnings.extend(routes.help_warnings.iter().cloned());
     let bundled = match bundle(inputs, &routes, false, collected).await? {
         Ok(bundled) => bundled,
@@ -1354,12 +1406,13 @@ pub(crate) struct RouteState {
 }
 
 impl RouteState {
-    /// The route table of the routes of `scan`, in the app `app`, for the packages `client`.
+    /// The route table of the routes of `scan`, in the app `app`, for the packages `client`, with the map of the imports
+    /// by npm name `imports`.
     ///
     /// # Errors
     ///
     /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
-    pub(crate) fn of(app: &Path, scan: &RouteScan, client: &[ClientPackage]) -> Result<Self, BuildError> {
+    pub(crate) fn of(app: &Path, scan: &RouteScan, client: &[ClientPackage], imports: crate::PackageImports) -> Result<Self, BuildError> {
         let PackagesModules { code, help, warnings, ids } = PackagesModules::of(app, client)?;
         Ok(Self {
             packages_code: code,
@@ -1367,7 +1420,7 @@ impl RouteState {
             package_ids: ids,
             help_warnings: warnings,
             mounts: RouteMounts::of(app, &scan.routes, client)?,
-            owners: ClientOwners::new(app, client)?,
+            owners: ClientOwners::new(app, client, imports)?,
             root_layouts: scan
                 .routes
                 .iter()
@@ -2076,7 +2129,7 @@ mod tests {
         };
         let packages = [notes];
         let scan = crate::routes::scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
-        let state = RouteState::of(app.path(), &scan, &packages).unwrap();
+        let state = RouteState::of(app.path(), &scan, &packages, crate::PackageImports::default()).unwrap();
         let proxy = |id: &str| format!("{id}{}", rolldown_common::LAZY_PROXY_QUERY);
 
         let shell = app.path().join("app/index.tsx").display().to_string();

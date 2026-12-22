@@ -705,7 +705,7 @@ impl Core {
             refresh_runtime: runtime.as_deref(),
         };
         let step = react_compiler_step(&inputs)?;
-        let routes = RouteState::of(&app, &scan, &client)?;
+        let routes = RouteState::of(&app, &scan, &client, options.watch.package_imports())?;
         let help_warnings = routes.help_warnings.clone();
         let state = PluginState::new(AssetSink::memory(), routes);
         let plugin = web::plugin(&inputs, &state, step.as_ref().ok().cloned())?;
@@ -873,7 +873,7 @@ impl Core {
         let client = self.watch.client_packages();
         check_client_packages(&self.app, &client)?;
         let scan = scan_routes_with(&self.app, ClientTarget::Web, &client)?;
-        let state = RouteState::of(&self.app, &scan, &client)?;
+        let state = RouteState::of(&self.app, &scan, &client, self.watch.package_imports())?;
         let help_warnings = state.help_warnings.clone();
         let _turn = self.turn.lock().await;
         self.begin().await;

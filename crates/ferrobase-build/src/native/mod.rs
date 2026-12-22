@@ -35,12 +35,13 @@ use rolldown_error::BuildDiagnostic;
 
 use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::extension;
-use crate::client_packages::{ClientRefusal, check_client_packages};
+use crate::client_packages::{ByName, ClientRefusal, check_client_packages};
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected};
 use crate::output::{Cancel, ReactCompiler};
+use crate::package_imports::Judged;
 use crate::packages_module::{FileRefusal, Step as PackagesStep};
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version,
@@ -418,6 +419,52 @@ impl NativePlugin {
         self.fail(key, BuildError::FileRefused { importer, import, path: refusal.path, reason: refusal.reason })
     }
 
+    /// Spec 14.4.3, as on the web (`OneEntryPlugin::entry_step`): an import by the npm name of a package of the map, to
+    /// the canonical entry file with the platform files of this platform. `None`: the map does not judge the import.
+    async fn entry_step(&self, ctx: &PluginContext, importer: &str, specifier: &str) -> Option<HookResolveIdReturn> {
+        let by_name = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.by_name(importer, specifier)?;
+        let ByName { label, query, judged } = by_name;
+        let key = format!("{label}\0{specifier}");
+        let (package, dir, targets) = match judged {
+            Err(error) => return Some(Err(self.fail(key, error))),
+            Ok(Judged::Absent) => {
+                let error = BuildError::UnsupportedImport {
+                    importer: label,
+                    import: specifier.to_string(),
+                    reason: crate::package_imports::ABSENT_OPTIONAL.to_string(),
+                };
+                return Some(Err(self.fail(key, error)));
+            }
+            Ok(Judged::Entry { package, dir, targets, .. }) => (package, dir, targets),
+        };
+        let platform_files = crate::package_imports::platform_files(&resolve::extensions(self.platform));
+        let found = match crate::package_imports::resolve_entry(ctx, &dir, &targets, &platform_files).await {
+            Ok(found) => found,
+            Err(error) => return Some(Err(error)),
+        };
+        let Some((resolved, canonical)) = found else {
+            return Some(Err(self.fail(key, crate::package_imports::entry_missing(&label, specifier, &package))));
+        };
+        let file = canonical.to_string_lossy().into_owned();
+        if self.is_server_file(&file) {
+            return Some(Err(self.refuse_as(label, specifier)));
+        }
+        if let Err(refusal) = crate::sources::check_package_file(&self.app, &dir, &canonical) {
+            return Some(Err(self.refused_file_as(label, specifier.to_string(), specifier, refusal)));
+        }
+        let ext = crate::assets::extension(&file);
+        let url = query == "url" && (ext == "css" || crate::assets::is_asset_extension(&ext));
+        if !query.is_empty() && !url {
+            let reason =
+                format!("the ?{query} form is not supported on the entry of a package; ?url gives the URL of a CSS file or an asset");
+            let error = BuildError::UnsupportedImport { importer: label, import: specifier.to_string(), reason };
+            return Some(Err(self.fail(key, error)));
+        }
+        let id = if url { format!("{file}?url") } else { file };
+        self.record(importer, specifier, &id);
+        Some(Ok(Some(crate::web::with_facts(&resolved, id))))
+    }
+
     fn is_server_file(&self, id: &str) -> bool {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
@@ -748,6 +795,10 @@ impl Plugin for NativePlugin {
                 reason: crate::sources::VIRTUAL_IMPORTER_REASON.to_string(),
             };
             return Err(self.fail(format!("{label}\0{}", args.specifier), error));
+        }
+        // Spec 14.4: an import by the npm name of a package of the map, before `node_modules` (ruling 6).
+        if let Some(answer) = self.entry_step(ctx, importer, args.specifier).await {
+            return answer;
         }
         if is_one_scale_import(args.specifier) {
             let file = display(&self.app, Path::new(split_query(importer).0));
@@ -1607,7 +1658,7 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?.with_schema_version(options.schema_version.as_deref());
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client)?));
+    let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client, options.watch.package_imports())?));
     let worklets_version = worklets_version(app)?;
     let absorbed = AbsorbedAliases::of_app(app, Side::Native)?;
     let uniwind = Uniwind::detect(app)?;

@@ -23,6 +23,8 @@ pub struct ClientDirs {
     pub help: Option<String>,
     /// Each settings `component` (a module path in the package, no extension).
     pub components: Vec<String>,
+    /// The targets of the `exports` of its `package.json` (`./ui/*`, `./forms/index.ts`), in map order (spec 14.4.7).
+    pub exports: Vec<String>,
 }
 
 /// A Rust companion that is a watched root (ruling 17): a link to a directory outside `node_modules`.
@@ -211,10 +213,38 @@ fn client_effect(layout: &Layout, package: &str, rest: &[&str], kind: ChangeKind
     let is_route_file = name.ends_with(".ts") || name.ends_with(".tsx");
     let in_routes = below(&dirs.routes);
     let in_help = below(&dirs.help);
-    let component = comes_or_goes && dirs.components.iter().any(|component| component_matches(&folded.join("/"), component));
+    let path = folded.join("/");
+    let component = comes_or_goes && dirs.components.iter().any(|component| component_matches(&path, component));
+    let export = comes_or_goes && dirs.exports.iter().any(|target| export_matches(&path, target));
     ClientEffect {
-        routes: (in_routes && ((comes_or_goes && is_route_file) || kind == ChangeKind::Delete)) || in_help || component,
+        routes: (in_routes && ((comes_or_goes && is_route_file) || kind == ChangeKind::Delete)) || in_help || component || export,
         help_only: in_help,
+    }
+}
+
+/// The source extensions of an entry file (spec 14.4.1).
+const SOURCE_EXTENSIONS: [&str; 5] = ["tsx", "ts", "jsx", "js", "mjs"];
+
+/// Whether `file` (a path below the package directory, folded) can be the file of the `exports` target `target`
+/// (spec 14.4.7): a target with a source extension by the full path with no platform part; one with none by the path with
+/// no extension and no platform part, or that path with no `/index`. A `*` of the target matches one or more bytes.
+fn export_matches(file: &str, target: &str) -> bool {
+    let target = fold(target.trim_start_matches("./"));
+    let Some((stem, extension)) = file.rsplit_once('.').filter(|(_, extension)| SOURCE_EXTENSIONS.contains(extension)) else {
+        return false;
+    };
+    let plain = ["web", "native", "ios", "android"].iter().find_map(|platform| stem.strip_suffix(&format!(".{platform}"))).unwrap_or(stem);
+    if SOURCE_EXTENSIONS.iter().any(|known| target.ends_with(&format!(".{known}"))) {
+        return pattern_matches(&target, &format!("{plain}.{extension}"));
+    }
+    pattern_matches(&target, plain) || plain.strip_suffix("/index").is_some_and(|directory| pattern_matches(&target, directory))
+}
+
+/// Whether `text` matches `pattern`, whose one `*` (if any) stands for one or more bytes.
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => text.len() > prefix.len() + suffix.len() && text.starts_with(prefix) && text.ends_with(suffix),
+        None => pattern == text,
     }
 }
 
@@ -371,6 +401,7 @@ mod tests {
                 routes: Some("routes".into()),
                 help: Some("help".into()),
                 components: vec!["settings/general".into()],
+                exports: vec![],
             }],
             companions: vec![CompanionRoot {
                 dir: "/w/companion/notes-client".into(),
@@ -517,6 +548,30 @@ mod tests {
             app_path(&layout, Path::new("/w/companion/notes-client/routes/x.tsx")).as_deref(),
             Some("node_modules/@acme/notes-client/routes/x.tsx")
         );
+    }
+
+    /// Spec 14.4.7: a file that comes or goes under a target of the `exports` of a package can change the file of an
+    /// import by npm name, so it is a full build. A target with a source extension matches by the full path (with no
+    /// platform part); one with none by the path with no extension, no platform part and no `/index`.
+    #[test]
+    fn a_new_export_target_is_a_full_build() {
+        use ChangeKind::{Create, Delete, Update};
+        let mut layout = layout();
+        layout.client[0].exports = vec!["./ui/*".into(), "./forms/index".into(), "./lib/*.ts".into()];
+        let rows: &[(&str, ChangeKind, &str)] = &[
+            ("packages/notes/ui/x.tsx", Create, "routes web style"),
+            ("packages/notes/ui/x.web.tsx", Create, "routes web style"),
+            ("packages/notes/ui/card/index.tsx", Delete, "routes web style"),
+            ("packages/notes/forms/index.ts", Delete, "routes web style"),
+            ("packages/notes/lib/y.ts", Create, "routes web style"),
+            ("packages/notes/lib/y.native.ts", Create, "routes web style"),
+            ("packages/notes/lib/y.css", Create, "web"),
+            ("packages/notes/private/y.ts", Create, "web style"),
+            ("packages/notes/ui/x.tsx", Update, "web style"),
+            ("/w/linked/notes/ui/z.tsx", Create, "routes web style"),
+        ];
+        let wrong = wrong_rows(&layout, rows);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

@@ -1,8 +1,6 @@
 //! Imports between packages by npm name (spec 14.4, plan package-imports): the map of each installed package (its npm
 //! name, the `exports` of its `package.json`, its peers and `peerSources`) and the shell's `optionalPackages`, and the
 //! rule that judges one import by it before the `node_modules` resolution.
-// The resolve steps of the builds call the judge (plan package-imports, Task 2); until then only the tests do.
-#![cfg_attr(not(test), expect(dead_code, reason = "the resolve steps of the builds judge with it in Task 2"))]
 mod exports_map;
 
 use std::{
@@ -12,8 +10,11 @@ use std::{
 
 pub use exports_map::{ExportsError, PackageExports, parse_exports};
 pub(crate) use exports_map::{match_export, path_is_inside};
+use rolldown::plugin::{PluginContext, PluginContextResolveOptions};
+use rolldown_common::ResolvedId;
 
 use crate::error::{BuildError, ExportMissing, PackageImportFacts};
+use crate::sources::in_package_source;
 
 /// One installed package as the imports between packages see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +76,7 @@ pub(crate) enum Side {
     /// A web, native or dev client build.
     Client,
     /// The server build.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the server build judges with it in Task 3 of plan package-imports"))]
     Server,
 }
 
@@ -146,13 +148,24 @@ impl PackageImports {
     }
 
     /// The package whose directory holds the canonical file `canonical` (the deepest directory, for a package inside
-    /// another one).
+    /// another one), not under a `node_modules` below it: a file there is an npm file.
+    ///
+    /// Two packages with one directory (a Rust companion whose link leads to the directory of a JS package) own no file:
+    /// the owner would be a guess, so the caller refuses the import (fail closed). Each client build refuses that layout
+    /// before it resolves an import (`rust_client_dir`).
     pub(crate) fn owner_of(&self, canonical: &Path) -> Option<MapPackage<'_>> {
-        self.packages
-            .iter()
-            .filter(|package| package.dir.is_absolute() && canonical.starts_with(&package.dir))
-            .max_by_key(|package| package.dir.components().count())
-            .map(MapPackage)
+        let owners: Vec<&ImportingPackage> =
+            self.packages.iter().filter(|package| package.dir.is_absolute() && in_package_source(&package.dir, canonical)).collect();
+        let depth = owners.iter().map(|package| package.dir.components().count()).max()?;
+        match owners.iter().filter(|package| package.dir.components().count() == depth).collect::<Vec<_>>().as_slice() {
+            [one] => Some(MapPackage(one)),
+            _ => None,
+        }
+    }
+
+    /// The package whose npm name is `npm`.
+    pub(crate) fn by_npm(&self, npm: &str) -> Option<&ImportingPackage> {
+        self.packages.iter().find(|package| package.npm.as_deref() == Some(npm))
     }
 
     /// The judgement of the import `specifier` of `importer` (spec 14.4.3, rulings 6-8). `None`: the import names no
@@ -282,6 +295,87 @@ impl Ask<'_> {
             optional: false,
         })
     }
+}
+
+/// The source extensions of a target that names its file (ruling 3).
+const SOURCE_EXTENSIONS: [&str; 5] = [".tsx", ".ts", ".jsx", ".js", ".mjs"];
+
+/// Why a `?optional` import of a package that is not installed has no file. The transform of each build gives the
+/// binding `undefined` before the import resolves (ruling 10), so the resolve step sees no such import.
+pub(crate) const ABSENT_OPTIONAL: &str =
+    "the package is not installed, so the import has no file; a ?optional import gives its default binding as `undefined`";
+
+/// The platform files of a build among its resolve `extensions` (`.web.tsx`, `.ios.ts`, `.native.tsx`, …), in its
+/// order: an extension with a platform part and a source extension (ruling 3).
+pub(crate) fn platform_files<S: AsRef<str>>(extensions: &[S]) -> Vec<String> {
+    extensions
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|extension| {
+            let parts: Vec<&str> = extension.trim_start_matches('.').split('.').collect();
+            matches!(parts.as_slice(), [platform, source] if !platform.is_empty() && SOURCE_EXTENSIONS.contains(&format!(".{source}").as_str()))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The error of an import `specifier` of `label` whose entry of the package `package` resolves to no file of it.
+pub(crate) fn entry_missing(label: &str, specifier: &str, package: &str) -> BuildError {
+    let bare = specifier.strip_suffix("?optional").unwrap_or(specifier);
+    let rest = crate::sources::package_name(bare).map_or("", |npm| &bare[npm.len()..]);
+    BuildError::PackageExportMissing(Box::new(ExportMissing {
+        importer: label.to_string(),
+        import: specifier.to_string(),
+        peer: package.to_string(),
+        entry: if rest.is_empty() { ".".to_string() } else { format!(".{rest}") },
+        member: None,
+    }))
+}
+
+/// The file of an entry (ruling 3): each target of `targets` in turn, relative to the canonical package directory
+/// `dir`. A target with a source extension names that file, and on the client a platform file of its stem wins: each
+/// of `platform_files` (`.web.tsx`, …, in the order of the build) after the stem, then the file itself. A target with no
+/// source extension resolves from `dir` with the extension and `index` rules of the build. The first target that
+/// resolves wins; its canonical file must be inside `dir` (no `node_modules` part below it), else the import has no
+/// file. Returns the resolution and the canonical file; `None`: no file, `package_export_missing` for the caller.
+///
+/// # Errors
+///
+/// The error of a plugin that the resolution runs.
+pub(crate) async fn resolve_entry(
+    ctx: &PluginContext,
+    dir: &Path,
+    targets: &[String],
+    platform_files: &[String],
+) -> anyhow::Result<Option<(ResolvedId, PathBuf)>> {
+    let origin = dir.join("package.json").display().to_string();
+    // A plain import: the inner resolve must not be a dynamic import, which dev mode would make a lazy proxy.
+    let options =
+        || PluginContextResolveOptions { import_kind: rolldown_common::ImportKind::Import, skip_self: true, ..Default::default() };
+    for target in targets {
+        let relative = target.strip_prefix("./").unwrap_or(target);
+        let request = match SOURCE_EXTENSIONS.iter().find_map(|extension| relative.strip_suffix(extension)) {
+            Some(stem) => {
+                let named = platform_files.iter().map(|platform| dir.join(format!("{stem}{platform}"))).chain([dir.join(relative)]);
+                let Some(file) = named.into_iter().find(|file| file.is_file()) else { continue };
+                file.display().to_string()
+            }
+            None => format!("./{relative}"),
+        };
+        let Ok(resolved) = ctx.resolve(&request, Some(&origin), Some(options())).await? else { continue };
+        if resolved.id.starts_with('\0') {
+            return Ok(None);
+        }
+        let file = crate::web::split_query(resolved.id.as_str()).0;
+        let Ok(canonical) = Path::new(file).canonicalize() else { return Ok(None) };
+        // A file that a target names and that leads out of the package (a link) is no file of the entry: the import
+        // fails, and no later target is tried in its place.
+        if !in_package_source(dir, &canonical) {
+            return Ok(None);
+        }
+        return Ok(Some((resolved, canonical)));
+    }
+    Ok(None)
 }
 
 /// The target of the manifest `schema` path: `./<path>` with no source extension.
@@ -461,5 +555,20 @@ mod tests {
         assert_eq!(owner("/app/packages/notes/vendor/inner/a.ts").as_deref(), Some("inner"));
         assert_eq!(owner("/app/packages/notesx/a.ts"), None);
         assert_eq!(owner("/app/app/index.tsx"), None);
+        // An npm file below a package is no file of the package.
+        assert_eq!(owner("/app/packages/notes/node_modules/dep/index.js"), None);
+    }
+
+    /// The ruling of Task 2 (item 5 of its brief): a Rust companion whose link leads to the directory of a JS package
+    /// makes two packages with one directory. Neither owns a file of it, so no import there is judged as one of them.
+    #[test]
+    fn two_packages_with_one_directory_own_no_file() {
+        let mut set = the_set(&[]);
+        let mut companion = package("fbclient", json!(null), &[], &[], &[]);
+        companion.dir = PathBuf::from("/app/packages/notes");
+        set.push(companion);
+        let imports = PackageImports::new(set, BTreeMap::new()).unwrap();
+        assert_eq!(imports.owner_of(Path::new("/app/packages/notes/ui/card.tsx")), None);
+        assert_eq!(imports.owner_of(Path::new("/app/packages/extra/routes/index.tsx")).map(|p| p.package().name.as_str()), Some("extra"));
     }
 }

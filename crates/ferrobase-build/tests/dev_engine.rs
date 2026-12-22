@@ -988,6 +988,131 @@ async fn a_second_page_of_a_route_gets_the_same_chunk_with_no_compile() {
     dev.close().await.unwrap();
 }
 
+/// A client package `name` of `root` that requires `peers`, with its routes in `routes`.
+fn client_package(root: &Path, name: &str, peers: &[&str]) -> ferrobase_build::ClientPackage {
+    ferrobase_build::ClientPackage {
+        name: name.into(),
+        version: "1.0.0".into(),
+        dir: root.join("packages").join(name),
+        companion: None,
+        companion_missing: None,
+        routes: Some("routes".into()),
+        nav: None,
+        settings: Vec::new(),
+        help: None,
+        native_modules: Vec::new(),
+        schema: None,
+        required_peers: peers.iter().map(|peer| (*peer).to_string()).collect(),
+        help_tokens: std::collections::BTreeMap::new(),
+        config_bools: Vec::new(),
+    }
+}
+
+/// G25 in dev: `kit` (`@t/kit`, exports `./ui/*`; the fixture's shell has routes at `/notes`) is a link from
+/// `root/packages/kit` to a directory outside the app, and the route of `extra` imports `@t/kit/ui/card` by its npm
+/// name. Returns the watch of that set and the real path of `ui/card.tsx`.
+fn linked_peer(root: &Path, outside: &Path) -> (ferrobase_build::CompileWatch, PathBuf) {
+    let packages = root.join("packages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let kit = outside.join("kit");
+    std::fs::create_dir_all(kit.join("routes")).unwrap();
+    std::fs::create_dir_all(kit.join("ui")).unwrap();
+    std::fs::write(kit.join("package.json"), "{\"name\": \"@t/kit\"}\n").unwrap();
+    std::fs::write(kit.join("routes/index.tsx"), "export default function Index() { return 'MARKER_KIT_INDEX' }\n").unwrap();
+    let card = kit.join("ui/card.tsx");
+    std::fs::write(&card, "export function Card() { return 'MARKER_V1' }\n").unwrap();
+    std::os::unix::fs::symlink(&kit, packages.join("kit")).unwrap();
+    std::fs::create_dir_all(packages.join("extra/routes")).unwrap();
+    std::fs::write(
+        packages.join("extra/routes/index.tsx"),
+        "import { Card } from '@t/kit/ui/card'\nexport default function Extra() { return Card() }\n",
+    )
+    .unwrap();
+    let importing = |name: &str, exports: serde_json::Value, peers: &[&str]| ferrobase_build::ImportingPackage {
+        name: name.to_string(),
+        npm: Some(format!("@t/{name}")),
+        dir: packages.join(name).canonicalize().unwrap(),
+        schema: None,
+        exports: if exports.is_null() {
+            ferrobase_build::PackageExports::default()
+        } else {
+            ferrobase_build::parse_exports(&exports).unwrap()
+        },
+        required_peers: peers.iter().map(|peer| (*peer).to_string()).collect(),
+        optional_peers: Vec::new(),
+        peer_sources: std::collections::BTreeMap::new(),
+    };
+    let imports = ferrobase_build::PackageImports::new(
+        vec![importing("extra", serde_json::Value::Null, &["kit"]), importing("kit", serde_json::json!({"./ui/*": "./ui/*"}), &[])],
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let watch = ferrobase_build::CompileWatch::default()
+        .with_client_packages(vec![client_package(root, "extra", &["kit"]), client_package(root, "kit", &[])])
+        .with_package_imports(imports);
+    (watch, card.canonicalize().unwrap())
+}
+
+/// Spec 14.4.7: an edit of an entry of a peer that the app links from outside reaches the screen of its importer by Fast
+/// Refresh: one module, by the id of its real path (no second module through the link), and no reload.
+#[tokio::test]
+async fn an_edit_of_a_linked_peer_entry_reaches_its_importer_by_fast_refresh() {
+    let app = App::new();
+    let outside = ferrobase_testlog::private_tempdir();
+    let (watch, card) = linked_peer(&app.root, &outside.path().canonicalize().unwrap());
+    let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, watch, ..DevOptions::default() }).await.unwrap();
+    output(&first);
+    dev.register_client("c1").await;
+    let id = dev.lazy_ids().into_iter().find(|id| id.contains("packages/extra")).expect("the lazy id of the route of extra");
+    let chunk = dev.lazy(&id, "c1").await.unwrap_or_else(|error| panic!("{error:#?}"));
+    dev.delivered(&chunk.file).await;
+    assert!(chunk.code.contains("MARKER_V1"), "{}", chunk.code);
+    std::fs::write(&card, "export function Card() { return 'MARKER_V2' }\n").unwrap();
+    let task = dev.change(&[update(card.clone())]).await;
+    output(&task);
+    let patch = patch_of(&task, "c1");
+    assert!(patch.code.contains("MARKER_V2"), "{}", patch.code);
+    // The change names the real path, and the engine finds the one module of that id: the module id of the entry is its
+    // canonical path, not a second one through the link.
+    assert_eq!(patch.changed_ids.len(), 1, "{:?}", patch.changed_ids);
+    assert_eq!(patch.code.matches("MARKER_V2").count(), 1, "two modules of one file: {}", patch.code);
+    dev.close().await.unwrap();
+}
+
+/// The twin on native: the edit is a patch of the one module, no reload.
+#[tokio::test]
+async fn an_edit_of_a_linked_peer_entry_reaches_its_importer_on_native() {
+    let app = crate::native_app::App::new();
+    let outside = ferrobase_testlog::private_tempdir();
+    let (watch, card) = linked_peer(&app.root, &outside.path().canonicalize().unwrap());
+    let options =
+        ferrobase_build::NativeDevOptions { fast_refresh: true, watch, ..crate::native_app::options(ferrobase_build::Platform::Ios) };
+    let (dev, first) = ferrobase_build::DevNative::start(&app.root, options).await.unwrap();
+    let bundle = match &first.build {
+        Ok(output) => output.chunk.clone(),
+        Err(errors) => panic!("{errors:#?}"),
+    };
+    assert!(bundle.contains("MARKER_V1"), "the first bundle has no entry of the peer");
+    dev.register_client("c1").await;
+    std::fs::write(&card, "export function Card() { return 'MARKER_V2' }\n").unwrap();
+    let task = dev.change(&[update(card.clone())]).await;
+    if let Err(errors) = &task.build {
+        panic!("{errors:#?}");
+    }
+    let patch = task
+        .updates
+        .iter()
+        .find_map(|update| match update {
+            ClientUpdate::Patch { client, patch } if client == "c1" => Some(patch),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no patch for c1: {:#?}", task.updates));
+    assert!(patch.code.contains("MARKER_V2"), "{}", patch.code);
+    assert_eq!(patch.changed_ids.len(), 1, "{:?}", patch.changed_ids);
+    assert_eq!(patch.code.matches("MARKER_V2").count(), 1, "two modules of one file: {}", patch.code);
+    dev.close().await.unwrap();
+}
+
 /// Review 16, item 7: the source files of a native platform, which the web build resolves for no import with no suffix.
 #[test]
 fn the_native_only_files_are_the_source_files_of_a_native_platform() {

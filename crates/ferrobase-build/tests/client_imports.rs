@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{ChangeKind, DevOptions, DevWeb, FileChange, LazyError};
 use ferrobase_build::{
-    BuildOptions, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, Diagnostic, NativeOptions, Platform, build_native, build_web,
+    BuildOptions, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, Diagnostic, ImportingPackage, NativeOptions, PackageExports,
+    PackageImports, Platform, build_native, build_web, parse_exports,
 };
 use native_app::{App, options};
+use serde_json::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -167,7 +169,18 @@ fn native_options(watch: CompileWatch) -> NativeOptions {
 /// is made over a good build of the same app with no package, so a `marker` in the output of a failed build would come
 /// from that build. An empty `marker` makes no good build first (the app's own files need the packages).
 async fn run(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: &str) -> Result<String, Vec<Diagnostic>> {
-    let watch = CompileWatch::default().with_client_packages(packages);
+    run_with(mode, root, packages, PackageImports::default(), marker).await
+}
+
+/// As [`run`], with the map of the imports between packages `imports` (spec 14.4).
+async fn run_with(
+    mode: Mode,
+    root: &Path,
+    packages: Vec<ClientPackage>,
+    imports: PackageImports,
+    marker: &str,
+) -> Result<String, Vec<Diagnostic>> {
+    let watch = CompileWatch::default().with_client_packages(packages).with_package_imports(imports);
     match mode {
         Mode::Web => {
             let out = ferrobase_testlog::private_tempdir();
@@ -253,6 +266,78 @@ async fn refused(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: 
 /// A build that must pass, with its text.
 async fn built(mode: Mode, root: &Path, packages: Vec<ClientPackage>) -> String {
     run(mode, root, packages, "").await.unwrap_or_else(|errors| panic!("{mode:?}: {errors:#?}"))
+}
+
+/// As [`refused`], with the map `imports`.
+async fn refused_with(mode: Mode, root: &Path, packages: Vec<ClientPackage>, imports: PackageImports, marker: &str) -> Vec<Diagnostic> {
+    match run_with(mode, root, packages, imports, marker).await {
+        Ok(_) => panic!("{mode:?}: the build took a refused import"),
+        Err(errors) => {
+            assert!(!format!("{errors:?}").contains(marker), "{mode:?}: {errors:#?}");
+            errors
+        }
+    }
+}
+
+/// As [`built`], with the map `imports`.
+async fn built_with(mode: Mode, root: &Path, packages: Vec<ClientPackage>, imports: PackageImports) -> String {
+    run_with(mode, root, packages, imports, "").await.unwrap_or_else(|errors| panic!("{mode:?}: {errors:#?}"))
+}
+
+/// The package `name` of the map, with the npm name `npm`, the `exports` value `exports` (`null`: no field), and its
+/// peers. Its directory (the real one, for a link) must exist.
+fn importing(
+    root: &Path,
+    name: &str,
+    npm: &str,
+    exports: serde_json::Value,
+    required: &[&str],
+    optional: &[&str],
+    sources: &[(&str, &str)],
+) -> ImportingPackage {
+    ImportingPackage {
+        name: name.to_string(),
+        npm: Some(npm.to_string()),
+        dir: root.join("packages").join(name).canonicalize().unwrap(),
+        schema: None,
+        exports: if exports.is_null() { PackageExports::default() } else { parse_exports(&exports).unwrap() },
+        required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
+        optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
+        peer_sources: sources.iter().map(|(peer, npm)| ((*peer).to_string(), (*npm).to_string())).collect(),
+    }
+}
+
+/// The packages of the tests of imports by npm name: `notes` (`@t/notes`, the map `notes_exports`), `extra` (`@t/extra`:
+/// requires `notes`, `cal` is an optional peer with the source `@t/cal`), `cal` (`@t/cal`, exports `./api`) and `lone`
+/// (`@t/lone`, no `exports`), each with one route; `extra_route` is the route of `extra`. The files of `notes` are the
+/// caller's.
+fn peers(root: &Path, notes_exports: serde_json::Value, extra_route: &str) -> (Vec<ClientPackage>, PackageImports) {
+    write(root, "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
+    write(root, "packages/cal/routes/index.tsx", "export default function Index() { return 'MARKER_CAL_INDEX' }\n");
+    write(root, "packages/cal/api.ts", "export const api = 'MARKER_CAL_API'\n");
+    write(root, "packages/lone/routes/index.tsx", "export default function Index() { return 'MARKER_LONE_INDEX' }\n");
+    write(root, "packages/lone/x.ts", "export const x = 'MARKER_LONE_X'\n");
+    write(root, "packages/extra/routes/index.tsx", extra_route);
+    let client = vec![
+        package(root, "cal", false, &[]),
+        package(root, "extra", false, &["notes"]),
+        package(root, "lone", false, &[]),
+        package(root, "notes", false, &[]),
+    ];
+    let map = vec![
+        importing(root, "cal", "@t/cal", json!({"./api": "./api"}), &[], &[], &[]),
+        importing(root, "extra", "@t/extra", json!(null), &["notes"], &["cal"], &[("cal", "@t/cal")]),
+        importing(root, "lone", "@t/lone", json!(null), &[], &[], &[]),
+        importing(root, "notes", "@t/notes", notes_exports, &[], &[], &[]),
+    ];
+    (client, PackageImports::new(map, BTreeMap::new()).unwrap())
+}
+
+/// A route that imports each name of `imports` (`(name, specifier)`) and returns them.
+fn route_of(imports: &[(&str, &str)]) -> String {
+    let lines: String = imports.iter().map(|(name, specifier)| format!("import {name} from '{specifier}'\n")).collect();
+    let names: Vec<&str> = imports.iter().map(|(name, _)| *name).collect();
+    format!("{lines}export default function E() {{ return String([{}]) }}\n", names.join(", "))
 }
 
 /// The first diagnostic, which must have `code` and say each of `says`.
@@ -379,13 +464,271 @@ async fn a_package_cannot_reach_another_package_by_its_name() {
         write(root, "packages/notes/package.json", "{\"name\": \"@acme/notes\"}");
         std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
         std::os::unix::fs::symlink(root.join("packages/notes"), root.join("node_modules/@acme/notes")).unwrap();
-        let errors = refused(mode, root, packages, "MARKER_NOTES_INDEX").await;
+        let errors = refused(mode, root, packages.clone(), "MARKER_NOTES_INDEX").await;
         assert_first(
             mode,
             &errors,
             "client_cross_package_import",
             &["packages/extra/routes/index.tsx", "(package extra)", "imports @acme/notes/routes/index", "a file of notes"],
         );
+        // With the map (spec 14.4): the name is that of a required peer with no `exports`, which publishes nothing.
+        let map = vec![
+            importing(root, "extra", "@acme/extra", json!(null), &["notes"], &[], &[]),
+            importing(root, "notes", "@acme/notes", json!(null), &[], &[], &[]),
+        ];
+        let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+        let errors = refused_with(mode, root, packages, imports, "MARKER_NOTES_INDEX").await;
+        assert_first(mode, &errors, "package_export_missing", &["packages/extra/routes/index.tsx", "@acme/notes/routes/index"]);
+    }
+}
+
+/// G25 (spec 14.4.3): a required peer's entries by its npm name, with no link in `node_modules`. A pattern target with
+/// no extension resolves with the extension and `index` rules, and the file wins over the directory.
+#[tokio::test]
+async fn a_required_import_by_npm_name_builds() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/ui/card/row.tsx", "export default 'MARKER_ROW'\n");
+        write(root, "packages/notes/ui/button/index.tsx", "export default 'MARKER_BUTTON'\n");
+        write(root, "packages/notes/ui/both.tsx", "export default 'MARKER_FILE'\n");
+        write(root, "packages/notes/ui/both/index.tsx", "export default 'MARKER_DIR'\n");
+        let route = route_of(&[("row", "@t/notes/ui/card/row"), ("button", "@t/notes/ui/button"), ("both", "@t/notes/ui/both")]);
+        let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route);
+        let text = built_with(mode, root, client, imports).await;
+        for marker in ["MARKER_ROW", "MARKER_BUTTON", "MARKER_FILE"] {
+            assert!(text.contains(marker), "{mode:?}: no {marker}");
+        }
+        assert!(!text.contains("MARKER_DIR"), "{mode:?}: the directory won over the file");
+    }
+}
+
+/// Ruling 3: on the client a platform file of an entry wins, for a target with no extension and for one that names a
+/// file.
+#[tokio::test]
+async fn a_platform_file_of_an_entry_is_taken() {
+    for target in ["./ui/*", "./ui/*.tsx"] {
+        for mode in WITH_DEV {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "packages/notes/ui/x.web.tsx", "export default 'MARKER_WEB'\n");
+            write(root, "packages/notes/ui/x.native.tsx", "export default 'MARKER_NATIVE'\n");
+            write(root, "packages/notes/ui/x.tsx", "export default 'MARKER_PLAIN'\n");
+            let (client, imports) = peers(root, json!({"./ui/*": target}), &route_of(&[("x", "@t/notes/ui/x")]));
+            let text = built_with(mode, root, client, imports).await;
+            let (own, other) =
+                if matches!(mode, Mode::Web | Mode::DevWeb) { ("MARKER_WEB", "MARKER_NATIVE") } else { ("MARKER_NATIVE", "MARKER_WEB") };
+            assert!(text.contains(own), "{mode:?} {target}: no {own}");
+            for marker in [other, "MARKER_PLAIN"] {
+                assert!(!text.contains(marker), "{mode:?} {target}: {marker} is in the output");
+            }
+        }
+    }
+}
+
+/// Ruling 3: a target with a source extension names that file, not another file of the stem.
+#[tokio::test]
+async fn a_target_with_an_extension_names_that_file() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/forms/main.tsx", "export default 'MARKER_MAIN_TSX'\n");
+        write(root, "packages/notes/forms/main.ts", "export default 'MARKER_MAIN_PLAIN'\n");
+        let (client, imports) = peers(root, json!({"./forms": "./forms/main.tsx"}), &route_of(&[("forms", "@t/notes/forms")]));
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_MAIN_TSX") && !text.contains("MARKER_MAIN_PLAIN"), "{mode:?}");
+    }
+}
+
+/// Ruling 2: the targets of an array are tried in turn; a conditions object gives `import` before `default`.
+#[tokio::test]
+async fn an_array_and_a_conditions_target() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/a/x.ts", "export default 'MARKER_ARRAY'\n");
+        write(root, "packages/notes/c-import.ts", "export default 'MARKER_IMPORT'\n");
+        write(root, "packages/notes/c-default.ts", "export default 'MARKER_DEFAULT'\n");
+        let exports = json!({
+            "./a/*": ["./a/*.tsx", "./a/*.ts"],
+            "./c": {"types": "./c.d.ts", "import": "./c-import.ts", "default": "./c-default.ts"},
+        });
+        let (client, imports) = peers(root, exports, &route_of(&[("a", "@t/notes/a/x"), ("c", "@t/notes/c")]));
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_ARRAY") && text.contains("MARKER_IMPORT"), "{mode:?}");
+        assert!(!text.contains("MARKER_DEFAULT"), "{mode:?}");
+    }
+}
+
+/// Review Focus 1: an entry file that is a link to a file outside the package is no entry.
+#[tokio::test]
+async fn a_link_out_of_the_package_is_refused() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let outside = ferrobase_testlog::private_tempdir();
+        let secret = outside.path().canonicalize().unwrap().join("out.tsx");
+        std::fs::write(&secret, "export default 'MARKER_OUT'\n").unwrap();
+        std::fs::create_dir_all(root.join("packages/notes/ui")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("packages/notes/ui/out.tsx")).unwrap();
+        let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("out", "@t/notes/ui/out")]));
+        let errors = refused_with(mode, root, client, imports, "MARKER_OUT").await;
+        assert_first(mode, &errors, "package_export_missing", &["packages/extra/routes/index.tsx", "@t/notes/ui/out"]);
+    }
+}
+
+/// Ruling 7: a package imports any of its own files by its own npm name, with no `exports`; also when it is a link to a
+/// directory outside the app. A `?url` query of an asset stays on the file.
+#[tokio::test]
+async fn a_package_imports_its_own_files_by_its_npm_name() {
+    for linked in [false, true] {
+        for mode in WITH_DEV {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let outside = ferrobase_testlog::private_tempdir();
+            let core = if linked { link(root, "core", &outside.path().canonicalize().unwrap()) } else { root.join("packages/core") };
+            // A package that imports itself by its npm name has it in its `package.json` (spec 14.4.2).
+            write(&core, "package.json", "{\"name\": \"@t/core\"}\n");
+            write(&core, "lib/emoji/parse.ts", "export default 'MARKER_PARSE'\n");
+            std::fs::write(core.join("lib/emoji/logo.png"), PNG).unwrap();
+            write(
+                &core,
+                "lib/emoji/index.ts",
+                "import parse from '@t/core/lib/emoji/parse'\nimport logo from '@t/core/lib/emoji/logo.png?url'\nexport default parse + logo\n",
+            );
+            write(&core, "routes/index.tsx", "import emoji from '../lib/emoji'\nexport default function Index() { return emoji }\n");
+            let map = vec![importing(root, "core", "@t/core", json!(null), &[], &[], &[])];
+            let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+            let text = built_with(mode, root, vec![package(root, "core", false, &[])], imports).await;
+            assert!(text.contains("MARKER_PARSE"), "{mode:?} linked {linked}");
+            assert!(text.contains("logo"), "{mode:?} linked {linked}: no URL of the asset");
+        }
+    }
+}
+
+/// A PNG of one pixel.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63,
+    0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+    0x82,
+];
+
+/// A `?url` query on an entry of a peer stays on the entry file (item 3 of the brief of Task 2).
+#[tokio::test]
+async fn the_url_of_an_asset_entry_of_a_peer() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        std::fs::create_dir_all(root.join("packages/notes/ui")).unwrap();
+        std::fs::write(root.join("packages/notes/ui/badge.png"), PNG).unwrap();
+        let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("badge", "@t/notes/ui/badge.png?url")]));
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("badge"), "{mode:?}: no URL of the asset");
+    }
+}
+
+/// An entry reads the private files of its own package.
+#[tokio::test]
+async fn an_entry_reads_its_own_private_files() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/private/fmt.ts", "export default 'MARKER_PRIVATE'\n");
+        write(root, "packages/notes/ui/card.tsx", "import fmt from '../private/fmt'\nexport default fmt\n");
+        let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("card", "@t/notes/ui/card")]));
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_PRIVATE"), "{mode:?}");
+    }
+}
+
+/// Spec 14.4.3: not a peer, a plain import of an optional peer, and an entry that the map does not give.
+#[tokio::test]
+async fn the_refusals_of_a_client_import() {
+    let cases = [
+        ("@t/lone/x", "package_not_a_peer", "MARKER_LONE_X"),
+        ("@t/cal/api", "package_import_optional", "MARKER_CAL_API"),
+        ("@t/notes/private/x", "package_export_missing", "MARKER_NOTES_PRIVATE"),
+    ];
+    for mode in WITH_DEV {
+        for (import, code, marker) in cases {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "packages/notes/private/x.ts", "export default 'MARKER_NOTES_PRIVATE'\n");
+            let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("x", import)]));
+            let errors = refused_with(mode, root, client, imports, marker).await;
+            assert_first(mode, &errors, code, &["packages/extra/routes/index.tsx", import]);
+        }
+    }
+}
+
+/// Review Focus 1: a capture that tries to leave its pattern is no entry.
+#[tokio::test]
+async fn a_capture_cannot_leave_its_pattern() {
+    let imports = ["@t/notes/ui/../server/x", "@t/notes/ui/.hidden", "@t/notes/ui//x", "@t/notes/ui/node_modules/x"];
+    for mode in WITH_DEV {
+        for import in imports {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "packages/notes/server/x.ts", "export default 'MARKER_ESCAPE'\n");
+            write(root, "packages/notes/ui/.hidden", "export default 'MARKER_ESCAPE'\n");
+            write(root, "packages/notes/ui/x.ts", "export default 'MARKER_ESCAPE'\n");
+            write(root, "packages/notes/ui/node_modules/x/index.js", "export default 'MARKER_ESCAPE'\n");
+            let (client, map) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("x", import)]));
+            let errors = refused_with(mode, root, client, map, "MARKER_ESCAPE").await;
+            assert_first(mode, &errors, "package_export_missing", &["packages/extra/routes/index.tsx", import]);
+        }
+    }
+}
+
+/// Ruling 19: a wildcard may cover a file that imports `ferrobase:server`; a client import of a pure entry builds, and a
+/// client import of that file is the server-code guard, not a code of the map.
+#[tokio::test]
+async fn a_client_import_of_an_impure_entry_is_the_server_guard() {
+    for mode in WITH_DEV {
+        for (import, refused) in [("@t/notes/lib/fmt", false), ("@t/notes/lib/db", true)] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "packages/notes/lib/fmt.ts", "export default 'MARKER_FMT'\n");
+            write(root, "packages/notes/lib/db.ts", "import { db } from 'ferrobase:server'\nexport default db + 'MARKER_DB'\n");
+            let (client, imports) = peers(root, json!({"./lib/*": "./lib/*"}), &route_of(&[("x", import)]));
+            if refused {
+                let errors = refused_with(mode, root, client, imports, "MARKER_DB").await;
+                assert_first(mode, &errors, "server_code_imported", &[]);
+            } else {
+                let text = built_with(mode, root, client, imports).await;
+                assert!(text.contains("MARKER_FMT"), "{mode:?}");
+            }
+        }
+    }
+}
+
+/// Item 2 of the brief of Task 2: a file of a package that the map does not know is never judged as the shell. Its
+/// import of a package of the map is refused; its import of any other name resolves as before.
+#[tokio::test]
+async fn a_package_that_the_map_lacks_is_refused() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/ui/card.tsx", "export default 'MARKER_CARD'\n");
+        let (client, _) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("card", "@t/notes/ui/card")]));
+        let map = vec![importing(root, "notes", "@t/notes", json!({"./ui/*": "./ui/*"}), &[], &[], &[])];
+        let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+        let errors = refused_with(mode, root, client, imports, "MARKER_CARD").await;
+        assert_first(mode, &errors, "package_not_a_peer", &["packages/extra/routes/index.tsx", "@t/notes/ui/card"]);
+    }
+}
+
+/// A relative path into a peer stays refused, also to a file that the peer exports.
+#[tokio::test]
+async fn a_relative_path_to_an_entry_stays_refused() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/ui/card/row.tsx", "export default 'MARKER_ROW'\n");
+        let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("row", "../../notes/ui/card/row")]));
+        let errors = refused_with(mode, root, client, imports, "MARKER_ROW").await;
+        assert_first(mode, &errors, "client_cross_package_import", &["packages/extra/routes/index.tsx", "../../notes/ui/card/row"]);
     }
 }
 

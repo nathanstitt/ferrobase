@@ -1371,16 +1371,17 @@ fn log_warnings(warnings: &[Diagnostic]) {
 
 /// The layout of `app` for the classes: its linked packages, the client directories of `client`, and the files of the last
 /// loads.
-fn layout_of(app: &Path, client: &ferrobase_build::ClientPackages) -> anyhow::Result<Layout> {
+fn layout_of(app: &Path, client: &ferrobase_build::ClientPackages, imports: &ferrobase_build::PackageImports) -> anyhow::Result<Layout> {
     let mut layout = Layout { app: app.to_path_buf(), ..Layout::default() };
     layout.set_links(app)?;
-    layout.client = client_dirs_of(client);
+    layout.client = client_dirs_of(client, imports);
     layout.companions = companion_roots(app, client);
     Ok(layout)
 }
 
-/// The client directories of each package of `client` (ruling 16).
-fn client_dirs_of(client: &ferrobase_build::ClientPackages) -> Vec<ClientDirs> {
+/// The client directories of each package of `client` (ruling 16), with the targets of its `exports` in `imports`
+/// (spec 14.4.7).
+fn client_dirs_of(client: &ferrobase_build::ClientPackages, imports: &ferrobase_build::PackageImports) -> Vec<ClientDirs> {
     client
         .iter()
         .map(|package| ClientDirs {
@@ -1388,6 +1389,12 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages) -> Vec<ClientDirs> {
             routes: package.routes.clone(),
             help: package.help.clone(),
             components: package.settings.iter().map(|screen| screen.component.clone()).collect(),
+            exports: imports
+                .packages()
+                .iter()
+                .filter(|known| known.name == package.name)
+                .flat_map(|known| known.exports.entries.iter().flat_map(|(_, targets)| targets.iter().cloned()))
+                .collect(),
         })
         .collect()
 }
@@ -1496,7 +1503,7 @@ impl DevSession {
         // (review 30).
         let session = session_id()?;
         let secret = SessionSecret::new().context("cannot make the session secret")?;
-        let mut layout = layout_of(&app, &inputs.app.client_packages())?;
+        let mut layout = layout_of(&app, &inputs.app.client_packages(), &inputs.app.package_imports())?;
         layout.server_read.clone_from(&inputs.read);
         let held = layout.linked.iter().map(|(dir, _)| dir.clone()).collect();
         let lists = Lists::loopback(port, platforms.iter().any(|(platform, _)| *platform == ClientPlatform::Android));
@@ -2529,7 +2536,7 @@ impl DevSession {
         if let Err(error) = self.layout.set_links(&self.app) {
             failure.get_or_insert_with(|| format!("{error:#}"));
         }
-        self.layout.client = client_dirs_of(&client);
+        self.layout.client = client_dirs_of(&client, &self.watch.package_imports());
         self.layout.companions = companion_roots(&self.layout.app, &client);
         if !removed.is_empty() || !watching.is_empty() {
             let shown = |dirs: &[PathBuf]| dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -2623,14 +2630,20 @@ impl DevSession {
         // A change of the client packages is a Routes batch: the full build reads the new set (its route table, its
         // owners and `ferrobase:packages` are made again from the watch). The backend procedure runs before the web task of
         // the batch, so that build is the one of this batch (B5).
+        // Spec 14.4.7: a change of the map (a `name` or the `exports` of a `package.json`, or the package set) is a Routes
+        // batch too: the full build reads the new map from the watch, and the classes the new targets.
         let client_packages = new.app.client_packages();
-        if client_packages != self.watch.client_packages() {
-            self.layout.client = client_dirs_of(&client_packages);
-            self.watch.set_client_packages(client_packages);
+        let package_imports = new.app.package_imports();
+        let client_changed = client_packages != self.watch.client_packages();
+        let imports_changed = package_imports != self.watch.package_imports();
+        if client_changed || imports_changed {
+            self.layout.client = client_dirs_of(&client_packages, &package_imports);
             self.client_moved = true;
         }
-        let package_imports = new.app.package_imports();
-        if package_imports != self.watch.package_imports() {
+        if client_changed {
+            self.watch.set_client_packages(client_packages);
+        }
+        if imports_changed {
             self.watch.set_package_imports(package_imports);
         }
         let new = Arc::new(new);

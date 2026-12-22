@@ -466,13 +466,14 @@ impl Core {
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         let entry = match plain {
-            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client)?,
+            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client, options.watch.package_imports())?,
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
                 let code = format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()));
                 // The packages of the watch still own their files: the guards name them as a build does.
-                NativeEntry { code, owners: crate::client_packages::ClientOwners::new(&app, &client)?, ..NativeEntry::default() }
+                let owners = crate::client_packages::ClientOwners::new(&app, &client, options.watch.package_imports())?;
+                NativeEntry { code, owners, ..NativeEntry::default() }
             }
         };
         let entry_code = Arc::new(Mutex::new(entry));
@@ -643,7 +644,13 @@ impl Core {
         let entry = if self.plain {
             None
         } else {
-            Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
+            Some(NativeEntry::of(
+                &self.app,
+                &scan,
+                NativeMode::Dev { fast_refresh: self.refresh_code },
+                &client,
+                self.watch.package_imports(),
+            )?)
         };
         let help_warnings = entry.as_ref().map_or_default(|entry| entry.help_warnings.clone());
         let _turn = self.turn.lock().await;

@@ -350,9 +350,10 @@ pub enum BuildError {
     )]
     ServerCrossPackageImport(Box<CrossPackageImport>),
     /// A client file of one package imports a file of another package, or a file of the app outside `packages/`
-    /// (`other` is `the app` then). The schema of a required peer is the one file graph that a package may read.
+    /// (`other` is `the app` then). The schema of a required peer, and the exports of a required peer by its npm name
+    /// (spec 14.4), are what a package may read of another package.
     #[error(
-        "client_cross_package_import: {} (package {}) imports {}, a file of {}; a client file of a package may import its own files, npm modules and the schema of a required peer",
+        "client_cross_package_import: {} (package {}) imports {}, a file of {}; a client file of a package may import its own files, npm modules, the schema of a required peer, or the exports of a peer by its npm name",
         .0.importer, .0.package, .0.import, .0.other
     )]
     ClientCrossPackageImport(Box<CrossPackageImport>),
@@ -1069,7 +1070,7 @@ impl BuildError {
 
 /// The words of the message of `BuildError::PackageExportMissing` for a missing member.
 fn member_words(member: Option<&str>) -> String {
-    member.map(|member| format!(" with a member {member}")).unwrap_or_default()
+    member.map_or_else(String::new, |member| format!(" with a member {member}"))
 }
 
 /// The words of the message of `BuildError::ServerFieldsStale` for its reason.

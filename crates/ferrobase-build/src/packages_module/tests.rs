@@ -140,7 +140,7 @@ fn a_cross_package_refusal_names_the_importing_module() {
         help_tokens: BTreeMap::new(),
         config_bools: Vec::new(),
     };
-    let owners = ClientOwners::new(&root, &[package("notes"), package("extra")]).unwrap();
+    let owners = ClientOwners::new(&root, &[package("notes"), package("extra")], crate::PackageImports::default()).unwrap();
     let ids = ids();
     let request = |importer: &str, setting: Option<&str>| FileRequest {
         importer: importer.into(),

@@ -7,7 +7,8 @@ use std::{
 };
 
 use crate::{
-    error::{BuildError, CrossPackageImport, NativeModuleReason, io},
+    error::{BuildError, CrossPackageImport, NativeModuleReason, PackageImportFacts, io},
+    package_imports::{Importer, Judged, PackageImports, Side},
     sources::{
         Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_link, node_package_root, normalize,
         path_from,
@@ -258,6 +259,19 @@ pub(crate) struct ClientOwners {
     labels: BTreeMap<String, String>,
     /// `<app>/<label>` of each package: the form of a module id that the route table gives (a link path, not canonical).
     links: Vec<PathBuf>,
+    /// The map of the imports between packages by npm name (spec 14.4), read with the packages at the start of a build.
+    imports: PackageImports,
+}
+
+/// An import by npm name in a client file ([`ClientOwners::by_name`]).
+#[derive(Debug)]
+pub(crate) struct ByName {
+    /// The importer as an error names it.
+    pub(crate) label: String,
+    /// The query of the import (`url` of `x.png?url`), which the entry file keeps; empty for none.
+    pub(crate) query: String,
+    /// The judgement of the map.
+    pub(crate) judged: Result<Judged, BuildError>,
 }
 
 /// What the build calls a file of the app outside the packages in the error of a refused import.
@@ -274,13 +288,13 @@ pub(crate) enum ClientRefusal {
 }
 
 impl ClientOwners {
-    /// The owners of the files below `app` (canonical) for the packages `packages`. A package whose directory does not
-    /// exist owns nothing.
+    /// The owners of the files below `app` (canonical) for the packages `packages`, with the map of the imports by npm
+    /// name `imports`. A package whose directory does not exist owns nothing.
     ///
     /// # Errors
     /// `BuildError::Io` for a package directory or a schema file that cannot be read.
-    pub(crate) fn new(app: &Path, packages: &[ClientPackage]) -> Result<ClientOwners, BuildError> {
-        let mut owners = ClientOwners { app: app.to_path_buf(), ..ClientOwners::default() };
+    pub(crate) fn new(app: &Path, packages: &[ClientPackage], imports: PackageImports) -> Result<ClientOwners, BuildError> {
+        let mut owners = ClientOwners { app: app.to_path_buf(), imports, ..ClientOwners::default() };
         for package in packages {
             let label = dir_label(app, &package.dir);
             let shown = shown_dir_label(app, &package.dir, &package.name);
@@ -422,6 +436,60 @@ impl ClientOwners {
         })?;
         let Some(to) = self.owner_of(&target) else { return Ok(None) };
         check_package_file(&self.app, &self.packages[to].1, &target).map(Some).map_err(ClientRefusal::File)
+    }
+
+    /// The judgement of the import `specifier` of the client file `importer` by the map of the imports by npm name (spec
+    /// 14.4.3), before the import resolves. `None`: the import names no package of the map, or the importer is no file
+    /// of a package or of the app (a virtual module, an npm file, no script), and it resolves as before (ruling 6).
+    ///
+    /// The importer's package comes from the map ([`PackageImports::owner_of`]); a file of a package that the map does
+    /// not know is refused for an import that the map would judge, never judged as the shell. A query other than
+    /// `?optional` (`x.png?url`) is split off before the judgement and kept for the entry file.
+    pub(crate) fn by_name(&self, importer: &str, specifier: &str) -> Option<ByName> {
+        if importer.starts_with('\0') || !crate::web::is_script(importer) {
+            return None;
+        }
+        let (bare, query) = match specifier.strip_suffix("?optional") {
+            Some(_) => (specifier, ""),
+            None => crate::web::split_query(specifier),
+        };
+        // A plain import of a name that no package of the map has is judged by no rule of the map: no read of the disk.
+        let npm = crate::sources::package_name(bare)?;
+        if !specifier.ends_with("?optional") && self.imports.by_npm(npm).is_none() {
+            return None;
+        }
+        let canonical = Path::new(crate::web::split_query(importer).0).canonicalize().ok()?;
+        let client_owner = self.owner_of(&canonical);
+        let label = client_owner.map_or_else(|| display(&self.app, &canonical), |index| self.label(index, &canonical));
+        let judged = match self.imports.owner_of(&canonical) {
+            Some(package) => self.imports.judge(Importer::Package { package, label: &label }, bare, Side::Client)?,
+            None => match client_owner {
+                Some(index) => Err(self.unknown_importer(index, &label, bare)?),
+                None if self.in_app(&canonical) => self.imports.judge(Importer::Shell { label: &label }, bare, Side::Client)?,
+                None => return None,
+            },
+        };
+        Some(ByName { label, query: query.to_string(), judged })
+    }
+
+    /// The refusal of an import by npm name in a file of the package at `index`, which the map does not know: `None` when
+    /// the import names no package of the map (the old rules judge it).
+    fn unknown_importer(&self, index: usize, label: &str, specifier: &str) -> Option<BuildError> {
+        let (bare, optional) = specifier.strip_suffix("?optional").map_or((specifier, false), |bare| (bare, true));
+        let npm = crate::sources::package_name(bare)?;
+        let facts = |peer: &str| {
+            Box::new(PackageImportFacts {
+                importer: label.to_string(),
+                import: specifier.to_string(),
+                package: self.packages[index].0.clone(),
+                peer: peer.to_string(),
+            })
+        };
+        if optional {
+            return Some(BuildError::PackageImportUnknown(facts(npm)));
+        }
+        let peer = self.imports.by_npm(npm)?;
+        Some(BuildError::PackageNotAPeer(facts(&peer.name)))
     }
 
     /// Whether `id` is app code: under the app (no `node_modules` part) or under a package directory (no `node_modules`
@@ -572,7 +640,7 @@ mod companion_tests {
         std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
         std::os::unix::fs::symlink(root.join("store/x"), root.join("node_modules").join(NPM)).unwrap();
         let hoisted = package("x", root.join("node_modules").join(NPM), true);
-        let owners = ClientOwners::new(&app, &[hoisted]).unwrap();
+        let owners = ClientOwners::new(&app, &[hoisted], PackageImports::default()).unwrap();
         assert_eq!(owners.labels["x"], format!("../node_modules/{NPM}"));
         assert_eq!(owners.links, [root.join("node_modules").join(NPM), app.join("../node_modules").join(NPM)]);
         assert!(owners.under_link(&root.join("node_modules").join(NPM).join("routes/index.tsx")));
@@ -585,7 +653,7 @@ mod companion_tests {
         let (_dir, root, app) = workspace("store/x");
         write(&root, "data/packages/extra/routes/index.tsx");
         let extra = package("extra", root.join("data/packages/extra"), false);
-        let owners = ClientOwners::new(&app, &[extra]).unwrap();
+        let owners = ClientOwners::new(&app, &[extra], PackageImports::default()).unwrap();
         let file = root.join("data/packages/extra/routes/index.tsx");
         assert_eq!(owners.name_outside_app(&file).as_deref(), Some("packages/extra/routes/index.tsx"));
         assert_eq!(shown_dir_label(&app, &root.join("data/packages/extra"), "extra"), "packages/extra");
