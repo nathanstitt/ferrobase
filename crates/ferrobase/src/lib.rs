@@ -804,6 +804,7 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<DataDirLock> {
 /// before the close ([`ferrobase_log::spawn::FileLock`] says why a close alone is not sufficient).
 #[derive(Debug)]
 pub(crate) struct DataDirLock {
+    #[cfg_attr(not(test), expect(dead_code, reason = "a guard: only its drop uses it; a test reads it to copy the descriptor"))]
     file: ferrobase_log::spawn::FileLock,
 }
 
