@@ -5,7 +5,14 @@
 //!
 //! At most one run is in progress for an instance at one time. A request that comes during a run waits for one more run,
 //! which starts after the run in progress ends; each request that comes during that same run waits for that run too, so
-//! many requests during one run give one more run, not one each (security T9).
+//! many requests during one run give one more run, not one each (security T9). When a `Route` request is among them, that
+//! one more run also computes the counters again, whatever the reason of the request that started it. A stop of the
+//! instance ends a run before its next step.
+//!
+//! A user who becomes a guest keeps the profile and the personal mailbox, because a change of role must not destroy mail;
+//! only the `rule` addresses of the user are removed. An `email_name` that a manager set to a reserved name or to a form
+//! that [`email_name`] never gives gets no address: the reconciler logs the id of the profile and keeps the old `rule`
+//! addresses of the user as they are.
 //!
 //! Each write is a `system()` write. The rows that the reconciler writes are derived from rows that were already
 //! validated: the users (the core collection), the profiles, the domains, their groups and the core group members. A
@@ -14,6 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferrobase_data::Value;
 use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
@@ -111,12 +119,22 @@ pub fn email_name(email: Option<&str>, username: Option<&str>, taken: &dyn Fn(&s
     (2..=MAX_NAME_SUFFIX).map(|suffix| format!("{base}{suffix}")).find(|name| free(name)).ok_or(NoFreeName)
 }
 
+/// True when `name` has a form that [`email_name`] gives: not reserved, in lower case, with only `[a-z0-9._-]`, and no
+/// dot at its ends. A manager can write any text into a profile; only such a name gets a `rule` address.
+#[must_use]
+pub fn is_email_name(name: &str) -> bool {
+    name_part(name).as_deref() == Some(name) && !RESERVED_NAMES.contains(&name)
+}
+
 /// The run state of an instance (a field of [`MailInstance`]): see the module text.
 pub struct ReconcileGate {
     /// Held during a run. `covered` is the last request number that a run which started after it covers.
     runs: Arc<Mutex<Covered>>,
     /// The number of requests so far.
     requested: watch::Sender<u64>,
+    /// The request number of the last [`ReconcileReason::Route`] request. It changes only while the write lock of
+    /// `requested` is held, so a run that reads the two under the read lock sees a pair that agrees.
+    route: AtomicU64,
     /// A test seam (feature `test-support`): it runs at the start of each run, on the blocking thread of the run.
     #[cfg(feature = "test-support")]
     hook: std::sync::Mutex<Option<Hook>>,
@@ -126,10 +144,12 @@ pub struct ReconcileGate {
 #[cfg(feature = "test-support")]
 type Hook = Arc<dyn Fn() + Send + Sync>;
 
-/// The last run that ended: the last request number that it covers, and its answer.
+/// The last run that ended: the last request number that it covers, the last `Route` request number whose counters a run
+/// computed, and its answer.
 #[derive(Default)]
 struct Covered {
     through: u64,
+    counters_through: u64,
     last: Option<Result<ReconcileCount, PackageError>>,
 }
 
@@ -139,6 +159,7 @@ impl Default for ReconcileGate {
         ReconcileGate {
             runs: Arc::default(),
             requested,
+            route: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             hook: std::sync::Mutex::new(None),
         }
@@ -187,6 +208,9 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
     gate.requested.send_modify(|requested| {
         *requested = requested.saturating_add(1);
         ticket = *requested;
+        if reason == ReconcileReason::Route {
+            gate.route.fetch_max(ticket, Ordering::SeqCst);
+        }
     });
     let mut covered = Arc::clone(&gate.runs).lock_owned().await;
     if covered.through >= ticket
@@ -194,29 +218,47 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
     {
         return last.clone();
     }
-    let through = *gate.requested.borrow();
+    // The two numbers under one read lock: a `Route` request that this run covers is in `route` (see the field text).
+    let (through, route) = {
+        let requested = gate.requested.borrow();
+        (*requested, gate.route.load(Ordering::SeqCst))
+    };
+    // A run computes the counters when a `Route` request that it covers is not covered yet, whatever reason the caller
+    // of this run had: a `Route` request that waits behind a run never loses its counters (security T9).
+    let counters = route > covered.counters_through;
     let instance = Arc::clone(inst);
     // The run is a task of its own, which holds the run lock: when the caller stops waiting, the run still ends, and no
     // second run starts before it ends.
     let run = ferrobase_spawn::spawn(async move {
         let blocking = Arc::clone(&instance);
-        let answer = match ferrobase_spawn::spawn_blocking(move || run_blocking(&blocking, &reason)).await {
+        let answer = match ferrobase_spawn::spawn_blocking(move || run_blocking(&blocking, counters)).await {
             Ok(answer) => answer,
             Err(_) => Err(PackageError { code: "mail_reconcile_failed", message: "the run ended with a panic".to_string() }),
         };
         covered.through = through;
+        if counters {
+            covered.counters_through = route;
+        }
         covered.last = Some(answer.clone());
         answer
     });
     run.await.unwrap_or_else(|_| Err(PackageError { code: "mail_reconcile_failed", message: "the run ended with a panic".to_string() }))
 }
 
-/// Blocking. One run of the reconciler.
-fn run_blocking(inst: &MailInstance, reason: &ReconcileReason) -> Result<ReconcileCount, PackageError> {
+/// Blocking. One run of the reconciler; `counters` computes the counters of each mailbox again. The stop of the instance
+/// is read before each step: a stopped run ends with `mail_reconcile_stopped`.
+fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileCount, PackageError> {
     #[cfg(feature = "test-support")]
     if let Some(hook) = inst.reconcile.hook() {
         hook();
     }
+    let step = || {
+        if inst.stopped() {
+            return Err(PackageError { code: "mail_reconcile_stopped", message: "the instance stopped".to_string() });
+        }
+        Ok(())
+    };
+    step()?;
     // A system() handle: the rows of a run are derived from rows that were already validated (the module text). The
     // caller is the package itself (its start, its hourly task, its follow, a mail sign-in that the package checked) or
     // the route, which checks the bearer and the manager role of the caller before it calls `reconcile`.
@@ -228,9 +270,11 @@ fn run_blocking(inst: &MailInstance, reason: &ReconcileReason) -> Result<Reconci
     let mut count = ReconcileCount::default();
     let mut world = World::read(&data).map_err(failed)?;
     world.profiles(&data, &ids, &mut count);
+    step()?;
     world.coverage(&data, &ids, &mut count).map_err(failed)?;
     shared_with_no_owner(&data).map_err(failed)?;
-    if *reason == ReconcileReason::Route {
+    if counters_wanted {
+        step()?;
         count.counters = counters(&data).map_err(failed)?;
     }
     Ok(count)
@@ -353,11 +397,18 @@ impl World {
         let user_id = user.id.clone();
         let has_profile = self.profiles.contains_key(&user_id);
         let mailbox = self.personal.get(&user_id).cloned();
-        if has_profile && mailbox.is_some() {
+        let profile_name = self.profiles.get(&user_id).and_then(|profile| profile.email_name.clone());
+        if has_profile && mailbox.is_some() && profile_name.is_some() {
             return Ok(());
         }
-        let name = match self.profiles.get(&user_id).and_then(|profile| profile.email_name.clone()) {
-            Some(name) => name,
+        let name = match &profile_name {
+            Some(name) => name.clone(),
+            // A profile with no email name (a client cleared it) gets the name again; the addresses of its own mailbox
+            // do not count as taken, so the user gets the old name back and keeps its addresses.
+            None if has_profile => {
+                email_name(user.email.as_deref(), user.username.as_deref(), &|name| self.taken_by_other(name, &user_id, mailbox.as_deref()))
+                    .map_err(|_| "mail_no_free_name".to_string())?
+            }
             None => email_name(user.email.as_deref(), user.username.as_deref(), &|name| taken.contains(name))
                 .map_err(|_| "mail_no_free_name".to_string())?,
         };
@@ -390,10 +441,14 @@ impl World {
         };
         let new_profile = !has_profile;
         if let Some(profile) = self.profiles.get(&user_id) {
+            let mut set = vec![("inbox", Value::Text(mailbox.clone()))];
+            if profile_name.is_none() {
+                set.push(("email_name", Value::Text(name.clone())));
+            }
             ops.push(DataOp::Update {
                 collection: PROFILES.to_string(),
                 id: profile.id.clone(),
-                set: row_of(vec![("inbox", Value::Text(mailbox.clone()))]),
+                set: row_of(set),
                 version: profile.version,
             });
         } else {
@@ -409,11 +464,11 @@ impl World {
         }
         let new_mailbox = !self.personal.contains_key(&user_id);
         let written = data.batch(ops).map_err(code)?;
+        let profile_id = written.last().and_then(|row| text(row, "id")).unwrap_or_default().to_string();
+        let version = written.last().and_then(|row| int(row, "_version"));
+        taken.insert(name.clone());
+        self.profiles.insert(user_id.clone(), Profile { id: profile_id, email_name: Some(name), version });
         if new_profile {
-            let profile_id = written.last().and_then(|row| text(row, "id")).unwrap_or_default().to_string();
-            let version = written.last().and_then(|row| int(row, "_version"));
-            taken.insert(name.clone());
-            self.profiles.insert(user_id.clone(), Profile { id: profile_id, email_name: Some(name), version });
             count.profiles += 1;
         }
         if new_mailbox {
@@ -428,11 +483,14 @@ impl World {
     /// failure of one address (a row that a client changed meanwhile) is logged with its id, and the run goes on; the
     /// next run tries it again.
     fn coverage(&mut self, data: &PackageData, ids: &dyn RowIds, count: &mut ReconcileCount) -> Result<(), DataError> {
-        let wanted = self.wanted(data)?;
+        let (wanted, held) = self.wanted(data)?;
         let mut deleted = BTreeSet::new();
         for (key, address) in self.addresses.iter().filter(|(_, address)| address.rule) {
             let mailbox = address.mailbox.as_deref();
             if mailbox.is_some() && wanted.get(key).map(String::as_str) == mailbox {
+                continue;
+            }
+            if mailbox.is_some_and(|mailbox| held.contains(mailbox)) {
                 continue;
             }
             // A row of a mailbox that the coverage of the same domain still wants, under another name: the email name of
@@ -484,8 +542,10 @@ impl World {
     }
 
     /// The `rule` addresses that the coverage gives: (email name, domain id) to the personal mailbox of the user, for each
-    /// user who is not a guest and has a profile with an email name and a personal mailbox.
-    fn wanted(&self, data: &PackageData) -> Result<BTreeMap<(String, String), String>, DataError> {
+    /// user who is not a guest and has a profile with an email name and a personal mailbox. Also the personal mailboxes
+    /// whose `rule` rows stay as they are: those of each user who is not a guest and whose profile has no email name or
+    /// one that [`is_email_name`] refuses (logged with the id of the profile, never the name).
+    fn wanted(&self, data: &PackageData) -> Result<Wanted, DataError> {
         let domains: Vec<(String, String)> = find_all(data, DOMAINS, every_row())?
             .iter()
             .filter_map(|row| Some((text(row, "id")?.to_string(), text(row, "coverage")?.to_string())))
@@ -499,9 +559,28 @@ impl World {
         let groups: Vec<String> = groups_of_domain.values().flatten().cloned().collect::<BTreeSet<_>>().into_iter().collect();
         let in_groups = group_users(data, &groups)?;
         let mut wanted = BTreeMap::new();
+        let mut held = BTreeSet::new();
         for user in self.users.iter().filter(|user| !user.guest) {
-            let Some(name) = self.profiles.get(&user.id).and_then(|profile| profile.email_name.clone()) else { continue };
             let Some(mailbox) = self.personal.get(&user.id) else { continue };
+            let Some(profile) = self.profiles.get(&user.id) else { continue };
+            let name = match &profile.email_name {
+                Some(name) if is_email_name(name) => name.clone(),
+                Some(_) => {
+                    tracing::warn!(
+                        event = "mail_email_name_invalid",
+                        code = "mail_email_name_invalid",
+                        id = profile.id.as_str(),
+                        "the email name of a profile gets no address"
+                    );
+                    held.insert(mailbox.clone());
+                    continue;
+                }
+                // The profile step failed for this user and logged it: its addresses stay until a run names it.
+                None => {
+                    held.insert(mailbox.clone());
+                    continue;
+                }
+            };
             for (domain, coverage) in &domains {
                 let covered = match coverage.as_str() {
                     "everyone" => true,
@@ -517,9 +596,24 @@ impl World {
                 }
             }
         }
-        Ok(wanted)
+        Ok((wanted, held))
+    }
+
+    /// True when `name` is the email name of the profile of another user than `user`, or the local part of an address of
+    /// another mailbox than `mailbox` (the personal mailbox of `user`, when it has one).
+    fn taken_by_other(&self, name: &str, user: &str, mailbox: Option<&str>) -> bool {
+        let profile = self.profiles.iter().any(|(owner, profile)| owner != user && profile.email_name.as_deref() == Some(name));
+        let address = self
+            .addresses
+            .iter()
+            .any(|((local, _), address)| local == name && (mailbox.is_none() || address.mailbox.as_deref() != mailbox));
+        profile || address
     }
 }
+
+/// The `rule` addresses that the coverage wants, by (local part, domain id), to their mailbox; and the mailboxes whose
+/// `rule` rows stay as they are.
+type Wanted = (BTreeMap<(String, String), String>, BTreeSet<String>);
 
 /// The `warn` line of an address write that failed: its code and the id of the row (or of its mailbox), no address.
 fn address_failed(error: &DataError, id: &str) {

@@ -82,6 +82,14 @@ pub(crate) fn belongs(path: &str, declared: &str) -> bool {
     path.strip_prefix(declared).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// True when the request `path` goes to the package that declared the top-level path `declared` (ruling 62): a declared
+/// path whose last segment has a dot names one file (`/mail/config-v1.1.xml`) and takes only itself, so the paths below
+/// it go to the app; each other declared path takes itself and the paths below it ([`belongs`]).
+fn served_by(path: &str, declared: &str) -> bool {
+    let file = declared.rsplit('/').next().is_some_and(|last| last.contains('.'));
+    if file { path == declared } else { belongs(path, declared) }
+}
+
 /// `path` with its dot segments removed (RFC 3986, section 5.2.4). A segment that is `.` or `..` after the decoding of
 /// `%2e` (each case) is a dot segment; each other percent-escape stays as it is. `None` when a `..` goes above the root,
 /// or when `path` does not start with `/`: such a request is not given to any package.
@@ -175,16 +183,16 @@ impl RustRoutes {
         self.by_name.get(name)
     }
 
-    /// The route of the declared top-level path that `path` belongs to.
+    /// The route of the declared top-level path that serves `path` ([`served_by`]).
     #[must_use]
     pub fn top_level(&self, path: &str) -> Option<&RustRoute> {
-        let (_, package) = self.top_level.iter().find(|(declared, _)| belongs(path, declared))?;
+        let (_, package) = self.top_level.iter().find(|(declared, _)| served_by(path, declared))?;
         self.by_name.get(package)
     }
 
-    /// The package whose declared top-level path `path` belongs to.
+    /// The package whose declared top-level path serves `path` ([`served_by`]).
     fn top_level_owner(&self, path: &str) -> Option<&str> {
-        self.top_level.iter().find(|(declared, _)| belongs(path, declared)).map(|(_, package)| package.as_str())
+        self.top_level.iter().find(|(declared, _)| served_by(path, declared)).map(|(_, package)| package.as_str())
     }
 
     /// The packages whose claims these routes serve.

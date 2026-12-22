@@ -221,6 +221,10 @@ fn an_exact_path_hides_only_itself() {
     assert!(inbox.content_type.starts_with("text/html"), "{}", inbox.content_type);
     let near = page(&server, "/mail/config-v1.1.xmlx");
     assert!(!near.body.contains("mailproto_not_served"), "a longer name is not the path: {}", near.body);
+    let below = page(&server, "/mail/config-v1.1.xml/x");
+    assert!(!below.body.contains("mailproto_not_served"), "a path below the exact path goes to the app: {below:?}");
+    let below_page = page(&server, "/mail/config-v1.1.xml/inbox");
+    assert!(below_page.status == 200 && below_page.content_type.starts_with("text/html"), "the app's page: {below_page:?}");
     drop(server.stop());
 
     let server = MailServer::start(MailServerOptions { name_mailproto: false, app_mail_package: true, ..MailServerOptions::default() });

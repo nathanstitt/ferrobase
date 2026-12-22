@@ -447,3 +447,163 @@ async fn one_run_at_a_time() {
     fx.run(ReconcileReason::Hourly).await;
     assert_eq!(runs.load(Ordering::SeqCst), 3, "the twin: a call after the runs gets its own run");
 }
+
+/// The test hook of a run that holds the first run until the release, and counts the runs.
+struct Held {
+    runs: Arc<AtomicUsize>,
+    started: tokio::sync::mpsc::UnboundedReceiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl Held {
+    fn set(inst: &MailInstance) -> Held {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started) = tokio::sync::mpsc::unbounded_channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let hook_runs = Arc::clone(&runs);
+        inst.reconcile_gate().set_hook(Arc::new(move || {
+            if hook_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = started_tx.send(());
+                // A failure path only: the test sends the release.
+                let held = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+                assert!(held.is_ok(), "the release of the first run");
+            }
+        }));
+        Held { runs, started, release }
+    }
+
+    async fn wait_started(&mut self) {
+        tokio::time::timeout(HANG_GUARD, self.started.recv()).await.expect("the first run starts").expect("the hook");
+    }
+}
+
+/// Waits until the gate of `inst` has `count` requests.
+async fn wait_requests(inst: &MailInstance, count: u64) {
+    let mut requests = inst.reconcile_gate().requests();
+    tokio::time::timeout(HANG_GUARD, requests.wait_for(|made| *made >= count)).await.expect("the requests are made").expect("the watch");
+}
+
+/// Fix 1 (security T9): a `Route` request that waits behind a run, with a `Changes` request before it in the queue, still
+/// gets the counter repair: the one more run repairs the counters because a `Route` request is in it. The twin is C4: a
+/// run with no `Route` request repairs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_request_behind_a_run_repairs_the_counters() {
+    let fx = fixture().await;
+    let help = test_id("box-help");
+    let fields = [
+        ("id", text(&help)),
+        ("kind", text("shared")),
+        ("name", text("help")),
+        ("used_bytes", Value::Int(7)),
+        ("message_count", Value::Int(9)),
+    ];
+    fx.insert(MAILBOXES, &fields);
+    let mut held = Held::set(&fx.inst);
+    let spawn = |reason: ReconcileReason| {
+        let inst = Arc::clone(&fx.inst);
+        ferrobase_spawn::spawn(async move { reconcile(&inst, reason).await })
+    };
+    let first = spawn(ReconcileReason::Start);
+    held.wait_started().await;
+    let changes = spawn(ReconcileReason::Changes);
+    wait_requests(&fx.inst, 2).await;
+    let route = spawn(ReconcileReason::Route);
+    wait_requests(&fx.inst, 3).await;
+    held.release.send(()).expect("the release");
+    for call in [first, changes] {
+        tokio::time::timeout(HANG_GUARD, call).await.expect("the call ends").expect("no panic").expect("the run");
+    }
+    let count = tokio::time::timeout(HANG_GUARD, route).await.expect("the call ends").expect("no panic").expect("the run");
+    assert_eq!(count.counters, 1, "{count:?}");
+    let mailbox = fx.system().get(MAILBOXES, &help).expect("the read").expect("the mailbox");
+    assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (0, 0));
+    assert_eq!(held.runs.load(Ordering::SeqCst), 2, "one more run for the two requests");
+}
+
+/// Fix 2: an `email_name` that a manager set to a reserved name or to a form that the generator never gives (`*`,
+/// `Postmaster`) gets no `rule` address, and the old addresses of the user stay; a line `mail_email_name_invalid` has the
+/// profile id. The twin: a good name (`annie`) gets its addresses.
+#[tokio::test]
+async fn a_bad_email_name_gets_no_address() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let set_name = |user: &str, name: &str| {
+        let profile = fx.rows(PROFILES, eq("user", user)).remove(0);
+        fx.h.as_user(&fx.ann)
+            .update(PROFILES, text_of(&profile, "id"), row(&[("email_name", text(name))]), Some(int_of(&profile, "_version")))
+            .expect("a manager sets the email name");
+        text_of(&profile, "id").to_string()
+    };
+    let bob_profile = set_name(&fx.bob, "*");
+    set_name(&fx.bob2, "Postmaster");
+    set_name(&fx.ann, "annie");
+    let before = fx.rule_addresses();
+    let (log, count) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Changes)).await;
+    assert_eq!((count.added, count.moved, count.removed), (1, 1, 0), "{count:?}");
+    let locals: BTreeSet<String> = fx.addresses().into_iter().map(|(local, _, _, _)| local).collect();
+    assert!(!locals.contains("*") && !locals.contains("Postmaster") && !locals.contains("postmaster"), "{locals:?}");
+    let ann_box = fx.personal(&fx.ann);
+    let rules = fx.rule_addresses();
+    assert!(rules.contains(&("annie".to_string(), fx.a.clone(), ann_box)), "the twin: {rules:?}");
+    let kept: BTreeSet<_> = before.iter().filter(|(local, _, _)| local != "ann.lee").cloned().collect();
+    assert!(!kept.is_empty() && kept.is_subset(&rules), "the old addresses stay: {rules:?}");
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_email_name_invalid")).collect();
+    assert_eq!(lines.len(), 2, "{:?}", log.events);
+    assert!(lines.iter().any(|line| line.field("id") == Some(bob_profile.as_str())), "{lines:?}");
+}
+
+/// Fix 3: a profile whose `email_name` is null gets the generated name again (its own addresses do not count as taken),
+/// and its addresses stay. The twin is C1: a new profile gets a name.
+#[tokio::test]
+async fn a_profile_with_no_email_name_gets_one() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let rules = fx.rule_addresses();
+    let profile = fx.rows(PROFILES, eq("user", &fx.bob)).remove(0);
+    fx.system()
+        .update(PROFILES, text_of(&profile, "id"), row(&[("email_name", Value::Null)]), Some(int_of(&profile, "_version")))
+        .expect("no email name");
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!((count.added, count.moved, count.removed), (0, 0, 0), "{count:?}");
+    assert_eq!(fx.email_names().get(&fx.bob).map(String::as_str), Some("bob"));
+    assert_eq!(fx.rule_addresses(), rules);
+}
+
+/// Fix 4: a stop during a run ends the run before its next step: the held run makes no profile, the tasks of the
+/// instance end while the run is held, and a call after the stop makes no row either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_a_run() {
+    let fx = fixture().await;
+    let mut held = Held::set(&fx.inst);
+    let tasks = fx.inst.start_tasks();
+    held.wait_started().await;
+    fx.inst.stop();
+    for task in tasks {
+        tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");
+    }
+    held.release.send(()).expect("the release");
+    let after = reconcile(&fx.inst, ReconcileReason::Changes).await;
+    assert_eq!(after.map_err(|error| error.code), Err("mail_reconcile_stopped"));
+    assert!(fx.rows(PROFILES, every_row()).is_empty(), "the stopped run made no profile");
+}
+
+/// Fix 5: the start task runs the reconciler: users made before the start get their profiles; and the hourly task runs
+/// it again when the database clock passes one hour (the test wakes the task, which reads the clock). The twin: before
+/// the clock moves, only the start run was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_and_the_hour_run_the_reconciler() {
+    let fx = fixture().await;
+    let mut passes = fx.inst.passes();
+    let tasks = fx.inst.start_tasks();
+    tokio::time::timeout(HANG_GUARD, passes.wait_for(|count| *count >= 1)).await.expect("the pass ends").expect("the watch");
+    assert_eq!(fx.email_names().len(), 3, "the start run made the profiles");
+    assert_eq!(*fx.inst.reconcile_gate().requests().borrow(), 1, "the twin: one run before the hour");
+    fx.h.clock().set(T0 + 3_600_000);
+    fx.inst.wake_hourly();
+    wait_requests(&fx.inst, 2).await;
+    fx.inst.stop();
+    for task in tasks {
+        tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");
+    }
+}

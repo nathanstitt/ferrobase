@@ -44,14 +44,17 @@ pub struct MailInstance {
     passes: watch::Sender<u64>,
     /// The run state of the reconciler: one run at a time (security T9).
     pub(crate) reconcile: ReconcileGate,
+    /// Wakes the hourly task, which then reads the database clock at once (a test moves the test clock, then wakes it).
+    hourly_wake: tokio::sync::Notify,
 }
 
 /// The time between two hourly runs of the reconciler, on the database clock (ruling 29).
 const HOUR_MS: i64 = 3_600_000;
 
-/// The most time between two reads of the database clock by the hourly task: a clock that a test moves is seen after
-/// this time at most.
-const CLOCK_CHECK: Duration = Duration::from_secs(60);
+/// The most time between two reads of the database clock by the hourly task: a clock that jumped (a host that slept) is
+/// seen after this time at most. A test that moves the test clock wakes the task instead (`wake_hourly`), so this time
+/// is longer than the hang guard of the tests, and a test that the wake does not reach fails.
+const CLOCK_CHECK: Duration = Duration::from_secs(300);
 
 impl std::fmt::Debug for MailInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,6 +78,7 @@ impl MailInstance {
             stop,
             passes,
             reconcile: ReconcileGate::default(),
+            hourly_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -118,6 +122,13 @@ impl MailInstance {
         &self.reconcile
     }
 
+    /// Wakes the hourly task (feature `test-support`): it reads the database clock at once, so a test that moved the test
+    /// clock past the hour sees the run with no wait.
+    #[cfg(feature = "test-support")]
+    pub fn wake_hourly(&self) {
+        self.hourly_wake.notify_one();
+    }
+
     /// The hourly reconcile (ruling 29): a run each hour of the database clock, until the stop.
     async fn hourly(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let clock = self.cx.clock();
@@ -129,12 +140,19 @@ impl MailInstance {
                 // A closed watch is a stop too: the instance that holds the sender is gone.
                 _ = stop.wait_for(|stopped| *stopped) => return,
                 () = tokio::time::sleep(wait) => {}
+                () = self.hourly_wake.notified() => {}
             }
             if clock.now_ms() < due {
                 continue;
             }
-            if let Err(error) = reconcile(&self, ReconcileReason::Hourly).await {
-                tracing::warn!(event = "mail_reconcile_failed", code = error.code, "the hourly reconcile failed");
+            // The task ends at the stop and does not wait for the run; the run reads the stop before each step.
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => return,
+                answer = reconcile(&self, ReconcileReason::Hourly) => {
+                    if let Err(error) = answer {
+                        tracing::warn!(event = "mail_reconcile_failed", code = error.code, "the hourly reconcile failed");
+                    }
+                }
             }
             due = clock.now_ms().saturating_add(HOUR_MS);
         }
@@ -143,6 +161,11 @@ impl MailInstance {
     /// Stops each task of the instance. A task in a pass stops after its current batch.
     pub fn stop(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// True after [`MailInstance::stop`], until the next [`MailInstance::start_tasks`].
+    pub(crate) fn stopped(&self) -> bool {
+        *self.stop.borrow()
     }
 
     /// The number of start passes that ended and were not stopped (feature `test-support`): a test waits on it.
@@ -167,8 +190,14 @@ impl MailInstance {
 
     /// The start reconcile, then the start pass on a blocking thread, then the wait for the stop.
     async fn start_pass(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        if let Err(error) = reconcile(&self, ReconcileReason::Start).await {
-            tracing::warn!(event = "mail_reconcile_failed", code = error.code, "the start reconcile failed");
+        // The task ends at the stop and does not wait for the run; the run reads the stop before each step.
+        tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            answer = reconcile(&self, ReconcileReason::Start) => {
+                if let Err(error) = answer {
+                    tracing::warn!(event = "mail_reconcile_failed", code = error.code, "the start reconcile failed");
+                }
+            }
         }
         let instance = Arc::clone(&self);
         let stopped = stop.clone();

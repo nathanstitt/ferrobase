@@ -22,7 +22,12 @@ use crate::reconcile::{ReconcileCount, ReconcileReason, reconcile};
 pub fn routes(inst: Arc<MailInstance>) -> Router {
     let mut router = Router::new().route("/api/mailproto/reconcile", post(reconcile_route));
     for path in DECL.top_level_paths {
-        router = router.route(path, any(not_served)).route(&format!("{path}/{{*rest}}"), any(not_served));
+        router = router.route(path, any(not_served));
+        // A declared path whose last segment has a dot names one file, and core gives only that path to the package
+        // (ruling 62); each other declared path also takes the paths below it.
+        if !path.rsplit('/').next().is_some_and(|last| last.contains('.')) {
+            router = router.route(&format!("{path}/{{*rest}}"), any(not_served));
+        }
     }
     router.with_state(inst)
 }
@@ -64,6 +69,8 @@ async fn reconcile_route(State(inst): State<Arc<MailInstance>>, headers: HeaderM
     }
     match reconcile(&inst, ReconcileReason::Route).await {
         Ok(count) => (StatusCode::OK, Json(count_body(count))).into_response(),
+        // The instance stopped during the run (the package stops): a later request goes to the next start.
+        Err(fault) if fault.code == "mail_reconcile_stopped" => error(StatusCode::SERVICE_UNAVAILABLE, fault.code),
         Err(fault) => {
             tracing::warn!(event = "mail_reconcile_failed", code = fault.code, "the reconcile of the route failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, fault.code)
