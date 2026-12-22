@@ -1852,9 +1852,27 @@ async fn h17_the_socket_file_is_0600() {
 
 /// H17b: a child of the helper holds only the descriptors 0, 1 and 2, and 0 is `/dev/null`. `ls` lists its own open
 /// descriptors: 0, 1, 2, and 3 for the directory that it reads; an inherited descriptor would be a fifth entry.
+///
+/// It runs in an fd child, which first closes the descriptors that the test process inherited from CI's runner, as a
+/// clean launcher would not pass them (ruling R-6-D1b).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn h17b_a_child_holds_only_stdin_stdout_and_stderr() {
+    crate::common::run_fd_child("helper::fd_child_h17b").await;
+}
+
+/// The fd child of [`h17b_a_child_holds_only_stdin_stdout_and_stderr`]: the helper leaks none of its own descriptors
+/// (ruling R-6-D1b).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "an fd child: run_fd_child starts it"]
+fn fd_child_h17b() {
+    crate::common::fd_child_runtime().block_on(h17b_body());
+}
+
+/// The body of H17b.
+#[cfg(target_os = "linux")]
+async fn h17b_body() {
     let running = Running::start(Some("if [ -n \"$TMPDIR\" ]; then exec ls /proc/self/fd; fi"), |config, _| config).await;
     running.org_dirs("a");
     let (_control, session) = running.session().await;

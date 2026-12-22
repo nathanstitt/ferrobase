@@ -11,6 +11,7 @@ pub mod builds;
 pub mod cgroup;
 pub mod child;
 mod engine;
+pub mod fds;
 pub mod forms;
 pub mod fsat;
 pub mod helper;

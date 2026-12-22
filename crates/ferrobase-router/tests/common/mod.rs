@@ -117,6 +117,36 @@ pub async fn real_shard(dir: &Path) -> (tokio::process::Child, u32) {
     (child, pid)
 }
 
+/// The env variable of an fd child ([`run_fd_child`]). The parent sets it on the `Command` of the child only.
+pub const FD_CHILD_ENV: &str = "FERROBASE_ROUTER_FD_CHILD";
+
+/// Runs the ignored test `name` of this binary as a child process (`--exact`, one thread) with [`FD_CHILD_ENV`], and
+/// checks that it passed. A test of checklist 41 runs so: it proves that the router leaks none of its own descriptors,
+/// so its child process first closes the descriptors that the test process inherited ([`fd_child_runtime`]), as a
+/// clean launcher would not pass them (ruling R-6-D1b). That close in this process would close the descriptors of the
+/// runtimes of the other tests.
+pub async fn run_fd_child(name: &str) {
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture", "--test-threads", "1"])
+        .env(FD_CHILD_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, output).await.expect("the fd child ended").unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{name}: {}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("1 passed"), "{name} ran: {stdout}");
+}
+
+/// In an fd child of [`run_fd_child`]: closes the descriptors that the test process inherited (one thread, before the
+/// runtime; CI's runner passes in descriptors with no close-on-exec), so that the child stands in for a router that a
+/// clean launcher started, then gives a runtime.
+pub fn fd_child_runtime() -> tokio::runtime::Runtime {
+    assert!(std::env::var_os(FD_CHILD_ENV).is_some(), "an fd child runs only as a child of run_fd_child");
+    ferrobase_spawn::close_inherited_fds().unwrap();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
+}
+
 /// The mode bits (`0o7777`) of `path`, with no follow of a link.
 pub fn mode_of(path: &Path) -> u32 {
     std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777

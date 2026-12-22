@@ -43,7 +43,7 @@ use ferrobase_sync::{
 use serde_json::{Value, json};
 use tokio::{io::AsyncBufReadExt as _, sync::broadcast};
 
-use crate::common::{fake_bin, ferrobase_bin, minimal_to_serve, private_dir, real_shard};
+use crate::common::{fake_bin, fd_child_runtime, ferrobase_bin, minimal_to_serve, private_dir, real_shard, run_fd_child};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The harness.
@@ -391,16 +391,32 @@ async fn the_child_has_only_fds_0_1_2(mode: Mode) {
     assert_eq!(lists, ["fds: 0 1 2"], "{mode:?}");
 }
 
-/// Checklist 41 in `Direct` mode.
+/// Checklist 41 in `Direct` mode: the router leaks none of its own descriptors to a child. The fake shard is `/bin/sh`,
+/// so the close of the shard does not run here. It runs in an fd child, which first closes the descriptors that the
+/// test process inherited from CI's runner, as a clean launcher would not pass them (ruling R-6-D1b).
 #[tokio::test]
 async fn the_child_has_only_fds_0_1_2_direct() {
-    the_child_has_only_fds_0_1_2(Mode::Direct).await;
+    run_fd_child("supervise::fd_child_only_fds_0_1_2_direct").await;
 }
 
-/// Checklist 41 in `Helper` mode.
+/// Checklist 41 in `Helper` mode, in an fd child as [`the_child_has_only_fds_0_1_2_direct`].
 #[tokio::test]
 async fn the_child_has_only_fds_0_1_2_helper() {
-    the_child_has_only_fds_0_1_2(Mode::Helper).await;
+    run_fd_child("supervise::fd_child_only_fds_0_1_2_helper").await;
+}
+
+/// The fd child of [`the_child_has_only_fds_0_1_2_direct`].
+#[test]
+#[ignore = "an fd child: run_fd_child starts it"]
+fn fd_child_only_fds_0_1_2_direct() {
+    fd_child_runtime().block_on(the_child_has_only_fds_0_1_2(Mode::Direct));
+}
+
+/// The fd child of [`the_child_has_only_fds_0_1_2_helper`].
+#[test]
+#[ignore = "an fd child: run_fd_child starts it"]
+fn fd_child_only_fds_0_1_2_helper() {
+    fd_child_runtime().block_on(the_child_has_only_fds_0_1_2(Mode::Helper));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

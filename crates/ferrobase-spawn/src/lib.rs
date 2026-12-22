@@ -32,8 +32,10 @@
 //! [`FileLock`] is the guard of a flock(2): its drop unlocks the file before the close, so that a child that another
 //! thread spawns, which holds a copy of the descriptor until its exec, does not keep the lock.
 
+mod fds;
 mod file_lock;
 
+pub use fds::close_inherited_fds;
 pub use file_lock::FileLock;
 
 use std::future::Future;

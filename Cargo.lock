@@ -1692,6 +1692,7 @@ dependencies = [
  "ferrobase-push",
  "ferrobase-s3",
  "ferrobase-shard-protocol",
+ "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
  "ferrobase-thumbs",
@@ -2299,6 +2300,7 @@ name = "ferrobase-spawn"
 version = "0.0.1"
 dependencies = [
  "ferrobase-testlog",
+ "nix 0.30.1",
  "tokio",
  "tracing",
  "tracing-subscriber",

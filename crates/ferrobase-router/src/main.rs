@@ -224,6 +224,13 @@ fn init_helper_log() {
 }
 
 fn main() -> ExitCode {
+    // The router and the root helper (`helper`, the same binary) bind their own sockets: a socket activation is refused,
+    // so that its sockets are not left unused in silence (ruling R-6-D1b).
+    let listen_pid = std::env::var_os("LISTEN_PID");
+    if let Err(error) = ferrobase_router::fds::refuse_socket_activation(listen_pid.as_deref(), std::process::id()) {
+        eprintln!("ferrobase-router: {error}");
+        return ExitCode::FAILURE;
+    }
     // Each file and directory that the router makes is of its own uid only, from the first one (ruling 3, checklist 43).
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     let args = Args::parse();

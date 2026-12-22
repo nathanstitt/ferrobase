@@ -1686,6 +1686,16 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ferrobase_convert::worker::WORKER_ARG)) {
         return ferrobase_convert::worker::run();
     }
+    // A shard closes each inherited descriptor above 2 before its runtime, with one thread and before any package or JS
+    // code: an org's code, a convert worker or another child must not get a descriptor that the parent leaked (plan 9-2,
+    // checklist 41, ruling R-6-D1b). The router passes no descriptor on purpose (the shard binds its own sockets), so
+    // there is no list of descriptors to keep; a parent that passes one later must add that list here.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("shard"))
+        && let Err(error) = ferrobase_spawn::close_inherited_fds()
+    {
+        eprintln!("error: the shard cannot close its inherited descriptors: {error}");
+        return ExitCode::FAILURE;
+    }
     // The first step: the runtime and the handler of SIGHUP, before the arguments and the log (review 7 of 3a, item
     // 7). From here on a SIGHUP never ends the process: `serve` reloads after it is ready, each other command ignores
     // it with a log line.
