@@ -1025,7 +1025,7 @@ impl Engine {
         let Some(deadline) = chain.iter().filter_map(|call| self.calls.get(call)).map(|call| call.begun.deadline).min() else {
             return Flow::Go;
         };
-        let budget = self.calls.get(&top).map(|call| call.budget).unwrap_or_default();
+        let budget = self.calls.get(&top).map_or_default(|call| call.budget);
         // The turn limit of the call (a seed call's own, ruling 46) replaces the one of the thread.
         let call_turn_limit = self.calls.get(&top).and_then(|call| call.begun.turn_limit);
         let turn_end = match self.start.kind {

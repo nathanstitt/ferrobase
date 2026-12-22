@@ -340,7 +340,7 @@ pub(crate) fn cannot_be_null(fields: &BTreeMap<String, Field>, name: &str) -> bo
 /// A field in an `exists` pair must exist and must not be a `json` field. `other` is the other
 /// collection, for a field of it; `None` for a field of the rule's own row.
 fn check_field(fields: &BTreeMap<String, Field>, name: &str, other: Option<&CollectionName>) -> Result<(), String> {
-    let whose = other.map(|collection| format!(" of collection \"{collection}\"")).unwrap_or_default();
+    let whose = other.map_or_default(|collection| format!(" of collection \"{collection}\""));
     match fields.get(name) {
         None => Err(format!("\"_exists\" names the field \"{name}\"{whose}, which does not exist")),
         Some(Field { field_type: FieldType::Json, .. }) => {

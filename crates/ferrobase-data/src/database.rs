@@ -4707,7 +4707,7 @@ fn writer_loop(
                                 let message = panic_message(payload);
                                 tracing::error!(panic = %message, "the swap of an operation panicked");
                                 // Both causes go back: the caller must know that the swap did not complete.
-                                let before = raised.err().map(|error| format!("{error}; ")).unwrap_or_default();
+                                let before = raised.err().map_or_default(|error| format!("{error}; "));
                                 Err(WriterError::Panicked(format!("{before}the swap panicked: {message}")))
                             }
                         }

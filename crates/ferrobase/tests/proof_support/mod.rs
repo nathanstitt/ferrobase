@@ -50,7 +50,7 @@ pub fn bundle() -> &'static str {
             })
         });
         let server = built.join().unwrap().unwrap_or_else(|error| panic!("{error}"));
-        server.modules.into_iter().find(|module| module.file == "server/notes.js").map(|module| module.code).unwrap_or_default()
+        server.modules.into_iter().find(|module| module.file == "server/notes.js").map_or_default(|module| module.code)
     })
 }
 

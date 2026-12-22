@@ -45,7 +45,7 @@ fn assert_file(path: &Path, text: &str, refresh: &str) {
 /// The file that the generator writes for `package` from `shape`, or "" when it sees no change.
 fn generated_from(shape: &Shape, schema: &Schema, package: &PackageName) -> String {
     let migration = generate(shape, schema, package, &Decisions::default()).expect("generate");
-    migration.map(|migration| render(&migration)).unwrap_or_default()
+    migration.map_or_default(|migration| render(&migration))
 }
 
 #[tokio::test]

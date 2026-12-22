@@ -1706,7 +1706,7 @@ fn next_generation(
         .iter()
         .filter(|row| row.kind == "rust" && old.rust_routes.package(&row.name).is_none())
         .map(|row| {
-            let paths = rust_packages.find(&row.name).map(|package| package.decl().top_level_paths).unwrap_or_default();
+            let paths = rust_packages.find(&row.name).map_or_default(|package| package.decl().top_level_paths);
             (row.name.clone(), paths.iter().map(|path| (*path).to_string()).collect())
         })
         .collect();

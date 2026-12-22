@@ -322,8 +322,7 @@ impl RustPackage for Mail {
             .and_then(Option::as_ref)
             .and_then(serde_json::Value::as_str)
             .filter(|name| settings::dns_name(name).is_ok())
-            .map(|name| vec![name.to_ascii_lowercase()])
-            .unwrap_or_default()
+            .map_or_default(|name| vec![name.to_ascii_lowercase()])
     }
 
     fn registry_types(&self) -> Option<&'static str> {

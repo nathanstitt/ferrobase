@@ -33,7 +33,7 @@ fn open() -> Connection {
 // The text of a migration file is the input of the runner under test: the SQL of each test is static, and only the
 // header and the section markers are joined to it.
 fn file(file_name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
-    let down_part = down_sql.map(|sql| format!("-- down\n{sql}\n")).unwrap_or_default();
+    let down_part = down_sql.map_or_default(|sql| format!("-- down\n{sql}\n"));
     MigrationFile::new(file_name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))
 }
 

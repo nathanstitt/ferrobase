@@ -247,7 +247,7 @@ impl Live {
     /// the live value weakly, as the other sources of the routes do; a server that stops answers no value.
     pub(crate) fn help_source(self: &Arc<Self>) -> HelpSource {
         let live = Arc::downgrade(self);
-        Arc::new(move || live.upgrade().map(|live| live.current().help_values.clone()).unwrap_or_default())
+        Arc::new(move || live.upgrade().map_or_default(|live| live.current().help_values.clone()))
     }
 
     /// Keeps a pool that an operation retired, for the test route (feature `test-support`).

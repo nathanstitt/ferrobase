@@ -613,7 +613,7 @@ fn resolve(path: &Path) -> Result<PathBuf, BuildError> {
     let Some(name) = normal.file_name().map(std::ffi::OsStr::to_os_string) else {
         return Err(BuildError::OutputDir { path: path.to_path_buf(), reason: "it has no name (it is the root of a file system)".into() });
     };
-    let mut existing = normal.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut existing = normal.parent().map_or_default(Path::to_path_buf);
     let mut missing = Vec::new();
     while std::fs::symlink_metadata(&existing).is_err() {
         match existing.file_name().map(std::ffi::OsStr::to_os_string) {
@@ -748,8 +748,8 @@ impl Destination {
 
     fn at(path: &Path) -> Result<Self, BuildError> {
         let path = resolve(path)?;
-        let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let parent = path.parent().map_or_default(Path::to_path_buf);
+        let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
         Ok(Self { path, parent, name })
     }
 

@@ -934,7 +934,7 @@ pub(crate) fn map_path_transform(app: &Path) -> SourceMapPathTransform {
     let app = app.to_path_buf();
     SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
         let app = app.clone();
-        let map_dir = Path::new(map_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        let map_dir = Path::new(map_path).parent().map_or_default(Path::to_path_buf);
         Box::pin(async move { Ok(sources.iter().map(|source| map_source_name(&app, &map_dir, source)).collect()) })
     }))
 }

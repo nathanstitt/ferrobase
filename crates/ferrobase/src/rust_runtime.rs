@@ -1303,7 +1303,7 @@ mod tests {
             supervised: None,
         })
         .await;
-        let text = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
+        let text = result.err().map_or_default(|error| format!("{error:#}"));
         assert!(text.contains("channel_name_taken") && text.contains("chtwins.same"), "the start fails: {text}");
         assert!(ends.lock().unwrap().is_empty(), "no package started, so none ended");
     }

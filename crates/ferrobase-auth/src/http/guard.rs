@@ -306,11 +306,9 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientInfo {
             .get::<ClientAddress>()
             .copied()
             .ok_or_else(|| AuthError::storage("the request has no client address: the route is outside the guard"))?;
-        let user_agent = parts
-            .headers
-            .get(header::USER_AGENT)
-            .map(|value| String::from_utf8_lossy(value.as_bytes()).chars().filter(|c| !c.is_control()).take(USER_AGENT_CHARS).collect())
-            .unwrap_or_default();
+        let user_agent = parts.headers.get(header::USER_AGENT).map_or_default(|value| {
+            String::from_utf8_lossy(value.as_bytes()).chars().filter(|c| !c.is_control()).take(USER_AGENT_CHARS).collect()
+        });
         Ok(ClientInfo { ip, user_agent, browser: parts.headers.contains_key(header::ORIGIN) })
     }
 }

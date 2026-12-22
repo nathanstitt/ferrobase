@@ -1248,7 +1248,7 @@ const SEARCH_FIELDS: &str = r#""title":{"type":"text","required":true},"body":{"
 /// A compiled schema of format 6 with one collection `things` that has `SEARCH_FIELDS`, and this `search`
 /// (the JSON text after `"search":`), or no key `search` for `None`.
 fn searched(search: Option<&str>) -> String {
-    let search = search.map(|search| format!(r#","search":{search}"#)).unwrap_or_default();
+    let search = search.map_or_default(|search| format!(r#","search":{search}"#));
     format!(
         r#"{{"formatVersion":6,"collections":{{"things":{{"fields":{{{SEARCH_FIELDS}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}{search}}}}}}}"#
     )

@@ -455,7 +455,7 @@ impl Collection {
     /// the real values, and the filter has no user (a user value in it is null; `check_filter` refuses one).
     pub(crate) fn query_sql(&self, table: &str, filter: Option<&Expr>, order: CheckedOrder<'_>, authority: &Authority) -> FilterSql {
         let user = authority.user();
-        let mut names: BTreeSet<&str> = filter.map(Expr::row_fields).unwrap_or_default();
+        let mut names: BTreeSet<&str> = filter.map_or_default(Expr::row_fields);
         names.extend(order.terms().iter().map(|term| term.field.as_str()));
         let masked: Vec<(&str, &Expr)> = match user {
             Some(_) => names.into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect(),
@@ -661,7 +661,7 @@ pub enum SchemaError {
         source: NameError,
     },
     /// A name, a field, an index, a relation or a rule is not valid.
-    #[error("collection \"{collection}\"{}: {message}", field.as_ref().map(|f| format!(", field \"{f}\"")).unwrap_or_default())]
+    #[error("collection \"{collection}\"{}: {message}", field.as_ref().map_or_default(|f| format!(", field \"{f}\"")))]
     Invalid {
         /// The collection's address.
         collection: String,

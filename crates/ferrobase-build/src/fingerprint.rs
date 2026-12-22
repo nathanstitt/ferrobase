@@ -488,7 +488,7 @@ fn entry_exists(app: &Path, path: &Path) -> Result<bool, BuildError> {
 }
 
 fn walk_error(app: &Path, error: &walkdir::Error) -> BuildError {
-    let path = error.path().map(|path| sources::display(app, path)).unwrap_or_default();
+    let path = error.path().map_or_default(|path| sources::display(app, path));
     let cause = error.io_error().map_or_else(|| "a symlink loop".to_string(), ToString::to_string);
     fail(format!("cannot read {path}: {cause}"))
 }
@@ -1071,7 +1071,7 @@ impl Walk<'_> {
             if self.rules.denied(rel) {
                 return Ok(());
             }
-            let to = std::fs::read_link(path).map(|to| to.display().to_string()).unwrap_or_default();
+            let to = std::fs::read_link(path).map_or_default(|to| to.display().to_string());
             return Err(fail(format!("{} is a symlink to {to}, which does not exist", self.shown(path))));
         };
         let meta = std::fs::metadata(&target).map_err(|error| fail(format!("cannot read {}: {error}", self.shown(path))))?;

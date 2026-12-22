@@ -62,7 +62,7 @@ fn generated() -> String {
     let mut conn = ferrobase_data::connection::open_in_memory().expect("database");
     up(&mut conn, &[ferrobase::core_package::migrations()]).expect("the core migrations run");
     let migration = generate(&read_shape(&conn).expect("shape"), &schema, &mailproto, &Decisions::default()).expect("generate");
-    migration.map(|migration| render(&migration)).unwrap_or_default()
+    migration.map_or_default(|migration| render(&migration))
 }
 
 /// SC2 (fact B2): the collection part of `0001_mail.sql` is what the generator gives, with the FTS objects of the search

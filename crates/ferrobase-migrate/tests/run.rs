@@ -24,7 +24,7 @@ fn notes_package() -> PackageName {
 /// A migration file with this up text and, when given, this down text. The file text is the input of the runner under
 /// test: its SQL is static in each test, and only the file header and the markers are joined to it.
 fn file(name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
-    let down_part = down_sql.map(|sql| format!("-- down\n{sql}\n")).unwrap_or_default();
+    let down_part = down_sql.map_or_default(|sql| format!("-- down\n{sql}\n"));
     MigrationFile::new(name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))
 }
 

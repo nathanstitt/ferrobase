@@ -258,16 +258,14 @@ impl Fixture {
     fn tree(&self) -> (Vec<PathBuf>, Vec<String>, Vec<PathBuf>) {
         let packages = self.data().join("packages");
         let relative = |paths: Vec<PathBuf>| paths.into_iter().map(|path| path.strip_prefix(&packages).unwrap().to_path_buf()).collect();
-        let modules = std::fs::read_dir(packages.join("modules"))
-            .map(|entries| {
-                let mut names: Vec<String> = entries
-                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                    .filter(|name| !name.starts_with('.'))
-                    .collect();
-                names.sort();
-                names
-            })
-            .unwrap_or_default();
+        let modules = std::fs::read_dir(packages.join("modules")).map_or_default(|entries| {
+            let mut names: Vec<String> = entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.starts_with('.'))
+                .collect();
+            names.sort();
+            names
+        });
         // `modules/tmp` and `store/tmp` are listed too: they must be empty (a name `tmp` then shows only when it is not).
         let modules =
             modules.into_iter().filter(|name| name != "tmp" || !entries_below(&packages.join("modules/tmp"), 1).is_empty()).collect();
@@ -526,14 +524,9 @@ async fn a_build_of_data_fills_the_store() {
     let packages = &run.json()["server"]["packages"];
     assert!(packages.as_array().is_some_and(|list| list.iter().any(|entry| entry["name"] == "crm")), "{packages}");
     // The inputs of the build name each row of the lock, the dependencies of crm included (Task 9 fix round 2).
-    let locked: Vec<String> = run.json()["inputs"]["npmLock"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .map(|entry| format!("{}@{}", entry["name"].as_str().unwrap_or(""), entry["version"].as_str().unwrap_or("")))
-                .collect()
-        })
-        .unwrap_or_default();
+    let locked: Vec<String> = run.json()["inputs"]["npmLock"].as_array().map_or_default(|list| {
+        list.iter().map(|entry| format!("{}@{}", entry["name"].as_str().unwrap_or(""), entry["version"].as_str().unwrap_or(""))).collect()
+    });
     assert_eq!(locked, rows, "the inputs hold the lock rows");
 }
 

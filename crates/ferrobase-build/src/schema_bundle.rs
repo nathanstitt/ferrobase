@@ -40,7 +40,7 @@ pub(crate) fn package_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildEr
     for entry in std::fs::read_dir(&dir).map_err(io("read", &dir))? {
         let path = entry.map_err(io("read", &dir))?.path();
         if path.is_dir() {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
             found.push((name, path));
         }
     }
@@ -404,8 +404,8 @@ async fn build_in_span(app: &Path, package: &str) -> (Result<String, BuildError>
 pub async fn build_schema_bundle_at(file: &Path, resolve_root: &Path) -> Result<String, BuildError> {
     let root = resolve_root.canonicalize().map_err(|source| BuildError::AppDir { path: resolve_root.to_path_buf(), source })?;
     let file = file.canonicalize().map_err(io("read", file.to_path_buf()))?;
-    let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    let label = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = file.parent().map_or_default(Path::to_path_buf);
+    let label = dir.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
     build_file(&root, &label, &dir, &file, &root.join("schema.ts")).instrument(tracing::info_span!("schema_bundle_at")).await.0
 }
 

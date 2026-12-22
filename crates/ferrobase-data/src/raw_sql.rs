@@ -528,7 +528,7 @@ impl PeerCheck {
             Some(_) => access.relates_to_any(&table, &self.written) || self.written.contains(index_base(&table)),
         };
         if !allowed {
-            let owner = access.owner_of(table_name).map(PackageName::as_str).unwrap_or_default();
+            let owner = access.owner_of(table_name).map_or_default(PackageName::as_str);
             return Some(format!(
                 "{} of the package \"{acting}\" cannot reach the table \"{table_name}\": it belongs to the package \"{owner}\", which is not a peer",
                 self.what

@@ -130,11 +130,9 @@ fn differences(built: &Value, now: &Value) -> Vec<String> {
         .map(str::to_string)
         .collect();
     let named = |inputs: &Value| -> Vec<(String, Value)> {
-        inputs
-            .get("packages")
-            .and_then(Value::as_array)
-            .map(|list| list.iter().map(|entry| (entry["name"].as_str().unwrap_or_default().to_string(), entry.clone())).collect())
-            .unwrap_or_default()
+        inputs.get("packages").and_then(Value::as_array).map_or_default(|list| {
+            list.iter().map(|entry| (entry["name"].as_str().unwrap_or_default().to_string(), entry.clone())).collect()
+        })
     };
     let (old, new) = (named(built), named(now));
     for (name, entry) in &old {

@@ -406,7 +406,7 @@ impl Instance {
         // installs is inactive until a restart, ruling 7 of plan 4c). Each request reads the generation once.
         let rust_source: rust_runtime::RoutesSource = {
             let live = Arc::downgrade(&live);
-            Arc::new(move || live.upgrade().map(|live| live.current().rust_routes.clone()).unwrap_or_default())
+            Arc::new(move || live.upgrade().map_or_default(|live| live.current().rust_routes.clone()))
         };
         // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin. The pool is
         // the one of the live generation (fact C30).

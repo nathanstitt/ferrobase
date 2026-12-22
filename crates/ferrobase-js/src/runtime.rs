@@ -1390,8 +1390,8 @@ impl State {
         let in_call = self.call_package.borrow().clone();
         let package = package.or(in_call.as_ref()).map(PackageName::as_str);
         let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> { log_text(value, MAX_LOG_TEXT_BYTES) };
-        let context = field(context)?.map(|(text, _)| text).unwrap_or_default();
-        let message = field(message)?.map(|(text, _)| text).unwrap_or_default();
+        let context = field(context)?.map_or_default(|(text, _)| text);
+        let message = field(message)?.map_or_default(|(text, _)| text);
         let extra = field(extra)?;
         let extra_cut = (extra.as_ref().is_some_and(|(_, cut)| *cut) || flags & 1 != 0).then_some(true);
         let extra_invalid = (flags & 2 != 0).then_some(true);

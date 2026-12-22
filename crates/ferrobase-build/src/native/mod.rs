@@ -1520,7 +1520,7 @@ pub(crate) async fn bundle_native(
     }
     // One's plugin finds the SDK frameworks in the code of the output chunk.
     let ios_link_set = match options.platform {
-        Platform::Ios => Some(bundled.link_scan.map(|scan| scan.finish(&code)).unwrap_or_default()),
+        Platform::Ios => Some(bundled.link_scan.map_or_default(|scan| scan.finish(&code))),
         Platform::Android => None,
     };
     Ok(NativeBundle {

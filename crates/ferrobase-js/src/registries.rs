@@ -215,16 +215,12 @@ impl Pool {
             return Err(RegistryError::Form(name.to_string()));
         }
         let registrations = self.registrations();
-        Ok(registrations
-            .registries
-            .get(name)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| entry.value.clone().map(|value| RegistryValue { package: entry.package.clone(), value }))
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(registrations.registries.get(name).map_or_default(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.value.clone().map(|value| RegistryValue { package: entry.package.clone(), value }))
+                .collect()
+        }))
     }
 }
 
@@ -324,12 +320,9 @@ impl Pool {
         }
         let hold = self.hold_current();
         let generation = hold.generation();
-        let indices: Vec<(usize, PackageName)> = hold
-            .registrations()
-            .registries
-            .get(name)
-            .map(|entries| entries.iter().filter(|entry| entry.value.is_none()).map(|entry| (entry.index, entry.package.clone())).collect())
-            .unwrap_or_default();
+        let indices: Vec<(usize, PackageName)> = hold.registrations().registries.get(name).map_or_default(|entries| {
+            entries.iter().filter(|entry| entry.value.is_none()).map(|entry| (entry.index, entry.package.clone())).collect()
+        });
         let limit = self.registry_limit(&decl);
         let mut outcomes = Vec::with_capacity(indices.len());
         for (entry, (index, package)) in indices.into_iter().enumerate() {

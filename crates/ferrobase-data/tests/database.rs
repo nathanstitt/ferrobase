@@ -910,7 +910,7 @@ fn an_int_must_be_an_integer_inside_the_javascript_safe_range() {
         let mut row = item(&test_id("i1"));
         row.insert("count".into(), bad.clone());
         let result = db.write(&alice(), vec![insert_item(row)]);
-        let message = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        let message = result.as_ref().err().map_or_default(ToString::to_string);
         assert!(message.contains("9007199254740991"), "the message names the limit: {message}");
         assert_invalid(result, "count");
     }
@@ -1211,7 +1211,7 @@ fn a_json_number_that_a_javascript_number_cannot_hold_exactly_is_an_invalid_row(
         let mut row = item(&test_id(&format!("b{index}")));
         row.insert("data".into(), Value::Json(serde_json::from_str(bad).unwrap()));
         let result = db.write(&alice(), vec![insert_item(row)]);
-        let message = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        let message = result.as_ref().err().map_or_default(ToString::to_string);
         assert!(message.contains("numbers"), "{bad}: {message}");
         assert_invalid(result, "data");
     }

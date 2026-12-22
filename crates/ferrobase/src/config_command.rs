@@ -293,9 +293,7 @@ fn secret_text(command: &SecretCommand, result: &Value) -> String {
         }
         SecretCommand::Remove { key, .. } if result["removed"] == true => format!("removed the secret {}\n", printable_lines(key)),
         SecretCommand::Remove { key, .. } => format!("no stored value for {}\n", printable_lines(key)),
-        SecretCommand::List { .. } => {
-            result["secrets"].as_array().map(|secrets| secrets.iter().map(secret_line).collect()).unwrap_or_default()
-        }
+        SecretCommand::List { .. } => result["secrets"].as_array().map_or_default(|secrets| secrets.iter().map(secret_line).collect()),
     }
 }
 

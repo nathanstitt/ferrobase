@@ -428,7 +428,7 @@ fn chunk_package(file: &str) -> Option<&str> {
 fn source_path_transform(owners: Arc<Owners>) -> SourceMapPathTransform {
     SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
         let owners = owners.clone();
-        let map_dir = Path::new(map_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        let map_dir = Path::new(map_path).parent().map_or_default(Path::to_path_buf);
         Box::pin(async move { Ok(sources.iter().map(|source| owners.source_name(&map_dir, source)).collect()) })
     }))
 }
@@ -1105,7 +1105,7 @@ fn import_chain(
                 .map(|id| owners.name(Path::new(split_query(id).0)))
                 .collect();
         }
-        let mut next: Vec<&str> = edges.get(id).map(|set| set.iter().map(String::as_str).collect()).unwrap_or_default();
+        let mut next: Vec<&str> = edges.get(id).map_or_default(|set| set.iter().map(String::as_str).collect());
         next.sort_by_cached_key(|id| owners.name(Path::new(split_query(id).0)));
         for child in next {
             if visited.insert(child) {
@@ -1125,7 +1125,7 @@ fn reached_other_package(owners: &Owners, edges: &BTreeMap<String, BTreeSet<Stri
         let mut queue = VecDeque::from([root.as_str()]);
         let mut visited = BTreeSet::from([root.as_str()]);
         while let Some(id) = queue.pop_front() {
-            let mut next: Vec<&str> = edges.get(id).map(|set| set.iter().map(String::as_str).collect()).unwrap_or_default();
+            let mut next: Vec<&str> = edges.get(id).map_or_default(|set| set.iter().map(String::as_str).collect());
             next.sort_by_cached_key(|id| owners.name(Path::new(split_query(id).0)));
             for child in next {
                 if !visited.insert(child) {

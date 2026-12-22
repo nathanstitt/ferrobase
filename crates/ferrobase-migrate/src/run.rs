@@ -233,7 +233,7 @@ impl PackageMigrations {
         let mut steps: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
         for entry in std::fs::read_dir(dir).map_err(read_dir)? {
             let path = entry.map_err(read_dir)?.path();
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
             let is_migration_file = name.ends_with(DATA_STEP_SUFFIX) || name.ends_with(".sql");
             // A link to nothing is no file, but it is no file to skip either: the files that run would differ from the
             // files that the directory lists.
@@ -591,7 +591,7 @@ pub enum RunError {
         found: i64,
     },
     /// Foreign keys could not be turned on again after the transaction.
-    #[error("foreign keys did not turn on again after the migration{}; the connection must not be used", .found.map(|f| format!(" (PRAGMA foreign_keys reads {f})")).unwrap_or_default())]
+    #[error("foreign keys did not turn on again after the migration{}; the connection must not be used", .found.map_or_default(|f| format!(" (PRAGMA foreign_keys reads {f})")))]
     ConnectionUnusable {
         /// The value read back, if it could be read.
         found: Option<i64>,
@@ -872,7 +872,7 @@ fn plan<'a>(migrations: &'a PackageMigrations, ledger: &BTreeMap<String, Vec<Led
             return Err(RunError::Gap { package: package.clone(), missing: format!("{expected:04}"), next: checked.file.name.clone() });
         }
     }
-    let rows = ledger.get(package.as_str()).map(Vec::as_slice).unwrap_or_default();
+    let rows = ledger.get(package.as_str()).map_or_default(Vec::as_slice);
     for row in rows {
         let Some(checked) = files.iter_mut().find(|checked| checked.file.name == row.name) else {
             return Err(RunError::AppliedMissing { package: package.clone(), file: row.name.clone() });
@@ -1944,7 +1944,7 @@ pub fn status(conn: &Connection, packages: &[PackageMigrations]) -> Result<Vec<P
             files.push((number, file));
         }
         files.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
-        let rows = ledger.get(migrations.package.as_str()).map(Vec::as_slice).unwrap_or_default();
+        let rows = ledger.get(migrations.package.as_str()).map_or_default(Vec::as_slice);
         let mut applied: Vec<(Option<u32>, AppliedStatus)> = rows
             .iter()
             .map(|row| {

@@ -1501,10 +1501,9 @@ fn page_map(map: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(map) else {
         return map.to_string();
     };
-    let proxies: Vec<bool> = value["sources"]
-        .as_array()
-        .map(|sources| sources.iter().map(|source| source.as_str().is_some_and(|source| source.ends_with(LAZY_PROXY_QUERY))).collect())
-        .unwrap_or_default();
+    let proxies: Vec<bool> = value["sources"].as_array().map_or_default(|sources| {
+        sources.iter().map(|source| source.as_str().is_some_and(|source| source.ends_with(LAZY_PROXY_QUERY))).collect()
+    });
     if let Some(texts) = value.get_mut("sourcesContent").and_then(serde_json::Value::as_array_mut) {
         for (text, proxy) in texts.iter_mut().zip(proxies) {
             if proxy {

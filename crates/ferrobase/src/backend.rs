@@ -259,7 +259,7 @@ fn mail_files(app_dir: &Path) -> (Vec<PathBuf>, Vec<(String, Vec<u8>)>) {
             if regular && let Ok(file) = std::fs::File::open(&path) {
                 let _ = file.take(MAIL_FILE_READ).read_to_end(&mut bytes);
             }
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
             (std::fs::canonicalize(&path).unwrap_or(path), (name, bytes))
         })
         .unzip()

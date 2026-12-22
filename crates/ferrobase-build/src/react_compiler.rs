@@ -1184,7 +1184,7 @@ fn function(file: &str, source: &str, insertions: &Insertions, skipped: Skipped)
         file: file.to_string(),
         line: skipped.line,
         column: column(skipped.line, skipped.column),
-        reason: diagnostics.first().map(|d| d.reason.clone()).unwrap_or_default(),
+        reason: diagnostics.first().map_or_default(|d| d.reason.clone()),
         name: skipped.name,
         diagnostics,
     }

@@ -274,8 +274,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
         let message = fields.remove("message").unwrap_or_default();
         let spans = context
             .event_scope(event)
-            .map(|scope| scope.from_root().filter_map(|span| span.extensions().get::<SharedSpan>().cloned()).collect())
-            .unwrap_or_default();
+            .map_or_default(|scope| scope.from_root().filter_map(|span| span.extensions().get::<SharedSpan>().cloned()).collect());
         let metadata = event.metadata();
         let raw = Raw { level: *metadata.level(), target: metadata.target().to_string(), message, fields, spans };
         self.0.events.lock().unwrap_or_else(PoisonError::into_inner).push(raw);
