@@ -105,24 +105,50 @@ fn block_scoping_error_is_a_native_transform_error() {
     assert!(matches!(error, BuildError::NativeTransform { step: "block-scoping", .. }), "{error:?}");
 }
 
-/// Async generators of each form (a declaration, `yield*` of another one, a method), with `for await` in plain async
-/// functions, and a plain async function.
-const ASYNC_GENERATORS: &str = "async function* inner(){ yield 2; yield 3 }\nasync function* numbers(){ yield 1; yield* inner() }\nconst o = { async *gen(){ yield 4 } };\nasync function plain(){ return 5 }\nasync function main(){ const out=[]; for await (const n of numbers()) out.push(n); for await (const n of o.gen()) out.push(n); out.push(await plain()); print(out.join(',')) }\nmain().catch(e => print('error ' + e));\n";
+/// Async generators of each form (a declaration, `yield*` of another one, a method), with `for await` in async
+/// functions, a plain async function, and the hard cases: an async arrow with `await` and one with `for await` inside
+/// an async generator, a `break` out of `for await` (the generator's `finally` runs), a throw that the consumer
+/// catches, `this` in a method generator and `arguments` in a function generator.
+const ASYNC_GENERATORS: &str = concat!(
+    "async function* inner(){ yield 2; yield 3 }\n",
+    "async function* numbers(){ yield 1; yield* inner() }\n",
+    "const o = { async *gen(){ yield 4 } };\n",
+    "async function plain(){ return 5 }\n",
+    "async function* g(xs){ const f = async () => { await 0; return 10 }; for (const x of xs) yield await f() + x }\n",
+    "async function* h(xs){ const sum = async () => { let t = 0; for await (const v of inner()) t += v; return t }; for (const x of xs) yield (await sum()) + x }\n",
+    "async function* fin(){ try { yield 'a'; yield 'b' } finally { print('finally') } }\n",
+    "async function* bad(){ yield 'x'; throw new Error('boom') }\n",
+    "const obj = { k: 7, async *m(){ yield this.k } };\n",
+    "async function* args(){ yield arguments.length; yield arguments[1] }\n",
+    "async function main(){ const out=[];\n",
+    " for await (const n of numbers()) out.push(n);\n",
+    " for await (const n of o.gen()) out.push(n);\n",
+    " out.push(await plain());\n",
+    " for await (const n of g([1, 2])) out.push(n);\n",
+    " for await (const n of h([1])) out.push(n);\n",
+    " for await (const v of fin()) { out.push(v); break }\n",
+    " try { for await (const v of bad()) out.push(v) } catch (e) { out.push(e.message) }\n",
+    " for await (const v of obj.m()) out.push(v);\n",
+    " for await (const v of args(8, 9)) out.push(v);\n",
+    " print(out.join(',')) }\n",
+    "main().catch(e => print('error ' + e));\n",
+);
 
-/// G39: Hermes has no async generators, so the lowering for Hermes lowers them, as Metro's preset does. A plain async
-/// function stays: Hermes compiles it.
+/// G39: Hermes has no async generators, so the lowering for Hermes lowers them, and with them every async function, as
+/// Metro's preset does (SWC's lowering of async generators alone leaves an async arrow inside one broken).
 #[test]
-fn the_hermes_lowering_lowers_async_generators_only() {
+fn the_hermes_lowering_lowers_async_functions_and_generators() {
     let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
-    assert!(!out.contains("async function*"), "{out}");
+    assert!(!out.contains("async function"), "{out}");
+    assert!(!out.contains("async ("), "{out}");
     assert!(!out.contains("async *"), "{out}");
     assert!(!out.contains("async*"), "{out}");
     assert!(out.contains("_wrap_async_generator"), "{out}");
-    assert!(out.contains("async function plain("), "{out}");
 }
 
 /// G39: hermesc compiles the lowered text, and the Hermes VM runs it: the lowered generators give their values, in
-/// order, to the native `for await` of a plain async function.
+/// order, to the lowered `for await`; `break` runs the generator's `finally`, a throw reaches the consumer, and `this`
+/// and `arguments` are the generator's.
 #[test]
 fn the_lowered_async_generators_run_in_hermes() {
     let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
@@ -137,7 +163,7 @@ fn the_lowered_async_generators_run_in_hermes() {
     let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
     let run = std::process::Command::new(&vm).arg(&js).output().unwrap();
     assert!(run.status.success(), "the Hermes VM failed: {}", String::from_utf8_lossy(&run.stderr));
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "1,2,3,4,5");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "finally\n1,2,3,4,5,11,12,6,a,x,boom,7,2,9");
 }
 
 #[test]
