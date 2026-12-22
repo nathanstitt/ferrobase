@@ -809,3 +809,84 @@ async fn a_slot_entry_link_out_of_its_package_is_refused() {
         build().await.unwrap_or_else(|errors| panic!("{index}: {errors:#?}"));
     }
 }
+
+/// A route that reads a collection of `ferrobase:packages/schemas`.
+const SCHEMAS_PROBE: &str =
+    "import { schemas } from 'ferrobase:packages/schemas'\nexport default function Names() {\n  return schemas.notes.notes.name\n}\n";
+
+/// `notes` with the schema `schema.ts`, and `secret`: a schema and no client part (owner rule S2).
+fn schema_packages(root: &Path) -> Vec<ClientPackage> {
+    let notes = ClientPackage { schema: Some("schema.ts".into()), ..notes(&root.join("packages/notes")) };
+    let secret = ClientPackage { name: "secret".into(), schema: Some("schema.ts".into()), ..extra(&root.join("packages/secret")) };
+    vec![notes, secret]
+}
+
+/// The files of the schemas fixture: `notes`, the two schemas (plain objects of the shape of a `Schema`) and the probe.
+fn write_schemas(root: &Path) {
+    write_notes(&root.join("packages/notes"));
+    let handle = "{ name: 'MARKER_NOTES_COLLECTION' }";
+    write(
+        root,
+        "packages/notes/schema.ts",
+        &format!("const notes = {handle}\nexport default {{ compiled: {{}}, collections: {{ notes }}, notes }}\n"),
+    );
+    write(root, "packages/secret/schema.ts", "export default { compiled: { rule: 'MARKER_SECRET_SCHEMA' }, collections: {} }\n");
+    write(root, "app/schemas.tsx", SCHEMAS_PROBE);
+}
+
+/// Spec 14.5 and owner rule S2: a web build of a route that imports `ferrobase:packages/schemas` has the schema of
+/// `notes`; the schema of `secret`, a package with no client part, is in no file of the output. The native bundle the
+/// same.
+#[tokio::test]
+async fn the_schemas_module_holds_only_the_client_packages() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    let (out, _) = web(&fixture.root, schema_packages(&fixture.root)).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let files = texts(out.path());
+    assert!(files.values().any(|text| text.contains("MARKER_NOTES_COLLECTION")), "no file has the schema of notes");
+    let leaked: Vec<&String> = files.iter().filter(|(_, text)| text.contains("MARKER_SECRET_SCHEMA")).map(|(name, _)| name).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+
+    let fixture = native_app();
+    write_schemas(&fixture.root);
+    let (_out, _, code) = native(&fixture.root, Platform::Ios, schema_packages(&fixture.root)).await.unwrap();
+    assert!(code.contains("MARKER_NOTES_COLLECTION") && !code.contains("MARKER_SECRET_SCHEMA"));
+}
+
+/// A schema must be a script: a manifest `schema` that names another file is `file_refused`. Twin: `schema.ts` builds.
+#[tokio::test]
+async fn a_schema_that_is_no_script_is_refused() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    write(&fixture.root, "packages/notes/schema.css", ".a { color: red }\n");
+    let mut packages = schema_packages(&fixture.root);
+    packages[0].schema = Some("schema.css".into());
+    let errors = web(&fixture.root, packages).await.map(|_| ()).unwrap_err();
+    assert_first(&errors, "file_refused", &["ferrobase:packages/schemas", "is no script"]);
+    web(&fixture.root, schema_packages(&fixture.root)).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+}
+
+/// A dev page can import `ferrobase:packages/schemas` lazily: its proxy has a virtual id, which the page gets as a token.
+#[tokio::test]
+async fn a_dev_page_imports_the_schemas_lazily() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    write(&fixture.root, "app/index.tsx", "export default function Home() { return import('ferrobase:packages/schemas') }\n");
+    let watch = CompileWatch::default().with_client_packages(schema_packages(&fixture.root));
+    let (dev, first) = DevWeb::start(&fixture.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    first.build.unwrap();
+    dev.register_client("c1").await;
+    let Ok(home) = dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await else { panic!("the home route does not compile") };
+    let ids = lazy_ids_of(&home.code);
+    assert!(ids.iter().all(|id| !id.contains("ferrobase:packages")), "{ids:?}");
+    let mut text = String::new();
+    for id in ids {
+        match dev.lazy(&id, "c1").await {
+            Ok(chunk) => text.push_str(&chunk.code),
+            Err(LazyError::Failed(errors)) => panic!("{id}: {errors:#?}"),
+            Err(LazyError::Unknown) => panic!("{id} is unknown"),
+        }
+    }
+    assert!(text.contains("MARKER_NOTES_COLLECTION") && !text.contains("MARKER_SECRET_SCHEMA"), "{text}");
+    dev.close().await.unwrap();
+}

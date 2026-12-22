@@ -824,7 +824,7 @@ impl Plugin for OneEntryPlugin {
         }
         let found = {
             let routes = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::packages_module::load_module(args.id, &routes.packages_code, &routes.help_modules)
+            crate::packages_module::load_module(args.id, &routes.packages_code, &routes.schemas_code, &routes.help_modules)
         };
         if let Some(code) = found {
             return Ok(Some(HookLoadOutput {
@@ -1345,6 +1345,8 @@ pub(crate) struct RouteState {
     pub(crate) owners: ClientOwners,
     /// The source of `ferrobase:packages` (`crate::packages_module`).
     pub(crate) packages_code: String,
+    /// The source of `ferrobase:packages/schemas`.
+    pub(crate) schemas_code: String,
     /// The source of each help module, by `<package>/<topic>`.
     pub(crate) help_modules: BTreeMap<String, String>,
     /// What the plugin resolves and checks the ids of `ferrobase:packages` with.
@@ -1360,9 +1362,10 @@ impl RouteState {
     ///
     /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
     pub(crate) fn of(app: &Path, scan: &RouteScan, client: &[ClientPackage]) -> Result<Self, BuildError> {
-        let PackagesModules { code, help, warnings, ids } = PackagesModules::of(app, client)?;
+        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client)?;
         Ok(Self {
             packages_code: code,
+            schemas_code: schemas,
             help_modules: help,
             package_ids: ids,
             help_warnings: warnings,
