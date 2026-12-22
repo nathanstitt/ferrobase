@@ -7,13 +7,14 @@
 
 use std::{
     collections::BTreeSet,
-    io::{Read as _, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, channel},
     },
 };
 
@@ -55,11 +56,68 @@ pub struct Session {
 impl RemoteApp {
     /// Copies the example app, adds `rmt` to its `packages/`, and starts `serve` on a new data directory.
     pub fn start() -> RemoteApp {
-        let app = example_copy();
-        common::copy_dir(&fixture(), &app.path().join("packages/rmt"));
+        let app = remote_app_copy();
         let data = private_tempdir();
         let server = start_app(app.path(), data.path());
         RemoteApp { app, data, server }
+    }
+
+    /// As [`RemoteApp::start`], with the stderr of the server: each line comes through the channel, read on a thread of
+    /// its own.
+    pub fn start_logged() -> (RemoteApp, Receiver<String>) {
+        let app = remote_app_copy();
+        let data = private_tempdir();
+        let mut child = common::serve_command(app.path(), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (send, lines) = channel();
+        ferrobase_log::spawn_thread(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+        let url = ready["url"].as_str().expect("the ready line has the URL").to_owned();
+        (RemoteApp { app, data, server: Server { child, url } }, lines)
+    }
+
+    /// The ids that the call `rmt.touch` makes for the user `name`, one for each of `count` calls over the sync socket.
+    pub async fn touch(&self, name: &str, count: usize) -> BTreeSet<String> {
+        let (mut client, _) = common::connect_as(self.server.port(), self.data.path(), name, None).await;
+        let mut ids = BTreeSet::new();
+        for index in 0..count {
+            let id = format!("touch-{index}");
+            client.send(json!({"t": "call", "id": id, "name": "rmt.touch", "args": {}})).await;
+            let answer = loop {
+                let frame = client.next().await;
+                if frame["t"] == "callResult" && frame["id"] == id.as_str() {
+                    break frame;
+                }
+            };
+            assert_eq!(answer["ok"], true, "rmt.touch: {answer}");
+            ids.insert(answer["value"]["id"].as_str().expect("rmt.touch gives the id").to_owned());
+        }
+        ids
+    }
+
+    /// Writes `rows` (objects with `id`, `title`, `rank`) as boards of the user `name`, over the sync socket.
+    pub async fn boards(&self, name: &str, rows: &[Value]) {
+        let (mut client, _) = common::connect_as(self.server.port(), self.data.path(), name, None).await;
+        let owner = test_id(name);
+        let ops: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row["owner"] = json!(owner);
+                json!({"op": "insert", "collection": "rmt/boards", "row": row})
+            })
+            .collect();
+        let answer = client.write("boards", Value::Array(ops)).await;
+        assert_eq!(answer["ok"], true, "the write of the boards: {answer}");
     }
 
     /// The URL of the server.
@@ -117,12 +175,7 @@ impl RemoteApp {
 
     /// A new API token of the user `name` with `scopes`, by R30 with a fresh session (B6); the session ends after it.
     pub fn scoped_token(&self, name: &str, scopes: &[&str]) -> String {
-        let session = self.sign_in(name);
-        let body = json!({"name": "a test token", "scopes": scopes, "expiresInDays": 30});
-        let (status, answer) = request(self.url(), "POST", "/api/auth/tokens", Some(&session.access), Some(&body));
-        assert_eq!(status, 200, "R30: {}", answer["error"]);
-        self.sign_out(&session);
-        answer["token"].as_str().expect("R30 gives the token").to_owned()
+        scoped_token_on(self.url(), self.data.path(), name, scopes)
     }
 
     /// The ids of the live API tokens of the user `name` (R29 with a session of the user).
@@ -143,6 +196,48 @@ impl RemoteApp {
 /// The email of the user of `name` (fact M25).
 pub fn email_of(name: &str) -> String {
     format!("{name}@example.test")
+}
+
+/// A copy of the example app with the package `rmt`.
+pub fn remote_app_copy() -> tempfile::TempDir {
+    let app = example_copy();
+    common::copy_dir(&fixture(), &app.path().join("packages/rmt"));
+    app
+}
+
+/// A new API token of the user `name` (made when it does not exist) with `scopes` on the server at `url` of the data
+/// directory `data` (`serve` or `dev`): R2 with the password, R30, then R4.
+pub fn scoped_token_on(url: &str, data: &Path, name: &str, scopes: &[&str]) -> String {
+    token_for(data, name);
+    let (status, body) = request(url, "POST", "/api/auth/sign-in", None, Some(&json!({"name": email_of(name), "password": PASSWORD})));
+    assert_eq!(status, 200, "R2 of {name}: {}", body["error"]);
+    let session = session_of(&body);
+    let new = json!({"name": "a test token", "scopes": scopes, "expiresInDays": 30});
+    let (status, answer) = request(url, "POST", "/api/auth/tokens", Some(&session.access), Some(&new));
+    assert_eq!(status, 200, "R30: {}", answer["error"]);
+    let (status, ended) =
+        request(url, "POST", "/api/auth/sign-out", Some(&session.access), Some(&json!({"refreshToken": session.refresh})));
+    assert_eq!(status, 204, "R4: {}", ended["error"]);
+    answer["token"].as_str().expect("R30 gives the token").to_owned()
+}
+
+/// The status, the `X-Request-Id` and the JSON body of a request with the raw body `body` (for a body that a JSON
+/// value of the test cannot hold, such as one over the limit).
+pub fn request_raw(url: &str, method: &str, path: &str, token: Option<&str>, body: &[u8]) -> (u16, Option<String>, Value) {
+    let mut request = ureq::request(method, &format!("{url}{path}"));
+    if let Some(token) = token {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let answer = request.set("Content-Type", "application/json").send_bytes(body);
+    let response = match answer {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{method} {path}: {error}"),
+    };
+    let (status, id) = (response.status(), response.header("x-request-id").map(str::to_owned));
+    let text = response.into_string().expect("a body");
+    let body = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).expect("a JSON body") };
+    (status, id, body)
 }
 
 /// The command of [`RemoteApp::remote`], for a test with no server.

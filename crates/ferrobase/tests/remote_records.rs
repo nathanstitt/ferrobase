@@ -1,0 +1,68 @@
+//! Spec test 1 (plan remote-cli-1, Task 13, Q1 and Q7): `record list` and `record get` read as the user of the
+//! credential, with the rules of the socket; a body over 1 MiB and a limit over 1,000 are refused.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+use crate::remote_support::{RemoteApp, document, request_raw, run};
+
+/// The ids of the records of a `record list --json` document.
+fn ids_of(doc: &Value) -> BTreeSet<String> {
+    let records = doc["records"].as_array().unwrap_or_else(|| panic!("the document has no records: {doc}"));
+    records.iter().map(|record| record["id"].as_str().expect("each record has an id").to_owned()).collect()
+}
+
+/// Q1: two users each make items; `record list` of each gives only its own rows, and `record get` of a row of the
+/// other user is `not_found` (exit 6). The owner gets its own row.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_user_reads_only_its_own_rows() {
+    let app = RemoteApp::start();
+    let ann_items = app.touch("ann", 2).await;
+    let bob_items = app.touch("bob", 3).await;
+    let (ann_home, bob_home) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    for (home, user) in [(&ann_home, "ann"), (&bob_home, "bob")] {
+        let login = app.login(home.path(), "main", user, &[]);
+        assert_eq!(login.status.code(), Some(0), "login of {user}: {}", String::from_utf8_lossy(&login.stderr));
+    }
+
+    let ann_list = run(&mut app.remote(ann_home.path(), &["record", "list", "rmt/items", "--json"]));
+    assert_eq!(ann_list.status.code(), Some(0), "list of ann: {}", String::from_utf8_lossy(&ann_list.stderr));
+    assert_eq!(ids_of(&document(&ann_list)), ann_items);
+    let bob_list = run(&mut app.remote(bob_home.path(), &["record", "list", "rmt/items", "--json"]));
+    assert_eq!(bob_list.status.code(), Some(0), "list of bob: {}", String::from_utf8_lossy(&bob_list.stderr));
+    assert_eq!(ids_of(&document(&bob_list)), bob_items);
+
+    let theirs = ann_items.first().expect("an item of ann");
+    let refused = run(&mut app.remote(bob_home.path(), &["record", "get", "rmt/items", theirs, "--json"]));
+    assert_eq!(refused.status.code(), Some(6), "get of another user's row: {}", String::from_utf8_lossy(&refused.stderr));
+    assert_eq!(document(&refused)["error"]["code"], "not_found", "{}", document(&refused));
+    let own = run(&mut app.remote(ann_home.path(), &["record", "get", "rmt/items", theirs, "--json"]));
+    assert_eq!(own.status.code(), Some(0), "get of an own row: {}", String::from_utf8_lossy(&own.stderr));
+    assert_eq!(document(&own)["record"]["id"], theirs.as_str(), "{}", document(&own));
+    assert!(document(&own)["record"].get("secret").is_none(), "a field that no user reads is not in the record");
+}
+
+/// Q7: a query body over 1 MiB is 413 `too_large` (B12, the code of the body limit of the routes); `--limit 1001` is
+/// `invalid_order` (exit 7), and its twin `--limit 1000` passes.
+#[test]
+fn the_limits_of_a_query() {
+    let app = RemoteApp::start();
+    let token = app.scoped_token("ann", &["read"]);
+    let large = format!(r#"{{"collection": "rmt/items", "where": {{"title": {{"_eq": "{}"}}}}}}"#, "x".repeat(1024 * 1024));
+    let (status, id, body) = request_raw(app.url(), "POST", "/api/ferrobase/v1/records/query", Some(&token), large.as_bytes());
+    assert_eq!((status, body["error"]["code"].as_str()), (413, Some("too_large")), "{body}");
+    assert!(id.is_some(), "the answer has X-Request-Id");
+    let small = r#"{"collection": "rmt/items", "where": {"title": {"_eq": "x"}}}"#;
+    let (status, _, body) = request_raw(app.url(), "POST", "/api/ferrobase/v1/records/query", Some(&token), small.as_bytes());
+    assert_eq!(status, 200, "{body}");
+
+    let home = ferrobase_testlog::private_tempdir();
+    let login = app.login(home.path(), "main", "ann", &[]);
+    assert_eq!(login.status.code(), Some(0), "login: {}", String::from_utf8_lossy(&login.stderr));
+    let over = run(&mut app.remote(home.path(), &["record", "list", "rmt/items", "--limit", "1001", "--json"]));
+    assert_eq!(over.status.code(), Some(7), "limit 1001: {}", String::from_utf8_lossy(&over.stderr));
+    assert_eq!(document(&over)["error"]["code"], "invalid_order", "{}", document(&over));
+    let most = run(&mut app.remote(home.path(), &["record", "list", "rmt/items", "--limit", "1000", "--json"]));
+    assert_eq!(most.status.code(), Some(0), "limit 1000: {}", String::from_utf8_lossy(&most.stderr));
+}

@@ -209,10 +209,13 @@ pub struct ListArgs {
     /// The number of records of a page (1 to 1000).
     #[arg(long)]
     pub limit: Option<u32>,
-    /// Start after the page that gave this `nextCursor`.
+    /// Start after the page that gave this `nextCursor`. Give the same --where and --order as that page.
     #[arg(long, conflicts_with = "all")]
     pub cursor: Option<String>,
-    /// Read each page. With --ndjson each record is a line.
+    /// Give only `id` and these fields of each record, such as `title,done`.
+    #[arg(long, value_name = "FIELDS", value_delimiter = ',')]
+    pub fields: Vec<String>,
+    /// Read each page, and write each record as a line {"record":…}; the last line is {"end":…} or {"error":…}.
     #[arg(long)]
     pub all: bool,
 }

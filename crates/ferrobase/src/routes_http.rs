@@ -458,10 +458,18 @@ pub(crate) fn read_only() -> Response {
     error_answer(503, &error, Some(seconds))
 }
 
+/// The code of an error answer, kept in the extensions of the answer (never sent): the log line of the v1 data API reads
+/// it with no parse of the body.
+#[derive(Debug, Clone)]
+pub(crate) struct AnswerCode(pub String);
+
 /// An error answer: `{"error": {...}}` with the JSON content type; `Retry-After` for a wait, `WWW-Authenticate` for a 401.
 pub(crate) fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = Response::new(Body::from(json!({ "error": error }).to_string()));
+    if let Some(code) = error.get("code").and_then(Value::as_str) {
+        response.extensions_mut().insert(AnswerCode(code.to_owned()));
+    }
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -521,7 +529,6 @@ pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, needed: S
 /// The answer to send: no `Authorization` header is 401 `unauthenticated`; a header that does not parse is the refusal
 /// of [`bearer`]; a bearer with no caller is the refusal of `caller`; a missing scope is 403 `insufficient_scope`, as
 /// [`caller_with`] answers.
-#[cfg_attr(not(test), expect(dead_code, reason = "the v1 router of Task 13 calls it; remove this line there"))]
 pub(crate) async fn api_caller(caller: &dyn RouteCaller, headers: &HeaderMap, needed: ScopeNeed) -> Result<Identity, Box<Response>> {
     let Some(token) = bearer(headers)?.map(Zeroizing::new) else {
         let missing = BearerRefusal::Missing;

@@ -22,6 +22,7 @@ pub mod convert_bridge;
 pub mod convert_settings;
 pub mod core_package;
 pub mod data_command;
+pub mod data_http;
 pub mod dev;
 pub mod file_settings;
 pub mod files_command;
@@ -1306,6 +1307,8 @@ struct Started {
     listeners: std::collections::BTreeMap<String, u16>,
     /// The JS listeners (plan 3c-2): they stop after the sync sockets and before the Rust packages.
     js_listeners: listener_service::JsListeners,
+    /// The call service that the hub has: the v1 data API uses the same one.
+    calls: Arc<dyn ferrobase_sync::calls::Calls>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1756,6 +1759,8 @@ async fn start(
         rust_channels,
         commit,
         channels,
+        // `serve` builds its call service below, on the live generation.
+        calls: _,
     } = backend::finish_backend(
         opened,
         &inputs,
@@ -1798,7 +1803,8 @@ async fn start(
         .with_rust(rust_channels.clone())
         .with_code(server_code.clone()),
     ));
-    hub.attach_calls(Arc::new(
+    // The v1 data API calls the same functions (plan remote-cli-1, Task 13): one call service for the socket and HTTP.
+    let calls: Arc<dyn ferrobase_sync::calls::Calls> = Arc::new(
         calls_service::LiveCalls::new(
             calls_pool,
             Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
@@ -1806,7 +1812,8 @@ async fn start(
         )
         .with_rust(rust_functions.clone())
         .with_code(server_code),
-    ));
+    );
+    hub.attach_calls(calls.clone());
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
     hub.set_generation(version.clone(), client_build_id.clone());
     // A native client sends the update id of its bundle: the hub refuses an update that the store holds on a line whose
@@ -2144,6 +2151,7 @@ async fn start(
         rust: rust_running,
         listeners: listener_ports,
         js_listeners,
+        calls,
     })
 }
 

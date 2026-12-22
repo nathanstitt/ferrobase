@@ -34,13 +34,14 @@ async fn a_usage_error_with_json_is_one_document() {
     assert!(ran.stderr.contains("--bogus"), "the clap text is on stderr too: {}", ran.stderr);
 }
 
-/// U1, the twin: a parse that passes with `--json` is not a usage error, and still one document.
+/// U1, the twin: a parse that passes with `--json` is not a usage error, and still one document (here the error of no
+/// context).
 #[tokio::test]
 async fn a_good_parse_with_json_is_not_usage() {
     let ran = run(&["record", "list", "notes/notes", "--json"]).await;
-    assert_eq!(ran.code, 1, "stderr: {}", ran.stderr);
+    assert_eq!(ran.code, 4, "stderr: {}", ran.stderr);
     let doc = one_document(&ran.stdout);
-    assert_eq!(doc["error"]["code"], "not_implemented", "{doc}");
+    assert_eq!(doc["error"]["code"], "not_signed_in", "{doc}");
 }
 
 /// U1: a `--json` after `--` is a value, not the option.
@@ -87,13 +88,14 @@ async fn json_with_ndjson_names_ndjson() {
     }
 }
 
-/// U3, the twin: `--all` with `--ndjson` passes the parse; the stream ends with an error line.
+/// U3, the twin: `--all` with `--ndjson` passes the parse; the stream ends with an error line (here the error of no
+/// context).
 #[tokio::test]
 async fn all_with_ndjson_passes_the_parse() {
     let ran = run(&["record", "list", "notes/notes", "--all", "--ndjson"]).await;
-    assert_eq!(ran.code, 1, "stderr: {}", ran.stderr);
+    assert_eq!(ran.code, 4, "stderr: {}", ran.stderr);
     let doc = one_document(&ran.stdout);
-    assert_eq!(doc["error"]["code"], "not_implemented", "{doc}");
+    assert_eq!(doc["error"]["code"], "not_signed_in", "{doc}");
 }
 
 /// `--ndjson` with a command that gives no stream is a usage error.

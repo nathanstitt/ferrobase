@@ -15,11 +15,14 @@ use std::{
 use ferrobase_remote::{
     Exit, RemoteError,
     body::BodySource,
+    commands::record::stream_pages,
     http::{
         Answer, Client, ClientOptions, Origin, Outcome, Pause, RequestBody, RequestKind, USER_AGENT, Verbose, outcome_of_send_error,
         should_retry, uses_system_proxy, wait_of,
     },
+    output::Ndjson,
     store::Credential,
+    wire::QueryRequest,
 };
 use ferrobase_testlog::private_tempdir;
 use reqwest::{
@@ -31,7 +34,7 @@ use serde_json::json;
 use crate::{
     HANG_GUARD,
     fake_server::{FakeServer, Reply},
-    support::Buffer,
+    support::{Buffer, streams},
 };
 
 /// The credential of the tests. No assertion message holds it.
@@ -539,4 +542,44 @@ async fn a_file_body_streams() {
     let seen = &server.requests()[0];
     assert!(seen.body == bytes, "the server got the bytes of the file");
     assert_eq!((seen.header("content-length"), seen.header("content-type")), (Some("200000"), Some("application/octet-stream")));
+}
+
+/// Q5b (spec test 13): `record list --all` whose second page is cut with no answer (and the server is then gone) writes
+/// the records of the first page, then the last line `{"error": …}` of the code `network`, and gives exit 8. The twin
+/// stream whose second page comes ends with `end`.
+#[tokio::test]
+async fn a_cut_stream_ends_with_an_error_line() {
+    let first = Reply::json(200, &json!({"records": [{"id": "a"}, {"id": "b"}], "nextCursor": "c1", "seq": 3}), "req-1");
+    let request = QueryRequest {
+        collection: "rmt/boards".to_owned(),
+        filter: None,
+        order_by: Vec::new(),
+        limit: Some(2),
+        cursor: None,
+        fields: Vec::new(),
+    };
+    let lines =
+        |text: String| -> Vec<serde_json::Value> { text.lines().map(|line| serde_json::from_str(line).expect("a JSON line")).collect() };
+
+    let server = FakeServer::start(vec![first.clone(), Reply::CutAndStop]).await;
+    let client = client_of(&server.url(), None).unwrap();
+    let (mut io, stdout, _stderr) = streams();
+    let exit = guarded(stream_pages(&client, request.clone(), Ndjson::new(&mut io))).await;
+    assert_eq!(exit, Exit::Unavailable);
+    let stream = lines(stdout.text());
+    let (last, records) = stream.split_last().expect("the stream has lines");
+    assert_eq!(last["error"]["code"], "network", "the last line: {last}");
+    assert_eq!(records, [json!({"record": {"id": "a"}}), json!({"record": {"id": "b"}})]);
+    let sent = server.requests();
+    let second: serde_json::Value = serde_json::from_slice(&sent[1].body).expect("a JSON body");
+    assert_eq!(second["cursor"], "c1", "the second page starts at the cursor of the first");
+
+    let end = Reply::json(200, &json!({"records": [{"id": "c"}], "nextCursor": null, "seq": 3}), "req-2");
+    let whole = FakeServer::start(vec![first, end]).await;
+    let client = client_of(&whole.url(), None).unwrap();
+    let (mut io, stdout, _stderr) = streams();
+    let exit = guarded(stream_pages(&client, request, Ndjson::new(&mut io))).await;
+    assert_eq!(exit, Exit::Success);
+    let stream = lines(stdout.text());
+    assert_eq!(stream.last(), Some(&json!({"end": {"format": 1, "count": 3}})));
 }

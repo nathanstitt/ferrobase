@@ -813,6 +813,9 @@ struct Shared {
     /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
     /// It changes with the pool, at the same places.
     files: Arc<RwLock<Option<Arc<Files>>>>,
+    /// What the v1 data API of the backend that runs works on; `None` while no backend runs (the answer is 503). It
+    /// changes with the pool, at the same places.
+    data: Arc<RwLock<Option<crate::data_http::ApiBackend>>>,
     /// The routes of the Rust packages of the backend that runs: empty while no backend runs. A getter reads it at each
     /// request, as the pool, so that a restart of the backend does not leave the routers of the old database in service.
     /// It is a field of this session, not a static.
@@ -840,6 +843,13 @@ struct Shared {
     top_level: TopLevel,
 }
 
+/// What the v1 data API of `backend` works on: its database, its pool as the server code, and the call service of its
+/// hub.
+fn api_backend_of(backend: &Backend) -> crate::data_http::ApiBackend {
+    let code: Arc<dyn ferrobase_data::ServerCode> = backend.pool.clone();
+    crate::data_http::ApiBackend { database: backend.database.clone(), code, calls: backend.calls.clone() }
+}
+
 /// The routes of the Rust packages in `rust` at each call.
 fn routes_source(rust: &Arc<RwLock<RustRoutes>>) -> RoutesSource {
     let rust = rust.clone();
@@ -859,6 +869,16 @@ impl Shared {
 
     fn set_files(&self, files: Option<Arc<Files>>) {
         *self.files.write().unwrap_or_else(PoisonError::into_inner) = files;
+    }
+
+    fn set_data(&self, backend: Option<&Backend>) {
+        *self.data.write().unwrap_or_else(PoisonError::into_inner) = backend.map(api_backend_of);
+    }
+
+    /// The backend of the v1 data API now.
+    fn data_source(&self) -> crate::data_http::BackendSource {
+        let data = self.data.clone();
+        Arc::new(move || data.read().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
     fn set_rust(&self, routes: RustRoutes) {
@@ -1640,6 +1660,7 @@ impl DevSession {
             hub: Arc::new(HubSlot::new(HubState::Running(backend.hub.clone()), stop_limit.clone())),
             pool,
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
+            data: Arc::new(RwLock::new(Some(api_backend_of(&backend)))),
             rust,
             help_values: Arc::new(RwLock::new(help_values)),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
@@ -1908,12 +1929,20 @@ impl DevSession {
             caller: shared.callers.clone(),
             plain_http: shared.plain_http.clone(),
         }));
+        // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes.
+        let data_routes = crate::data_http::router(Arc::new(crate::data_http::DataApi::new(
+            shared.data_source(),
+            shared.callers.clone(),
+            shared.plain_http.clone(),
+            Arc::new(ferrobase_data::SystemClock),
+        )));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)
             .merge(file_routes)
             .merge(push_routes)
             .merge(help_routes)
+            .merge(data_routes)
             .route(
                 "/ws",
                 any({
@@ -2214,6 +2243,7 @@ impl DevSession {
         self.shared.hub.set(HubState::Down);
         self.shared.set_pool(None);
         self.shared.set_files(None);
+        self.shared.set_data(None);
         self.shared.set_rust(RustRoutes::default());
         self.close_auth().await;
         let stopped = match self.backend.take() {
@@ -2768,6 +2798,7 @@ impl DevSession {
             self.shared.hub.set(HubState::Restarting);
             self.shared.set_pool(None);
             self.shared.set_files(None);
+            self.shared.set_data(None);
             self.shared.set_rust(RustRoutes::default());
             self.close_auth().await;
             self.hooks_after_batch();
@@ -2876,6 +2907,7 @@ impl DevSession {
         self.shared.hub.set(HubState::Running(backend.hub.clone()));
         self.shared.set_pool(Some(backend.pool.clone()));
         self.shared.set_files(Some(backend.files.clone()));
+        self.shared.set_data(Some(&backend));
         self.shared.set_rust(backend.rust.as_ref().map_or_default(|running| running.routes.clone()));
         // Each good load of the backend reads the help topics and the settings again (ruling 36).
         self.shared.set_help_values(Arc::new(crate::help_values::help_values_for(&inputs.app, &inputs.package_config).await));

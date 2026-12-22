@@ -12,9 +12,9 @@ use ferrobase_sync::server::{CLOSE_SERVICE_RESTART, Hub};
 use tracing::Instrument as _;
 
 use crate::{
-    AuthServe, Settings, StartParts, StartRefusal, Started, backend, backend::StopError, backup_service, file_settings, files_http,
-    help_values, http, live, log_service, mail_service, operation, push_http, push_service, reload, routes_http, rust_runtime, test_server,
-    tls_http, tls_service,
+    AuthServe, Settings, StartParts, StartRefusal, Started, backend, backend::StopError, backup_service, data_http, file_settings,
+    files_http, help_values, http, live, log_service, mail_service, operation, push_http, push_service, reload, routes_http, rust_runtime,
+    test_server, tls_http, tls_service,
 };
 
 /// How an instance meets the world: a standalone `serve` binds its port and TLS; a supervised instance binds nothing.
@@ -311,6 +311,7 @@ impl Instance {
             rust,
             listeners,
             js_listeners,
+            calls,
         } = crate::start(app_dir, data, port, source_maps, prebuilt, settings, parts).await?;
         let listener_port = listener.as_ref().map(tokio::net::TcpListener::local_addr).transpose()?.map(|address| address.port());
         // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
@@ -452,6 +453,8 @@ impl Instance {
         ));
         // The push device routes: the same caller source and the same rule of plain HTTP as the file routes.
         let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
+        // The limits of the v1 data API use the clock of the database too.
+        let data_clock = files_clock.clone();
         // Ended at the close, before the database closes; dropped (aborted) at each other end of the instance.
         let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
         let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
@@ -459,7 +462,24 @@ impl Instance {
             caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
             plain_http: http::serve_plain_http(&mail),
         }));
-        let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes);
+        // The v1 data API (plan remote-cli-1, Task 13): the database, the pool of the live generation and the call service
+        // of the hub, with the caller source and the rule of plain HTTP of the other routes. It holds the live value and
+        // the database weakly, as the other sources of the routes do.
+        let data_backend: data_http::BackendSource = {
+            let (live, database) = (Arc::downgrade(&live), Arc::downgrade(&database));
+            Arc::new(move || {
+                let (live, database) = (live.upgrade()?, database.upgrade()?);
+                let code: Arc<dyn ferrobase_data::ServerCode> = live.current().pool.clone();
+                Some(data_http::ApiBackend { database, code, calls: calls.clone() })
+            })
+        };
+        let data_routes = data_http::router(Arc::new(data_http::DataApi::new(
+            data_backend,
+            Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+            plain_http.clone(),
+            data_clock,
+        )));
+        let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]
         let routes = routes
             .merge(live::test_router(Arc::downgrade(&live)))

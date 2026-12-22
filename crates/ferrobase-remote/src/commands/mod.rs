@@ -7,6 +7,7 @@
 pub mod context;
 pub mod login;
 pub mod logout;
+pub mod record;
 pub mod status;
 
 use std::{

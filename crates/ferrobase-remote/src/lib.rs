@@ -53,6 +53,13 @@ pub async fn run(args: Vec<OsString>, env: Env, mut io: Io) -> u8 {
     let stdin = std::mem::replace(&mut io.stdin, Box::new(std::io::empty()));
     let RemoteCli { global, command } = cli;
     let mut run = Run { global: &global, env: &env, stderr, stdin: Some(stdin) };
+    // `record list --all` writes its stream while it reads, not one document at the end.
+    let command = match command {
+        RemoteCommand::Record { command: RecordCommand::List(list) } if list.all => {
+            return commands::record::list_all(&mut run, list, &mut io).await.code();
+        }
+        other => other,
+    };
     let result = dispatch(command, &mut run).await;
     let mut out = Out::new(&mut io, json);
     let (written, exit) = match result {
@@ -88,6 +95,8 @@ async fn dispatch(command: RemoteCommand, run: &mut Run<'_>) -> Result<Done, Rem
         RemoteCommand::Status => commands::status::status(run).await,
         RemoteCommand::Context { command } => commands::context::context(run, command).await,
         RemoteCommand::Logout(args) => commands::logout::logout(run, args).await,
+        RemoteCommand::Record { command: RecordCommand::List(args) } => commands::record::list(run, args).await,
+        RemoteCommand::Record { command: RecordCommand::Get { address, id } } => commands::record::get(run, &address, &id).await,
         other => Err(RemoteError::not_implemented(command_name(&other))),
     }
 }
