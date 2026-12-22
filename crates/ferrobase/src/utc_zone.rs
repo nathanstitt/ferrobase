@@ -37,6 +37,8 @@ pub fn exec_on_utc() -> Option<ExitCode> {
     use std::os::unix::process::CommandExt as _;
 
     if std::env::var_os("TZ").is_some_and(|zone| zone == ZONE) {
+        #[cfg(target_os = "linux")]
+        name_after_binary();
         return None;
     }
     let program = match ferrobase_convert::service::running_binary() {
@@ -58,8 +60,41 @@ pub fn exec_on_utc() -> Option<ExitCode> {
         eprintln!("{REEXEC_LINE}");
     }
     let error = command.exec();
-    eprintln!("error: the binary could not start again with TZ=UTC ({}): {error}", program.display());
+    eprintln!(
+        "error: the binary could not start again with TZ=UTC ({}): {error}; set TZ=UTC in the environment to skip this step",
+        program.display()
+    );
     Some(ExitCode::FAILURE)
+}
+
+/// The exec of `/proc/self/exe` makes the kernel name the process `exe` (the base name of the exec path), so `ps`,
+/// `pgrep ferrobase` and the journal field `_COMM` would show `exe`. This names it again after the file name of its
+/// binary (cut to the 15 bytes that the kernel keeps). It runs on the main thread before any other thread starts, so
+/// the name of the thread is the name of the process. A process with another name (a start with `TZ=UTC` and no exec)
+/// is left as it is. A failure is ignored: the name is cosmetic.
+#[cfg(target_os = "linux")]
+fn name_after_binary() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if std::fs::read("/proc/self/comm").ok().as_deref() != Some(b"exe\n".as_slice()) {
+        return;
+    }
+    let Ok(binary) = std::env::current_exe() else {
+        return;
+    };
+    let Some(name) = binary.file_name() else {
+        return;
+    };
+    // The link of a binary that was deleted or replaced after the start ends with this mark.
+    let name = name.as_bytes();
+    let name = name.strip_suffix(b" (deleted)").unwrap_or(name);
+    if name == b"exe" {
+        return;
+    }
+    let name = name.get(..15).unwrap_or(name);
+    if let Ok(name) = std::ffi::CString::new(name) {
+        let _ = nix::sys::prctl::set_name(&name);
+    }
 }
 
 /// No system other than unix can exec in place. The process does not go on in the host zone: it starts only with

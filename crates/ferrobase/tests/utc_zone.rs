@@ -67,6 +67,8 @@ fn stored(db: &Path, field: &str) -> Value {
 fn server_js_has_utc_local_time(zone: &str) {
     let app = zone_app();
     let data = ferrobase_testlog::private_tempdir();
+    // Before the seed: the seed or the serve can plan the `_cron` row.
+    let started = now_ms();
     let mut seed =
         ferrobase(&["seed", "--data", data.path().to_str().unwrap(), "--app", app.path().to_str().unwrap(), "--env", "test", "--json"]);
     seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("TZ", zone);
@@ -75,7 +77,6 @@ fn server_js_has_utc_local_time(zone: &str) {
     let db = db_of(data.path());
     assert_eq!(stored(&db, "seed"), utc_values(), "the seed with TZ={zone}");
     assert_eq!(stored(&db, "hook"), utc_values(), "the before hook with TZ={zone}");
-    let started = now_ms();
     let server = start_command(serve_command(app.path(), data.path()).env("TZ", zone));
     let answer = ureq::get(&format!("{}/api/zone/dates", server.url)).call().unwrap().into_string().unwrap();
     assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), utc_values(), "the route with TZ={zone}");
@@ -203,6 +204,10 @@ fn the_exec_happens_once_and_keeps_the_process() {
         let want = [env!("CARGO_BIN_EXE_ferrobase").as_bytes(), b"seed", odd.as_bytes()].map(<[u8]>::to_vec);
         let shown: Vec<_> = cmdline.iter().map(|field| String::from_utf8_lossy(field)).collect();
         assert_eq!(cmdline, want, "the arguments are kept: {shown:?}");
+        // The exec of `/proc/self/exe` names the process `exe`; the step names it again after its binary, so that `ps`,
+        // `pgrep ferrobase` and the journal show `ferrobase`.
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
+        assert_eq!(name, "ferrobase\n", "the process name");
     }
     let (status, after) = release(&mut child, &lines);
     assert!(!after.iter().any(|line| line == REEXEC_LINE), "no exec after the first: {after:?}");
