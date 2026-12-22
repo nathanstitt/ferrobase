@@ -57,9 +57,9 @@ impl AppPage {
     }
 }
 
-/// The schemes that `auth.app.scheme` cannot be: a scheme of the web, or one that a browser or an operating system
-/// opens itself. With one of them the "app" link would open a web page or a system tool, not the app.
-const DENIED_SCHEMES: [&str; 22] = [
+/// The schemes that `auth.app.scheme` cannot be: a scheme of the web, or one that a browser, an app store or an
+/// operating system opens itself. With one of them the "app" link would open a web page or a system tool, not the app.
+const DENIED_SCHEMES: &[&str] = &[
     "http",
     "https",
     "ws",
@@ -82,10 +82,20 @@ const DENIED_SCHEMES: [&str; 22] = [
     "chrome-extension",
     "moz-extension",
     "safari-extension",
+    "chrome-untrusted",
+    "edge",
+    "microsoft-edge",
+    "resource",
+    "res",
+    "jar",
+    "market",
+    "android-app",
+    "itms-services",
+    "itms-apps",
 ];
 
-/// The schemes of Windows system tools start with this text.
-const DENIED_SCHEME_START: &str = "ms-";
+/// The schemes of Windows system tools and of Apple system parts start with one of these texts.
+const DENIED_SCHEME_STARTS: [&str; 2] = ["ms-", "x-apple-"];
 
 /// The place of the page in `auth.app.link`.
 const PAGE: &str = "{page}";
@@ -110,7 +120,7 @@ pub fn parse_scheme(text: &str) -> AuthResult<String> {
     if !fit {
         return Err(refused("must match [a-z][a-z0-9+.-]* with 2 to 64 characters, such as tinycld or com.example.app"));
     }
-    if DENIED_SCHEMES.contains(&scheme.as_str()) || scheme.starts_with(DENIED_SCHEME_START) {
+    if DENIED_SCHEMES.contains(&scheme.as_str()) || DENIED_SCHEME_STARTS.iter().any(|start| scheme.starts_with(start)) {
         return Err(refused(format!("cannot be {scheme}: a browser or the system opens it, not the app")));
     }
     Ok(scheme)
@@ -120,7 +130,17 @@ pub fn parse_scheme(text: &str) -> AuthResult<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppLink {
     scheme: String,
-    urls: Vec<(AppPage, String)>,
+    urls: AppUrls,
+}
+
+/// The app URL of each page: one field for each page, so each page has its URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppUrls {
+    reset: String,
+    verify: String,
+    email_change: String,
+    invite: String,
+    setup: String,
 }
 
 impl AppLink {
@@ -151,8 +171,7 @@ impl AppLink {
         }
         // The value of a query component: the parser keeps `%`, so the app reads the origin back with one decode.
         let server: String = url::form_urlencoded::byte_serialize(public_origin.as_bytes()).collect();
-        let mut urls = Vec::with_capacity(AppPage::ALL.len());
-        for page in AppPage::ALL {
+        let url = |page: AppPage| -> AuthResult<String> {
             let filled = text.replacen(PAGE, page.name(), 1).replacen(SERVER, &server, 1);
             let url = Url::parse(&filled).map_err(|error| refused(format!("is not a URL ({error})")))?;
             if !url.username().is_empty() || url.password().is_some() {
@@ -161,8 +180,15 @@ impl AppLink {
             if url.scheme() != scheme || url.fragment().is_some() {
                 return Err(refused(format!("must use the scheme of auth.app.scheme, such as {scheme}://open/{{page}}")));
             }
-            urls.push((page, url.as_str().to_string()));
-        }
+            Ok(url.as_str().to_string())
+        };
+        let urls = AppUrls {
+            reset: url(AppPage::Reset)?,
+            verify: url(AppPage::Verify)?,
+            email_change: url(AppPage::EmailChange)?,
+            invite: url(AppPage::Invite)?,
+            setup: url(AppPage::Setup)?,
+        };
         Ok(AppLink { scheme: scheme.to_string(), urls })
     }
 
@@ -175,7 +201,14 @@ impl AppLink {
     /// The app URL of `page`: the template with the page and the server, with no fragment.
     #[must_use]
     pub fn app_url(&self, page: AppPage) -> &str {
-        self.urls.iter().find(|(each, _)| *each == page).map_or("", |(_, url)| url.as_str())
+        let urls = &self.urls;
+        match page {
+            AppPage::Reset => &urls.reset,
+            AppPage::Verify => &urls.verify,
+            AppPage::EmailChange => &urls.email_change,
+            AppPage::Invite => &urls.invite,
+            AppPage::Setup => &urls.setup,
+        }
     }
 }
 
@@ -216,6 +249,26 @@ mod tests {
             assert!(scheme_refused(bad), "{bad:?}");
         }
         assert!(scheme_refused(&"a".repeat(65)), "65 characters");
+        // Schemes that an app store, an Android or Apple system part, or a browser opens itself.
+        for denied in [
+            "itms-services",
+            "itms-apps",
+            "market",
+            "android-app",
+            "microsoft-edge",
+            "res",
+            "resource",
+            "jar",
+            "chrome-untrusted",
+            "edge",
+            "x-apple-data-detectors",
+            "x-apple-health",
+        ] {
+            assert!(scheme_refused(denied), "{denied}");
+            assert!(scheme_refused(&denied.to_ascii_uppercase()), "{denied} in upper case");
+        }
+        // The positive control of the prefixes: a scheme that only has the text in it is taken.
+        assert!(parse_scheme("app.x-apple-like").is_ok() && parse_scheme("forms-app").is_ok());
         let message = parse_scheme("https").err().map(|error| error.message).unwrap_or_default();
         assert!(message.contains("https"), "{message}");
     }
