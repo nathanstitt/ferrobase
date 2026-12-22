@@ -39,12 +39,21 @@ pub fn private_tempdir_with_prefix(prefix: &str) -> TempDir {
         .unwrap_or_else(|e| panic!("make a private temporary directory with the prefix {prefix:?}: {e}"))
 }
 
+/// A new temporary directory, mode 0700, in `parent`, with a name that starts with `prefix`.
+#[must_use]
+pub fn private_tempdir_in_with_prefix(parent: &Path, prefix: &str) -> TempDir {
+    private_builder()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .unwrap_or_else(|e| panic!("make a private temporary directory with the prefix {prefix:?} in {}: {e}", parent.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use super::{private_tempdir, private_tempdir_in, private_tempdir_with_prefix};
+    use super::{private_tempdir, private_tempdir_in, private_tempdir_in_with_prefix, private_tempdir_with_prefix};
 
     fn mode_of(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -62,5 +71,10 @@ mod tests {
         let prefixed = private_tempdir_with_prefix("ferrobase-x-");
         assert_eq!(mode_of(prefixed.path()), 0o700);
         assert!(prefixed.path().file_name().unwrap().to_str().unwrap().starts_with("ferrobase-x-"));
+
+        let both = private_tempdir_in_with_prefix(plain.path(), "fb");
+        assert_eq!(mode_of(both.path()), 0o700);
+        assert_eq!(both.path().parent(), Some(plain.path()));
+        assert!(both.path().file_name().unwrap().to_str().unwrap().starts_with("fb"));
     }
 }

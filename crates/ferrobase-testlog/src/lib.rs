@@ -19,7 +19,7 @@ pub mod hello;
 pub mod temp;
 
 pub use child::ChildWithCopy;
-pub use temp::{private_tempdir, private_tempdir_in, private_tempdir_with_prefix};
+pub use temp::{private_tempdir, private_tempdir_in, private_tempdir_in_with_prefix, private_tempdir_with_prefix};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

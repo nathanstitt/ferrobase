@@ -210,7 +210,7 @@ fn reached(reach: ferrobase_auth::AuthResult<control::Reach>) -> String {
 /// A new directory in `/tmp` for the short directories of a test: a socket path in the platform's temporary directory
 /// can be too long on macOS.
 fn short_base() -> tempfile::TempDir {
-    ferrobase_testlog::private_tempdir_in(std::path::Path::new("/tmp"))
+    ferrobase_testlog::private_tempdir_in_with_prefix(std::path::Path::new("/tmp"), "fb")
 }
 
 /// Review 19, item 1 (probe R1): a copy of a data directory keeps the pointer file. The CLI on the copy computes the

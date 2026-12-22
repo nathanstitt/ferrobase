@@ -793,7 +793,6 @@ fn read_file(path: &Path, private: bool) -> Result<Option<String>, CaError> {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use std::collections::BTreeSet;
     use std::time::Duration;

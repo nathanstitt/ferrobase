@@ -225,7 +225,7 @@ impl TestHome {
     /// When the directory cannot be made.
     #[must_use]
     pub fn new() -> TestHome {
-        let dir = ferrobase_testlog::private_tempdir_in(std::path::Path::new("/tmp"));
+        let dir = ferrobase_testlog::private_tempdir_in_with_prefix(std::path::Path::new("/tmp"), "fbhome");
         let home = TestHome { dir };
         std::fs::create_dir(home.runtime_dir()).expect("the runtime directory of the test");
         std::fs::set_permissions(home.runtime_dir(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("chmod");
