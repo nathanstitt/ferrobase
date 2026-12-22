@@ -28,6 +28,7 @@ use super::{
     Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
     entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
@@ -459,6 +460,7 @@ impl Core {
         let (native_name, name_warning) = if plain.is_some() { (app_name(&app), None) } else { native_app_name(&app)? };
         let defines = client_defines(target, &native_name, &public, EnvMode::Development);
         let worklets_version = worklets_version(&app)?;
+        let absorbed = AbsorbedAliases::of_app(&app, Side::Native)?;
         let uniwind = Uniwind::detect(&app)?;
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
@@ -495,6 +497,7 @@ impl Core {
             defines: &defines,
             worklets_version: worklets_version.as_deref(),
             uniwind: uniwind.as_ref(),
+            absorbed: &absorbed,
             css_entries: &css_entries,
             styles: &styles,
             resolutions: &resolutions,

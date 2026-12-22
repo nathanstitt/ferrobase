@@ -53,7 +53,11 @@ export interface MfaHelpers {
     startMfaEnrol(): Promise<MfaEnrolment>
     /**
      * R26: the first code of the new secret. With the pending step `mfa_enrol`: the user is then signed in, and the
-     * answer has the session; else (a signed-in user, with a fresh proof) the recovery codes only.
+     * answer has the session; else (a signed-in user, with a fresh proof) the recovery codes only. When the server took the
+     * code but this client cannot keep the session, the call still gives the codes, with `sessionError` in place of
+     * `session`, and the state is `signedOut`; the second factor is on. As after a `signIn` whose store failed, the
+     * session stays live on the server until it ends: when the refresh token was written (or the web cookie was set),
+     * a later refresh can still sign the user in.
      */
     confirmMfaEnrol(code: string): Promise<MfaConfirmed>
     /** R27: the user's TOTP enrolment goes, with a fresh proof. */
@@ -127,8 +131,28 @@ export function mfaHelpers(context: MfaContext): MfaHelpers {
             }
             const began = context.generation()
             const answer = await withPending(step, post('/mfa/enrol/confirm', { pending: step.token, code }))
-            const recoveryCodes = recoveryCodesOf(answer)
-            return { recoveryCodes, session: await sessionOf(answer, began) }
+            let recoveryCodes: string[]
+            try {
+                recoveryCodes = recoveryCodesOf(answer)
+            } catch (error) {
+                // The server used the pending step also when its answer is malformed.
+                context.pendingEnded(step)
+                throw error
+            }
+            // The server turned the second factor on and made the codes, which it never shows again. So the codes go to
+            // the caller also when this client cannot keep the session (a store failed, or a sign-out came).
+            try {
+                return { recoveryCodes, session: await sessionOf(answer, began) }
+            } catch (error) {
+                // The server used the pending step: it cannot sign the user in any more.
+                context.pendingEnded(step)
+                // The auth object's own failures are FerrobaseErrors; a raw error here can only come from the app's store.
+                const sessionError =
+                    error instanceof FerrobaseError
+                        ? error
+                        : new FerrobaseError('storage', `The session cannot be kept: ${error instanceof Error ? error.message : String(error)}`)
+                return { recoveryCodes, sessionError }
+            }
         },
         async disableMfa() {
             await authed(post('/mfa/disable', {}))

@@ -90,7 +90,7 @@ BuildError::NativeTransform { step: &'static str, file: String, reason: String }
 
 **Rules:**
 - Rolldown: input `virtual:one-entry-native`, `Platform::Neutral`, `OutputFormat::Iife`, no code splitting, `.js` as JSX, JSX automatic, target `es2020`, the prelude as `intro` with `__PLATFORM__` replaced, `keep_names: !minify`. `bundler.generate()`: this task writes no file.
-- Resolve: extensions for prefix in `[".<platform>", ".native", ""]` × `[.tsx, .ts, .jsx, .js]`, then `.mjs`, `.cjs`, `.json`; conditions `["react-native", "require"]`; main fields `["react-native", "browser", "main", "module"]`; alias fields `[["react-native"], ["browser"]]`.
+- Resolve: extensions for prefix in `[".<platform>", ".native", ""]` × `[.tsx, .ts, .jsx, .js]`, then `.mjs`, `.cjs`, `.json`; conditions `["react-native", "require"]`; main fields `["react-native", "browser", "main", "module"]`; alias fields `[["react-native"], ["browser"]]`, and the absorbed alias (G42).
 - Defines: the list of `spike native.rs` 285-301, with `ONE_APP_NAME` from the same source as the web build (`env::client_defines`), and the app's `FERROBASE_PUBLIC_` values. Refactor `env.rs` so that the platform is a parameter; the web values do not change.
 - Entry: routes from `routes::scan_routes` with a platform parameter. For native, a file with a `.web` suffix is not a route, and `.native`, `.ios` or `.android` (the platform's own) wins over the plain file. `+api` files are not routes.
 - The plugin keeps the part 5a guards: the read rule (`sources::check_script`), the `ferrobase:server` refusal, the server-file refusal.

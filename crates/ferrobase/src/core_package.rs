@@ -6,6 +6,8 @@
 //! and asserts that it equals the checked-in file. The core migrations are checked in and checked
 //! against the generator step by step: each file after the first is what the generator writes from the
 //! shape that the files before it make. A released file is history and is never written again.
+use std::collections::BTreeSet;
+
 use ferrobase_data::{PackageName, Schema, SchemaError};
 use ferrobase_migrate::{MigrationFile, PackageMigrations};
 use serde_json::Value;
@@ -37,6 +39,28 @@ pub const MANAGER_ROLES_MARKER: &str = "$managerRoles";
 /// As [`fill_manager_roles`]; a test keeps the embedded schema right.
 pub fn compiled_schema(manager_roles: &[String]) -> Result<String, SchemaError> {
     fill_manager_roles(COMPILED_SCHEMA, manager_roles)
+}
+
+/// As [`compiled_schema`], with the extra fields of `users` of `extension` (the compiled schema that the app's
+/// `users.ts` gives) appended to `users` before the roles are filled in, and the names of those fields. With no
+/// extension, the text of [`compiled_schema`] and no field.
+///
+/// # Errors
+///
+/// As [`compiled_schema`]; an extension that [`ferrobase_data::merge_user_fields`] refuses.
+pub fn compiled_schema_with_users(manager_roles: &[String], extension: Option<&str>) -> Result<(String, BTreeSet<String>), SchemaError> {
+    let Some(extension) = extension else {
+        return Ok((compiled_schema(manager_roles)?, BTreeSet::new()));
+    };
+    let merged = ferrobase_data::merge_user_fields(COMPILED_SCHEMA, extension)?;
+    // The built-in text has each marker in a correct place, so a wrong place is in `users.ts`.
+    let filled = fill_manager_roles(&merged.compiled, manager_roles).map_err(|error| match error {
+        SchemaError::Invalid { collection, field, message } => {
+            SchemaError::Invalid { collection, field, message: format!("{}: {message}", ferrobase_build::USERS_FILE) }
+        }
+        other => other,
+    })?;
+    Ok((filled, merged.fields))
 }
 
 /// `text` (a compiled core schema) with each list `{"_user": {"role": {"_in": ["$managerRoles"]}}}` replaced by
@@ -88,6 +112,13 @@ fn fill(json: &mut Value, roles: &[String]) -> usize {
     }
 }
 
+/// True when the compiled schema `text` holds the marker of the manager roles in a text or a key. Text that is not JSON
+/// holds none here; its parser gives the error.
+#[must_use]
+pub fn has_manager_roles_marker(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|json| marker_at(&json, &mut Vec::new()).is_some())
+}
+
 /// The path of the first text or key that holds the marker, or `None`.
 fn marker_at(json: &Value, path: &mut Vec<String>) -> Option<Vec<String>> {
     match json {
@@ -117,6 +148,19 @@ fn marker_at(json: &Value, path: &mut Vec<String>) -> Option<Vec<String>> {
 /// one right.
 pub fn schema(manager_roles: &[String]) -> Result<Schema, SchemaError> {
     Schema::from_compiled(&PackageName::builtin(), &compiled_schema(manager_roles)?)
+}
+
+/// As [`schema`], with the extra fields of `users` of `extension` (see [`compiled_schema_with_users`]); the schema knows
+/// them as its [`Schema::app_user_fields`].
+///
+/// # Errors
+///
+/// As [`compiled_schema_with_users`], and a merged schema that is not valid.
+pub fn schema_with_users(manager_roles: &[String], extension: Option<&str>) -> Result<Schema, SchemaError> {
+    let (compiled, fields) = compiled_schema_with_users(manager_roles, extension)?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &compiled)?;
+    schema.set_app_user_fields(fields);
+    Ok(schema)
 }
 
 /// The core migrations, for the runner.

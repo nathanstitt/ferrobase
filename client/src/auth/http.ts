@@ -142,6 +142,11 @@ export interface MfaEnrolment {
 export interface MfaConfirmed {
     recoveryCodes: string[]
     session?: SessionAnswer
+    /**
+     * With a pending step: why this client did not keep the session that the server gave (a store failed: `storage`; a
+     * sign-out or another sign-in came: `signed_out`). The second factor is on and `recoveryCodes` are valid.
+     */
+    sessionError?: FerrobaseError
 }
 
 /** The answer of R22: the id of the code and its end. It is the same for each address. */

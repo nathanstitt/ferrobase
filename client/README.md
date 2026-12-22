@@ -7,7 +7,7 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 | Import | What it holds |
 |---|---|
 | `@ferrobase/client` | `connect`, `ferrobaseCollection`, `createFerrobaseCollection`, `ferrobaseAggregate`, `newId`, `FerrobaseError`: the connection and the collections of TanStack DB. Also the types of channels (`ChannelHandle`, `ChannelHandlers`, `ChannelMessage`) and `MAX_CHANNEL_MESSAGE_BYTES` (see "Channels: `channel()`" below) |
-| `@ferrobase/client/schema` | `defineSchema`, `collection`, the field types and the rule builders: the `schema.ts` of a package |
+| `@ferrobase/client/schema` | `defineSchema`, `collection`, the field types and the rule builders: the `schema.ts` of a package. Also `extendUsers`, `userOrManager` and `isUsersExtension`: the `users.ts` of an app (see "Extra fields of users: `extendUsers`" below) |
 | `@ferrobase/client/filter` | The builder functions of a filter (`and`, `or`, `not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `isNull`, `inList`) and the field references. Server code uses them for `where` of `db.find` |
 | `@ferrobase/client/testing` | `startServer`: starts `ferrobase test-server` for the tests of an app (see "Tests" below) |
 | `@ferrobase/client/manifest` | `defineManifest` and the types of a manifest: the `manifest.ts` of a package (see "The manifest" below) |
@@ -35,6 +35,29 @@ export default defineManifest({
 ```
 
 The main README has the section "Packages from npm".
+
+## Extra fields of users: `extendUsers`
+
+`<app>/users.ts` default-exports `extendUsers({ fields, fieldRules })`. It declares the extra fields of the built-in collection `users`. The main README has the full guide in "Extra fields of users".
+
+```ts
+import { and, extendUsers, int, text, userOrManager } from '@ferrobase/client/schema'
+
+export default extendUsers({
+    fields: { nickname: text(), level: int({ default: 1 }) },
+    fieldRules: { nickname: { read: () => and(), write: userOrManager }, level: { read: userOrManager } },
+})
+```
+
+- **Declare.** `fields` takes `text`, `int`, `real`, `bool`, `date`, `enumOf`, `json` and `file`. `extendUsers` throws an error that names `users.ts` for a `relation` field, a `unique` field, a `search` option, a field that is `required` with no `default`, the name `id` or a built-in field name of `users`, a `fieldRules` key that is not an extra field, and no field.
+- **Each extra field needs a read rule.** `extendUsers` throws for a field with no `read`. A read rule `and()` lets each signed-in user read the field, guests too.
+- **A field with no write rule: no client can write it.** This is the opposite of a normal collection. A manager and a superuser cannot write it either.
+- **`userOrManager(row)`** is the rule "the user of the row, or a manager". It is the read rule of the private built-in fields, and the row update rule of `users` when the app has extra fields. A manager is a user whose role is in `auth.managerRoles`. That setting is empty by default, so with the default only the user of the row passes. A manager can write an extra field of each user, also of a user with an equal or higher role, when the write rule of the field lets managers write. There is no role comparison. When managers must not write the field of another user, give it the write rule `eq(row.id, user.id)`.
+- **Generate.** Run `ferrobase migrate generate --app <app> --package app --name <what>`. It writes `<app>/migrations/NNNN_<what>.sql`.
+- **The typed handle.** The default export has `users`: a handle of `users` with the built-in fields and the extra fields. Read and write with it, with no `package`: `ferrobaseCollection({ connection, collection: appUsers.users })`. A write that changes a built-in field is refused with `rule_denied`.
+- **`exists` cannot read extra fields.** `ferrobaseTables.users` stays the built-in definition.
+- A `file` field with `public: true` lets anyone who has the file id read the file with no sign-in, whatever the read rule of the field.
+- `isUsersExtension(value)` is true only for a result of `extendUsers`. The server uses it to check the default export of `users.ts`.
 
 ## Errors
 

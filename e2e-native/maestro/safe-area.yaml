@@ -1,0 +1,22 @@
+# G42: One's <Stack> and <Tabs> render, and both read the safe area of One's copy of react-native-safe-area-context,
+# which the build gives to the fixture because the fixture does not list the package. The runner checks the line
+# `[fixture] safe-area same=true` and that no line names the npm package's native view (RNCSafeArea).
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: open.yaml
+- tapOn:
+    id: "go-safe-area"
+- extendedWaitUntil:
+    visible: "stack:ok"
+    timeout: 15000
+- tapOn:
+    id: "go-safe-area-tabs"
+- extendedWaitUntil:
+    visible: "tabs:ok"
+    timeout: 15000
+- tapOn: "Second tab"
+- extendedWaitUntil:
+    visible: "tabs:second"
+    timeout: 15000
+- runFlow: mark.yaml
