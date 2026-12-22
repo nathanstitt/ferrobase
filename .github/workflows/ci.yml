@@ -719,6 +719,10 @@ jobs:
                       echo "error: set the tag of the Playwright image in ci.yml to the version of e2e/pnpm-lock.yaml" >&2
                       exit 1
                   fi
+            # The image runs as root, but the runner sets HOME to /github/home, which the user of the runner owns; Firefox
+            # refuses to start as root with a HOME that root does not own.
+            - if: runner.os == 'Linux'
+              run: echo "HOME=/root" >> "$GITHUB_ENV"
             - uses: actions/download-artifact@v4
               with:
                   name: ferrobase-${{ matrix.os }}
