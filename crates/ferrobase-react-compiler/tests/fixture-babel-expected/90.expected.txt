@@ -1,54 +1,86 @@
 import { c as _c } from "react/compiler-runtime";
-import { One } from 'one';
-import { useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-export default function LocationScreen() {
-  const $ = _c(5);
-  const [result, setResult] = useState("");
+// A live query of @tanstack/react-db on a device (G47). The app imports @tanstack/db through the tsconfig alias to the
+// package directory (tsconfig.json), and @tanstack/react-db imports it bare. With two copies of @tanstack/db in the
+// bundle, react-db's `instanceof CollectionImpl` fails for the app's collection and the query throws ("Invalid source
+// for live query"): the page then shows `live:err` and logs `[fixture-live] err <message>`. With one copy it shows
+// `live:2`, the two rows of the collection.
+import { createCollection, localOnlyCollectionOptions } from '@tanstack/db';
+import { useLiveQuery } from '@tanstack/react-db';
+import { Component, type ReactNode } from 'react';
+import { Text, View } from 'react-native';
+type Row = {
+  id: number;
+};
+const rows = createCollection(localOnlyCollectionOptions<Row, number>({
+  id: 'g47',
+  getKey: row => row.id,
+  initialData: [{
+    id: 1
+  }, {
+    id: 2
+  }]
+}));
+class Probe extends Component<{
+  children: ReactNode;
+}, {
+  error?: string;
+}> {
+  state: {
+    error?: string;
+  } = {};
+  static getDerivedStateFromError(error: Error) {
+    return {
+      error: String(error?.message ?? error)
+    };
+  }
+  componentDidCatch(error: Error) {
+    console.error(`[fixture-live] err ${error?.message}`);
+  }
+  render() {
+    if (this.state.error) return <Text testID="live-count">live:err</Text>;
+    return this.props.children;
+  }
+}
+function Count() {
+  const $ = _c(2);
+  const {
+    data
+  } = useLiveQuery(_temp);
+  const t0 = `live:${data.length}`;
+  let t1;
+  if ($[0] !== t0) {
+    t1 = <Text testID="live-count">{t0}</Text>;
+    $[0] = t0;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+function _temp(q) {
+  return q.from({
+    n: rows
+  });
+}
+export default function LiveScreen() {
+  const $ = _c(2);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = async () => {
-      ;
-      try {
-        const permission = await One.Location.requestWhenInUsePermission();
-        const position = await One.Location.getCurrentPosition();
-        setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);
-      } catch (t1) {
-        const error = t1;
-        setResult(`error:${String(error)}`);
-      }
+    t0 = {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center"
     };
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  const read = t0;
   let t1;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center",
-      gap: 12
-    };
+    t1 = <View nativeID="MARKER_LIVE" style={t0}><Probe><Count /></Probe></View>;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Pressable testID="location-button" role="button" onPress={read}><Text>Read position</Text></Pressable>;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  let t3;
-  if ($[3] !== result) {
-    t3 = <View nativeID="MARKER_LOCATION" style={t1}>{t2}<Text testID="location-result">{result}</Text></View>;
-    $[3] = result;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
+  return t1;
 }

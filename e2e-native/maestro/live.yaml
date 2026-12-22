@@ -1,0 +1,11 @@
+# G47: a live query of @tanstack/react-db over a collection that the app makes with @tanstack/db through a tsconfig
+# alias to the package directory (fixture/app/live.tsx). It shows `live:2` only when the bundle has one copy of
+# @tanstack/db; the runner also checks that no line `[fixture-live] err` is in the log.
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: open.yaml
+- tapOn:
+    id: "go-live"
+- assertVisible: "live:2"
+- runFlow: mark.yaml

@@ -1,171 +1,65 @@
 import { c as _c } from "react/compiler-runtime";
-import { helpTopics, searchHelpTopics, visibleHelpTopics } from '@ferrobase/client/packages';
+import { findHelpTopic } from '@ferrobase/client/packages';
 import packages from 'ferrobase:packages';
-import type { PackageHelpTopic } from 'ferrobase:packages';
-import { Link } from 'one';
-import { Suspense, use, useState } from 'react';
-import { StyleSheet, Text, TextInput, View } from 'react-native';
-import { useDb } from '../../lib/db';
-const allTopics = helpTopics(packages);
-
-/** The page of a topic: `/help/<package>/<topic>`. */
-function topicHref(topic: PackageHelpTopic): string {
-  const name = topic.id.slice(0, topic.id.indexOf(':'));
-  return `/help/${name}/${topic.topic}`;
-}
-function TopicRow(t0) {
-  const $ = _c(11);
-  const {
-    topic
-  } = t0;
-  let t1;
-  if ($[0] !== topic) {
-    t1 = topicHref(topic);
-    $[0] = topic;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  const t2 = `help-topic-${topic.id}`;
-  let t3;
-  if ($[2] !== topic.title) {
-    t3 = <Text style={styles.title}>{topic.title}</Text>;
-    $[2] = topic.title;
-    $[3] = t3;
-  } else {
-    t3 = $[3];
-  }
-  let t4;
-  if ($[4] !== topic.summary) {
-    t4 = <Text> — {topic.summary}</Text>;
-    $[4] = topic.summary;
-    $[5] = t4;
-  } else {
-    t4 = $[5];
-  }
-  let t5;
-  if ($[6] !== t1 || $[7] !== t2 || $[8] !== t3 || $[9] !== t4) {
-    t5 = <Link href={t1} testID={t2} style={styles.row}>{t3}{t4}</Link>;
-    $[6] = t1;
-    $[7] = t2;
-    $[8] = t3;
-    $[9] = t4;
-    $[10] = t5;
-  } else {
-    t5 = $[10];
-  }
-  return t5;
-}
-
-// The topics that the server's conditions do not hide, ranked by the search text. The list waits for the server's
-// help values, so a hidden topic never shows for a moment.
-function TopicList(t0) {
-  const $ = _c(7);
-  const {
-    query
-  } = t0;
-  const t1 = useDb();
-  let t2;
-  if ($[0] !== t1) {
-    t2 = t1.loadHelpValues();
-    $[0] = t1;
-    $[1] = t2;
-  } else {
-    t2 = $[1];
-  }
-  const {
-    conditions
-  } = use(t2);
-  let t3;
-  if ($[2] !== conditions || $[3] !== query) {
-    const results = searchHelpTopics(visibleHelpTopics(allTopics, conditions), query);
-    t3 = results.map(_temp);
-    $[2] = conditions;
-    $[3] = query;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  const rows = t3;
-  let t4;
-  if ($[5] !== rows) {
-    t4 = <View testID="help-topics">{rows}</View>;
-    $[5] = rows;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
-  return t4;
-}
-function _temp(t0) {
-  const {
-    topic
-  } = t0;
-  return <TopicRow key={topic.id} topic={topic} />;
-}
-export default function HelpHub() {
-  const $ = _c(9);
-  const [query, setQuery] = useState("");
+import { useParams } from 'one';
+import { Suspense } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
+import { HelpView } from '../../../lib/help-view';
+function MissingTopic() {
+  const $ = _c(1);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <Text style={styles.heading}>Help</Text>;
+    t0 = <View style={styles.screen} testID="help-missing"><Text>No help topic has this name.</Text></View>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
+  return t0;
+}
+
+// A topic by its link: also a topic that the server's conditions hide from the hub (ruling 29).
+export default function HelpTopicPage() {
+  const $ = _c(6);
+  const params = useParams();
+  const t0 = `${params.package ?? ""}:${params.topic ?? ""}`;
   let t1;
-  if ($[1] !== query) {
-    t1 = <TextInput style={styles.input} value={query} onChangeText={setQuery} placeholder="Search help" testID="help-search" />;
-    $[1] = query;
-    $[2] = t1;
+  if ($[0] !== t0) {
+    t1 = findHelpTopic(packages, t0);
+    $[0] = t0;
+    $[1] = t1;
   } else {
-    t1 = $[2];
+    t1 = $[1];
+  }
+  const topic = t1;
+  if (topic === undefined) {
+    let t2;
+    if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <MissingTopic />;
+      $[2] = t2;
+    } else {
+      t2 = $[2];
+    }
+    return t2;
   }
   let t2;
   if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Text>Loading</Text>;
+    t2 = <Text style={styles.screen}>Loading</Text>;
     $[3] = t2;
   } else {
     t2 = $[3];
   }
   let t3;
-  if ($[4] !== query) {
-    t3 = <Suspense fallback={t2}><TopicList query={query} /></Suspense>;
-    $[4] = query;
+  if ($[4] !== topic) {
+    t3 = <Suspense fallback={t2}><HelpView topic={topic} /></Suspense>;
+    $[4] = topic;
     $[5] = t3;
   } else {
     t3 = $[5];
   }
-  let t4;
-  if ($[6] !== t1 || $[7] !== t3) {
-    t4 = <View style={styles.screen}>{t0}{t1}{t3}</View>;
-    $[6] = t1;
-    $[7] = t3;
-    $[8] = t4;
-  } else {
-    t4 = $[8];
-  }
-  return t4;
+  return t3;
 }
 const styles = StyleSheet.create({
   screen: {
-    padding: 16,
-    gap: 8,
-    maxWidth: 640
-  },
-  heading: {
-    fontSize: 24,
-    fontWeight: '600'
-  },
-  input: {
-    borderWidth: 1,
-    borderColor: '#999',
-    padding: 8
-  },
-  row: {
-    paddingVertical: 4
-  },
-  title: {
-    fontWeight: '600'
+    padding: 16
   }
 });

@@ -764,6 +764,29 @@ fn fixture() -> ferrobase_build::fixture_lock::NativeFixture {
     app
 }
 
+/// The fixture's tsconfig aliases `@tanstack/db` to the package directory (G47), and its page app/live.tsx imports it
+/// through the alias while `@tanstack/react-db` imports it bare. The bundle of each platform has one copy of TanStack
+/// DB; with the directory's `main` file for the alias it had two, and the live query of the flow `live` failed.
+#[tokio::test]
+async fn the_fixture_native_bundle_has_one_copy_of_tanstack_db() {
+    let app = fixture();
+    assert!(
+        app.join("node_modules/@tanstack/react-db/package.json").is_file(),
+        "the native fixture has no @tanstack/react-db; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    let tsconfig = std::fs::read_to_string(app.join("tsconfig.json")).unwrap();
+    assert!(
+        tsconfig.contains(r#""@tanstack/db": ["./node_modules/@tanstack/db"]"#),
+        "e2e-native/fixture/tsconfig.json no longer has the G47 alias of @tanstack/db"
+    );
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("MARKER_LIVE"), "{}: the bundle has no page app/live.tsx", platform.as_str());
+        let copies = code.matches(TANSTACK_DB_MARK).count();
+        assert_eq!(copies, 1, "{}: the bundle has {copies} copies of TanStack DB", platform.as_str());
+    }
+}
+
 /// Whether `code` still calls `codegenNativeComponent` with a component name: the call of a spec file
 /// that did not get its static view config (`codegenNativeComponent("X")` or
 /// `(0, codegenNativeComponent_default)("X")`).
