@@ -28,7 +28,7 @@ use rusqlite::OptionalExtension as _;
 
 use crate::auth::server_error;
 use crate::caldav::home::{CalendarRef, data_of};
-use crate::caldav::query::{Asked, Budget, Pages, live_in, response_of, row_propstats, split_data};
+use crate::caldav::query::{Asked, Budget, By, Pages, live_in, response_of, row_propstats, split_data};
 use crate::error::{DavError, Precondition};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
@@ -498,9 +498,20 @@ async fn scope_values(state: &DavState, scope: &SyncScope, parents: &str) -> Res
     Ok((tag, token.to_uri()))
 }
 
-/// The bytes kept free in the answer body for its end: the 507 `response` of a cut answer, the `sync-token` and the end
-/// tag.
-const TAIL_BYTES: usize = 1024;
+/// The `sync-token` element of `token`.
+fn token_xml(token: &SyncToken) -> String {
+    format!("<D:sync-token>{}</D:sync-token>", crate::xml::text::esc(&token.to_uri()))
+}
+
+/// The end tag of a multistatus, which `multistatus_close` adds.
+const END_TAG: &str = "</D:multistatus>";
+
+/// The bytes kept free in the answer body for its end (final review A, M8): the 507 `response` of a cut answer
+/// (`cut_part`, with the request href that the client chose), the widest `sync-token` of the scope (`widest`, at the
+/// largest number) and the end tag.
+fn tail_bytes(cut_part: &str, widest: &SyncToken) -> usize {
+    cut_part.len().saturating_add(token_xml(widest).len()).saturating_add(END_TAG.len())
+}
 
 /// Where a response of a calendar sync goes ([`Answer::place`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,7 +531,7 @@ enum Place {
 /// its short form (only `getetag` and a 404 `calendar-data`, see [`short_form`]).
 struct Answer {
     body: String,
-    /// The most bytes of the responses: `maxAnswerBytes` less [`TAIL_BYTES`].
+    /// The most bytes of the responses: `maxAnswerBytes` less [`tail_bytes`].
     limit: usize,
     /// The 404 `response` of each gone member: its name and its XML.
     gone: Vec<(Known, String)>,
@@ -623,7 +634,9 @@ fn token_of(read: &Read, scope: &SyncScope, seq: u64) -> SyncToken {
 ///    pages of `PAGE_BYTES` stored bytes (S16): a live row of the calendar is a member; a row that the rules hide, a
 ///    soft-deleted row and a row of another calendar is gone (404 with the name that the user got before).
 /// 3. A member's `getetag` and `calendar-data` are those of its GET (`object_text`; ruling T9-A: no expansion applies in
-///    a sync, so a readable row is never 404 because its text does not parse).
+///    a sync, so a readable row is never 404 because its text does not parse). A row that a `read` hook refuses is gone; a
+///    `read` hook that fails fails the REPORT (500 with an error id, no new token): the client keeps its copy and its
+///    token, and asks again (final review A, I1).
 /// 4. The commits are read one at a time in commit order, so a cut is always at the end of a commit that was read whole.
 ///    The body is one buffer within `maxAnswerBytes`. Past it, the answer goes back to the end of the last whole commit
 ///    at or above the horizon, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. With no
@@ -639,7 +652,8 @@ fn token_of(read: &Read, scope: &SyncScope, seq: u64) -> SyncToken {
 ///    budget can come.
 ///
 /// # Errors
-/// The refusals of [`sync_collection`]; 503 for a stopped read; 500 for a fault of the storage.
+/// The refusals of [`sync_collection`]; 503 for a stopped read; 500 for a fault of the storage; 500 with an error id for
+/// a failed `read` hook.
 pub(crate) async fn calendar_sync(
     target: &Target<'_>,
     calendar: &CalendarRef,
@@ -662,7 +676,17 @@ pub(crate) async fn calendar_sync(
     let (props, data) = split_data(PropRequest::Prop(props), None);
     let wants_data = data.is_some();
     let data = Arc::new(data);
-    let asked = Asked { target, calendar, path_user, objects: &objects, filter: None, data: &data, props: &props, zone: calendar.zone() };
+    let asked = Asked {
+        by: By::Sync,
+        target,
+        calendar,
+        path_user,
+        objects: &objects,
+        filter: None,
+        data: &data,
+        props: &props,
+        zone: calendar.zone(),
+    };
     let gone_href = |name: &str| {
         let path = DavPath::CalObject {
             user: path_user.to_string(),
@@ -675,10 +699,13 @@ pub(crate) async fn calendar_sync(
     let handle = data_of(state, user)?;
     let mut budget = Budget::of(&state.settings);
     let mut walker = Walker::default();
-    let limit = state.settings.max_answer_bytes.saturating_sub(TAIL_BYTES);
+    // RFC 6578 section 3.6: a cut answer names the request URI with 507 and `number-of-matches-within-limits`.
+    let error = Some(Precondition::dav("number-of-matches-within-limits"));
+    let cut_part = response_xml(&MsResponse::Status { href: Href::collection(root, path), status: 507, error });
+    let limit = state.settings.max_answer_bytes.saturating_sub(tail_bytes(&cut_part, &token_of(&read, &scope, u64::MAX)));
     let mut answer = Answer::new(crate::xml::write::multistatus_open(), limit);
     'commits: for commit in items.chunk_by(|a, b| a.0 == b.0) {
-        let seq = commit[0].0;
+        let Some(&(seq, ..)) = commit.first() else { continue };
         let rows: Vec<&String> = commit.iter().filter(|(_, _, row)| *row).map(|(_, id, _)| id).collect();
         let mut members: BTreeSet<String> = BTreeSet::new();
         for group in rows.chunks(PAGE_ROWS) {
@@ -690,10 +717,13 @@ pub(crate) async fn calendar_sync(
                     let Some(id) = text_of(&row, "id").map(str::to_string) else { continue };
                     let name = objects.name_of(&row);
                     let path = asked.path_of(&row);
-                    // A row whose text this one object cannot give (S33) has no response: it is gone for the user.
+                    // A row that a `read` hook refuses (S33) has no response: it is gone for the user. A failed hook
+                    // fails the REPORT (`By::Sync`): a readable row is never sent as gone.
                     let Some(propstats) = row_propstats(&asked, &path, row, &mut budget, &mut walker).await? else { continue };
-                    // A member whose name changed is gone at its old name too.
-                    if let Some(old) = known.get(&id).filter(|old| **old != (name.clone(), false))
+                    // A member whose name changed is gone at its old name too. A first sync sends no gone member, so
+                    // it counts none (final review A, M9).
+                    if !first
+                        && let Some(old) = known.get(&id).filter(|old| **old != (name.clone(), false))
                         && !answer.gone(old.0.clone(), gone_href(&old.0))
                     {
                         break 'commits;
@@ -718,7 +748,7 @@ pub(crate) async fn calendar_sync(
         }
         // A row of the commit that is not a member now (hidden, soft-deleted, of another calendar, no text) and each
         // departure is gone at the name that the user got before; with no such name it is left out.
-        for (_, id, _) in commit.iter().filter(|(_, id, _)| !members.contains(id)) {
+        for (_, id, _) in commit.iter().filter(|(_, id, _)| !first && !members.contains(id)) {
             if let Some((name, _)) = known.get(id)
                 && !answer.gone(name.clone(), gone_href(name))
             {
@@ -737,12 +767,9 @@ pub(crate) async fn calendar_sync(
         body.push_str(&part);
     }
     if truncated {
-        // RFC 6578 section 3.6: a cut answer names the request URI with 507 and `number-of-matches-within-limits`.
-        let error = Some(Precondition::dav("number-of-matches-within-limits"));
-        body.push_str(&response_xml(&MsResponse::Status { href: Href::collection(root, path), status: 507, error }));
+        body.push_str(&cut_part);
     }
-    let new_token = token_of(&read, &scope, seq);
-    body.push_str(&format!("<D:sync-token>{}</D:sync-token>", crate::xml::text::esc(&new_token.to_uri())));
+    body.push_str(&token_xml(&token_of(&read, &scope, seq)));
     walker.report("REPORT", &crate::locks::lock_path(path));
     let db = state.cx.db().clone();
     let (user_id, now) = (user.id.as_str().to_string(), state.clock.now_ms());

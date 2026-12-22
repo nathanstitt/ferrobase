@@ -496,11 +496,22 @@ pub async fn prop_values(
     request: &PropRequest,
     walker: &mut Walker,
 ) -> Result<Vec<PropStat>, DavError> {
-    prop_values_with(target, path, resource, request, walker, None).await
+    prop_values_with(target, path, resource, request, walker, Text::Unknown).await
 }
 
-/// [`prop_values`], with the ETag and the length of the text of a calendar object that the caller already made (`known`):
-/// a REPORT that has the text of each object does not make it again for `getetag` and `getcontentlength`.
+/// What the caller of [`prop_values_with`] knows of the text of a calendar object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Text {
+    /// Nothing: the text is made when `getetag` or `getcontentlength` is asked.
+    Unknown,
+    /// The ETag and the length of the text.
+    Known(String, usize),
+    /// The text cannot be made (a failed `read` hook): it is not made again, and the two properties are left out.
+    Failed,
+}
+
+/// [`prop_values`], with what the caller knows of the text of a calendar object (`known`): a REPORT that has the text of
+/// each object does not make it again for `getetag` and `getcontentlength`.
 ///
 /// # Errors
 /// As [`prop_values`].
@@ -510,7 +521,7 @@ pub(crate) async fn prop_values_with(
     resource: &Resource,
     request: &PropRequest,
     walker: &mut Walker,
-    known: Option<(String, usize)>,
+    known: Text,
 ) -> Result<Vec<PropStat>, DavError> {
     let Target { state, user, mapping, root, .. } = *target;
     let view = match resource {
@@ -558,16 +569,19 @@ pub(crate) async fn prop_values_with(
     };
     let dav = crate::xml::names::NS_DAV;
     let wants_text = matches!(request, PropRequest::AllProp { .. }) || names_it(dav, "getetag") || names_it(dav, "getcontentlength");
-    let object = match resource {
-        Resource::CalObject(..) if wants_text && known.is_some() => known,
+    let object = match (resource, known) {
+        (Resource::CalObject(..), Text::Known(etag, length)) if wants_text => Some((etag, length)),
+        (Resource::CalObject(..), Text::Failed) => None,
         // A text that this one object cannot give (a failed or refusing `read` hook, S33; a row that went away or is
         // too large since the listing) leaves the two properties out (404), not the answer of the other members; each
         // of these has its own log line. A stopped read or a fault of the storage (503, 500) fails the request.
-        Resource::CalObject(calendar, row) if wants_text => match crate::object::get::calendar_text(target, calendar, row).await {
-            Ok(text) => Some((text.etag, text.bytes.len())),
-            Err(error) if no_text_of_one(&error) => None,
-            Err(error) => return Err(error),
-        },
+        (Resource::CalObject(calendar, row), Text::Unknown) if wants_text => {
+            match crate::object::get::calendar_text(target, calendar, row).await {
+                Ok(text) => Some((text.etag, text.bytes.len())),
+                Err(error) if no_text_of_one(&error) => None,
+                Err(error) => return Err(error),
+            }
+        }
         _ => None,
     };
     let limits = (state.settings.max_object_bytes, state.settings.max_series_instances);

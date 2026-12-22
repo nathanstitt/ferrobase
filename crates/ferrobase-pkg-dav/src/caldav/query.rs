@@ -39,14 +39,11 @@ use crate::methods::lock::Walker;
 use crate::object::get::object_text;
 use crate::object::{ObjectEntry, PAGE_BYTES, PAGE_ROWS};
 use crate::path::{DavPath, Href};
-use crate::props::{no_text_of_one, prop_values_with};
+use crate::props::{Text, no_text_of_one, prop_values_with};
 use crate::resolve::{Resource, blocking, read_error, text_of};
 use crate::xml::names::{NS_CALDAV, PropName};
 use crate::xml::read::{PropRequest, parse_raw, prop_request_of};
 use crate::xml::write::{MsResponse, PropStat, PropValue, multistatus_close, multistatus_open, response_xml};
-
-/// The default of `maxAnswerBytes`, the most bytes of the answer body of one REPORT (P6): 64 MiB.
-pub const ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
 /// What is left of the limits of one REPORT (rulings 13, P6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,8 +394,9 @@ fn of_fault(error: DavError) -> Result<Tested, DavError> {
 
 /// The test of one text: the structure check, the parse, the filter and the `calendar-data` (spec 14.3 steps 2-4). The
 /// zones are found for each text (Task 4 `resolve_zones`: its VTIMEZONEs, the TZIDs it names and its sample year), so no
-/// text uses the zones of another. No filter (a multiget) matches each text; with no `calendar-data` either, the text is
-/// not parsed. Gives the test, what the caller logs, and the budget left.
+/// text uses the zones of another. No filter (a multiget, a sync) matches each text; with no `calendar-data` either, or
+/// with a `calendar-data` of the whole text (no `comp`, `expand` or `limit-recurrence-set`: `render` gives the text as
+/// it is), the text is not parsed. Gives the test, what the caller logs, and the budget left.
 fn test_text(
     text: &[u8],
     filter: Option<&CompFilter>,
@@ -411,6 +409,10 @@ fn test_text(
         return Ok((Tested::Yes(None), none, budget));
     }
     let Ok(text) = std::str::from_utf8(text) else { return Ok((Tested::Unreadable, none, budget)) };
+    let whole = data.is_some_and(|request| request.comps.is_none() && request.expand.is_none() && request.limit_recurrence_set.is_none());
+    if filter.is_none() && whole {
+        return Ok((Tested::Yes(Some(text.to_string())), none, budget));
+    }
     if super::scan::scan(text).is_err() {
         return Ok((Tested::Unreadable, none, budget));
     }
@@ -481,20 +483,65 @@ async fn query_body_xml(target: &Target<'_>, calendar: &CalendarRef, path_user: 
     let mut budget = Budget::of(&state.settings);
     let data_handle = data_of(state, user)?;
     let mut walker = Walker::default();
-    let mut parts = multistatus_open();
-    let asked = Asked { target, calendar, path_user, objects: &objects, filter: Some(&filter), data: &data, props: &props, zone };
+    let mut parts = AnswerBody::new(state.settings.max_answer_bytes);
+    let asked =
+        Asked { by: By::Query, target, calendar, path_user, objects: &objects, filter: Some(&filter), data: &data, props: &props, zone };
     let mut pages = Pages::new(candidates(&objects, &calendar.parent_id, &filter));
     while let Some(rows) = pages.next(&data_handle, &objects).await? {
         for row in rows {
             let Some(part) = row_part(&asked, row, &mut budget, &mut walker).await? else { continue };
-            if parts.len().saturating_add(part.len()) > state.settings.max_answer_bytes {
-                return Err(too_many());
-            }
-            parts.push_str(&part);
+            parts.push(&part)?;
         }
     }
     walker.report("REPORT", &crate::locks::lock_path(target.path));
-    Ok(parts)
+    Ok(parts.into_string())
+}
+
+/// The answer body of a REPORT (P6, S16): the multistatus start tag and the parts, at most `limit` bytes
+/// (`maxAnswerBytes`), checked before each part is added. A tail that must always fit (the 507 `response` of a cut
+/// answer) has its bytes kept free with [`AnswerBody::reserve`].
+pub(crate) struct AnswerBody {
+    buf: String,
+    limit: usize,
+}
+
+impl AnswerBody {
+    /// A body with the multistatus start tag and the bound `limit`.
+    pub(crate) fn new(limit: usize) -> AnswerBody {
+        AnswerBody { buf: multistatus_open(), limit }
+    }
+
+    /// True when `more` bytes fit after the body.
+    pub(crate) fn fits(&self, more: usize) -> bool {
+        self.buf.len().saturating_add(more) <= self.limit
+    }
+
+    /// Adds `part`.
+    ///
+    /// # Errors
+    /// 507 `number-of-matches-within-limits` when it does not fit.
+    pub(crate) fn push(&mut self, part: &str) -> Result<(), DavError> {
+        if !self.fits(part.len()) {
+            return Err(too_many());
+        }
+        self.buf.push_str(part);
+        Ok(())
+    }
+
+    /// Keeps `bytes` free for a tail that [`AnswerBody::push_reserved`] adds.
+    pub(crate) fn reserve(&mut self, bytes: usize) {
+        self.limit = self.limit.saturating_sub(bytes);
+    }
+
+    /// Adds a tail whose bytes [`AnswerBody::reserve`] kept free, with no check.
+    pub(crate) fn push_reserved(&mut self, part: &str) {
+        self.buf.push_str(part);
+    }
+
+    /// The body, with no end tag.
+    pub(crate) fn into_string(self) -> String {
+        self.buf
+    }
 }
 
 /// The properties of a REPORT body and its `calendar-data` request: `calendar-data` is answered by the REPORT, the other
@@ -582,8 +629,29 @@ impl Pages {
     }
 }
 
+/// The REPORT that asks for the rows: it decides what a row with no text gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    /// A `calendar-query`: a row that the filter cannot test is left out with a `warn` line.
+    Query,
+    /// A `calendar-multiget`: the client names the row, so a readable row is never 404 (ruling T9-A).
+    Multiget,
+    /// A `sync-collection`: a readable row is never sent as gone; a fault fails the REPORT, with no new token.
+    Sync,
+}
+
+impl By {
+    /// True when the client names the row (a multiget) or knows it (a sync): a text that does not parse gives its GET
+    /// text, not a left-out row (S32, ruling T9-A).
+    fn named(self) -> bool {
+        self != By::Query
+    }
+}
+
 /// What the test of each row needs of the request.
 pub(crate) struct Asked<'a> {
+    /// The REPORT.
+    pub by: By,
     /// The request.
     pub target: &'a Target<'a>,
     /// The calendar of the request.
@@ -630,12 +698,17 @@ async fn row_part(asked: &Asked<'_>, row: Row, budget: &mut Budget, walker: &mut
 }
 
 /// The propstats of one row at `path`, or `None` when it does not match or has no text. A text that does not parse, or
-/// whose times cannot be read, has its `warn` line; a query leaves it out (S32), a multiget (no filter) answers it
+/// whose times cannot be read, has its `warn` line; a query leaves it out (S32), a multiget or a sync answers it
 /// (ruling T9-A): `calendar-data` is the GET text when the request asks for no expansion, else a 500 propstat. The row is
 /// dropped when its propstats are made.
 ///
+/// A `read` hook that refuses the row hides it (`None`, S33). A `read` hook that fails is a fault, not a refusal (final
+/// review A, I1): a sync fails with it (500, no new token, so the client never deletes a readable row); a multiget
+/// answers the row with its text properties in a 500 propstat; a query leaves the row out with a `warn` line
+/// `dav_read_hook_failed`.
+///
 /// # Errors
-/// 507 past the budget; the faults of the reads.
+/// 507 past the budget; the faults of the reads; in a sync, the fault of a `read` hook.
 pub(crate) async fn row_propstats(
     asked: &Asked<'_>,
     path: &DavPath,
@@ -643,16 +716,28 @@ pub(crate) async fn row_propstats(
     budget: &mut Budget,
     walker: &mut Walker,
 ) -> Result<Option<Vec<PropStat>>, DavError> {
-    let Asked { target, calendar, objects, filter, data, props, zone, .. } = *asked;
+    let Asked { by, target, calendar, objects, filter, data, props, zone, .. } = *asked;
     let id = text_of(&row, "id").unwrap_or_default().to_string();
     let text = match object_text(target.state, target.user, target.mapping, objects, calendar.zone(), &row).await {
         Ok(text) => text,
-        // A text that this one object cannot give (a failed or refusing `read` hook, S33): it has its own log line.
+        Err(error @ DavError::HookFailed { .. }) => match by {
+            By::Sync => return Err(error),
+            By::Multiget => {
+                row.remove(&objects.map.raw);
+                return hook_failed_propstats(asked, path, row, walker).await.map(Some);
+            }
+            By::Query => {
+                tracing::warn!(event = "dav_read_hook_failed", entry = %objects.name, row = %id, "the read hook of a row failed: the query leaves it out");
+                return Ok(None);
+            }
+        },
+        // A text that this one object cannot give (a refusing `read` hook, S33; a row that went away): it has its own
+        // log line.
         Err(error) if no_text_of_one(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     row.remove(&objects.map.raw);
-    let named = filter.is_none();
+    let named = by.named();
     // A request whose `calendar-data` is the text as it is (no expansion): the GET text answers it (ruling T9-A).
     let plain = data.as_ref().as_ref().is_some_and(|request| request.expand.is_none() && request.limit_recurrence_set.is_none());
     let (filter, data) = (filter.cloned(), data.clone());
@@ -692,7 +777,7 @@ pub(crate) async fn row_propstats(
         Tested::Yes(Some(text)) => Data::Text(text),
         Tested::Yes(None) => Data::None,
     };
-    let known = Some((etag, length));
+    let known = Text::Known(etag, length);
     let resource = Resource::CalObject(Box::new(calendar.clone()), row);
     let mut propstats = prop_values_with(target, path, &resource, props, walker, known).await?;
     let data_name = PropName::new(NS_CALDAV, "calendar-data");
@@ -709,6 +794,35 @@ pub(crate) async fn row_propstats(
         Data::Failed => propstats.push(PropStat { status: 500, props: vec![(data_name, PropValue::Empty)], error: None }),
     }
     Ok(Some(propstats))
+}
+
+/// The propstats of a multiget row whose `read` hook failed (final review A, I1; ruling T9-A): the properties that need
+/// the text (`getetag`, `getcontentlength` and `calendar-data`) are in one 500 propstat with no value; the other
+/// properties keep their status. The hook is not called again for them.
+///
+/// # Errors
+/// The faults of the reads.
+async fn hook_failed_propstats(asked: &Asked<'_>, path: &DavPath, row: Row, walker: &mut Walker) -> Result<Vec<PropStat>, DavError> {
+    let text_names = [PropName::dav("getetag"), PropName::dav("getcontentlength")];
+    let mut failed: Vec<PropName> = match asked.props {
+        PropRequest::Prop(names) => names.iter().filter(|name| text_names.contains(name)).cloned().collect(),
+        PropRequest::AllProp { .. } => text_names.to_vec(),
+        PropRequest::PropName => Vec::new(),
+    };
+    if asked.data.is_some() {
+        failed.push(PropName::new(NS_CALDAV, "calendar-data"));
+    }
+    let resource = Resource::CalObject(Box::new(asked.calendar.clone()), row);
+    let mut propstats = prop_values_with(asked.target, path, &resource, asked.props, walker, Text::Failed).await?;
+    // With no text the two properties are in the 404 propstat: they move to the 500 propstat.
+    for propstat in &mut propstats {
+        propstat.props.retain(|(name, _)| !failed.contains(name));
+    }
+    propstats.retain(|propstat| !propstat.props.is_empty());
+    if !failed.is_empty() {
+        propstats.push(PropStat { status: 500, props: failed.into_iter().map(|name| (name, PropValue::Empty)).collect(), error: None });
+    }
+    Ok(propstats)
 }
 
 /// The `calendar-data` of one response.

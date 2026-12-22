@@ -49,8 +49,10 @@ fn check_level(level: &str) -> Result<(), DavError> {
 /// The answer of a `REPORT`.
 ///
 /// # Errors
-/// 403 `supported-report` for another report or another resource than a folder; 403 `sync-traversal-supported` for
-/// the level `infinite`; 403 `valid-sync-token`; 400 for a bad depth, level or body; the refusals of the reads.
+/// 403 `supported-report` for an unknown report, or for a `sync-collection` of a resource that is not a folder or a
+/// calendar; 403 `sync-traversal-supported` for the level `infinite`; 403 `valid-sync-token`; 400 for a bad depth,
+/// level or body; the refusals of `calendar-query`, `calendar-multiget` and the principal reports; the refusals of the
+/// reads.
 pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, root, path, resource, .. } = *target;
     let request = xml_body(state, body).await?;

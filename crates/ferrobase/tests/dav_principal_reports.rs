@@ -343,6 +343,38 @@ fn the_reports_have_size_limits() {
     assert_eq!(answer.status, 507, "{}", shown(&answer));
 }
 
+/// Final review A (deferred minor; P6, S16): with `maxAnswerBytes` 1024, the principal reports are 507
+/// `number-of-matches-within-limits` past the bound. `expand-property` of `current-user-principal` four times (each
+/// expanded part fits, the answer does not) and eight times (the expanded parts alone do not fit) is 507; once, it is
+/// 207 within the bound. A search that finds the 101 members is 507; a search that finds one user is 207 within the
+/// bound.
+#[test]
+fn the_answer_bound_is_a_setting() {
+    let dav = DavApp::start_edited(many_members, &["pkg.dav.maxAnswerBytes=1024"]);
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let expand = |count: usize| {
+        let one = r#"<D:property name="current-user-principal"><D:property name="displayname"/></D:property>"#;
+        let body =
+            format!(r#"<?xml version="1.0" encoding="utf-8"?><D:expand-property xmlns:D="DAV:">{}</D:expand-property>"#, one.repeat(count));
+        report(&client, &principal(ann), &body)
+    };
+    let one = expand(1);
+    assert_eq!(one.status, 207, "{}", shown(&one));
+    assert!(one.body.len() <= 1024, "{} bytes", one.body.len());
+    for count in [4, 8] {
+        let over = expand(count);
+        assert_eq!(over.status, 507, "{count}: {}", shown(&over));
+        assert!(over.xml().contains("number-of-matches-within-limits"), "{count}: {}", shown(&over));
+    }
+    let many = report(&client, &principal(ann), &search_body("<D:displayname/>", "member"));
+    assert_eq!(many.status, 507, "{}", shown(&many));
+    assert!(many.xml().contains("number-of-matches-within-limits"), "{}", shown(&many));
+    let single = report(&client, &principal(ann), &search_body("<D:displayname/>", "member 007"));
+    assert_eq!(found(&single).len(), 1, "{}", shown(&single));
+    assert!(single.body.len() <= 1024, "{} bytes", single.body.len());
+}
+
 /// XP6 (RFC 3744 9.5): `principal-search-property-set` lists the five searchable properties (the email readable), and the
 /// principal's `supported-report-set` names the three reports.
 #[test]

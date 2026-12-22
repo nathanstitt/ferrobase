@@ -332,3 +332,53 @@ fn the_answer_bound_is_a_setting() {
     assert_eq!(response_blocks(&one).len(), 1, "{}", shown(&one));
     assert!(one.body.len() <= 1024, "{} bytes", one.body.len());
 }
+
+/// Final review A, I1 (ruling T9-A; S33): a failed `read` hook is a fault, not a refusal. A multiget that names a web-made
+/// event whose hook throws gives that href no 404: its `getetag` and `calendar-data` are in a 500 propstat, with no
+/// data. The twin, a web-made event whose hook passes, is 200 with its data. A `calendar-query` leaves the failed row
+/// out (no 404 for it) with one `warn` line `dav_read_hook_failed` that names the row.
+#[test]
+fn a_failed_read_hook_is_never_404() {
+    let (dav, log) = DavApp::start_logged(dav_support::read_hook_throws);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let row = |key: &str, title: &str| {
+        json!({
+            "id": test_id(key), "calendar": seeded.work, "ical_uid": format!("{key}@example.test"), "kind": "VEVENT",
+            "title": title, "start": 1_784_116_800_000_i64, "ends": 1_784_120_400_000_i64, "all_day": false,
+        })
+    };
+    let inserts: Vec<Value> = [row("i1-ok", "Lunch"), row("i1-throws", "Throws")]
+        .into_iter()
+        .map(|row| json!({ "op": "insert", "collection": "calendar/events", "row": row }))
+        .collect();
+    web_write(&dav, ann, Value::Array(inserts));
+    let ok = object(ann, &seeded.work, &format!("{}.ics", test_id("i1-ok")));
+    let throws = object(ann, &seeded.work, &format!("{}.ics", test_id("i1-throws")));
+    let path = calendar(ann, &seeded.work);
+
+    let answer = multiget(&client, &path, "<D:getetag/><C:calendar-data/>", &[ok.clone(), throws.clone()]);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let found = responses_with_status(&answer);
+    let ok_answer = found.get(&ok).cloned().unwrap_or_else(|| panic!("{}", shown(&answer)));
+    assert!(ok_answer.0 == OK && ok_answer.1.is_some() && ok_answer.2.is_some(), "{}", shown(&answer));
+    let failed = response_blocks(&answer)
+        .into_iter()
+        .find(|block| block.contains(&format!("<D:href>{throws}</D:href>")))
+        .unwrap_or_else(|| panic!("no response of the failed row: {}", shown(&answer)));
+    assert!(!failed.contains(NOT_FOUND) && !failed.contains("VCALENDAR"), "{failed}");
+    assert!(failed.contains("<D:getetag/><C:calendar-data/></D:prop><D:status>HTTP/1.1 500 Internal Server Error</D:status>"), "{failed}");
+
+    let filter = r#"<C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter>"#;
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/></D:prop><C:filter>{filter}</C:filter></C:calendar-query>"#
+    );
+    let query = client.send("REPORT", &path, &[("Content-Type", "application/xml"), ("Depth", "1")], body.as_bytes());
+    assert_eq!(query.status, 207, "{}", shown(&query));
+    let listed = responses(&query);
+    assert!(listed.contains_key(&ok) && !listed.contains_key(&throws), "{}", shown(&query));
+    let lines = log.stop(dav);
+    let warned: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_read_hook_failed").collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(warned[0]["fields"]["row"], json!(test_id("i1-throws")), "{}", warned[0]);
+}

@@ -98,6 +98,18 @@ pub fn hide_titled(app: &Path) {
     );
 }
 
+/// An edit for [`DavApp::start_edited`]: the `read` hook of the calendar entry throws for each event whose title is
+/// `Throws` (a failed hook, S33), and gives no change for each other event.
+pub fn read_hook_throws(app: &Path) {
+    let file = app.join("packages/calendar/server/index.ts");
+    let old = std::fs::read_to_string(&file).unwrap();
+    let hook = "\nregistries.provide('dav.hooks', async (input) => {\n\
+        if (input.event === 'read' && input.row?.title === 'Throws') throw new Error('the hook fails')\n\
+        return { ok: true }\n\
+    })\n";
+    std::fs::write(&file, old + hook).unwrap();
+}
+
 /// A seeded copy of the example app and a running `serve` (port 0) on it.
 pub struct DavApp {
     /// The copy of the example app (without its `node_modules`, which is a link).

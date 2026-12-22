@@ -33,7 +33,7 @@ use ferrobase_packages::package_data::PackageData;
 
 use crate::caldav::filter::{Collation, MAX_FILTER_ELEMENTS, MAX_TEXT_MATCH_BYTES, MatchType, TextMatch, text_matches};
 use crate::caldav::home::data_of;
-use crate::caldav::query::{Pages, response_of, too_many};
+use crate::caldav::query::{AnswerBody, Pages, response_of, too_many};
 use crate::error::{DavError, Precondition};
 use crate::methods::Target;
 use crate::methods::copymove::url_path;
@@ -45,7 +45,7 @@ use crate::resolve::{Resource, blocking, read_error, resolve, text_of};
 use crate::xml::names::{NS_CALDAV, NS_CALSERVER, NS_DAV, PropName};
 use crate::xml::read::{Element, PropRequest, parse_raw, prop_request_of};
 use crate::xml::text::esc;
-use crate::xml::write::{MsResponse, PROLOG, PropStat, PropValue, XML_CONTENT_TYPE, multistatus_close, multistatus_open, response_xml};
+use crate::xml::write::{MsResponse, PROLOG, PropStat, PropValue, XML_CONTENT_TYPE, multistatus_close, response_xml};
 
 /// The most levels of `expand-property`: a `property` below this many `property` elements may not hold another.
 pub const MAX_EXPAND_DEPTH: usize = 2;
@@ -72,26 +72,6 @@ fn not_searchable() -> DavError {
 /// 403: a search larger than the server serves (S17).
 fn search_too_large() -> DavError {
     DavError::Status { status: 403, precondition: None, code: "dav_search_too_large" }
-}
-
-/// The answer body: one buffer of at most `maxAnswerBytes`, checked before each part is added (P6).
-struct Answer {
-    body: String,
-    limit: usize,
-}
-
-impl Answer {
-    fn new(target: &Target<'_>) -> Answer {
-        Answer { body: multistatus_open(), limit: target.state.settings.max_answer_bytes }
-    }
-
-    fn push(&mut self, part: &str) -> Result<(), DavError> {
-        if self.body.len().saturating_add(part.len()) > self.limit {
-            return Err(too_many());
-        }
-        self.body.push_str(part);
-        Ok(())
-    }
 }
 
 /// One requested property of `expand-property`, with the properties to give for each href of its value.
@@ -214,10 +194,10 @@ pub async fn expand_property(target: &Target<'_>, raw: &str) -> Result<Response,
     let wanted = wanted_of(&root, 0)?;
     let mut run = Expansion { target, walker: Walker::default(), hrefs: 0, bytes: 0 };
     let propstats = run.propstats(target.path, target.resource, &wanted).await?;
-    let mut answer = Answer::new(target);
+    let mut answer = AnswerBody::new(target.state.settings.max_answer_bytes);
     answer.push(&response_of(Href::of(target.root, target.path), propstats))?;
     run.walker.report("REPORT", &crate::locks::lock_path(target.path));
-    Ok(multistatus_close(answer.body))
+    Ok(multistatus_close(answer.into_string()))
 }
 
 /// A column of `users` that a searchable property reads.
@@ -460,7 +440,12 @@ pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result
         _ => Vec::new(),
     };
     let max_rows = target.state.settings.max_tree_items;
-    let mut answer = Answer::new(target);
+    // RFC 3744 9.4: a cut answer names the request URI with 507 and `number-of-matches-within-limits`. Its bytes are
+    // kept free, so a cut answer near `maxAnswerBytes` is still the partial answer, not a 507 of the whole REPORT.
+    let error = Some(Precondition::dav("number-of-matches-within-limits"));
+    let cut_part = response_xml(&MsResponse::Status { href: Href::of(target.root, target.path), status: 507, error });
+    let mut answer = AnswerBody::new(target.state.settings.max_answer_bytes);
+    answer.reserve(cut_part.len());
     let (mut read, mut hits, mut cut) = (0usize, 0usize, false);
     let mut pages = Pages::all();
     'pages: while let Some(rows) = pages.next_in(&data, USERS, USERS).await? {
@@ -490,12 +475,9 @@ pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result
         }
     }
     if cut {
-        // RFC 3744 9.4: a cut answer names the request URI with 507 and `number-of-matches-within-limits`.
-        let href = Href::of(target.root, target.path);
-        let error = Some(Precondition::dav("number-of-matches-within-limits"));
-        answer.push(&response_xml(&MsResponse::Status { href, status: 507, error }))?;
+        answer.push_reserved(&cut_part);
     }
-    Ok(multistatus_close(answer.body))
+    Ok(multistatus_close(answer.into_string()))
 }
 
 /// RFC 3744 9.5 `principal-search-property-set`: the properties that the asker can search.

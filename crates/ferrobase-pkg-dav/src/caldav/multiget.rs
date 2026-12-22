@@ -14,7 +14,9 @@
 //!    `render`, the zones of each text, the expansion budget of the REPORT). A readable row is never 404 (ruling T9-A): a
 //!    text that does not parse, or whose times cannot be read, has the `warn` line of the query; its `calendar-data` is
 //!    the GET text (with the GET ETag) when the request asks for no `expand` and no `limit-recurrence-set`, else a
-//!    separate propstat with 500, and the other properties keep their 200.
+//!    separate propstat with 500, and the other properties keep their 200. A row whose `read` hook fails has its
+//!    `getetag`, `getcontentlength` and `calendar-data` in a 500 propstat with no value (final review A, I1); a row whose
+//!    `read` hook refuses it is 404, as a hidden row.
 //! 5. The answer body is one buffer of at most `maxAnswerBytes`; the responses of one group are kept until the group is
 //!    written in the order of its hrefs, and they count against the same bound. Past it the REPORT is 507
 //!    `number-of-matches-within-limits` (P6).
@@ -28,7 +30,7 @@ use ferrobase_data::{Expr, Scalar};
 
 use super::calendar_data::data_request_of;
 use super::home::{CalendarRef, data_of};
-use super::query::{Asked, Budget, Pages, live_in, response_of, row_propstats, split_data, too_many};
+use super::query::{AnswerBody, Asked, Budget, By, Pages, live_in, response_of, row_propstats, split_data, too_many};
 use crate::error::{DavError, Precondition};
 use crate::methods::Target;
 use crate::methods::copymove::url_path;
@@ -38,7 +40,7 @@ use crate::path::DavPath;
 use crate::resolve::Resource;
 use crate::xml::names::NS_DAV;
 use crate::xml::read::{PropRequest, parse_raw, prop_request_of};
-use crate::xml::write::{MsResponse, multistatus_close, multistatus_open, response_xml};
+use crate::xml::write::{MsResponse, multistatus_close, response_xml};
 
 /// 403 `number-of-matches-within-limits`: more hrefs than `maxMultigetHrefs` (ruling 15).
 fn too_many_hrefs() -> DavError {
@@ -83,15 +85,24 @@ pub async fn calendar_multiget(target: &Target<'_>, headers: &HeaderMap, raw: &s
     let (props, data) = split_data(prop_request_of(&root).unwrap_or(PropRequest::Prop(Vec::new())), data_request_of(&root)?);
     let objects = ObjectEntry::of_calendar(&calendar.entry);
     let data = Arc::new(data);
-    let asked = Asked { target, calendar, path_user, objects: &objects, filter: None, data: &data, props: &props, zone: calendar.zone() };
+    let asked = Asked {
+        by: By::Multiget,
+        target,
+        calendar,
+        path_user,
+        objects: &objects,
+        filter: None,
+        data: &data,
+        props: &props,
+        zone: calendar.zone(),
+    };
     let scope = Scope { headers, roots: target.mapping.roots(), path_user, path_entry, segments: [path_parent, &calendar.parent_id] };
-    let mut run =
-        Run { budget: Budget::of(settings), walker: Walker::default(), body: multistatus_open(), limit: settings.max_answer_bytes };
+    let mut run = Run { budget: Budget::of(settings), walker: Walker::default(), body: AnswerBody::new(settings.max_answer_bytes) };
     for group in hrefs.chunks(PAGE_ROWS) {
         run.group(&asked, &scope, group).await?;
     }
     run.walker.report("REPORT", &crate::locks::lock_path(target.path));
-    Ok(multistatus_close(run.body))
+    Ok(multistatus_close(run.body.into_string()))
 }
 
 /// The calendar of the request, as the hrefs of the body must name it (S6).
@@ -117,8 +128,7 @@ impl Scope<'_> {
 struct Run {
     budget: Budget,
     walker: Walker,
-    body: String,
-    limit: usize,
+    body: AnswerBody,
 }
 
 impl Run {
@@ -169,17 +179,8 @@ impl Run {
                 // Missing, hidden by the rules, soft-deleted or outside the calendar: the same bytes (S3, S6).
                 (None, _) => response_xml(&MsResponse::Status { href: href.clone(), status: 404, error: None }),
             };
-            self.push(&part)?;
+            self.body.push(&part)?;
         }
-        Ok(())
-    }
-
-    /// Add `part` to the body, within `maxAnswerBytes`.
-    fn push(&mut self, part: &str) -> Result<(), DavError> {
-        if self.body.len().saturating_add(part.len()) > self.limit {
-            return Err(too_many());
-        }
-        self.body.push_str(part);
         Ok(())
     }
 
@@ -209,7 +210,8 @@ impl Run {
                 for href in hrefs {
                     let part = response_of((*href).clone(), propstats.clone());
                     *held = held.saturating_add(part.len());
-                    if self.body.len().saturating_add(*held) > self.limit {
+                    // `body` holds only the earlier groups while `rows` runs, so `body + held` counts each byte once.
+                    if !self.body.fits(*held) {
                         return Err(too_many());
                     }
                     found.insert(*href, part);

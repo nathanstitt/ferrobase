@@ -577,3 +577,33 @@ fn a_first_sync_below_a_raised_horizon_has_a_token() {
     let (members, _) = sync(&client, &path, Some(&token_of(&answer.xml())));
     assert!(members.is_empty(), "{members:?}");
 }
+
+/// Final review A, I1 (S33): a failed `read` hook is a fault, not a refusal. After a first sync of a calendar with one
+/// web-made event, a web change makes the hook of that event throw: the sync with the token is 500 with an error id and
+/// no new token, so the client keeps its copy and its token (never a 404 for a readable row). The twin: when the hook
+/// passes again, the same token gives the event as changed (200).
+#[test]
+fn a_failed_read_hook_fails_the_sync() {
+    let dav = DavApp::start_edited(dav_support::read_hook_throws, &[]);
+    let ann = dav.seeded.ann.clone();
+    let client = dav.client(ANN);
+    let id = new_calendar(&dav, "i1-cal");
+    let path = calendar(&ann, &id);
+    let names = insert_events(&dav, &id, "i1-ev", 1);
+    let (members, token) = sync(&client, &path, None);
+    assert_eq!(statuses(&members), expect(&ann, &id, &[(names[0].as_str(), OK)]));
+    let event = test_id("i1-ev-0");
+    let retitle = |title: &str| {
+        web_write(&dav, &ann, json!([{ "op": "update", "collection": "calendar/events", "id": event, "set": { "title": title } }]));
+    };
+
+    retitle("Throws");
+    let failed = report(&client, &path, Some(&token));
+    assert_eq!(failed.status, 500, "{}", shown(&failed));
+    let xml = failed.xml();
+    assert!(xml.contains("dav_hook_failed") && !xml.contains("sync-token") && !xml.contains(NOT_FOUND), "{xml}");
+
+    retitle("Lunch");
+    let (members, _) = sync(&client, &path, Some(&token));
+    assert_eq!(statuses(&members), expect(&ann, &id, &[(names[0].as_str(), OK)]));
+}
