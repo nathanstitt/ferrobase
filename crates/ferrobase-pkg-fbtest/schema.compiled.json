@@ -37,7 +37,7 @@
       "rules": {
         "read": {
           "_exists": {
-            "_collection": "core/group_members",
+            "_collection": "ferrobase/group_members",
             "_on": {
               "group_id": {
                 "_field": "group_id"

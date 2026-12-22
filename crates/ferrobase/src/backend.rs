@@ -1645,7 +1645,7 @@ pub(crate) fn schema_pending(inputs: &BackendInputs, database: &Database) -> any
         Err(ShapeCheckError::Mismatch(mismatch)) => {
             let mut text = format!("the schemas have a change with no migration file: {mismatch}");
             for package in mismatch.packages() {
-                if !package.is_core() {
+                if !package.is_builtin() {
                     text.push_str(&format!("\nrun: ferrobase migrate generate --app <app> --package {package} --name <name>"));
                 }
             }
@@ -1661,7 +1661,7 @@ pub(crate) fn schema_pending(inputs: &BackendInputs, database: &Database) -> any
 fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
     let mut text = format!("the database in {}: {mismatch}", db_dir.display());
     for package in mismatch.packages() {
-        if package.is_core() {
+        if package.is_builtin() {
             text.push_str(
                 "\nthe core tables do not match this ferrobase binary: the data directory was made or changed by another version of ferrobase, or by hand",
             );

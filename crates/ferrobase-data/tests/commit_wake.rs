@@ -59,7 +59,7 @@ struct Fx {
 }
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::core(), CORE).unwrap()
+    Schema::from_compiled(&PackageName::builtin(), CORE).unwrap()
 }
 
 fn collection(name: &str) -> CollectionName {

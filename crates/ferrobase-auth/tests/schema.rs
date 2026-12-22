@@ -15,7 +15,7 @@ use ferrobase_migrate::{Difference, ObjectKind, ShapeCheckError, check_shape, cr
 use ferrobase_sync::test_support::CORE_SCHEMA;
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).expect("the core schema");
     schema.validate().expect("valid");
     schema
 }

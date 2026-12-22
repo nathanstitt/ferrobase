@@ -51,7 +51,7 @@ fn package(name: &str) -> PackageName {
 }
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     for (name, text) in [("crm", CRM), ("notes", NOTES), ("other", OTHER)] {
         schema.merge(Schema::from_compiled(&package(name), text).unwrap()).unwrap();
     }

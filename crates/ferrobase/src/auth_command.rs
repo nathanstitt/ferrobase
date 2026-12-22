@@ -1046,7 +1046,7 @@ fn open_database(
     on_user_changes: Box<dyn Fn(Vec<ferrobase_data::UserChange>) + Send>,
 ) -> anyhow::Result<Database> {
     let compiled = core_package::compiled_schema(manager_roles).context("the core schema")?;
-    let mut schema = Schema::from_compiled(&PackageName::core(), &compiled).context("the core schema")?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &compiled).context("the core schema")?;
     schema.validate().context("the core schema")?;
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.

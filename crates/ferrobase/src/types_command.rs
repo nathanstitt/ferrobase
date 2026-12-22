@@ -28,7 +28,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{CollectionName, FieldType, PackageName, Peers};
+use ferrobase_data::{BUILTIN_PACKAGE, CollectionName, FieldType, PackageName, Peers};
 
 use crate::{
     app::{App, Origin, Package},
@@ -186,7 +186,7 @@ fn field_order(compiled: &str) -> anyhow::Result<Vec<(String, Vec<String>)>> {
 fn collections(app: &App, visible: &BTreeSet<String>) -> anyhow::Result<Vec<(String, Vec<String>)>> {
     let mut all = Vec::new();
     for (package, compiled) in app.compiled.iter().filter(|(name, _)| visible.contains(name)) {
-        let package = if package == PackageName::core().as_str() { PackageName::core() } else { PackageName::parse(package)? };
+        let package = if package == BUILTIN_PACKAGE { PackageName::builtin() } else { PackageName::parse(package)? };
         for (short, order) in field_order(compiled)? {
             let name = CollectionName::new(&package, &short)?;
             let collection = app.schema.collections.get(&name).with_context(|| format!("the schema has no collection {name}"))?;
@@ -289,7 +289,7 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     // The schemas that the code of `package` can address: core's collections come in each case.
     // A Rust peer has no schema types yet (ruling 22): its `@ferrobase/<name>-schema` package comes with the first product
     // one. Its registry types are added below the schemas.
-    let visible: BTreeSet<String> = [package, &PackageName::core()]
+    let visible: BTreeSet<String> = [package, &PackageName::builtin()]
         .into_iter()
         .chain(&peers.required)
         .chain(&peers.optional)
@@ -299,7 +299,7 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     let packages: Vec<PackageName> = app
         .compiled
         .iter()
-        .filter(|(name, _)| name != PackageName::core().as_str() && visible.contains(name))
+        .filter(|(name, _)| name != PackageName::builtin().as_str() && visible.contains(name))
         .map(|(name, _)| PackageName::parse(name))
         .collect::<Result<_, _>>()?;
     let mut env = format!("{HEADER}/// <reference types=\"@ferrobase/client/server\" />\n");
@@ -685,7 +685,7 @@ mod tests {
             dir: PathBuf::from("/nowhere"),
             schema: crate::core_package::schema(&[]).unwrap(),
             packages: Vec::new(),
-            compiled: vec![("core".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
             rust: Default::default(),
         };
         let generated = generated_for(&app, &PackageName::parse("solo").unwrap(), &Peers::default()).unwrap();

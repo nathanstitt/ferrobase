@@ -21,7 +21,7 @@ fn package(text: &str, files: Vec<MigrationFile>) -> PackageMigrations {
 }
 
 fn empty_core() -> PackageMigrations {
-    PackageMigrations { package: PackageName::core(), files: Vec::new(), private_tables: None }
+    PackageMigrations { package: PackageName::builtin(), files: Vec::new(), private_tables: None }
 }
 
 fn open() -> Connection {

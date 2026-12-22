@@ -187,7 +187,7 @@ impl DataStep for SkipDataSteps {
 /// The migration files of one package, from its `migrations` directory or embedded in the binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageMigrations {
-    /// The package; [`PackageName::core`] for the core migrations.
+    /// The package; [`PackageName::builtin`] for the core migrations.
     pub package: PackageName,
     /// The files, in any order.
     pub files: Vec<MigrationFile>,
@@ -905,7 +905,7 @@ fn stored_down(package: &PackageName, file: &MigrationFile) -> Result<Option<Str
 /// Core first, then the packages in the order that the caller gives: a stable partition, no sort. The order is the
 /// caller's, because only the caller knows the dependencies of the packages.
 fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
-    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_core());
+    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_builtin());
     core.into_iter().chain(others).collect()
 }
 
@@ -1000,7 +1000,7 @@ impl Work {
 /// The names of the tables that core's files make, run alone in a scratch in-memory database. Empty
 /// when `packages` has no core.
 fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunError> {
-    let Some(core) = packages.iter().find(|migrations| migrations.package.is_core()) else {
+    let Some(core) = packages.iter().find(|migrations| migrations.package.is_builtin()) else {
         return Ok(BTreeSet::new());
     };
     let scratch = ferrobase_data::connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
@@ -1279,7 +1279,7 @@ fn run_items(
     // it is read before the first package file; the objects after a file are the objects before the next one.
     let mut before: Option<Snapshot> = None;
     for item in work {
-        let held = !item.package.is_core();
+        let held = !item.package.is_builtin();
         if held && before.is_none() {
             before = Some(snapshot(conn)?);
         }
@@ -1427,10 +1427,10 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
         }
     };
     if !work.is_empty() {
-        let core_tables = if work.iter().any(|item| !item.package.is_core()) { core_tables(packages)? } else { BTreeSet::new() };
+        let core_tables = if work.iter().any(|item| !item.package.is_builtin()) { core_tables(packages)? } else { BTreeSet::new() };
         // Every package that the caller gives, also one with nothing pending: its tables are in the database.
         let run: BTreeSet<PackageName> =
-            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_core()).collect();
+            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_builtin()).collect();
         run_files(conn, &work, &core_tables, &run, steps)?;
     }
     for item in &work {
@@ -1474,8 +1474,8 @@ pub fn down_with(
     down_inner(conn, package, to, Some(steps), None)
 }
 
-/// As [`down_with`] (`steps` is optional), and a down section is also held to core's tables: `core` is the core
-/// package, whose files make the tables that no package may change. A package file of `up` is held to the same rule.
+/// As [`down_with`] (`steps` is optional), and a down section is also held to core's tables: `core` is the built-in
+/// package `ferrobase`, whose files make the tables that no package may change. A package file of `up` is held to the same rule.
 ///
 /// # Errors
 ///
@@ -1631,7 +1631,7 @@ pub fn run_operation(
         // Every refusal comes from `plan_operation`, before the first statement runs.
         let planned = plan_operation(work, &current)?;
         files = planned.downs.iter().chain(&planned.ups).map(Work::applied).collect();
-        let core_tables = if planned.downs.iter().chain(&planned.ups).any(|item| !item.package.is_core()) {
+        let core_tables = if planned.downs.iter().chain(&planned.ups).any(|item| !item.package.is_builtin()) {
             core_tables(std::slice::from_ref(core))?
         } else {
             BTreeSet::new()
@@ -1759,7 +1759,7 @@ fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<P
         .filter_map(|row| PackageName::parse(&row.package).ok())
         .chain(work.ups.iter().map(|migrations| migrations.package.clone()))
         .chain(work.downs.iter().map(|down| down.package.clone()))
-        .filter(|package| !package.is_core())
+        .filter(|package| !package.is_builtin())
         .collect();
     Ok(Planned { downs, ups, run })
 }
@@ -2062,7 +2062,7 @@ impl ShapeMismatch {
     #[must_use]
     pub fn packages(&self) -> Vec<&PackageName> {
         let set: BTreeSet<(bool, &PackageName)> =
-            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (!package.is_core(), package)).collect();
+            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (!package.is_builtin(), package)).collect();
         set.into_iter().map(|(_, package)| package).collect()
     }
 }
@@ -2123,10 +2123,10 @@ fn table_of(difference: &Difference) -> &str {
 /// The package of a table name (see [`Mismatch::package`]).
 fn package_of(schema: &Schema, table: &str) -> Option<PackageName> {
     if let Some(name) = schema.collections.keys().find(|name| name.table() == table) {
-        return Some(name.package().cloned().unwrap_or_else(PackageName::core));
+        return Some(name.package().cloned().unwrap_or_else(PackageName::builtin));
     }
     match table.split_once('_') {
-        None => Some(PackageName::core()),
+        None => Some(PackageName::builtin()),
         Some((prefix, _)) => {
             schema.collections.keys().filter_map(|name| name.package()).find(|package| package.as_str() == prefix).cloned()
         }
@@ -2155,7 +2155,7 @@ pub fn check_shape(
 ) -> Result<(), ShapeCheckError> {
     let mut current = read_shape(conn).map_err(ShapeCheckError::Read)?;
     let core_tables: BTreeSet<String> =
-        schema.collections.keys().filter(|name| name.package().is_none_or(PackageName::is_core)).map(CollectionName::table).collect();
+        schema.collections.keys().filter(|name| name.package().is_none_or(PackageName::is_builtin)).map(CollectionName::table).collect();
     current.objects.retain(|object| {
         let core_private = skip_objects.contains(&object.name.as_str()) && core_tables.contains(&object.table);
         let package_private = private_tables.contains(&object.table.to_ascii_lowercase());

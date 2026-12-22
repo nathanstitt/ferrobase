@@ -1632,7 +1632,7 @@ fn single(schema_json: &str) -> Vec<Part> {
 
 /// The server's schema: the packages of `parts`, merged with the core schema.
 fn test_schema(parts: &[Part]) -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
     for (package, json, peers) in parts {
         schema.merge(Schema::from_compiled_with_peers(&PackageName::parse(package).unwrap(), json, peers).unwrap()).unwrap();
     }

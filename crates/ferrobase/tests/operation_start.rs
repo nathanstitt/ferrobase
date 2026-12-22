@@ -793,7 +793,7 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
         .unwrap()
         .execute_batch(
             "DROP TABLE app_passwords; DROP TABLE group_members; DROP TABLE user_groups; \
-             DELETE FROM _migrations WHERE package = 'core' AND name IN ('0005_groups.sql', '0006_app_passwords.sql');",
+             DELETE FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql');",
         )
         .unwrap();
     let groups = |data: &Path| objects(data, "user_groups");
@@ -807,7 +807,7 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
     let ledger = strings(
         &database(fixture.data()),
-        "SELECT name FROM _migrations WHERE package = 'core' AND name IN ('0005_groups.sql', '0006_app_passwords.sql') ORDER BY name",
+        "SELECT name FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql') ORDER BY name",
         [],
     );
     assert_eq!(ledger, [vec!["0005_groups.sql".to_string()], vec!["0006_app_passwords.sql".to_string()]], "core 0005 and 0006 ran");

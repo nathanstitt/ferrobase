@@ -56,7 +56,7 @@ const CORE_SCHEMA: &str = r#"{
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&name("notes"), NOTES_SCHEMA).unwrap();
     schema.merge(Schema::from_compiled(&name("crm"), NOTES_SCHEMA).unwrap()).unwrap();
-    schema.merge(Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap()).unwrap();
     schema
 }
 

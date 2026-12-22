@@ -52,7 +52,7 @@ fn name(text: &str) -> PackageName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&name("notes"), ITEMS_SCHEMA).unwrap();
     schema.merge(Schema::from_compiled(&name("crm"), ITEMS_SCHEMA).unwrap()).unwrap();
-    schema.merge(Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap()).unwrap();
     schema
 }
 

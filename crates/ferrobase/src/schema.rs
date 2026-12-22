@@ -47,8 +47,8 @@ pub(crate) async fn compiled_schemas_with_files(
 ) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
     let invalid = "the core schema compiled into ferrobase is not valid";
     let core = crate::core_package::compiled_schema(manager_roles).context(invalid)?;
-    let mut schema = Schema::from_compiled(&PackageName::core(), &core).context(invalid)?;
-    let mut texts = vec![(PackageName::core(), core)];
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).context(invalid)?;
+    let mut texts = vec![(PackageName::builtin(), core)];
     for package in packages {
         let (compiled, file) = match (package.local_dir(), package.rust()) {
             (Some(dir), _) => {

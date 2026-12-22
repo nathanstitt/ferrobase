@@ -36,7 +36,7 @@ impl Scene {
         let bundle = server_code::built_bundle(app.path()).await;
         let schema_json = server_code::compiled_schema(app.path()).await;
         let auth = TestAuth::start(SettingsPatch::default().app_package_schema("notes", &schema_json)).await;
-        let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), &schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
             write_runtimes: 2,

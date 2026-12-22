@@ -1200,7 +1200,8 @@ export function isSchema(value: unknown): boolean {
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
     const compiled: CompiledSchema = { formatVersion: 6, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
-    // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
+    // An exists names a collection of this schema by its name, and a built-in collection that is not in it as
+    // `ferrobase/<name>`.
     const names = new Map<object, string>()
     for (const [name, definition] of Object.entries(definitions)) {
         const peer = peerAddresses.get(definition)
@@ -1213,7 +1214,7 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
         }
         names.set(definition, name)
     }
-    const coreNames = new Map<object, string>(Object.entries(core).map(([name, definition]) => [definition, `core/${name}`]))
+    const coreNames = new Map<object, string>(Object.entries(core).map(([name, definition]) => [definition, `ferrobase/${name}`]))
     const resolve: ResolveCollection = (definition) => names.get(definition) ?? coreNames.get(definition) ?? peerAddresses.get(definition)
     for (const [name, definition] of Object.entries(definitions)) {
         refuseUncarriable('collection name', name)
@@ -1252,7 +1253,7 @@ function managersOnly(): RuleExpr {
 
 /**
  * The core collections, which every app has. `core.users` is the collection definition of `users`, for `exists`
- * in an app's rule; in an app's compiled schema it is named `core/users`. Each signed-in user reads each row's
+ * in an app's rule; in an app's compiled schema it is named `ferrobase/users`. Each signed-in user reads each row's
  * `id` and `name`. The other fields are private: the user of the row and a manager read them. No client can
  * create, update or delete a user: a missing rule denies. The server writes `users` (sign-up, invites, the admin
  * routes).

@@ -114,7 +114,7 @@ impl FileStep {
             FileStep::Free(field) => vec![field],
         };
         for field in &fields {
-            let of_package = field.collection.package().map_or(package.is_core(), |owner| owner == package);
+            let of_package = field.collection.package().map_or(package.is_builtin(), |owner| owner == package);
             if !of_package {
                 return Err(format!("names {}, a collection of another package than {package}", field.collection));
             }

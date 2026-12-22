@@ -726,9 +726,9 @@ describe('exists', () => {
         expect(compiled.collections.b?.rules.update).toEqual({ _exists: { _collection: 'b', _on: { key: { _field: 'key' } } } })
     })
 
-    it('names a core collection core/<name> in an app, and by its short name in the core schema', () => {
+    it('names a core collection ferrobase/<name> in an app, and by its short name in the core schema', () => {
         const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }) })
-        expect(app.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'core/users', _on: { id: { _user: 'id' } } } })
+        expect(app.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'ferrobase/users', _on: { id: { _user: 'id' } } } })
         const expected = CORE_COMPILED
         expect(defineSchema(core).compiled).toEqual(expected)
         expect(coreSchema.compiled).toEqual(expected)

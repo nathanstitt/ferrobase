@@ -9,7 +9,7 @@ const NOW: i64 = 1_796_860_800_000;
 
 fn schema() -> Schema {
     Schema::from_compiled(
-        &PackageName::core(),
+        &PackageName::builtin(),
         r#"{"formatVersion":6,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#,
     )
     .unwrap()

@@ -38,7 +38,7 @@ fn package(name: &PackageName, files: Vec<MigrationFile>) -> PackageMigrations {
 }
 
 fn core(files: Vec<MigrationFile>) -> PackageMigrations {
-    package(&PackageName::core(), files)
+    package(&PackageName::builtin(), files)
 }
 
 fn notes(files: Vec<MigrationFile>) -> PackageMigrations {
@@ -149,7 +149,7 @@ fn up_applies_core_first_then_the_packages_in_file_order_and_records_each_file()
     let second_checksum = checksum(&second.bytes);
     // The packages are given out of order: core runs first all the same.
     let applied = up(&mut conn, &[notes(vec![second, notes_file()]), core(vec![users_file()])]).expect("up");
-    assert_eq!(names(&applied), ["core/0001_users.sql", "notes/0001_init.sql", "notes/0002_title.sql"]);
+    assert_eq!(names(&applied), ["ferrobase/0001_users.sql", "notes/0001_init.sql", "notes/0002_title.sql"]);
     let rows = ledger(&conn);
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[2], ("notes".into(), "0002_title.sql".into(), second_checksum.clone()));
@@ -282,7 +282,7 @@ fn a_package_table_may_reference_a_core_table() {
         None,
     );
     let applied = up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file(), second])]).expect("up");
-    assert_eq!(names(&applied), ["core/0001_users.sql", "notes/0001_init.sql", "notes/0002_tags.sql"]);
+    assert_eq!(names(&applied), ["ferrobase/0001_users.sql", "notes/0001_init.sql", "notes/0002_tags.sql"]);
 }
 
 #[test]
@@ -306,9 +306,9 @@ fn up_refuses_a_missing_applied_file() {
     let text = chain(&error);
     assert!(text.contains("notes") && text.contains("0002_title.sql"), "{text}");
     assert_eq!(content(&conn), before);
-    // A missing core file names core.
+    // A missing built-in file names the built-in package.
     let error = up(&mut conn, &[core(Vec::new()), notes(vec![notes_file()])]).expect_err("missing");
-    assert!(chain(&error).contains("core") && chain(&error).contains("0001_users.sql"), "{error}");
+    assert!(chain(&error).contains("ferrobase") && chain(&error).contains("0001_users.sql"), "{error}");
 }
 
 #[test]
@@ -585,7 +585,7 @@ fn down_reverses_in_order_to_the_named_file_and_removes_the_ledger_rows() {
     let reversed = down(&mut conn, &notes(three_files()), Some("0001_init.sql")).expect("down");
     assert_eq!(names(&reversed), ["notes/0003_tags.sql", "notes/0002_title.sql"]);
     let rows: Vec<String> = ledger(&conn).into_iter().map(|(p, n, _)| format!("{p}/{n}")).collect();
-    assert_eq!(rows, ["core/0001_users.sql", "notes/0001_init.sql"]);
+    assert_eq!(rows, ["ferrobase/0001_users.sql", "notes/0001_init.sql"]);
     let shape = read_shape(&conn).expect("shape");
     assert!(!shape.tables.contains_key("notes_tags"));
     assert!(shape.tables["notes_notes"].column("title").is_none());
@@ -663,7 +663,7 @@ fn status_lists_the_applied_and_the_pending_files_and_changes_nothing() {
     let mut changed = three_files();
     changed[1] = file("0002_title.sql", "SELECT 2;", None);
     let report = status(&conn, &[notes(changed), core(vec![users_file()])]).expect("status");
-    assert_eq!(report[0].package, PackageName::core(), "core first");
+    assert_eq!(report[0].package, PackageName::builtin(), "core first");
     assert_eq!(report[0].applied.len(), 1);
     assert!(report[0].applied[0].checksum_ok);
     let notes_status = &report[1];
@@ -682,7 +682,7 @@ const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"dele
 /// Core `users` and a package `notes` with a collection `notes` that has an owner relation.
 fn sample_schema() -> Schema {
     let mut schema = Schema::from_compiled(
-        &PackageName::core(),
+        &PackageName::builtin(),
         &format!(r#"{{"formatVersion":6,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
     )
     .expect("core");
@@ -704,14 +704,14 @@ fn generated(schema: &Schema, package: &PackageName) -> MigrationFile {
 fn check_shape_passes_after_up_of_generated_migrations_and_lists_the_differences_after_a_hand_change() {
     let schema = sample_schema();
     let mut conn = open();
-    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    let files = [core(vec![generated(&schema, &PackageName::builtin())]), notes(vec![generated(&schema, &notes_package())])];
     up(&mut conn, &files).expect("up");
     check_shape(&conn, &schema, &[]).expect("the tables match");
 
     conn.execute_batch("ALTER TABLE notes_notes ADD COLUMN extra TEXT; ALTER TABLE users ADD COLUMN nick TEXT;").expect("alter");
     let error = check_shape(&conn, &schema, &[]).expect_err("differs");
     let ShapeCheckError::Mismatch(mismatch) = &error else { panic!("{error:?}") };
-    assert_eq!(mismatch.packages(), [&PackageName::core(), &notes_package()]);
+    assert_eq!(mismatch.packages(), [&PackageName::builtin(), &notes_package()]);
     let text = error.to_string();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text}");
@@ -723,7 +723,7 @@ fn check_shape_passes_after_up_of_generated_migrations_and_lists_the_differences
 fn a_table_of_a_package_that_is_not_installed_is_a_difference_that_says_so() {
     let schema = sample_schema();
     let mut conn = open();
-    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    let files = [core(vec![generated(&schema, &PackageName::builtin())]), notes(vec![generated(&schema, &notes_package())])];
     up(&mut conn, &files).expect("up");
     conn.execute_batch("CREATE TABLE journal_entries (id TEXT PRIMARY KEY) STRICT; CREATE TABLE notes_stray (id TEXT) STRICT;")
         .expect("tables");
@@ -743,7 +743,7 @@ fn a_table_of_a_package_that_is_not_installed_is_a_difference_that_says_so() {
 fn check_shape_refuses_a_table_without_seq_or_its_index() {
     let schema = sample_schema();
     let mut conn = open();
-    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    let files = [core(vec![generated(&schema, &PackageName::builtin())]), notes(vec![generated(&schema, &notes_package())])];
     up(&mut conn, &files).expect("up");
     conn.execute_batch(r#"DROP INDEX "ix_notes_notes:_seq";"#).expect("drop index");
     let text = check_shape(&conn, &schema, &[]).expect_err("no index").to_string();
@@ -767,7 +767,7 @@ fn search_schema(analyzer: ferrobase_data::Analyzer) -> Schema {
 fn searched_database() -> (Connection, Schema) {
     let schema = search_schema(ferrobase_data::Analyzer::Words);
     let mut conn = open();
-    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    let files = [core(vec![generated(&schema, &PackageName::builtin())]), notes(vec![generated(&schema, &notes_package())])];
     up(&mut conn, &files).expect("up");
     (conn, schema)
 }
@@ -820,7 +820,7 @@ fn the_shape_check_skips_the_listed_objects() {
     const LISTED: &[&str] = &["users_guard"];
     let schema = sample_schema();
     let mut conn = open();
-    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    let files = [core(vec![generated(&schema, &PackageName::builtin())]), notes(vec![generated(&schema, &notes_package())])];
     up(&mut conn, &files).expect("up");
     conn.execute_batch("CREATE TRIGGER users_guard BEFORE DELETE ON users BEGIN SELECT 1; END").expect("a core trigger");
     check_shape(&conn, &schema, LISTED).expect("the listed trigger is skipped");
@@ -843,7 +843,7 @@ fn the_shape_check_skips_the_listed_objects() {
 fn check_shape_reports_a_missing_table() {
     let schema = sample_schema();
     let mut conn = open();
-    up(&mut conn, &[core(vec![generated(&schema, &PackageName::core())])]).expect("up");
+    up(&mut conn, &[core(vec![generated(&schema, &PackageName::builtin())])]).expect("up");
     let error = check_shape(&conn, &schema, &[]).expect_err("no notes table");
     assert!(error.to_string().contains("the database has no table notes_notes"), "{error}");
 }
@@ -860,7 +860,7 @@ fn a_foreign_key_violation_of_up_lists_the_pending_files_that_ran() {
     let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![bad])]).expect_err("violation");
     let RunError::ForeignKeys { files, .. } = &error else { panic!("{error:?}") };
     let names: Vec<(String, String)> = files.iter().map(|f| (f.package.to_string(), f.name.clone())).collect();
-    assert_eq!(names, vec![(PackageName::core().to_string(), "0001_users.sql".into()), ("notes".into(), "0001_init.sql".into())]);
+    assert_eq!(names, vec![(PackageName::builtin().to_string(), "0001_users.sql".into()), ("notes".into(), "0001_init.sql".into())]);
     let text = error.to_string();
     assert!(text.contains("0001_users.sql") && text.contains("notes/0001_init.sql"), "{text}");
 }
