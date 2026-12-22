@@ -296,14 +296,22 @@ async fn app_without_reanimated_builds_with_no_worklets_pass() {
 }
 
 #[tokio::test]
-async fn app_with_worklets_gets_the_worklets_pass_for_app_code_only() {
+async fn app_with_worklets_gets_the_worklets_pass_for_app_and_package_code() {
     let (_work, app) = app();
     add_worklet_code(&app);
     add_worklets_package(&app, "0.5.1");
     let code = bundle(&app, &options(Platform::Android)).await.unwrap();
-    assert_eq!(code.matches("__workletHash").count(), 1, "only the app's worklet is workletized");
-    // The worklet's code is in its init data; the package's worklet stays as written.
-    assert!(code.contains("function otherWorklet()"));
+    let other = code.find("otherWorklet").and_then(|at| code.get(at.saturating_sub(200)..(at + 400).min(code.len()))).unwrap_or("");
+    // The example's own packages ship worklets too (`one`'s warm state, `react-native-nitro-modules`), so the
+    // bundle has more than these two: the test names the two that it adds.
+    let factories: Vec<&str> = code.lines().filter(|line| line.contains("Factory([_worklet_")).map(str::trim).collect();
+    for factory in ["appWorklet_workletTsx1Factory(", "otherWorklet_other_indexJs1Factory("] {
+        assert!(code.contains(factory), "{factory} is not in the bundle:\n{factories:#?}\n{other}");
+    }
+    // G43: the package's worklet does not stay as written (before G43 the bundle had
+    // `function otherWorklet() {\n        "worklet";\n        return "MARKER_OTHER_WORKLET";`).
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(!compact.contains("functionotherWorklet(){\"worklet\";"), "{other}");
 }
 
 /// A hoisted layout: `react-native-worklets` is in the `node_modules` of a directory above the app (a
