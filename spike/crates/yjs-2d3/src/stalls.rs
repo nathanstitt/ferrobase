@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::machine_load::Sample;
 use crate::report::{Stats, micros, ms};
 use crate::room::Transaction;
-use crate::store::WalCheckpoint;
+use crate::store::{WalCheckpoint, WalEvents};
 
 /// One measured append: when it arrived at the room, its latency to the commit return, its wait for the room lock.
 #[derive(Debug, Clone, Copy)]
@@ -66,9 +66,7 @@ pub struct Timeline<'a> {
     pub appends: &'a [Append],
     pub lock_waits: &'a Stats,
     pub rows: &'a [RowWrite],
-    pub checkpoints: &'a [WalCheckpoint],
-    pub wal_commits: u64,
-    pub wal_largest_pages: u64,
+    pub wal_events: &'a WalEvents,
     pub autocheckpoint: i32,
     pub compaction: Option<CompactionTimes>,
     pub wal: &'a [(Instant, u64)],
@@ -116,15 +114,20 @@ impl Timeline<'_> {
         }
     }
 
+    /// The WAL frames after the last sampled commit at or before `t` (the hook), and the WAL file size of that second
+    /// (a high-water mark: with `journal_size_limit` the file does not shrink after a checkpoint).
     fn wal_at(&self, t: Instant) -> String {
-        self.wal.iter().rev().find(|(at, _)| *at <= t).map_or("?".into(), |(_, b)| format!("{:.1} MiB", *b as f64 / 1_048_576.0))
+        let frames = self.wal_events.frames.iter().rev().find(|(at, _)| *at <= t).map_or("?".into(), |(_, f)| f.to_string());
+        let file =
+            self.wal.iter().rev().find(|(at, _)| *at <= t).map_or("?".into(), |(_, b)| format!("{:.1} MiB", *b as f64 / 1_048_576.0));
+        format!("{frames} frames (file {file})")
     }
 
     /// What ran in `[from, to]`: WAL checkpoints, row and search writes, the compaction, the WAL size and the host.
     fn context(&self, from: Instant, to: Instant) -> String {
         let mut parts = Vec::new();
         let checkpoints: Vec<&WalCheckpoint> =
-            self.checkpoints.iter().filter(|c| overlaps(c.started, c.started + c.took, from, to)).collect();
+            self.wal_events.checkpoints.iter().filter(|c| overlaps(c.started, c.started + c.took, from, to)).collect();
         if let Some(longest) = checkpoints.iter().max_by_key(|c| c.took) {
             parts.push(format!("{} WAL checkpoint(s), longest {} ({} frames)", checkpoints.len(), dur_ms(longest.took), longest.pages));
         }
@@ -201,20 +204,21 @@ impl Timeline<'_> {
             line(Stats::of(&totals))
         );
         let _ = writeln!(out, "  - Room lock wait per typing batch (in the window): {}.", self.lock_waits.line());
-        let in_window: Vec<&WalCheckpoint> = self.checkpoints.iter().filter(|c| c.started >= self.origin).collect();
+        let checkpoints = &self.wal_events.checkpoints;
+        let in_window: Vec<&WalCheckpoint> = checkpoints.iter().filter(|c| c.started >= self.origin).collect();
         let took: Vec<u64> = in_window.iter().map(|c| micros(c.took)).collect();
-        let busy = self.checkpoints.iter().filter(|c| c.result.is_none()).count();
+        let busy = checkpoints.iter().filter(|c| c.result.is_none()).count();
         let _ = writeln!(
             out,
             "  - WAL (hook on the writer connection, the same work as SQLite's auto-checkpoint at {} frames): {} commits seen, largest WAL {} frames; {} checkpoints in all, {} in the window ({}), {busy} gave an error.",
             self.autocheckpoint,
-            self.wal_commits,
-            self.wal_largest_pages,
-            self.checkpoints.len(),
+            self.wal_events.commits,
+            self.wal_events.largest_pages,
+            checkpoints.len(),
             in_window.len(),
             Stats::of(&took).line()
         );
-        let mut longest: Vec<&WalCheckpoint> = self.checkpoints.iter().collect();
+        let mut longest: Vec<&WalCheckpoint> = checkpoints.iter().collect();
         longest.sort_by_key(|c| std::cmp::Reverse(c.took));
         for c in longest.iter().take(5) {
             let result = c.result.map_or("error".into(), |(log, done)| format!("log {log}, checkpointed {done}"));

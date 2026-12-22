@@ -597,8 +597,12 @@ fn overall(spike: &str, texts: &[String]) -> Vec<String> {
             };
             ("S4 worst p99 <= 100 ms and WAL < 256 MiB", numbers, verdict)
         };
+        // Checklist 24 (review M3): the row gives a verdict only when rounds (runs) 1, 2 and 3 are each there once.
+        let complete = ids == [1, 2, 3];
         let value = if checks > 0 {
             format!("FAIL (failed checks or errors: {checks}); {numbers}")
+        } else if !complete {
+            format!("no data (incomplete: need 1,2,3 once each, have {ids_text}); numbers, information only: {numbers}")
         } else if invalid > 0 {
             format!("not valid (R5: {invalid} of {} runs); numbers, information only: {numbers}", runs.len())
         } else {
@@ -923,16 +927,14 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
     let wal_samples = wal_sampler.join().map_err(|_| "the WAL sampler panicked")?;
     let record = sampler.stop()?;
     let writer_stats = writer.stop()?;
-    let (checkpoints, wal_commits, wal_largest_pages) = store::wal_events();
+    let wal_events = store::wal_events();
     let stall_text = Timeline {
         origin: measure_from,
         transactions: &writer_stats.log,
         appends: &top,
         lock_waits: &Stats::of(&lock_waits),
         rows: &row_writes,
-        checkpoints: &checkpoints,
-        wal_commits,
-        wal_largest_pages,
+        wal_events: &wal_events,
         autocheckpoint,
         compaction: compaction_times,
         wal: &wal_samples,
@@ -1246,18 +1248,29 @@ mod tests {
             s3_line("yrs", 1, 10_000, 50_000, 1, 0),
             s3_line("octo", 1, 10_000, 20_000, 1, 0),
             s3_line("yrs", 2, 20_000, 95_000, 1, 0),
+            s3_line("octo", 2, 10_000, 20_000, 1, 0),
+            s3_line("yrs", 3, 15_000, 30_000, 1, 0),
+            s3_line("octo", 3, 10_000, 20_000, 1, 0),
         ];
         let rows = overall("s3", &texts);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].contains("\tocto\tpass"), "{rows:?}");
         // yrs: import max 95 ms > baseline max 20 ms + 70 ms, although round 2 alone would pass against round 1's.
-        assert!(rows[1].contains("\tyrs\tFAIL (rounds 1,2: import max 95.000 ms, baseline max 20.000 ms"), "{rows:?}");
+        assert!(rows[1].contains("\tyrs\tFAIL (rounds 1,2,3: import max 95.000 ms, baseline max 20.000 ms"), "{rows:?}");
+    }
+
+    #[test]
+    fn an_incomplete_set_of_rounds_gives_no_data() {
+        let one = overall("s3", &[s3_line("yrs", 1, 10_000, 20_000, 1, 0)]);
+        assert!(one[0].contains("\tyrs\tno data (incomplete: need 1,2,3 once each, have 1)"), "{one:?}");
+        let twice = overall("s3", &[1, 1, 2, 3].map(|r| s3_line("yrs", r, 10_000, 20_000, 1, 0)));
+        assert!(twice[0].contains("no data (incomplete: need 1,2,3 once each, have 1,1,2,3)"), "{twice:?}");
     }
 
     #[test]
     fn an_invalid_round_gives_no_verdict_and_a_failed_check_fails() {
-        let invalid = overall("s3", &[s3_line("yrs", 1, 10_000, 20_000, 0, 0), s3_line("yrs", 2, 10_000, 20_000, 1, 0)]);
-        assert!(invalid[0].contains("\tyrs\tnot valid (R5: 1 of 2 runs)"), "{invalid:?}");
+        let invalid = overall("s3", &[1, 2, 3].map(|r| s3_line("yrs", r, 10_000, 20_000, u8::from(r != 2), 0)));
+        assert!(invalid[0].contains("\tyrs\tnot valid (R5: 1 of 3 runs)"), "{invalid:?}");
         let failed = overall("s3", &[s3_line("yrs", 1, 10_000, 20_000, 0, 2)]);
         assert!(failed[0].contains("\tyrs\tFAIL (failed checks or errors: 2)"), "{failed:?}");
     }
@@ -1267,12 +1280,13 @@ mod tests {
         let texts = vec![
             "S4RUN\tlinux\tyrs\t1\t40000\t300000\t1000\t1\t0\n".to_string(),
             "S4RUN\tlinux\tyrs\t2\t120000\t600000\t2000\t1\t0\n".to_string(),
+            "S4RUN\tlinux\tyrs\t3\t50000\t300000\t1000\t1\t0\n".to_string(),
         ];
         let rows = overall("s4", &texts);
         assert_eq!(rows.len(), 1);
         assert!(
             rows[0].starts_with(
-                "VERDICT\tS4 worst p99 <= 100 ms and WAL < 256 MiB (linux, all parts)\tyrs\tFAIL (runs 1,2: worst p99 120.000 ms"
+                "VERDICT\tS4 worst p99 <= 100 ms and WAL < 256 MiB (linux, all parts)\tyrs\tFAIL (runs 1,2,3: worst p99 120.000 ms"
             ),
             "{rows:?}"
         );

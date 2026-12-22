@@ -493,6 +493,8 @@ pub struct WalCheckpoint {
 /// The WAL events of the writer connection, from [`watch_wal`]: one process runs one S4 load at a time.
 static WAL_CHECKPOINTS: std::sync::Mutex<Vec<WalCheckpoint>> = std::sync::Mutex::new(Vec::new());
 static WAL_COMMITS: AtomicU64 = AtomicU64::new(0);
+/// (time, WAL frames after the commit), sampled (review M4: the file size is only a high-water mark).
+static WAL_FRAMES: std::sync::Mutex<Vec<(Instant, i32)>> = std::sync::Mutex::new(Vec::new());
 static WAL_LARGEST_PAGES: AtomicU64 = AtomicU64::new(0);
 static WAL_AUTOCHECKPOINT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1000);
 
@@ -502,6 +504,13 @@ static WAL_AUTOCHECKPOINT: std::sync::atomic::AtomicI32 = std::sync::atomic::Ato
 fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Result<()> {
     WAL_COMMITS.fetch_add(1, Ordering::Relaxed);
     WAL_LARGEST_PAGES.fetch_max(u64::try_from(pages).unwrap_or(0), Ordering::Relaxed);
+    // The WAL frames after a commit, at most one sample each 10 ms (about 13,000 in an S4 run, a small memory cost).
+    if let Ok(mut frames) = WAL_FRAMES.lock() {
+        let now = Instant::now();
+        if frames.last().is_none_or(|(at, _)| now.duration_since(*at) >= std::time::Duration::from_millis(10)) {
+            frames.push((now, pages));
+        }
+    }
     let limit = WAL_AUTOCHECKPOINT.load(Ordering::Relaxed);
     if limit > 0 && pages >= limit {
         let started = Instant::now();
@@ -520,6 +529,9 @@ pub fn watch_wal(db: &Database) -> Result<i32, String> {
     if let Ok(mut events) = WAL_CHECKPOINTS.lock() {
         events.clear();
     }
+    if let Ok(mut frames) = WAL_FRAMES.lock() {
+        frames.clear();
+    }
     WAL_COMMITS.store(0, Ordering::Relaxed);
     WAL_LARGEST_PAGES.store(0, Ordering::Relaxed);
     let limit = db
@@ -534,8 +546,22 @@ pub fn watch_wal(db: &Database) -> Result<i32, String> {
     Ok(limit)
 }
 
-/// The WAL events since [`watch_wal`]: the checkpoints, the commits that the hook saw, the largest WAL in frames.
-pub fn wal_events() -> (Vec<WalCheckpoint>, u64, u64) {
-    let events = WAL_CHECKPOINTS.lock().map(|e| e.clone()).unwrap_or_default();
-    (events, WAL_COMMITS.load(Ordering::Relaxed), WAL_LARGEST_PAGES.load(Ordering::Relaxed))
+/// The WAL events since [`watch_wal`].
+pub struct WalEvents {
+    pub checkpoints: Vec<WalCheckpoint>,
+    /// The commits that the hook saw.
+    pub commits: u64,
+    /// The largest WAL, in frames.
+    pub largest_pages: u64,
+    /// (time, WAL frames after a commit), at most one each 10 ms.
+    pub frames: Vec<(Instant, i32)>,
+}
+
+pub fn wal_events() -> WalEvents {
+    WalEvents {
+        checkpoints: WAL_CHECKPOINTS.lock().map(|e| e.clone()).unwrap_or_default(),
+        commits: WAL_COMMITS.load(Ordering::Relaxed),
+        largest_pages: WAL_LARGEST_PAGES.load(Ordering::Relaxed),
+        frames: WAL_FRAMES.lock().map(|f| f.clone()).unwrap_or_default(),
+    }
 }

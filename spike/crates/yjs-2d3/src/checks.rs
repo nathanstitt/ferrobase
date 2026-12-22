@@ -748,7 +748,7 @@ fn summary(out: &mut String, not_pass: &[(String, String)]) -> usize {
     }
     let _ = writeln!(
         out,
-        "\n{} information rows are not `pass` (search reads the canonical tree, not the XML string): {}.\n",
+        "\n{} information rows are not `pass` (search reads the canonical tree, not the XML string; yrs `get_string` differs from Yjs `toString()` in two ways: it keeps the case of a tag name where Yjs writes it in lower case, `bulletList` against `bulletlist`, and it writes the attributes in the order of a `HashMap`, which changes from run to run, so the first difference moves between runs): {}.\n",
         info.len(),
         if info.is_empty() { "none".to_string() } else { info.join("; ") }
     );

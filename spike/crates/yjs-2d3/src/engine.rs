@@ -350,10 +350,11 @@ impl<const LIMITS: bool> Octo<LIMITS> {
     /// Runs `call` on the document, unless a call panicked before. A panic poisons the document and gives
     /// `on_panic`.
     fn run<T>(&self, on_panic: EngineError, call: impl FnOnce(&mut y_octo::Doc) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        let mut doc = self.doc.lock().map_err(|_| EngineError::Poisoned)?;
+        // Read under the lock: a call that waited for the lock must see a poison set by the call before it.
         if self.poisoned.load(Ordering::Acquire) {
             return Err(EngineError::Poisoned);
         }
-        let mut doc = self.doc.lock().map_err(|_| EngineError::Poisoned)?;
         match catch_unwind(AssertUnwindSafe(|| call(&mut doc))) {
             Ok(result) => result,
             Err(_) => {
@@ -388,29 +389,33 @@ impl<const LIMITS: bool> Engine for Octo<LIMITS> {
     /// when it decodes, the error came from the integration, and the document is poisoned (each later call gives
     /// `document_poisoned`; the room drops it and loads again from the store, which never got the update). A refused
     /// decode changed nothing, and the document stays usable. The success path does no extra work.
+    ///
+    /// The re-check and the poison run under the document lock, so no other call reads the partial state in between
+    /// (review M1). The re-check uses the public `Update::decode_v1_with_limits` (or `decode_v1`); the apply decodes
+    /// with `decode_batch_v1_with_limits`, the same decoder with another sink, which is `pub(crate)` in y-octo and so
+    /// cannot be called here without a vendored change (review M2: a sink that refuses what the other accepts would
+    /// leave a partial apply unpoisoned; the production wrapper must close this, see the Task 4b report).
     fn apply(&self, update: &[u8]) -> Result<(), EngineError> {
-        let applied = self.run(EngineError::InvalidUpdate, |doc| {
-            if LIMITS {
+        self.run(EngineError::InvalidUpdate, |doc| {
+            let applied = if LIMITS {
                 doc.apply_update_from_binary_v1_with_origin_and_limits(update, None::<y_octo::Origin>, &octo_limits())
                     .map_err(|_| EngineError::InvalidUpdate)
             } else {
                 doc.apply_update_from_binary_v1(update).map_err(|_| EngineError::InvalidUpdate)
-            }
-        });
-        if applied.is_err() && !self.poisoned.load(Ordering::Acquire) {
-            let decodes = guarded(EngineError::InvalidUpdate, || {
-                let decoded = if LIMITS {
+            };
+            if applied.is_err() {
+                // A panic in the re-check also poisons: `run` catches it.
+                let decodes = if LIMITS {
                     y_octo::Update::decode_v1_with_limits(update, &octo_limits()).is_ok()
                 } else {
                     y_octo::Update::decode_v1(update).is_ok()
                 };
-                Ok(decoded)
-            });
-            if decodes != Ok(false) {
-                self.poisoned.store(true, Ordering::Release);
+                if decodes {
+                    self.poisoned.store(true, Ordering::Release);
+                }
             }
-        }
-        applied
+            applied
+        })
     }
 
     fn encode_state(&self) -> Result<Vec<u8>, EngineError> {

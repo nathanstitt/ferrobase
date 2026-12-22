@@ -34,6 +34,26 @@ never types a root of the server document.
 | A large `Any` float32 (tag 124) read through serde | yes (yrs reads a float32 into an f64) | no: `Serialize` of `Any::Float32` (doc/codec/any.rs, `serialize_f32`) writes the shortest float32 text, so 2^40 reads back as 1099511600000 (float32 row). The encoded bytes keep the value | y-octo: a third change (serialize a float32 as an f64), or no serde read of values |
 | Panic boundary | `YDoc` catches and poisons (`crates/ferrobase-yjs/src/doc.rs`) | y-octo marks a document poisoned after a panic inside `transact_mut` (doc/document/mod.rs:1109); the spike's `Octo` catches and poisons (engine.rs) | yrs: none. y-octo: new wrapper |
 | Unsafe | 72 lines with `unsafe` in `vendor/yrs/src` (VENDORED.md) | `#![forbid(unsafe_code)]` in y-octo (lib.rs:1) and y-octo-core (lib.rs:2); 0 lines with `unsafe` | none |
+
+## Open items for the owner (Task 4b review)
+
+1. y-octo patch (a) writes an integer above 32 bits back as a float64 (tag 123). JavaScript reads the same number,
+   but the bytes differ from Yjs (a float32 when it is exact, else a float64) and from the Go server (a varInt). A
+   byte check (a fingerprint) of a re-encoded wide integer would differ.
+2. y-octo `Serialize` of `Any::Float32` rounds a large float32 in a serde read: 2^40 from a JavaScript client reads
+   back as 1099511600000 (the float32 row). If y-octo is chosen, a third y-octo change is needed; it is not approved.
+3. yrs change 4 does not bound the decode memory of the 64 MiB transfer and the 128 MiB state inputs: the cap grows
+   with the input size and the nesting depth (8 nested maps in a 64 MiB input: a peak of 724 MiB). Only the 256 KiB
+   update limit keeps K11 under 64 MiB. y-octo bounds all of them with `ReadLimits`. If yrs is chosen, those paths need
+   their own count limit or a smaller input limit.
+4. yrs refuses a Yjs-valid update (an item whose parent is a value; JavaScript Yjs 13.6.33 and y-octo apply it) and
+   keeps a part of it (the value-parent row). If yrs is chosen, `YDoc::apply` needs a poison on any error after the
+   decode.
+5. The S4 writer connection has a WAL hook that replaces SQLite's auto-checkpoint with a timed copy of the same work
+   (a PASSIVE checkpoint at `wal_autocheckpoint` frames). `ferrobase-data` has no WAL hook of its own.
+6. The spike's `Octo` re-checks a failed apply with the public decoder; y-octo's apply uses the same decoder with
+   another sink (`decode_batch_v1_with_limits`, not public). A production wrapper must close that gap (a public batch
+   decode, or a poison on every error after the size check).
 "#;
 
 pub const FORMAT: &str = r#"## Update format of tinycld (read from source, no V2)
