@@ -1,0 +1,121 @@
+//! Usage errors of `ferrobase remote` (spec 2c, "Rules for agents"): with `--json` a usage error is one JSON document
+//! on stdout and exit 2; without it stdout is empty; `--help` and `--version` are text with exit 0.
+
+use serde_json::Value;
+
+use crate::support::run;
+
+/// Each JSON value of `text`; the test fails on a text that is not a list of JSON values.
+fn documents(text: &str) -> Vec<Value> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {text:?}"))
+}
+
+/// The one JSON document of `text`.
+fn one_document(text: &str) -> Value {
+    let mut documents = documents(text);
+    assert_eq!(documents.len(), 1, "one document: {text:?}");
+    documents.remove(0)
+}
+
+/// U1.
+#[tokio::test]
+async fn a_usage_error_with_json_is_one_document() {
+    let ran = run(&["record", "list", "--bogus", "--json"]).await;
+    assert_eq!(ran.code, 2, "stderr: {}", ran.stderr);
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "usage", "{doc}");
+    assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("--bogus")), "{doc}");
+    for key in ["hint", "status", "requestId"] {
+        assert_eq!(doc["error"][key], Value::Null, "{key}: {doc}");
+    }
+    assert!(ran.stderr.contains("--bogus"), "the clap text is on stderr too: {}", ran.stderr);
+}
+
+/// U1, the twin: a parse that passes with `--json` is not a usage error, and still one document.
+#[tokio::test]
+async fn a_good_parse_with_json_is_not_usage() {
+    let ran = run(&["record", "list", "notes/notes", "--json"]).await;
+    assert_eq!(ran.code, 1, "stderr: {}", ran.stderr);
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "not_implemented", "{doc}");
+}
+
+/// U1: a `--json` after `--` is a value, not the option.
+#[tokio::test]
+async fn json_after_the_end_of_options_is_a_value() {
+    let ran = run(&["record", "list", "--bogus", "--", "--json"]).await;
+    assert_eq!(ran.code, 2);
+    assert_eq!(ran.stdout, "");
+}
+
+/// U2.
+#[tokio::test]
+async fn a_usage_error_without_json_is_text_on_stderr() {
+    let ran = run(&["record", "list", "--bogus"]).await;
+    assert_eq!(ran.code, 2);
+    assert_eq!(ran.stdout, "", "stdout holds the result only");
+    assert!(ran.stderr.contains("--bogus") && ran.stderr.contains("Usage:"), "the clap text: {}", ran.stderr);
+}
+
+/// U3.
+#[tokio::test]
+async fn all_with_json_names_ndjson() {
+    let ran = run(&["record", "list", "notes/notes", "--all", "--json"]).await;
+    assert_eq!(ran.code, 2, "stderr: {}", ran.stderr);
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "usage", "{doc}");
+    assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("--ndjson")), "{doc}");
+    assert!(ran.stderr.contains("--ndjson"), "{}", ran.stderr);
+}
+
+/// U3: `--json` with `--ndjson` is refused and names `--ndjson`.
+#[tokio::test]
+async fn json_with_ndjson_names_ndjson() {
+    let ran = run(&["record", "list", "notes/notes", "--all", "--ndjson", "--json"]).await;
+    assert_eq!(ran.code, 2, "stderr: {}", ran.stderr);
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "usage", "{doc}");
+    assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("--ndjson")), "{doc}");
+}
+
+/// U3, the twin: `--all` with `--ndjson` passes the parse; the stream ends with an error line.
+#[tokio::test]
+async fn all_with_ndjson_passes_the_parse() {
+    let ran = run(&["record", "list", "notes/notes", "--all", "--ndjson"]).await;
+    assert_eq!(ran.code, 1, "stderr: {}", ran.stderr);
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "not_implemented", "{doc}");
+}
+
+/// `--ndjson` with a command that gives no stream is a usage error.
+#[tokio::test]
+async fn ndjson_is_only_for_a_stream() {
+    let ran = run(&["record", "get", "notes/notes", "abc", "--ndjson"]).await;
+    assert_eq!(ran.code, 2, "stderr: {}", ran.stderr);
+    assert_eq!(one_document(&ran.stdout)["error"]["code"], "usage");
+}
+
+/// A dry run has no key (spec 2c): `--dry-run` with `--idempotency-key` is a usage error.
+#[tokio::test]
+async fn a_dry_run_has_no_key() {
+    let ran =
+        run(&["record", "create", "notes/notes", "--data", "{}", "--dry-run", "--idempotency-key", "abcdefghijklmnop", "--json"]).await;
+    assert_eq!(ran.code, 2, "stderr: {}", ran.stderr);
+    assert_eq!(one_document(&ran.stdout)["error"]["code"], "usage");
+}
+
+/// U4.
+#[tokio::test]
+async fn help_is_text() {
+    for args in [&["--help"][..], &["record", "list", "--help", "--json"][..], &["--version"][..]] {
+        let ran = run(args).await;
+        assert_eq!(ran.code, 0, "{args:?}: {}", ran.stderr);
+        assert!(serde_json::from_str::<Value>(&ran.stdout).is_err(), "{args:?}: text, not JSON: {}", ran.stdout);
+        assert!(!ran.stdout.trim().is_empty(), "{args:?}: the text is on stdout");
+        assert_eq!(ran.stderr, "", "{args:?}");
+    }
+    assert!(run(&["--help"]).await.stdout.contains("Usage: ferrobase remote"));
+}

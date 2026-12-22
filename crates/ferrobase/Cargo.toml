@@ -111,6 +111,8 @@ ferrobase-config = { path = "../ferrobase-config" }
 ferrobase-convert.workspace = true
 # `ferrobase logs` reads the log database.
 ferrobase-log = { path = "../ferrobase-log" }
+# `ferrobase remote`: the client of an app server over the network. The binary gives it the arguments after `remote`.
+ferrobase-remote = { path = "../ferrobase-remote" }
 rusqlite.workspace = true
 # `--fetch-allow-cidr`: the type of the ranges of the flag.
 ipnet.workspace = true

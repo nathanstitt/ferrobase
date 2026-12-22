@@ -134,6 +134,7 @@ mod push_serve;
 mod read_only;
 mod readme;
 mod reload;
+mod remote_json;
 mod reserved_names;
 mod route_keys;
 mod route_settings;

@@ -1,0 +1,33 @@
+[package]
+name = "ferrobase-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+# The integration tests are the modules of one binary (`tests/main.rs`).
+autotests = false
+description = "The client of `ferrobase remote`: it uses an app server over the network as a user. It has no dependency on the server crates."
+
+# Only `ferrobase-client-tls` and `ferrobase-spawn` of the workspace crates may come here (ruling 12; the test
+# `deps::no_server_crate` reads this file).
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+# The random bits of a ULID and of a write key.
+getrandom.workspace = true
+# The base 32 text of a write key.
+data-encoding.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+serde_json.workspace = true
+# `deps::no_server_crate` reads the `[dependencies]` of this crate's manifest.
+toml.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true

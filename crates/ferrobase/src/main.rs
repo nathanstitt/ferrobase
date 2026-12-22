@@ -504,6 +504,18 @@ enum Command {
         #[command(subcommand)]
         command: PushCli,
     },
+    /// Use an app server over the network as a user: sign in, read and write records, call functions, send files.
+    /// `ferrobase remote --help` lists the commands. stdout holds the result only; with --json it holds exactly one JSON
+    /// document, also for an error: {"error": {code, message, hint, status, requestId}}. Exit 0: success. 1: a
+    /// failure. 2: a usage error. 3: a decision flag is needed. 4: not signed in. 5: not allowed. 6: not found. 7:
+    /// refused. 8: not available, try again later. 9: the result is not known.
+    #[command(disable_help_flag = true)]
+    Remote {
+        /// The arguments of the remote command. `ferrobase_remote::run` parses them, so that a usage error with --json
+        /// is one JSON document too.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// The worker process of the document converter. `main` runs it before it parses anything (see
     /// `ferrobase_convert::worker`), so this variant exists only to keep the command out of `--help` and to make a stray
     /// parse of it no error.
@@ -1378,6 +1390,8 @@ impl Command {
                 | PushCli::Test { json, .. }
                 | PushCli::Captured { json, .. } => *json,
             },
+            // The remote client writes its own JSON documents, also for an error.
+            Command::Remote { .. } => false,
             _ => false,
         }
     }
@@ -1425,7 +1439,8 @@ impl Command {
             | Command::Push { .. }
             | Command::ConvertWorker
             | Command::Seed { .. }
-            | Command::Auth { .. } => "warn",
+            | Command::Auth { .. }
+            | Command::Remote { .. } => "warn",
         }
     }
 
@@ -2133,6 +2148,11 @@ async fn run(
             ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
         Command::Auth { command } => ferrobase::auth_command::run(command).await,
+        // The client writes stdout and stderr itself (it streams); the outcome has the code only.
+        Command::Remote { args } => {
+            let code = ferrobase_remote::run(args, ferrobase_remote::Env::process(), ferrobase_remote::Io::process()).await;
+            Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
+        }
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,

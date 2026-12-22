@@ -1690,6 +1690,7 @@ dependencies = [
  "ferrobase-pkg-dav",
  "ferrobase-pkg-fbtest",
  "ferrobase-push",
+ "ferrobase-remote",
  "ferrobase-s3",
  "ferrobase-sync",
  "ferrobase-testlog",
@@ -2215,6 +2216,18 @@ dependencies = [
  "sha2",
  "tempfile",
  "walkdir",
+]
+
+[[package]]
+name = "ferrobase-remote"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "serde_json",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
