@@ -87,7 +87,7 @@ fn native_options(platform: Platform, react_compiler: ReactCompiler) -> NativeOp
 
 #[tokio::test]
 async fn the_lab_page_is_compiled_and_the_report_counts_it() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
@@ -109,7 +109,7 @@ async fn the_lab_page_is_compiled_and_the_report_counts_it() {
 /// the native build. After the build no file runs.
 #[tokio::test]
 async fn a_slow_compile_is_reported_once_for_each_file_and_no_file_runs_after_the_build() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let read = ["app/_layout.tsx", "app/index.tsx", "app/memo.tsx", "lib/render-log.ts"];
@@ -152,7 +152,7 @@ fn the_lab_page_is_one_file_in_three_places() {
 
 #[tokio::test]
 async fn the_violation_is_reported_with_its_place_and_is_no_warning() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
@@ -174,7 +174,7 @@ async fn the_violation_is_reported_with_its_place_and_is_no_warning() {
 
 #[tokio::test]
 async fn off_by_the_option_and_off_by_the_key_give_one_output_and_another_id() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let on = build_web(&app, &root.path().join("on"), &plain()).await.unwrap();
@@ -195,7 +195,7 @@ async fn off_by_the_option_and_off_by_the_key_give_one_output_and_another_id() {
 #[tokio::test]
 async fn the_id_changes_with_the_option_when_no_file_changes() {
     // An app in which the compiler changes no file: the output bytes are equal, and the ids are not.
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     for file in ["app/_layout.tsx", "app/index.tsx", "app/memo.tsx"] {
@@ -212,7 +212,7 @@ async fn the_id_changes_with_the_option_when_no_file_changes() {
 
 #[tokio::test]
 async fn a_key_of_a_wrong_form_is_an_error() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     std::fs::write(app.join("package.json"), r#"{"ferrobase": {"reactCompiler": "no"}}"#).unwrap();
@@ -230,7 +230,7 @@ async fn a_key_of_a_wrong_form_is_an_error() {
 
 #[tokio::test]
 async fn a_syntax_error_is_rolldowns_error() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     std::fs::write(app.join("app/index.tsx"), "export default function Home() {\n    return <View>\n}\n").unwrap();
@@ -245,7 +245,7 @@ const PAGE: &str = "export default function Page() { return 'MARKER_PAGE' }\n";
 
 #[tokio::test]
 async fn an_app_without_react_builds_with_the_step_off() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(&app, &[("app/index.tsx", PAGE)]);
     let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
@@ -257,7 +257,7 @@ async fn an_app_without_react_builds_with_the_step_off() {
 
 #[tokio::test]
 async fn react_18_is_an_error_that_names_the_version() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(&app, &[("app/index.tsx", PAGE), ("node_modules/react/package.json", r#"{"name": "react", "version": "18.3.1"}"#)]);
     let out = root.path().join("out");
@@ -276,7 +276,7 @@ async fn react_18_is_an_error_that_names_the_version() {
 /// `node_modules/fixture-widgets` lead to it, as in a workspace) is compiled; a file of `node_modules` is not.
 #[tokio::test]
 async fn a_linked_package_is_compiled_and_a_dependency_is_not() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let root_path = root.path().canonicalize().unwrap();
     let app = root_path.join("app");
     let modules = example_modules();
@@ -323,7 +323,7 @@ async fn a_linked_package_is_compiled_and_a_dependency_is_not() {
 /// JavaScript.
 #[tokio::test]
 async fn the_compiler_reads_the_source_before_the_typescript_and_jsx_transform() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let source = "import { Text } from 'react-native'\n\ninterface Props {\n    label?: string\n}\n\nenum Tone {\n    Plain = 'MARKER_TONE',\n}\n\nconst fallback = 'MARKER_ORDER' as const\n\nexport default function Home(props: Props) {\n    const text: string = `${props.label ?? fallback} ${Tone.Plain}`\n    return <Text>{text}</Text>\n}\n";
@@ -341,7 +341,7 @@ async fn the_compiler_reads_the_source_before_the_typescript_and_jsx_transform()
 #[tokio::test]
 async fn deeply_nested_jsx_is_compiled_on_the_steps_own_stack() {
     const DEPTH: usize = 400;
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let deep = format!(
@@ -362,7 +362,7 @@ async fn deeply_nested_jsx_is_compiled_on_the_steps_own_stack() {
 /// `enum` in an inner block) is in `skipped` with the reason `NO_REASON`.
 #[tokio::test]
 async fn an_already_compiled_file_and_a_silent_skip_are_in_the_report() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     write(
@@ -421,7 +421,7 @@ fn function_text<'a>(code: &'a str, name: &str) -> &'a str {
 /// transforms its JSX.
 #[tokio::test]
 async fn a_js_file_with_jsx_is_compiled_in_the_web_build() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     js_component_app(&app);
     let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
@@ -458,7 +458,7 @@ async fn jsx_in_an_mjs_or_cjs_file_is_a_syntax_error_at_its_place_in_both_builds
     let common =
         "const { Text } = require('react-native')\n\nmodule.exports = function JsLabel({ label }) {\n    return <Text>{label}</Text>\n}\n";
     for (ext, source) in [("mjs", module), ("cjs", common)] {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let app = root.path().join("app");
         js_component_app(&app);
         std::fs::remove_file(app.join("lib/js-label.js")).unwrap();
@@ -490,7 +490,7 @@ async fn jsx_in_an_mjs_or_cjs_file_is_a_syntax_error_at_its_place_in_both_builds
 
 #[tokio::test]
 async fn a_js_file_with_jsx_is_compiled_in_the_native_build() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     js_component_app(&app);
     let output = build_native(&app, &root.path().join("out"), &native_options(Platform::Android, ReactCompiler::FromApp)).await.unwrap();
@@ -503,7 +503,7 @@ async fn a_js_file_with_jsx_is_compiled_in_the_native_build() {
 #[tokio::test]
 async fn the_native_bundle_is_compiled_for_each_platform_and_the_id_follows_the_option() {
     for platform in [Platform::Ios, Platform::Android] {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let app = root.path().join("app");
         fixture_app("fixture-react-compiler", &app);
         let on = build_native(&app, &root.path().join("on"), &native_options(platform, ReactCompiler::FromApp)).await.unwrap();
@@ -544,7 +544,7 @@ fn assert_one_react(on: &str, off: &str, platform: Platform) {
 #[tokio::test]
 async fn the_native_report_is_the_web_report() {
     // One compiler, one file set: the same counts and the same skipped functions on the three targets.
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let web = build_web(&app, &root.path().join("web"), &plain()).await.unwrap().react_compiler;
@@ -557,7 +557,7 @@ async fn the_native_report_is_the_web_report() {
 /// still gets another native bundle id with the step on: the id hashes the compiler's state.
 #[tokio::test]
 async fn the_key_turns_the_native_step_off_and_the_id_follows_the_state() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     for file in ["app/_layout.tsx", "app/index.tsx", "app/memo.tsx"] {
@@ -578,7 +578,7 @@ async fn the_key_turns_the_native_step_off_and_the_id_follows_the_state() {
 /// The fingerprint describes the native code only: the step and its key do not change it.
 #[tokio::test]
 async fn the_fingerprint_does_not_change_with_the_step() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     // The iOS value of a binary reads the groups that its pod links (`native_link_set`).
@@ -600,7 +600,7 @@ async fn the_fingerprint_does_not_change_with_the_step() {
 /// render), so the report names the file; the other file of the pair is not read.
 #[tokio::test]
 async fn a_platform_file_is_compiled_on_its_platform_and_the_report_names_it() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let component = |name: &str, label: &str| {
@@ -638,7 +638,7 @@ async fn a_platform_file_is_compiled_on_its_platform_and_the_report_names_it() {
 /// of the app's packages) are not.
 #[tokio::test]
 async fn the_native_step_reads_app_and_package_source_only() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let root_path = root.path().canonicalize().unwrap();
     let app = root_path.join("app");
     let modules = example_modules();
@@ -727,7 +727,7 @@ fn line_in(source: &str, marker: &str) -> u32 {
 /// component, inside a memo block of a compiled component and inside a function that the compiler left as it is.
 #[tokio::test]
 async fn the_map_of_a_compiled_file_points_at_the_source() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let out = root.path().join("out");
@@ -766,7 +766,7 @@ async fn the_map_of_a_compiled_file_points_at_the_source() {
 /// comment after code) does not.
 #[tokio::test]
 async fn a_flow_pragma_keeps_a_file_from_the_compiler_and_the_report_counts_it() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let component = |name: &str| {
@@ -794,7 +794,7 @@ async fn a_flow_pragma_keeps_a_file_from_the_compiler_and_the_report_counts_it()
 /// with the text `@flow` after code, give no `react_compiler_failed` warning.
 #[tokio::test]
 async fn a_module_that_the_native_build_reads_as_flow_is_not_compiled_and_is_counted() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     write(
@@ -876,7 +876,7 @@ fn app_with_widgets(root: &Path, outside: bool, own_react: bool) -> PathBuf {
 /// package's copy is not in the output.
 #[tokio::test]
 async fn a_package_outside_the_app_with_its_own_react_uses_the_apps() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let root_path = root.path().canonicalize().unwrap();
     let app = app_with_widgets(&root_path, true, true);
     let web = build_web(&app, &root_path.join("web"), &plain()).await.unwrap();
@@ -890,7 +890,7 @@ async fn a_package_outside_the_app_with_its_own_react_uses_the_apps() {
 /// refuses it with an error that names the package and the two copies.
 #[tokio::test]
 async fn a_package_inside_the_app_with_its_own_react_is_an_error_that_names_it() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let root_path = root.path().canonicalize().unwrap();
     let app = app_with_widgets(&root_path, false, true);
     let check = |error: ferrobase_build::BuildError| {
@@ -918,7 +918,7 @@ async fn a_package_inside_the_app_with_its_own_react_is_an_error_that_names_it()
 /// import of a file outside the app does (`sources::one_copy_origin`), so the build has one copy of React and passes.
 #[tokio::test]
 async fn a_package_outside_the_app_with_no_react_uses_the_apps() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let root_path = root.path().canonicalize().unwrap();
     let app = app_with_widgets(&root_path, true, false);
     let web = build_web(&app, &root_path.join("web"), &plain()).await.unwrap();

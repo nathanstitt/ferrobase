@@ -443,7 +443,7 @@ fn check_passes_on_the_example_and_needs_no_data_directory() {
 #[test]
 fn migrate_check_passes_with_a_reversible_data_step() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-step");
-    let app = tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     common::copy_dir(&fixture, app.path());
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
@@ -524,7 +524,7 @@ fn check_refuses_a_migration_that_copies_a_missing_column() {
 #[test]
 fn down_refuses_a_down_step_that_copies_a_missing_column() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
     // The down step of 0004_search.sql copies `_version`: the table loses it after the migration ran.
@@ -560,7 +560,7 @@ fn an_error_with_json_prints_one_json_document() {
 
 #[test]
 fn status_needs_a_database_and_does_not_make_one() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let refused = migrate("status", Path::new(EXAMPLE), &["--data", text(data.path())]);
     refused.assert_code(1);
     assert!(refused.stderr.contains("db/data.sqlite"), "{}", refused.stderr);
@@ -570,7 +570,7 @@ fn status_needs_a_database_and_does_not_make_one() {
 #[tokio::test]
 async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     write_note(server.port(), data.path(), "n1", "first").await;
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
@@ -610,7 +610,7 @@ fn app_with_crm() -> tempfile::TempDir {
 #[test]
 fn status_shows_the_order() {
     let app = app_with_crm();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     json.assert_code(0);
@@ -628,7 +628,7 @@ fn status_shows_the_order() {
 #[test]
 fn status_shows_the_errors_of_a_set_that_fails_its_check() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     write_manifest(app.path(), "crm", &[("ghost", "*")]);
     let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
@@ -652,7 +652,7 @@ fn status_shows_the_errors_of_a_set_that_fails_its_check() {
 #[test]
 fn down_works_when_an_unrelated_package_fails_its_set_check() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     write_manifest(app.path(), "crm", &[("ghost", "*")]);
     let refused = migrate("generate", app.path(), &["--package", "notes", "--name", "x"]);
@@ -696,7 +696,7 @@ fn generate_with_a_peer() {
 #[test]
 fn the_connection_of_down_has_recursive_triggers_on() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
     let probe = |sql: &str| ferrobase_data::connection::open(&file).unwrap().execute_batch(sql).unwrap();
@@ -718,7 +718,7 @@ fn the_connection_of_down_has_recursive_triggers_on() {
 #[test]
 fn down_refuses_the_core_package_and_an_unknown_target() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let core = migrate("down", app.path(), &["--data", text(data.path()), "--package", "ferrobase", "--to", "none"]);
     core.assert_code(1);
@@ -750,7 +750,7 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
 #[test]
 fn down_refuses_an_old_builtin_ledger() {
     let app = example_copy();
-    let data = tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
     let conn = ferrobase_data::connection::open(&file).unwrap();
@@ -770,7 +770,7 @@ fn down_refuses_an_old_builtin_ledger() {
 fn down_reads_the_peers_of_an_applied_rust_package_from_its_decl() {
     let app = example_copy();
     assert!(!app.path().join("packages/dav").exists(), "dav is a Rust package of the binary, with no directory");
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
     let dav = status["packages"].as_array().unwrap().iter().find(|entry| entry["package"] == "dav").unwrap_or_else(|| panic!("{status}"));
@@ -786,7 +786,7 @@ fn down_takes_the_target_with_or_without_the_sql_suffix() {
     add_pinned(app.path());
     generate(app.path(), &["--name", "add_pinned"]).assert_code(0);
     for target in [format!("{LAST}.sql"), LAST.to_string()] {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         drop(start_app(app.path(), data.path()));
         let reversed = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", &target, "--json"]);
         reversed.assert_code(0);
@@ -804,7 +804,7 @@ fn down_takes_the_target_with_or_without_the_sql_suffix() {
 #[tokio::test]
 async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     write_note(server.port(), data.path(), "n1", "first").await;
     drop(server);
@@ -818,7 +818,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     assert_eq!(written.stdout, "packages/notes/migrations/0006_add_pinned.sql\n");
     migrate("check", app.path(), &[]).assert_code(0);
 
-    let fresh = tempfile::tempdir().unwrap();
+    let fresh = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), fresh.path()));
     let server = start_app(app.path(), data.path());
     let notes = read_notes(server.port(), data.path()).await;
@@ -866,7 +866,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
 #[test]
 fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     add_pinned(app.path());
     generate(app.path(), &["--name", "add_pinned"]).assert_code(0);
@@ -889,7 +889,7 @@ fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
 #[tokio::test]
 async fn a_renamed_field_keeps_its_values_with_the_printed_rename_flag() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     write_note(server.port(), data.path(), "n1", "keep me").await;
     drop(server);
@@ -923,7 +923,7 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     edit_schema(app.path(), IMPORT, &format!("{IMPORT} date,"));
     edit_schema(app.path(), PRIVATE, &format!("{PRIVATE}\n            n: int(),"));
     generate(app.path(), &["--name", "add_n"]).assert_code(0);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     for (id, n) in [("n1", 1_000_000_000_000_000_i64), ("n2", 9_000_000_000_000_000)] {

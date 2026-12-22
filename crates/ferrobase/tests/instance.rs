@@ -11,7 +11,6 @@ use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
     copy_dir,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of},
-    private_dir,
     shard::example_copy_with_no_js_listener,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings};
@@ -36,7 +35,7 @@ impl Org {
     /// An org of `app`, built.
     fn of(app: tempfile::TempDir) -> Org {
         let prebuilt = prebuilt_of(app.path());
-        Org { app, prebuilt, data: private_dir(), supervisor: private_dir() }
+        Org { app, prebuilt, data: ferrobase_testlog::private_tempdir(), supervisor: ferrobase_testlog::private_tempdir() }
     }
 
     /// An org of a copy of the example, built.

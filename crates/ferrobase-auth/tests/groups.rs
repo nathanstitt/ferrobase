@@ -139,7 +139,7 @@ async fn an_update_is_checked_too() {
 fn the_trigger_comes_back() {
     assert!(TRIGGERS.iter().any(|(name, _)| *name == INSERT) && TRIGGERS.iter().any(|(name, _)| *name == UPDATE));
     assert!(PRIVATE_OBJECTS.contains(&INSERT) && PRIVATE_OBJECTS.contains(&UPDATE));
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("mode");
     let db = open_bare(dir.path());
     install(&db).expect("install");

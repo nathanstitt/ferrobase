@@ -465,7 +465,7 @@ mod tests {
     }
 
     fn package_json(text: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::write(dir.path().join("package.json"), text).unwrap();
         dir
     }

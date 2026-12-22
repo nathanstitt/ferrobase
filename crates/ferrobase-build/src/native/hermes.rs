@@ -136,7 +136,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_compiler_with_no_execute_permission_names_noexec_and_tmpdir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let path = dir.path().join("hermesc");
         std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
         let js = dir.path().join("bundle.js");

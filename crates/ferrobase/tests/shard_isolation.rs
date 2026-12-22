@@ -28,7 +28,6 @@ use std::{
 use common::{
     PUBLIC_URL, copy_dir,
     in_process::{convert_worker, prebuilt_of, process_log_routes},
-    private_dir,
     shard::{HttpConn, WebSocket, example_copy_with_no_js_listener, guarded, next_frame, supervisor_dir, text_of, websocket},
     token_for,
 };
@@ -99,7 +98,7 @@ impl Org {
     fn with_set(name: &'static str, set: Vec<(&'static str, String)>) -> Org {
         let sentry = SentryServer::start();
         let env = format!("FERROBASE_LOG_SENTRY_DSN={}\nFERROBASE_PKG_FBTEST_TOKEN=t1\n", sentry.dsn("orgkey"));
-        Org { name, data: private_dir(), supervisor: supervisor_dir(&env), sentry, set }
+        Org { name, data: ferrobase_testlog::private_tempdir(), supervisor: supervisor_dir(&env), sentry, set }
     }
 
     fn org(&self) -> OrgName {
@@ -176,7 +175,7 @@ impl Scene {
     /// A shard with the default settings: `shard.maxKeptRuntimes` is 32.
     fn start() -> Scene {
         let shard = Arc::new(Shard::new(ShardSettings::default(), process_log_routes().clone(), convert_worker()));
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let (http, listen) = (dir.path().join("http.sock"), dir.path().join("listen.sock"));
         ferrobase_log::spawn(serve_http(tokio::net::UnixListener::bind(&http).unwrap(), Arc::clone(&shard)));
         ferrobase_log::spawn(serve_listen(tokio::net::UnixListener::bind(&listen).unwrap(), Arc::clone(&shard)));

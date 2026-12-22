@@ -519,7 +519,7 @@ fn durations() {
 }
 
 fn js_manifest(window: &str) -> Result<(), ManifestError> {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let value = json!({
         "name": "notes", "version": "1.0.0", "description": "Notes", "peerVersions": {"ferrobase": "*"},
         "config": {"window": {"type": "duration", "default": window, "description": "x"}}

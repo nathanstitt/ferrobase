@@ -2274,7 +2274,7 @@ mod tests {
             assert_eq!(with.max_level_hint(), Some(want), "{given}, delivery off");
             // The other way: a delivery that opens after the build raises the hint (its spans pass at each level), and
             // the hint that the hold took at the build does not keep it low.
-            let data = data_dir();
+            let data = ferrobase_testlog::private_tempdir();
             delivery.open_database(data.path(), database(LevelFilter::INFO)).expect("the log database opens");
             assert_eq!(with.max_level_hint(), Some(LevelFilter::TRACE), "{given}, delivery on");
             delivery.stop();
@@ -2365,11 +2365,6 @@ mod tests {
         tracing::warn!(target: "ferrobase::server_code", message = "q\"x");
     }
 
-    fn data_dir() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt;
-        tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("a data directory")
-    }
-
     /// The messages in the log database of `data`.
     fn stored(data: &std::path::Path) -> Vec<String> {
         let file = std::fs::canonicalize(data).expect("the data directory").join("db").join("logs.sqlite");
@@ -2429,7 +2424,7 @@ mod tests {
         work: impl FnOnce(),
     ) -> (String, Vec<String>) {
         ferrobase_testlog::keep_call_sites_open();
-        let data = data_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let buffer = Buffer::default();
         let (delivery, parts) = delivery();
         let subscriber = subscriber_of(tracing_subscriber::EnvFilter::new(filter), format, buffer.writer(), false, Some(parts));
@@ -2507,7 +2502,7 @@ mod tests {
             tracing::info!("site-m5");
         }
         ferrobase_testlog::keep_call_sites_open();
-        let data = data_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let buffer = Buffer::default();
         let (delivery, parts) = delivery();
         let subscriber =
@@ -2577,7 +2572,7 @@ mod tests {
             ("info", LevelFilter::DEBUG, ["inf-m3"].as_slice(), ["dbg-m3", "inf-m3"].as_slice()),
             ("debug", LevelFilter::WARN, ["dbg-m3", "inf-m3"].as_slice(), [].as_slice()),
         ] {
-            let data = data_dir();
+            let data = ferrobase_testlog::private_tempdir();
             let buffer = Buffer::default();
             let (delivery, parts) = delivery();
             let subscriber =
@@ -2608,7 +2603,7 @@ mod tests {
     #[test]
     fn rustls_debug_reaches_no_output() {
         ferrobase_testlog::keep_call_sites_open();
-        let data = data_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let buffer = Buffer::default();
         let (delivery, parts) = delivery();
         let subscriber =
@@ -2645,7 +2640,7 @@ mod tests {
     fn a_filter_query_with_no_event_loses_no_line() {
         const NAME: &str = "tests::a_filter_query_with_no_event_loses_no_line";
         if std::env::var_os(QUERY_CHILD).is_some() {
-            let data = data_dir();
+            let data = ferrobase_testlog::private_tempdir();
             let buffer = Buffer::default();
             let (delivery, parts) = delivery();
             let subscriber = subscriber_of(

@@ -29,7 +29,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use common::{example_copy, exit_output, serve_command_public};
-use tls::{files, files_toml, private_dir, serve_tls_with, test_ca, write_private};
+use tls::{files, files_toml, serve_tls_with, test_ca, write_private};
 
 const TOKEN_ENV: (&str, &str) = ("FERROBASE_PKG_FBTEST_TOKEN", "t1");
 const SECURE_BIND: &str = "listeners.bind=fbtest.secure=127.0.0.1:0";
@@ -129,7 +129,7 @@ fn serial_of(stream: &TlsStream<TcpStream>) -> Vec<u8> {
 #[tokio::test]
 async fn a_starttls_listener_serves_tls() {
     let app = app_with(&["fbtest"]);
-    let (dir, data) = (private_dir(), private_dir());
+    let (dir, data) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (toml, root) = files_deployment(dir.path(), &["a.test", "mail.a.test"]);
     let (_server, ready, _log) = serve_tls_with(app.path(), data.path(), &toml, &["--set", SECURE_BIND], &[TOKEN_ENV]);
     let port = port_of(&ready, "fbtest.secure");
@@ -144,7 +144,7 @@ async fn a_starttls_listener_serves_tls() {
 #[tokio::test]
 async fn a_static_name_joins_the_domains() {
     let app = app_with(&["fbtest"]);
-    let (dir, data) = (private_dir(), private_dir());
+    let (dir, data) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (toml, root) = files_deployment(dir.path(), &["a.test", "mail.a.test"]);
     let env = [TOKEN_ENV, ("FERROBASE_PKG_FBTEST_TLS_NAME", "mail.a.test")];
     let (_server, ready, _log) = serve_tls_with(app.path(), data.path(), &toml, &["--set", SECURE_BIND], &env);
@@ -164,7 +164,7 @@ async fn a_static_name_joins_the_domains() {
 #[tokio::test]
 async fn files_mode_must_cover_a_static_name() {
     let app = app_with(&["fbtest"]);
-    let (dir, data) = (private_dir(), private_dir());
+    let (dir, data) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (toml, _root) = files_deployment(dir.path(), &["a.test", "mail.a.test"]);
     write_private(&data.path().join("ferrobase.toml"), toml.as_bytes());
     let mut command = serve_command_public(app.path(), data.path(), tls::PUBLIC_URL);
@@ -200,7 +200,7 @@ async fn renewed(log: &mut tls::StderrLog, name: &str) {
 async fn acme_with_only_static_names() {
     let app = app_with(&["fbtest"]);
     let acme = AcmeServer::start(Arc::new(SystemClock)).await;
-    let (dir, data) = (private_dir(), private_dir());
+    let (dir, data) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let root_file = dir.path().join("acme-root.pem");
     write_private(&root_file, acme.directory_root_pem().as_bytes());
     let env = [TOKEN_ENV, ("FERROBASE_PKG_FBTEST_TLS_NAME", "mail.a.test")];
@@ -223,7 +223,7 @@ async fn acme_with_only_static_names() {
 #[tokio::test]
 async fn class_l_refuses_a_flood() {
     let app = app_with(&["fbtest"]);
-    let (dir, data) = (private_dir(), private_dir());
+    let (dir, data) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (toml, _root) = files_deployment(dir.path(), &["a.test"]);
     let args = ["--set", SECURE_BIND, "--test-listen-limit", "2"];
     let (_server, ready, _log) = serve_tls_with(app.path(), data.path(), &toml, &args, &[TOKEN_ENV]);
@@ -253,7 +253,7 @@ const FBTEST_PACKAGE_JSON: &str =
 async fn dev_binds_plain() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let env_file = dir.path().join("token.env");
     std::fs::write(&env_file, "FERROBASE_PKG_FBTEST_TOKEN=t1\n").unwrap();
     std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -277,7 +277,7 @@ async fn dev_binds_plain() {
 #[tokio::test]
 async fn a_package_start_failure_ends_tls() {
     let app = app_with(&["fbfailprobe"]);
-    let (dir, data) = (private_dir(), private_dir());
+    let (dir, data) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let (toml, _root) = files_deployment(dir.path(), &["a.test"]);
     write_private(&data.path().join("ferrobase.toml"), toml.as_bytes());
     let mut command = serve_command_public(app.path(), data.path(), tls::PUBLIC_URL);

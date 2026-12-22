@@ -72,7 +72,7 @@ struct Fx {
 
 /// A database with the tables of the schema, and the calendars `A`, `B`, `C` and the lists `L`, `M`.
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let options = Options { clock: Arc::new(TestClock::at(NOW)), durability: Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();

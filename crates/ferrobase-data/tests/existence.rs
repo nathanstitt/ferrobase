@@ -142,7 +142,7 @@ struct Fx {
 
 /// A fresh database with the notes of [`Target`]; each case starts from the same state.
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     let options = Options {

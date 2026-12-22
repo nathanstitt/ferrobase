@@ -160,7 +160,7 @@ fn a_broken_app_at_start_gives_ready_with_failed_and_the_shell_page() {
 
 /// The last line of stdout of `ferrobase build --json` of `app`, as JSON.
 fn production_build(app: &Path) -> Value {
-    let out = dev::private_tempdir();
+    let out = ferrobase_testlog::private_tempdir();
     let output = finished(ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap(), "--json"]));
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let line = stdout.lines().last().unwrap_or_else(|| panic!("no stdout: {output:?}"));
@@ -858,7 +858,7 @@ fn the_help_of_native_says_what_it_does_and_has_no_experimental_label() {
 
 #[test]
 fn dev_starts_no_program() {
-    let programs = dev::private_tempdir();
+    let programs = ferrobase_testlog::private_tempdir();
     let mark = programs.path().join("started");
     let bin = programs.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
@@ -896,7 +896,7 @@ fn a_host_of_the_emulator_passes_only_with_native_android() {
 
 /// The `PATH` directory with a stand-in `adb` and `xcrun`: each prints a fixed output and records its arguments.
 fn device_programs() -> (tempfile::TempDir, PathBuf) {
-    let dir = dev::private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let record = dir.path().join("calls");
@@ -950,7 +950,7 @@ fn dev_device_with_a_bad_bundle_id_is_a_usage_error() {
 /// directory, the path of a CA directory that does not exist yet, and the file of the recorded calls.
 fn trust_programs() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let dir = dev::private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let record = dir.path().join("calls");
@@ -1145,7 +1145,7 @@ fn https_get(ca_pem: &str, port: u16, path: &str) -> (u16, String) {
 #[test]
 fn the_ready_line_has_the_tls_url_and_the_ca_url() {
     let (_dir, app, data) = dev_copy();
-    let ca = dev::private_tempdir();
+    let ca = ferrobase_testlog::private_tempdir();
     let server = tls_dev(&app, &data, &ca.path().join("ca"));
     let ready = &server.ready;
     let tls_url = ready["tlsUrl"].as_str().unwrap_or_else(|| panic!("no tlsUrl: {ready}"));
@@ -1173,7 +1173,7 @@ fn sha256_fingerprint(pem: &str) -> String {
 #[test]
 fn tls_port_0_takes_a_free_port() {
     let (_dir, app, data) = dev_copy();
-    let ca = dev::private_tempdir();
+    let ca = ferrobase_testlog::private_tempdir();
     let server = tls_dev(&app, &data, &ca.path().join("ca"));
     let tls_url = server.ready["tlsUrl"].as_str().unwrap_or_else(|| panic!("no tlsUrl: {}", server.ready)).to_string();
     let port: u16 = tls_url.rsplit(':').next().unwrap().parse().unwrap();

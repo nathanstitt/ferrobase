@@ -125,7 +125,7 @@ fn open_with(limits: HookLimits) -> Fx {
 /// Opens with `options`; its `on_commit` is replaced by the recorder of the fixture.
 fn open_options(mut options: Options) -> Fx {
     events::start();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
@@ -624,7 +624,7 @@ fn a_transaction_with_no_change_makes_no_commit() {
 /// batch and for an explicit transaction.
 #[test]
 fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let file = dir.path().join("data").join("data.sqlite");
     let seen: Arc<Mutex<Vec<i64>>> = Arc::default();
     let sink = seen.clone();

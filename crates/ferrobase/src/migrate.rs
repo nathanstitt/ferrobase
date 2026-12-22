@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     fn write_new_never_overwrites_and_leaves_no_temporary_file() {
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::write(dir.path().join("0002_x.sql"), "old").expect("write");
         assert!(write_new(dir.path(), "0002_x.sql", "new").is_err());
         assert_eq!(std::fs::read_to_string(dir.path().join("0002_x.sql")).expect("read"), "old");

@@ -22,7 +22,6 @@ use std::{
 use common::{
     PUBLIC_URL, copy_dir,
     in_process::{convert_worker, prebuilt_of},
-    private_dir,
     shard::{HttpConn, WebSocket, example_copy_with_no_js_listener, guarded, next_frame, supervisor_dir, websocket},
     token_for,
 };
@@ -68,7 +67,7 @@ struct Org {
 
 impl Org {
     fn new(name: &str) -> Org {
-        Org { name: name.to_string(), data: private_dir(), supervisor: supervisor_dir("") }
+        Org { name: name.to_string(), data: ferrobase_testlog::private_tempdir(), supervisor: supervisor_dir("") }
     }
 
     fn org(&self) -> OrgName {
@@ -115,7 +114,7 @@ impl Scene {
             ShardSeams::default(),
             Arc::new(clock.clone()),
         ));
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let socket = dir.path().join("http.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         ferrobase_log::spawn(serve_http(listener, Arc::clone(&shard)));

@@ -38,7 +38,7 @@ pub fn example_copy_with_no_js_listener() -> tempfile::TempDir {
 
 /// A private directory of a supervisor with the env file `supervisor.env` (mode 0600) that holds `text`.
 pub fn supervisor_dir(text: &str) -> tempfile::TempDir {
-    let dir = super::private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let env = dir.path().join("supervisor.env");
     std::fs::write(&env, text).unwrap();
     std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();

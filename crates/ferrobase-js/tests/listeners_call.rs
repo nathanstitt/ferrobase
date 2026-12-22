@@ -10,7 +10,6 @@ use crate::support;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -188,7 +187,7 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),

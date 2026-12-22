@@ -38,7 +38,7 @@ pub fn notes_schema(analyzer: Analyzer) -> Schema {
 /// A database in a temporary directory with the tables of `schema` (the `_doc` layout and the search
 /// objects for a collection with `search`), made on the writer connection as the migration runner does.
 pub fn search_db(schema: Schema, options: Options) -> (tempfile::TempDir, Database) {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let sql = super::support::ddl(&schema);
     let db = Database::open(&dir.path().join("data"), schema, options).expect("open");
     db.with_writer(move |conn| conn.execute_batch(&sql)).expect("writer").expect("tables");

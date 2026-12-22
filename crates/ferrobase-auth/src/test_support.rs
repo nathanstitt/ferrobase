@@ -225,7 +225,7 @@ impl TestHome {
     /// When the directory cannot be made.
     #[must_use]
     pub fn new() -> TestHome {
-        let dir = tempfile::Builder::new().prefix("fbhome").tempdir_in("/tmp").expect("a home directory of the test in /tmp");
+        let dir = ferrobase_testlog::private_tempdir_in_with_prefix(std::path::Path::new("/tmp"), "fbhome");
         let home = TestHome { dir };
         std::fs::create_dir(home.runtime_dir()).expect("the runtime directory of the test");
         std::fs::set_permissions(home.runtime_dir(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("chmod");
@@ -467,7 +467,7 @@ impl TestAuth {
     ///
     /// When a part does not start: this is a test helper.
     pub async fn start(patch: SettingsPatch) -> TestAuth {
-        let dir = tempfile::tempdir().expect("a temporary directory");
+        let dir = ferrobase_testlog::private_tempdir();
         TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None, None)
             .await
             .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
@@ -481,7 +481,7 @@ impl TestAuth {
     ///
     /// As [`TestAuth::start`].
     pub async fn start_with_mailer(patch: SettingsPatch, mailer: Arc<dyn Mailer>) -> TestAuth {
-        let dir = tempfile::tempdir().expect("a temporary directory");
+        let dir = ferrobase_testlog::private_tempdir();
         TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None, Some(mailer))
             .await
             .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
@@ -493,7 +493,7 @@ impl TestAuth {
     ///
     /// As [`TestAuth::start`].
     pub async fn start_without_test_routes(patch: SettingsPatch) -> TestAuth {
-        let dir = tempfile::tempdir().expect("a temporary directory");
+        let dir = ferrobase_testlog::private_tempdir();
         TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false, None, None)
             .await
             .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))

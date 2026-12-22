@@ -26,13 +26,6 @@ const PUBLIC_URL: &str = "http://localhost";
 /// The id of a row of `_package_ops` that a test writes as a process that died would leave it.
 const CRASHED: &str = "01MA2F0000000000000000CRSH";
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A copy of the fixture (the app and the operator directories) and an empty data directory.
 struct Fixture {
     root: tempfile::TempDir,
@@ -41,11 +34,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
-        Fixture { root, data: private_dir() }
+        Fixture { root, data: ferrobase_testlog::private_tempdir() }
     }
 
     fn app(&self) -> PathBuf {
@@ -543,7 +536,7 @@ async fn sighup_runs_a_base_set_change_as_an_operation() {
 
     // The twin with `--prebuilt`: the build of the app without `more`.
     let fixture = Fixture::new();
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let built = ferrobase(&["build", "--app", fixture.app().to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     let mut serving = fixture.serve(&[], &["--prebuilt", out.path().to_str().unwrap()]);
@@ -607,7 +600,7 @@ fn the_start_removes_only_ulid_directories() {
     let (built, linked) = ("01MA2F0000000000000000ABC1", "01MA2F0000000000000000ABC2");
     std::fs::create_dir(ops.join(built)).unwrap();
     std::fs::write(ops.join(built).join("index.html"), "old").unwrap();
-    let outside = private_dir();
+    let outside = ferrobase_testlog::private_tempdir();
     std::fs::write(outside.path().join("kept.txt"), "kept").unwrap();
     std::os::unix::fs::symlink(outside.path(), ops.join(linked)).unwrap();
     std::fs::create_dir(ops.join("keep")).unwrap();

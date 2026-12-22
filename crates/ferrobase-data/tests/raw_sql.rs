@@ -201,7 +201,7 @@ fn long_limits() -> HookLimits {
 /// ("one") with the line `l1` is there, as commit 1.
 fn open_options(mut options: Options) -> Fx {
     events::start();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));

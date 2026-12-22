@@ -17,7 +17,7 @@ fn repo_root() -> PathBuf {
 
 /// A generated app with its `node_modules`, in a new temporary directory.
 fn app() -> (tempfile::TempDir, PathBuf) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     write_app(&app, &Spec { routes: KIND_ROUTES, seed: 1 }).unwrap();
     link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {
@@ -44,7 +44,7 @@ fn options(platform: Platform) -> NativeOptions {
 
 /// The plain JavaScript of the native bundle of `app`: `bundle.js` of a build into a new directory.
 async fn bundle(app: &Path, options: &NativeOptions) -> Result<String, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("native");
     build_native(app, &dir, options).await?;
     Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
@@ -138,7 +138,7 @@ async fn the_schema_version_is_a_define() {
         assert!(without.contains("__FERROBASE_SCHEMA_VERSION__"), "{name}: the global is not replaced without a schema version");
         let app = app.as_path();
         let id = |options: NativeOptions| async move {
-            let out = tempfile::tempdir().unwrap();
+            let out = ferrobase_testlog::private_tempdir();
             build_native(app, &out.path().join("native"), &options).await.unwrap().manifest.bundle_id
         };
         let first = id(with.clone()).await;
@@ -709,7 +709,7 @@ async fn fixture_bundle_builds_for_each_platform() {
     assert!(vite_config.contains("name: 'Fixture',"), "vite.config.ts: native.app.name is not 'Fixture'");
     for platform in [Platform::Ios, Platform::Android] {
         let name = platform.as_str();
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let hbc = work.path().join("hbc");
         let hermes =
             NativeOptions { minify: true, bytecode: Bytecode::Hermes(HermesCompiler { path: hermesc.clone() }), ..options(platform) };

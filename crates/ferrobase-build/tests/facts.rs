@@ -36,9 +36,9 @@ const ROUTE_MARKERS: [&str; 5] =
 
 #[tokio::test]
 async fn each_route_file_is_its_own_chunk_and_the_entry_has_no_route_code() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), app.path());
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let out = out.path();
     let output =
         ferrobase_build::build_web(app.path(), out, &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await.unwrap();
@@ -212,9 +212,9 @@ fn ms(d: Duration) -> String {
 /// A module that a plugin gives as JavaScript is not transformed again: TypeScript in it is a parse error.
 #[tokio::test]
 async fn a_module_loaded_as_javascript_skips_the_typescript_transform() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     std::fs::write(app.path().join("index.tsx"), "export const a: number = 1\n").unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let id = app.path().canonicalize().unwrap().join("index.tsx").display().to_string();
     let map = "{\"version\":3,\"sources\":[],\"names\":[],\"mappings\":\"\"}".to_string();
 
@@ -238,7 +238,7 @@ async fn a_module_loaded_as_javascript_skips_the_typescript_transform() {
 #[tokio::test]
 async fn a_pre_transformed_module_gives_the_same_output_unless_it_has_an_enum() {
     async fn build(app: &Path, modules: Option<TransformedModules>) -> String {
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let mut options = synthetic_options(app, out.path(), false);
         options.minify = Some(rolldown::RawMinifyOptions::Bool(false));
         let plugins = modules.into_iter().map(rolldown::plugin::__inner::Pluginable::new_shared).collect();
@@ -249,7 +249,7 @@ async fn a_pre_transformed_module_gives_the_same_output_unless_it_has_an_enum() 
         ("enum", "export enum Size { Small = 'small-value', Large = 'large-value' }\n", false),
         ("object", "export const Size = { Small: 'small-value', Large: 'large-value' } as const\n", true),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap();
         std::fs::write(app.join("size.ts"), declaration).unwrap();
         std::fs::write(
@@ -276,7 +276,7 @@ async fn a_pre_transformed_module_gives_the_same_output_unless_it_has_an_enum() 
 async fn measure_the_cache_seam_on_300_modules() {
     const MODULES: usize = 300;
     const RUNS: usize = 5;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     std::fs::create_dir_all(&app).unwrap();
     let files = write_synthetic_app(&app, MODULES);
@@ -344,9 +344,9 @@ async fn measure_the_cache_seam_on_300_modules() {
 
     // 6. For scale: the web build of the One fixture (5 route files, One and react-native-web), whose time
     // is almost all in `node_modules`, where no TypeScript transform runs.
-    let one_app = tempfile::tempdir().unwrap();
+    let one_app = ferrobase_testlog::private_tempdir();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), one_app.path());
-    let one_out = tempfile::tempdir().unwrap();
+    let one_out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(one_app.path(), one_out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
         .await
         .unwrap();
@@ -451,7 +451,7 @@ async fn server_module(app: &Path) -> (String, String) {
 
 #[tokio::test]
 async fn rolldown_keeps_an_external_import_of_ferrobase_server_in_an_es_module() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     let (code, _) = server_module(&app.path().canonicalize().unwrap()).await;
     println!("{code}");
     assert!(code.contains("from \"ferrobase:server\"") || code.contains("from 'ferrobase:server'"), "{code}");
@@ -460,7 +460,7 @@ async fn rolldown_keeps_an_external_import_of_ferrobase_server_in_an_es_module()
 
 #[tokio::test]
 async fn a_source_map_without_sources_content_maps_a_position_to_its_typescript_line() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     let (code, map) = server_module(&app.path().canonicalize().unwrap()).await;
     let parsed: serde_json::Value = serde_json::from_str(&map).unwrap();
     assert!(parsed.get("sourcesContent").is_none_or(serde_json::Value::is_null), "{map}");

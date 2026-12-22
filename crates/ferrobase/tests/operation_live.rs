@@ -10,7 +10,6 @@ use crate::common;
 
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, mpsc::Receiver},
@@ -31,13 +30,6 @@ fn cli_actor() -> String {
     format!("cli:{}", ferrobase_auth::control::own_uid())
 }
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A copy of the fixture (the app and the operator directories) and an empty data directory.
 struct Fixture {
     root: tempfile::TempDir,
@@ -46,11 +38,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
-        Fixture { root, data: private_dir() }
+        Fixture { root, data: ferrobase_testlog::private_tempdir() }
     }
 
     fn app(&self) -> PathBuf {
@@ -969,7 +961,7 @@ async fn a_task_panic_after_the_commit_ends_done_with_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_prebuilt_server_refuses_an_operation() {
     let fixture = Arc::new(Fixture::new());
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let web = out.path().join("web");
     let built = ferrobase(&["build", "--app", fixture.app().to_str().unwrap(), "--out", web.to_str().unwrap()]).output().unwrap();
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
@@ -1116,7 +1108,7 @@ CREATE INDEX \"ix_notes_results:_seq\" ON \"notes_results\" (\"_seq\");";
     /// old pool until it ends (the drain waits for that count). No restart of the runner and no recovery of jobs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jobs_follow_the_current_pool() {
-        let dir = super::private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let options = Options { durability: Durability::Off, clock: Arc::new(TestClock::at(1_767_225_600_000)), ..Options::default() };
         let db = Arc::new(Database::open(&dir.path().join("data"), schema(), options).unwrap());
         db.with_writer(|conn| conn.execute_batch(DDL)).unwrap().unwrap();

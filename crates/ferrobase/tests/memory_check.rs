@@ -16,13 +16,9 @@ fn level(root: &Path, path: &str, max: &str, current: &str, inactive_file: u64) 
     std::fs::write(dir.join("memory.stat"), format!("anon 1\ninactive_file {inactive_file}\nactive_file 7\n")).expect("stat");
 }
 
-fn tree() -> tempfile::TempDir {
-    tempfile::tempdir().expect("tempdir")
-}
-
 #[test]
 fn the_tightest_cgroup_of_the_path_counts() {
-    let root = tree();
+    let root = ferrobase_testlog::private_tempdir();
     level(root.path(), "app.slice", "600", "100", 0);
     level(root.path(), "app.slice/svc.service", "1000", "100", 0);
     // The service has 900 left, its slice has 500 left.
@@ -42,7 +38,7 @@ fn the_tightest_cgroup_of_the_path_counts() {
 
 #[test]
 fn the_page_cache_is_not_used_memory() {
-    let root = tree();
+    let root = ferrobase_testlog::private_tempdir();
     level(root.path(), "svc", "1000", "900", 800);
     assert_eq!(cgroup_free(root.path(), "0::/svc\n"), Some(900));
     level(root.path(), "svc", "1000", "900", 0);
@@ -51,7 +47,7 @@ fn the_page_cache_is_not_used_memory() {
 
 #[test]
 fn the_cgroup_lowers_the_meminfo_value() {
-    let root = tree();
+    let root = ferrobase_testlog::private_tempdir();
     level(root.path(), "svc", "1073741824", "536870912", 0);
     let text = meminfo(2_048_000);
     assert_eq!(free_with_cgroup(&text, root.path(), "0::/svc\n"), Some(536_870_912));

@@ -21,7 +21,7 @@ use std::{
     sync::mpsc::Receiver,
 };
 
-use common::{Server, copy_dir, ferrobase, private_dir};
+use common::{Server, copy_dir, ferrobase};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
@@ -68,7 +68,7 @@ struct Fixture {
 impl Fixture {
     /// `listed`: the app's `package.json` lists the native module.
     fn new(listed: bool) -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         let app = root.path().join("app");
@@ -80,7 +80,7 @@ impl Fixture {
         std::fs::write(extra.join("manifest.ts"), EXTRA_MANIFEST).unwrap();
         std::fs::create_dir_all(extra.join("routes")).unwrap();
         std::fs::write(extra.join("routes/index.tsx"), EXTRA_ROUTE).unwrap();
-        let fixture = Fixture { root, data: private_dir() };
+        let fixture = Fixture { root, data: ferrobase_testlog::private_tempdir() };
         fixture.list_module(listed);
         fixture
     }

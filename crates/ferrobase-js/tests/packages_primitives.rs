@@ -217,7 +217,7 @@ fn stack(notes: &str, crm: &str) -> Stack {
     bundle.grants = PackageGrants::app_code([name("notes"), name("crm")]);
     let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings(), timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     let options = Options {
         durability: Durability::Off,

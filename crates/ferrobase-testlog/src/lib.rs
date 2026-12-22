@@ -12,11 +12,14 @@
 //!
 //! [`hello`] reads the ALPN protocols that a TLS client offers (the tests of the clients that speak HTTP/1.1 only).
 //! [`child`] starts a child that holds a copy of the descriptor of a file (the tests of the file locks).
+//! [`temp`] makes the temporary directories of the tests, mode 0700 ([`private_tempdir`]).
 
 pub mod child;
 pub mod hello;
+pub mod temp;
 
 pub use child::ChildWithCopy;
+pub use temp::{private_tempdir, private_tempdir_in, private_tempdir_in_with_prefix, private_tempdir_with_prefix};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

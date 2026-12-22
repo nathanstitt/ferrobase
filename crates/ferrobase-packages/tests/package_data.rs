@@ -97,7 +97,7 @@ struct Fx {
 
 /// A database with alice's deal `d-alice` and bob's deal `d-bob`.
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let schema = schema();
     let db =

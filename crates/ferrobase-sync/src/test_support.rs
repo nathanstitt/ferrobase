@@ -1740,7 +1740,7 @@ async fn start_with_options(
     tombstone_retention: Option<Duration>,
     code: Option<Code<'_>>,
 ) -> TestServer {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
     let (pool, hook_timer) = code.map_or((None, None), |(pool, timer)| (Some(pool), timer));
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
@@ -1810,7 +1810,7 @@ impl TestServer {
         let authenticator = authenticate(&hub, &self.database);
         let (port, serve, current) = listen(&hub).await;
         let database = self.database.clone();
-        TestServer { port, hub, database, authenticator, serve, current, reopen: None, _dir: tempfile::tempdir().unwrap() }
+        TestServer { port, hub, database, authenticator, serve, current, reopen: None, _dir: ferrobase_testlog::private_tempdir() }
     }
 
     /// Starts the backend again in the process, as `ferrobase dev` does: the hub closes each socket with

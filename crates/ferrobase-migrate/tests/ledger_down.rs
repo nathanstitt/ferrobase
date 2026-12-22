@@ -114,8 +114,7 @@ fn a_data_step_with_a_down_and_no_module_is_refused() {
 
 #[test]
 fn an_old_ledger_stops_the_runner() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("old.sqlite");
     {
         let conn = ferrobase_data::connection::open(&path).expect("open");
@@ -149,8 +148,7 @@ fn builtin() -> PackageMigrations {
 
 /// A 0700 directory with a file database that holds the ledger of an older Ferrobase.
 fn old_builtin_database() -> (tempfile::TempDir, std::path::PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("old.sqlite");
     ferrobase_data::connection::open(&path).expect("open").execute_batch(OLD_BUILTIN_LEDGER).expect("old ledger");
     (dir, path)

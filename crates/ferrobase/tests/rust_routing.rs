@@ -12,7 +12,6 @@
 use crate::common;
 
 use std::io::{BufRead as _, BufReader};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::Receiver;
@@ -70,12 +69,6 @@ fn crm_app() -> tempfile::TempDir {
     let app = fbtest_app();
     js_package(app.path(), "crm", &["/fbalias", "/api", "plain"]);
     app
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 /// A server of `ferrobase serve` and the receiver of each line of its stderr, as JSON.
@@ -195,7 +188,7 @@ fn sighup(server: &Server) {
 #[test]
 fn the_web_shell_answers_each_method() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     for method in ["PROPFIND", "REPORT", "PUT", "DELETE"] {
         let (status, body) = send(&logged.server, method, "/", None);
@@ -213,7 +206,7 @@ fn the_web_shell_answers_each_method() {
 #[test]
 fn a_claim_serves_the_package_and_a_browser_gets_the_page() {
     let app = crm_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(json_of(send(&logged.server, "PROPFIND", "/fbalias/x", None)), claimed("/fbalias/x", "PROPFIND"));
     assert_eq!(json_of(send(&logged.server, "GET", "/fbalias/x", Some(BASIC))), claimed("/fbalias/x", "GET"));
@@ -236,7 +229,7 @@ fn a_claim_serves_the_package_and_a_browser_gets_the_page() {
 #[test]
 fn a_refused_claim_logs_once_and_serves_the_shell() {
     let app = crm_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     for _ in 0..3 {
         assert_eq!(json_of(send(&logged.server, "PROPFIND", "/fbalias/x", None)), claimed("/fbalias/x", "PROPFIND"));
@@ -257,7 +250,7 @@ fn a_refused_claim_logs_once_and_serves_the_shell() {
 #[test]
 fn the_transport_rule_holds_on_a_claimed_path() {
     let app = crm_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(json_of(send(&logged.server, "PROPFIND", "/fbalias/x", Some(BASIC))), claimed("/fbalias/x", "PROPFIND"));
     drop(logged.stop());
@@ -269,7 +262,7 @@ fn the_transport_rule_holds_on_a_claimed_path() {
 fn two_equal_claims_keep_the_first() {
     let app = crm_app();
     js_package(app.path(), "crm2", &["/fbalias"]);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     for _ in 0..2 {
         assert_eq!(json_of(send(&logged.server, "PROPFIND", "/fbalias/x", None)), claimed("/fbalias/x", "PROPFIND"));
@@ -284,7 +277,7 @@ fn two_equal_claims_keep_the_first() {
 #[test]
 fn a_reload_changes_the_claims() {
     let app = crm_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     for _ in 0..2 {
         assert_eq!(json_of(send(&logged.server, "PROPFIND", "/fbalias/x", None)), claimed("/fbalias/x", "PROPFIND"));
@@ -310,7 +303,7 @@ fn a_reload_changes_the_claims() {
 #[test]
 fn an_inactive_package_claim_is_503() {
     let app = crm_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[]);
     let (status, body) = json_of(send(&logged.server, "PROPFIND", "/fbalias/x", None));
     assert_eq!((status, &body["error"]["code"]), (503, &json!("package_inactive")), "{body}");
@@ -324,7 +317,7 @@ fn an_inactive_package_claim_is_503() {
 fn echo_of_calls_one_package() {
     let app = crm_app();
     js_package(app.path(), "crm2", &[]);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(
         json_of(send(&logged.server, "GET", "/api/fbtest/echo-of?package=crm2&text=a", None)),

@@ -96,7 +96,7 @@ fn bundle_dir(work: &Path) -> std::path::PathBuf {
 
 #[test]
 fn an_import_copies_the_bundle_and_writes_the_manifest() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     let native = hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "first", 99);
     let store = open_store(&work.path().join("data"));
@@ -124,7 +124,7 @@ fn an_import_copies_the_bundle_and_writes_the_manifest() {
 
 #[test]
 fn a_second_import_copies_nothing() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "android", Some(FINGERPRINT), "first", 99);
     let store = open_store(&work.path().join("data"));
@@ -140,7 +140,7 @@ fn a_second_import_copies_nothing() {
 
 #[test]
 fn a_changed_file_is_ota_bundle_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "first", 99);
     let asset = bundle.join(asset_path("ios"));
@@ -156,7 +156,7 @@ fn a_changed_file_is_ota_bundle_invalid() {
 
 #[test]
 fn an_extra_file_is_ota_bundle_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "first", 99);
     std::fs::write(bundle.join("extra.txt"), "x").unwrap();
@@ -173,7 +173,7 @@ fn an_extra_file_is_ota_bundle_invalid() {
 
 #[test]
 fn a_bundle_with_no_fingerprint_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "ios", None, "first", 99);
     let store = open_store(&work.path().join("data"));
@@ -185,7 +185,7 @@ fn a_bundle_with_no_fingerprint_is_refused() {
 
 #[test]
 fn plain_js_is_refused_without_the_flag_and_taken_with_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     let native = plain_bundle(&bundle, "ios", Some(FINGERPRINT), "plain");
     let store = open_store(&work.path().join("data"));
@@ -200,7 +200,7 @@ fn plain_js_is_refused_without_the_flag_and_taken_with_it() {
 
 #[test]
 fn a_bundle_with_10_001_files_is_ota_limit() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     let mut native = hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "many", 99);
     let empty = FileEntry { bytes: 0, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into() };
@@ -221,7 +221,7 @@ fn a_bundle_with_10_001_files_is_ota_limit() {
 
 #[test]
 fn an_update_that_was_changed_in_the_store_does_not_verify() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "first", 99);
     let store = open_store(&work.path().join("data"));
@@ -244,7 +244,7 @@ fn an_update_that_was_changed_in_the_store_does_not_verify() {
 
 #[test]
 fn the_same_files_under_two_fingerprints_are_two_updates() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let first = work.path().join("first");
     let second = work.path().join("second");
@@ -263,7 +263,7 @@ fn the_same_files_under_two_fingerprints_are_two_updates() {
 
 #[test]
 fn a_release_adds_to_the_list_and_is_current() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let empty = Store::open(&work.path().join("empty"));
     assert_eq!(
@@ -300,7 +300,7 @@ fn a_release_adds_to_the_list_and_is_current() {
 
 #[test]
 fn index_json_has_the_form_of_the_spec() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let dir = work.path().join("first");
     std::fs::create_dir_all(&dir).unwrap();
@@ -342,7 +342,7 @@ fn index_json_has_the_form_of_the_spec() {
 
 #[test]
 fn the_11th_release_removes_the_oldest_that_is_not_current_and_its_directory() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let all: Vec<String> = (0..=MAX_RELEASES)
         .map(|n| import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, &format!("r{n}"), Source::Publish))
@@ -363,7 +363,7 @@ fn the_11th_release_removes_the_oldest_that_is_not_current_and_its_directory() {
 /// keeps the list; the next release makes its own update current and removes the oldest.
 #[test]
 fn the_current_release_is_never_removed() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let full: Vec<String> = (0..MAX_RELEASES)
         .map(|n| import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, &format!("r{n}"), Source::Publish))
@@ -390,7 +390,7 @@ fn the_current_release_is_never_removed() {
 
 #[test]
 fn a_publish_of_a_listed_update_only_moves_current() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let first = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "first", Source::Serve);
     let second = import(&store, work.path(), "ios", FINGERPRINT, "second");
@@ -415,7 +415,7 @@ fn a_publish_of_a_listed_update_only_moves_current() {
 
 #[test]
 fn a_serve_release_of_a_listed_update_changes_nothing() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let first = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "first", Source::Serve);
     let second = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "second", Source::Serve);
@@ -438,7 +438,7 @@ fn a_serve_release_of_a_listed_update_changes_nothing() {
 #[test]
 fn a_new_fingerprint_of_publish_sets_the_others_inactive_and_a_publish_sets_one_active_again() {
     const THIRD: &str = "fedcba9876543210fedc";
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let old = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "old", Source::Serve);
     let other = import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "other", Source::Serve);
@@ -476,7 +476,7 @@ fn a_new_fingerprint_of_publish_sets_the_others_inactive_and_a_publish_sets_one_
 
 #[test]
 fn channel_17_is_ota_limit() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let id = import(&store, work.path(), "ios", FINGERPRINT, "one");
     for n in 0..MAX_CHANNELS {
@@ -508,7 +508,7 @@ fn a_channel_name_follows_the_pattern() {
 
 #[test]
 fn an_update_with_no_release_is_swept_by_the_next_change() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let x = import(&store, work.path(), "ios", FINGERPRINT, "x");
     let y = import(&store, work.path(), "ios", FINGERPRINT, "y");
@@ -526,7 +526,7 @@ fn an_update_with_no_release_is_swept_by_the_next_change() {
 
 #[test]
 fn an_index_that_does_not_parse_is_ota_store_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let id = import(&store, work.path(), "ios", FINGERPRINT, "one");
     store.release(&production(), &id, Source::Serve, NOW).unwrap();
@@ -562,7 +562,7 @@ fn an_index_that_does_not_parse_is_ota_store_invalid() {
 /// platform and fingerprint, with its own bundle id, and `releasedAt` and `bundleId` have their strict forms.
 #[test]
 fn an_index_that_names_a_missing_or_misfiled_update_is_ota_store_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let id = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "one", Source::Serve);
     let path = store.root().join("index.json");
@@ -601,7 +601,7 @@ fn an_index_that_names_a_missing_or_misfiled_update_is_ota_store_invalid() {
 #[test]
 fn a_release_whose_update_directory_is_missing_is_replaced_by_the_next_release_of_its_line() {
     for source in [Source::Publish, Source::Serve] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let store = open_store(&work.path().join("data"));
         let beta: Channel = "beta".parse().unwrap();
         let a = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "a", Source::Publish);
@@ -634,7 +634,7 @@ fn a_release_whose_update_directory_is_missing_is_replaced_by_the_next_release_o
 /// Final review, S4: a damage of another kind (a `native.json` of another update) still stops a publish, as before.
 #[test]
 fn a_misfiled_update_still_stops_a_release() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let a = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "a", Source::Publish);
     std::fs::write(store.update_dir(&a).join("native.json"), "{").unwrap();
@@ -644,7 +644,7 @@ fn a_misfiled_update_still_stops_a_release() {
 
 #[test]
 fn an_index_of_format_2_is_ota_store_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     std::fs::create_dir_all(store.root()).unwrap();
     std::fs::write(
@@ -689,7 +689,7 @@ fn three_releases(store: &Store, work: &Path) -> [String; 3] {
 
 #[test]
 fn rollback_takes_the_release_before_current() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let [a, b, c] = three_releases(&store, work.path());
     let released = store.rollback(&production(), Platform::Android, None, None).unwrap();
@@ -709,7 +709,7 @@ fn rollback_takes_the_release_before_current() {
 
 #[test]
 fn rollback_to_names_a_release() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let [a, _, c] = three_releases(&store, work.path());
     assert_eq!(store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap().current, a);
@@ -725,7 +725,7 @@ fn rollback_to_names_a_release() {
 
 #[test]
 fn rollback_with_no_earlier_release_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     // No line at all.
     let error = store.rollback(&production(), Platform::Android, None, None).unwrap_err();
@@ -746,7 +746,7 @@ fn rollback_with_no_earlier_release_is_refused() {
 
 #[test]
 fn rollback_to_an_unknown_update_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     three_releases(&store, work.path());
     // A serve release: a new line of a publish would retire the line of FINGERPRINT (review of Task 15, item 2).
@@ -761,7 +761,7 @@ fn rollback_to_an_unknown_update_is_refused() {
 
 #[test]
 fn rollback_needs_a_fingerprint_when_two_are_active() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let [_, b, _] = three_releases(&store, work.path());
     // Serve releases: a new line of a publish would retire the line of FINGERPRINT (review of Task 15, item 2).
@@ -782,7 +782,7 @@ fn rollback_needs_a_fingerprint_when_two_are_active() {
 
 #[test]
 fn retire_sets_active_false() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let [_, _, c] = three_releases(&store, work.path());
     store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
@@ -804,7 +804,7 @@ fn retire_sets_active_false() {
 
 #[test]
 fn import_and_release_imports_and_releases_in_one_change() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let dir = work.path().join("one");
     std::fs::create_dir_all(&dir).unwrap();
@@ -832,7 +832,7 @@ fn import_and_release_imports_and_releases_in_one_change() {
 
 #[test]
 fn a_publish_of_a_bundle_that_uses_media_to_a_maps_record_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
     let media = ios_bundle(work.path(), FINGERPRINT, "media", &["media"]);
@@ -854,7 +854,7 @@ fn a_publish_of_a_bundle_that_uses_media_to_a_maps_record_is_refused() {
 
 #[test]
 fn a_record_of_all_takes_any_bundle() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
     store.import(&ios_bundle(work.path(), FINGERPRINT, "many", &["maps", "media", "web"]), PlainJs::Refuse).unwrap();
@@ -863,7 +863,7 @@ fn a_record_of_all_takes_any_bundle() {
 
 #[test]
 fn an_ios_fingerprint_with_no_record_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), None);
     let error = store.import(&ios_bundle(work.path(), FINGERPRINT, "one", &[]), PlainJs::Refuse).unwrap_err();
@@ -879,7 +879,7 @@ fn an_ios_fingerprint_with_no_record_is_refused() {
 
 #[test]
 fn a_second_record_of_one_fingerprint_is_refused_unless_equal() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
     let path = store.root().join(format!("binaries/ios/{FINGERPRINT}.json"));
@@ -901,7 +901,7 @@ fn a_second_record_of_one_fingerprint_is_refused_unless_equal() {
 /// each such release. After the operator retires the line, the replace is done.
 #[test]
 fn a_replace_that_a_live_release_does_not_fit_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
     let dir = ios_bundle(work.path(), FINGERPRINT, "maps", &["maps"]);
@@ -927,7 +927,7 @@ fn a_replace_that_a_live_release_does_not_fit_is_refused() {
 
 #[test]
 fn a_record_that_does_not_read_is_ios_link_set_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     let dir = store.root().join("binaries/ios");
     std::fs::create_dir_all(&dir).unwrap();
@@ -947,7 +947,7 @@ fn a_debug_and_a_release_binary_register_two_records() {
     let release = ferrobase_build::fingerprint(&fixture, Platform::Ios, version).unwrap().value;
     let debug = ferrobase_build::debug_fingerprint(&fixture, Platform::Ios, version).unwrap().value;
     assert_ne!(release, debug);
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     store.register_ios_binary(&release, &groups(&["maps"])).unwrap();
     store.register_ios_binary(&debug, &LinkedSet::All).unwrap();
@@ -963,7 +963,7 @@ fn a_debug_and_a_release_binary_register_two_records() {
 /// file `generation` that a server reads for each request; a call that changes nothing keeps it.
 #[test]
 fn each_change_bumps_the_generation() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     let generation = |expected: u64| {
         let index = store.read_index().unwrap();
@@ -998,7 +998,7 @@ fn each_change_bumps_the_generation() {
 /// behind: the next call under the lock writes it again, also when it changes nothing else.
 #[test]
 fn a_call_under_the_lock_repairs_a_stale_generation_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     let [a, ..] = three_releases(&store, work.path());
     assert_eq!(store.generation().unwrap().number, 3);
@@ -1017,7 +1017,7 @@ fn a_call_under_the_lock_repairs_a_stale_generation_file() {
 /// that does not exist is not made.
 #[test]
 fn the_reconcile_writes_a_generation_file_that_is_older_than_the_index() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let store = Store::open(&data);
     store.reconcile_generation().unwrap();
@@ -1042,7 +1042,7 @@ fn the_reconcile_writes_a_generation_file_that_is_older_than_the_index() {
 /// Review of Task 13, finding 4: a rollback of a retired line is `line_retired`, with a fingerprint or without one.
 #[test]
 fn a_rollback_of_a_retired_line_is_line_retired() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     three_releases(&store, work.path());
     store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
@@ -1062,7 +1062,7 @@ fn a_rollback_of_a_retired_line_is_line_retired() {
 /// another release, or the status; a publish and the server stay strict.
 #[test]
 fn retire_rollback_and_status_work_beside_a_damaged_update() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let [a, b, c] = three_releases(&store, work.path());
     std::fs::remove_file(store.update_dir(&a).join("native.json")).unwrap();
@@ -1091,7 +1091,7 @@ fn retire_rollback_and_status_work_beside_a_damaged_update() {
 /// the audit file; the generation moves.
 #[test]
 fn a_damaged_record_is_replaced_with_an_audit_line() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     let path = store.root().join(format!("binaries/ios/{FINGERPRINT}.json"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1158,7 +1158,7 @@ fn a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first() {
 #[test]
 fn a_serve_release_sets_its_own_line_active_again() {
     let log = test_log("ota_store::a_serve_release_sets_its_own_line_active_again");
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let line = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].clone();
     let warning = format!("ota: serve set the line production ios {FINGERPRINT} active again");
@@ -1217,7 +1217,7 @@ fn a_serve_release_sets_its_own_line_active_again() {
 /// back, then as many changes) has another pair.
 #[test]
 fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     let pair = |store: &Store| {
         let generation = store.generation().unwrap();
@@ -1268,7 +1268,7 @@ fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
 #[test]
 fn only_a_new_line_of_publish_retires_the_other_lines() {
     let log = test_log("ota_store::only_a_new_line_of_publish_retires_the_other_lines");
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let active = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].active;
     import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a", Source::Serve);
@@ -1299,7 +1299,7 @@ fn only_a_new_line_of_publish_retires_the_other_lines() {
 fn a_publish_names_what_it_retired_and_warns_only_after_its_commit() {
     use std::os::unix::fs::PermissionsExt;
     let log = test_log("ota_store::a_publish_names_what_it_retired_and_warns_only_after_its_commit");
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a", Source::Publish);
     let other = import(&store, work.path(), "ios", OTHER_FINGERPRINT, "b");
@@ -1323,7 +1323,7 @@ fn a_publish_names_what_it_retired_and_warns_only_after_its_commit() {
 /// (the record was replaced by a narrower one after the release) is refused with `ota_record_conflict`.
 #[test]
 fn a_rollback_to_a_release_that_the_record_does_not_fit_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     store.register_ios_binary(FINGERPRINT, &groups(&["maps", "media"])).unwrap();
     for (label, used) in [("r1", &["maps", "media"][..]), ("r2", &["maps"][..])] {
@@ -1342,7 +1342,7 @@ fn a_rollback_to_a_release_that_the_record_does_not_fit_is_refused() {
 /// `native.json` does not read: the record is refused.
 #[test]
 fn a_new_record_beside_a_live_release_that_does_not_read_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = Store::open(&work.path().join("data"));
     store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
     let dir = ios_bundle(work.path(), FINGERPRINT, "r1", &["maps"]);
@@ -1357,7 +1357,7 @@ fn a_new_record_beside_a_live_release_that_does_not_read_is_refused() {
 /// Review of Task 15, item 4: an `index.json` larger than the cap (64 MiB) is a damaged index, read no further.
 #[test]
 fn an_index_over_the_size_cap_is_ota_store_invalid() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let store = open_store(&work.path().join("data"));
     let file = std::fs::OpenOptions::new().write(true).truncate(true).open(store.root().join("index.json")).unwrap();
     file.set_len(64 * 1024 * 1024 + 1).unwrap();

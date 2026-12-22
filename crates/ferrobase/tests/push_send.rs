@@ -45,10 +45,6 @@ async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.unwrap_or_else(|_| panic!("{what} did not end"))
 }
 
-fn private_tempdir() -> TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// The 64 hex characters of an iOS token.
 fn hex(number: usize) -> String {
     format!("{number:064x}")
@@ -110,7 +106,7 @@ struct Rig {
 
 impl Rig {
     async fn start(sends_per_minute: u32) -> Rig {
-        let ca_dir = private_tempdir();
+        let ca_dir = ferrobase_testlog::private_tempdir();
         let now = OffsetDateTime::now_utc();
         let ca = DevCa::load_or_create(&ca_dir.path().join("dev-ca"), now).unwrap();
         let certificate = ca.server_certificate(&[ServerName::Dns("localhost".to_owned())], now).unwrap();
@@ -134,7 +130,7 @@ impl Rig {
             apns: Some(ApnsConfig { team_id: TEAM.to_owned(), key_id: KEY.to_owned(), topic: TOPIC.to_owned() }),
             sends_per_minute,
         };
-        let data = private_tempdir();
+        let data = ferrobase_testlog::private_tempdir();
         let clock = Arc::new(auth.clock().clone());
         let service = PushService::open_with(&settings, data.path(), auth.auth(), clock, endpoints, secrets, PushLimits::default())
             .expect("the service opens");
@@ -255,7 +251,7 @@ async fn a_moved_token_follows_its_new_user() {
 
 /// A service with the transport `capture` in a private directory, over `auth`.
 fn capture_service(auth: &TestAuth, sends_per_minute: u32) -> (Arc<PushService>, TempDir) {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let settings = PushSettings { sends_per_minute, ..PushSettings::default() };
     let clock = Arc::new(auth.clock().clone());
     (PushService::open(&settings, dir.path(), auth.auth(), clock).expect("the capture service opens"), dir)

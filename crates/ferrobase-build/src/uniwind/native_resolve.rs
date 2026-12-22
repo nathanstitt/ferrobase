@@ -155,7 +155,7 @@ mod tests {
     /// resolvers.ts 32-40: an importer below a `node_modules/uniwind/` link is uniwind's when its real path is.
     #[test]
     fn a_linked_uniwind_is_internal_by_its_real_path() {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let root = work.path().canonicalize().unwrap();
         let real = root.join("store/uniwind");
         std::fs::create_dir_all(real.join("src")).unwrap();

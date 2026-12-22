@@ -154,7 +154,7 @@ fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options { on_commit: Box::new(pool.after_listener()), hook_timer: timer.clone(), ..options };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());

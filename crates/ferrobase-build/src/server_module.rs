@@ -1908,7 +1908,7 @@ mod tests {
     /// read fails for each user, also for the one that can read everything.
     #[test]
     fn the_guard_does_not_load_when_a_server_file_cannot_be_read() {
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         let server = app.path().join("packages/notes/server");
         std::fs::create_dir_all(&server).unwrap();
         ServerCode::load(app.path(), &ServerEntries::new()).unwrap();
@@ -1921,7 +1921,7 @@ mod tests {
     /// entry imports is server code, and a `server` that the text of the manifest names elsewhere (a comment) is not read.
     #[test]
     fn the_guard_follows_the_entry_that_the_manifest_declares() {
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         let package = app.path().join("packages/notes");
         std::fs::create_dir_all(package.join("src")).unwrap();
         std::fs::write(package.join("src/main.ts"), "import './helper'\n").unwrap();

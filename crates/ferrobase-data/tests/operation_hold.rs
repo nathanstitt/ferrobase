@@ -160,7 +160,7 @@ struct Fx {
 }
 
 fn open(schema: Schema, packages: Option<Arc<PackageAccess>>, ddl: &'static str, guard: bool) -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     let commits = Arc::new(Mutex::new(Vec::new()));

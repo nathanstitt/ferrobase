@@ -22,7 +22,6 @@ use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
     PUBLIC_URL,
     in_process::{convert_worker, prebuilt_of},
-    private_dir,
     shard::{example_copy_with_no_js_listener, guarded, read_all, supervisor_dir, text_of},
 };
 use ferrobase::shard::{
@@ -73,7 +72,7 @@ struct Org {
 impl Org {
     fn new(name: &str, active: bool) -> Org {
         let supervisor = supervisor_dir(if active { "FERROBASE_PKG_FBTEST_TOKEN=t1\n" } else { "" });
-        Org { name: name.to_string(), greeting: format!("from-{name}"), data: private_dir(), supervisor }
+        Org { name: name.to_string(), greeting: format!("from-{name}"), data: ferrobase_testlog::private_tempdir(), supervisor }
     }
 
     fn org(&self) -> OrgName {
@@ -112,7 +111,7 @@ impl Harness {
             ShardSeams::default(),
             Arc::new(clock.clone()),
         ));
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let socket = dir.path().join("listen.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&shard)));

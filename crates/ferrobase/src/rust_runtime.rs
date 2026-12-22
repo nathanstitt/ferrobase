@@ -1128,7 +1128,7 @@ mod tests {
 
     /// The app that installs `packages`.
     async fn app_of(packages: Vec<Arc<dyn RustPackage>>) -> (tempfile::TempDir, App) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let names: Vec<&str> = packages.iter().map(|package| package.decl().name).collect();
         std::fs::write(dir.path().join("package.json"), json!({"ferrobase": {"packages": names}}).to_string()).unwrap();
         // No data directory: no operator rows.

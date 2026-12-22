@@ -60,12 +60,6 @@ impl S3Secret for FixedSecret {
     }
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn key(n: u8) -> Arc<BackupKey> {
     Arc::new(BackupKey::parse(&data_encoding::BASE64URL_NOPAD.encode(&[n; 32])).unwrap())
 }
@@ -152,7 +146,7 @@ struct Env {
 
 impl Env {
     fn local() -> Env {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().join("target");
         let work = dir.path().join("test-work");
         std::fs::create_dir(&work).unwrap();
@@ -161,7 +155,7 @@ impl Env {
     }
 
     async fn s3() -> Env {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let work = dir.path().join("test-work");
         std::fs::create_dir(&work).unwrap();
         let clock = TestClock::at(AT_MS);
@@ -617,7 +611,7 @@ async fn a_set_of_another_key_blocks_the_pool() {
     let second = env.add(at(2), &[b]).await;
     let other_key = key(4);
     let other = s3_target(server, clock, &other_key, work);
-    let other_work = private_dir();
+    let other_work = ferrobase_testlog::private_tempdir();
     put_blob_on(&other, other_work.path(), f).await;
     let (list, count) = list_of(&[sha_hex(f)]);
     let foreign = write_set_files(&other, other_work.path(), at(3), FOREIGN, &list, count, true).await;
@@ -848,7 +842,7 @@ async fn the_owner_is_checked_again_before_the_pool_part() {
 async fn two_databases_claim_an_empty_prefix_at_once() {
     let env = Env::s3().await;
     let Backend::S3 { server, clock, key, .. } = &env.backend else { unreachable!() };
-    let (dir_a, dir_b) = (private_dir(), private_dir());
+    let (dir_a, dir_b) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let first = Arc::new(s3_target(server, clock, key, dir_a.path()));
     let second = Arc::new(s3_target(server, clock, key, dir_b.path()));
     let (hold_a, hold_b) = (server.hold("PUT"), server.hold("PUT"));
@@ -880,7 +874,7 @@ async fn two_databases_claim_an_empty_prefix_at_once() {
 /// The blocking form of the local target does what the async form does.
 #[test]
 fn the_blocking_form_prunes() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().join("target");
     let target = LocalTarget::open(&root).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

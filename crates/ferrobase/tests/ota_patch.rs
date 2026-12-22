@@ -232,7 +232,7 @@ fn the_patch_changes_the_files_of_the_lock_only() {
 
 #[test]
 fn ota_patch_writes_the_file_and_prints_the_lines() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     stand_in_app(&app, &[("one", "2.24.0")]);
     let output = run(&["ota", "patch", "--app", text(&app)]);
@@ -263,7 +263,7 @@ fn ota_patch_writes_the_file_and_prints_the_lines() {
 /// directory of `pnpm-workspace.yaml`), as pnpm reads `patchedDependencies` there; the patch file is still in the app.
 #[test]
 fn in_a_workspace_the_path_is_relative_to_the_workspace_root() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let root = work.path().join("ws");
     stand_in_app(&root, &[("one", "2.24.0")]);
     std::fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
@@ -290,7 +290,7 @@ fn in_a_workspace_the_path_is_relative_to_the_workspace_root() {
 /// is no conflict: entries are compared by the file that they resolve to.
 #[test]
 fn an_entry_of_the_same_file_in_another_form_is_no_conflict() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let root = work.path().join("ws");
     stand_in_app(&root, &[("one", "2.24.0")]);
     let member = root.join("apps/mobile");
@@ -316,7 +316,7 @@ fn an_entry_of_the_same_file_in_another_form_is_no_conflict() {
 /// pnpm finds it: a member that is a link to a directory out of the workspace gets the entry of the link.
 #[test]
 fn a_member_that_is_a_link_gets_the_entry_of_its_path_in_the_workspace() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let root = work.path().join("ws");
     std::fs::create_dir_all(root.join("apps")).unwrap();
     std::fs::write(root.join("pnpm-workspace.yaml"), "packages: [apps/*]\n").unwrap();
@@ -335,7 +335,7 @@ fn a_member_that_is_a_link_gets_the_entry_of_its_path_in_the_workspace() {
 #[test]
 fn another_patch_of_the_same_one_is_patch_conflict() {
     for entry in ["one@2.24.0: patches/mine.patch", "\"one@2.24.0\": 'patches/mine.patch'", "one: patches/mine.patch"] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join("app");
         stand_in_app(&app, &[("one", "2.24.0")]);
         std::fs::write(
@@ -362,7 +362,7 @@ fn another_patch_of_the_same_one_in_each_yaml_form_is_patch_conflict() {
         "\"patchedDependencies\":\n  one@2.24.0: patches/mine.patch\n",
         "patchedDependencies: # the patches\n    one@2.24.0: patches/mine.patch # ours\n",
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join("app");
         stand_in_app(&app, &[("one", "2.24.0")]);
         std::fs::write(app.join("pnpm-workspace.yaml"), workspace).unwrap();
@@ -405,7 +405,7 @@ fn a_patch_key_with_a_range_that_includes_this_one_is_patch_conflict() {
         std::fs::write(app.join("pnpm-workspace.yaml"), format!("patchedDependencies:\n  '{key}': patches/mine.patch\n")).unwrap();
     };
     for key in including {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join("app");
         stand_in_app(&app, &[("one", "2.24.0")]);
         write_entry(&app, key);
@@ -414,7 +414,7 @@ fn a_patch_key_with_a_range_that_includes_this_one_is_patch_conflict() {
         assert!(!app.join("patches").exists(), "{key}: a refused patch wrote a file");
     }
     for key in excluding {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join("app");
         stand_in_app(&app, &[("one", "2.24.0")]);
         write_entry(&app, key);
@@ -422,7 +422,7 @@ fn a_patch_key_with_a_range_that_includes_this_one_is_patch_conflict() {
         assert_eq!(output.status.code(), Some(0), "{key}: {}", stderr(&output));
     }
     for key in ["one@not-a-range", "one@^2.24.0.1", "one@2 ||| 3", "one@>=2 <"] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join("app");
         stand_in_app(&app, &[("one", "2.24.0")]);
         write_entry(&app, key);
@@ -439,7 +439,7 @@ fn a_patch_key_with_a_range_that_includes_this_one_is_patch_conflict() {
 fn another_patch_of_the_same_one_in_package_json_is_patch_conflict() {
     for workspace in [None, Some("packages:\n  - '.'\n")] {
         for key in ["one@2.24.0", "one"] {
-            let work = tempfile::tempdir().unwrap();
+            let work = ferrobase_testlog::private_tempdir();
             let app = work.path().join("app");
             stand_in_app(&app, &[("one", "2.24.0")]);
             if let Some(yaml) = workspace {
@@ -473,7 +473,7 @@ fn a_workspace_file_that_cannot_be_read_is_workspace_invalid() {
         ("package.json", "{\"name\": "),
         ("package.json", r#"{"pnpm":{"patchedDependencies":["one"]}}"#),
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join("app");
         stand_in_app(&app, &[("one", "2.24.0")]);
         std::fs::write(app.join(file), content).unwrap();
@@ -489,7 +489,7 @@ fn a_workspace_file_that_cannot_be_read_is_workspace_invalid() {
 #[test]
 fn a_read_only_patch_file_of_other_bytes_is_io_error() {
     use std::os::unix::fs::PermissionsExt;
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     stand_in_app(&app, &[("one", "2.24.0")]);
     std::fs::create_dir_all(app.join("patches")).unwrap();
@@ -505,7 +505,7 @@ fn a_read_only_patch_file_of_other_bytes_is_io_error() {
 /// Review of Task 16, item 6: `patches` that is a link to a directory out of the app is not followed.
 #[test]
 fn a_patches_link_out_of_the_app_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     stand_in_app(&app, &[("one", "2.24.0")]);
     let outside = work.path().join("outside");
@@ -526,7 +526,7 @@ fn a_patches_link_out_of_the_app_is_refused() {
 /// temporary file is deleted.
 #[test]
 fn a_failed_write_leaves_no_temporary_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     stand_in_app(&app, &[("one", "2.24.0")]);
     std::fs::create_dir_all(app.join("patches")).unwrap();
@@ -542,7 +542,7 @@ fn a_failed_write_leaves_no_temporary_file() {
 
 #[test]
 fn ota_patch_refuses_another_one_version() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     stand_in_app(&app, &[("one", "2.25.0")]);
     let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
@@ -580,7 +580,7 @@ fn fingerprint_refuses_an_app_whose_one_has_no_patch() {
 
 #[test]
 fn ota_embed_prints_the_embedded_manifest() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let fixture = fixture();
     let binary = binary_value(&fixture, ferrobase_build::Platform::Android, false);
     let (dir, manifest) = bundle(work.path(), "a", "android", Some(&binary));
@@ -604,7 +604,7 @@ fn ota_embed_prints_the_embedded_manifest() {
 
 #[test]
 fn ota_embed_refuses_a_bundle_with_no_fingerprint() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let (dir, _) = bundle(work.path(), "a", "android", None);
     let output = run(&["ota", "embed", "--app", text(&fixture()), "--bundle", text(&dir), "--json"]);
     assert_eq!(error_code(&output), "ota_no_fingerprint");
@@ -616,7 +616,7 @@ fn ota_embed_refuses_a_bundle_with_no_fingerprint() {
 
 #[test]
 fn ota_embed_refuses_an_app_with_no_patch() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
     let output = run(&["ota", "embed", "--app", text(&example()), "--bundle", text(&dir), "--json"]);
     assert_eq!(error_code(&output), "ota_patch_missing");
@@ -627,7 +627,7 @@ fn ota_embed_refuses_an_app_with_no_patch() {
 
 #[test]
 fn ota_embed_warns_for_worklets_0_13() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     stand_in_app(&app, &[("react-native", "0.88.0"), ("react-native-worklets", "0.13.1")]);
     let binary = binary_value(&app, ferrobase_build::Platform::Android, false);
@@ -652,7 +652,7 @@ fn ota_embed_warns_for_worklets_0_13() {
 
 #[test]
 fn ota_embed_does_not_warn_for_worklets_0_14() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     // Each stand-in app has react-native: the fingerprint of its binary needs it.
     let react_native = ("react-native", "0.88.0");
     for (name, packages) in [("new", &[react_native, ("react-native-worklets", "0.14.1")][..]), ("none", &[react_native][..])] {
@@ -672,7 +672,7 @@ fn ota_embed_does_not_warn_for_worklets_0_14() {
 
 #[test]
 fn ota_embed_writes_the_compiled_record() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     let _fixture = patched_app(&app);
     pods(&app, &["media", "maps"], Some(&["ARKit", "AVFAudio"]));
@@ -707,7 +707,7 @@ fn ota_embed_writes_the_compiled_record() {
 
 #[test]
 fn ota_embed_writes_all_for_a_debug_binary() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     let _fixture = patched_app(&app);
     // No compiled xcconfig and no ios/one-link-set.json: a debug binary compares no file.
@@ -725,7 +725,7 @@ fn ota_embed_writes_all_for_a_debug_binary() {
 /// `runtimeVersion` is the binary's value.
 #[test]
 fn ota_embed_refuses_a_bundle_of_another_fingerprint() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let fixture = fixture();
     let android = binary_value(&fixture, ferrobase_build::Platform::Android, false);
     let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
@@ -760,7 +760,7 @@ fn ota_embed_refuses_a_bundle_of_another_fingerprint() {
 
 #[test]
 fn ota_embed_with_no_compiled_xcconfig_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     let _fixture = patched_app(&app);
     link_set_file(&app, &["maps"], &[]);
@@ -776,7 +776,7 @@ fn ota_embed_with_no_compiled_xcconfig_is_refused() {
 
 #[test]
 fn ota_embed_refuses_a_link_set_file_that_is_not_the_compiled_set() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     let _fixture = patched_app(&app);
     pods(&app, &["maps", "media"], None);
@@ -798,7 +798,7 @@ fn ota_embed_refuses_a_link_set_file_that_is_not_the_compiled_set() {
 
 #[test]
 fn ota_embed_refuses_a_bundle_that_is_not_the_compiled_set() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     let _fixture = patched_app(&app);
     pods(&app, &["maps", "media"], None);

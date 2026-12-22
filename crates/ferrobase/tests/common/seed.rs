@@ -14,7 +14,7 @@ pub const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/s
 
 /// A copy of the fixture with a link to the example's `node_modules` (the schemas import `@ferrobase/client/schema`).
 pub fn fixture_app() -> tempfile::TempDir {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_dir(Path::new(FIXTURE), app.path());
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();

@@ -603,7 +603,7 @@ mod tests {
     /// the open does not change it (the race of the review of Task 18, concern 4).
     #[test]
     fn the_path_of_an_opened_file_is_the_target_at_the_open() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("one.css"), ".a {}\n").unwrap();
         std::fs::write(root.join("two.css"), ".a {}\n").unwrap();
@@ -621,7 +621,7 @@ mod tests {
     /// only the app's `node_modules` has is refused by both rules.
     #[test]
     fn a_bare_import_of_the_tree_stays_in_the_tree() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap();
         let write = |path: &Path, text: &str| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();

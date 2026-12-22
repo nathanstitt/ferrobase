@@ -17,7 +17,7 @@ use ferrobase_data::{NameError, PackageName, first_table_word};
 /// The names of the `_` tables of the database of a data directory that `serve` has opened on the example app: the open
 /// of the data core, auth, the files store, push, TLS and backup make their tables before the ready line.
 fn core_tables() -> Vec<String> {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let server = common::start_app(Path::new(common::EXAMPLE), data.path());
     let conn = ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

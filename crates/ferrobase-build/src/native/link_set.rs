@@ -1610,7 +1610,7 @@ mod tests {
 
     #[test]
     fn a_module_of_one_itself_or_a_virtual_module_is_not_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let one = dir.path().join("app/node_modules/one");
         let scan = LinkScan::new(files(one.clone()));
         scan.module(&one.join("dist/index.js").display().to_string(), "export const a = { mapStyle: 1 }");
@@ -1674,7 +1674,7 @@ mod tests {
 
     #[test]
     fn the_binary_link_set_is_read_by_the_rule_of_ones_pod() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let catalog = LinkCatalog::parse(CATALOG).unwrap();
         assert!(matches!(binary_link_set(dir.path(), &catalog), Err(BuildError::IosLinkSetMissing)));
         std::fs::create_dir(dir.path().join("ios")).unwrap();

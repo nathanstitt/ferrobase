@@ -1358,7 +1358,7 @@ mod tests {
     /// `..` is refused.
     #[test]
     fn a_missing_path_resolves_through_its_nearest_ancestor() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let real = std::fs::canonicalize(root.path()).unwrap();
         assert_eq!(canonical(&root.path().join("a/b/c")), Ok(real.join("a/b/c")));
         assert_eq!(canonical(root.path()), Ok(real.clone()));

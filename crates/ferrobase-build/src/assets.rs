@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn the_sink_writes_a_file_once_and_lists_it_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let src = dir.path().join("logo.svg");
         std::fs::write(&src, "<svg/>").unwrap();
         let sink = AssetSink::new(dir.path());
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn a_memory_sink_keeps_the_bytes_and_writes_no_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let src = dir.path().join("logo.svg");
         std::fs::write(&src, "<svg/>").unwrap();
         let sink = AssetSink::memory();

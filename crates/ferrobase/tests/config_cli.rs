@@ -28,7 +28,7 @@ fn config(data: &Path, text: &str) -> std::path::PathBuf {
 
 #[test]
 fn x1_show_prints_each_key_with_its_source() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     let path = config(&data, "[serverCode]\nhookDepth = 4\n");
     let output = show(&data, &[]);
@@ -70,7 +70,7 @@ fn x1_show_prints_each_key_with_its_source() {
 /// shows with its source (LL4: `convert.requireLandlock` too).
 #[test]
 fn the_convert_keys_have_their_defaults() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let stdout = String::from_utf8(show(&data, &[]).stdout).unwrap();
@@ -94,7 +94,7 @@ fn the_convert_keys_have_their_defaults() {
 
 #[test]
 fn x6_the_dsn_is_named_never_shown() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let output = show(&data, &[("FERROBASE_LOG_SENTRY_DSN", "https://mk-x6@o.example/1")]);
@@ -106,7 +106,7 @@ fn x6_the_dsn_is_named_never_shown() {
 
 #[test]
 fn x7_the_s3_secret_is_named_never_shown() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let output = show(&data, &[("FERROBASE_FILES_S3_SECRET_ACCESS_KEY", "mk-x7")]);
@@ -123,7 +123,7 @@ fn x7_the_s3_secret_is_named_never_shown() {
 
 #[test]
 fn x5_the_password_of_mail_is_named_never_shown() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let output = show(&data, &[("FERROBASE_MAIL_SMTP_PASSWORD", "mk-pw-5")]);
@@ -139,7 +139,7 @@ fn x5_the_password_of_mail_is_named_never_shown() {
 
 #[test]
 fn x2_the_env_wins_and_is_named() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     config(&data, "[serverCode]\nhookDepth = 4\n");
     let stdout = String::from_utf8(show(&data, &[("FERROBASE_SERVER_CODE_HOOK_DEPTH", "5")]).stdout).unwrap();
@@ -148,7 +148,7 @@ fn x2_the_env_wins_and_is_named() {
 
 #[test]
 fn x3_a_wrong_value_is_exit_1_with_the_key_and_the_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     let path = config(&data, "serverCode.writeRuntimes = 0\n");
     let output = show(&data, &[]);
@@ -160,7 +160,7 @@ fn x3_a_wrong_value_is_exit_1_with_the_key_and_the_path() {
 
 #[test]
 fn x4_a_provider_secret_is_named_never_shown_and_show_writes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let marker = "fb-marker-provider-secret-7c23";
@@ -176,7 +176,7 @@ fn x4_a_provider_secret_is_named_never_shown_and_show_writes_nothing() {
 
 #[test]
 fn x5_no_marker_is_printed_from_any_source_and_the_source_is_named() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let marker = "fb-marker-every-source-9d41e7";
@@ -223,7 +223,7 @@ fn x5_no_marker_is_printed_from_any_source_and_the_source_is_named() {
 
 #[test]
 fn x6_json_has_one_object_with_each_key_and_an_error_has_the_code() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     config(&data, "[serverCode]\nhookDepth = 4\n[http]\nallowOrigin = [\"https://b.example\", \"https://c.example\"]\n");
     let marker = "fb-marker-json-secret-55aa10";
@@ -254,7 +254,7 @@ fn x6_json_has_one_object_with_each_key_and_an_error_has_the_code() {
 
 #[test]
 fn x7_values_print_as_toml() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     config(&data, "[auth]\nroles = [\"admin\", \"member\"]\nissuerName = \"My \\\"App\\\"\"\n[auth.otp]\nenabled = true\n");
     let stdout = String::from_utf8(show(&data, &[]).stdout).unwrap();
@@ -266,7 +266,7 @@ fn x7_values_print_as_toml() {
 
 #[test]
 fn x8_an_explicit_config_and_env_file_are_read_and_named() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     // The data directory holds a file of its own that the flags must override.
     let data = dir.path().join("data");
     config(&data, "[serverCode]\nhookDepth = 4\n");
@@ -294,7 +294,7 @@ fn x8_an_explicit_config_and_env_file_are_read_and_named() {
 /// M1 of the review of tasks 7 and 8: the JSON text of a `package.json` value hides no text from the terminal.
 #[test]
 fn x9_a_package_json_value_is_escaped_for_the_terminal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let app = dir.path().join("app");
@@ -308,7 +308,7 @@ fn x9_a_package_json_value_is_escaped_for_the_terminal() {
 /// M5: a `--data` that does not exist is said on stderr; the exit code stays 0 and nothing is made.
 #[test]
 fn x10_a_missing_data_directory_is_noted() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let missing = dir.path().join("typo");
     let output = show(&missing, &[]);
     assert_eq!(output.status.code(), Some(0));
@@ -322,7 +322,7 @@ fn x10_a_missing_data_directory_is_noted() {
 /// M6: an empty provider secret is a set value (the start takes it), and `show` says that it is empty.
 #[test]
 fn x11_an_empty_provider_secret_is_shown_as_empty() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let stdout = String::from_utf8(show(&data, &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "")]).stdout).unwrap();
@@ -344,7 +344,7 @@ fn key_line(output: &std::process::Output, key: &str) -> String {
 /// with no such package shows 0.
 #[test]
 fn x12_the_idle_runtimes_follow_a_listen_grant() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/packages/notes");
     let listening = dir.path().join("listening");

@@ -13,8 +13,7 @@ fn write(path: &Path, text: &str) {
 /// An app with the packages `notes` (client parts, a schema) and `extra` (a peer `notes`, no client), and a link to the
 /// example's `node_modules` (the schema imports `@ferrobase/client/schema`).
 fn app(notes_manifest: &str) -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    let app = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
     let notes = app.path().join("packages/notes");

@@ -31,7 +31,7 @@ const APNS: &str = "[push.apns]\nteamId = \"ABCDE12345\"\nkeyId = \"KEYID12345\"
 /// K1: with no key the transport is capture, there are no APNs keys, and the rate is 600.
 #[test]
 fn the_defaults() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let settings = resolve(dir.path(), "").unwrap();
     assert_eq!(settings.transport, PushTransport::Capture);
     assert_eq!(settings.apns, None);
@@ -43,7 +43,7 @@ fn the_defaults() {
 /// K2: the three keys of APNs go together; each bad value is refused with the key and its source, and no value.
 #[test]
 fn apns_keys_go_together() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path();
     let all = resolve(data, APNS).unwrap();
     assert_eq!(all.apns, Some(ApnsConfig { team_id: "ABCDE12345".into(), key_id: "KEYID12345".into(), topic: "org.example.app".into() }));
@@ -73,7 +73,7 @@ fn apns_keys_go_together() {
 /// K3: the transport and the rate; `send` with no APNs key is accepted (the keys are checked at the start).
 #[test]
 fn transport_and_rate() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path();
     let error = format!("{:#}", resolve(data, "[push]\ntransport = \"fax\"\n").unwrap_err());
     assert!(error.contains("push.transport") && error.contains("ferrobase.toml") && !error.contains("fax"), "{error}");
@@ -90,7 +90,7 @@ fn transport_and_rate() {
 /// K4: a secret in the file stops `config show` with the message of 1e-1, and not with the value.
 #[test]
 fn a_secret_in_the_file_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     for (text, key, env_name) in [
@@ -116,7 +116,7 @@ fn a_secret_in_the_file_is_refused() {
 /// K5: the env names of the keys; a near name is refused and named; the value of a secret is never printed.
 #[test]
 fn the_env_names() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let show = |name: &str, value: &str| {
@@ -148,7 +148,7 @@ fn the_env_names() {
 /// `Debug` holds the transport and the rate only.
 #[test]
 fn debug_holds_no_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let settings = resolve(dir.path(), APNS).unwrap();
     let text = format!("{settings:?}");
     assert!(text.contains("Capture") && text.contains("600"), "{text}");

@@ -5,7 +5,6 @@ use crate::scripted;
 use crate::support;
 
 use std::{
-    os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -42,13 +41,6 @@ const CORE: &str = r#"{
         }
     }
 }"#;
-
-/// A data directory is private (mode 0700).
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
 
 type Wake = tokio::sync::watch::Receiver<u64>;
 
@@ -87,7 +79,7 @@ fn member(short: &str, group_short: &str) -> Op {
 
 /// Opens with an `on_commit` that records each commit and then runs `after`. The user `u1` is there.
 fn open_with(after: impl Fn() + Send + 'static) -> Fx {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     let options = Options {

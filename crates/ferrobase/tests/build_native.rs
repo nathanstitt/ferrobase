@@ -17,7 +17,7 @@ fn repo_root() -> PathBuf {
 /// One empty directory for the `PATH` of every command: the build needs no program on the machine.
 fn empty_path_dir() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| tempfile::tempdir().unwrap()).path()
+    DIR.get_or_init(ferrobase_testlog::private_tempdir).path()
 }
 
 /// A generated app with its `node_modules`, in `work/app`.
@@ -79,7 +79,7 @@ fn bytecode_version(file: &Path) -> u32 {
 
 #[test]
 fn build_native_writes_bytecode() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let out = work.path().join("native");
     let output = build_native(&app, &out, &["--platform", "android", "--json"]);
@@ -120,7 +120,7 @@ fn build_native_writes_bytecode() {
 
 #[test]
 fn plain_js_flag_writes_js() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let out = work.path().join("native");
     // Android: an iOS fingerprint must be the value of the app (`ios_fingerprint_is_checked`).
@@ -140,7 +140,7 @@ fn plain_js_flag_writes_js() {
 
 #[test]
 fn the_json_has_the_update_id_with_a_fingerprint_and_null_without() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let out = work.path().join("native");
     let output = build_native(&app, &out, &["--platform", "android", "--plain-js", "--fingerprint", "0123456789abcdef0123", "--json"]);
@@ -163,7 +163,7 @@ fn the_json_has_the_update_id_with_a_fingerprint_and_null_without() {
 /// check the patch.
 #[test]
 fn ios_fingerprint_is_checked() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let out = work.path().join("native");
     // The bundle's own link set, written as `one prebuild` writes the binary's.
@@ -187,7 +187,7 @@ fn ios_fingerprint_is_checked() {
 /// `node_modules` (One with the launcher patch), so the command's patch check passes.
 #[test]
 fn a_debug_configuration_has_its_own_ios_fingerprint() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let (app, _fixture) = patched_app(work.path());
     let app_text = app.to_str().unwrap();
     let value = |output: &Output| String::from_utf8(output.stdout.clone()).unwrap().trim().to_string();
@@ -211,7 +211,7 @@ fn a_debug_configuration_has_its_own_ios_fingerprint() {
 
 #[test]
 fn unknown_platform_is_an_error_that_lists_the_platforms() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let output = build_native(work.path(), &work.path().join("native"), &["--platform", "windows", "--plain-js"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     let text = stderr(&output);
@@ -221,7 +221,7 @@ fn unknown_platform_is_an_error_that_lists_the_platforms() {
 
 #[test]
 fn json_error_has_the_code() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let missing = work.path().join("no-such-app");
     let out = work.path().join("native");
     let output = build_native(&missing, &out, &["--platform", "ios", "--plain-js", "--json"]);
@@ -247,7 +247,7 @@ fn json_error_has_the_code() {
 #[test]
 fn time_limit_gives_the_codes_of_build() {
     use std::os::unix::fs::PermissionsExt;
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
 
     // The error code and the exit code of `ferrobase build` at its time limit.
@@ -303,7 +303,7 @@ fn fingerprint_app(dir: &Path) {
 
 #[test]
 fn fingerprint_command_prints_the_value() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     fingerprint_app(&app);
     // The stand-in app has no One, so the patch check of the command passes (an app with no One has no launcher).
@@ -349,10 +349,10 @@ fn compiler_installed(tmp: &Path) -> bool {
 /// installed; when the build has ended before it, the command ends normally, also with no directory left.
 #[test]
 fn a_signal_stops_the_build_and_leaves_no_temporary_compiler() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     for signal in ["INT", "TERM"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ferrobase_testlog::private_tempdir();
         let out = work.path().join(format!("native-{signal}"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferrobase"))
             .args(["build-native", "--platform", "ios", "--json", "--app"])
@@ -418,7 +418,7 @@ fn built_plain(app: &Path, out: &Path, more: &[&str]) -> Value {
 
 #[test]
 fn the_json_has_the_react_compiler_report() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = compiler_fixture(work.path());
     let value = built_plain(&app, &work.path().join("native"), &[]);
     let report = &value["reactCompiler"];
@@ -437,7 +437,7 @@ fn the_json_has_the_react_compiler_report() {
 
 #[test]
 fn no_react_compiler_changes_the_bundle_id() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = compiler_fixture(work.path());
     let on = built_plain(&app, &work.path().join("on"), &[]);
     let off = built_plain(&app, &work.path().join("off"), &["--no-react-compiler"]);
@@ -451,7 +451,7 @@ fn no_react_compiler_changes_the_bundle_id() {
 
 #[test]
 fn the_cache_flag_fills_the_cache_and_the_second_build_reads_it() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = compiler_fixture(work.path());
     let cache = work.path().join("c");
     let cache = cache.to_str().unwrap();
@@ -475,7 +475,7 @@ fn the_cache_flag_fills_the_cache_and_the_second_build_reads_it() {
 /// directory: it does not check it, create it or tag it. With both, the state is the one of the flag.
 #[test]
 fn with_the_compiler_off_the_cache_is_not_touched() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = compiler_fixture(work.path());
     let out = work.path().join("native");
     // A file is a place that the build refuses with the compiler on.
@@ -509,7 +509,7 @@ fn with_the_compiler_off_the_cache_is_not_touched() {
 /// A bundle step that fails after React Compiler ran keeps the report and the warnings in the JSON error.
 #[test]
 fn a_failed_build_keeps_the_react_compiler_report_and_the_warnings() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = compiler_fixture(work.path());
     std::fs::write(app.join("app/index.tsx"), "export default function Home() {\n    return <View>\n}\n").unwrap();
     let out = work.path().join("native");

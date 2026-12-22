@@ -98,6 +98,7 @@ oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 # All integration tests in one binary: each test binary links the whole dependency tree.
 [[test]]

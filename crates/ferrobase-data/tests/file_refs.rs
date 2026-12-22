@@ -63,7 +63,7 @@ fn options() -> Options {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = schema(true, true);
     let db = Database::open(&dir.path().join("data"), schema.clone(), options()).unwrap();
     let ddl = support::ddl(&schema);

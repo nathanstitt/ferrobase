@@ -9,12 +9,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn key_text(n: u8) -> String {
     data_encoding::BASE64URL_NOPAD.encode(&[n; 32])
 }
@@ -42,7 +36,7 @@ struct Case {
 
 impl Case {
     fn new() -> Case {
-        Case { dir: private_dir() }
+        Case { dir: ferrobase_testlog::private_tempdir() }
     }
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)

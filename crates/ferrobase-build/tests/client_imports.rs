@@ -45,7 +45,7 @@ fn app(mode: Mode) -> Fixture {
         let root = app.root.clone();
         return Fixture { root, _keep: Box::new(app) };
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "package.json", "{\"name\": \"tiny\"}");
     write(&root, "tsconfig.json", "{\"compilerOptions\": {\"baseUrl\": \".\", \"paths\": {\"~/*\": [\"./*\"]}}}");
@@ -124,7 +124,7 @@ async fn run(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: &str
     let watch = CompileWatch::default().with_client_packages(packages);
     match mode {
         Mode::Web => {
-            let out = tempfile::tempdir().unwrap();
+            let out = ferrobase_testlog::private_tempdir();
             if !marker.is_empty() {
                 build_web(root, out.path(), &BuildOptions { minify: false, ..Default::default() }).await.unwrap();
                 assert!(!texts(out.path()).is_empty());
@@ -143,7 +143,7 @@ async fn run(mode: Mode, root: &Path, packages: Vec<ClientPackage>, marker: &str
             }
         }
         Mode::Native => {
-            let out = tempfile::tempdir().unwrap();
+            let out = ferrobase_testlog::private_tempdir();
             let dir = out.path().join("native");
             if !marker.is_empty() {
                 build_native(root, &dir, &native_options(CompileWatch::default())).await.unwrap();
@@ -233,7 +233,7 @@ fn link(root: &Path, name: &str, keep: &Path) -> PathBuf {
 async fn a_linked_package_resolves_its_imports() {
     for mode in WITH_DEV {
         let fixture = app(mode);
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let notes = link(&fixture.root, "notes", &outside.path().canonicalize().unwrap());
         write(
             &notes,
@@ -263,7 +263,7 @@ async fn a_package_linked_from_far_away_is_named_with_no_path_of_this_machine() 
     let mut leaks = Vec::new();
     for mode in WITH_DEV {
         let fixture = app(mode);
-        let outside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let outside = ferrobase_testlog::private_tempdir_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
         let outside_path = outside.path().canonicalize().unwrap();
         assert!(outside_path.starts_with(&home), "the test needs a package below the target tmp directory: {}", outside_path.display());
         assert!(!fixture.root.starts_with(&home), "the test needs an app outside the target tmp directory: {}", fixture.root.display());
@@ -461,7 +461,7 @@ fn is_app_code_error(diagnostic: &Diagnostic) -> bool {
 async fn a_linked_package_is_app_code() {
     for mode in WITH_DEV {
         let fixture = app(mode);
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let notes = link(&fixture.root, "notes", &outside.path().canonicalize().unwrap());
         write(&notes, "routes/index.tsx", "import './missing'\nexport default function Index() { return 'MARKER_NOTES_INDEX' }\n");
         let errors = refused(mode, &fixture.root, vec![package(&fixture.root, "notes", false, &[])], "MARKER_NONE").await;
@@ -492,7 +492,7 @@ async fn the_shell_can_import_a_linked_package_file() {
         for import in ["../packages/notes/schema", "~/packages/notes/schema"] {
             let fixture = app(mode);
             let root = &fixture.root;
-            let outside = tempfile::tempdir().unwrap();
+            let outside = ferrobase_testlog::private_tempdir();
             let notes = link(root, "notes", &outside.path().canonicalize().unwrap());
             write(&notes, "schema.ts", "export default { name: 'MARKER_NOTES_SCHEMA' }\n");
             write(&notes, "routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
@@ -515,7 +515,7 @@ async fn a_linked_package_cannot_read_the_workspace_around_it() {
         for (file, import) in [(".config/keys.json", "../../.config/keys.json"), ("shared/data.ts", "../../shared/data")] {
             let fixture = app(mode);
             let root = &fixture.root;
-            let workspace = tempfile::tempdir().unwrap();
+            let workspace = ferrobase_testlog::private_tempdir();
             let workspace = workspace.path().canonicalize().unwrap();
             write(&workspace, "package.json", "{\"name\": \"workspace\"}");
             write(&workspace, file, "{\"key\": \"MARKER_REFUSED\"}\n");
@@ -541,7 +541,7 @@ async fn a_missing_export_of_a_linked_package_is_an_error() {
     for mode in WITH_DEV {
         let fixture = app(mode);
         let root = &fixture.root;
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let notes = link(root, "notes", &outside.path().canonicalize().unwrap());
         // The importer of the missing name must have the real path, outside the app (the route file has the link path).
         write(&notes, "lib/helper.ts", "export const other = 'MARKER_NONE'\n");
@@ -583,7 +583,7 @@ async fn a_linked_package_gets_the_react_of_the_app() {
         if web {
             fake_react(root, "APP");
         }
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let widget = outside.path().canonicalize().unwrap().join("widget");
         fake_react(&widget, "OWN_COPY");
         write(&widget, "package.json", "{\"name\": \"widget\", \"main\": \"index.js\"}");
@@ -663,7 +663,7 @@ async fn a_linked_package_gets_the_one_copy_packages_of_the_app() {
             }
         }
         fake_package(root, "@tanstack/react-db", "MARKER_APP_REACT_DB");
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let widget = outside.path().canonicalize().unwrap().join("widget");
         for (name, _) in ONE_COPY {
             fake_package(&widget, name, "MARKER_OWN_COPY");

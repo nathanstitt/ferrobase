@@ -16,7 +16,7 @@ fn config(dir: &std::path::Path, text: &str) -> AuthStart {
 
 #[test]
 fn s1_the_file_sets_serve_and_server_code_and_a_flag_wins() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let start = config(
         dir.path(),
         "[http]\nport = 9001\nsourceMaps = true\n[serverCode]\nwriteRuntimes = 3\nsharedThreads = 1\n[retention]\ntombstoneDays = 30\n",
@@ -40,7 +40,7 @@ fn s1_the_file_sets_serve_and_server_code_and_a_flag_wins() {
 
 #[test]
 fn s2_a_wrong_value_names_the_key_and_the_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let start = config(dir.path(), "[serverCode]\nwriteRuntimes = 0\n");
     let registry = serve_settings::registry().unwrap();
     let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
@@ -64,7 +64,7 @@ fn s2_a_wrong_value_names_the_key_and_the_file() {
 fn key_table() -> String {
     let registry = serve_settings::registry().unwrap();
     let dev = serve_settings::dev_registry().unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let flags = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap().flag_names;
     let mut keys: std::collections::BTreeSet<String> = registry.keys().map(|spec| spec.key.to_string()).collect();
     keys.extend(dev.keys().map(|spec| spec.key.to_string()));
@@ -124,7 +124,7 @@ fn each_section_of_a_start_key_is_an_app_key() {
 #[test]
 fn s13_the_keys_of_the_store() {
     use ferrobase::file_settings::{FileSettings, StoreChoice};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str| {
         let start = config(dir.path(), text);
@@ -153,7 +153,7 @@ fn s13_the_keys_of_the_store() {
 /// Each bad value of the S3 keys stops with the key and the file, and never prints the value.
 #[test]
 fn s14_store_refusals() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str| {
         let start = config(dir.path(), text);
@@ -215,7 +215,7 @@ fn s14_store_refusals() {
 
 #[test]
 fn s11_the_keys_of_the_log() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let start =
         config(dir.path(), "[log]\nsqliteLevel = \"debug\"\nkeepDays = 30\n[log.sentry]\nenvironment = \"staging-2\"\nsampleRate = 0.25\n");
     let registry = serve_settings::registry().unwrap();
@@ -232,7 +232,7 @@ fn s11_the_keys_of_the_log() {
 /// Each file stops `resolve` with a message that holds the key and the file.
 #[test]
 fn s12_log_refusals() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str| {
         let start = config(dir.path(), text);
@@ -296,7 +296,7 @@ fn s12_log_refusals() {
 
 #[test]
 fn s9_the_keys_of_mail() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let start = config(
         dir.path(),
         "[mail]\ntransport = \"smtp\"\nfrom = \"Acme <noreply@a.example>\"\n[mail.smtp]\nhost = \"smtp.a.example\"\nsecurity = \"tls\"\npool = 3\n",
@@ -315,7 +315,7 @@ fn s9_the_keys_of_mail() {
 /// Each file stops `resolve` with a message that holds the key and the file and not the marker.
 #[test]
 fn s10_mail_refusals() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str| {
         let start = config(dir.path(), text);
@@ -394,7 +394,7 @@ fn s10_smtp_config_refuses_capture() {
 
 #[test]
 fn s8_the_keys_of_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let start = config(dir.path(), "[files]\nmaxUploadMb = 5\nuploadsPerUser = 2\n");
     let registry = serve_settings::registry().unwrap();
     let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
@@ -413,7 +413,7 @@ fn s8_the_keys_of_files() {
 /// The default of `files.uploadsPerUser` is 8 and never over `files.uploads`.
 #[test]
 fn s8_the_default_per_user_is_never_over_uploads() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str| {
         let start = config(dir.path(), text);
@@ -429,7 +429,7 @@ fn s8_the_default_per_user_is_never_over_uploads() {
 /// Each key of `files` refuses 0, a value over its largest and a text that is no whole number, and names key and file.
 #[test]
 fn s8_each_key_of_files_refuses_a_value_out_of_its_range() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let largest =
         [("maxUploadMb", 102_400_u64), ("urlMinutes", 10_080), ("unattachedHours", 8_760), ("uploads", 4_096), ("uploadsPerUser", 64)];
@@ -458,7 +458,7 @@ fn s8_each_key_of_files_refuses_a_value_out_of_its_range() {
 /// whole number) is refused with the key and the file. The twins are the ends of the range.
 #[test]
 fn s15_rpc_max_in_flight_is_a_key_with_a_range() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     // The umask of the Linux build machine is 002: a data directory must be private.
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let registry = serve_settings::registry().unwrap();
@@ -493,7 +493,7 @@ fn s15_rpc_max_in_flight_is_a_key_with_a_range() {
 #[test]
 fn s16_the_channel_keys_have_a_range() {
     use ferrobase::channel_settings::{ChannelFlags, ChannelSettings};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str, given: &ServeGiven| {
@@ -557,7 +557,7 @@ fn s16_the_channel_keys_have_a_range() {
 /// taken at both ends; a value that is no whole number is refused; a flag wins over the file.
 #[test]
 fn a_value_out_of_range_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let registry = serve_settings::registry().unwrap();
     let resolve = |text: &str, given: &ServeGiven| -> anyhow::Result<ferrobase_convert::service::ConvertSettings> {
@@ -609,7 +609,7 @@ fn a_value_out_of_range_is_refused() {
 /// A `FERROBASE_FILES_*` env name sets its key (and wins over the file), and `dev` ignores that name.
 #[test]
 fn s8_an_env_name_sets_a_key_of_files_and_dev_ignores_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let start = config(dir.path(), "[files]\nmaxUploadMb = 5\n");
     let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
@@ -628,7 +628,7 @@ fn s8_an_env_name_sets_a_key_of_files_and_dev_ignores_it() {
 
 #[test]
 fn s4_an_env_typo_of_server_code_stops_and_the_env_wins_over_the_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let start = config(dir.path(), "[serverCode]\nhookDepth = 4\n");
     let registry = serve_settings::registry().unwrap();
     let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
@@ -645,7 +645,7 @@ fn s4_an_env_typo_of_server_code_stops_and_the_env_wins_over_the_file() {
 
 #[test]
 fn s6_a_set_flag_is_named_as_set_and_a_named_flag_as_itself() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let load = |start: &AuthStart| {
         let layers = serve_settings::layers(dir.path(), None, None, start).unwrap();
@@ -669,7 +669,7 @@ fn s6_a_set_flag_is_named_as_set_and_a_named_flag_as_itself() {
 /// I2: the 1c refusal of a secret (its text) runs through `serve_settings::check`, which `serve` calls first.
 #[test]
 fn s8_a_secret_in_a_flag_or_the_file_has_the_text_of_a_secret() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let key = "auth.providers.google.clientSecret";
     let marker = "fb-marker-client-secret-7c22";
@@ -737,7 +737,7 @@ fn s9_a_named_flag_and_set_of_one_key_are_refused() {
 #[test]
 fn s10_each_server_code_key_is_filled_and_counted() {
     let registry = serve_settings::registry().unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let names = ferrobase::ServerCodeSettings::flag_names();
     for spec in ferrobase::ServerCodeSettings::KEYS {
         let mut layers = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap();
@@ -759,7 +759,7 @@ fn s10_each_server_code_key_is_filled_and_counted() {
 /// I1 (ruling 12): `dev` reads no file, and refuses a `--set` of a key that it does not use.
 #[test]
 fn s11_dev_reads_no_configuration_file_and_refuses_the_keys_of_serve() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut start = config(dir.path(), "[http]\nport = 9001\n");
     assert!(serve_settings::layers(dir.path(), None, None, &start).unwrap().file.is_some(), "the twin: serve finds the file");
     start.no_config = true;
@@ -779,7 +779,7 @@ fn s11_dev_reads_no_configuration_file_and_refuses_the_keys_of_serve() {
 /// and it still stops for a name of a section that is no key at all.
 #[test]
 fn s12_dev_ignores_the_env_names_of_the_keys_of_serve() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::dev_registry().unwrap();
     let write_env = |text: &str| {
         let path = dir.path().join(".env");
@@ -810,7 +810,7 @@ fn s7_each_flag_of_server_code_is_a_key() {
     let flags: Vec<String> = command.get_arguments().filter_map(|arg| arg.get_long().map(str::to_string)).collect();
     assert!(!flags.is_empty());
     let registry = serve_settings::registry().unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let layers = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap();
     for flag in &flags {
         assert!(layers.flag_names.values().any(|named| named == &format!("--{flag}")), "--{flag} has no key");
@@ -829,7 +829,7 @@ fn s7_each_flag_of_server_code_is_a_key() {
 /// a range that opens every address is refused as it is for the flag.
 #[test]
 fn s13_the_routes_and_fetch_keys_of_the_file_reach_the_server_code_settings() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let text = "[serverCode]\nmigrationStepLimitMs = 1234\n[routes]\ncalls = 7\nwaitMs = 250\nbodyLimitMb = 3\n\
                 [fetch]\nallowCidr = [\"10.0.0.0/8\", \"192.168.1.0/24\"]\ncalls = 2\n";
@@ -879,7 +879,7 @@ fn set_start(set: &[(&str, &str)]) -> AuthStart {
 /// Nothing binds a port.
 #[test]
 fn s18_the_default_port_is_given_by_the_caller() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let registry = serve_settings::registry().unwrap();
     let test_server = ServeGiven { default_port: Some(0), ..ServeGiven::default() };
     let port = |given: &ServeGiven, set: &[(&str, &str)]| {
@@ -898,7 +898,7 @@ fn s18_the_default_port_is_given_by_the_caller() {
 /// layers are refused for `tls.port`.
 #[test]
 fn s19_the_tls_port_check_sees_the_default_port() {
-    let (data, app) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (data, app) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let read = |given: &ServeGiven| {
         let start = set_start(&[("tls.mode", "acme"), ("tls.port", "8080")]);
         let paths = (data.path(), app.path(), None);
