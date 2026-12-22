@@ -99,6 +99,17 @@ impl Fx {
             .collect()
     }
 
+    /// Each row (all its fields, `_version` too) of each collection of the package, by id.
+    fn all_rows(&self) -> BTreeMap<&'static str, BTreeMap<String, Row>> {
+        COLLECTIONS
+            .iter()
+            .map(|collection| {
+                let rows = self.rows(collection, every_row()).into_iter().map(|row| (text_of(&row, "id").to_string(), row)).collect();
+                (*collection, rows)
+            })
+            .collect()
+    }
+
     /// The shared mailbox of the seed.
     fn support(&self) -> Row {
         let rows = self.rows("mailproto/mailboxes", Expr::And(vec![eq("kind", "shared"), eq("name", SUPPORT)]));
@@ -271,6 +282,11 @@ async fn a_second_run_changes_nothing() {
     let first = fx.ids();
     assert!(first.values().all(|ids| !ids.is_empty()), "the seed writes each collection: {first:?}");
     let raws: BTreeSet<String> = fx.rows("mailproto/messages", every_row()).iter().map(|row| text_of(row, "raw").to_string()).collect();
+    let before = fx.all_rows();
+    assert!(
+        before.values().flat_map(BTreeMap::values).all(|row| matches!(row.get("_version"), Some(Value::Int(_)))),
+        "each row has its _version"
+    );
     let (cx, end) = fx.h.seed_context_at("test", SEED_START_MS + 86_400_000, true);
     let _drawn_by_another_seed = cx.now_ms();
     fx.seed(cx).await.expect("the second run passes");
@@ -278,4 +294,7 @@ async fn a_second_run_changes_nothing() {
     assert_eq!(fx.ids(), first, "the second run has the same ids");
     let again: BTreeSet<String> = fx.rows("mailproto/messages", every_row()).iter().map(|row| text_of(row, "raw").to_string()).collect();
     assert_eq!(again, raws, "the second run stores no new blob");
+    for (collection, rows) in fx.all_rows() {
+        assert_eq!(Some(&rows), before.get(collection), "{collection}: the second run changes no value and no _version");
+    }
 }

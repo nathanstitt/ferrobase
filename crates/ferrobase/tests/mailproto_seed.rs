@@ -54,7 +54,6 @@ fn mail_app(dir: &Path) -> tempfile::TempDir {
 
 /// The rows of one static statement: each column as a text (null is empty).
 fn texts(db: &Path, which: &str) -> Vec<Vec<String>> {
-    let conn = ferrobase_data::connection::open(db).unwrap();
     let text = match which {
         "mailproto_domains" => "SELECT id FROM mailproto_domains ORDER BY id",
         "mailproto_mailboxes" => "SELECT id FROM mailproto_mailboxes ORDER BY id",
@@ -74,6 +73,12 @@ fn texts(db: &Path, which: &str) -> Vec<Vec<String>> {
         }
         other => panic!("no static statement for {other}"),
     };
+    rows_of(db, text)
+}
+
+/// The rows of the static statement `text`: each column as a text (null is empty).
+fn rows_of(db: &Path, text: &'static str) -> Vec<Vec<String>> {
+    let conn = ferrobase_data::connection::open(db).unwrap();
     let mut statement = conn.prepare(text).unwrap();
     let width = statement.column_count();
     statement
@@ -108,7 +113,6 @@ fn ids(db: &Path) -> BTreeMap<&'static str, BTreeSet<String>> {
 
 /// SD1 (B12) and SD2: a fresh run gives the seed of `mailproto` the files service, so it passes and stores the twelve
 /// messages with attached blobs; each user who is not a guest has a profile, and `used_bytes` is the sum of the sizes.
-/// Without the files service the seed fails (`mail_seed_no_files`), and so does the run.
 #[test]
 fn the_seed_has_files() {
     let dir = ferrobase_testlog::private_tempdir();
@@ -130,7 +134,26 @@ fn the_seed_has_files() {
     assert_eq!(used[0][0], used[0][1], "used_bytes is the sum of the sizes");
 }
 
-/// SD3: an in-place run after the fresh run gives the same set of row ids and stores no new blob.
+/// Each row of each table of [`TABLES`], all its columns (`_version` and `_seq` too), in id order.
+fn all_rows(db: &Path) -> BTreeMap<&'static str, Vec<Vec<String>>> {
+    let statement = |table: &str| match table {
+        "mailproto_domains" => "SELECT * FROM mailproto_domains ORDER BY id",
+        "mailproto_mailboxes" => "SELECT * FROM mailproto_mailboxes ORDER BY id",
+        "mailproto_members" => "SELECT * FROM mailproto_members ORDER BY id",
+        "mailproto_addresses" => "SELECT * FROM mailproto_addresses ORDER BY id",
+        "mailproto_profiles" => "SELECT * FROM mailproto_profiles ORDER BY id",
+        "mailproto_folders" => "SELECT * FROM mailproto_folders ORDER BY id",
+        "mailproto_threads" => "SELECT * FROM mailproto_threads ORDER BY id",
+        "mailproto_messages" => "SELECT * FROM mailproto_messages ORDER BY id",
+        "mailproto_states" => "SELECT * FROM mailproto_states ORDER BY id",
+        "mailproto_thread_states" => "SELECT * FROM mailproto_thread_states ORDER BY id",
+        other => panic!("no static statement for {other}"),
+    };
+    TABLES.iter().map(|table| (*table, rows_of(db, statement(table)))).collect()
+}
+
+/// SD3: an in-place run after the fresh run changes nothing: the same rows with the same values and `_version`, and no
+/// new blob.
 #[test]
 fn a_second_run_changes_nothing() {
     let dir = ferrobase_testlog::private_tempdir();
@@ -140,8 +163,12 @@ fn a_second_run_changes_nothing() {
     let first = ids(&db);
     assert!(first.values().all(|ids| !ids.is_empty()), "the seed writes each table: {first:?}");
     let raws = texts(&db, "raws");
+    let before = all_rows(&db);
     let report = report_of(&run(&mut seed_command(app.path(), dir.path(), "test", &["--in-place"])));
     assert_eq!(report["state"], "done", "{report}");
     assert_eq!(ids(&db), first, "the in-place run has the same ids");
     assert_eq!(texts(&db, "raws"), raws, "the in-place run stores no new blob");
+    for (table, rows) in all_rows(&db) {
+        assert_eq!(Some(&rows), before.get(table), "{table}: the in-place run changes no value and no _version");
+    }
 }

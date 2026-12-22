@@ -4,7 +4,8 @@
 //! the values that the functions of the pipeline give: the rows of a profile, a personal mailbox, its owner row and its
 //! special folders (the same functions as the reconciler, with [`email_name`]); the index row of a message from
 //! [`parse_message`]; the thread, state and `thread_states` rows of a delivery. Each id is `cx.id(<key>)`, so a second
-//! run writes the same rows again; each time is a tick of the seed clock.
+//! run writes the same rows again. Each time comes from the `Date` of its corpus message (else
+//! [`FALLBACK_RECEIVED_MS`]), never from the seed clock, so a second run writes the same values: its puts only mark.
 //!
 //! The seed writes:
 //! - for each user of the app who is not a guest and has no profile: a profile, a personal mailbox with its `owner`
@@ -53,6 +54,9 @@ pub const TEAM: &str = "team";
 
 /// The local part of the catch-all address.
 const CATCH_ALL: &str = "*";
+
+/// The receipt time of a corpus message with no good `Date` header: 2026-12-15 00:00 UTC, in milliseconds.
+const FALLBACK_RECEIVED_MS: i64 = 1_797_292_800_000;
 
 /// The messages of the seed: the name of each corpus fixture (`tests/fixtures/<name>.eml`) and its bytes.
 pub const CORPUS: [(&str, &[u8]); 12] = [
@@ -618,8 +622,9 @@ fn messages(
     let mut summaries: BTreeMap<(String, String), Summary> = BTreeMap::new();
     let target = CopyTarget { mailbox: mailbox.to_string(), delivered_to, users: Vec::new() };
     for (index, message) in stored.iter().enumerate() {
-        let received_at = cx.now_ms();
         let parsed = &message.parsed;
+        // The time comes from the fixture, never from the seed clock: a second run then writes the same values.
+        let received_at = parsed.date.unwrap_or(FALLBACK_RECEIVED_MS);
         let thread = match thread_index(&threads, &by_message_id, parsed) {
             Some(index) => {
                 let set = thread_update(&threads[index], parsed, received_at);
