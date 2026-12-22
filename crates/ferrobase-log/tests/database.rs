@@ -459,6 +459,41 @@ fn d10_rustls_is_capped() {
     assert_eq!(marked(&got, "other-marker-d10").len(), 1);
 }
 
+/// A record of the `log` crate through the bridge, the form in which `tungstenite` logs its frames.
+fn bridged(level: tracing_log::log::Level, target: &str, marker: &str) {
+    tracing_log::format_trace(&tracing_log::log::Record::builder().args(format_args!("{marker}")).level(level).target(target).build())
+        .expect("traced");
+}
+
+/// The hold (`ferrobase_log::held`) at the log database: a target of another crate is held above `DEBUG` (a `TRACE`
+/// record of `tungstenite` holds the payload of a frame), `lettre` above `INFO`; our own targets keep `TRACE`. The
+/// database level `TRACE` does not lift it.
+#[test]
+fn d11_payload_targets_are_held() {
+    use tracing_log::log::Level;
+    let got = run(LevelFilter::TRACE, || {
+        bridged(Level::Trace, "tungstenite::protocol", "tungstenite-trace-d11");
+        bridged(Level::Trace, "reqwest::connect::verbose", "reqwest-trace-d11");
+        bridged(Level::Trace, "some_foreign_crate::module", "foreign-trace-d11");
+        bridged(Level::Debug, "lettre::transport::smtp", "lettre-debug-d11");
+        bridged(Level::Debug, "tungstenite::protocol", "tungstenite-debug-d11");
+        bridged(Level::Debug, "reqwest::connect", "reqwest-debug-d11");
+        bridged(Level::Debug, "some_foreign_crate::module", "foreign-debug-d11");
+        bridged(Level::Info, "lettre::transport::smtp", "lettre-info-d11");
+        bridged(Level::Trace, "ferrobase_sync::server", "own-trace-d11");
+        tracing::trace!(target: "some_foreign_crate::native", "native-foreign-trace-d11");
+        tracing::trace!(target: "ferrobase::d11", "native-own-trace-d11");
+    });
+    for held in ["tungstenite-trace-d11", "reqwest-trace-d11", "foreign-trace-d11", "lettre-debug-d11", "native-foreign-trace-d11"] {
+        assert!(marked(&got, held).is_empty(), "{held} is held: {:?}", messages(&got));
+    }
+    for kept in
+        ["tungstenite-debug-d11", "reqwest-debug-d11", "foreign-debug-d11", "lettre-info-d11", "own-trace-d11", "native-own-trace-d11"]
+    {
+        assert_eq!(marked(&got, kept).len(), 1, "{kept} is kept: {:?}", messages(&got));
+    }
+}
+
 #[test]
 fn d4_the_trim_takes_one_step_for_each_batch() {
     let data = data_dir();

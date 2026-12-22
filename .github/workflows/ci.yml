@@ -56,6 +56,7 @@ jobs:
                       target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
+            - uses: ./.github/actions/apt-fail-fast
             # With a cached compiler the script only checks it and writes the stamp.
             - name: Build the Hermes compiler
               env:
@@ -669,6 +670,7 @@ jobs:
                   ./ferrobase --version
             # The test of the check of the litmus output, on the fixtures (it needs no litmus and no server).
             - run: tools/dav-conformance/litmus-check-test.sh
+            - uses: ./.github/actions/apt-fail-fast
             - run: sudo apt-get update && sudo apt-get install -y litmus
             - uses: pnpm/action-setup@v4
               with:
@@ -730,6 +732,8 @@ jobs:
               with:
                   path: ~/.cache/ms-playwright
                   key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
+            # `--with-deps` installs the system packages with apt.
+            - uses: ./.github/actions/apt-fail-fast
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
             # Firefox and WebKit for the storage tests (playwright.storage.config.ts).
             - run: pnpm exec playwright install --with-deps chromium firefox webkit

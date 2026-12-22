@@ -4,10 +4,6 @@ use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
 use tracing_subscriber::layer::{Context, Filter};
 
-/// The targets of `rustls` are held at `ERROR`: a `debug` record of `rustls` holds the host name of a server (fact F12),
-/// and a `warn` record of a failed server handshake holds bytes of the client (an illegal SNI host name; plan mail-1a,
-/// Task 5). The `error` records of rustls 0.23.48 ("traffic keys exhausted") hold no byte of a connection.
-const CAPPED_TARGET: &str = "rustls";
 /// A span is kept for its fields when its target starts with this: a line gets the fields of its spans (fact F18).
 const SPAN_TARGET: &str = "ferrobase";
 
@@ -40,10 +36,9 @@ impl DeliveryFilter {
         if meta.is_span() {
             return self.is_on() && meta.target().starts_with(SPAN_TARGET);
         }
-        if meta.target().starts_with(CAPPED_TARGET) && *meta.level() > tracing::Level::ERROR {
-            return false;
-        }
-        *meta.level() <= self.threshold()
+        // The hold (`crate::held`) also here, so that a delivery in a subscriber with no `Hold` layer holds the same
+        // targets.
+        crate::held::passes(meta) && *meta.level() <= self.threshold()
     }
 }
 

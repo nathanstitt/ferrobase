@@ -139,10 +139,18 @@ fn parse_set(text: &str) -> Result<(String, String), String> {
     }
 }
 
-/// Logs go to stderr: stdout carries only the JSON ready line.
+/// Logs go to stderr: stdout carries only the JSON ready line. The hold (`ferrobase_log::held`) is the outermost layer,
+/// as in `ferrobase`: this binary serves the sync websocket too.
 fn init_tracing() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).with_env_filter(filter).init();
+    // A global filter, as before: a per-layer filter here would keep a refusal of a question with no event after it
+    // (see `AskEachTime` in main.rs) and lose the next line of that thread.
+    let inner =
+        tracing_subscriber::registry().with(filter).with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(false));
+    let hold = ferrobase_log::held::Hold::over(&inner);
+    inner.with(hold).init();
 }
 
 /// The registry of the shipped binary and the test keys: for `serve` and for `config`.

@@ -10,8 +10,8 @@ use std::{sync::Arc, time::Duration};
 use ferrobase_data::departures::Watch;
 use ferrobase_data::uninstall::{UninstallError, count_rows_on, file_blobs_on, owned_names_on, owned_on, uninstall_on};
 use ferrobase_data::{
-    AuthGuard, Authority, CollectionName, Database, Durability, Op, Options, PackageName, PackageRow, Schema, SearchIndex, TestClock,
-    Value, engine,
+    AuthGuard, Authority, CollectionName, Database, Durability, Op, Options, PackageName, PackageRow, Resume, ResumeRefusal, Schema,
+    SearchIndex, TestClock, Value, engine,
 };
 use rusqlite::{Connection, params};
 
@@ -342,6 +342,33 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
             assert_eq!(demo_dump(conn), dump_before, "the rows of `demo` are as before");
         })
         .unwrap();
+}
+
+/// Fix A: an uninstall changes only `_` tables (no row change that the closure path counts) and drops its own
+/// tombstones, so it raises the number and the horizon itself: a cursor from before it gets a full read. The fixture
+/// keeps the tables, so the collection still reads: this stands for a reinstall of the same version.
+#[test]
+fn an_uninstall_refuses_a_delta_from_before_it() {
+    let fx = full();
+    let item = Op::Insert {
+        collection: address("extra/items"),
+        row: [("id".to_string(), Value::Text(ferrobase_data::test_id("fresh"))), ("title".to_string(), Value::Text("t".into()))]
+            .into_iter()
+            .collect(),
+    };
+    let s = fx.db.write_as(&Authority::Full, vec![item]).unwrap();
+    let (extra, collections, fields) = (name("extra"), collections(), file_fields());
+    fx.db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            uninstall_on(&tx, &extra, &collections, &fields, NOW).unwrap();
+            tx.commit().unwrap();
+        })
+        .unwrap();
+    let reader = ferrobase_data::test_user(ferrobase_data::test_id("alice"), "member");
+    let delta = fx.db.query_delta(&reader, &address("extra/items"), None, s).unwrap();
+    assert!(matches!(delta, Resume::Refused(ResumeRefusal::BelowHorizon)), "a cursor from before the uninstall: {delta:?}");
+    assert_eq!((fx.db.seq().unwrap(), fx.db.horizon().unwrap()), (s + 1, s + 1));
 }
 
 /// U3: a package whose name is the prefix of another touches no object and no row of the other.

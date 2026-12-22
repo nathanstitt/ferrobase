@@ -495,8 +495,8 @@ fn p7_changes_follow_the_address_check() {
     // The twin of each read: a collection that `dav` may not address is refused, and an addressable one passes.
     let bob_scope = bob().id.as_str().to_string();
     let refused = Some(address("other/things"));
-    assert_eq!(changes.changed("other/things", "owner", &bob_scope, 0, 10).err(), refused);
-    let changed = changes.changed("crm/deals", "owner", &bob_scope, 0, 10).unwrap();
+    assert_eq!(changes.changed("other/things", "owner", &bob_scope, Some(0), 10, None).err(), refused);
+    let changed = changes.changed("crm/deals", "owner", &bob_scope, Some(0), 10, None).unwrap();
     assert_eq!(changed.rows.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>(), [test_id("d-bob")]);
     assert_eq!(changes.departed("other/things", "owner", &bob_scope, 0, 10).err(), refused);
     assert_eq!(changes.newest_in_scope("other/things", "owner", &bob_scope).err(), refused);

@@ -11,8 +11,12 @@
 //! list, which a capture reads at its end.
 //!
 //! [`hello`] reads the ALPN protocols that a TLS client offers (the tests of the clients that speak HTTP/1.1 only).
+//! [`child`] starts a child that holds a copy of the descriptor of a file (the tests of the file locks).
 
+pub mod child;
 pub mod hello;
+
+pub use child::ChildWithCopy;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

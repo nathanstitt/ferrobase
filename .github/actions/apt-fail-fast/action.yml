@@ -1,0 +1,14 @@
+name: apt-fail-fast
+description: >-
+    Makes apt give up on a stalled mirror connection after 30 seconds and try it again, up to 3 times, so a stall fails
+    the download at once and a new connection goes on, in place of a step that waits to its time limit (an apt download
+    of 222 MB for `playwright install --with-deps` stopped at the 10 minutes of its step). Each job that uses apt runs
+    this first. On macOS it does nothing.
+runs:
+    using: composite
+    steps:
+        - if: runner.os == 'Linux'
+          shell: bash
+          run: |
+              printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' |
+                  sudo tee /etc/apt/apt.conf.d/99-fail-fast

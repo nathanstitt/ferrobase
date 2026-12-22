@@ -347,6 +347,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::with_writer",
         Bound::Unruled("the migration runner and set-up: the raw writer connection, with capture off; not for serving clients"),
     ),
+    (
+        "database::Database::behind_the_writer",
+        Bound::Unruled("test support only (feature `test-support`): a second connection to the file, a fault behind the server"),
+    ),
     ("database::Database::query", Bound::User),
     ("database::Database::query_window", Bound::User),
     ("database::Database::query_ordered", Bound::User),
@@ -550,6 +554,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
     ("database::replace_database_id_in", Bound::Unruled("writes `_meta` only, in the transaction of a migration with a data step")),
+    (
+        "database::raise_unstamped",
+        Bound::Unruled("writes `_meta` and `_horizons` only (the number and the horizons), on a connection that the caller holds"),
+    ),
     ("database::Database::backup_owner_id", Bound::NoRows),
     ("database::backup_owner_id_of", Bound::Unruled("reads `_meta` only: the backup owner id of a database or of a copy")),
     ("database::ensure_backup_owner_id", Bound::Unruled("writes `_meta` only: the backup owner id, at the first backup")),

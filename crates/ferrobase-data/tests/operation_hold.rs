@@ -337,6 +337,40 @@ fn a_failed_work_installs_nothing() {
     assert_eq!(written.map_err(|error| error.code()), Err("unknown_collection"));
 }
 
+/// The (number, horizon, commit watch) of the database.
+fn numbers(fx: &Fx) -> (u64, u64, u64) {
+    (fx.db.seq().unwrap(), fx.db.horizon().unwrap(), *fx.db.commit_wake().borrow())
+}
+
+/// An operation whose work changes a row (no `_seq`) moves the number up by 1, and the horizon and the watch follow it,
+/// whether the work committed or panicked after the change. The twin: an operation that changes no row moves none.
+#[test]
+fn an_operation_that_changes_a_row_moves_the_number_the_horizon_and_the_watch() {
+    let fx = open(notes_schema(), None, NOTES_DDL, false);
+    let s = fx.db.write(&member(), vec![Op::Insert { collection: address("demo/notes"), row: row("n1", &[]) }]).unwrap();
+    assert_eq!(numbers(&fx), (s, 0, s));
+    let ran = fx.db.operation(|_| Ok(()), NextGeneration { schema: notes_schema(), access: None }, || {});
+    assert!(ran.is_ok(), "{ran:?}");
+    assert_eq!(numbers(&fx), (s, 0, s), "no row changed");
+    let ran = fx.db.operation(
+        |conn| conn.execute("UPDATE demo_notes SET title = 'x'", []).map(|_| ()).map_err(|error| error.to_string()),
+        NextGeneration { schema: notes_schema(), access: None },
+        || {},
+    );
+    assert!(ran.is_ok(), "{ran:?}");
+    assert_eq!(numbers(&fx), (s + 1, s + 1, s + 1));
+    let ran = fx.db.operation(
+        |conn| -> Result<(), String> {
+            conn.execute("UPDATE demo_notes SET title = 'y'", []).unwrap();
+            panic!("the work broke after a change");
+        },
+        NextGeneration { schema: notes_schema(), access: None },
+        || {},
+    );
+    assert!(matches!(ran, Err(OperationError::Writer(WriterError::Panicked(_)))), "{ran:?}");
+    assert_eq!(numbers(&fx), (s + 2, s + 2, s + 2));
+}
+
 /// A keyed write of a member that the sync hub decided under the generation `stamp` of the writer.
 fn stamped_write(db: &Database, key: &str, ops: Vec<Op>, stamp: u64) -> Result<u64, WriteError> {
     let origin = ferrobase_data::Origin { request_id: "stamped".into(), caller: Some(member()), depth: 0, chain: Vec::new(), mark: None };

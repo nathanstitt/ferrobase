@@ -70,12 +70,12 @@ fn process_log() -> &'static (ferrobase_log::LogRoutes, Lines) {
             .with_filter(filter);
         let routes = ferrobase_log::LogRoutes::with_test_layer(Box::new(layer));
         tracing::dispatcher::set_global_default(routes.dispatch().clone()).expect("one subscriber for the process");
-        // The records of the `log` crate (`rustls`) go to `tracing` too, up to `DEBUG`. Not `TRACE`: `tungstenite` logs
-        // each frame at `TRACE` with its payload, and the dev socket's `hello` frame holds the session secret (the test
-        // of each level, `dev_native::the_secret_is_only_in_the_head_line`, reads the lines of `tracing` only, as before
-        // the binary had a bridge).
+        // The records of the `log` crate (`rustls`, `tungstenite`) go to `tracing` too, at each level, as in a shard. The
+        // hold layer of `LogRoutes` (`ferrobase_log::held`) holds the `TRACE` records of `tungstenite`, which hold the
+        // payload of each frame (the dev socket's `hello` frame holds the session secret;
+        // `dev_native::the_secret_is_only_in_the_head_line` reads the lines of each level).
         tracing_log::LogTracer::builder()
-            .with_max_level(tracing_log::log::LevelFilter::Debug)
+            .with_max_level(tracing_log::log::LevelFilter::Trace)
             .init()
             .expect("one log bridge for the process");
         (routes, lines)
