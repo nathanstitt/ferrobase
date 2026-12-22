@@ -38,7 +38,7 @@ pub use run::Down as LedgerDown;
 pub use run::{
     Applied, AppliedStatus, DataStep, Direction, LedgerEntry, Loss, MigrationFile, Mismatch, OperationRun, OperationWork,
     PackageMigrations, PackageStatus, RunError, ShapeCheckError, ShapeMismatch, SkipDataSteps, Violation, check_shape, checksum, down,
-    down_in, down_losses, down_with, downgrade_downs, file_checksum, files_with_no_down, ledger, leftover_objects, run_operation,
-    run_statements, status, up, up_with,
+    down_in, down_losses, down_with, downgrade_downs, file_checksum, files_with_no_down, ledger, leftover_objects,
+    refuse_old_builtin_ledger, run_operation, run_statements, status, up, up_with,
 };
 pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, SearchObject, Shape, Table};

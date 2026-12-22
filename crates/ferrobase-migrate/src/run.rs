@@ -8,7 +8,10 @@
 //!   hex SHA-256 of its bytes and the time in milliseconds since the epoch, the exact text of its
 //!   `-- down` section and the stored module of the `down` of its data step. The runner creates it in
 //!   the transaction of the first `up`. [`ledger`] reads it; a ledger with no `down` column is
-//!   [`RunError::LedgerOldFormat`].
+//!   [`RunError::LedgerOldFormat`]. A ledger with rows and none of the built-in package `ferrobase` was made by an older
+//!   Ferrobase, which named its built-in package `core`: each entry that runs with the built-in set (`up`, `down_in`,
+//!   [`run_operation`], [`status`]) refuses it with [`RunError::LedgerOldBuiltinName`] before it writes, and
+//!   [`refuse_old_builtin_ledger`] gives the same check to a caller that reads the ledger first.
 //! - Before anything runs, every package is checked: a bad name, a gap or a duplicate number, an
 //!   applied file that changed or is gone, a pending file that sorts before an applied one, and a file
 //!   that [`crate::parse`] refuses. Each error names the package and the file.
@@ -649,6 +652,12 @@ pub enum RunError {
         "the migration ledger _migrations has no down column: this data directory is older than the ledger of this version of Ferrobase, which has no upgrade path; delete the data directory and start again; nothing was changed"
     )]
     LedgerOldFormat,
+    /// The ledger has rows and none of the built-in package `ferrobase`: an older Ferrobase made it, whose built-in package
+    /// was named `core`.
+    #[error(
+        "the migration ledger _migrations has rows but none of the built-in package ferrobase: this data directory was made by an older Ferrobase, which named it core; there is no upgrade path; use a fresh data directory; nothing was changed"
+    )]
+    LedgerOldBuiltinName,
     /// An applied migration has no down text in the ledger, so it cannot be reversed.
     #[error("package {package}: the applied migration {name} has no down section, so it cannot be reversed; nothing was changed")]
     Irreversible {
@@ -732,6 +741,7 @@ impl RunError {
             RunError::ReadFile { .. } => "read_file",
             RunError::LinkOutside { .. } => "link_outside",
             RunError::LedgerOldFormat => "ledger_old_format",
+            RunError::LedgerOldBuiltinName => "ledger_old_builtin_name",
             RunError::Irreversible { .. } => "irreversible_migration",
             RunError::DowngradeDiverged { .. } => "downgrade_diverged",
             RunError::PlanStale => "plan_stale",
@@ -838,6 +848,46 @@ fn read_ledger(conn: &Connection) -> Result<BTreeMap<String, Vec<LedgerRow>>, Ru
         });
     }
     Ok(by_package)
+}
+
+/// Refuses a ledger that an older Ferrobase made: it has rows, and none of them is of the built-in package
+/// `ferrobase`, while the run has the built-in set with at least one file. The value `core` cannot mark such a ledger,
+/// because `core` is now a valid package name; but the built-in files always run first, in the same transaction as the
+/// first package file, so a ledger of this version with any row has rows of `ferrobase`. A run with no built-in set, or
+/// an empty one, is a test of the runner on package rows alone, and is not refused.
+fn refuse_old_builtin<'a>(ledger_packages: impl IntoIterator<Item = &'a str>, builtin: Option<&PackageMigrations>) -> Result<(), RunError> {
+    if !builtin.is_some_and(|set| set.package.is_builtin() && !set.files.is_empty()) {
+        return Ok(());
+    }
+    let mut has_rows = false;
+    for package in ledger_packages {
+        if package == ferrobase_data::BUILTIN_PACKAGE {
+            return Ok(());
+        }
+        has_rows = true;
+    }
+    if has_rows { Err(RunError::LedgerOldBuiltinName) } else { Ok(()) }
+}
+
+/// The built-in set of the packages of a run, if it has one.
+fn builtin_of(packages: &[PackageMigrations]) -> Option<&PackageMigrations> {
+    packages.iter().find(|migrations| migrations.package.is_builtin())
+}
+
+/// Refuses a ledger that an older Ferrobase made ([`RunError::LedgerOldBuiltinName`]), for a caller that reads the ledger
+/// itself before it calls the runner and always runs with the built-in set: a ledger with rows and none of the built-in
+/// package `ferrobase`. No ledger table, or an empty one, passes.
+///
+/// # Errors
+///
+/// [`RunError::LedgerOldBuiltinName`], [`RunError::LedgerOldFormat`] and [`RunError::Step`].
+pub fn refuse_old_builtin_ledger(conn: &Connection) -> Result<(), RunError> {
+    let rows = ledger(conn)?;
+    if rows.is_empty() || rows.iter().any(|row| row.package == ferrobase_data::BUILTIN_PACKAGE) {
+        Ok(())
+    } else {
+        Err(RunError::LedgerOldBuiltinName)
+    }
 }
 
 /// A file of a package that passed the checks of [`plan`].
@@ -1396,6 +1446,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
         tracing::info_span!("migrate_up", packages = packages.len(), pending = tracing::field::Empty, duration_ms = tracing::field::Empty);
     let _entered = span.enter();
     let ledger = read_ledger(conn)?;
+    refuse_old_builtin(ledger.keys().map(String::as_str), builtin_of(packages))?;
     let mut work = Vec::new();
     for migrations in ordered(packages) {
         for checked in plan(migrations, &ledger)?.into_iter().filter(|checked| !checked.applied) {
@@ -1500,6 +1551,7 @@ fn down_inner(
     let span = tracing::info_span!("migrate_down", package = %package.package);
     let _entered = span.enter();
     let ledger = read_ledger(conn)?;
+    refuse_old_builtin(ledger.keys().map(String::as_str), core)?;
     let files = plan(package, &ledger)?;
     let applied: Vec<&Checked<'_>> = files.iter().filter(|checked| checked.applied).collect();
     let keep = match to {
@@ -1625,6 +1677,7 @@ pub fn run_operation(
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
         // The plan was read before the hold of the writer: the ledger must be what the plan read, or the plan is void.
         let current = ledger(conn)?;
+        refuse_old_builtin(current.iter().map(|row| row.package.as_str()), Some(core))?;
         if current != expected {
             return Err(RunError::PlanStale);
         }
@@ -1908,6 +1961,7 @@ pub fn files_with_no_down(applied: &[LedgerEntry], package: &PackageName) -> Vec
 /// A file with a bad name, and a ledger that cannot be read.
 pub fn status(conn: &Connection, packages: &[PackageMigrations]) -> Result<Vec<PackageStatus>, RunError> {
     let ledger = read_ledger(conn)?;
+    refuse_old_builtin(ledger.keys().map(String::as_str), builtin_of(packages))?;
     let mut out = Vec::new();
     for migrations in ordered(packages) {
         let mut files: Vec<(u32, &MigrationFile)> = Vec::new();

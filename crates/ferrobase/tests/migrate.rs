@@ -721,6 +721,25 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     assert_eq!(nothing.stdout, "nothing to reverse\n");
 }
 
+/// `migrate down` on a data directory that an older Ferrobase made (its built-in package was named `core`) stops with
+/// `ledger_old_builtin_name`, not with a `package_required_by` that names `core`, and writes nothing.
+#[test]
+fn down_refuses_an_old_builtin_ledger() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let file = data.path().join("db/data.sqlite");
+    let conn = ferrobase_data::connection::open(&file).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = std::fs::read(&file).unwrap();
+    let refused = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("ledger_old_builtin_name"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("older Ferrobase"), "{}", refused.stderr);
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the database file is unchanged");
+}
+
 /// The applied Rust package `dav` (the required peer of the example's `drive`) has no directory in `packages/`: `down`
 /// reads its required peers from its decl, sees that it does not need `notes`, and reverses `notes` (plan dav-2, Task 5).
 #[test]

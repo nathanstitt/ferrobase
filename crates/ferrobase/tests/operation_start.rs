@@ -818,3 +818,46 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     );
     assert_eq!(app_passwords(fixture.data()), ["app_passwords", "app_passwords_revoke"], "the table and its revoke trigger");
 }
+
+/// A data directory that an older Ferrobase made (its built-in package was named `core`) stops the start with
+/// `ledger_old_builtin_name` and changes no byte. The app set is unchanged, so the start takes the `after_open` path.
+#[test]
+fn an_old_data_directory_is_refused_at_start() {
+    let fixture = Fixture::new().started();
+    let conn = ferrobase_data::connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = fixture.state();
+    let (status, stderr) = fixture.refused_start(&[], &[]);
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("ledger_old_builtin_name") || stderr.contains("older Ferrobase"), "{stderr}");
+    assert_eq!(fixture.state(), before, "the refused start changed nothing");
+}
+
+/// A package named `core` is a package like any other: its migration runs at start, its table is `core_things`, its
+/// ledger rows are its own (beside those of the built-in `ferrobase`), and `migrate status` lists it as applied.
+#[test]
+fn a_package_core_starts() {
+    let fixture = Fixture::new();
+    fixture.add_package("core", "core");
+    drop(fixture.serve(&[], &[]));
+    let ledger: std::collections::BTreeSet<String> =
+        strings(&database(fixture.data()), "SELECT DISTINCT package FROM _migrations ORDER BY package", [])
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect();
+    let wanted: std::collections::BTreeSet<String> = ["applater", "core", "demo", "ferrobase"].map(String::from).into();
+    assert_eq!(ledger, wanted, "the packages of the ledger");
+    assert!(objects(fixture.data(), "core_things").contains(&"core_things".to_string()), "the table of the package core");
+    let output =
+        ferrobase(&["migrate", "status", "--app", fixture.app().to_str().unwrap(), "--data", fixture.data().to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = status["packages"].as_array().unwrap();
+    let core = packages.iter().find(|entry| entry["package"] == "core").unwrap_or_else(|| panic!("no package core: {status}"));
+    let applied: Vec<&str> = core["applied"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+    assert_eq!(applied, ["0001_init.sql"], "{status}");
+    assert_eq!(core["pending"], json!([]), "{status}");
+}

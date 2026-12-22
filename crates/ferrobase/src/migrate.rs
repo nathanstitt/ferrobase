@@ -630,6 +630,9 @@ async fn refuse_while_required(
     package: &Package,
     rust: &ferrobase_packages::rust_package::RustPackages,
 ) -> anyhow::Result<()> {
+    // A ledger of an older Ferrobase names its built-in package `core`: the loop below would read that as a package whose
+    // manifest is gone, and refuse with `package_required_by`. The one clear refusal comes first.
+    ferrobase_migrate::refuse_old_builtin_ledger(conn).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
     let has_ledger =
         conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_migrations')", [], |row| row.get::<_, bool>(0))?;
     if !has_ledger {
