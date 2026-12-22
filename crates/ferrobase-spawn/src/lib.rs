@@ -343,33 +343,12 @@ mod tests {
         (tracing::Dispatch::new(tracing_subscriber::registry().with(Keep(Arc::clone(&seen)))), seen)
     }
 
-    /// A dispatch that keeps the name of each span that it closes.
-    fn closing() -> (tracing::Dispatch, Arc<Mutex<Vec<String>>>) {
-        struct Closed(Arc<Mutex<Vec<String>>>);
-        impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Closed {
-            fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let name = ctx.span(&id).map(|span| span.name().to_owned()).unwrap_or_default();
-                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name);
-            }
-        }
-        ferrobase_testlog::keep_call_sites_open();
-        let closed = Arc::new(Mutex::new(Vec::new()));
-        (tracing::Dispatch::new(tracing_subscriber::registry().with(Closed(Arc::clone(&closed)))), closed)
-    }
-
-    /// The names that `closed` holds, as a sorted list.
-    fn sorted(closed: &Mutex<Vec<String>>) -> Vec<String> {
-        let mut names = closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        names.sort();
-        names
-    }
-
     /// Fix I: the thread holds the last handle of `inner`; when it closes `inner`, the registry releases `outer` through
     /// the default of the thread that drops the handle. The thread has no default of its own here, so `outer` closes in
     /// the dispatch of its maker only when the helper drops the span in that dispatch.
     #[test]
     fn a_thread_closes_the_parent_of_its_span_in_the_callers_dispatch() {
-        let (dispatch, closed) = closing();
+        let (dispatch, closed) = ferrobase_testlog::closing();
         let (send, receive) = std::sync::mpsc::channel::<()>();
         let thread = tracing::dispatcher::with_default(&dispatch, || {
             let outer = tracing::info_span!("outer");
@@ -381,14 +360,14 @@ mod tests {
         });
         send.send(()).expect("the thread waits");
         thread.join().expect("the thread ends").expect("a message");
-        assert_eq!(sorted(&closed), ["inner", "outer"], "the dispatch of the caller closes the span and its parent");
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the caller closes the span and its parent");
     }
 
     /// Fix I: as the thread above, for a task: tokio drops a finished task outside its poll, under the default of the
     /// thread that runs the runtime (none here).
     #[test]
     fn a_task_closes_the_parent_of_its_span_in_the_callers_dispatch() {
-        let (dispatch, closed) = closing();
+        let (dispatch, closed) = ferrobase_testlog::closing();
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
         let _context = runtime.enter();
         let (send, receive) = tokio::sync::oneshot::channel::<()>();
@@ -402,7 +381,7 @@ mod tests {
         });
         send.send(()).expect("the task waits");
         runtime.block_on(task).expect("the task ends").expect("a message");
-        assert_eq!(sorted(&closed), ["inner", "outer"], "the dispatch of the caller closes the span and its parent");
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the caller closes the span and its parent");
     }
 
     #[test]

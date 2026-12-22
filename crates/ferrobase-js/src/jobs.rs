@@ -188,6 +188,8 @@ impl Jobs {
             #[cfg(feature = "test-support")]
             places: ClaimHold::default(),
         });
+        // The path form: `tracing::Instrument` is in scope and implemented for every type, so `inner.trace.instrument(..)`
+        // would be its by-value method on the context, not the method of `TraceContext`.
         let runner =
             ferrobase_log::spawn_on(&handle, crate::TraceContext::instrument(&inner.trace, run_loop(inner.clone()))).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
@@ -451,6 +453,7 @@ async fn run_loop(inner: Arc<Inner>) {
                     (place, key) = (next, next_key);
                 }
                 claim.on_pool(key);
+                // The path form, as in `start_with_source`: `tracing::Instrument` is in scope.
                 ferrobase_log::spawn_in(
                     &mut runs,
                     crate::TraceContext::instrument(&inner.trace, run_job(inner.clone(), job, place, permit, claim)),

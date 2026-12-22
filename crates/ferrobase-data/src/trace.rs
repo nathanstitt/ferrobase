@@ -85,25 +85,9 @@ pub struct Entered<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, PoisonError};
-
-    use tracing_subscriber::layer::SubscriberExt as _;
+    use ferrobase_testlog::closing;
 
     use super::TraceContext;
-
-    /// A dispatch that keeps the name of each span that it closes.
-    fn closing() -> (tracing::Dispatch, Arc<Mutex<Vec<String>>>) {
-        struct Closed(Arc<Mutex<Vec<String>>>);
-        impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Closed {
-            fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let name = ctx.span(&id).map(|span| span.name().to_owned()).unwrap_or_default();
-                self.0.lock().unwrap_or_else(PoisonError::into_inner).push(name);
-            }
-        }
-        ferrobase_testlog::keep_call_sites_open();
-        let closed = Arc::new(Mutex::new(Vec::new()));
-        (tracing::Dispatch::new(tracing_subscriber::registry().with(Closed(Arc::clone(&closed)))), closed)
-    }
 
     /// Under `dispatch`: an `outer` span, an `inner` child, and `carry` called in `inner`. Both spans are dropped, so the
     /// result of `carry` holds the last handle of `inner`.
@@ -115,13 +99,6 @@ mod tests {
         })
     }
 
-    /// The names that `closed` holds, as a sorted list.
-    fn sorted(closed: &Mutex<Vec<String>>) -> Vec<String> {
-        let mut names = closed.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        names.sort();
-        names
-    }
-
     /// Fix I: a context dropped on a thread with another default (none here) closes `inner`; the registry releases
     /// `outer` through the default of that thread unless the context drops its span in its own dispatch.
     #[test]
@@ -129,7 +106,7 @@ mod tests {
         let (dispatch, closed) = closing();
         let context = in_inner(&dispatch, TraceContext::capture);
         ferrobase_spawn::spawn_thread(move || drop(context)).join().expect("the thread ends");
-        assert_eq!(sorted(&closed), ["inner", "outer"], "the dispatch of the context closes the span and its parent");
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the context closes the span and its parent");
     }
 
     /// Fix I: as above, for the future of `instrument`, polled to its end and dropped by a runtime outside the dispatch.
@@ -139,7 +116,7 @@ mod tests {
         let future = in_inner(&dispatch, || TraceContext::capture().instrument(async {}));
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
         runtime.block_on(future);
-        assert_eq!(sorted(&closed), ["inner", "outer"], "the dispatch of the context closes the span and its parent");
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the context closes the span and its parent");
     }
 
     #[test]

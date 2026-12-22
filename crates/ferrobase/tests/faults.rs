@@ -44,7 +44,7 @@ fn settings() -> PoolSettings {
 /// thread (the `block_on` thread), so a test that drops its handle (`run(|_| …)`) would put that thread back on the
 /// global default while the threads of the runtime keep the capture. A span made under one default and closed under
 /// the other is released through a registry that does not know it ("no such span exists", fix I). The runtime is
-/// dropped first, so that its last tasks are dropped under the capture too.
+/// dropped first, as in `text_log.rs`; its pending tasks are dropped on its own threads, which keep the capture.
 fn run<Fut: Future<Output = ()>>(test: impl FnOnce(Arc<Capturing>) -> Fut) {
     let events = Arc::new(Capturing::start());
     let dispatch = events.dispatch().clone();
@@ -208,12 +208,6 @@ async fn write_that_loops(
     answer
 }
 
-/// F1 (spec 16.4): a hook that never ends. The client gets `hook_timeout`; the transaction is rolled back; the writer
-/// serves the next write; the write runtime is made again, and no shared thread is; a refusal by a limit is not stored,
-/// so the same key runs the hook again.
-/// Ends by: the `writeResult` frames.
-/// Mutation: the interrupt handler of the engine never ends a call (`interrupt` returns false at once) → the loop never
-/// ends, no `writeResult` comes, and the hang guard ends the test.
 /// Fix I: a test that drops its capture (`run(|_| …)`) still runs its own thread in the capture, so the test thread and
 /// the threads of the runtime share one default.
 #[test]
@@ -231,6 +225,12 @@ fn the_test_thread_logs_to_the_capture_of_its_run() {
     assert_eq!(*seen.lock().unwrap(), Some(1), "the capture of the run lives, and it has the line of the test thread");
 }
 
+/// F1 (spec 16.4): a hook that never ends. The client gets `hook_timeout`; the transaction is rolled back; the writer
+/// serves the next write; the write runtime is made again, and no shared thread is; a refusal by a limit is not stored,
+/// so the same key runs the hook again.
+/// Ends by: the `writeResult` frames.
+/// Mutation: the interrupt handler of the engine never ends a call (`interrupt` returns false at once) → the loop never
+/// ends, no `writeResult` comes, and the hang guard ends the test.
 #[test]
 fn f1_a_hook_that_never_ends() {
     run(|_| async {

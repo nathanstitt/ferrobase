@@ -99,6 +99,8 @@ impl Cron {
             trace: crate::TraceContext::capture(),
         });
         inner.sync()?;
+        // The path form: `tracing::Instrument` is implemented for every type, so with it in scope (an import added later)
+        // `inner.trace.instrument(..)` would be its by-value method, not the method of `TraceContext`.
         let task =
             ferrobase_log::spawn_on(&handle, crate::TraceContext::instrument(&inner.trace, run_loop(inner.clone(), swaps))).abort_handle();
         Ok(Arc::new(Cron { inner, task }))
