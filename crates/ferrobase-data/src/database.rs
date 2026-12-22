@@ -4843,7 +4843,7 @@ pub(super) fn sql_limit(limit: usize) -> Scalar {
 /// [`ROW_ALIAS`]) for which its SQL holds, in its order, at most `limit` of them (a bound value).
 /// The statement of `select_rows` and its bound values: the columns of the collection and `_version`,
 /// the condition, its order, and `LIMIT ?` (a bound value) when there is a limit.
-fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError> {
+pub(crate) fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError> {
     let Condition { definition: collection, source, sql, params, order_by, .. } = condition;
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
     let mut params = params.clone();
@@ -9213,6 +9213,49 @@ mod tests {
                     "{field}, {count} values: {plan:?}"
                 );
             }
+        }
+    }
+
+    /// The plan of a read with an equality and an `in` of text literals (plan mail-2, Task 15): the `in` is SQL's `IN`,
+    /// so the search uses both fields of the unique index (a, b). An OR of guarded equalities cannot: SQLite then searches
+    /// the index of the equality alone (b, c), which can hold many more rows than the list.
+    #[test]
+    fn an_in_of_text_literals_searches_a_composite_index_with_the_other_equality() {
+        const SCHEMA: &str = r#"{"formatVersion":6,"collections":{
+            "items":{"fields":{
+                "a":{"type":"text","required":true},"b":{"type":"text","required":true},"c":{"type":"text","required":true}},
+                "indexes":[{"fields":["a","b"],"unique":true},{"fields":["b","c"],"unique":false}],
+                "rules":{"read":{}}}}}"#;
+        const DDL: &str = r#"CREATE TABLE "pl_items" ("id" TEXT PRIMARY KEY, "a" TEXT NOT NULL, "b" TEXT NOT NULL, "c" TEXT NOT NULL,
+                "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE UNIQUE INDEX "ix_pl_items:a,b" ON "pl_items" ("a", "b");
+            CREATE INDEX "ix_pl_items:b,c" ON "pl_items" ("b", "c");"#;
+        let dir = ferrobase_testlog::private_tempdir();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("pl").unwrap(), SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(DDL)).unwrap().unwrap();
+        let rows = CollectionName::parse("pl/items").unwrap();
+        let text_of = |value: &str| Box::new(Expr::Value(Scalar::Text(value.to_string())));
+        for count in [100, 2, 1] {
+            let values: Vec<Scalar> = (0..count).map(|index| Scalar::Text(format!("v{index}"))).collect();
+            let filter = Expr::And(vec![
+                Expr::Eq(Box::new(Expr::Field("b".into())), text_of("x")),
+                Expr::In(Box::new(Expr::Field("a".into())), values.clone()),
+            ]);
+            let schema = db.schema();
+            let condition =
+                condition_in(&schema, &schema.collections[&rows], &Authority::Full, &rows, Some(&filter), CheckedOrder::ID).unwrap();
+            let (text, params) = select_statement(&condition, Some(10)).unwrap();
+            let plan = db
+                .with_reader(|conn| {
+                    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                    let rows =
+                        statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+                })
+                .unwrap();
+            assert_eq!(plan.first().map(String::as_str), Some("SEARCH r USING INDEX ix_pl_items:a,b (a=? AND b=?)"), "{count}: {plan:?}");
+            assert!(params.ends_with(&[values, vec![Scalar::Int(10)]].concat()), "one bound value for each literal: {params:?}");
         }
     }
 

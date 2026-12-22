@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
-    database::{Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows},
+    database::{Condition, Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows},
     expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
     expr::Expr,
     names::{CollectionName, RowId},
@@ -174,6 +174,30 @@ pub(crate) fn get_on(
     Ok(rows.into_iter().next())
 }
 
+/// The condition of `find_on` after its checks of `filter`, `order` and `limit` (see `find_on`).
+fn find_condition<'a>(
+    schema: &Schema,
+    definition: &'a Collection,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    order: &[OrderTerm],
+    limit: Option<usize>,
+) -> Result<Condition<'a>, QueryError> {
+    if let Some(filter) = filter {
+        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
+    }
+    let order = if order.is_empty() {
+        CheckedOrder::ID
+    } else {
+        definition.checked_order(order, &Extent::All, authority).map_err(QueryError::InvalidOrder)?
+    };
+    if limit.is_some_and(|limit| limit == 0 || limit > MAX_FIND_ROWS) {
+        return Err(QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS }));
+    }
+    condition_in(schema, definition, authority, collection, filter, order)
+}
+
 /// The rows of `collection` that `authority` may read and that match `filter`, in the order of `order`, then
 /// `id` (the order of `id` when `order` is empty), at most `limit` of them (decision D5: a plain `LIMIT`, no
 /// ties past it). The checks are those of a `sub`: `check_filter` (with full authority no field is refused as
@@ -196,18 +220,7 @@ pub(crate) fn find_on(
     limit: Option<usize>,
 ) -> Result<Vec<Row>, QueryError> {
     let definition = definition(schema, collection)?;
-    if let Some(filter) = filter {
-        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
-    }
-    let order = if order.is_empty() {
-        CheckedOrder::ID
-    } else {
-        definition.checked_order(order, &Extent::All, authority).map_err(QueryError::InvalidOrder)?
-    };
-    if limit.is_some_and(|limit| limit == 0 || limit > MAX_FIND_ROWS) {
-        return Err(QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS }));
-    }
-    let condition = condition_in(schema, definition, authority, collection, filter, order)?;
+    let condition = find_condition(schema, definition, authority, collection, filter, order, limit)?;
     // With no limit, one row more than the most tells a full result from one that is too large.
     let rows = select_rows(conn, collection, &condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
     if limit.is_none() && rows.len() > MAX_FIND_ROWS {
@@ -243,6 +256,35 @@ impl Database {
     ) -> Result<Vec<Row>, QueryError> {
         let schema = self.schema();
         self.with_reader(|conn| find_on(conn, &schema, authority, collection, filter, order, limit))
+    }
+
+    /// The detail lines of `EXPLAIN QUERY PLAN` of the statement that `find_records` runs with these arguments (feature
+    /// `test-support`): a test asserts that a read of a package searches an index.
+    ///
+    /// # Errors
+    ///
+    /// The checks of `find_on`, or a SQLite failure.
+    #[cfg(feature = "test-support")]
+    pub fn find_plan(
+        &self,
+        authority: &Authority,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        limit: Option<usize>,
+    ) -> Result<Vec<String>, QueryError> {
+        use crate::database::{select_statement, storage};
+        let schema = self.schema();
+        let definition = definition(&schema, collection)?;
+        let condition = find_condition(&schema, definition, authority, collection, filter, order, limit)?;
+        let (text, params) = select_statement(&condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
+        self.with_reader(|conn| {
+            // Allowed text built from a variable: the statement is the one that `find_on` runs, built by the query builder
+            // with every value bound.
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| row.get::<_, String>(3)).map_err(storage)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+        })
     }
 
     /// `find_records` with the related records of `plan`: each record has the key `expand`, with the related records by

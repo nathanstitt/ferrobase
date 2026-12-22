@@ -18,7 +18,7 @@ use crate::folders::{SpecialIds, ensure_special};
 use crate::ids::RowIds;
 use crate::members::mailbox_users;
 use crate::model::{Direction, SpecialFolder, Verdict};
-use crate::rows::{IN_CHUNK, MESSAGES, STATES, by_id, each_page, eq, field, find_all, int, text};
+use crate::rows::{IN_CHUNK, MESSAGES, STATES, each_page, eq, field, find_all, int, text};
 use crate::store::deliver::{MAX_RETRIES, row_of, special_id, version_of};
 use crate::threads::{Summary, thread_state_op};
 
@@ -85,14 +85,26 @@ struct Page {
     more: bool,
 }
 
+/// The messages of `mailbox` after the id `after`. With no order term the read is in id order with no other term, so it
+/// reads from the index (mailbox, id) with no sort and no read of the messages before `after`: each page costs the same,
+/// whatever its place in the mailbox.
+fn page_filter(mailbox: &str, after: Option<&str>) -> Expr {
+    let mut filter = vec![eq("mailbox", mailbox)];
+    filter.extend(after.map(|last| Expr::Gt(field("id"), Box::new(Expr::Value(Scalar::Text(last.to_string()))))));
+    Expr::And(filter)
+}
+
+/// The state rows of `user` for the messages `ids` (at most [`IN_CHUNK`]): a search of the unique index (message, user).
+fn member_filter(user: &str, ids: &[String]) -> Expr {
+    Expr::And(vec![eq("user", user), in_list("message", ids)])
+}
+
 /// The messages of `mailbox` after the id `after`, in id order, read [`MESSAGE_READ`] rows at a time.
 fn message_page(data: &PackageData, mailbox: &str, after: Option<&str>) -> Result<Page, DataError> {
     let mut page = Page { messages: Vec::new(), last: after.map(str::to_string), more: true };
     while page.messages.len() < ROWS_PER_BATCH {
-        let mut filter = vec![eq("mailbox", mailbox)];
-        filter.extend(page.last.as_deref().map(|last| Expr::Gt(field("id"), Box::new(Expr::Value(Scalar::Text(last.to_string()))))));
         let limit = MESSAGE_READ.min(ROWS_PER_BATCH - page.messages.len());
-        let rows = data.find(MESSAGES, Some(&Expr::And(filter)), &by_id(), Some(limit))?;
+        let rows = data.find(MESSAGES, Some(&page_filter(mailbox, page.last.as_deref())), &[], Some(limit))?;
         page.more = rows.len() == limit;
         if let Some(last) = rows.last().and_then(|row| text(row, "id")) {
             page.last = Some(last.to_string());
@@ -158,9 +170,11 @@ impl<'a> Work<'a> {
                 }
                 let chunk_ids: Vec<String> = chunk.iter().map(|message| message.id.clone()).collect();
                 // The unique index (message, user) holds one row for each message, so the read has at most IN_CHUNK rows.
-                let filter = Expr::And(vec![eq("user", user), in_list("message", &chunk_ids)]);
-                let have: BTreeSet<String> =
-                    find_all(data, STATES, filter)?.iter().filter_map(|state| text(state, "message")).map(str::to_string).collect();
+                let have: BTreeSet<String> = find_all(data, STATES, member_filter(user, &chunk_ids))?
+                    .iter()
+                    .filter_map(|state| text(state, "message"))
+                    .map(str::to_string)
+                    .collect();
                 for message in chunk.iter().filter(|message| !have.contains(&message.id)) {
                     if removes.len() + adds.len() >= ROWS_PER_BATCH {
                         break;
@@ -330,6 +344,34 @@ pub(crate) fn backfill_until(
 /// row to other writers; the errors of `ids`.
 pub fn backfill_mailbox(data: &PackageData, ids: &dyn RowIds, mailbox: &str) -> Result<BackfillCount, DataError> {
     backfill_until(data, ids, mailbox, &mut |_| true)
+}
+
+/// The query plans of the two reads of a backfill whose cost must not grow with the place of the page in the mailbox
+/// (feature `test-support`), as `database` runs them for a `system()` handle: the first read of a page of messages of
+/// `mailbox` after the id `after`, and the read of the state rows of `user` for the messages `ids` (at most
+/// [`IN_CHUNK`]).
+///
+/// # Errors
+/// A text of the error of the address or of the read.
+#[cfg(feature = "test-support")]
+pub fn read_plans(
+    database: &ferrobase_data::Database,
+    mailbox: &str,
+    after: &str,
+    user: &str,
+    ids: &[String],
+) -> Result<[Vec<String>; 2], String> {
+    use crate::rows::by_id;
+    use ferrobase_data::{Authority, CollectionName, MAX_LIMIT};
+    let address = |name: &str| CollectionName::parse(name).map_err(|error| error.to_string());
+    let failed = |error: ferrobase_data::QueryError| error.to_string();
+    let page = database
+        .find_plan(&Authority::Full, &address(MESSAGES)?, Some(&page_filter(mailbox, Some(after))), &[], Some(MESSAGE_READ))
+        .map_err(failed)?;
+    // As the first read of `find_all`.
+    let member = Expr::And(vec![member_filter(user, ids)]);
+    let states = database.find_plan(&Authority::Full, &address(STATES)?, Some(&member), &by_id(), Some(MAX_LIMIT)).map_err(failed)?;
+    Ok([page, states])
 }
 
 /// [`backfill_mailbox`] with a test seam (feature `test-support`): `hook` gets the number of batches written so far

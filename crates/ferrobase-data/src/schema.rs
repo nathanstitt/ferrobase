@@ -1191,9 +1191,19 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             return Err(invalid(None, "an index needs at least one field".into()));
         }
         let mut seen = BTreeSet::new();
-        for field_name in &index.fields {
+        for (place, field_name) in index.fields.iter().enumerate() {
+            // The unique index of `id` serves a read by `id`, and a unique index that holds `id` is always unique. A
+            // plain index can end with `id`: a read with equalities on its other fields then reads in `id` order from
+            // the index, with no sort and no read of the rows before a cursor (a read in pages by `id`).
             if field_name == "id" {
-                return Err(invalid(Some(field_name), "an index cannot name id: the primary key indexes it already".into()));
+                if place == 0 || place + 1 != index.fields.len() || index.unique {
+                    return Err(invalid(
+                        Some(field_name),
+                        "an index names id only as the last field of a plain index of two or more fields: the primary key indexes it already"
+                            .into(),
+                    ));
+                }
+                continue;
             }
             match collection.fields.get(field_name) {
                 None => return Err(invalid(Some(field_name), "an index names a field that does not exist".into())),

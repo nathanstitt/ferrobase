@@ -1962,6 +1962,13 @@
         },
         {
           "fields": [
+            "mailbox",
+            "id"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
             "raw"
           ],
           "unique": false

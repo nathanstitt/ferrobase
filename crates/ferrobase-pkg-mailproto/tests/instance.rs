@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, test_id};
 use ferrobase_packages::package_data::{DataOp, PackageData};
-use ferrobase_pkg_mailproto::backfill::{BackfillCount, ROWS_PER_BATCH, backfill_mailbox, backfill_mailbox_with_hook};
+use ferrobase_pkg_mailproto::backfill::{BackfillCount, ROWS_PER_BATCH, backfill_mailbox, backfill_mailbox_with_hook, read_plans};
 use ferrobase_pkg_mailproto::folders::ensure_special;
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
@@ -565,4 +565,27 @@ async fn a_removal_during_a_run_adds_nothing() {
     assert!(fx.state_messages(&fx.dan).is_disjoint(&later), "no row of a later batch");
     assert_eq!(fx.state_count(&fx.dan), 0, "the rows of the first batch are deleted again");
     assert!(fx.summaries(&fx.dan).is_empty());
+}
+
+/// I10 (plan mail-2, Task 15; spec 32, risk 9): the two reads of a backfill whose cost could grow with the place of the
+/// page search an index, so each page costs the same. The read of a page of messages after a cursor searches the index
+/// (mailbox, id) in id order, with no sort: a search of (mailbox, received_at) reads and sorts each message of the
+/// mailbox for each page. The read of the state rows of one member for a chunk of messages searches the unique index
+/// (message, user) with both fields: a search of (user, thread) reads each row of the member, and a new member has 500
+/// rows more after each page. Each of the two makes a backfill O(M²) in the messages of the mailbox. The plan is not
+/// a time: the test has no time bound.
+#[tokio::test]
+async fn a_backfill_page_reads_by_index_whatever_its_place() {
+    let fx = fixture().await;
+    let messages: Vec<String> = (0..100).map(|number| test_id(&format!("m{number:04}"))).collect();
+    let after = test_id("m0500");
+    let [page, states] = read_plans(fx.h.database(), &fx.support, &after, &fx.dan, &messages).expect("the plans");
+    assert_eq!(page, ["SEARCH r USING INDEX ix_mailproto_messages:mailbox,id (mailbox=? AND id>?)"], "no sort: {page:#?}");
+    assert_eq!(
+        states.first().map(String::as_str),
+        Some("SEARCH r USING INDEX ix_mailproto_states:message,user (message=? AND user=?)"),
+        "{states:#?}"
+    );
+    // The sort of the state rows is of the rows found: at most one for each of the 100 messages.
+    assert!(!states.iter().any(|step| step.starts_with("SCAN") || step.contains("MULTI-INDEX")), "{states:#?}");
 }

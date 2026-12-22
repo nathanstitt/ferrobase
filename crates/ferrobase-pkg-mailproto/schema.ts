@@ -345,6 +345,9 @@ const messages = collection({
         { fields: ['mailbox', 'message_id'] },
         { fields: ['thread', 'date'] },
         { fields: ['mailbox', 'received_at'] },
+        // The pages of a backfill (`mailbox = ? AND id > ?` in id order) read from this index: no sort, and no read of the
+        // messages before the cursor.
+        { fields: ['mailbox', 'id'] },
         { fields: ['raw'] },
     ],
     search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },

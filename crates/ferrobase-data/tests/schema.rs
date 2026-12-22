@@ -711,6 +711,22 @@ fn an_index_on_id_or_on_version_is_refused() {
     assert!(error.contains("notes/things") && error.contains("\"id\"") && error.contains("primary key"), "{error}");
     let error = refused(&one(fields, r#"{"fields":["title","_version"],"unique":false}"#, "null"));
     assert!(error.contains("notes/things") && error.contains("\"_version\""), "{error}");
+    // `id` only as the last field of a plain index of two or more fields
+    for index in
+        [r#"{"fields":["id"],"unique":false}"#, r#"{"fields":["id","title"],"unique":false}"#, r#"{"fields":["title","id"],"unique":true}"#]
+    {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains("notes/things") && error.contains("\"id\"") && error.contains("primary key"), "{index}: {error}");
+    }
+}
+
+#[test]
+fn a_plain_index_can_end_with_id() {
+    let fields = r#""title":{"type":"text","required":false}"#;
+    let schema = Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","id"],"unique":false}"#, "null")).unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.indexes.len(), 1);
+    assert_eq!(things.indexes[0].fields, ["title", "id"]);
 }
 
 #[test]

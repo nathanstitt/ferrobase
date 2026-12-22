@@ -145,6 +145,7 @@ CREATE TABLE "mailproto_messages" (
 CREATE INDEX "ix_mailproto_messages:mailbox,message_id" ON "mailproto_messages" ("mailbox", "message_id");
 CREATE INDEX "ix_mailproto_messages:thread,date" ON "mailproto_messages" ("thread", "date");
 CREATE INDEX "ix_mailproto_messages:mailbox,received_at" ON "mailproto_messages" ("mailbox", "received_at");
+CREATE INDEX "ix_mailproto_messages:mailbox,id" ON "mailproto_messages" ("mailbox", "id");
 CREATE INDEX "ix_mailproto_messages:raw" ON "mailproto_messages" ("raw");
 CREATE INDEX "ix_mailproto_messages:_seq" ON "mailproto_messages" ("_seq");
 CREATE VIRTUAL TABLE "_mailproto_messages:fts" USING fts5(
