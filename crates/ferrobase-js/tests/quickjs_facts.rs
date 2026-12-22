@@ -1469,3 +1469,22 @@ fn a_resolver_sees_each_import() {
         assert!(forbidden_static);
     });
 }
+
+/// Lane js-utc: a test runs QuickJS in its own process, with no exec to `TZ=UTC`. `.cargo/config.toml` sets `TZ=UTC`
+/// (with `force`) for each process that cargo starts, so local time in JS is UTC here whatever the zone of the machine or
+/// of the shell. Without it, a `TZ` of the shell reaches QuickJS: under Auckland the first value is
+/// `2027-09-25T11:00:00.000Z` (`set_date_fields` reads the offset at the wrong instant).
+#[test]
+fn in_process_local_time_is_utc() {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let values: String = context
+        .with(|ctx| {
+            ctx.eval(
+                "JSON.stringify([new Date(2027, 8, 26, 0, 0).toISOString(), new Date('2027-09-26T00:00:00').toISOString(), \
+                 new Date(2027, 0, 15).getTimezoneOffset()])",
+            )
+        })
+        .unwrap();
+    assert_eq!(values, r#"["2027-09-26T00:00:00.000Z","2027-09-26T00:00:00.000Z",0]"#);
+}
