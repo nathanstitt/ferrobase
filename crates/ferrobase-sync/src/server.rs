@@ -4185,12 +4185,17 @@ impl Connection {
         let logged_id = request_id.clone();
         // A write of an impersonation session writes its mark in the commit's transaction (1c spec section 21), with
         // the writes of its hooks.
-        let result = blocking(move || crate::client_write::write_batch(&database, &*code, (&user, mark), &key, ops, request_id)).await;
+        let result = blocking(move || {
+            crate::client_write::write_batch(&database, &*code, (&user, mark), crate::client_write::WriteMode::Keyed(&key), ops, request_id)
+        })
+        .await;
         let failure = match result {
-            Ok(Ok(written)) => {
+            Ok(Ok(crate::client_write::ClientWritten::Committed(written))) => {
                 Span::current().record("seq", written.seq);
                 return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(written.seq), error: None }];
             }
+            // A keyed write never answers as a dry run; the client gets `server_error`, not a number.
+            Ok(Ok(crate::client_write::ClientWritten::DryRun(_))) => WriteError::ServerError("a keyed write answered as a dry run".into()),
             Ok(Err(failure)) => failure,
             // A panic of the write's task: its text stays in the log.
             Err(failure) => WriteError::ServerError(format!("the task of the write failed: {failure}")),

@@ -40,6 +40,7 @@ mod database;
 mod delta;
 mod departures;
 mod dependent;
+mod dry_run;
 mod durability;
 mod existence;
 mod exists;

@@ -1,4 +1,5 @@
 //! The SQLite database: one writer thread and a few reader connections.
+mod dry_run;
 mod page_read;
 mod search_read;
 
