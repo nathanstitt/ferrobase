@@ -108,11 +108,9 @@ async fn copy_object(
     if place.calendar().parent_id == source.calendar().parent_id {
         return Err(uid_conflict(target, entry, source, row));
     }
-    let raw = entry.raw_of(row).to_string();
-    // A row of the web app has no stored text; the text built from its index comes with Task 6.
-    if raw.is_empty() {
-        return Err(DavError::NotImplemented);
-    }
+    // The text of GET (spec 16.2, 16.3): the stored text, or the text built or merged from the values of the web app.
+    let text = super::get::calendar_text(target, source.calendar(), row).await?.bytes;
+    let raw = String::from_utf8(text).map_err(|_| crate::caldav::series::invalid_data())?;
     let new_id = new_row_id(target.state)?;
     let checked = check_text(target, entry, place.calendar(), raw, &new_id).await?;
     let store = Store { target, entry, headers, mode: Mode::Copy { overwrite }, new_id };
@@ -188,8 +186,9 @@ impl Mover<'_> {
         let replaced_target = at_target.target.clone();
         writes.push(at_target);
         writes.extend(lock::written_parent(&place.path, &place.resource));
-        let mut etags: Vec<(String, String)> = lock::etag_pair(self.target.path, &source.resource).into_iter().collect();
-        etags.extend(lock::etag_pair(&place.path, &place.resource));
+        let mut etags: Vec<(String, String)> =
+            lock::etag_pair(self.target, self.target.path, &source.resource).await?.into_iter().collect();
+        etags.extend(lock::etag_pair(self.target, &place.path, &place.resource).await?);
         let checked = lock::check(self.target, self.headers, writes, &etags).await?;
         let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
         let (name, _) = place.name_and_segment();
@@ -276,7 +275,7 @@ impl Mover<'_> {
     /// The index of the stored text of `row` (`id`) in the zone of the target calendar of `place`, when that zone is not
     /// the zone of the calendar of `source` (spec 14.5: a floating time is in the zone of its calendar). `None` when the
     /// zones are equal, the row has no stored text, or its mark is not current (the web app changed a value that the
-    /// text does not hold yet: the index columns stay, and the merge of Task 6 brings them to the text).
+    /// text does not hold yet: the index columns stay, and the merge of GET brings them to the text).
     ///
     /// The stored text gets the index only ([`crate::object::ObjectCodec::index`]), not the preconditions and limits of
     /// a new text (fix round 2): a MOVE does not refuse a text that a PUT accepted. A text that gives no index keeps the

@@ -99,7 +99,7 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
     let removed = lock::written(target.path, target.resource);
     let mut writes = vec![if folder { removed.deep() } else { removed }];
     writes.extend(lock::written_parent(target.path, target.resource));
-    let etags: Vec<_> = lock::etag_pair(target.path, target.resource).into_iter().collect();
+    let etags: Vec<_> = lock::etag_pair(target, target.path, target.resource).await?.into_iter().collect();
     let checked = lock::check(target, headers, writes, &etags).await?;
     // The first target is the row; its rows below hold the locks of other users that the DELETE drops too.
     let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
@@ -134,7 +134,7 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
 /// row is read and checked again one time, then 409.
 async fn delete_calendar(target: &Target<'_>, headers: &HeaderMap, calendar: &CalendarRef) -> Result<Response, DavError> {
     let Target { state, user, mapping, .. } = *target;
-    let etags: Vec<_> = lock::etag_pair(target.path, target.resource).into_iter().collect();
+    let etags: Vec<_> = lock::etag_pair(target, target.path, target.resource).await?.into_iter().collect();
     // The calendar and each object in it (fix round 2): a lock of an object blocks the DELETE of its calendar.
     let checked = lock::check(target, headers, vec![lock::written(target.path, target.resource).deep()], &etags).await?;
     let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;

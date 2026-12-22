@@ -269,6 +269,20 @@ pub fn index_of(ical: &ICalendar, zones: &Zones, ctx: &IndexCtx) -> Result<CalIn
     Ok(CalIndex { values: IndexValues(values), component: component.to_string(), uid, walk_cut })
 }
 
+/// For each VEVENT and VTODO of `ical`, in the order of the text: the instant of its RECURRENCE-ID, or `None` for a
+/// component with none (the merge of ruling 7 drops the overrides that a new RRULE no longer makes).
+///
+/// # Errors
+/// 400 `valid-calendar-data` for a RECURRENCE-ID that does not parse or names a zone that the text has not.
+pub(crate) fn recurrence_ids(ical: &ICalendar, zones: &Zones, calendar_tz: Option<chrono_tz::Tz>) -> Result<Vec<Option<i64>>, DavError> {
+    let reader = Reader { zones, floating: calendar_tz.map_or(Tz::UTC, Tz::Tz) };
+    ical.components
+        .iter()
+        .filter(|component| matches!(component.component_type, ICalendarComponentType::VEvent | ICalendarComponentType::VTodo))
+        .map(|component| Ok(reader.prop(component, &ICalendarProperty::RecurrenceId)?.map(|when| when.instant())))
+        .collect()
+}
+
 /// The instances of a master with its overrides.
 struct Series<'a> {
     reader: &'a Reader<'a>,

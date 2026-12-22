@@ -166,8 +166,9 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
 
 /// The members of the collection `resource` at `path` for `user`, each with its path, in the order of a `Depth: 1`
 /// answer: the calendars of the user, then the inbox and the outbox (the calendar home), the folder of each file entry
-/// (the file home), the roots and the shared roots of the user (the root folder of an entry), or the rows of a folder. A name that two rows have is shown with its id for the second and later rows (plan
-/// ruling 15). Each other resource has no members in dav-2.
+/// (the file home), the roots and the shared roots of the user (the root folder of an entry), the rows of a folder, or
+/// the objects of a calendar, each at its `href` or `<row id>.ics`. A name that two rows of a folder have is shown with
+/// its id for the second and later rows (plan ruling 15). Each other resource has no members.
 ///
 /// A list has at most `maxTreeItems` rows: a longer list is cut, with a `warn` line `dav_list_cut`.
 ///
@@ -195,6 +196,9 @@ pub async fn members(
             members.push((DavPath::Inbox { user: own.clone() }, Resource::Inbox));
             members.push((DavPath::Outbox { user: own.clone() }, Resource::Outbox));
             return Ok(members);
+        }
+        (DavPath::Calendar { .. }, Resource::Calendar(calendar)) => {
+            return crate::caldav::home::objects_in(state, user, calendar).await;
         }
         (DavPath::FileHome { .. }, Resource::FileHome) => {
             let members = mapping.files.iter().map(|entry| {

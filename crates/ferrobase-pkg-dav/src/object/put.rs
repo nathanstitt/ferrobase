@@ -365,8 +365,14 @@ impl Store<'_> {
         let Target { state, user, .. } = *self.target;
         let existing = place.row();
         let existing_id = existing.map(id_of).transpose()?;
+        // The ETag of GET (spec 16.4; Review Focus 2): of the merged or built text when the web app changed or made the
+        // row, so that a client that holds the ETag of the old text gets 412.
+        let current = match existing {
+            Some(row) => Some(super::get::calendar_text(self.target, place.calendar(), row).await?.etag),
+            None => None,
+        };
         match self.mode {
-            Mode::Put => check_conditions(self.headers, existing.map(|row| etag_of(self.entry.raw_of(row).as_bytes())).as_deref())?,
+            Mode::Put => check_conditions(self.headers, current.as_deref())?,
             Mode::Copy { overwrite: false } if existing.is_some() => {
                 return Err(DavError::Status { status: 412, precondition: None, code: "precondition_failed" });
             }
@@ -384,7 +390,7 @@ impl Store<'_> {
         let mut writes = vec![at_target];
         writes.extend(lock::written_parent(&place.path, &place.resource));
         writes.extend(extra);
-        let etags: Vec<(String, String)> = lock::etag_pair(&place.path, &place.resource).into_iter().collect();
+        let etags: Vec<(String, String)> = current.map(|etag| (crate::locks::lock_path(&place.path), etag)).into_iter().collect();
         lock::check(self.target, self.headers, writes, &etags).await?;
         let mut columns = self.columns(place, checked);
         let update = match self.mode {

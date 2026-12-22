@@ -325,13 +325,17 @@ pub(crate) fn parent_path(path: &DavPath) -> Option<DavPath> {
 }
 
 /// The ETag of `resource` at `path`, for the entity tags of the `If` header: a file with a stored file and a calendar
-/// object have one.
-pub(crate) fn etag_pair(path: &DavPath, resource: &Resource) -> Option<(String, String)> {
-    match resource {
+/// object have one. The ETag of an object is the ETag of its GET (spec 16.4): of the text that it builds or merges when
+/// the web app made or changed the row, read as the user of `target`.
+///
+/// # Errors
+/// The errors of [`crate::object::get::object_text`] for a calendar object.
+pub(crate) async fn etag_pair(target: &Target<'_>, path: &DavPath, resource: &Resource) -> Result<Option<(String, String)>, DavError> {
+    Ok(match resource {
         Resource::File(_, _, Some(record)) => Some((lock_path(path), etag_of(record))),
-        Resource::CalObject(calendar, row) => Some((lock_path(path), crate::object::stored_etag(&calendar.entry, row))),
+        Resource::CalObject(calendar, row) => Some((lock_path(path), crate::object::get::calendar_text(target, calendar, row).await?.etag)),
         _ => None,
-    }
+    })
 }
 
 /// The parsed `If` header of `headers`; `None` with no header.

@@ -200,6 +200,9 @@ pub async fn call_hook_on(
         Err(Unusable::Refused(error)) => return Err(error),
         Err(Unusable::Failed(cause)) => return Err(failed(state, package, event, &cause)),
     };
+    if let Some(cause) = index_fault(input.get("kind").and_then(Value::as_str), &answer.index) {
+        return Err(failed(state, package, event, &cause));
+    }
     if !answer.set.is_empty() {
         let Some((mapped, collection)) = mapped_columns(mapping, &input, target) else {
             return Err(failed(state, package, event, "the input names no entry of the mapping"));
@@ -239,6 +242,27 @@ fn read_answer(event: HookEvent, value: &Value) -> Result<HookAnswer, Unusable> 
         return Err(Unusable::Failed(format!("the result has index, which the event {} does not take", event.as_str())));
     }
     Ok(HookAnswer { set, index })
+}
+
+/// The cause of a failure when the `index` of a `read` result (S8) has a key that is not an index key of the entry kind
+/// `kind`, or a value of another type than its index column: a text (or null), a date in ms (`start` and `end` never
+/// null), a bool, or a component name. An empty `index` has no fault. Only calendar entries have index keys here.
+fn index_fault(kind: Option<&str>, index: &Map<String, Value>) -> Option<String> {
+    let fits = |key: &str, value: &Value| match (kind, key) {
+        (Some(KIND_CALENDARS), "uid") => value.is_string(),
+        (Some(KIND_CALENDARS), "component") => matches!(value.as_str(), Some("VEVENT" | "VTODO")),
+        (Some(KIND_CALENDARS), "summary" | "description" | "location" | "tz" | "rrule" | "status" | "transp" | "organizer") => {
+            value.is_string() || value.is_null()
+        }
+        (Some(KIND_CALENDARS), "start" | "end") => value.is_i64(),
+        (Some(KIND_CALENDARS), "due" | "recurrenceEnd") => value.is_i64() || value.is_null(),
+        (Some(KIND_CALENDARS), "allDay") => value.is_boolean(),
+        _ => false,
+    };
+    index
+        .iter()
+        .find(|(key, value)| !fits(key, value))
+        .map(|(key, _)| format!("the result has the index value {key} of a wrong key or type"))
 }
 
 /// The cause of a failure when `set` names a key that is not a column of the object collection (`columns`), or a column
@@ -286,6 +310,30 @@ mod tests {
         assert!(set_fault(&of(json!({ "name": "x" })), &mapped, &columns).is_some_and(|cause| cause.contains("name")));
         assert!(set_fault(&of(json!({ "id": "x" })), &mapped, &columns).is_some());
         assert_eq!(set_fault(&of(json!({ "tag": "x" })), &mapped, &columns), None);
+    }
+
+    /// S8 (Task 6): each `index` value of a `read` result has the type of its index key; an unknown key, a key of no
+    /// calendar entry, and a value of another type are a failure. The twin, values of each type, passes.
+    #[test]
+    fn index_values_are_checked_by_type() {
+        let of = |value: Value| value.as_object().cloned().unwrap();
+        let good = of(json!({
+            "uid": "u", "component": "VTODO", "summary": "Busy", "tz": null, "start": 1, "end": 2, "due": null,
+            "recurrenceEnd": 3, "allDay": true,
+        }));
+        assert_eq!(index_fault(Some(KIND_CALENDARS), &good), None);
+        assert_eq!(index_fault(Some(KIND_CALENDARS), &Map::new()), None);
+        for bad in [
+            json!({ "start": "soon" }),
+            json!({ "start": null }),
+            json!({ "summary": 1 }),
+            json!({ "allDay": "yes" }),
+            json!({ "component": "VJOURNAL" }),
+            json!({ "raw": "BEGIN:VCALENDAR" }),
+        ] {
+            assert!(index_fault(Some(KIND_CALENDARS), &of(bad.clone())).is_some(), "{bad}");
+        }
+        assert!(index_fault(Some(KIND_FILES), &of(json!({ "summary": "x" }))).is_some(), "a file entry has no index");
     }
 
     /// Spec 9.5 (fix round 1, M4): a `set` key must be a column of the object collection; the twin is a column.

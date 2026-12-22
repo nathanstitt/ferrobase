@@ -720,7 +720,7 @@ fn the_allow_header_of_an_object() {
     let want = |methods: &[&str]| methods.iter().map(|method| (*method).to_string()).collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         allow(&object(ann, &seeded.work, "work-allday.ics")),
-        want(&["OPTIONS", "PUT", "DELETE", "COPY", "MOVE", "PROPFIND", "LOCK", "UNLOCK"])
+        want(&["OPTIONS", "GET", "HEAD", "PUT", "DELETE", "COPY", "MOVE", "PROPFIND", "LOCK", "UNLOCK"])
     );
     assert_eq!(allow(&calendar(ann, &seeded.work)), want(&["OPTIONS", "PROPFIND", "PROPPATCH", "DELETE", "REPORT", "LOCK", "UNLOCK"]));
 }

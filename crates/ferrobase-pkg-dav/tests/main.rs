@@ -1,5 +1,6 @@
 //! The integration tests of ferrobase-pkg-dav, in one test binary: each module is one former test file.
 
+mod cal_build_merge;
 mod cal_index;
 mod cal_scan;
 mod calcard_gaps;

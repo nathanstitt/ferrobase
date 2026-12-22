@@ -70,6 +70,22 @@ const ROW_NAMES: [&str; 10] = [
 /// The `DAV:` names that only a file has.
 const FILE_NAMES: [&str; 3] = ["getcontentlength", "getcontenttype", "getetag"];
 
+/// The `DAV:` names of the live properties of a calendar object (spec 16.4): its ETag, type and length are of the text
+/// that GET answers.
+const OBJECT_NAMES: [&str; 11] = [
+    "resourcetype",
+    "getetag",
+    "getcontenttype",
+    "getcontentlength",
+    "getlastmodified",
+    "creationdate",
+    "supportedlock",
+    "lockdiscovery",
+    "current-user-principal",
+    "current-user-privilege-set",
+    "supported-report-set",
+];
+
 /// The names that only a folder has (spec 17.3; plan ruling 12): its sync token and its ctag.
 const FOLDER_NAMES: [(&str, &str); 2] = [(crate::xml::names::NS_DAV, "sync-token"), (NS_CALSERVER, "getctag")];
 
@@ -166,7 +182,10 @@ async fn lock_xml(
     resource: &Resource,
     walker: &mut Walker,
 ) -> Result<String, DavError> {
-    if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..) | Resource::Calendar(_)) {
+    if !matches!(
+        resource,
+        Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..) | Resource::Calendar(_) | Resource::CalObject(..)
+    ) {
         return Ok(String::new());
     }
     let href = if resource.is_collection() { Href::collection(root, path) } else { Href::of(root, path) };
@@ -228,6 +247,8 @@ pub struct Live<'a> {
     default_calendar: Option<String>,
     /// `maxObjectBytes` and `maxSeriesInstances`: `max-resource-size` and `max-instances` of a calendar.
     limits: (u64, usize),
+    /// The ETag and the length of the GET text of a calendar object, when the request names one of them.
+    object: Option<(String, usize)>,
 }
 
 impl Live<'_> {
@@ -322,8 +343,8 @@ impl LiveProps for Live<'_> {
                 names.extend(dav(&["supportedlock", "lockdiscovery"]));
                 names
             }
-            // The properties of a calendar object come with its GET (Task 6).
-            Resource::CalObject(..) | Resource::Missing { .. } => Vec::new(),
+            Resource::CalObject(..) => dav(&OBJECT_NAMES),
+            Resource::Missing { .. } => Vec::new(),
         }
     }
 
@@ -373,7 +394,30 @@ impl LiveProps for Live<'_> {
             Resource::Outbox => home(local, "Outbox"),
             Resource::CardHome => home(local, "Contacts"),
             Resource::FileEntryRoot(entry) => home(local, &entry.name),
-            Resource::CalObject(..) | Resource::Missing { .. } => None,
+            Resource::CalObject(calendar, row) => self.object_value(calendar, row, local),
+            Resource::Missing { .. } => None,
+        }
+    }
+}
+
+impl Live<'_> {
+    /// The value of a property of the calendar object `row` of `calendar`. `getetag` and `getcontentlength` are of the
+    /// text that GET answers (spec 16.4), absent when it could not be made.
+    fn object_value(&self, calendar: &crate::caldav::home::CalendarRef, row: &ferrobase_data::Row, local: &str) -> Option<PropValue> {
+        let entry = crate::object::ObjectEntry::of_calendar(&calendar.entry);
+        let modified = entry.map.modified.as_ref().and_then(|column| match row.get(column) {
+            Some(Value::Int(ms)) => Some(*ms),
+            _ => None,
+        });
+        let created = text_of(row, "id").and_then(ulid_ms);
+        match local {
+            "resourcetype" => Some(PropValue::ResourceType(Vec::new())),
+            "getetag" => self.object.as_ref().map(|(etag, _)| PropValue::Text(etag.clone())),
+            "getcontentlength" => self.object.as_ref().map(|(_, length)| PropValue::Text(length.to_string())),
+            "getcontenttype" => Some(PropValue::Text(format!("{}; charset=utf-8", entry.codec.content_type()))),
+            "getlastmodified" => modified.or(created).and_then(http_date).map(PropValue::Text),
+            "creationdate" => created.and_then(iso_date).map(PropValue::Text),
+            _ => None,
         }
     }
 }
@@ -461,8 +505,19 @@ pub async fn prop_values(
         }
         _ => None,
     };
+    let dav = crate::xml::names::NS_DAV;
+    let wants_text = matches!(request, PropRequest::AllProp { .. }) || names_it(dav, "getetag") || names_it(dav, "getcontentlength");
+    let object = match resource {
+        // A text that cannot be made (a failed `read` hook, S33) leaves the two properties out (404) and not the
+        // answer of the other members of a listing; the hook failure has its own log line with its error id.
+        Resource::CalObject(calendar, row) if wants_text => {
+            crate::object::get::calendar_text(target, calendar, row).await.ok().map(|text| (text.etag, text.bytes.len()))
+        }
+        _ => None,
+    };
     let limits = (state.settings.max_object_bytes, state.settings.max_series_instances);
-    let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks, sync, member_color, default_calendar, limits };
+    let live =
+        Live { root, resource, user: user.id.as_str(), view, privileges, locks, sync, member_color, default_calendar, limits, object };
     let live_names = live.names();
     let needs_dead = !matches!(request, PropRequest::Prop(names) if names.iter().all(|name| live_names.contains(name)));
     let dead = match resource_key(resource) {

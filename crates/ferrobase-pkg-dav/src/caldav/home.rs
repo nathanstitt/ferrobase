@@ -16,6 +16,7 @@ use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::mapping::Mapping;
 use crate::object::{ObjectEntry, object_named};
+use crate::path::DavPath;
 use crate::resolve::{Resource, blocking, read_error, text_of};
 use crate::state::DavState;
 
@@ -116,12 +117,12 @@ fn bounded(data: &PackageData, collection: &str, filter: &Expr, limit: usize) ->
         rows.extend(page.rows);
         if rows.len() > limit {
             rows.truncate(limit);
-            tracing::warn!(event = "dav_list_cut", collection, limit, "a list of calendars is cut at maxTreeItems");
+            tracing::warn!(event = "dav_list_cut", collection, limit, "a list of calendars or objects is cut at maxTreeItems");
             return Ok(rows);
         }
         from = match (page.stop, last) {
             (Some(stop), _) if count == 0 => {
-                tracing::warn!(event = "dav_row_too_large", collection, "a row is larger than a page of the home: it is left out");
+                tracing::warn!(event = "dav_row_too_large", collection, "a row is larger than a page of a list: it is left out");
                 Some((String::from(stop.next), false))
             }
             (Some(stop), _) => Some((String::from(stop.next), true)),
@@ -217,6 +218,39 @@ pub(crate) async fn resolve_object(
         Some(row) => Resource::CalObject(calendar, row),
         None => Resource::Missing { parent: Some(Box::new(Resource::Calendar(calendar))) },
     })
+}
+
+/// The members of `calendar` (a Depth 1 listing, spec 14.1): each live object row that `user` reads, in id order, at most
+/// `maxTreeItems`, each at its name (its `href`, or `<row id>.ics`). The rows are read in pages (P7); a row larger than a
+/// page alone is left out with a `warn` line, and a longer list is cut with one.
+///
+/// # Errors
+/// 503 for a stopped read; 500 for a fault of the storage.
+pub(crate) async fn objects_in(
+    state: &DavState,
+    user: &VerifiedUser,
+    calendar: &CalendarRef,
+) -> Result<Vec<(DavPath, Resource)>, DavError> {
+    let objects = ObjectEntry::of_calendar(&calendar.entry);
+    let data = data_of(state, user)?;
+    let limit = state.settings.max_tree_items;
+    let mut filter = vec![eq(&objects.map.parent, &calendar.parent_id)];
+    filter.extend(objects.map.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
+    let (entry, filter) = (objects.clone(), Expr::And(filter));
+    let rows = blocking(move || bounded(&data, &entry.map.collection, &filter, limit)).await?;
+    let own = user.id.as_str();
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let path = DavPath::CalObject {
+                user: own.to_string(),
+                entry: calendar.entry.name.clone(),
+                parent: calendar.parent_id.clone(),
+                href: objects.name_of(&row),
+            };
+            (path, Resource::CalObject(Box::new(calendar.clone()), row))
+        })
+        .collect())
 }
 
 /// The keys of `user` whose private segment of `entry` is `segment` and whose row is not a calendar of the home now

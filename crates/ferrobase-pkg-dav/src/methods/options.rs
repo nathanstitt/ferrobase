@@ -20,8 +20,8 @@ const READ_ONLY: &str = "OPTIONS, PROPFIND, REPORT";
 /// The methods of a calendar.
 const CALENDAR: &str = "OPTIONS, PROPFIND, PROPPATCH, DELETE, REPORT, LOCK, UNLOCK";
 
-/// The methods of a calendar object that the package serves now: the GET and the HEAD of its text come with Task 6.
-const CAL_OBJECT: &str = "OPTIONS, PUT, DELETE, COPY, MOVE, PROPFIND, LOCK, UNLOCK";
+/// The methods of a calendar object.
+const CAL_OBJECT: &str = "OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, LOCK, UNLOCK";
 
 /// The `Allow` value of `resource`.
 #[must_use]

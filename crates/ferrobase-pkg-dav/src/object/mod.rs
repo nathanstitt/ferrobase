@@ -1,12 +1,16 @@
 //! What calendar objects and contacts share (plan dav-3): the values of the index columns of one object and their
 //! mark ([`mark`], spec 16.3, ruling 6), the ETag ([`etag`], spec 16.4), the codec of a text ([`ObjectCodec`]), the PUT
-//! pipeline of spec 16.1 ([`put`]), the DELETE ([`delete`]) and the COPY and MOVE of an object ([`copymove`]). The GET
-//! and the merge come with the tasks that follow.
+//! pipeline of spec 16.1 ([`put`]), the DELETE ([`delete`]), the COPY and MOVE of an object ([`copymove`]), the text
+//! that GET answers ([`get`]: the raw text, a built text or a merged text), and the content lines that a built or merged
+//! text writes and reads ([`build`], [`merge`]).
 
+pub mod build;
 pub mod copymove;
 pub mod delete;
 pub mod etag;
+pub mod get;
 pub mod mark;
+pub mod merge;
 pub mod put;
 
 use std::collections::BTreeMap;
@@ -46,12 +50,13 @@ pub trait ObjectCodec: Send + Sync + 'static {
     /// # Errors
     /// The refusal of a text that does not parse or gives no index.
     fn index(&self, text: &str, ctx: &CodecCtx) -> Result<IndexValues, DavError>;
-    /// Build a text from index values (spec 16.2). Task 6 builds it; until then the text is empty.
+    /// Build a text from index values (spec 16.2): the same values and `ctx` give the same bytes.
     fn build(&self, values: &IndexValues, ctx: &CodecCtx) -> String;
-    /// Merge changed index values into a stored text (spec 16.3).
+    /// Merge the index values `current` into the stored text `raw`, whose own index values are `stored` (spec 16.3): the
+    /// properties of the values that differ are set, each other line stays. No value that differs: `raw`.
     ///
     /// # Errors
-    /// The refusal of a stored text that does not parse; `NotImplemented` until Task 6.
+    /// The refusal of a stored text that does not parse.
     fn merge(&self, raw: &str, stored: &IndexValues, current: &IndexValues, ctx: &CodecCtx) -> Result<String, DavError>;
 }
 
@@ -134,6 +139,12 @@ impl ObjectEntry {
         }
     }
 
+    /// The `kind` of the input of a hook of the entry (spec 9.5): `addressbooks` for vCard texts, else `calendars`.
+    #[must_use]
+    pub fn hook_kind(&self) -> &'static str {
+        if self.codec.extension() == "vcf" { crate::hooks::KIND_ADDRESSBOOKS } else { crate::hooks::KIND_CALENDARS }
+    }
+
     /// The spec keys that the entry maps: the keys of the mark (ruling 6).
     #[must_use]
     pub fn mapped_keys(&self) -> Vec<&'static str> {
@@ -166,14 +177,6 @@ impl ObjectEntry {
     fn live(&self) -> Option<Expr> {
         self.map.deleted_at.as_ref().map(|column| Expr::IsNull(field(column)))
     }
-}
-
-/// The ETag of the calendar object `row` of `entry` (spec 16.4): the hash of its stored raw text. The ETag of a row with
-/// no raw text, or with a mark that is not current, is the hash of the text that Task 6 builds or merges; until then it
-/// is the hash of the stored raw text.
-#[must_use]
-pub fn stored_etag(entry: &CalendarEntryTyped, row: &Row) -> String {
-    etag::etag_of(text_of(row, &entry.objects.raw).unwrap_or_default().as_bytes())
 }
 
 /// The most rows of one page of an object read (plan ruling P7).

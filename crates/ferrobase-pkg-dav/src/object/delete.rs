@@ -91,10 +91,12 @@ pub async fn delete_object(target: &Target<'_>, entry: &ObjectEntry, headers: &H
     for _ in 0..2 {
         let place = Place::of(path, &resource)?;
         let Some(row) = place.row() else { return Err(not_found()) };
-        check_conditions(headers, Some(&super::etag::etag_of(entry.raw_of(row).as_bytes())))?;
+        // The ETag of GET (spec 16.4): of the merged or built text when the web app changed or made the row.
+        let etag = super::get::calendar_text(target, place.calendar(), row).await?.etag;
+        check_conditions(headers, Some(&etag))?;
         let mut writes = vec![lock::written(path, &resource)];
         writes.extend(lock::written_parent(path, &resource));
-        let etags: Vec<_> = lock::etag_pair(path, &resource).into_iter().collect();
+        let etags = vec![(crate::locks::lock_path(path), etag)];
         let checked = lock::check(target, headers, writes, &etags).await?;
         let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
         let ObjectRemoval { op, key } = removal(target, entry, row).await?;

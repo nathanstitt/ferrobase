@@ -153,12 +153,12 @@ impl ObjectCodec for ICalCodec {
         Ok(indexed(&ical, &zones, ctx)?.values)
     }
 
-    fn build(&self, _values: &IndexValues, _ctx: &CodecCtx) -> String {
-        String::new()
+    fn build(&self, values: &IndexValues, ctx: &CodecCtx) -> String {
+        super::build::build(values, ctx)
     }
 
-    fn merge(&self, _raw: &str, _stored: &IndexValues, _current: &IndexValues, _ctx: &CodecCtx) -> Result<String, DavError> {
-        Err(DavError::NotImplemented)
+    fn merge(&self, raw: &str, stored: &IndexValues, current: &IndexValues, ctx: &CodecCtx) -> Result<String, DavError> {
+        super::merge::merge(raw, stored, current, ctx)
     }
 }
 
