@@ -1079,13 +1079,18 @@ mod tests {
     /// as `undefined`, and React Native's `VirtualizedList` throws "property is not configurable".
     #[test]
     fn the_flow_strip_removes_a_typed_field_with_no_value() {
-        let code = "// @flow\nclass A { state: State; static s: number; [k]: T; n: number = 1; m = 2; #p: string; #q: number = 3; get g(): number { return 1 } m() { class D { z: T } } w = class { v: T }; }\nconst B = class { x: T; y: T = 1 };\n";
+        let code = "// @flow\nclass A { state: State; static s: number; [k]: T; n: number = 1; m = 2; #p: string; #q: number = 3; get g(): number { return 1 } h() { class D { z: T } } w = class { v: T }; }\nconst B = class { x: T; y: T = 1 };\n";
         let out = strip_flow("x.js", code).unwrap();
-        for removed in ["state", "static s", "[k]", "x;", "z;", "v;"] {
+        for removed in ["state", "static s", "[k]"] {
             assert!(!out.contains(removed), "`{removed}` stays: {out}");
         }
-        for kept in ["n = 1", "m = 2", "#p", "#q = 3", "get g()", "y = 1", "w ="] {
+        for kept in ["n = 1", "m = 2", "#p", "#q = 3", "get g()", "h()", "y = 1", "w ="] {
             assert!(out.contains(kept), "`{kept}` is gone: {out}");
+        }
+        // The short fields (`z`, `v`, `x`) leave an empty class, or a class whose first member is the next field.
+        let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+        for shape in ["classD{}", "w=class{}", "B=class{y=1"] {
+            assert!(compact.contains(shape), "no `{shape}`: {out}");
         }
     }
 
