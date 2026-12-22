@@ -2253,6 +2253,7 @@ version = "0.0.1"
 dependencies = [
  "ferrobase-testlog",
  "futures-util",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
