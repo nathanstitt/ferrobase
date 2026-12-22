@@ -2,7 +2,7 @@
 //!
 //! Each test runs the shard as a child process (ruling P1 of the lane: the ready line, the check of the socket
 //! directories, the stop at SIGTERM and the exit codes are of the process) and talks to it with a small HTTP/1.1 client
-//! over the config socket. Each org opens a copy of the example app with one build that all tests share (an org never
+//! over the config socket. Each org opens a copy of the example app with no JS listener, with one build that all tests share (an org never
 //! builds, ruling 2b; orgs with the same packages share one build).
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on a line of the shard. `HANG_GUARD` is a failure path only.
@@ -17,7 +17,10 @@ use std::{
     sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
 };
 
-use common::{PUBLIC_URL, example_copy, exit_output, ferrobase, in_process::prebuilt_of, private_dir, start_app, wait_guarded};
+use common::{
+    PUBLIC_URL, exit_output, ferrobase, in_process::prebuilt_of, private_dir, shard::example_copy_with_no_js_listener, start_app,
+    wait_guarded,
+};
 use ferrobase_log::test_support::SentryServer;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
@@ -32,7 +35,7 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         let prebuilt = prebuilt_of(app.path());
         Shared { app, prebuilt }
     })

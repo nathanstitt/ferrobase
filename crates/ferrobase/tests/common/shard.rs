@@ -19,6 +19,23 @@ pub async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.unwrap_or_else(|_| panic!("{what}: no end within the guard"))
 }
 
+/// A copy of the example app (as `example_copy`) with no JS listener: an org of a shard cannot have a JS listener (its
+/// open is `listener_in_shard`), so a test of a supervised open opens this copy. The `listen` grant of the manifest
+/// stays.
+pub fn example_copy_with_no_js_listener() -> tempfile::TempDir {
+    let app = super::example_copy();
+    std::fs::set_permissions(app.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let server = app.path().join("packages/notes/server");
+    let index = server.join("index.ts");
+    let source = std::fs::read_to_string(&index).unwrap();
+    let line = "import './hello-listener'\n";
+    assert!(source.contains(line), "the example imports its JS listener in {}", index.display());
+    std::fs::write(&index, source.replacen(line, "", 1)).unwrap();
+    std::fs::remove_file(server.join("hello-listener.ts")).unwrap();
+    std::fs::remove_file(server.join("hello-listener.test.ts")).unwrap();
+    app
+}
+
 /// A private directory of a supervisor with the env file `supervisor.env` (mode 0600) that holds `text`.
 pub fn supervisor_dir(text: &str) -> tempfile::TempDir {
     let dir = super::private_dir();

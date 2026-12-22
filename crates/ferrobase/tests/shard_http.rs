@@ -4,7 +4,7 @@
 //! Each test drives a `Shard` in this process through its lib API, and serves its HTTP socket with
 //! `ferrobase::shard::serve_http` on a Unix socket in a private directory. The requests go through that socket with an
 //! HTTP/1.1 client of `hyper` (one connection can carry the requests of more than one org), and the sync socket with a
-//! WebSocket client on a Unix stream. Each org opens a copy of the example app with the server code of
+//! WebSocket client on a Unix stream. Each org opens a copy of the example app with no JS listener, with the server code of
 //! `tests/fixtures/read_only` and one build that all tests share (an org never builds, ruling 2b).
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, a frame or a count of the shard.
@@ -20,10 +20,10 @@ use std::{
 };
 
 use common::{
-    PUBLIC_URL, copy_dir, example_copy,
+    PUBLIC_URL, copy_dir,
     in_process::{convert_worker, prebuilt_of},
     private_dir,
-    shard::{HttpConn, WebSocket, guarded, next_frame, supervisor_dir, websocket},
+    shard::{HttpConn, WebSocket, example_copy_with_no_js_listener, guarded, next_frame, supervisor_dir, websocket},
     token_for,
 };
 use ferrobase::shard::{HEADERS_PATH_FOR_TESTS, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, Shard, ShardSeams, serve_http};
@@ -49,7 +49,7 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/read_only"), app.path());
         let index = app.path().join("packages/notes/server/index.ts");
         let source = std::fs::read_to_string(&index).unwrap();
