@@ -975,6 +975,10 @@ async fn fixture_bundle_builds_for_each_platform() {
         // is checked on the installed file below.
         assert!(code.contains("init_getShadowNodeFromRef"), "{name}: gesture-handler's getShadowNodeFromRef is not in the bundle");
         assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
+        // G41: the list probes of app/native-views.tsx (e2e-native/maestro/native-views.yaml).
+        for probe in ["\"flatlist\"", "\"sectionlist\""] {
+            assert!(code.contains(probe), "{name}: the probe {probe} is not in the bundle");
+        }
         // G42 (e2e-native/maestro/safe-area.yaml): the routes of One's <Stack> and <Tabs> are in the bundle, and the
         // fixture, which does not list react-native-safe-area-context, gets One's copy and no view of the npm package.
         for marker in ["MARKER_SAFE_AREA_STACK", "MARKER_SAFE_AREA_TABS"] {
