@@ -640,8 +640,10 @@ impl Plugin for OneEntryPlugin {
 
     /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`). The one-copy
     /// backstop starts empty only for a change of a `package.json` (when Rolldown's dev engine also clears its resolver
-    /// cache): the HMR stage of that task resolves the changed modules and the importers of a deleted one with the new
-    /// entry file, and a file kept from before the change would be a false second file that stops the task.
+    /// cache). This is for the roots, which `check` judges at once: the HMR stage of the task resolves the changed
+    /// modules and the importers of a deleted one again, and a package whose root moved (a new version) would be a false
+    /// second root that stops the stage. The files do not need it: `check` only records them, and the rebuild of the
+    /// task empties them in `build_start` before they are judged.
     async fn watch_change(&self, _ctx: &PluginContext, path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
         if let Some(entries) = &self.alias_entries {
             entries.clear_cache();
