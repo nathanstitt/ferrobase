@@ -62,7 +62,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ferrobase/tests/f
 const SECONDS: u64 = 60;
 
 /// The address of the first superuser.
-const OWNER: &str = "owner@example.test";
+pub(crate) const OWNER: &str = "owner@example.test";
 
 /// The wrapper of the real `ferrobase` (see the module text). `GATES` and `REAL` are replaced.
 const WRAPPER: &str = r#"gates=GATES
@@ -90,27 +90,28 @@ exec REAL "$@""#;
 
 /// The mode of the privileged steps of a test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     Direct,
     Helper,
 }
 
-/// The router of a test.
-struct World {
+/// The router of a test (also of `tests/end_to_end.rs`).
+pub(crate) struct World {
     parent: Arc<tempfile::TempDir>,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     gates: PathBuf,
-    clock: TestClock,
-    timer: Arc<dyn Timer>,
+    pub(crate) clock: TestClock,
+    pub(crate) timer: Arc<dyn Timer>,
     settings: Arc<RouterSettings>,
-    store: Store,
-    lifecycle: Lifecycle,
-    shards: Shards,
-    front: Front,
+    pub(crate) store: Store,
+    pub(crate) lifecycle: Lifecycle,
+    pub(crate) shards: Shards,
+    pub(crate) placement: Placement,
+    pub(crate) front: Front,
     idle: Idle,
     ops: OrgOps,
     admin: Admin,
-    privileged: Arc<Privileged>,
+    pub(crate) privileged: Arc<Privileged>,
     requests: Option<mpsc::UnboundedReceiver<Request>>,
     fault: GiveFault,
     helper: Option<tokio::task::JoinHandle<Result<(), helper::HelperError>>>,
@@ -153,13 +154,13 @@ fn fifo(path: &Path) -> std::fs::File {
 
 impl World {
     /// A new router in `mode`.
-    async fn start(mode: Mode) -> World {
+    pub(crate) async fn start(mode: Mode) -> World {
         World::start_in(mode, Arc::new(private_dir()), true).await
     }
 
     /// The router in `parent`; with `fresh` it makes the root, the app, the specs and the wrapper first, else it is
     /// the next start of the router of that directory.
-    async fn start_in(mode: Mode, parent: Arc<tempfile::TempDir>, fresh: bool) -> World {
+    pub(crate) async fn start_in(mode: Mode, parent: Arc<tempfile::TempDir>, fresh: bool) -> World {
         World::start_full(mode, parent, fresh, "").await
     }
 
@@ -199,6 +200,7 @@ impl World {
             "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n\
              [apps]\none = {one}\n\n[plans.basic]\nshared = true\nidleMinutes = 5\n\n\
              [plans.backed]\nshared = true\nidleMinutes = 5\n[plans.backed.set]\n\"backup.schedule\" = \"0 3 * * *\"\n\n\
+             [plans.solo]\nshared = false\nidleMinutes = 5\n\n\
              [shards]\n{shards}\n[builds]\nseconds = {SECONDS}\n{builds}\n",
             bin.display(),
         );
@@ -262,7 +264,8 @@ impl World {
             Arc::clone(&timer),
         );
         lifecycle.give_back_all().await.unwrap();
-        let idle = Idle::new(lifecycle.clone(), placement, shards.clone(), store.clone(), Arc::clone(&settings), Arc::clone(&timer));
+        let idle =
+            Idle::new(lifecycle.clone(), placement.clone(), shards.clone(), store.clone(), Arc::clone(&settings), Arc::clone(&timer));
         let ops = OrgOps::new(lifecycle.clone(), store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
         let admin = Admin::start(store.clone(), &settings, Arc::new(ops.clone()), Arc::clone(&timer)).await.unwrap();
         tokio::time::timeout(HANG_GUARD, ops.resume(admin.resume_purges())).await.expect("the resume ended");
@@ -277,6 +280,7 @@ impl World {
             store,
             lifecycle,
             shards,
+            placement,
             front,
             idle,
             ops,
@@ -289,7 +293,7 @@ impl World {
     }
 
     /// The spec of the fixture package `name`: a copy outside the root.
-    fn spec(&self, name: &str) -> String {
+    pub(crate) fn spec(&self, name: &str) -> String {
         let to = self.parent.path().join("specs").join(name);
         if !to.exists() {
             copy_tree(&Path::new(FIXTURE).join(name), &to);
@@ -311,18 +315,18 @@ impl World {
     }
 
     /// An admin op with the hang guard.
-    async fn run(&self, op: AdminOp) -> Result<Value, AdminError> {
+    pub(crate) async fn run(&self, op: AdminOp) -> Result<Value, AdminError> {
         tokio::time::timeout(HANG_GUARD, self.admin.run(op)).await.expect("the admin op ended")
     }
 
     /// `org create <slug> --plan <plan> --app one --owner-email OWNER`, which must pass.
-    async fn create(&self, slug: &str, plan: &str) -> Value {
+    pub(crate) async fn create(&self, slug: &str, plan: &str) -> Value {
         self.run(create_op(slug, plan)).await.unwrap()
     }
 
     /// The HTTP status and body of `method path` (with the JSON `body`) of the org `slug`, through the router's front:
     /// the path of a client. The client is an in-memory stream with a loopback peer (no port).
-    async fn http(&self, slug: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, String) {
+    pub(crate) async fn http(&self, slug: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, String) {
         let body = body.map(Value::to_string).unwrap_or_default();
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {slug}.example.test\r\nContent-Type: application/json\r\n\
@@ -345,7 +349,7 @@ impl World {
     }
 
     /// The body of `GET /api/extra/hello` of `slug`, or its status when it is not 200.
-    async fn hello(&self, slug: &str) -> String {
+    pub(crate) async fn hello(&self, slug: &str) -> String {
         match self.http(slug, "GET", "/api/extra/hello", None).await {
             (200, body) => dechunk(&body),
             (status, _) => status.to_string(),
@@ -369,7 +373,7 @@ impl World {
     }
 
     /// The build key of `slug`.
-    async fn build_key(&self, slug: &str) -> Option<String> {
+    pub(crate) async fn build_key(&self, slug: &str) -> Option<String> {
         self.store.org_by_slug(slug).await.unwrap().unwrap().build_key
     }
 
@@ -380,7 +384,7 @@ impl World {
 }
 
 /// The body of a chunked answer, or `body` when it is not chunked.
-fn dechunk(body: &str) -> String {
+pub(crate) fn dechunk(body: &str) -> String {
     let mut out = String::new();
     let mut rest = body;
     loop {
@@ -400,7 +404,7 @@ fn create_op(slug: &str, plan: &str) -> AdminOp {
 }
 
 /// `org package <slug> <command> <specs>`.
-fn package_op(slug: &str, command: PackageCommand, specs: &[&str]) -> AdminOp {
+pub(crate) fn package_op(slug: &str, command: PackageCommand, specs: &[&str]) -> AdminOp {
     AdminOp::OrgPackage {
         slug: slug.into(),
         command,
@@ -414,7 +418,7 @@ fn package_op(slug: &str, command: PackageCommand, specs: &[&str]) -> AdminOp {
 }
 
 /// The token of the owner's answer: its own field, or the `token` of its link.
-fn token_of(owner: &Value) -> String {
+pub(crate) fn token_of(owner: &Value) -> String {
     if let Some(token) = owner["token"].as_str() {
         return token.to_string();
     }
@@ -721,7 +725,7 @@ fn tree_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// A runtime of one stop of the router.
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
 }
 
@@ -760,7 +764,7 @@ fn wait_stopped_children(parent: &Path) {
 /// True when the process `pid` (with the start time `start`, when it is known) is gone: `/proc/<pid>/stat` is absent,
 /// it has another start time, or its state is `Z` or `X` with no thread left but the leader (the descriptors of a
 /// process with threads close only with its last thread).
-fn gone(pid: u32, start: Option<u64>) -> bool {
+pub(crate) fn gone(pid: u32, start: Option<u64>) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return true };
     let Some((_, rest)) = stat.rsplit_once(')') else { return true };
     let fields: Vec<&str> = rest.split_whitespace().collect();
@@ -939,7 +943,7 @@ fn g6_a_stop_after_the_build_keeps_the_operation() {
 
 /// True when the process `pid` lives: `/proc/<pid>/stat` is there, and its state is not `Z` or `X`.
 #[cfg(target_os = "linux")]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
     let state = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().chars().next()).unwrap_or_default();
     !matches!(state, Some('Z' | 'X'))
@@ -947,7 +951,7 @@ fn alive(pid: u32) -> bool {
 
 /// Kills the process of its pid at its drop (the clean-up of a test that fails with the process alive).
 #[cfg(target_os = "linux")]
-struct KillAtDrop(u32);
+pub(crate) struct KillAtDrop(pub(crate) u32);
 
 #[cfg(target_os = "linux")]
 impl Drop for KillAtDrop {

@@ -81,6 +81,9 @@ ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 nix = { version = "=0.30.1", default-features = false, features = ["process"] }
 # `tests/front.rs` F17: the head and idle limits of the front run on tokio's clock, which the test pauses.
 tokio = { workspace = true, features = ["test-util"] }
+# `tests/end_to_end.rs` E1-E3: the sync client of the core tests (a WebSocket with the protocol frames) through the front.
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [[test]]
 name = "integration"
