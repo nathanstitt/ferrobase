@@ -165,6 +165,15 @@ list of variants (near line 1133) and a match (near 1216) that a new variant mus
    `app/sqlite.tsx` and `app/queue.tsx` import `@op-engineering/op-sqlite`, `app/native-views.tsx` imports
    `react-native-screens`, and no job has built the fixture for web. For step 2, first build the fixture for web
    with the origin/main binary; if a native-only import fails, measure a copy without those routes and say so.
+   Acceptance from TinyCld (coordinator, 2026-12-22; repro: react-native-drax sortable list, dev route shows the
+   `useAnimatedStyle ... without a dependency array` error page; production shows no motion during a drag but the
+   drop reorders). The spec covers both modes on one fixture page that is equal in mechanics: a
+   react-native-gesture-handler `Gesture.Pan()` whose `onUpdate` writes a shared value, and a view whose
+   `useAnimatedStyle(() => ({ transform: [{ translateY: y.value }] }))` has no dependency array (as drax's built
+   `useViewStyles`). Checks: (a) `ferrobase dev` of the fixture: the route renders, no console error with
+   "without a dependency array"; (b) production (`ferrobase serve`/`build`): a Playwright mouse drag (down, moves,
+   hold) moves the view while the mouse is held (bounding box y changes before mouse up). Red on the pre-fix code.
+   If drax itself can be added to the fixture cheaply, a sortable-list drag is better still; record the choice.
 2. Measure web build time on brokkr: `ferrobase build` of `e2e-native/fixture` (has Reanimated 4.8 and worklets 0.14)
    with the origin/main binary and with the branch binary, 3 runs each, release build, report mean and spread in the
    PR and the ledger.
