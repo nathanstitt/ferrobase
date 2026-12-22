@@ -921,8 +921,13 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
 fn own_users_row(id: &str, role: &str) -> Value {
     json!({
         "id": id, "name": "", "role": role, "email": null, "username": null,
-        "email_verified": false, "disabled": false, "superuser": false, "_version": 1
+        "email_verified": false, "disabled": false, "superuser": false, "deleted": false, "_version": 1
     })
+}
+
+/// Another user's `users` row as a reader with no manager role reads it: `id`, `name` and `deleted` (spec 1c, 6a).
+fn other_users_row(id: &Value) -> Value {
+    json!({"id": id, "name": "", "deleted": false, "_version": 1})
 }
 
 /// The core `users` rules let a user read the own row and its `role` by `user.id`. A member and an admin must both
@@ -940,8 +945,7 @@ async fn a_sub_to_users_gives_each_row_and_the_role_of_the_caller_only() {
         let rows = snapshot["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3, "alice, bob and carol: {snapshot}");
         for row in rows {
-            let expected =
-                if row["id"] == json!(user) { own_users_row(&user, role) } else { json!({"id": row["id"], "name": "", "_version": 1}) };
+            let expected = if row["id"] == json!(user) { own_users_row(&user, role) } else { other_users_row(&row["id"]) };
             assert_eq!(row, &expected, "{snapshot}");
         }
     }
@@ -955,7 +959,7 @@ async fn a_sub_to_users_that_names_another_user_gives_the_id_and_name_only() {
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": filter})).await;
     let snapshot = alice.next().await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-    assert_eq!(snapshot["rows"], json!([{"id": test_id("bob"), "name": "", "_version": 1}]), "{snapshot}");
+    assert_eq!(snapshot["rows"], json!([other_users_row(&json!(test_id("bob")))]), "{snapshot}");
 }
 
 #[tokio::test]
@@ -979,7 +983,7 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
     }
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
-    let rows = json!([own_users_row(&test_id("alice"), "member"), {"id": test_id("bob"), "name": "", "_version": 1}]);
+    let rows = json!([own_users_row(&test_id("alice"), "member"), other_users_row(&json!(test_id("bob")))]);
     assert_eq!(snapshot["rows"], rows, "the rows are unchanged: {snapshot}");
 }
 
@@ -1003,6 +1007,7 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
             ("email_verified".to_string(), Data::Bool(false)),
             ("disabled".to_string(), Data::Bool(false)),
             ("superuser".to_string(), Data::Bool(false)),
+            ("deleted".to_string(), Data::Bool(false)),
             ("_version".to_string(), Data::Int(version)),
         ])
     };
@@ -1021,7 +1026,7 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
     let other = alice.next().await;
     assert_eq!(
         (other["t"].as_str(), &other["row"]),
-        (Some("change"), &json!({"id": test_id("bob"), "name": "New", "_version": 2})),
+        (Some("change"), &json!({"id": test_id("bob"), "name": "New", "deleted": false, "_version": 2})),
         "{other}"
     );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": base + 1}));
