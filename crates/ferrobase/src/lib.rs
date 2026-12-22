@@ -1412,8 +1412,9 @@ struct StartParts {
 
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
 /// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
-/// supervisor can give) refuses the start, and each listener of an active Rust package gets a channel source that the
-/// listener socket of the shard feeds (plan 9-1, rulings 19 and 20).
+/// supervisor can give) refuses the start, a JS listener of the bundle refuses it with `listener_in_shard`, and each
+/// listener of an active Rust package gets a channel source that the listener socket of the shard feeds (plan 9-1,
+/// rulings 19 and 20).
 async fn start(
     app_dir: &Path,
     data: &Path,
@@ -1611,6 +1612,14 @@ async fn start(
     // The second check of the binds (plan 3c-2, ruling 7): the JS listeners are known now that the bundle loaded. It runs
     // before the database opens, so a bad bind of a JS name changes nothing.
     let js_defined = pool.registrations().listeners.clone();
+    // An org of a shard serves no JS listener (plan 9-1, ruling 20): the shard has no door to it, so its open is refused
+    // here, before the database opens, and nothing of the org changes.
+    if port.is_none() && !js_defined.is_empty() {
+        let names = js_defined.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let message =
+            format!("the app defines the JS listeners {names}, and an org of a shard serves no JS listener; it needs its own serve");
+        return Err(StartRefusal::new("listener_in_shard", message).into());
+    }
     listener_settings::check_js_binds(&inputs.app, &requested_binds, http_port, &settings.tls, &js_defined)?;
     // The change of the base set (rulings 8, 9 and 15 of plan 4c): one `base_set` operation of actor `start`, with its backup,
     // before the backend opens. Its pool is the pool of the start, which runs the data steps.
@@ -1862,7 +1871,8 @@ async fn start(
     let conn_throttle = listen_throttle_of(&auth, &settings, &auth_inputs);
     let packages_started = async {
         // `test-server` binds each JS listener that no value names on 127.0.0.1 with a free port (plan 3c-2, ruling 5;
-        // spec 8.13); `serve` binds only the values. A supervised instance binds no socket (plan 9-1, ruling 20).
+        // spec 8.13); `serve` binds only the values. A supervised instance binds no socket and has no JS listener: a bundle
+        // with one was refused before the database opened (plan 9-1, ruling 20).
         let binds = if settings.js_listener_defaults && port.is_some() {
             listener_settings::with_defaults(&requested_binds, &js_defined)
         } else {

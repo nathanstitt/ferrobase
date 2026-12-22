@@ -4841,7 +4841,7 @@ Orgs of one shard can have different server JS, with these four conditions:
 3. A package operation from inside an org (`install`, `upgrade`, `downgrade`, `uninstall`, `grant`, `revoke`) is refused with `package_ops_supervised`. The supervisor closes the org, runs `ferrobase package install … --data <data>` with no server, builds, and opens the org again. The org is offline during this time.
 4. Each org has the small fixed sizes above.
 
-The Rust packages are the same in each org, because the binary is one. Each org chooses which of the compiled-in packages it installs. An org with a JS listener cannot open in a shard (`listener_in_shard`): it needs its own `serve`. An org binds no TCP or TLS socket: its Rust package listeners get their connections only from the listener socket.
+The Rust packages are the same in each org, because the binary is one. Each org chooses which of the compiled-in packages it installs. An org with a JS listener cannot open in a shard (`listener_in_shard`): it needs its own `serve`. The shard refuses the open before the database of the org opens, so a connection for a JS listener name never reaches the org. An org binds no TCP or TLS socket: its Rust package listeners get their connections only from the listener socket.
 
 ### Measured numbers
 
