@@ -10,7 +10,16 @@
 
 **Machine:** brokkr. Every cargo command: `/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-user-deleted -- <cmd>` with `CARGO_BUILD_JOBS=16`, in the foreground, at most 10 minutes each.
 
-**Status:** written 2026-12-22 at origin/main 3e40990c. Tasks wait for the owner's answers (below).
+**Status:** written 2026-12-22 at origin/main 3e40990c. Answers received 2026-12-22; go.
+
+## Answers (binding, 2026-12-22)
+
+- Q1 (coordinator): (a) a `deleted` bool, read by each signed-in user.
+- Q2 (coordinator, within the owner's "free the email"): (a) `email` and `username` become null. Add a test that a row with no address can never gain a credential through `providers.rs:375` or any other path (Task 3).
+- Q3 (coordinator): yes. A trigger refuses a raw `DELETE FROM users` outside the auth scope (`user_delete_refused`). Seeds use `user.purge`.
+- Q4 (owner): nothing for now. No erase op and no purge op for admins. `user.purge` is for seeds only; Task 7 is dropped.
+- Q5 (owner): a follow-up lane builds a core "user deleted" event and the offboard registry. Not in this lane.
+- Rulings 1-13 accepted. Ruling 11: the lane that merges second renames its migration to `0008_*`.
 
 ## Owner questions (sent in one batch, 2026-12-22)
 
@@ -62,7 +71,7 @@
 
 - Schema: `client/src/schema.ts` (`ferrobaseTables.users` type :1279 and value :1316; `deleted` with no field rule); blessed `crates/ferrobase/core/schema.compiled.json`; the hand copy `CORE_SCHEMA` in `crates/ferrobase-sync/src/test_support.rs:1193`; generated `ferrobase-fields.ts` fixtures (example/packages/notes, drive, client/tests/fixtures, crates/ferrobase-js/tests/fixtures/boards, crates/ferrobase/tests/fixtures/authority); `crates/ferrobase/tests/types_command.rs`; client tests `schema.test.ts`, `expand-types.test.ts`.
 - Migration: new `crates/ferrobase/core/migrations/0007_users_deleted.sql` (`FERROBASE_BLESS=1`); file lists in `crates/ferrobase/src/core_package.rs:16-25`, `crates/ferrobase/tests/core.rs:318` and the users-touching set at `core.rs:361-389`; `migration_pins.rs`, `serve.rs`, `migrate.rs` name lists (as audit-core found).
-- Auth: `crates/ferrobase-auth/src/schema.rs` (`TRIGGERS`, `PRIVATE_OBJECTS`, `AUTH_GUARD.users_columns` :313, insert trigger); `ops.rs` (`user_delete_from` :982, `resolve_user` :314, `map_guard` :145 gets `user_deleted`, `user_delete_refused`, `not_deleted`; new `user_purge`); `manage.rs` (`admin_users` :318 filter and `state`; `target_in` :183); `control.rs` (socket `user.purge` for seeds only, not on the CLI unless Q4 b/c); `http/admin_routes.rs` (R39 `deleted` param); `invite.rs` (R40 conflict); `impersonation.rs:118` (already refuses `disabled`).
+- Auth: `crates/ferrobase-auth/src/schema.rs` (`TRIGGERS`, `PRIVATE_OBJECTS`, `AUTH_GUARD.users_columns` :313, insert trigger); `ops.rs` (`user_delete_from` :982, `resolve_user` :314, `map_guard` :145 gets `user_deleted`, `user_delete_refused`, `not_deleted`; new `user_purge`, a Rust function that only the seeds call: no route, socket op or CLI command); `manage.rs` (`admin_users` :318 filter and `state`; `target_in` :183); `http/admin_routes.rs` (R39 `deleted` param); `invite.rs` (R40 conflict); `impersonation.rs:118` (already refuses `disabled`).
 - Seeds: `crates/ferrobase/src/seed_run.rs` (`delete_user_of` :878, `clean_user` :596, `create_user_of`, `users_of` :825).
 - DAV: `crates/ferrobase-pkg-dav/src/trim.rs:149` (`gone`).
 - Data guard: `crates/ferrobase-data/src/guard.rs:233` (no change if the trigger does the delete refusal).
@@ -80,7 +89,7 @@
 - [ ] Green; commit.
 
 ### Task 3: the delete op
-- [ ] Red (`manage.rs`/`revoke.rs`/`control.rs`/`app_password_revoke.rs`/`push_devices.rs` tests, rewritten from row-gone to state): after R44 / socket / CLI the row stays with the name, `deleted` and `disabled` true, `superuser` false, `role` '', `email`/`username` null; `group_members` and `app_passwords` rows gone and captured; sessions ended, 4003; event `user.deleted`; the address can be invited again with a new id; R40 with the old id is `conflict`; last superuser and last owner still guarded.
+- [ ] Red (`manage.rs`/`revoke.rs`/`control.rs`/`app_password_revoke.rs`/`push_devices.rs` tests, rewritten from row-gone to state): after R44 / socket / CLI the row stays with the name, `deleted` and `disabled` true, `superuser` false, `role` '', `email`/`username` null; `group_members` and `app_passwords` rows gone and captured; sessions ended, 4003; event `user.deleted`; the address can be invited again with a new id; R40 with the old id is `conflict`; last superuser and last owner still guarded; a deleted row (no address) never gains a credential: the forced provider removal (`oidc/providers.rs:375`), R12 set-password, the email change, the invite accept and the OIDC link each leave no `_credentials` / `_oauth_identities` row for it (Q2).
 - [ ] Change `user_delete_from` to the state write plus the membership deletes; map the new codes in `map_guard`.
 - [ ] Green; commit.
 
@@ -99,8 +108,7 @@
 - [ ] `trim.rs` `gone` reads `deleted`.
 - [ ] Green; commit.
 
-### Task 7 (only if Q4 b): erase the name
-- [ ] Red, then the op, R54, socket op, CLI `auth erase-user --yes`, event `user.erased`.
+### Task 7: dropped (Q4: no erase op)
 
 ### Task 8: docs and final review
 - [ ] Spec 6a matches the build; 3c spec line about "a before hook on users and delete" corrected; whole-branch review; PR; CI; merge.
