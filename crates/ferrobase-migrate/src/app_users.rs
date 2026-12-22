@@ -47,10 +47,43 @@ fn own_column(tokens: &[Token<'_>]) -> Result<String, &'static str> {
         tokens.get(at).filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::Ident)).and_then(Token::name).ok_or(NOT_ALLOWED)?;
     // One statement, and a drop names only its column.
     let rest = &tokens[at + 1..];
-    let ends = rest.last().is_some_and(|token| token.kind == TokenKind::Semicolon);
+    if !rest.last().is_some_and(|token| token.kind == TokenKind::Semicolon) {
+        return Err("the statement has no ; at its end");
+    }
     let semicolons = rest.iter().filter(|token| token.kind == TokenKind::Semicolon).count();
-    if !ends || semicolons != 1 || (drop && rest.len() != 1) {
+    if semicolons != 1 || (drop && rest.len() != 1) {
         return Err(NOT_ALLOWED);
     }
     Ok(column)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reason(statement: &str) -> String {
+        let builtin: BTreeSet<String> = ["id".to_string(), "name".to_string()].into();
+        match check_app_section("0001_x.sql", &[statement.to_string()], &builtin) {
+            Err(RunError::AppFileRefused { reason, .. }) => reason,
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_statement_with_no_semicolon_is_refused_for_its_semicolon() {
+        let message = reason(r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT"#);
+        assert!(message.starts_with("the statement has no ; at its end"), "{message}");
+        let message = reason(r#"ALTER TABLE "users" DROP COLUMN "nickname""#);
+        assert!(message.starts_with("the statement has no ; at its end"), "{message}");
+    }
+
+    #[test]
+    fn own_adds_and_drops_pass_and_two_statements_do_not() {
+        assert_eq!(
+            check_app_section("0001_x.sql", &[r#"alter table Users add "nickname" TEXT;"#.to_string()], &BTreeSet::new()).ok(),
+            Some(())
+        );
+        let message = reason(r#"ALTER TABLE "users" DROP COLUMN "nickname"; DROP TABLE "users";"#);
+        assert!(message.starts_with("the statement is no ALTER TABLE"), "{message}");
+    }
 }

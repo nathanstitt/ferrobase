@@ -1083,7 +1083,7 @@ struct Core {
 }
 
 /// The [`Core`] of the built-in files of `packages`; `None` when `packages` has no built-in set.
-fn core_tables(packages: &[PackageMigrations]) -> Result<Option<Core>, RunError> {
+fn builtin_core(packages: &[PackageMigrations]) -> Result<Option<Core>, RunError> {
     let Some(core) = packages.iter().find(|migrations| migrations.package.is_builtin()) else {
         return Ok(None);
     };
@@ -1119,16 +1119,24 @@ fn users_columns_of(conn: &Connection) -> Result<BTreeSet<String>, RunError> {
 /// built-in columns, so an app file with no built-in set is refused.
 fn refuse_app_work(work: &[Work], core: Option<&Core>) -> Result<(), RunError> {
     for item in work.iter().filter(|item| item.package.is_app()) {
-        let refused = |reason: &str| RunError::AppFileRefused { file: item.name.clone(), reason: reason.to_string() };
         if item.data_step.is_some() {
-            return Err(refused("it has a data step"));
+            return Err(app_data_step_refused(&item.name));
         }
         let Some(core) = core else {
-            return Err(refused("the built-in migrations are needed to check it"));
+            return Err(RunError::AppFileRefused {
+                file: item.name.clone(),
+                reason: "the built-in migrations are needed to check it".to_string(),
+            });
         };
         check_app_section(&item.name, &item.statements, &core.users_columns)?;
     }
     Ok(())
+}
+
+/// The refusal of an app file with a data step: an app file only adds or drops columns of `users`. The down paths give it
+/// before their own data-step checks (`NeedsDataStep`, `Irreversible`), so that an app file never reaches them.
+fn app_data_step_refused(file: &str) -> RunError {
+    RunError::AppFileRefused { file: file.to_string(), reason: "it has a data step".to_string() }
 }
 
 /// One object of `sqlite_schema`: a table, an index, a trigger or a view.
@@ -1383,7 +1391,7 @@ impl WriteGuard {
 
 /// Runs the statements of each file and records it in (or removes it from) the ledger, in one
 /// transaction with the foreign-key procedure. A package file (not core's) is held to these rules: it changes no
-/// table of core (`core_tables`) or of another package of `run`, makes, changes or drops no `_` table, makes only
+/// table of core (`builtin_core`) or of another package of `run`, makes, changes or drops no `_` table, makes only
 /// objects with names of its own package, and writes no rows of another package. An app file changes only the table
 /// `users`, and a built-in file that runs up keeps each app column of `users`.
 fn run_files(
@@ -1598,7 +1606,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
     span.record("pending", work.len());
     // The built-in files run alone in a scratch database: their tables hold the package files, and their columns of
     // `users` hold the app files and the built-in files that run after an app file.
-    let core = if work.is_empty() { None } else { core_tables(packages)? };
+    let core = if work.is_empty() { None } else { builtin_core(packages)? };
     refuse_app_work(&work, core.as_ref())?;
     let mut skipped = SkipDataSteps;
     let steps: &mut dyn DataStep = match steps {
@@ -1705,7 +1713,7 @@ fn down_inner(
             parsed.down.ok_or_else(|| RunError::NoDown { package: package.package.clone(), file: checked.file.name.clone() })?;
         let data_step = checked.file.data.as_ref().map(|_| checked.file.data_name());
         if package.package.is_app() && data_step.is_some() {
-            return Err(RunError::AppFileRefused { file: checked.file.name.clone(), reason: "it has a data step".to_string() });
+            return Err(app_data_step_refused(&checked.file.name));
         }
         if let Some(file) = &data_step {
             let stem = checked.file.stem();
@@ -1731,7 +1739,7 @@ fn down_inner(
         });
     }
     let core = match core {
-        Some(core) if !work.is_empty() => core_tables(std::slice::from_ref(core))?,
+        Some(core) if !work.is_empty() => builtin_core(std::slice::from_ref(core))?,
         _ => None,
     };
     refuse_app_work(&work, core.as_ref())?;
@@ -1824,7 +1832,7 @@ pub fn run_operation(
             return Err(RunError::PlanStale);
         }
         // Every refusal comes from `plan_operation`, before the first statement runs.
-        let core = core_tables(std::slice::from_ref(core))?;
+        let core = builtin_core(std::slice::from_ref(core))?;
         let planned = plan_operation(work, &current, core.as_ref())?;
         files = planned.downs.iter().chain(&planned.ups).map(Work::applied).collect();
         run_items(conn, &planned.downs, core.as_ref(), &planned.run, steps)?;
@@ -1903,7 +1911,7 @@ fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry], core: Optio
             let (statements, file_steps) =
                 parse_down(section).map_err(|source| RunError::Parse { package: package.clone(), file: row.name.clone(), source })?;
             if package.is_app() && row.data_step {
-                return Err(RunError::AppFileRefused { file: row.name.clone(), reason: "it has a data step".to_string() });
+                return Err(app_data_step_refused(&row.name));
             }
             let runs_step = row.data_step && !down.sql_only;
             if runs_step && row.down_step.is_none() {
@@ -2389,6 +2397,35 @@ mod tests {
         assert_eq!(foreign_keys(&conn).unwrap(), 1);
         let rows: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "rolled back");
+    }
+
+    fn schema_row(kind: &str, name: &str, table: &str, temp: bool) -> SchemaRow {
+        SchemaRow { kind: kind.to_string(), name: name.to_string(), table: table.to_string(), sql: Some(String::new()), temp }
+    }
+
+    /// The second layer of ruling 7: after its statements, an app file may only have changed the table row of `users`.
+    /// The statement check stops every such SQL first, so this calls `first_violation` with made-up changes.
+    #[test]
+    fn an_app_file_may_only_change_the_table_row_of_users() {
+        let app = PackageName::app();
+        let check = |row: &SchemaRow, change: Change| {
+            first_violation((&app, "0001_x.sql"), &BTreeSet::new(), &BTreeSet::from(["users".to_string()]), None, &[(row, change)])
+        };
+        let refused = [
+            (schema_row("index", "ix_users:nickname", "users", false), Change::Added),
+            (schema_row("table", "users", "users", false), Change::Removed),
+            (schema_row("table", "users", "users", false), Change::Added),
+            (schema_row("table", "users", "users", true), Change::Changed),
+            (schema_row("view", "users", "users", false), Change::Changed),
+            (schema_row("trigger", "users", "users", false), Change::Changed),
+            (schema_row("table", "u2", "u2", false), Change::Added),
+        ];
+        for (row, change) in &refused {
+            let error = check(row, *change);
+            assert!(matches!(error, Some(RunError::AppFileRefused { .. })), "{row:?} {change:?}: {error:?}");
+        }
+        let users = schema_row("table", "Users", "Users", false);
+        assert!(check(&users, Change::Changed).is_none());
     }
 
     #[test]

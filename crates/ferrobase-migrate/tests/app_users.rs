@@ -1,7 +1,10 @@
 //! The runner rules of the app files (`<app>/migrations/`): they run after the built-in files and before the packages,
 //! they only add or drop their own columns of `users`, and a built-in file never loses an app column.
 use ferrobase_data::PackageName;
-use ferrobase_migrate::{MigrationFile, PackageMigrations, RunError, down_in, up};
+use ferrobase_migrate::{
+    LedgerDown, MigrationFile, OperationWork, PackageMigrations, RunError, SkipDataSteps, down, down_in, down_with, file_checksum,
+    ledger as ledger_entries, run_operation, up,
+};
 use rusqlite::Connection;
 
 const HEADER: &str = "-- ferrobase migration, format 1\n";
@@ -178,6 +181,62 @@ fn an_app_free_step_of_users_is_accepted() {
     down_in(&mut conn, &app(vec![avatar]), None, None, &builtin(vec![users_file()])).expect("down");
     assert!(!users_columns(&conn).contains(&"avatar".to_string()));
     assert!(app_rows(&conn).is_empty());
+}
+
+/// A ledger with the app row of `nickname_file` and the checksum of `file`: a data step that the up paths refuse can
+/// only come from a ledger that another binary wrote, so the test writes the row (a bound value, no SQL text from data).
+fn ledger_with_app_row_of(file: &MigrationFile) -> (tempfile::TempDir, Connection) {
+    let (dir, mut conn) = database();
+    up(&mut conn, &[builtin(vec![users_file()]), app(vec![nickname_file()])]).expect("up");
+    conn.execute("UPDATE _migrations SET checksum = ?1 WHERE package = 'app'", [file_checksum(file)]).expect("checksum");
+    (dir, conn)
+}
+
+#[test]
+fn a_down_of_an_app_file_with_a_data_step_is_refused() {
+    let with_step = nickname_file().with_data("export default {}");
+    let (_dir, mut conn) = ledger_with_app_row_of(&with_step);
+    let before = schema_rows(&conn);
+    let error = down_in(&mut conn, &app(vec![with_step]), None, None, &builtin(vec![users_file()])).expect_err("refused");
+    assert_eq!(error.code(), "app_file_refused", "{error}");
+    assert!(error.to_string().contains("it has a data step"), "{error}");
+    assert_eq!(schema_rows(&conn), before);
+    assert_eq!(app_rows(&conn).len(), 1);
+}
+
+#[test]
+fn an_operation_down_of_an_app_row_with_a_data_step_is_refused() {
+    let (_dir, mut conn) = database();
+    up(&mut conn, &[builtin(vec![users_file()]), app(vec![nickname_file()])]).expect("up");
+    conn.execute_batch("UPDATE _migrations SET data_step = 1 WHERE package = 'app'").expect("data step");
+    let before = schema_rows(&conn);
+    let downs = vec![LedgerDown {
+        package: PackageName::app(),
+        names: vec!["0001_nickname.sql".to_string()],
+        sql_only: false,
+        private_tables: None,
+    }];
+    let work = OperationWork { downs, uninstall: Vec::new(), ups: &[], expected: ledger_entries(&conn).expect("ledger") };
+    let error = run_operation(&mut conn, &work, &mut SkipDataSteps, &builtin(vec![users_file()]), &mut |_| Ok(()), &mut |_| Ok(()))
+        .expect_err("refused");
+    assert_eq!(error.code(), "app_file_refused", "{error}");
+    assert!(error.to_string().contains("it has a data step"), "{error}");
+    assert_eq!(schema_rows(&conn), before);
+    assert_eq!(app_rows(&conn).len(), 1);
+}
+
+#[test]
+fn a_down_of_an_app_file_with_no_builtin_set_is_refused() {
+    let (_dir, mut conn) = database();
+    up(&mut conn, &[builtin(vec![users_file()]), app(vec![nickname_file()])]).expect("up");
+    let before = schema_rows(&conn);
+    let error = down(&mut conn, &app(vec![nickname_file()]), None).expect_err("refused");
+    assert_eq!(error.code(), "app_file_refused", "{error}");
+    assert!(error.to_string().contains("the built-in migrations are needed"), "{error}");
+    let error = down_with(&mut conn, &app(vec![nickname_file()]), None, &mut SkipDataSteps).expect_err("refused");
+    assert_eq!(error.code(), "app_file_refused", "{error}");
+    assert_eq!(schema_rows(&conn), before);
+    assert_eq!(app_rows(&conn).len(), 1);
 }
 
 #[test]
