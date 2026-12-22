@@ -2084,6 +2084,7 @@ dependencies = [
  "ferrobase-packages",
  "ferrobase-pkg-fbtest",
  "ferrobase-spawn",
+ "ferrobase-sync",
  "ferrobase-testlog",
  "ferrobase-tls",
  "flate2",

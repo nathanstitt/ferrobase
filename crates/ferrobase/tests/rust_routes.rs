@@ -14,7 +14,9 @@ use std::{
     thread::JoinHandle,
 };
 
-use common::{PUBLIC_URL, Server, example_copy, ferrobase, ferrobase_test, start_command};
+use common::{PUBLIC_URL, Server, example_copy, ferrobase, ferrobase_test, start_command, token_for};
+use ferrobase_data::test_id;
+use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
 const TOKEN_ENV: (&str, &str) = ("FERROBASE_PKG_FBTEST_TOKEN", "t1");
@@ -302,4 +304,225 @@ fn offline_state_reads_the_env_file_and_the_config_file() {
     let output = ferrobase(&["package", "list", "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
     assert_ne!(output.status.code(), Some(0), "a configuration file that does not parse must stop the list");
     assert!(String::from_utf8_lossy(&output.stderr).contains("ferrobase.toml"), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// The bearer check of a Rust package route (plan mail-2, Task 1d): a served `fbtest` with its secret, the answers of
+/// its routes `/api/fbtest/whoami`, and each token that the scene made.
+struct BearerScene {
+    _app: tempfile::TempDir,
+    data: tempfile::TempDir,
+    logged: Logged,
+    /// The whole text of each answer of a `whoami` route (the status line, the headers and the body).
+    answers: Vec<String>,
+    /// Each access token and API token that the scene made.
+    tokens: Vec<String>,
+}
+
+/// One answer of a `whoami` route.
+struct Answer {
+    status: u16,
+    body: Value,
+}
+
+impl BearerScene {
+    fn start(env: &[(&str, &str)]) -> BearerScene {
+        let app = fbtest_app();
+        let data = private_dir();
+        let mut all = vec![TOKEN_ENV];
+        all.extend_from_slice(env);
+        let logged = start(app.path(), data.path(), &all);
+        BearerScene { _app: app, data, logged, answers: Vec::new(), tokens: Vec::new() }
+    }
+
+    /// A new access token of the user with the test id of `name`.
+    fn session(&mut self, name: &str) -> String {
+        let token = token_for(self.data.path(), name);
+        self.tokens.push(token.clone());
+        token
+    }
+
+    /// A new API token with `scopes`, made with the access token `access`.
+    fn api_token(&mut self, access: &str, scopes: &[&str]) -> String {
+        let body = json!({"name": "a whoami client", "scopes": scopes, "expiresInDays": 30});
+        let response = ureq::post(&format!("{}/api/auth/tokens", self.logged.server.url))
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {access}"))
+            .send_string(&body.to_string())
+            .unwrap_or_else(|error| panic!("the API token: {error}"));
+        let body: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+        let token = body["token"].as_str().unwrap_or_else(|| panic!("no token: {body}")).to_owned();
+        self.tokens.push(token.clone());
+        token
+    }
+
+    /// Ends the session of `access` (`POST /api/auth/sign-out` with it as the bearer).
+    fn sign_out(&self, access: &str) {
+        let status = ureq::post(&format!("{}/api/auth/sign-out", self.logged.server.url))
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {access}"))
+            .send_string("{}")
+            .map_or_else(|error| panic!("the sign-out: {error}"), |response| response.status());
+        assert_eq!(status, 204, "the sign-out");
+    }
+
+    /// `method path` with one `Authorization` header for each item of `authorization`, on a connection of its own.
+    fn call(&mut self, method: &str, path: &str, authorization: &[&str]) -> Answer {
+        let address = self.logged.server.url.trim_start_matches("http://").to_owned();
+        let mut stream = std::net::TcpStream::connect(&address).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: 0\r\n");
+        for value in authorization {
+            request.push_str(&format!("Authorization: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let status = text.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or_else(|| panic!("no status: {text}"));
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no body: {text}"));
+        assert!(!head.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{head}");
+        let body = if method == "HEAD" {
+            Value::Null
+        } else {
+            serde_json::from_str(body).unwrap_or_else(|error| panic!("{method} {path}: {error}: {text}"))
+        };
+        self.answers.push(text);
+        Answer { status, body }
+    }
+
+    /// The status and the error code of `method path` with the `Authorization` headers `authorization`.
+    fn refusal(&mut self, method: &str, path: &str, authorization: &[&str]) -> (u16, Value) {
+        let answer = self.call(method, path, authorization);
+        (answer.status, answer.body["error"]["code"].clone())
+    }
+
+    /// Stops the server and gives its log.
+    fn stop(self) -> (String, Vec<String>, Vec<String>) {
+        let BearerScene { logged, answers, tokens, .. } = self;
+        (logged.stop(), answers, tokens)
+    }
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+/// B1: the access token of `ann` gives her id and no scopes, for a read and for a write; the scheme has no case.
+fn session_steps(scene: &mut BearerScene) {
+    let token = scene.session("ann");
+    let ann = json!({"user": test_id("ann"), "scopes": null});
+    for method in ["GET", "POST"] {
+        let answer = scene.call(method, "/api/fbtest/whoami", &[&bearer(&token)]);
+        assert_eq!((answer.status, &answer.body), (200, &ann), "{method}");
+    }
+    let lower = scene.call("GET", "/api/fbtest/whoami", &[&format!("bearer {token}")]);
+    assert_eq!((lower.status, &lower.body), (200, &ann), "the scheme has no case");
+}
+
+/// B2: no header is 401 `unauthenticated`; a bearer that is not valid, another scheme, a bearer with no token or with a
+/// space are 401 `invalid_token`; two headers are 400 `invalid_request`, also when each is a valid bearer. The twin of
+/// the last is the same token in one header.
+fn bad_bearer_steps(scene: &mut BearerScene) {
+    let token = scene.session("ann");
+    let path = "/api/fbtest/whoami";
+    assert_eq!(scene.refusal("GET", path, &[]), (401, json!("unauthenticated")));
+    assert_eq!(scene.refusal("POST", path, &[]), (401, json!("unauthenticated")));
+    assert_eq!(scene.refusal("GET", path, &["Bearer x"]), (401, json!("invalid_token")));
+    assert_eq!(scene.refusal("GET", path, &["Basic YW5uOnB3"]), (401, json!("invalid_token")));
+    assert_eq!(scene.refusal("GET", path, &["Bearer"]), (401, json!("invalid_token")));
+    assert_eq!(scene.refusal("GET", path, &[&format!("Bearer {token} x")]), (401, json!("invalid_token")));
+    assert_eq!(scene.refusal("GET", path, &[&format!("Token {token}")]), (401, json!("invalid_token")));
+    let one = bearer(&token);
+    assert_eq!(scene.refusal("GET", path, &[&one, &one]), (400, json!("invalid_request")));
+    assert_eq!(scene.refusal("GET", path, &[&one, "Bearer x"]), (400, json!("invalid_request")));
+    assert_eq!(scene.call("GET", path, &[&one]).status, 200, "the twin: one header");
+}
+
+/// B3: an API token with `read` reads and does not write (403 `insufficient_scope`); one with `write` writes and does
+/// not read; one with both does both.
+fn scope_steps(scene: &mut BearerScene) {
+    let access = scene.session("ann");
+    let path = "/api/fbtest/whoami";
+    let read = scene.api_token(&access, &["read"]);
+    let answer = scene.call("GET", path, &[&bearer(&read)]);
+    assert_eq!((answer.status, &answer.body), (200, &json!({"user": test_id("ann"), "scopes": {"read": true, "write": false}})));
+    assert_eq!(scene.call("HEAD", path, &[&bearer(&read)]).status, 200, "HEAD reads");
+    assert_eq!(scene.refusal("POST", path, &[&bearer(&read)]), (403, json!("insufficient_scope")));
+    assert_eq!(scene.refusal("POST", "/api/fbtest/whoami/hold", &[&bearer(&read)]), (403, json!("insufficient_scope")));
+
+    let write = scene.api_token(&access, &["write"]);
+    let answer = scene.call("POST", path, &[&bearer(&write)]);
+    assert_eq!((answer.status, &answer.body), (200, &json!({"user": test_id("ann"), "scopes": {"read": false, "write": true}})));
+    assert_eq!(scene.refusal("GET", path, &[&bearer(&write)]), (403, json!("insufficient_scope")));
+
+    let both = scene.api_token(&access, &["read", "write"]);
+    assert_eq!(scene.call("GET", path, &[&bearer(&both)]).status, 200);
+    assert_eq!(scene.call("POST", path, &[&bearer(&both)]).status, 200);
+}
+
+/// B4: a caller that a route holds passes its recheck while its session is live (the twin); after the sign-out its
+/// recheck is 401 `session_ended`, and the same token is 401 `session_ended`.
+fn ended_session_steps(scene: &mut BearerScene) {
+    let token = scene.session("ann");
+    let held = scene.call("POST", "/api/fbtest/whoami/hold", &[&bearer(&token)]);
+    assert_eq!((held.status, &held.body), (200, &json!({"user": test_id("ann"), "scopes": null})));
+    let live = scene.call("POST", "/api/fbtest/whoami/recheck", &[]);
+    assert_eq!((live.status, &live.body), (200, &json!({"recheck": "ok"})), "the twin: a live session");
+    scene.sign_out(&token);
+    assert_eq!(scene.refusal("POST", "/api/fbtest/whoami/recheck", &[]), (401, json!("session_ended")));
+    assert_eq!(scene.refusal("GET", "/api/fbtest/whoami", &[&bearer(&token)]), (401, json!("session_ended")));
+    assert_eq!(scene.refusal("POST", "/api/fbtest/whoami", &[&bearer(&token)]), (401, json!("session_ended")));
+}
+
+/// B1.
+#[test]
+fn a_session_gives_its_user() {
+    let mut scene = BearerScene::start(&[]);
+    session_steps(&mut scene);
+    drop(scene.stop());
+}
+
+/// B2.
+#[test]
+fn no_or_bad_bearer_is_401() {
+    let mut scene = BearerScene::start(&[]);
+    bad_bearer_steps(&mut scene);
+    drop(scene.stop());
+}
+
+/// B3.
+#[test]
+fn scopes_of_an_api_token() {
+    let mut scene = BearerScene::start(&[]);
+    scope_steps(&mut scene);
+    drop(scene.stop());
+}
+
+/// B4.
+#[test]
+fn an_ended_session_is_refused() {
+    let mut scene = BearerScene::start(&[]);
+    ended_session_steps(&mut scene);
+    drop(scene.stop());
+}
+
+/// B5: the steps of B1-B4 on one server with the debug log: no answer of a `whoami` route and no log line holds the text
+/// of a token. A refusal answer of a 401 has the challenge `Bearer`.
+#[test]
+fn no_token_in_the_answer_or_log() {
+    let mut scene = BearerScene::start(&[("RUST_LOG", "ferrobase=debug")]);
+    session_steps(&mut scene);
+    bad_bearer_steps(&mut scene);
+    scope_steps(&mut scene);
+    ended_session_steps(&mut scene);
+    let (log, answers, tokens) = scene.stop();
+    assert!(!tokens.is_empty() && !answers.is_empty() && !log.is_empty());
+    assert!(answers.iter().any(|text| text.starts_with("HTTP/1.1 401") && text.contains("www-authenticate: Bearer")), "{answers:?}");
+    for token in &tokens {
+        assert!(token.len() >= 16, "a token is long: {}", token.len());
+        for text in &answers {
+            assert!(!text.contains(token.as_str()), "an answer holds a token: {text}");
+        }
+        assert!(!log.contains(token.as_str()), "the log holds a token");
+    }
 }

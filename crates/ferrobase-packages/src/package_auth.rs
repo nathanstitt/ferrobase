@@ -1,14 +1,22 @@
-//! What a Rust package can reach of auth (plan dav-1a, rulings 19 and 20): the Basic verify handle, and nothing else.
+//! What a Rust package can reach of auth (plan dav-1a, rulings 19 and 20; plan mail-2, ruling 48): the Basic verify
+//! handle and the bearer check of a route caller, and nothing else.
 
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, Method};
+use ferrobase_auth::AuthAuthenticator;
 use ferrobase_auth::app_passwords::BasicProtocol;
 use ferrobase_auth::basic::{BasicRefusal, VerifiedUser};
 use ferrobase_auth::service::Auth;
+use ferrobase_data::{CommitMark, SessionKindValue, User};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator, Identity};
+use zeroize::Zeroizing;
 
-/// What a Rust package can reach of auth (ruling 19): the Basic verify handle only. It does not give the `Auth` back, so a
-/// package cannot sign in, make a token or read a table of auth.
+/// What a Rust package can reach of auth (ruling 19): the Basic verify handle and the bearer check only. It does not give
+/// the `Auth` back, so a package cannot sign in, make a token or read a table of auth.
 ///
 /// ```compile_fail
 /// fn leak(auth: ferrobase_packages::package_auth::PackageAuth) -> std::sync::Arc<ferrobase_auth::service::Auth> {
@@ -48,5 +56,277 @@ impl PackageAuth {
         peer: IpAddr,
     ) -> Result<VerifiedUser, BasicRefusal> {
         self.0.verify_basic(name, password, protocol, peer).await
+    }
+
+    /// The check of a JS route caller (`caller_with` of the server, ruling 48): one `Authorization: Bearer <token>`
+    /// header, the session or the API token read on a blocking thread, and the scope of an API token (`read` for `GET`
+    /// and `HEAD`, else `write`). The throttle of route requests ran before the package got the request.
+    ///
+    /// # Errors
+    /// [`BearerRefusal`]: each refusal has the status and the code of a JS route.
+    pub async fn verify_bearer(&self, headers: &HeaderMap, method: &Method) -> Result<BearerCaller, BearerRefusal> {
+        verify_with(Arc::new(AuthAuthenticator::new(self.0.clone())), headers, method).await
+    }
+}
+
+/// The caller of a bearer, as a JS route sees it. It never gives the token, and its user is never `User::server`.
+#[derive(Clone)]
+pub struct BearerCaller {
+    /// The caller with the values of its session.
+    pub user: User,
+    /// The `read` and `write` scopes of an API token; `None` for a session.
+    pub scopes: Option<BearerScopes>,
+    /// The impersonation mark of the session of the caller; `None` else. Each write for the caller carries it.
+    pub mark: Option<CommitMark>,
+    /// The token and its authenticator, for [`BearerCaller::recheck`]. Private: the token never leaves this module.
+    check: TokenCheck,
+}
+
+/// The scopes of an API token that a route checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BearerScopes {
+    /// Read: `GET` and `HEAD`.
+    pub read: bool,
+    /// Write: each other method.
+    pub write: bool,
+}
+
+impl BearerCaller {
+    /// Reads the caller again, as a JS route does before each write.
+    ///
+    /// # Errors
+    /// The refusal when the session ended, the user is disabled, the token is no longer valid, or the read failed.
+    pub async fn recheck(&self) -> Result<(), BearerRefusal> {
+        identity_of(self.check.authenticator.clone(), self.check.token.clone()).await.map(drop)
+    }
+}
+
+/// The debug text names the user, the scopes and the mark; never the token.
+impl fmt::Debug for BearerCaller {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BearerCaller")
+            .field("user", &self.user)
+            .field("scopes", &self.scopes)
+            .field("mark", &self.mark)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The token of a caller and who checks it again.
+#[derive(Clone)]
+struct TokenCheck {
+    authenticator: Arc<dyn Authenticator>,
+    token: Arc<Zeroizing<String>>,
+}
+
+/// Why a bearer is refused. The status and the code are those of a JS route.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BearerRefusal {
+    /// No `Authorization` header: 401 `unauthenticated`.
+    #[error("no Authorization header")]
+    Missing,
+    /// Two headers (400 `invalid_request`), or not `Bearer <token>` (401 `invalid_token`).
+    #[error("the Authorization header is refused: {code}")]
+    Malformed {
+        /// The HTTP status.
+        status: u16,
+        /// The error code.
+        code: &'static str,
+    },
+    /// 401 `invalid_token`, `token_expired`, `session_ended`; 403 `user_disabled`.
+    #[error("the bearer is refused: {code}")]
+    Refused {
+        /// The HTTP status.
+        status: u16,
+        /// The error code.
+        code: &'static str,
+    },
+    /// An API token without the scope of the method: 403 `insufficient_scope`.
+    #[error("the token has no scope for this method")]
+    Scope,
+    /// 503 `server_busy` with the seconds to wait.
+    #[error("the server is busy")]
+    Busy {
+        /// The seconds after which the client may send the request again.
+        retry_after: u64,
+    },
+    /// 500 `server_error` (the detail goes to the log only).
+    #[error("the check of the bearer could not read its data")]
+    Storage,
+}
+
+impl BearerRefusal {
+    /// The HTTP status.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        match self {
+            BearerRefusal::Missing => 401,
+            BearerRefusal::Malformed { status, .. } | BearerRefusal::Refused { status, .. } => *status,
+            BearerRefusal::Scope => 403,
+            BearerRefusal::Busy { .. } => 503,
+            BearerRefusal::Storage => 500,
+        }
+    }
+
+    /// The error code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            BearerRefusal::Missing => "unauthenticated",
+            BearerRefusal::Malformed { code, .. } | BearerRefusal::Refused { code, .. } => code,
+            BearerRefusal::Scope => "insufficient_scope",
+            BearerRefusal::Busy { .. } => "server_busy",
+            BearerRefusal::Storage => "server_error",
+        }
+    }
+
+    /// The seconds to wait, for a 503.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            BearerRefusal::Busy { retry_after } => Some(*retry_after),
+            _ => None,
+        }
+    }
+}
+
+/// The caller of the bearer of `headers` for `method`, from `authenticator`.
+async fn verify_with(authenticator: Arc<dyn Authenticator>, headers: &HeaderMap, method: &Method) -> Result<BearerCaller, BearerRefusal> {
+    let token = bearer_token(headers)?;
+    let identity = identity_of(authenticator.clone(), token.clone()).await?;
+    let scopes = identity.scopes.map(|scopes| BearerScopes { read: scopes.read, write: scopes.write });
+    let allowed = scopes.is_none_or(|scopes| if reads(method) { scopes.read } else { scopes.write });
+    if !allowed {
+        return Err(BearerRefusal::Scope);
+    }
+    Ok(BearerCaller { user: identity.user, scopes, mark: identity.mark, check: TokenCheck { authenticator, token } })
+}
+
+/// The token of the one `Authorization` header (the `bearer` parse of a JS route): the scheme has no case, and the token
+/// is not empty and has no space.
+fn bearer_token(headers: &HeaderMap) -> Result<Arc<Zeroizing<String>>, BearerRefusal> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let Some(value) = values.next() else { return Err(BearerRefusal::Missing) };
+    if values.next().is_some() {
+        return Err(BearerRefusal::Malformed { status: 400, code: "invalid_request" });
+    }
+    value
+        .to_str()
+        .ok()
+        .and_then(|text| text.split_once(' '))
+        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.contains(' '))
+        .map(|(_, token)| Arc::new(Zeroizing::new(token.to_owned())))
+        .ok_or(BearerRefusal::Malformed { status: 401, code: "invalid_token" })
+}
+
+/// True for a method that reads: a token needs the scope `read` for it, and `write` for each other.
+fn reads(method: &Method) -> bool {
+    method == Method::GET || method == Method::HEAD
+}
+
+/// The identity of `token`, read on a blocking thread: the read of a session is a read of the database.
+async fn identity_of(authenticator: Arc<dyn Authenticator>, token: Arc<Zeroizing<String>>) -> Result<Identity, BearerRefusal> {
+    let identity = match ferrobase_spawn::spawn_blocking(move || authenticator.authenticate(&token)).await {
+        Ok(Ok(identity)) => identity,
+        Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
+        Err(error) => {
+            tracing::error!(%error, "the read of the session of a package route request did not end");
+            return Err(BearerRefusal::Storage);
+        }
+    };
+    // No token has the session kind of server code; a caller with it would act as server code.
+    if identity.user.session.kind == SessionKindValue::Server {
+        tracing::error!("the authenticator gave a caller with the session kind of server code");
+        return Err(BearerRefusal::Storage);
+    }
+    Ok(identity)
+}
+
+/// The refusal of the authenticator, with the status and the code of a JS route.
+fn refusal_of(refusal: &AuthRefusal) -> BearerRefusal {
+    match refusal {
+        AuthRefusal::InvalidToken => BearerRefusal::Refused { status: 401, code: "invalid_token" },
+        AuthRefusal::TokenExpired => BearerRefusal::Refused { status: 401, code: "token_expired" },
+        AuthRefusal::SessionEnded => BearerRefusal::Refused { status: 401, code: "session_ended" },
+        AuthRefusal::UserDisabled => BearerRefusal::Refused { status: 403, code: "user_disabled" },
+        AuthRefusal::Busy => BearerRefusal::Busy { retry_after: 1 },
+        AuthRefusal::Storage(detail) => {
+            tracing::error!(%detail, "a package route request could not read its session");
+            BearerRefusal::Storage
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The parts that the served tests of `fbtest` (`crates/ferrobase/tests/rust_routes.rs`, B1-B5) cannot reach: an
+    //! authenticator that gives a server-code caller, and the debug text of a caller.
+    use super::*;
+    use axum::http::HeaderValue;
+    use ferrobase_data::test_id;
+    use ferrobase_sync::auth::{Binding, SessionKind, session_user};
+
+    const TOKEN: &str = "a-token-text-of-the-test";
+
+    /// An authenticator that gives `user` for [`TOKEN`] and refuses each other token.
+    struct Fixed {
+        user: User,
+    }
+
+    impl Authenticator for Fixed {
+        fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+            if token != TOKEN {
+                return Err(AuthRefusal::InvalidToken);
+            }
+            Ok(Identity {
+                user: self.user.clone(),
+                kind: SessionKind::User,
+                mfa: false,
+                scopes: None,
+                binding: Binding::Session("s1".to_owned()),
+                expires_at: None,
+                mark: None,
+            })
+        }
+
+        fn recheck(&self, _binding: &Binding) -> Result<Identity, AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+
+        fn access_token(&self, _binding: &Binding) -> Result<(String, i64), AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+    }
+
+    fn headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {TOKEN}")).expect("a header value"));
+        headers
+    }
+
+    fn signed_in() -> User {
+        session_user(test_id("ann").into(), "member".to_owned(), SessionKind::User, false)
+    }
+
+    /// A caller with the session kind of server code is refused (500), never given to the route. The twin: a sign-in.
+    #[tokio::test]
+    async fn a_server_code_caller_is_refused() {
+        let server = Arc::new(Fixed { user: User::server(test_id("ann").into(), "member".to_owned()) });
+        let refusal = verify_with(server, &headers(), &Method::GET).await.map(|caller| caller.user).expect_err("server code");
+        assert_eq!((refusal.status(), refusal.code()), (500, "server_error"));
+
+        let user = Arc::new(Fixed { user: signed_in() });
+        let caller = verify_with(user, &headers(), &Method::GET).await.expect("a signed-in caller");
+        assert_eq!(caller.user, signed_in());
+    }
+
+    /// The debug text of a caller names its user and not its token.
+    #[tokio::test]
+    async fn the_debug_text_has_no_token() {
+        let caller = verify_with(Arc::new(Fixed { user: signed_in() }), &headers(), &Method::POST).await.expect("a caller");
+        let text = format!("{caller:?}");
+        assert!(text.contains(&test_id("ann")), "{text}");
+        assert!(!text.contains(TOKEN), "{text}");
     }
 }

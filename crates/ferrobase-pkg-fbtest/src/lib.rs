@@ -4,6 +4,7 @@
 //! take the user from the request, with no sign-in, for the tests of the data handles.
 
 mod basic;
+mod bearer;
 mod channels;
 mod follow;
 mod itip;
@@ -370,6 +371,7 @@ impl RustPackage for Fbtest {
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .with_state(cx.clone())
             .merge(basic::routes(cx))
+            .merge(bearer::routes(cx))
             .merge(channels::routes(cx))
             .merge(routing::routes(cx))
             .merge(keys::routes(cx))
