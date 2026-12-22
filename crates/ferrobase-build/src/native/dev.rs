@@ -573,6 +573,9 @@ impl Core {
 
     /// The body of [`DevNative::change`].
     async fn change(&self, changes: &[FileChange]) -> NativeTask {
+        let _turn = self.turn.lock().await;
+        self.begin().await;
+        // After `begin`: the record of used assets and the module infos are of the last task, which has ended.
         let changes = &self.with_asset_modules(changes);
         let changed: FxIndexMap<PathBuf, WatcherChangeKind> = changes
             .iter()
@@ -585,8 +588,6 @@ impl Core {
                 (change.path.clone(), kind)
             })
             .collect();
-        let _turn = self.turn.lock().await;
-        self.begin().await;
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some())
@@ -613,25 +614,22 @@ impl Core {
         self.take_task().await
     }
 
-    /// `changes`, with each change of a file of a used asset that is no module (a scale file, which `asset_module`
-    /// reads and Rolldown does not load) in place of an `Update` of the asset's module, so that Rolldown loads the
-    /// module again (plan nb-g40, R12). The path itself is not given to the engine: the build would scan it as an
-    /// entry, and a deleted one could not be resolved.
+    /// `changes`, with an `Update` of the module of each used asset that a changed file belongs to (a scale file, which
+    /// `asset_module` reads and Rolldown does not load), so that Rolldown loads the module again (plan nb-g40, R12). A
+    /// changed file that is no module is not given to the engine: the build would scan it as an entry, and a deleted
+    /// one could not be resolved. A changed module stays, also when it is a file of another asset (`x.ios.png`, which
+    /// the asset of `x.png` takes on iOS).
     fn with_asset_modules(&self, changes: &[FileChange]) -> Vec<FileChange> {
         let record = lock(&self.assets);
         let mut out: Vec<FileChange> = Vec::new();
         for change in changes {
-            let owners: Vec<PathBuf> = if self.engine.get_module_info(&change.path.to_string_lossy()).is_some() {
-                Vec::new()
-            } else {
-                record
-                    .used
-                    .iter()
-                    .filter(|(_, asset)| assets::is_file_of(asset, &change.path, self.platform))
-                    .map(|(module, _)| PathBuf::from(module.split('?').next().unwrap_or(module)))
-                    .collect()
-            };
-            if owners.is_empty() {
+            let owners: Vec<PathBuf> = record
+                .used
+                .iter()
+                .filter(|(_, asset)| assets::is_file_of(asset, &change.path, self.platform))
+                .map(|(module, _)| PathBuf::from(module.split('?').next().unwrap_or(module)))
+                .collect();
+            if owners.is_empty() || self.engine.get_module_info(&change.path.to_string_lossy()).is_some() {
                 out.push(change.clone());
             }
             for path in owners {

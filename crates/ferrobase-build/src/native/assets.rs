@@ -363,16 +363,18 @@ pub(crate) fn scaled_file(target: &Path) -> Option<PathBuf> {
 }
 
 /// Whether a create, edit or delete of `path` can change the module of `asset` for `platform` (plan nb-g40, R12): `path`
-/// is in the directory of the import and its name is a file of the asset by the rule of `asset_module`
-/// (`buildAssetMap`: the same name and type, any `@<n>x` scale, with or without the platform). Names only: no file is
-/// read or checked.
+/// is the real file of one of its scales (the target of a scale file that is a link), or it is in the directory of the
+/// import and its name is a file of the asset by the rule of `asset_module` (`buildAssetMap`: the same name and type,
+/// any `@<n>x` scale, with or without the platform). Names only: no file is read or checked.
 pub(crate) fn is_file_of(asset: &NativeAsset, path: &Path, platform: Platform) -> bool {
-    path.parent() == Some(asset.source_dir.as_path())
+    let real_file = asset.files.iter().any(|file| file == path);
+    let named_beside_import = path.parent() == Some(asset.source_dir.as_path())
         && path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| parse_asset_name(name, platform))
-            .is_some_and(|parsed| parsed.name == asset.name && parsed.kind == asset.kind)
+            .is_some_and(|parsed| parsed.name == asset.name && parsed.kind == asset.kind);
+    real_file || named_beside_import
 }
 
 /// The module of the asset `file` (an import's resolved path) for `platform`, and the asset.
@@ -684,6 +686,8 @@ mod tests {
         for name in ["pixel.png", "pixel@2x.png", "pixel@0.75x.png", "pixel@2.5x.png", "pixel.ios.png", "pixel@3x.ios.png"] {
             assert!(is_file_of(&asset, &Path::new("/app/assets").join(name), Platform::Ios), "{name}");
         }
+        // The real file of a scale that is a link: the watcher names an edit of it by this path.
+        assert!(is_file_of(&asset, Path::new("/app/shared/small.png"), Platform::Ios));
         let others = [
             "/app/assets/pixel.jpg",
             "/app/assets/pixel.android.png",

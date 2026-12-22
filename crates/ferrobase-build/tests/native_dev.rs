@@ -546,6 +546,53 @@ async fn a_new_scale_file_beside_an_import_whose_scale_is_a_link_makes_the_modul
     let task = dev.change(&[change(created, ChangeKind::Create)]).await;
     let after = registration(&output(Platform::Android, &task).chunk, "linked");
     assert!(after.contains("scales:[.75,1,2],"), "{after}");
+    // Re-review item 1: the watcher names an edit of the link's target by the target's own path (in `shared/`).
+    let target = app.root.join("shared/small.png");
+    std::fs::copy(app.root.join("assets/pixel@3x.png"), &target).unwrap();
+    let task = dev.change(&[update(target)]).await;
+    let edited = registration(&output(Platform::Android, &task).chunk, "linked");
+    assert!(edited.contains("scales:[.75,1,2],"), "{edited}");
+    assert_ne!(hash_in(&after), hash_in(&edited), "an edit of the link's target left the old hash");
+    dev.close().await.unwrap();
+}
+
+/// The value of `hash` of a registration with no white space.
+fn hash_in(call: &str) -> &str {
+    call.split("hash:\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_else(|| panic!("no hash: {call}"))
+}
+
+/// Each asset registration of `assets/<name>.<type>` in `code`, with no white space.
+fn registrations(code: &str, name: &str) -> Vec<String> {
+    code.split("registerAsset(")
+        .skip(1)
+        .map(|call| call[..call.find("})").unwrap_or(call.len())].split_whitespace().collect::<String>())
+        .filter(|call| call.contains(&format!("name:\"{name}\",")) && call.contains("httpServerLocation:\"/assets/assets\","))
+        .collect()
+}
+
+/// Plan nb-g40, R12 (re-review item 2): a file can be a module and also a file of another asset. On iOS the import of
+/// `dual.png` takes `dual.ios.png`, which the app imports too; an edit of `dual.ios.png` makes both modules again.
+#[tokio::test]
+async fn an_edit_of_a_module_that_is_a_file_of_another_asset_makes_both_modules_again() {
+    let app = App::new();
+    copy_asset(&app, "pixel.png", "dual.png");
+    let platform_file = copy_asset(&app, "pixel@2x.png", "dual.ios.png");
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let changed = app.write(
+        "app/index.tsx",
+        format!("import dual from '../assets/dual.png'\nimport dualIos from '../assets/dual.ios.png'\n{home}\nexport const both = [dual, dualIos]\n"),
+    );
+    let task = dev.change(&[update(changed)]).await;
+    let before = registrations(&output(Platform::Ios, &task).chunk, "dual");
+    assert_eq!(before.len(), 2, "{before:?}");
+    std::fs::copy(app.root.join("assets/pixel@3x.png"), &platform_file).unwrap();
+    let task = dev.change(&[update(platform_file)]).await;
+    let after = registrations(&output(Platform::Ios, &task).chunk, "dual");
+    assert_eq!(after.len(), 2, "{after:?}");
+    for call in &after {
+        assert_ne!(hash_in(call), hash_in(&before[0]), "a module of the asset keeps the old hash: {after:?}");
+    }
     dev.close().await.unwrap();
 }
 
