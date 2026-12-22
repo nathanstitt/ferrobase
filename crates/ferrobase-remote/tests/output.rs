@@ -8,7 +8,7 @@ use ferrobase_remote::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::support::streams;
+use crate::support::{broken_stderr, streams};
 
 /// The JSON value of each line of `text`.
 fn lines(text: &str) -> Vec<Value> {
@@ -70,6 +70,24 @@ fn the_error_document_has_five_keys() {
     Out::new(&mut io, false).error(&full_error()).unwrap();
     assert_eq!(stdout.text(), "");
     assert!(stderr.text().contains("hint: send a new key"), "{}", stderr.text());
+}
+
+/// O2: the document is the contract, so a stderr that refuses the text does not stop it.
+#[test]
+fn a_broken_stderr_keeps_the_error_document() {
+    let (mut io, stdout) = broken_stderr();
+    let written = Out::new(&mut io, true).error(&full_error());
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(lines(&stdout.text())[0]["error"]["code"], "key_reused", "{}", stdout.text());
+
+    let (mut io, stdout) = broken_stderr();
+    let written = Ndjson::new(&mut io).error(&full_error());
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!(lines(&stdout.text())[0]["error"]["code"], "key_reused", "{}", stdout.text());
+
+    // The twin: without --json, stderr is the only output, so its failure is the error of the write.
+    let (mut io, _) = broken_stderr();
+    assert!(Out::new(&mut io, false).error(&full_error()).is_err());
 }
 
 /// O3.

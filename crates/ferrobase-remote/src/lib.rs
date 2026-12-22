@@ -38,15 +38,11 @@ pub async fn run(args: Vec<OsString>, env: Env, mut io: Io) -> u8 {
     let json = cli.global.json || cli.global.ndjson;
     let result = dispatch(cli, &env).await;
     let mut out = Out::new(&mut io, json);
-    let written = match &result {
-        Ok(doc) => out.success(doc.clone()),
-        Err(error) => out.error(error),
+    let (written, exit) = match result {
+        Ok(doc) => (out.success(doc), Exit::Success),
+        Err(error) => (out.error(&error), error.exit),
     };
-    match (result, written) {
-        (_, Err(_)) => Exit::Failure.code(),
-        (Ok(_), Ok(())) => Exit::Success.code(),
-        (Err(error), Ok(())) => error.exit.code(),
-    }
+    if written.is_ok() { exit.code() } else { Exit::Failure.code() }
 }
 
 /// Writes a [`UsageFailure`] and gives its exit code: the help or the version text on stdout and 0; else the clap
@@ -56,13 +52,14 @@ fn usage_failure(failure: &UsageFailure, io: &mut Io) -> u8 {
         let written = write!(io.stdout, "{}", failure.text).and_then(|()| io.stdout.flush());
         return if written.is_ok() { Exit::Success.code() } else { Exit::Failure.code() };
     }
-    // The clap text is ours, with the arguments of the caller in it: escaped as each other text of the client.
-    let mut written = write!(io.stderr, "{}", output::terminal_safe(&failure.text)).and_then(|()| io.stderr.flush());
-    if failure.json {
+    // With --json the document is the contract: it goes first, and a failed stderr after it does not count.
+    let document = failure.json.then(|| {
         let doc = ErrorDoc::of(&RemoteError::usage(failure.message()));
-        written = written.and_then(|()| writeln!(io.stdout, "{doc}")).and_then(|()| io.stdout.flush());
-    }
-    if written.is_ok() { Exit::Usage.code() } else { Exit::Failure.code() }
+        writeln!(io.stdout, "{doc}").and_then(|()| io.stdout.flush())
+    });
+    // The clap text is ours, with the arguments of the caller in it: escaped as each other text of the client.
+    let text = write!(io.stderr, "{}", output::terminal_safe(&failure.text)).and_then(|()| io.stderr.flush());
+    if document.unwrap_or(text).is_ok() { Exit::Usage.code() } else { Exit::Failure.code() }
 }
 
 /// Runs the parsed command. The commands come in later steps of the plan; until then each one is `not_implemented`.

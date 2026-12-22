@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::support::run;
+use crate::support::{broken_stderr, run};
 
 /// Each JSON value of `text`; the test fails on a text that is not a list of JSON values.
 fn documents(text: &str) -> Vec<Value> {
@@ -74,11 +74,17 @@ async fn all_with_json_names_ndjson() {
 /// U3: `--json` with `--ndjson` is refused and names `--ndjson`.
 #[tokio::test]
 async fn json_with_ndjson_names_ndjson() {
-    let ran = run(&["record", "list", "notes/notes", "--all", "--ndjson", "--json"]).await;
-    assert_eq!(ran.code, 2, "stderr: {}", ran.stderr);
-    let doc = one_document(&ran.stdout);
-    assert_eq!(doc["error"]["code"], "usage", "{doc}");
-    assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("--ndjson")), "{doc}");
+    for args in [
+        &["record", "list", "notes/notes", "--all", "--ndjson", "--json"][..],
+        &["record", "get", "notes/notes", "a", "--ndjson", "--json"][..],
+    ] {
+        let ran = run(args).await;
+        assert_eq!(ran.code, 2, "{args:?}: {}", ran.stderr);
+        let doc = one_document(&ran.stdout);
+        assert_eq!(doc["error"]["code"], "usage", "{doc}");
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("--ndjson") && message.contains("cannot be used together"), "{args:?}: {doc}");
+    }
 }
 
 /// U3, the twin: `--all` with `--ndjson` passes the parse; the stream ends with an error line.
@@ -95,7 +101,31 @@ async fn all_with_ndjson_passes_the_parse() {
 async fn ndjson_is_only_for_a_stream() {
     let ran = run(&["record", "get", "notes/notes", "abc", "--ndjson"]).await;
     assert_eq!(ran.code, 2, "stderr: {}", ran.stderr);
-    assert_eq!(one_document(&ran.stdout)["error"]["code"], "usage");
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "usage");
+    assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("only for `record list --all`")), "{doc}");
+}
+
+/// A dry run has no key, the twin: `--dry-run` alone, and a key alone, pass the parse.
+#[tokio::test]
+async fn a_dry_run_alone_passes_the_parse() {
+    for flag in [&["--dry-run"][..], &["--idempotency-key", "abcdefghijklmnop"][..]] {
+        let mut args = vec!["record", "create", "notes/notes", "--data", "{}", "--json"];
+        args.extend_from_slice(flag);
+        let ran = run(&args).await;
+        assert_eq!(ran.code, 1, "{flag:?}: {}", ran.stderr);
+        assert_eq!(one_document(&ran.stdout)["error"]["code"], "not_implemented", "{flag:?}");
+    }
+}
+
+/// A usage error with `--json` and a stderr that refuses the clap text still gives its one document.
+#[tokio::test]
+async fn a_broken_stderr_keeps_the_usage_document() {
+    let (io, stdout) = broken_stderr();
+    let args = ["record", "list", "--bogus", "--json"].iter().map(Into::into).collect();
+    let code = ferrobase_remote::run(args, ferrobase_remote::Env::from_pairs(&[]), io).await;
+    assert_eq!(code, 2);
+    assert_eq!(one_document(&stdout.text())["error"]["code"], "usage");
 }
 
 /// A dry run has no key (spec 2c): `--dry-run` with `--idempotency-key` is a usage error.

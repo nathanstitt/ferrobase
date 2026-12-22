@@ -29,6 +29,25 @@ impl Write for Buffer {
     }
 }
 
+/// A writer that refuses each write, as a stderr whose reader is gone (EPIPE).
+pub struct Broken;
+
+impl Write for Broken {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+}
+
+/// Streams with a closed stdin, a stderr that refuses each write, and the buffer of stdout.
+pub fn broken_stderr() -> (Io, Buffer) {
+    let stdout = Buffer::default();
+    (Io { stdout: Box::new(stdout.clone()), stderr: Box::new(Broken), stdin: Box::new(std::io::empty()) }, stdout)
+}
+
 /// Streams with a closed stdin, and the buffers of stdout and stderr.
 pub fn streams() -> (Io, Buffer, Buffer) {
     let (stdout, stderr) = (Buffer::default(), Buffer::default());

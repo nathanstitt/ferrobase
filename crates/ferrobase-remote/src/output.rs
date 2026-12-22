@@ -63,17 +63,20 @@ impl<'a> Out<'a> {
         self.io.stdout.flush()
     }
 
-    /// Writes `error`: its text on stderr, and with `--json` its document on stdout.
+    /// Writes `error`: with `--json` its document on stdout first, then its text on stderr.
     ///
     /// # Errors
     ///
-    /// The error of the write to stdout or stderr.
+    /// With `--json` the error of the write to stdout (the document is the contract, so a failed stderr does not
+    /// count); else the error of the write to stderr.
     pub fn error(&mut self, error: &RemoteError) -> io::Result<()> {
-        error_text(self.io.stderr.as_mut(), error)?;
         if self.json {
             line(self.io.stdout.as_mut(), &ErrorDoc::of(error))?;
+            // The text is a note for a person; the document is already out.
+            let _ = error_text(self.io.stderr.as_mut(), error);
+            return Ok(());
         }
-        Ok(())
+        error_text(self.io.stderr.as_mut(), error)
     }
 }
 
@@ -123,14 +126,17 @@ impl<'a> Ndjson<'a> {
         line(self.io.stdout.as_mut(), &json!({"end": end}))
     }
 
-    /// Writes the last line `{"error": …}` (the object of [`ErrorDoc`]), and the text of `error` on stderr.
+    /// Writes the last line `{"error": …}` (the object of [`ErrorDoc`]), then the text of `error` on stderr.
     ///
     /// # Errors
     ///
-    /// The error of the write to stdout or stderr.
+    /// The error of the write to stdout. A failed write of the text to stderr does not count: the line is the
+    /// contract.
     pub fn error(self, error: &RemoteError) -> io::Result<()> {
-        error_text(self.io.stderr.as_mut(), error)?;
-        line(self.io.stdout.as_mut(), &ErrorDoc::of(error))
+        line(self.io.stdout.as_mut(), &ErrorDoc::of(error))?;
+        // The text is a note for a person; the last line is already out.
+        let _ = error_text(self.io.stderr.as_mut(), error);
+        Ok(())
     }
 }
 
