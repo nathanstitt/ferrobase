@@ -58,8 +58,11 @@ fn the_segment_is_the_servers() {
     let (db, _dir) = db();
     DeadProps::set_segment(&db, "ann", "cal:01J", "work-uuid", 1).unwrap();
     assert_eq!(DeadProps::segment_of(&db, "ann", "cal:01J").unwrap().as_deref(), Some("work-uuid"));
-    assert_eq!(DeadProps::find_segment(&db, "ann", "work-uuid").unwrap().as_deref(), Some("cal:01J"));
-    assert_eq!(DeadProps::find_segment(&db, "bob", "work-uuid").unwrap(), None, "the segment is Ann's");
+    assert_eq!(DeadProps::find_segment(&db, "ann", "cal", "work-uuid").unwrap(), ["cal:01J"]);
+    assert!(DeadProps::find_segment(&db, "bob", "cal", "work-uuid").unwrap().is_empty(), "the segment is Ann's");
+    assert!(DeadProps::find_segment(&db, "ann", "ca", "work-uuid").unwrap().is_empty(), "the segment is of the entry cal");
+    DeadProps::set_segment(&db, "ann", "cal:01K", "work-uuid", 1).unwrap();
+    assert_eq!(DeadProps::find_segment(&db, "ann", "cal", "work-uuid").unwrap(), ["cal:01J", "cal:01K"], "each key");
     assert_eq!(DeadProps::segment_of(&db, "bob", "cal:01J").unwrap(), None);
     assert!(DeadProps::get(&db, "ann", "cal:01J").unwrap().is_empty(), "a PROPFIND does not list it");
 

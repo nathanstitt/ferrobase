@@ -133,6 +133,8 @@ pub(crate) fn written(path: &DavPath, resource: &Resource) -> Written {
             _ => none(),
         },
         Resource::FileEntryRoot(entry) => Written::folder(path, entry, None),
+        // A calendar has its row key, so that a lock of its row at any path covers it.
+        Resource::Calendar(calendar) => Written { target: none().target.with_row(&calendar.props_key()), ..none() },
         _ => none(),
     }
 }

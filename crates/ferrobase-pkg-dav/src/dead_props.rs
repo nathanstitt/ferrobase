@@ -290,34 +290,66 @@ impl DeadProps {
     /// 503 when the writer is busy; 500 for a fault of the storage.
     pub fn set_segment(db: &PackageDb, user: &str, resource: &str, segment: &str, now: i64) -> Result<(), DavError> {
         let (user, resource, segment) = (user.to_string(), resource.to_string(), segment.to_string());
-        db.write(move |tx| {
-            tx.execute(
-                "INSERT INTO _dav_props (user, resource, name, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT (user, resource, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                rusqlite::params![user, resource, SEGMENT, segment, now],
-            )
-            .map(drop)
-            .map_err(|error| storage(&error))
-        })
-        .map_err(|error| write_error(&error))
+        db.write(move |tx| DeadProps::set_segment_in(tx, &user, &resource, &segment, now)).map_err(|error| write_error(&error))
     }
 
-    /// The collection whose private segment of `user` is `segment` (plan ruling 23), if one has it.
+    /// The step of [`DeadProps::set_segment`] on an open transaction in the scope of the package: MKCALENDAR runs it in
+    /// the transaction of the insert of the calendar row (`PackageData::batch_also`; plan ruling 11), so that both commit
+    /// or neither does.
+    ///
+    /// # Errors
+    /// A storage error of the statement.
+    pub fn set_segment_in(tx: &rusqlite::Transaction<'_>, user: &str, resource: &str, segment: &str, now: i64) -> Result<(), WriteError> {
+        tx.execute(
+            "INSERT INTO _dav_props (user, resource, name, value, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (user, resource, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![user, resource, SEGMENT, segment, now],
+        )
+        .map(drop)
+        .map_err(|error| storage(&error))
+    }
+
+    /// Removes the private segment of `user` for the collection `resource` in the open transaction `tx`: MKCALENDAR clears
+    /// the keys of a segment whose row is not a calendar of the home any more, so that the segment names one row.
+    ///
+    /// # Errors
+    /// A storage error of the statement.
+    pub fn clear_segment_in(tx: &rusqlite::Transaction<'_>, user: &str, resource: &str) -> Result<(), WriteError> {
+        tx.execute("DELETE FROM _dav_props WHERE user = ?1 AND resource = ?2 AND name = ?3", [user, resource, SEGMENT])
+            .map(drop)
+            .map_err(|error| storage(&error))
+    }
+
+    /// Each resource of the entry `entry` whose private segment of `user` is `segment` (plan ruling 23), in key order. A
+    /// key of another entry is not given. More than one key can match: a row that the user cannot read now keeps its key
+    /// until the trim, so the caller reads each row.
     ///
     /// # Errors
     /// 503 for a stopped read; 500 for a fault of the storage.
-    pub fn find_segment(db: &PackageDb, user: &str, segment: &str) -> Result<Option<String>, DavError> {
-        let (user, segment) = (user.to_string(), segment.to_string());
-        db.read(move |conn| {
-            conn.query_row(
-                "SELECT resource FROM _dav_props WHERE user = ?1 AND name = ?2 AND value = ?3 ORDER BY resource LIMIT 1",
-                [&user, SEGMENT, &segment],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-        })
-        .map_err(|error| query_error(&error))
+    pub fn find_segment(db: &PackageDb, user: &str, entry: &str, segment: &str) -> Result<Vec<String>, DavError> {
+        let (user, entry, segment) = (user.to_string(), entry.to_string(), segment.to_string());
+        db.read(move |conn| segment_rows(conn, &user, &entry, &segment)).map_err(|error| query_error(&error))
     }
+
+    /// The step of [`DeadProps::find_segment`] on an open transaction: MKCALENDAR reads the keys of a segment in the
+    /// transaction of its insert, so two requests for one segment cannot both see no key (S23).
+    ///
+    /// # Errors
+    /// A storage error of the statement.
+    pub fn find_segment_in(tx: &rusqlite::Transaction<'_>, user: &str, entry: &str, segment: &str) -> Result<Vec<String>, WriteError> {
+        segment_rows(tx, user, entry, segment).map_err(|error| storage(&error))
+    }
+}
+
+/// The keys `<entry>:<id>` of `user` whose private segment is `segment`, in key order.
+fn segment_rows(conn: &rusqlite::Connection, user: &str, entry: &str, segment: &str) -> rusqlite::Result<Vec<String>> {
+    let prefix = format!("{entry}:");
+    let mut statement = conn.prepare(
+        "SELECT resource FROM _dav_props WHERE user = ?1 AND name = ?2 AND value = ?3 \
+         AND substr(resource, 1, length(?4)) = ?4 ORDER BY resource",
+    )?;
+    let rows = statement.query_map(rusqlite::params![user, SEGMENT, segment, prefix], |row| row.get::<_, String>(0))?;
+    rows.collect()
 }
 
 #[cfg(test)]

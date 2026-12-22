@@ -57,6 +57,7 @@ mod core;
 mod data_new_id;
 mod data_reindex;
 mod data_step;
+mod dav_cal_collections;
 mod dav_cal_example;
 mod dav_copymove;
 mod dav_example;

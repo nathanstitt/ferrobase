@@ -175,8 +175,21 @@ fn each_page(db: &PackageDb, statement: &'static str, mut each: impl FnMut(Vec<S
     }
 }
 
-/// The resources of `keys` (`<entry>:<row id>`) whose row is gone. A key of an entry that the mapping does not have (a
-/// calendar or an address book, or an entry that is not valid now) stays: the trim cannot tell if its row exists.
+/// The collections whose rows can have a key of the entry name `name`: the items of a file entry and the calendars of a
+/// calendar entry (S28: a file entry and a calendar entry can have one name, so a key is gone only when no collection of
+/// that name holds its row). `None` when the trim cannot tell: an address-book entry has the name (dav-4 adds its
+/// check), or no valid entry has it.
+fn collections_of(mapping: &Mapping, name: &str) -> Option<Vec<String>> {
+    if mapping.books.iter().any(|entry| entry.name == name) {
+        return None;
+    }
+    let mut collections: Vec<String> = mapping.file(name).map(|entry| entry.items.clone()).into_iter().collect();
+    collections.extend(mapping.calendar(name).map(|entry| entry.parent.collection.clone()));
+    (!collections.is_empty()).then_some(collections)
+}
+
+/// The resources of `keys` (`<entry>:<row id>`) whose row is gone from each collection of the entry name. A key of an
+/// entry name that [`collections_of`] cannot judge stays: the trim cannot tell if its row exists.
 fn gone_resources(system: &PackageData, mapping: &Mapping, keys: Vec<String>) -> Result<Vec<String>, DavError> {
     let mut by_entry: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for key in keys {
@@ -186,9 +199,15 @@ fn gone_resources(system: &PackageData, mapping: &Mapping, keys: Vec<String>) ->
         }
     }
     let mut resources = Vec::new();
-    for (name, ids) in by_entry {
-        let Some(entry) = mapping.file(&name) else { continue };
-        resources.extend(gone(system, &entry.items, ids)?.into_iter().map(|id| format!("{name}:{id}")));
+    for (name, mut ids) in by_entry {
+        let Some(collections) = collections_of(mapping, &name) else { continue };
+        for collection in &collections {
+            if ids.is_empty() {
+                break;
+            }
+            ids = gone(system, collection, ids)?;
+        }
+        resources.extend(ids.into_iter().map(|id| format!("{name}:{id}")));
     }
     Ok(resources)
 }

@@ -8,6 +8,7 @@ use ferrobase_data::{Direction, Expr, MAX_LIMIT, Nulls, OrderTerm, Row, Scalar, 
 use ferrobase_packages::package_data::{DataError, PackageData, PackageFiles};
 
 use crate::auth::server_error;
+use crate::caldav::home::CalendarRef;
 use crate::error::DavError;
 use crate::mapping::{FileEntry, Mapping};
 use crate::path::DavPath;
@@ -31,8 +32,14 @@ pub enum Resource {
     Context,
     /// The principal of the signed-in user.
     Principal(UserView),
-    /// The calendar home: empty until dav-3 serves the calendars.
+    /// The calendar home: the calendars of the user, the inbox and the outbox.
     CalHome,
+    /// A calendar of the home of the user (boxed: it is the largest kind).
+    Calendar(Box<CalendarRef>),
+    /// The scheduling inbox of the user (its members come with dav-5).
+    Inbox,
+    /// The scheduling outbox of the user.
+    Outbox,
     /// The address-book home: empty until dav-4 serves the address books.
     CardHome,
     /// The file home: one folder for each file entry.
@@ -144,14 +151,18 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
             let names = names.clone();
             blocking(move || walk.resource(&names)).await
         }
-        // The calendars, the address books and scheduling come in dav-3 to dav-5.
+        DavPath::Calendar { entry, parent, .. } => crate::caldav::home::resolve_calendar(state, user, mapping, entry, parent).await,
+        DavPath::Inbox { .. } => Ok(Resource::Inbox),
+        DavPath::Outbox { .. } => Ok(Resource::Outbox),
+        // The objects of a calendar, the address books and the items of the inbox come in later tasks and in dav-4 and
+        // dav-5.
         _ => Ok(Resource::Missing { parent: None }),
     }
 }
 
 /// The members of the collection `resource` at `path` for `user`, each with its path, in the order of a `Depth: 1`
-/// answer: the folder of each file entry (the file home), the roots and the shared roots of the user (the root folder of
-/// an entry), or the rows of a folder. A name that two rows have is shown with its id for the second and later rows (plan
+/// answer: the calendars of the user, then the inbox and the outbox (the calendar home), the folder of each file entry
+/// (the file home), the roots and the shared roots of the user (the root folder of an entry), or the rows of a folder. A name that two rows have is shown with its id for the second and later rows (plan
 /// ruling 15). Each other resource has no members in dav-2.
 ///
 /// A list has at most `maxTreeItems` rows: a longer list is cut, with a `warn` line `dav_list_cut`.
@@ -167,6 +178,20 @@ pub async fn members(
 ) -> Result<Vec<(DavPath, Resource)>, DavError> {
     let own = user.id.as_str().to_string();
     let (entry, names, folder) = match (path, resource) {
+        (DavPath::CalHome { .. }, Resource::CalHome) => {
+            let calendars = crate::caldav::home::calendars_in(state, user, mapping).await?;
+            let mut members: Vec<(DavPath, Resource)> = calendars
+                .into_iter()
+                .map(|calendar| {
+                    let path =
+                        DavPath::Calendar { user: own.clone(), entry: calendar.entry.name.clone(), parent: calendar.parent_id.clone() };
+                    (path, Resource::Calendar(Box::new(calendar)))
+                })
+                .collect();
+            members.push((DavPath::Inbox { user: own.clone() }, Resource::Inbox));
+            members.push((DavPath::Outbox { user: own.clone() }, Resource::Outbox));
+            return Ok(members);
+        }
         (DavPath::FileHome { .. }, Resource::FileHome) => {
             let members = mapping.files.iter().map(|entry| {
                 let path = DavPath::Files { user: own.clone(), entry: entry.name.clone(), names: Vec::new() };

@@ -98,7 +98,7 @@ pub const HOOK_KINDS: [&str; 3] = [KIND_CALENDARS, KIND_ADDRESSBOOKS, KIND_FILES
 /// The columns that the entry of `input` (its `kind` and `entry`) maps, which a hook cannot set, and the address of its
 /// object collection, in `mapping` (the mapping of the request: one request sees one generation). `None` when the mapping
 /// has no such entry.
-fn mapped_columns(mapping: &Mapping, input: &Value) -> Option<(BTreeSet<String>, String)> {
+fn mapped_columns(mapping: &Mapping, input: &Value, target: HookTarget) -> Option<(BTreeSet<String>, String)> {
     let name = input.get("entry").and_then(Value::as_str).unwrap_or_default();
     let strings_of = |raw: &Value| -> BTreeSet<String> {
         let objects = raw.get("objects");
@@ -123,7 +123,10 @@ fn mapped_columns(mapping: &Mapping, input: &Value) -> Option<(BTreeSet<String>,
     };
     match input.get("kind").and_then(Value::as_str) {
         Some(KIND_FILES) => mapping.file(name).map(|entry| (entry.mapped_columns(), entry.items.clone())),
-        Some(KIND_CALENDARS) => mapping.calendars.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
+        Some(KIND_CALENDARS) => mapping.calendar(name).and_then(|entry| match target {
+            HookTarget::Objects => raw_of(&entry.raw.raw),
+            HookTarget::Parent => Some((entry.parent_columns(), entry.parent.collection.clone())),
+        }),
         Some(KIND_ADDRESSBOOKS) => mapping.books.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
         _ => None,
     }
@@ -152,6 +155,32 @@ pub async fn call_hook(
     input: Value,
     caller: &User,
 ) -> Result<HookAnswer, DavError> {
+    call_hook_on(state, mapping, package, event, input, caller, HookTarget::Objects).await
+}
+
+/// The collection that a `beforeWrite` writes, which the check of a `set` reads (spec 9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookTarget {
+    /// The object collection of the entry (the rows of a file entry, the events of a calendar entry).
+    Objects,
+    /// The parent collection of a calendar entry: MKCALENDAR, and a PROPPATCH of a mapped property of a calendar. A `set`
+    /// key must then be a column of the parent collection that the entry does not map.
+    Parent,
+}
+
+/// [`call_hook`] for a write to `target`.
+///
+/// # Errors
+/// As [`call_hook`].
+pub async fn call_hook_on(
+    state: &DavState,
+    mapping: &Mapping,
+    package: &PackageName,
+    event: HookEvent,
+    input: Value,
+    caller: &User,
+    target: HookTarget,
+) -> Result<HookAnswer, DavError> {
     let mut input = input;
     if let Value::Object(members) = &mut input {
         members.insert("event".to_string(), Value::from(event.as_str()));
@@ -172,7 +201,7 @@ pub async fn call_hook(
         Err(Unusable::Failed(cause)) => return Err(failed(state, package, event, &cause)),
     };
     if !answer.set.is_empty() {
-        let Some((mapped, collection)) = mapped_columns(mapping, &input) else {
+        let Some((mapped, collection)) = mapped_columns(mapping, &input, target) else {
             return Err(failed(state, package, event, "the input names no entry of the mapping"));
         };
         let Some(columns) = columns_of(state, &collection).await else {

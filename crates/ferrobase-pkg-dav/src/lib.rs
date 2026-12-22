@@ -7,6 +7,7 @@
 //! by the tasks that follow.
 
 pub mod auth;
+pub mod caldav;
 pub mod copy;
 pub mod dead_props;
 pub mod error;

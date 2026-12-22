@@ -1,7 +1,6 @@
 //! The properties of a resource in a PROPFIND (spec 13.2): the live properties of its kind, and the dead properties of
 //! the signed-in user (spec 13.5). A property that the resource has is 200; another is 404, in its own propstat.
 
-use ferrobase_auth::basic::VerifiedUser;
 use ferrobase_data::Value;
 use ferrobase_data::files::FileRecord;
 use jiff::Timestamp;
@@ -10,6 +9,7 @@ use jiff::fmt::rfc2822::DateTimePrinter;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::locks::{Lock, LockDepth, LockScope};
+use crate::methods::Target;
 use crate::methods::lock::Walker;
 use crate::path::{DavPath, Href, Root};
 use crate::privileges::{Privileges, privileges_of};
@@ -109,6 +109,7 @@ pub fn is_live_name(name: &PropName) -> bool {
 pub fn resource_key(resource: &Resource) -> Option<String> {
     match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => text_of(row, "id").map(|id| format!("{}:{id}", entry.name)),
+        Resource::Calendar(calendar) => Some(calendar.props_key()),
         _ => None,
     }
 }
@@ -221,6 +222,12 @@ pub struct Live<'a> {
     locks: String,
     /// The `getctag` and the `sync-token` of a folder, when the request names one of them.
     sync: Option<(String, String)>,
+    /// The color of the members row of the user, for a calendar of another user (S10).
+    member_color: Option<String>,
+    /// The href of the default calendar of a calendar home (spec 14.1), when the request names it.
+    default_calendar: Option<String>,
+    /// `maxObjectBytes` and `maxSeriesInstances`: `max-resource-size` and `max-instances` of a calendar.
+    limits: (u64, usize),
 }
 
 impl Live<'_> {
@@ -303,7 +310,13 @@ impl LiveProps for Live<'_> {
                 }
                 names
             }
-            Resource::FileHome | Resource::CalHome | Resource::CardHome | Resource::FileEntryRoot(_) => dav(&HOME_NAMES),
+            Resource::CalHome => {
+                let mut names = dav(&HOME_NAMES);
+                names.push(PropName::new(NS_CALDAV, "schedule-default-calendar-URL"));
+                names
+            }
+            Resource::FileHome | Resource::CardHome | Resource::FileEntryRoot(_) | Resource::Inbox | Resource::Outbox => dav(&HOME_NAMES),
+            Resource::Calendar(_) => crate::caldav::props::calendar_names(),
             Resource::Missing { .. } => Vec::new(),
         }
     }
@@ -322,6 +335,7 @@ impl LiveProps for Live<'_> {
             "supported-report-set" if matches!(self.resource, Resource::Folder(..)) => {
                 return Some(PropValue::Xml(FOLDER_REPORTS.to_string()));
             }
+            "supported-report-set" if matches!(self.resource, Resource::Calendar(_)) => {}
             "supported-report-set" => return Some(PropValue::Empty),
             "getctag" => return self.sync.as_ref().map(|(tag, _)| PropValue::Text(tag.clone())),
             "sync-token" => return self.sync.as_ref().map(|(_, token)| PropValue::Text(token.clone())),
@@ -330,8 +344,27 @@ impl LiveProps for Live<'_> {
         match self.resource {
             Resource::Context | Resource::Principal(_) => self.principal_value(name),
             Resource::Folder(..) | Resource::File(..) => self.row_value(local),
+            Resource::Calendar(calendar) if local == "owner" && name.ns == crate::xml::names::NS_DAV => {
+                text_of(&calendar.row, &calendar.entry.parent.owner).map(|owner| PropValue::Href(self.principal_href(owner)))
+            }
+            Resource::Calendar(calendar) => crate::caldav::props::CalendarContext {
+                calendar,
+                member_color: self.member_color.clone(),
+                max_object_bytes: self.limits.0,
+                max_instances: self.limits.1,
+            }
+            .value(name),
             Resource::FileHome => home(local, "Files"),
+            Resource::CalHome if local == "schedule-default-calendar-URL" => self.default_calendar.clone().map(PropValue::Href),
             Resource::CalHome => home(local, "Calendars"),
+            Resource::Inbox if local == "resourcetype" => {
+                Some(PropValue::ResourceType(vec![PropName::dav("collection"), PropName::new(NS_CALDAV, "schedule-inbox")]))
+            }
+            Resource::Inbox => home(local, "Inbox"),
+            Resource::Outbox if local == "resourcetype" => {
+                Some(PropValue::ResourceType(vec![PropName::dav("collection"), PropName::new(NS_CALDAV, "schedule-outbox")]))
+            }
+            Resource::Outbox => home(local, "Outbox"),
             Resource::CardHome => home(local, "Contacts"),
             Resource::FileEntryRoot(entry) => home(local, &entry.name),
             Resource::Missing { .. } => None,
@@ -368,15 +401,18 @@ fn named(request: &PropRequest) -> &[PropName] {
 /// # Errors
 /// 503 for a stopped read or past `maxTreeItems` folder reads of the request (`dav_lock_walk_too_large`); 500 for a
 /// fault of the storage or a context with no data parts.
+///
+/// `target` gives the state, the user, the root and the mapping of the request (S24: the default calendar of a home is
+/// read with the mapping that the request parsed its path with); `path` and `resource` are the target or one of its
+/// members.
 pub async fn prop_values(
-    state: &DavState,
-    user: &VerifiedUser,
-    root: &Root,
+    target: &Target<'_>,
     path: &DavPath,
     resource: &Resource,
     request: &PropRequest,
     walker: &mut Walker,
 ) -> Result<Vec<PropStat>, DavError> {
+    let Target { state, user, mapping, root, .. } = *target;
     let view = match resource {
         Resource::Principal(view) => Some(view.clone()),
         Resource::Context => Some(user_view(state, user).await?),
@@ -398,7 +434,29 @@ pub async fn prop_values(
         },
         _ => None,
     };
-    let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks, sync };
+    let names_it = |ns: &str, local: &str| named(request).iter().any(|name| name.ns == ns && name.local == local);
+    let member_color = match resource {
+        Resource::Calendar(calendar) if names_it(crate::xml::names::NS_APPLE, "calendar-color") => {
+            crate::caldav::props::member_color(state, user, calendar).await?
+        }
+        _ => None,
+    };
+    let default_calendar = match resource {
+        Resource::CalHome if names_it(NS_CALDAV, "schedule-default-calendar-URL") => {
+            let calendars = crate::caldav::home::calendars_in(state, user, mapping).await?;
+            crate::caldav::home::default_calendar(&calendars, user.id.as_str()).map(|calendar| {
+                let path = DavPath::Calendar {
+                    user: user.id.as_str().to_string(),
+                    entry: calendar.entry.name.clone(),
+                    parent: calendar.parent_id.clone(),
+                };
+                Href::collection(root, &path)
+            })
+        }
+        _ => None,
+    };
+    let limits = (state.settings.max_object_bytes, state.settings.max_series_instances);
+    let live = Live { root, resource, user: user.id.as_str(), view, privileges, locks, sync, member_color, default_calendar, limits };
     let live_names = live.names();
     let needs_dead = !matches!(request, PropRequest::Prop(names) if names.iter().all(|name| live_names.contains(name)));
     let dead = match resource_key(resource) {

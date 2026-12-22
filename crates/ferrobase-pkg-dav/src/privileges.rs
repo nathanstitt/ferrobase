@@ -113,12 +113,18 @@ fn of_files(data: &PackageData, user: &str, resource: &Resource) -> Result<Privi
     }
 }
 
-/// The privileges of `user` on `resource`, from the `can_*` checks of the act-as-user handle (spec 12). A resource that
-/// has no row (the context root, the principal, a home) is read only.
+/// The privileges of `user` on `resource`, from the `can_*` checks of the act-as-user handle (spec 12). A calendar has the
+/// privileges of `caldav::props::privileges_of_calendar` (ruling 10). A resource that has no row (the context root, the
+/// principal, a home, the inbox and the outbox) is read only.
 ///
 /// # Errors
 /// 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
 pub async fn privileges_of(state: &DavState, user: &VerifiedUser, resource: &Resource) -> Result<Privileges, DavError> {
+    if let Resource::Calendar(calendar) = resource {
+        let data = crate::caldav::home::data_of(state, user)?;
+        let calendar = calendar.as_ref().clone();
+        return blocking(move || crate::caldav::props::privileges_of_calendar(&data, &calendar)).await;
+    }
     if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..)) {
         return Ok(Privileges::read_only());
     }

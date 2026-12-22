@@ -75,7 +75,7 @@ pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Res
         let href = if folder { Href::collection(root, &member_path) } else { Href::of(root, &member_path) };
         match member {
             SyncMember::Changed { resource, .. } => {
-                let propstats = prop_values(state, user, root, &member_path, &resource, &request_props, &mut walker).await?;
+                let propstats = prop_values(target, &member_path, &resource, &request_props, &mut walker).await?;
                 if propstats.is_empty() {
                     responses.push(MsResponse::Status { href, status: 200, error: None });
                 } else {

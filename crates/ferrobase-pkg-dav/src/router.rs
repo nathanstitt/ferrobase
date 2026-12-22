@@ -92,8 +92,12 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
     let mapping = state.mapping.current(state).await?;
     let Some((root, dav_path)) = parse(&path, &mapping.roots()) else { return Err(not_found()) };
     let resource = resolve(state, &user, &mapping, &dav_path).await?;
-    // A PUT, a MKCOL and a LOCK make a resource at a missing path of a file entry; each other method needs a resource.
-    let makes = matches!(request.method().as_str(), "PUT" | "MKCOL" | "LOCK") && matches!(dav_path, DavPath::Files { .. });
+    // A PUT, a MKCOL and a LOCK make a resource at a missing path of a file entry, and a MKCALENDAR and a MKCOL a calendar
+    // at a missing calendar path; each other method needs a resource.
+    let makes = matches!(
+        (request.method().as_str(), &dav_path),
+        ("PUT" | "MKCOL" | "LOCK", DavPath::Files { .. }) | ("MKCALENDAR" | "MKCOL", DavPath::Calendar { .. })
+    );
     if matches!(resource, Resource::Missing { .. }) && !makes {
         return Err(not_found());
     }
@@ -113,6 +117,7 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
         "PUT" => put_file(&target, &parts.headers, body).await,
         "DELETE" => delete(&target, &parts.headers).await,
         "MKCOL" => mkcol(&target, &parts.headers, body).await,
+        "MKCALENDAR" => crate::caldav::mkcalendar::mkcalendar(&target, &parts.headers, body).await,
         _ => Err(DavError::NotImplemented),
     }
 }

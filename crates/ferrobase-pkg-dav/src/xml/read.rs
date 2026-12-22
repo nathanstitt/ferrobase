@@ -5,7 +5,7 @@ use quick_xml::name::{NamespaceResolver, ResolveResult};
 use quick_xml::reader::NsReader;
 
 use crate::error::DavError;
-use crate::xml::names::{NS_DAV, PropName};
+use crate::xml::names::{NS_CALDAV, NS_DAV, PropName};
 use crate::xml::text::{esc, is_xml_char};
 
 /// The limits of the reader: the settings `maxXmlBytes` and `maxXmlDepth`.
@@ -439,6 +439,12 @@ pub fn read_body(bytes: &[u8], limits: XmlLimits) -> Result<Option<RequestBody>,
             "mkcol" => mkcol(&root)?,
             _ => RequestBody::Other { root: root.name.clone(), raw: text.to_string() },
         }
+    } else if root.name.ns == NS_CALDAV && root.name.local == "mkcalendar" {
+        // A MKCALENDAR body (RFC 4791 section 5.3.1) is the `set` of an extended MKCOL of a calendar.
+        let RequestBody::Mkcol { mut resource_types, set } = mkcol(&root)? else { return Err(invalid()) };
+        resource_types.retain(|kind| *kind != PropName::dav("collection") && *kind != PropName::new(NS_CALDAV, "calendar"));
+        resource_types.splice(0..0, [PropName::dav("collection"), PropName::new(NS_CALDAV, "calendar")]);
+        RequestBody::Mkcol { resource_types, set }
     } else {
         RequestBody::Other { root: root.name.clone(), raw: text.to_string() }
     };
