@@ -1,0 +1,67 @@
+//! Local time in server JS is UTC on every host (lane js-utc, ruling 1). QuickJS reads the zone of the process from the
+//! C library, which reads `TZ`. Each `main` calls [`exec_on_utc`] first: when `TZ` is not exactly `UTC`, the process
+//! execs its own binary again with the same arguments, the same environment plus `TZ=UTC`, and the same descriptors.
+//! The exec keeps the pid, so a `LISTEN_PID` check still names the process. No `unsafe` (`setenv`, `tzset`) is needed:
+//! the new image starts with `TZ=UTC` in its environment, and so never execs again.
+use std::process::ExitCode;
+
+/// The zone of the process, as the value of `TZ`.
+pub const ZONE: &str = "UTC";
+
+/// With this variable set, a test binary (feature `test-support`) writes [`REEXEC_LINE`] to stderr just before the
+/// exec, so that a test can count the execs. Without it the binary writes nothing: the tests that read stderr exactly
+/// do not see the line.
+#[cfg(feature = "test-support")]
+pub const SHOW_REEXEC_ENV: &str = "FERROBASE_TEST_SHOW_REEXEC";
+
+/// The line of [`SHOW_REEXEC_ENV`].
+#[cfg(feature = "test-support")]
+pub const REEXEC_LINE: &str = "reexec: TZ=UTC";
+
+/// Execs the running binary with `TZ=UTC` when `TZ` is not exactly `UTC`. Call it first in `main`, before any thread
+/// starts and before any descriptor is opened.
+///
+/// Returns `None` when `TZ` is `UTC` already: `main` goes on. When the exec fails, a line on stderr and `Some` of exit
+/// code 1: the process never goes on in the host zone. On success it does not return.
+#[cfg(unix)]
+#[must_use]
+pub fn exec_on_utc() -> Option<ExitCode> {
+    use std::os::unix::process::CommandExt as _;
+
+    if std::env::var_os("TZ").is_some_and(|zone| zone == ZONE) {
+        return None;
+    }
+    let program = match ferrobase_convert::service::running_binary() {
+        Ok(program) => program,
+        Err(error) => {
+            eprintln!("error: the running binary is not known, so it cannot start again with TZ=UTC: {error}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(&program);
+    if let Some(arg0) = args.next() {
+        command.arg0(arg0);
+    }
+    // Stdio and the other descriptors are inherited as they are; the environment is inherited, plus `TZ`.
+    command.args(args).env("TZ", ZONE);
+    #[cfg(feature = "test-support")]
+    if std::env::var_os(SHOW_REEXEC_ENV).is_some() {
+        eprintln!("{REEXEC_LINE}");
+    }
+    let error = command.exec();
+    eprintln!("error: the binary could not start again with TZ=UTC ({}): {error}", program.display());
+    Some(ExitCode::FAILURE)
+}
+
+/// No system other than unix can exec in place. The process does not go on in the host zone: it starts only with
+/// `TZ=UTC` set.
+#[cfg(not(unix))]
+#[must_use]
+pub fn exec_on_utc() -> Option<ExitCode> {
+    if std::env::var_os("TZ").is_some_and(|zone| zone == ZONE) {
+        return None;
+    }
+    eprintln!("error: set TZ=UTC to start ferrobase on this system (server JS runs on UTC)");
+    Some(ExitCode::FAILURE)
+}

@@ -82,15 +82,24 @@ impl WorkerCommand {
 
 /// The program of the running binary. On Linux it is `/proc/self/exe`, which the child opens at its exec: it is the
 /// binary that runs, also when a new binary has replaced the file on disk (an upgrade) or the file was deleted. A path
-/// from `current_exe()` would start the new binary, or no binary.
+/// from `current_exe()` would start the new binary, or no binary. The UTC step of `ferrobase` (`utc_zone`) execs this
+/// program too.
+///
+/// # Errors
+///
+/// Not on Linux: `current_exe()` failed.
 #[cfg(target_os = "linux")]
-fn running_binary() -> std::io::Result<PathBuf> {
+pub fn running_binary() -> std::io::Result<PathBuf> {
     Ok(PathBuf::from("/proc/self/exe"))
 }
 
 /// The program of the running binary: the path of `current_exe()` (no system other than Linux has `/proc/self/exe`).
+///
+/// # Errors
+///
+/// `current_exe()` failed.
 #[cfg(not(target_os = "linux"))]
-fn running_binary() -> std::io::Result<PathBuf> {
+pub fn running_binary() -> std::io::Result<PathBuf> {
     std::env::current_exe()
 }
 

@@ -87,6 +87,7 @@ pub mod tls_http;
 pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
+pub mod utc_zone;
 
 use std::{
     collections::BTreeMap,
