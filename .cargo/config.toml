@@ -21,3 +21,11 @@ rustflags = ["-C", "force-unwind-tables=no"]
 # time, and a failure is a defect to fix at its cause (proptest prints the case and keeps it in
 # `proptest-regressions/`). Only the end-to-end tests (Playwright, and the native e2e flows) must be
 # deterministic, so that they are never flaky. A test can still fix its own seed (`deterministic_rng`).
+
+# ---
+
+# Server JS local time is UTC (spec 6.7, ruling 39 of section 22.1). The binary execs itself with TZ=UTC
+# at start, but a test that runs QuickJS in its own process has no exec: this sets the zone of each
+# process that cargo starts (tests, build scripts, `cargo run`), whatever the zone of the machine.
+[env]
+TZ = { value = "UTC", force = true }
