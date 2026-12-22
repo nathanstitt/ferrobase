@@ -761,6 +761,8 @@ impl PackageContext {
     }
 
     /// A handle that reads and writes as `user`: the rules, the field rules, the guards and the hooks apply (ruling 2).
+    /// A route that serves a signed-in caller uses [`PackageContext::as_caller`], not this handle, so that the scopes of
+    /// the caller's token and the impersonation mark hold.
     #[must_use]
     pub fn as_user(&self, user: User) -> Option<PackageData> {
         let parts = self.data.clone()?;
