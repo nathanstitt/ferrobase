@@ -39,8 +39,14 @@ fn settings() -> PoolSettings {
 }
 
 /// Runs `test` on a tokio runtime whose threads send their events to the capture that the test gets.
+///
+/// `run` keeps its own handle of the capture until the runtime is dropped: the capture holds the default of the test
+/// thread (the `block_on` thread), so a test that drops its handle (`run(|_| …)`) would put that thread back on the
+/// global default while the threads of the runtime keep the capture. A span made under one default and closed under
+/// the other is released through a registry that does not know it ("no such span exists", fix I). The runtime is
+/// dropped first, so that its last tasks are dropped under the capture too.
 fn run<Fut: Future<Output = ()>>(test: impl FnOnce(Arc<Capturing>) -> Fut) {
-    let events = Capturing::start();
+    let events = Arc::new(Capturing::start());
     let dispatch = events.dispatch().clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -51,8 +57,9 @@ fn run<Fut: Future<Output = ()>>(test: impl FnOnce(Arc<Capturing>) -> Fut) {
         })
         .build()
         .unwrap();
-    let events = Arc::new(events);
-    runtime.block_on(test(events));
+    runtime.block_on(test(Arc::clone(&events)));
+    drop(runtime);
+    drop(events);
 }
 
 async fn start(pool: PoolSettings) -> Built {
@@ -207,6 +214,23 @@ async fn write_that_loops(
 /// Ends by: the `writeResult` frames.
 /// Mutation: the interrupt handler of the engine never ends a call (`interrupt` returns false at once) → the loop never
 /// ends, no `writeResult` comes, and the hang guard ends the test.
+/// Fix I: a test that drops its capture (`run(|_| …)`) still runs its own thread in the capture, so the test thread and
+/// the threads of the runtime share one default.
+#[test]
+fn the_test_thread_logs_to_the_capture_of_its_run() {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let kept = Arc::clone(&seen);
+    run(|log| {
+        let weak = Arc::downgrade(&log);
+        drop(log);
+        async move {
+            tracing::warn!("probe of the test thread");
+            *kept.lock().unwrap() = weak.upgrade().map(|log| log.named("probe of the test thread").len());
+        }
+    });
+    assert_eq!(*seen.lock().unwrap(), Some(1), "the capture of the run lives, and it has the line of the test thread");
+}
+
 #[test]
 fn f1_a_hook_that_never_ends() {
     run(|_| async {
