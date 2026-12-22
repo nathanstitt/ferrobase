@@ -139,14 +139,14 @@ fn marker_at(json: &Value, path: &mut Vec<String>) -> Option<Vec<String>> {
 /// A marker that is missing or out of place, or a compiled schema that is not valid; a test keeps the embedded
 /// one right.
 pub fn schema(manager_roles: &[String]) -> Result<Schema, SchemaError> {
-    Schema::from_compiled(&PackageName::core(), &compiled_schema(manager_roles)?)
+    Schema::from_compiled(&PackageName::builtin(), &compiled_schema(manager_roles)?)
 }
 
 /// The core migrations, for the runner.
 #[must_use]
 pub fn migrations() -> PackageMigrations {
     PackageMigrations {
-        package: PackageName::core(),
+        package: PackageName::builtin(),
         files: MIGRATIONS.iter().map(|(name, text)| MigrationFile::new(*name, *text)).collect(),
         private_tables: None,
     }

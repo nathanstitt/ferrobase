@@ -525,7 +525,7 @@ mod tests {
     /// name and the version of a live entry (which has its dependency links) keeps that entry: same directory, same link.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_scratch_step_keeps_a_live_entry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let (data, app) = (dir.path().join("data"), dir.path().join("app"));
         std::fs::create_dir_all(&data).unwrap();
@@ -570,7 +570,7 @@ mod tests {
     }
 
     fn private_tree() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         std::fs::create_dir_all(dir.path().join("app")).unwrap();

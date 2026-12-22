@@ -1914,8 +1914,8 @@ mod tests {
     /// app). A proxy of another module, or a specifier that is not the proxy's own file, maps to nothing.
     #[test]
     fn the_lazy_proxy_of_a_route_file_maps_to_the_file_of_the_table() {
-        let app = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
+        let elsewhere = ferrobase_testlog::private_tempdir();
         for (root, file) in [(app.path(), "app/index.tsx"), (elsewhere.path(), "notes/routes/index.tsx")] {
             std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
             std::fs::write(root.join(file), "export default function X() { return null }\n").unwrap();
@@ -1957,7 +1957,7 @@ mod tests {
 
     #[test]
     fn clear_output_removes_old_assets_and_the_index_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::create_dir_all(dir.path().join("assets")).unwrap();
         std::fs::write(dir.path().join("assets/old-123.js"), "x").unwrap();
         std::fs::write(dir.path().join("index.html"), "x").unwrap();
@@ -2002,7 +2002,7 @@ mod tests {
 
     #[test]
     fn the_app_name_comes_from_package_json_or_is_fixed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().join("my-app");
         std::fs::create_dir_all(&app).unwrap();
         // The directory's name is a property of the machine: it is never in the output.
@@ -2015,7 +2015,7 @@ mod tests {
 
     #[test]
     fn the_html_has_the_entry_script_and_no_stylesheet_link_without_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         write_html(dir.path(), &["other.js".into(), "entry-abc.js".into()], &[]).unwrap();
         let html = std::fs::read_to_string(dir.path().join("index.html")).unwrap();
         assert!(html.contains("<script type=\"module\" src=\"/assets/entry-abc.js\"></script>"));
@@ -2029,7 +2029,7 @@ mod tests {
 
     #[test]
     fn the_html_needs_an_entry_chunk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         assert!(write_html(dir.path(), &["other.js".into()], &[]).is_err());
     }
 }

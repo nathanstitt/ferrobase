@@ -24,7 +24,7 @@ fn sqlite_permits_double_quoted_text_by_default() {
 
 #[test]
 fn each_open_function_of_the_data_core_turns_double_quoted_text_off() {
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = ferrobase_testlog::private_tempdir();
     let file = dir.path().join("a.sqlite");
     assert_eq!(quotes(&connection::open(&file).expect("open")), (false, false));
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -34,14 +34,14 @@ fn each_open_function_of_the_data_core_turns_double_quoted_text_off() {
 
 #[test]
 fn the_writer_of_a_database_has_double_quoted_text_off() {
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = ferrobase_testlog::private_tempdir();
     let db = Database::open(dir.path(), Schema::default(), Options::default()).expect("open");
     assert_eq!(db.with_writer(|conn| quotes(conn)).expect("the writer runs the closure"), (false, false));
 }
 
 #[test]
 fn a_double_quoted_missing_name_is_an_error_in_a_query_and_in_ddl() {
-    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = ferrobase_testlog::private_tempdir();
     let db = Database::open(dir.path(), Schema::default(), Options::default()).expect("open");
     let (query, ddl, copy) = db
         .with_writer(|conn| {

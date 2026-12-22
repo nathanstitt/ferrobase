@@ -48,7 +48,7 @@ fn copy_sources(from: &Path, to: &Path) {
 
 /// A copy of the uniwind fixture's sources that the native build can bundle, in a new temporary directory.
 fn fixture_app() -> (tempfile::TempDir, PathBuf) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     copy_sources(&fixture(), &app);
     generate_app::link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {
@@ -75,7 +75,7 @@ fn options(platform: Platform) -> NativeOptions {
 
 /// The plain JavaScript of the native bundle of `app`.
 async fn bundle(app: &Path, platform: Platform) -> Result<String, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("native");
     build_native(app, &dir, &options(platform)).await?;
     Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
@@ -400,7 +400,7 @@ async fn redirects_contain_every_line_of_the_metro_reference() {
 async fn react_compiler_does_not_change_uniwinds_resolutions() {
     let (_work, app) = fixture_app();
     for platform in [Platform::Ios, Platform::Android] {
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let built = build_native(&app, &out.path().join("on"), &options(platform)).await.unwrap();
         assert!(built.react_compiler.compiled_files > 0, "{platform}: {:?}", built.react_compiler);
         let on = ferrobase_build::uniwind_resolutions_for_tests(&app, platform, ReactCompiler::FromApp).await.unwrap();
@@ -478,7 +478,7 @@ async fn an_output_inside_the_app_is_not_scanned() {
     ferrobase_build::build_web(&app, &app.join("dist-web"), &ferrobase_build::BuildOptions::default()).await.unwrap();
     assert!(app.join("dist-web/build.json").is_file());
     for platform in [Platform::Ios, Platform::Android] {
-        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = ferrobase_testlog::private_tempdir();
         let reference = build_native(&clean, &elsewhere.path().join("native"), &options(platform)).await.unwrap();
         let out = app.join("dist-native");
         let first = build_native(&app, &out, &options(platform)).await.unwrap();

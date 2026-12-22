@@ -86,12 +86,6 @@ impl FileUrlKey for UrlKey {
     }
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn key_text(n: u8) -> String {
     data_encoding::BASE64URL_NOPAD.encode(&[n; 32])
 }
@@ -131,7 +125,7 @@ impl Scene {
     }
 
     async fn with_secret(secret: &str) -> Scene {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let data = dir.path().join("data");
         let db_dir = data.join("db");
         std::fs::create_dir_all(&db_dir).unwrap();
@@ -265,7 +259,7 @@ async fn an_s3_set_is_encrypted() {
     let seal = scene.object(&scene.set_key(&report.set, "seal"));
     assert_eq!(std::str::from_utf8(&seal).unwrap(), seal_text(&stored_manifest));
 
-    let work = private_dir();
+    let work = ferrobase_testlog::private_tempdir();
     let sealed = work.path().join("manifest.sealed");
     let plain = work.path().join("manifest.json");
     std::fs::write(&sealed, &stored_manifest).unwrap();
@@ -329,7 +323,7 @@ async fn another_key_does_not_open() {
     let first = scene.upload(&marker()).await;
     let second = scene.upload(b"second blob, other").await;
     let report = scene.write().await;
-    let work = private_dir();
+    let work = ferrobase_testlog::private_tempdir();
 
     // The twin: the right key opens both.
     let plain = work.path().join("db.plain");
@@ -342,7 +336,7 @@ async fn another_key_does_not_open() {
     assert_eq!(std::fs::read(&pool_plain).unwrap(), marker());
 
     // Another key stops at the check value, before any plain byte.
-    let other_work = private_dir();
+    let other_work = ferrobase_testlog::private_tempdir();
     let other = Scene::target_of(&scene.server, &scene.clock, &key(4), other_work.path());
     let refused = work.path().join("db.refused");
     let error = other.get_set_file(&report.set, "db.sqlite", &refused, 1 << 20).await.unwrap_err();
@@ -458,14 +452,14 @@ async fn the_manifest_names_the_key_of_the_target() {
     let parts = probe_parts();
     let cancel = Arc::new(AtomicBool::new(false));
     let report = write_set(&scene.target, scene.source(&parts, AT_MS, None), &cancel).await.unwrap();
-    let work = private_dir();
+    let work = ferrobase_testlog::private_tempdir();
     let (sealed, plain) = (work.path().join("m.sealed"), work.path().join("m.json"));
     std::fs::write(&sealed, scene.object(&scene.set_key(&report.set, "manifest.json"))).unwrap();
     open_file(&scene.key, &format!("{}/manifest.json", report.set.as_str()), &sealed, &plain, 65_536).unwrap();
     let manifest = Manifest::parse(&std::fs::read(&plain).unwrap()).unwrap();
     assert_eq!(manifest.key_check, Some(scene.key.check_hex()));
     // The twin: a local target has no key.
-    let local_dir = private_dir();
+    let local_dir = ferrobase_testlog::private_tempdir();
     assert_eq!(LocalTarget::open(&local_dir.path().join("t")).unwrap().key_check(), None);
 }
 
@@ -528,7 +522,7 @@ async fn a_page_of_strays_is_not_the_end_of_the_pool() {
 async fn a_missing_manifest_is_the_same_error_on_both_targets() {
     let scene = Scene::new().await;
     let missing = SetId::new(AT_MS + 9_000, Kind::Manual).unwrap();
-    let local_dir = private_dir();
+    let local_dir = ferrobase_testlog::private_tempdir();
     let local = LocalTarget::open(&local_dir.path().join("t")).unwrap();
     let on_s3 = scene.target.get_manifest_stored(&missing).await.unwrap_err();
     let on_disk = local.get_manifest_stored(&missing).await.unwrap_err();
@@ -540,7 +534,7 @@ async fn a_missing_manifest_is_the_same_error_on_both_targets() {
 #[tokio::test]
 async fn a_changed_file_is_not_stored() {
     let scene = Scene::new().await;
-    let work = private_dir();
+    let work = ferrobase_testlog::private_tempdir();
     let from = work.path().join("probe.bin");
     std::fs::write(&from, b"probe-bytes").unwrap();
     let set = SetId::new(AT_MS, Kind::Manual).unwrap();
@@ -566,7 +560,7 @@ async fn a_new_key_on_the_old_prefix_is_refused() {
     scene.upload(b"one").await;
     scene.write().await;
     let objects = scene.server.keys();
-    let other_work = private_dir();
+    let other_work = ferrobase_testlog::private_tempdir();
     let other = Scene::target_of(&scene.server, &scene.clock, &key(4), other_work.path());
     let parts = probe_parts();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -582,7 +576,7 @@ async fn a_new_key_on_the_old_prefix_is_refused() {
 #[tokio::test]
 async fn a_blob_upload_stops_at_the_flag() {
     let scene = Scene::new().await;
-    let work = private_dir();
+    let work = ferrobase_testlog::private_tempdir();
     let from = work.path().join("blob.bin");
     let bytes = vec![7_u8; 200 * 1024];
     std::fs::write(&from, &bytes).unwrap();

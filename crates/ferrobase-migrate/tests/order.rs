@@ -23,7 +23,7 @@ fn package(text: &str, files: Vec<(&str, &str)>) -> PackageMigrations {
 
 fn core() -> PackageMigrations {
     PackageMigrations {
-        package: PackageName::core(),
+        package: PackageName::builtin(),
         files: vec![MigrationFile::new(
             "0001_users.sql",
             format!("{HEADER}-- up\nCREATE TABLE users (id TEXT PRIMARY KEY, _version INTEGER NOT NULL DEFAULT 1) STRICT;\n"),
@@ -78,14 +78,14 @@ fn packages_run_in_the_given_order() {
     let mut conn = open();
     let applied = up(&mut conn, &[core(), zeta(), alpha()]).expect("up");
     let order: Vec<&str> = applied.iter().map(|item| item.package.as_str()).collect();
-    assert_eq!(order, ["core", "zeta", "alpha"]);
-    assert_eq!(ledger(&conn), pairs(&[("core", "0001_users.sql"), ("zeta", "0001_init.sql"), ("alpha", "0001_init.sql")]));
+    assert_eq!(order, ["ferrobase", "zeta", "alpha"]);
+    assert_eq!(ledger(&conn), pairs(&[("ferrobase", "0001_users.sql"), ("zeta", "0001_init.sql"), ("alpha", "0001_init.sql")]));
 
     // A caller that gives core last still gets core first.
     let mut conn = open();
     let applied = up(&mut conn, &[zeta(), alpha(), core()]).expect("up");
     let order: Vec<&str> = applied.iter().map(|item| item.package.as_str()).collect();
-    assert_eq!(order, ["core", "zeta", "alpha"]);
+    assert_eq!(order, ["ferrobase", "zeta", "alpha"]);
 
     // The other order fails in the file of `alpha`, and nothing is applied.
     let mut conn = open();
@@ -102,10 +102,22 @@ fn status_keeps_the_given_order() {
     let conn = open();
     let given = [core(), zeta(), alpha()];
     let names: Vec<String> = status(&conn, &given).expect("status").iter().map(|item| item.package.to_string()).collect();
-    assert_eq!(names, ["core", "zeta", "alpha"]);
+    assert_eq!(names, ["ferrobase", "zeta", "alpha"]);
     let given = [alpha(), zeta(), core()];
     let names: Vec<String> = status(&conn, &given).expect("status").iter().map(|item| item.package.to_string()).collect();
-    assert_eq!(names, ["core", "alpha", "zeta"]);
+    assert_eq!(names, ["ferrobase", "alpha", "zeta"]);
+}
+
+/// A package `core` and the built-in package are two packages with two ledger values.
+#[test]
+fn a_package_core_and_the_builtin_have_two_ledger_values() {
+    let mut conn = open();
+    let package_core = package("core", vec![("0001_init.sql", "CREATE TABLE core_things (id TEXT PRIMARY KEY) STRICT;")]);
+    up(&mut conn, &[core(), package_core]).expect("up");
+    let packages: BTreeSet<String> = ledger(&conn).into_iter().map(|(package, _)| package).collect();
+    assert_eq!(packages, BTreeSet::from(["ferrobase".to_string(), "core".to_string()]));
+    let tables: BTreeSet<String> = read_shape(&conn).expect("shape").tables.keys().cloned().collect();
+    assert!(tables.contains("core_things"), "{tables:?}");
 }
 
 fn notes() -> PackageMigrations {
@@ -153,7 +165,7 @@ fn a_change_of_a_foreign_table_is_refused() {
     up(&mut conn, &[core(), notes(), crm_with("CREATE INDEX crm_x ON crm_deals (title);")]).expect("own table");
     assert_eq!(
         ledger(&conn),
-        pairs(&[("core", "0001_users.sql"), ("notes", "0001_init.sql"), ("crm", "0001_init.sql"), ("crm", "0002_x.sql")])
+        pairs(&[("ferrobase", "0001_users.sql"), ("notes", "0001_init.sql"), ("crm", "0001_init.sql"), ("crm", "0002_x.sql")])
     );
 }
 
@@ -164,7 +176,7 @@ fn a_package_with_no_pending_file_still_owns_its_tables() {
     up(&mut conn, &[core(), notes()]).expect("notes first");
     let error = up(&mut conn, &[core(), notes(), crm_with("ALTER TABLE notes_notes ADD COLUMN x TEXT;")]).expect_err("refused");
     assert_eq!(foreign_change(&error).3, "notes");
-    assert_eq!(ledger(&conn), pairs(&[("core", "0001_users.sql"), ("notes", "0001_init.sql")]));
+    assert_eq!(ledger(&conn), pairs(&[("ferrobase", "0001_users.sql"), ("notes", "0001_init.sql")]));
 }
 
 /// Core with a private table of a Rust package (`_notes_priv`): core may make a `_` table, a package migration may not.
@@ -414,7 +426,7 @@ fn a_package_migration_does_not_write_the_rows_of_another_package() {
         "INSERT INTO _notes_priv (id) VALUES ('a');",
         // Every table of core is refused, the `_` tables and the ledger too.
         "INSERT INTO _secret (id) VALUES ('a');",
-        "DELETE FROM _migrations WHERE package = 'core';",
+        "DELETE FROM _migrations WHERE package = 'ferrobase';",
         "UPDATE _migrations SET checksum = 'x';",
         "INSERT INTO users (id) VALUES ('u');",
     ] {

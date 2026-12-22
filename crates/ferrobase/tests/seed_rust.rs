@@ -94,7 +94,7 @@ fn order_of(app: &Path) -> Vec<String> {
 fn a_rust_seed_runs_at_its_place() {
     let app = app_with(&["fbtest"]);
     add_labeler(app.path());
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let report = report_of(&fresh(app.path(), one.path()));
     let order = order_of(app.path());
     let seeded: Vec<&str> = report["seeded"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
@@ -123,7 +123,7 @@ fn a_rust_seed_runs_at_its_place() {
 #[test]
 fn a_rust_seed_is_reentrant() {
     let app = app_with(&["fbtest"]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path()));
     let db = db_of(dir.path());
     let id = seed_row_id("fbtest", "test", "item-1").unwrap();
@@ -144,7 +144,7 @@ fn a_rust_seed_is_reentrant() {
 #[test]
 fn a_rust_put_never_writes_a_users_row() {
     let app = app_with(&["fbtest"]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path()));
     let db = db_of(dir.path());
     let users = "user-row-1";
@@ -170,7 +170,7 @@ fn a_rust_put_never_writes_a_users_row() {
 #[test]
 fn a_rust_seed_cannot_reach_another_private_table() {
     let app = app_with(&["fbtest", "fbscopeprobe"]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = fresh(app.path(), dir.path());
     assert!(!output.status.success(), "{}", stderr_of(&output));
     let stderr = stderr_of(&output);
@@ -221,7 +221,7 @@ fn seqs(rows: &[Vec<Value>], column: usize, prefix: &str) -> Vec<i64> {
 fn a_rust_seed_holds_the_serial_place_of_a_fresh_run() {
     let app = app_with(&["fbtest", "fbserialprobe"]);
     add_watcher(app.path());
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let report = report_of(&fresh(app.path(), one.path()));
     assert_eq!(report["state"], "done", "{report}");
     report_of(&fresh(app.path(), two.path()));
@@ -247,7 +247,7 @@ fn line_with<'a>(text: &'a str, part: &str) -> Option<(usize, &'a str)> {
 #[test]
 fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
     let app = app_with(&["fbtest"]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path()));
     install(app.path(), &["fbtest", "fbstopprobe"]);
     let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--in-place", "--seed-limit-ms", "300"]));

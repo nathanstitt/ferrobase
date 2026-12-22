@@ -211,7 +211,7 @@ mod tests {
     /// A TLS listener on `bind` for the peers of `peers` (`None`: loopback only), and the CA certificate of its server
     /// certificate. The temporary directory of the CA is deleted before the return: the listener has its key in memory.
     async fn listener(bind: &str, peers: Option<Vec<std::net::IpAddr>>) -> (TlsListener, u16, rustls::pki_types::CertificateDer<'static>) {
-        let dir = crate::dev::ca::private_tempdir();
+        let dir = ferrobase_testlog::private_tempdir();
         let (ca, certificate) = prepare(&dir.path().join("dev-ca"), None, time::OffsetDateTime::now_utc()).unwrap();
         let tcp = TcpListener::bind(bind).await.unwrap();
         let port = tcp.local_addr().unwrap().port();

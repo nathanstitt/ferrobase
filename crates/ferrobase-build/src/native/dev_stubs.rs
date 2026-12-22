@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn the_native_runtime_is_the_copy_beside_react_native() {
         // The app has its own react-refresh, and react-native has another: React Native's copy.
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         let app = tree.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
         package(&app, "react-refresh");
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(native_refresh_runtime(&app).unwrap(), Some(beside.join("runtime.js").canonicalize().unwrap()));
 
         // A hoisted copy: react-native finds the app's.
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         let app = tree.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
         let own = package(&app, "react-refresh");
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(native_refresh_runtime(&app).unwrap(), Some(own.join("runtime.js").canonicalize().unwrap()));
 
         // No react-native: none.
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         package(tree.path(), "react-refresh");
         assert_eq!(native_refresh_runtime(tree.path()).unwrap(), None);
     }

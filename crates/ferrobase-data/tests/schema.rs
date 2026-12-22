@@ -77,7 +77,7 @@ fn refused_field(fields: &str, field: &str, what: &str) {
 /// The core schema with `users`, as Task 9 will compile it.
 fn core_users() -> Schema {
     let json = r#"{"formatVersion":6,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
-    Schema::from_compiled(&PackageName::core(), json).unwrap()
+    Schema::from_compiled(&PackageName::builtin(), json).unwrap()
 }
 
 #[test]
@@ -333,7 +333,7 @@ fn an_address_prints_and_reads_as_package_slash_collection() {
 
 #[test]
 fn an_address_that_does_not_parse_is_refused_with_its_text() {
-    for bad in ["", "/", "notes/", "/notes", "a/b/c", "Notes/notes", "my_pkg/notes", "notes/Notes", "notes/_x", "core/users", "9a/b"] {
+    for bad in ["", "/", "notes/", "/notes", "a/b/c", "Notes/notes", "my_pkg/notes", "notes/Notes", "notes/_x", "ferrobase/users", "9a/b"] {
         let error = CollectionName::parse(bad).unwrap_err().to_string();
         assert!(error.contains(&format!("\"{bad}\"")) || bad.is_empty(), "{bad}: {error}");
         assert!(serde_json::from_str::<CollectionName>(&format!("\"{bad}\"")).is_err(), "{bad}");
@@ -341,13 +341,13 @@ fn an_address_that_does_not_parse_is_refused_with_its_text() {
 }
 
 #[test]
-fn a_package_name_has_no_underscore_and_core_is_reserved() {
+fn a_package_name_has_no_underscore_and_ferrobase_is_reserved() {
     assert_eq!(package("notes2").as_str(), "notes2");
-    for bad in ["", "my_pkg", "Notes", "2notes", "core", "a-b"] {
+    for bad in ["", "my_pkg", "Notes", "2notes", "ferrobase", "a-b"] {
         assert!(PackageName::parse(bad).is_err(), "{bad}");
     }
-    assert!(PackageName::core().is_core());
-    assert!(!package("notes").is_core());
+    assert!(PackageName::builtin().is_builtin());
+    assert!(!package("notes").is_builtin());
 }
 
 #[test]
@@ -667,7 +667,7 @@ fn a_rule_with_a_user_value_other_than_id_or_role_is_refused() {
 #[test]
 fn validate_refuses_two_collections_with_one_table_name() {
     let core = r#"{"formatVersion":6,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
-    let mut merged = Schema::from_compiled(&PackageName::core(), core).unwrap();
+    let mut merged = Schema::from_compiled(&PackageName::builtin(), core).unwrap();
     let package_y = r#"{"formatVersion":6,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     merged.merge(Schema::from_compiled(&package("x"), package_y).unwrap()).unwrap();
     let error = chain(&merged.validate().unwrap_err());
@@ -845,7 +845,7 @@ fn exists_under_or_and_not_makes_the_whole_rule_one_with_exists() {
 
 #[test]
 fn a_core_name_in_exists_resolves_to_the_core_collection_and_a_short_name_in_core_to_core() {
-    let app = compiled(&[("n", with_rules("", [&exists_on("core/users", r#""id":{"_user":"id"}"#), "null", "null", "null"]))]);
+    let app = compiled(&[("n", with_rules("", [&exists_on("ferrobase/users", r#""id":{"_user":"id"}"#), "null", "null", "null"]))]);
     let app = Schema::from_compiled(&package("notes"), &app).unwrap();
     let read = app.collections[&address("notes/n")].rules.read.as_ref().unwrap();
     assert_eq!(read.dependencies(), BTreeSet::from([address("users")]));
@@ -853,10 +853,40 @@ fn a_core_name_in_exists_resolves_to_the_core_collection_and_a_short_name_in_cor
         ("users", with_rules("", ["null", "null", "null", "null"])),
         ("n", with_rules("", [&exists_on("users", r#""id":{"_user":"id"}"#), "null", "null", "null"])),
     ]);
-    let core = Schema::from_compiled(&PackageName::core(), &core).unwrap();
+    let core = Schema::from_compiled(&PackageName::builtin(), &core).unwrap();
     assert_eq!(core.collections[&address("n")].rules.read.as_ref().unwrap().dependencies(), BTreeSet::from([address("users")]));
     let mut merged = core_users();
     merged.merge(app).unwrap();
+    merged.validate().unwrap();
+}
+
+#[test]
+fn a_package_core_reads_its_own_and_the_builtin() {
+    let core = package("core");
+    let json = compiled(&[
+        ("things", with_rules("", ["null", "null", "null", "null"])),
+        (
+            "notes",
+            with_rules(
+                "",
+                [
+                    &exists_on("core/things", r#""id":{"_user":"id"}"#),
+                    &exists_on("ferrobase/users", r#""id":{"_user":"id"}"#),
+                    "null",
+                    "null",
+                ],
+            ),
+        ),
+    ]);
+    let schema = Schema::from_compiled(&core, &json).unwrap();
+    let things = address("core/things");
+    assert_eq!(things.table(), "core_things");
+    assert!(schema.collections.contains_key(&things));
+    let rules = &schema.collections[&address("core/notes")].rules;
+    assert_eq!(rules.read.as_ref().unwrap().dependencies(), BTreeSet::from([things]));
+    assert_eq!(rules.create.as_ref().unwrap().dependencies(), BTreeSet::from([address("users")]));
+    let mut merged = core_users();
+    merged.merge(schema).unwrap();
     merged.validate().unwrap();
 }
 
@@ -874,7 +904,7 @@ fn exists_on_a_collection_that_does_not_exist_is_refused_with_the_collection_and
     let error = refused_read(&exists_on("nope", r#""id":{"_user":"id"}"#));
     assert!(error.contains("\"notes/nope\""), "{error}");
     // a core collection is checked on the merged schema
-    let app = Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("core/nope", r#""id":{"_user":"id"}"#))).unwrap();
+    let app = Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("ferrobase/nope", r#""id":{"_user":"id"}"#))).unwrap();
     let mut merged = core_users();
     merged.merge(app).unwrap();
     let error = chain(&merged.validate().unwrap_err());
@@ -883,7 +913,8 @@ fn exists_on_a_collection_that_does_not_exist_is_refused_with_the_collection_and
 
 #[test]
 fn exists_on_a_core_collection_checks_its_fields_on_the_merged_schema() {
-    let app = Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("core/users", r#""email":{"_user":"id"}"#))).unwrap();
+    let app =
+        Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("ferrobase/users", r#""email":{"_user":"id"}"#))).unwrap();
     let mut merged = core_users();
     merged.merge(app).unwrap();
     let error = chain(&merged.validate().unwrap_err());

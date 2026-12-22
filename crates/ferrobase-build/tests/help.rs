@@ -16,7 +16,7 @@ fn topic(title: &str, extra: &str, body: &str) -> String {
 
 /// An app with the package `notes` (no help yet), by its canonical path.
 fn app() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "packages/notes/package.json", "{}");
     (dir, root)

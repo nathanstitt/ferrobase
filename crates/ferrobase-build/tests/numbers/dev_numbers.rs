@@ -15,7 +15,7 @@ fn repo() -> PathBuf {
 
 /// The generated app of 300 routes in a temporary directory, by its canonical path.
 fn app() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     generate_app::generate_app(&root, &generate_app::Spec { routes: 300, seed: 1 }).unwrap();
     generate_app::link_node_modules(&root, &repo()).unwrap();

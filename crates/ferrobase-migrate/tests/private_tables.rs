@@ -20,7 +20,7 @@ fn core() -> PackageMigrations {
     // The text of a migration file is the input of the runner under test: the SQL is static, and only the header and
     // the section markers are joined to it (the same below).
     PackageMigrations {
-        package: PackageName::core(),
+        package: PackageName::builtin(),
         files: vec![MigrationFile::new(
             "0001_users.sql",
             format!("{HEADER}-- up\nCREATE TABLE users (id TEXT PRIMARY KEY, _version INTEGER NOT NULL DEFAULT 1) STRICT;\n"),
@@ -128,7 +128,7 @@ fn a_js_package_has_no_private_table() {
 
 fn demo_schema() -> Schema {
     let mut schema = Schema::from_compiled(
-        &PackageName::core(),
+        &PackageName::builtin(),
         &format!(r#"{{"formatVersion":6,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
     )
     .expect("core");
@@ -156,7 +156,7 @@ fn the_shape_check_skips_private_triggers() {
             "{HEADER}-- up\nCREATE TABLE _demo_state (id TEXT PRIMARY KEY) STRICT;\nCREATE INDEX _demo_state_ix ON _demo_state (id);\nCREATE TRIGGER _demo_state_t AFTER INSERT ON _demo_state BEGIN SELECT 1; END;\n"
         ),
     ));
-    let core = PackageMigrations { package: PackageName::core(), files: vec![generated(&PackageName::core())], private_tables: None };
+    let core = PackageMigrations { package: PackageName::builtin(), files: vec![generated(&PackageName::builtin())], private_tables: None };
     let mut conn = open();
     up(&mut conn, &[core, demo]).expect("up");
     assert!(read_shape(&conn).is_ok());

@@ -38,7 +38,7 @@ const S3_KEYS: &str =
 /// G1: with no key the backups have no schedule, a local target below the data directory, and keep 7.
 #[test]
 fn the_defaults() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let settings = resolve(dir.path(), "").unwrap();
     assert_eq!(settings.schedule, None);
     assert_eq!(settings.target, BackupTargetChoice::Local { dir: dir.path().join("backups/local") });
@@ -50,7 +50,7 @@ fn the_defaults() {
 /// G2: each rule refuses with the key and its source, and a value of a text key is never printed.
 #[test]
 fn each_rule() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path();
     let below = |part: &str| format!("[backup]\ndir = {:?}\n", data.join(part).display().to_string());
     let refused: Vec<(String, &str)> = vec![
@@ -105,7 +105,7 @@ fn each_rule() {
 /// and a link to a live place is followed; `<data>/backups/...` stays allowed.
 #[test]
 fn the_dir_does_not_overlap_the_live_data() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(data.join("db")).unwrap();
     std::os::unix::fs::symlink(data.join("db"), dir.path().join("link-to-db")).unwrap();
@@ -133,7 +133,7 @@ fn the_dir_does_not_overlap_the_live_data() {
 /// G3: only the exact env name of the key passes the section check, and the value is not in the output.
 #[test]
 fn the_env_name_of_the_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let show = |name: &str| {
@@ -175,7 +175,7 @@ fn a_bad_key_text_is_not_printed() {
 #[test]
 fn the_start_needs_the_key_for_a_scheduled_s3_target() {
     const GOOD: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY";
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let scheduled = resolve(dir.path(), &S3_KEYS.replacen("[backup]\n", "[backup]\nschedule = \"0 3 * * *\"\n", 1)).unwrap();
     let error = format!("{:#}", scheduled.start_key(&env(&[], &[])).expect_err("no key"));
     assert!(error.contains("FERROBASE_BACKUP_KEY") && error.contains("backup new-key") && error.contains("backup.target"), "{error}");

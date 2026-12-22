@@ -781,7 +781,7 @@ mod tests {
     /// Ruling 13: the sweep skips a hash that an upload holds, keeps its trash row, and deletes the blob once the upload ends.
     #[tokio::test]
     async fn the_sweep_skips_a_pending_hash() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
         let options = Options { durability: Durability::Off, ..Options::default() };
         let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());

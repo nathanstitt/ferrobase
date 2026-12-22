@@ -82,8 +82,7 @@ mod tests {
     /// process is not read or set: the path is an argument of `read`.
     #[test]
     fn testnet_reads_its_file() {
-        let dir = tempfile::tempdir().expect("a directory");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode 0700");
+        let dir = ferrobase_testlog::private_tempdir();
         let dns = json!({ "mx": { "example.test": [[10, "mx.example.test"]] } });
         let good = json!({ "dns": dns, "connect": { "mx.example.test:25": "127.0.0.1:2525" } });
         let net = read(&file_of(&dir, "good.json", &good.to_string())).expect("the good file");

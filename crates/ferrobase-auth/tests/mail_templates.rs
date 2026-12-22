@@ -110,7 +110,7 @@ fn a_kind_with_no_link_shows_the_token() {
 /// token.
 #[tokio::test]
 async fn an_app_template_with_html() {
-    let dir = tempfile::tempdir().expect("a directory");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::write(
         dir.path().join("reset.txt"),
         "Subject: Reset at {{ issuer }}\n\nHi {{ user.name }}, use {{ link }} within {{ minutes }} minutes",
@@ -144,7 +144,7 @@ async fn an_app_template_with_html() {
 /// A3: a file of a kind that names an unknown value stops the load.
 #[test]
 fn an_unknown_value_stops_the_load() {
-    let dir = tempfile::tempdir().expect("a directory");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::write(dir.path().join("otp.txt"), "Subject: x\n\n{{ secret }}").expect("otp.txt");
     let error = Templates::load(Some(dir.path()), AUTH_TEMPLATES).expect_err("the load fails");
     assert!(matches!(&error, TemplateError::Render { name, fault: RenderFault::Undefined } if name == "otp"), "{error:?}");
@@ -248,7 +248,7 @@ async fn named_user(auth: &TestAuth, email: &str, name: &str) -> ferrobase_auth:
 
 /// The directory of an app with the given mail files.
 fn app_mail(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("a directory");
+    let dir = ferrobase_testlog::private_tempdir();
     for (name, text) in files {
         std::fs::write(dir.path().join(name), text).expect("a template file");
     }

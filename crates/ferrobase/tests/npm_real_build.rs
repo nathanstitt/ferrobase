@@ -6,7 +6,7 @@
 //! `tempdir`s with mode 0700.
 use crate::common;
 
-use std::{io::Read as _, os::unix::fs::PermissionsExt as _, path::Path};
+use std::{io::Read as _, path::Path};
 
 use common::{copy_dir, ferrobase, guarded_output, start_app};
 use ferrobase_packages::npm::{
@@ -17,12 +17,6 @@ use serde_json::Value;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ops");
 const RECORDED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ferrobase-packages/tests/fixtures/npm-real");
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
 
 fn file(path: &str, text: &str) -> (String, Vec<u8>) {
     (path.to_string(), text.as_bytes().to_vec())
@@ -71,12 +65,12 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
         let app = root.path().join("app");
-        let fixture = Fixture { _root: root, data: private_dir(), app };
+        let fixture = Fixture { _root: root, data: ferrobase_testlog::private_tempdir(), app };
         // The first start makes the database that the direct command needs.
         drop(start_app(&fixture.app, fixture.data.path()));
         fixture

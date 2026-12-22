@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::after::{detail, stack_of};
 use crate::primitives::error_text;
-use crate::route_call::{CallerGone, Recheck, RouteChannels, RouteIdentity, RouteScopes};
+use crate::route_call::{CallerGone, Recheck, RouteChannels, RouteIdentity, RouteScopes, ScopeNeed};
 use crate::rpc::CallSeq;
 use crate::shared::PlaceWait;
 use crate::side::{SideContext, SideKind, unavailable_here};
@@ -262,7 +262,8 @@ pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context:
 }
 
 /// `{ op: 'listener.authenticate', h, token }`: the [`ListenerAuth`] of the slot checks the token; on success the slot
-/// keeps the identity and the answer is `{ user: { id, role } }`.
+/// keeps the identity and the answer is `{ user: { id, role } }`. A valid token with no `read` scope is
+/// `insufficient_scope`, and the slot keeps the identity it had.
 fn authenticate(side: Arc<ListenerCallSide>, text: &str) -> Prepared {
     let invalid = || Prepared::Now(refusal("invalid_token", "ctx.authenticate: the token is not valid".to_string()), None);
     // The token is borrowed from the request text: the one copy of it that Rust makes is the `Zeroizing` one. A token with
@@ -277,6 +278,11 @@ fn authenticate(side: Arc<ListenerCallSide>, text: &str) -> Prepared {
     let token = Zeroizing::new(request.token.to_string());
     Prepared::Later(Box::pin(async move {
         match side.slot.auth.authenticate(token, peer).await {
+            // A connection signs in to read with `ctx.db`, so a token with no `read` is refused (fix H ruling R8). The
+            // token is valid: it is no throttle failure, and the identity that the connection had stays.
+            Ok(identity) if RouteScopes::lacking(identity.scopes, ScopeNeed::Read).is_some() => {
+                refusal("insufficient_scope", "ctx.authenticate: the token has no scope read".to_string())
+            }
             Ok(identity) => {
                 let answer = json!({ "user": { "id": identity.user.id.as_str(), "role": identity.user.role } }).to_string();
                 // A later authenticate on the same connection replaces the identity (spec 8.8).

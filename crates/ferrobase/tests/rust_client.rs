@@ -14,7 +14,7 @@ use std::{
 };
 
 // The binary `ferrobase` of a test run has the feature `pkg-fbtest`, so it holds `fbclient`.
-use common::{EXAMPLE, PUBLIC_URL, copy_dir, exit_output, ferrobase, ferrobase_test, private_dir, start_command};
+use common::{EXAMPLE, PUBLIC_URL, copy_dir, exit_output, ferrobase, ferrobase_test, start_command};
 use ferrobase::app::App;
 use ferrobase_build::{
     BuildError, BuildOptions, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, NativeDevOptions, NativeOptions, Platform,
@@ -86,7 +86,7 @@ fn link_modules(modules: &Path) {
 /// A copy of the example that installs `fbclient` (`ferrobase.packages`), in a directory of mode 0700, with the companion
 /// as `layout` says.
 fn client_app(layout: Layout) -> ClientApp {
-    let root = private_dir();
+    let root = ferrobase_testlog::private_tempdir();
     let app = if layout == Layout::Hoisted { root.path().join("app") } else { root.path().to_path_buf() };
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
@@ -225,7 +225,7 @@ async fn a_rust_package_mounts_its_routes() {
         assert!(packages.iter().all(|package| package.name != "fbtest"), "{packages:?}");
         assert!(packages.iter().filter(|package| package.name != "fbclient").all(|package| package.companion.is_none()));
 
-        let out = private_dir();
+        let out = ferrobase_testlog::private_tempdir();
         let web = out.path().join("web");
         let (output, result) = web_build(client.path(), &web);
         assert_eq!(output.status.code(), Some(0), "{layout:?}: {result}\nstderr: {}", stderr(&output));
@@ -266,7 +266,7 @@ async fn the_compiler_reads_the_companion() {
             "routes/index.tsx",
             "import { useState } from 'react'\nexport default function FbclientIndex({ on }: { on: boolean }) {\n    if (on) {\n        useState(0)\n    }\n    return 'MARKER_FBCLIENT_INDEX'\n}\n",
         );
-        let out = private_dir();
+        let out = ferrobase_testlog::private_tempdir();
         let (output, result) = web_build(client.path(), &out.path().join("web"));
         assert_eq!(output.status.code(), Some(0), "{layout:?}: {result}\nstderr: {}", stderr(&output));
         let report = &result["reactCompiler"];
@@ -359,7 +359,7 @@ fn native_dev_options(watch: CompileWatch) -> NativeDevOptions {
 
 /// The first error of each client build of `app` with `packages`: web, native, dev web and dev native.
 async fn errors_of_each_build(app: &Path, packages: Vec<ClientPackage>) -> Vec<BuildError> {
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let watch = CompileWatch::default().with_client_packages(packages.clone());
     let web = ferrobase_build::build_web(
         app,
@@ -388,7 +388,7 @@ async fn a_missing_companion_stops_the_build() {
     assert_eq!(package.dir, client.path().join("node_modules").join(NPM), "a path where the app would have it, not an empty dir");
 
     // The command: its JSON error has the code and names the package and the companion.
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let (output, result) = web_build(client.path(), &out.path().join("web"));
     assert_ne!(output.status.code(), Some(0));
     assert_eq!(result["error"]["code"], "rust_client_missing", "{result}");
@@ -470,7 +470,7 @@ async fn an_unreadable_companion_is_a_read_error() {
 async fn a_companion_without_its_routes_is_refused() {
     let client = client_app(Layout::InApp);
     std::fs::remove_dir_all(client.companion.join("routes")).unwrap();
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let (output, result) = web_build(client.path(), &out.path().join("web"));
     assert_ne!(output.status.code(), Some(0));
     assert_eq!(result["error"]["code"], "rust_client_path", "{result}");
@@ -488,7 +488,7 @@ async fn a_companion_without_its_routes_is_refused() {
     // A `help` that leaves the companion through a link is refused the same way.
     std::fs::remove_file(client.companion.join("routes")).unwrap();
     copy_dir(&Path::new(COMPANION).join("routes"), &client.companion.join("routes"));
-    let outside = private_dir();
+    let outside = ferrobase_testlog::private_tempdir();
     copy_dir(&Path::new(COMPANION).join("help"), &outside.path().join("help"));
     std::fs::remove_dir_all(client.companion.join("help")).unwrap();
     std::os::unix::fs::symlink(outside.path().join("help"), client.companion.join("help")).unwrap();
@@ -560,7 +560,7 @@ async fn a_missing_settings_component_names_the_companion() {
     for layout in LAYOUTS {
         let client = client_app(layout);
         std::fs::remove_file(client.companion.join("settings/main.tsx")).unwrap();
-        let out = private_dir();
+        let out = ferrobase_testlog::private_tempdir();
         let (output, result) = web_build(client.path(), &out.path().join("web"));
         assert_ne!(output.status.code(), Some(0));
         assert_eq!(result["error"]["code"], "settings_component_missing", "{result}");
@@ -576,7 +576,7 @@ async fn a_help_error_names_the_file_relative_to_the_app() {
     let topic = "---\ntitle: Bad\nsummary: An id with a capital\n---\nText\n";
     let client = client_app(Layout::Hoisted);
     write(client.path(), "packages/notes/help/Bad.md", topic);
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let (output, result) = web_build(client.path(), &out.path().join("web"));
     assert_ne!(output.status.code(), Some(0));
     assert_eq!(result["error"]["code"], "help_topic_invalid", "{result}");
@@ -596,7 +596,7 @@ async fn a_help_error_names_the_file_relative_to_the_app() {
 async fn a_shell_route_at_the_rust_mount_is_refused() {
     let client = client_app(Layout::InApp);
     write(client.path(), "app/fbclient.tsx", "export default function Shell() { return 'MARKER_SHELL_FBCLIENT' }\n");
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let (output, result) = web_build(client.path(), &out.path().join("web"));
     assert_ne!(output.status.code(), Some(0));
     assert_eq!(result["error"]["code"], "route_conflict_package", "{result}");
@@ -615,7 +615,7 @@ async fn a_companion_cannot_import_server_code() {
         "routes/index.tsx",
         "import { greeting } from '../server/greeting'\nexport default function FbclientIndex() { return greeting }\n",
     );
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let web = out.path().join("web");
     let (output, result) = web_build(client.path(), &web);
     assert_eq!(output.status.code(), Some(0), "{result}\nstderr: {}", stderr(&output));
@@ -650,7 +650,7 @@ fn mount_notes_pages(app: &Path) {
 async fn a_companion_cannot_import_a_js_package() {
     for layout in LAYOUTS {
         let client = client_app(layout);
-        let out = private_dir();
+        let out = ferrobase_testlog::private_tempdir();
         let web = out.path().join("web");
         let (output, result) = web_build(client.path(), &web);
         assert_eq!(output.status.code(), Some(0), "{layout:?}: {result}\nstderr: {}", stderr(&output));
@@ -696,7 +696,7 @@ async fn a_js_package_and_a_companion_keep_to_their_files() {
         "packages/notes/pages/index.tsx",
         "import Main from '@ferrobase/fbclient-client/settings/main'\nexport default function N() { return Main() }\n",
     );
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let (output, result) = web_build(client.path(), &out.path().join("web"));
     assert_ne!(output.status.code(), Some(0));
     assert_eq!(result["error"]["code"], "client_cross_package_import", "{result}");
@@ -724,7 +724,7 @@ async fn a_js_package_and_a_companion_keep_to_their_files() {
 #[test]
 fn an_inactive_package_mounts_and_its_api_answers_503() {
     let client = client_app(Layout::InApp);
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = ferrobase_test(&[
         "serve",
         "--app",

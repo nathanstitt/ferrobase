@@ -605,12 +605,16 @@ async fn load_with_data(app_dir: &std::path::Path, out: &std::path::Path, data: 
 }
 
 /// The failure for an error of the data directory: the code of a [`crate::StartRefusal`] in its chain (such as
-/// `data_dir_locked`), else as [`failure_of`].
+/// `data_dir_locked`), or of a [`ferrobase_auth::AuthError`] (such as `invalid_config`), else as [`failure_of`].
 fn refusal_failure(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
-    match error.chain().find_map(|cause| cause.downcast_ref::<crate::StartRefusal>()) {
-        Some(refusal) => BuildFailure::one(Diagnostic::new(refusal.code, refusal.message.clone())),
-        None => failure_of(error, fallback_code),
+    if let Some(refusal) = error.chain().find_map(|cause| cause.downcast_ref::<crate::StartRefusal>()) {
+        return BuildFailure::one(Diagnostic::new(refusal.code, refusal.message.clone()));
     }
+    // A refusal of the auth settings keeps its code (`invalid_config` for a mistake in the configuration).
+    if let Some(refused) = error.chain().find_map(|cause| cause.downcast_ref::<ferrobase_auth::AuthError>()) {
+        return BuildFailure::one(Diagnostic::new(refused.code, refused.message.clone()));
+    }
+    failure_of(error, fallback_code)
 }
 
 /// The options of a build of `--data`: those of the build that `serve` makes into `<data>/build` (`crate::build_web`), so

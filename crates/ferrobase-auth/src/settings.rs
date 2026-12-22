@@ -8,7 +8,7 @@
 //! (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
 use std::{collections::BTreeMap, fmt};
 
-use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
+use ferrobase_config::{AppKey, KeySpec, Layers, Level, NotAnObject, Place, Raw, Registry, Source, app_key, unknown_app_key};
 use ipnet::IpNet;
 use serde_json::Value;
 use url::Url;
@@ -221,7 +221,7 @@ enum Parsed {
 }
 
 fn problem(key: &str, source: &Source, what: impl std::fmt::Display) -> AuthError {
-    AuthError::storage(format!("the setting {key} ({}): {what}", source.describe(key)))
+    AuthError::invalid_config(format!("the setting {key} ({}): {what}", source.describe(key)))
 }
 
 /// True for a role name: `[a-z][a-z0-9_]*`, at most 32 characters.
@@ -316,13 +316,13 @@ impl AuthSettings {
     ///
     /// # Errors
     ///
-    /// `storage`, with a message that names the key and the source: a value of a wrong type or out of its range, an
-    /// unknown key, an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name, a secret in `package.json` or `--set`, a
-    /// deployment value in `package.json`, and a missing public URL.
+    /// `invalid_config`, with a message that names the key and the source: a value of a wrong type or out of its range,
+    /// an unknown key, an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name, a secret in `package.json` or `--set`,
+    /// and a deployment value in `package.json`. `invalid_request` for a missing public URL.
     pub fn load(layers: &Layers, registry: &Registry) -> AuthResult<AuthSettings> {
         check_secret_names(layers)?;
         check_package_shape(&layers.package_json)?;
-        layers.check(registry).map_err(|error| AuthError::storage(error.message))?;
+        layers.check(registry).map_err(|error| AuthError::invalid_config(error.message))?;
         let raw = |key: &str| layers.raw(registry, key);
         Self::from_raw(&raw, provider_secrets(&layers.env)?)
     }
@@ -486,12 +486,12 @@ fn setting_of(key: &str) -> Option<&'static SettingKey> {
 ///
 /// # Errors
 ///
-/// `storage`, with the 1c text "is a secret", for a secret key in a flag, in `--set` or in the file.
+/// `invalid_config`, with the 1c text "is a secret", for a secret key in a flag, in `--set` or in the file.
 pub fn check_secret_names(layers: &Layers) -> AuthResult<()> {
     for (name, _) in layers.flags.iter().chain(&layers.set_flags) {
         if is_secret(name) {
             let source = Source::Flag(format!("--set {name}"));
-            return Err(AuthError::storage(format!(
+            return Err(AuthError::invalid_config(format!(
                 "the setting {name} ({}) is a secret: give it in the environment or the .env file, not on the command line",
                 source.describe(name)
             )));
@@ -500,7 +500,7 @@ pub fn check_secret_names(layers: &Layers) -> AuthResult<()> {
     let secret_in_file = layers.file.as_ref().and_then(|file| file.entries().keys().find(|name| is_secret(name)).map(|name| (file, name)));
     if let Some((file, name)) = secret_in_file {
         let source = Source::File(file.path().to_path_buf());
-        return Err(AuthError::storage(format!(
+        return Err(AuthError::invalid_config(format!(
             "the setting {name} ({}) is a secret: give it in the environment or the .env file, not in the configuration file",
             source.describe(name)
         )));
@@ -568,7 +568,7 @@ fn provider_secrets(env: &EnvValues) -> AuthResult<ProviderSecrets> {
         let fits =
             id.as_deref().is_some_and(|id| crate::oidc::providers::is_provider_id(id) && rest.bytes().all(|b| !b.is_ascii_lowercase()));
         let Some(id) = id.filter(|_| fits) else {
-            return Err(AuthError::storage(format!(
+            return Err(AuthError::invalid_config(format!(
                 "{name} of {place} does not name a provider id: the form is {PROVIDER_SECRET_PREFIX}<ID>{PROVIDER_SECRET_SUFFIX}, with the id in capitals ([A-Z][A-Z0-9_]{{0,31}})"
             )));
         };
@@ -583,33 +583,30 @@ fn provider_secrets(env: &EnvValues) -> AuthResult<ProviderSecrets> {
     Ok(ProviderSecrets(found))
 }
 
-/// The keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`) and the build's options
-/// (`reactCompiler`, `nativeAppName`, `nativeFiles`), and the packages that come from a source (`packages`, read by the
-/// base set of the app). A new key of the build goes here too.
-const PACKAGE_KEYS: [&str; 6] = ["auth", "http", "reactCompiler", "nativeAppName", "nativeFiles", "packages"];
-
-/// The shape of `"ferrobase"` in `package.json`: a key that no part of Ferrobase reads, a secret at any depth and an
-/// unknown setting are refused. The layers read the values; the places of the keys (a deployment value) are theirs.
+/// The shape of `"ferrobase"` in `package.json`: a `ferrobase` that is not an object, a key that is not in
+/// [`AppKey::ALL`], a secret at any depth and an unknown setting are refused. The layers read the values; the places of
+/// the keys (a deployment value) are theirs.
 fn check_package_shape(package_json: &Value) -> AuthResult<()> {
-    let Some(ferrobase) = package_json.get("ferrobase") else { return Ok(()) };
+    let not_an_object = |_: NotAnObject| AuthError::invalid_config("package.json ferrobase must be an object");
     // Each key that a part of Ferrobase reads; another key is a mistake, such as a setting in the wrong place.
-    if let Some(unknown) = ferrobase.as_object().and_then(|keys| keys.keys().find(|key| !PACKAGE_KEYS.contains(&key.as_str()))) {
-        return Err(AuthError::storage(format!(
+    if let Some(unknown) = unknown_app_key(package_json).map_err(not_an_object)? {
+        let names: Vec<&str> = AppKey::ALL.iter().map(|key| key.name()).collect();
+        return Err(AuthError::invalid_config(format!(
             "package.json ferrobase.{unknown} is not a known key (the keys are {})",
-            PACKAGE_KEYS.join(", ")
+            names.join(", ")
         )));
     }
-    if let Some(auth) = ferrobase.get("auth") {
+    if let Some(auth) = app_key(package_json, AppKey::Auth).map_err(not_an_object)? {
         package_leaves("auth", auth)?;
     }
-    if let Some(http) = ferrobase.get("http") {
+    if let Some(http) = app_key(package_json, AppKey::Http).map_err(not_an_object)? {
         let Some(fields) = http.as_object() else {
-            return Err(AuthError::storage("package.json ferrobase.http must be an object"));
+            return Err(AuthError::invalid_config("package.json ferrobase.http must be an object"));
         };
         for name in fields.keys() {
             let path = format!("http.{name}");
             if setting_of(&path).is_none() {
-                return Err(AuthError::storage(format!("package.json ferrobase.{path} is not a known setting")));
+                return Err(AuthError::invalid_config(format!("package.json ferrobase.{path} is not a known setting")));
             }
         }
     }
@@ -620,7 +617,7 @@ fn check_package_shape(package_json: &Value) -> AuthResult<()> {
 fn package_leaves(path: &str, value: &Value) -> AuthResult<()> {
     // A secret at any depth is named as a secret, also below an unknown key such as `auth.providers.<id>` (spec 20.1).
     if let Some(secret) = secret_below(path, value) {
-        return Err(AuthError::storage(format!(
+        return Err(AuthError::invalid_config(format!(
             "package.json ferrobase.{secret} is a secret: give it in the environment or the .env file, never in package.json"
         )));
     }
@@ -631,7 +628,7 @@ fn package_leaves(path: &str, value: &Value) -> AuthResult<()> {
         Some(fields) if path == "auth" || AuthSettings::KEYS.iter().any(|setting| setting.key.starts_with(&format!("{path}."))) => {
             fields.iter().try_for_each(|(name, child)| package_leaves(&format!("{path}.{name}"), child))
         }
-        _ => Err(AuthError::storage(format!("the setting {path} (package.json ferrobase.{path}) is not a known setting"))),
+        _ => Err(AuthError::invalid_config(format!("the setting {path} (package.json ferrobase.{path}) is not a known setting"))),
     }
 }
 

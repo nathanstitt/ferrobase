@@ -8,7 +8,6 @@
 use crate::common;
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use common::{EXAMPLE, PUBLIC_URL, ferrobase, ferrobase_test, start_command};
@@ -93,16 +92,9 @@ fn the_migration_is_what_the_generator_gives() {
     assert_eq!(dropped, declared, "the down section drops each private table");
 }
 
-/// A temporary directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("dir");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
-    dir
-}
-
 /// A minimal app: a `package.json` that names `mailproto`, and the dependencies of the example.
 fn mail_app() -> tempfile::TempDir {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     std::fs::write(app.path().join("package.json"), json!({"ferrobase": {"packages": ["mailproto"]}}).to_string()).expect("package.json");
     let modules = Path::new(EXAMPLE).join("node_modules").canonicalize().expect("node_modules");
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).expect("link");
@@ -162,7 +154,7 @@ fn write_mail_package(app: &Path) {
 fn mailproto_and_an_app_package_mail_share_one_database() {
     let app = mail_app();
     write_mail_package(app.path());
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = ferrobase_test(&[
         "serve",
         "--app",

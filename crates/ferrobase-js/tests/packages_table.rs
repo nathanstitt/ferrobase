@@ -75,7 +75,7 @@ const CORE_SCHEMA: &str = r#"{
 fn schema() -> Schema {
     let mut schema = pool_schema();
     schema.merge(Schema::from_compiled(&name("crm"), CRM_SCHEMA).unwrap()).unwrap();
-    schema.merge(Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap()).unwrap();
     schema
 }
 

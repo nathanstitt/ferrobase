@@ -11,12 +11,6 @@ use common::manifest::write_manifest;
 use ferrobase::app::{App, PackageLoadFailed};
 use ferrobase_packages::manifest::ManifestError;
 
-fn app_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// The Rust packages of this binary: `fbtest` (the test binary has the feature).
 fn rust() -> ferrobase_packages::rust_package::RustPackages {
     ferrobase::rust_packages::compiled_in().unwrap()
@@ -36,12 +30,12 @@ async fn error_of(app: &Path) -> String {
 
 #[tokio::test]
 async fn an_app_with_two_packages_loads_in_dependency_order() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write_manifest(app.path(), "notes", &[]);
     write_manifest(app.path(), "crm", &[("notes", "^1.0")]);
     assert_eq!(names_of(app.path()).await, ["notes", "crm"]);
 
-    let renamed = app_dir();
+    let renamed = ferrobase_testlog::private_tempdir();
     write_manifest(renamed.path(), "notes", &[]);
     write_manifest(renamed.path(), "acrm", &[("notes", "^1.0")]);
     assert_eq!(names_of(renamed.path()).await, ["notes", "acrm"]);
@@ -49,7 +43,7 @@ async fn an_app_with_two_packages_loads_in_dependency_order() {
 
 #[tokio::test]
 async fn a_directory_with_no_manifest_stops() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(app.path().join("packages/notes")).unwrap();
     std::fs::write(app.path().join("packages/notes/schema.ts"), "export default {}\n").unwrap();
     let message = error_of(app.path()).await;
@@ -63,12 +57,12 @@ async fn a_directory_with_no_manifest_stops() {
 
 #[tokio::test]
 async fn a_directory_that_is_not_a_package_name_is_manifest_name() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(app.path().join("packages/my_notes")).unwrap();
     let message = error_of(app.path()).await;
     assert!(message.contains("manifest_name") && message.contains("my_notes"), "{message}");
 
-    let reserved = app_dir();
+    let reserved = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(reserved.path().join("packages/app")).unwrap();
     let message = error_of(reserved.path()).await;
     assert!(message.contains("manifest_name") && message.contains("packages/app"), "{message}");
@@ -76,7 +70,7 @@ async fn a_directory_that_is_not_a_package_name_is_manifest_name() {
 
 #[tokio::test]
 async fn a_file_in_packages_is_ignored() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write_manifest(app.path(), "notes", &[]);
     std::fs::write(app.path().join("packages/README.md"), "ignored").unwrap();
     assert_eq!(names_of(app.path()).await, ["notes"]);
@@ -84,7 +78,7 @@ async fn a_file_in_packages_is_ignored() {
 
 #[tokio::test]
 async fn a_dot_directory_is_skipped() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write_manifest(app.path(), "notes", &[]);
     std::fs::create_dir_all(app.path().join("packages/.git")).unwrap();
     std::fs::create_dir_all(app.path().join("packages/.cache/inner")).unwrap();
@@ -93,7 +87,7 @@ async fn a_dot_directory_is_skipped() {
 
 #[tokio::test]
 async fn a_dangling_link_and_a_link_out_of_the_app_are_manifest_path() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write_manifest(app.path(), "notes", &[]);
     let link = app.path().join("packages/crm");
     std::os::unix::fs::symlink(app.path().join("gone"), &link).unwrap();
@@ -122,16 +116,16 @@ async fn a_dangling_link_and_a_link_out_of_the_app_are_manifest_path() {
 /// directory that the link leads to.
 #[tokio::test]
 async fn a_linked_package_directory_loads_and_its_files_stay_inside_it() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write_manifest(app.path(), "notes", &[]);
-    let outside = app_dir();
+    let outside = ferrobase_testlog::private_tempdir();
     write_manifest(outside.path(), "crm", &[]);
     let link = app.path().join("packages/crm");
     std::os::unix::fs::symlink(outside.path().join("packages/crm"), &link).unwrap();
     assert_eq!(names_of(app.path()).await, ["crm", "notes"]);
 
     // A file of the package that links further out is refused, also when the package is linked.
-    let elsewhere = app_dir();
+    let elsewhere = ferrobase_testlog::private_tempdir();
     std::fs::write(elsewhere.path().join("helper.ts"), "export const description = 'x'\n").unwrap();
     std::os::unix::fs::symlink(elsewhere.path().join("helper.ts"), outside.path().join("packages/crm/helper.ts")).unwrap();
     std::fs::write(
@@ -151,7 +145,7 @@ async fn a_linked_package_directory_loads_and_its_files_stay_inside_it() {
 /// The failures of the directories and manifests are listed together, in the order of the names, not of `read_dir`.
 #[tokio::test]
 async fn load_failures_are_listed_in_name_order() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     for name in ["my_c", "my_a", "my_b", "notes"] {
         std::fs::create_dir_all(app.path().join("packages").join(name)).unwrap();
     }
@@ -163,7 +157,7 @@ async fn load_failures_are_listed_in_name_order() {
 
 #[tokio::test]
 async fn ferrobase_packages_names_the_binary_or_a_later_source() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write_manifest(app.path(), "notes", &[]);
     // A bare name that the binary lacks.
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["mail"]}}"#).unwrap();
@@ -210,7 +204,7 @@ async fn ferrobase_packages_names_the_binary_or_a_later_source() {
 
 #[tokio::test]
 async fn each_failure_of_the_set_is_in_the_message() {
-    let app = app_dir();
+    let app = ferrobase_testlog::private_tempdir();
     write_manifest(app.path(), "crm", &[("mail", "^1")]);
     write_manifest(app.path(), "notes", &[("ferrobase", ">=2")]);
     let message = error_of(app.path()).await;
@@ -235,7 +229,7 @@ fn package_json_with_an_empty_list_starts_serve() {
     let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     json["ferrobase"]["packages"] = serde_json::json!([]);
     std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let server = common::start_app(app.path(), data.path());
     assert!(server.url.starts_with("http"), "{}", server.url);

@@ -332,11 +332,11 @@ async fn a_read_token_cannot_call_a_write_function() {
     let mut reader = scene.connect_with(&TestAuthenticator::read_only_api_token(&alice_id(), "r1")).await;
     reader.send(call("c1", "fbtest.addNote", &note("n1", "refused"))).await;
     let (answer, _) = result_of(&mut reader, "c1").await;
-    assert_eq!(error_code(&answer), "not_allowed", "{answer}");
+    assert_eq!(error_code(&answer), "insufficient_scope", "{answer}");
     assert_eq!(scene.rows("refused"), 0, "the function did not run");
     reader.send(call("c2", "fbtest.adminNote", &note("n2", "refused"))).await;
     let (answer, _) = result_of(&mut reader, "c2").await;
-    assert_eq!(error_code(&answer), "not_allowed", "{answer}");
+    assert_eq!(error_code(&answer), "insufficient_scope", "{answer}");
 
     let answer = ok_of(&mut reader, "c3", "fbtest.echo", &json!({ "text": "read" })).await;
     assert_eq!(answer["value"]["text"], "read", "a read function passes with a read token");
@@ -583,7 +583,7 @@ fn start_binary(app: &Path, data: &Path, env: &[(&str, &str)]) -> common::Server
 async fn an_inactive_package_has_no_functions() {
     let app = app_naming(&["fbtest"]);
 
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let inactive = start_binary(app.path(), data.path(), &[]);
     let (mut client, _) = common::connect_as(inactive.port(), data.path(), "alice", None).await;
     client.send(call("c1", "fbtest.echo", &json!({ "text": "x" }))).await;
@@ -592,7 +592,7 @@ async fn an_inactive_package_has_no_functions() {
     drop(client);
     drop(inactive);
 
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let active = start_binary(app.path(), data.path(), &[("FERROBASE_PKG_FBTEST_TOKEN", "t1")]);
     let (mut client, _) = common::connect_as(active.port(), data.path(), "alice", None).await;
     let answer = ok_of(&mut client, "c1", "fbtest.echo", &json!({ "text": "x" })).await;

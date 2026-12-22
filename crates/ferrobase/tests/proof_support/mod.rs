@@ -29,7 +29,7 @@ pub fn bundle() -> &'static str {
     BUNDLE.get_or_init(|| {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/authority");
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         copy_dir(&fixture, dir.path());
         std::os::unix::fs::symlink(example, dir.path().join("node_modules")).unwrap();
         // Its own runtime on its own thread: the first caller can be a task of `RUNTIME`.

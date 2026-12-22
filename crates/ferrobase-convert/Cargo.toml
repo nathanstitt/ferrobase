@@ -53,6 +53,7 @@ fontconfig-parser.workspace = true
 [dev-dependencies]
 # Names the workspace entry, as `ferrobase-sync` does.
 ferrobase-convert = { workspace = true, features = ["test-support"] }
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 # A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
 # `deny`, not `forbid`, so that the one function `close_inherited` (src/worker.rs) can `#[allow(unsafe_code)]`. It

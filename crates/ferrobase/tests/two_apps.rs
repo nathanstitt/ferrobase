@@ -16,7 +16,7 @@ use std::sync::Arc;
 use common::{
     connect_as, copy_dir, example_copy,
     in_process::{port_of, serve_counted},
-    private_dir, token_for,
+    token_for,
 };
 use ferrobase_js::EngineCounts;
 use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
@@ -65,7 +65,7 @@ fn two_apps_example() -> tempfile::TempDir {
 /// Starts A and B, each on its own copy, data directory and engine counts, and waits for both ready lines.
 async fn start_two() -> (App, App) {
     let start = |name| {
-        let (app, data) = (two_apps_example(), private_dir());
+        let (app, data) = (two_apps_example(), ferrobase_testlog::private_tempdir());
         let counts = EngineCounts::new();
         let (server, url, stop) = serve_counted(app.path(), data.path(), &counts);
         (name, data.path().to_path_buf(), counts, server, url, stop, (app, data))

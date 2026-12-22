@@ -807,7 +807,6 @@ mod tests {
     //! The cross-check of the mark of a route caller (fix round 2 of Task 1d of plan mail-2): a caller with a mark that
     //! does not fit cannot be made outside the crate, so the check is tested here on `for_caller`.
     use std::collections::{BTreeMap, BTreeSet};
-    use std::os::unix::fs::PermissionsExt as _;
 
     use ferrobase_data::package_scope::PackageScope;
     use ferrobase_data::{NoServerCode, Options, SessionValues, User, test_id};
@@ -842,8 +841,7 @@ mod tests {
     /// and an impersonation user with no mark. The twins: the mark of the impersonated user, and a sign-in with no mark.
     #[test]
     fn a_mark_that_does_not_fit_gives_no_handle() {
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let dir = ferrobase_testlog::private_tempdir();
         let database = Arc::new(Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open"));
         let signed_in = || handle(&database, user("ann", SessionKindValue::User));
         let acting = || handle(&database, user("ann", SessionKindValue::Impersonation));

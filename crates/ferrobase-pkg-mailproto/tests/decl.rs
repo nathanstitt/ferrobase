@@ -2,7 +2,6 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Lists of keys are compared as sets.
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -468,8 +467,7 @@ impl PackageSecrets for NoSecrets {
 
 /// A context of `mailproto` on a real database.
 fn context() -> (Arc<PackageContext>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("dir");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     let package = PackageName::parse("mailproto").expect("name");
     let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));

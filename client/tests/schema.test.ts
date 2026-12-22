@@ -3,13 +3,13 @@ import {
     and,
     bool,
     collection,
-    core,
-    coreSchema,
     date,
     defineSchema,
     enumOf,
     eq,
     exists,
+    ferrobaseSchema,
+    ferrobaseTables,
     type FieldRef,
     file,
     gt,
@@ -727,19 +727,28 @@ describe('exists', () => {
         expect(compiled.collections.b?.rules.update).toEqual({ _exists: { _collection: 'b', _on: { key: { _field: 'key' } } } })
     })
 
-    it('names a core collection core/<name> in an app, and by its short name in the core schema', () => {
-        const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }) })
-        expect(app.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'core/users', _on: { id: { _user: 'id' } } } })
+    it('names a core collection ferrobase/<name> in an app, and by its short name in the core schema', () => {
+        const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(ferrobaseTables.users, (u) => eq(u.id, user.id)) } }) })
+        expect(app.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'ferrobase/users', _on: { id: { _user: 'id' } } } })
         const expected = CORE_COMPILED
-        expect(defineSchema(core).compiled).toEqual(expected)
-        expect(coreSchema.compiled).toEqual(expected)
-        expect(coreSchema.users.compiled).toBe(coreSchema.compiled.collections.users)
-        expect(isSchema(coreSchema)).toBe(true)
+        expect(defineSchema(ferrobaseTables).compiled).toEqual(expected)
+        expect(ferrobaseSchema.compiled).toEqual(expected)
+        expect(ferrobaseSchema.users.compiled).toBe(ferrobaseSchema.compiled.collections.users)
+        expect(isSchema(ferrobaseSchema)).toBe(true)
         const selfRef = defineSchema({
-            users: core.users,
-            n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }),
+            users: ferrobaseTables.users,
+            n: collection({ fields: {}, rules: { read: () => exists(ferrobaseTables.users, (u) => eq(u.id, user.id)) } }),
         })
         expect(selfRef.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'users', _on: { id: { _user: 'id' } } } })
+    })
+
+    it('exports the built-in tables as ferrobaseTables and ferrobaseSchema, and no export named core', async () => {
+        // `core` is a package name an app can use, so the module gives no export of that name.
+        const names = Object.keys(await import('../src/schema.ts'))
+        expect(names).toContain('ferrobaseTables')
+        expect(names).toContain('ferrobaseSchema')
+        expect(names).not.toContain('core')
+        expect(names).not.toContain('coreSchema')
     })
 
     it('refuses a first argument that is not a collection definition, naming the collection and rule', () => {
@@ -849,7 +858,7 @@ describe('exists', () => {
 // Task 1e of plan mail-2 (ruling 49): one join step in exists, and at most 8 counted exists in a rule.
 describe('exists with through (J0 exists_with_through_compiles)', () => {
     const mailMembers = collection({
-        fields: { mailbox: relation('mailboxes', { required: true }), user: relation('users'), group_id: relation('core/user_groups'), role: text(), meta: json() },
+        fields: { mailbox: relation('mailboxes', { required: true }), user: relation('users'), group_id: relation('user_groups'), role: text(), meta: json() },
     })
     /** `notes` with the given read rule, in a schema with `mail_members`. */
     const withMailMembers = (read: (note: Record<'mailbox' | 'title', FieldRef<'equality'>>) => RuleExpr) =>
@@ -859,14 +868,14 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
         })
     const byGroup = (note: Record<'mailbox', FieldRef<'equality'>>) =>
         exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), {
-            through: [core.group_members, (g, m) => and(eq(g.group_id, m.group_id), eq(g.user, user.id))],
+            through: [ferrobaseTables.group_members, (g, m) => and(eq(g.group_id, m.group_id), eq(g.user, user.id))],
         })
     const direct = (note: Record<'mailbox', FieldRef<'equality'>>) => exists(mailMembers, (m) => and(eq(m.mailbox, note.mailbox), eq(m.user, user.id)))
     const BY_GROUP = {
         _exists: {
             _collection: 'mail_members',
             _on: { mailbox: { _field: 'mailbox' } },
-            _through: { _collection: 'core/group_members', _on: { group_id: { _other: 'group_id' }, user: { _user: 'id' } } },
+            _through: { _collection: 'ferrobase/group_members', _on: { group_id: { _other: 'group_id' }, user: { _user: 'id' } } },
         },
     }
 
@@ -879,14 +888,14 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
         const step = (value: (note: Record<'title', FieldRef<'equality'>>) => FieldRef<'equality'> | string) =>
             withMailMembers((note) =>
                 exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), {
-                    through: [core.group_members, (g, m) => and(eq(m.group_id, g.group_id), eq(g.user, value(note)))],
+                    through: [ferrobaseTables.group_members, (g, m) => and(eq(m.group_id, g.group_id), eq(g.user, value(note)))],
                 })
             ).compiled.collections.notes?.rules.read
         const through = (user: unknown) => ({
             _exists: {
                 _collection: 'mail_members',
                 _on: { mailbox: { _field: 'mailbox' } },
-                _through: { _collection: 'core/group_members', _on: { group_id: { _other: 'group_id' }, user } },
+                _through: { _collection: 'ferrobase/group_members', _on: { group_id: { _other: 'group_id' }, user } },
             },
         })
         expect(step((note) => note.title)).toEqual(through({ _field: 'title' }))
@@ -896,9 +905,9 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
     /** The condition of a join step through `J`, from `mail_members`. */
     type FieldsOf<T> = T extends CollectionDefinition<infer F, infer _H, infer _U, infer _X> ? F : never
     type JoinCondition<J> = NonNullable<Parameters<typeof exists<FieldsOf<typeof mailMembers>, FieldsOf<J>>>[2]>['through'][1]
-    /** `notes` whose read rule is a `mail_members` row of the note's mailbox with a join step through `core.group_members`. */
-    const groupStep = (condition: JoinCondition<typeof core.group_members>) =>
-        withMailMembers((note) => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [core.group_members, condition] }))
+    /** `notes` whose read rule is a `mail_members` row of the note's mailbox with a join step through `ferrobaseTables.group_members`. */
+    const groupStep = (condition: JoinCondition<typeof ferrobaseTables.group_members>) =>
+        withMailMembers((note) => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [ferrobaseTables.group_members, condition] }))
 
     it('refuses a step with no pair that names a field of the other collection; the twin passes', () => {
         expect(() => groupStep((g) => eq(g.user, user.id))).toThrow(
@@ -921,7 +930,7 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
         const nested = () =>
             withMailMembers((note) =>
                 exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), {
-                    through: [core.group_members, (g, m) => and(eq(g.group_id, m.group_id), exists(mailMembers, (o) => eq(o.user, user.id)))],
+                    through: [ferrobaseTables.group_members, (g, m) => and(eq(g.group_id, m.group_id), exists(mailMembers, (o) => eq(o.user, user.id)))],
                 })
             )
         expect(nested).toThrow(/collection "notes": the read rule: exists: the join step has an exists inside it; exists inside a join step is not allowed/)
@@ -929,10 +938,10 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
     })
 
     it("refuses the rule's own collection as the join collection; the twin passes", () => {
-        const groups = collection({ fields: { group_id: relation('core/user_groups', { required: true }) } })
+        const groups = collection({ fields: { group_id: relation('user_groups', { required: true }) } })
         // A rule that names its own collection needs its return type: TypeScript cannot infer a cycle.
         const notes = collection({
-            fields: { mailbox: relation('mailboxes', { required: true }), group_id: relation('core/user_groups') },
+            fields: { mailbox: relation('mailboxes', { required: true }), group_id: relation('user_groups') },
             rules: {
                 read: (note): RuleExpr => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [notes, (j, m) => eq(j.group_id, m.group_id)] }),
                 update: (note): RuleExpr => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), { through: [groups, (j, m) => eq(j.group_id, m.group_id)] }),
@@ -951,7 +960,7 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
     })
 
     it('refuses a pair of the step where neither field is required; the twins pass', () => {
-        const optional = collection({ fields: { group_id: relation('core/user_groups'), owner: relation('users', { required: true }) } })
+        const optional = collection({ fields: { group_id: relation('user_groups'), owner: relation('users', { required: true }) } })
         const step = (condition: JoinCondition<typeof optional>) =>
             defineSchema({
                 mail_members: mailMembers,
@@ -978,7 +987,7 @@ describe('exists with through (J0 exists_with_through_compiles)', () => {
         expect(() => groupStep((g, m) => and(eq(g.group_id, m.group_id), eq(g.user, null as unknown as string)))).toThrow(
             /collection "notes": the read rule uses exists: a pair cannot hold a null literal/
         )
-        const notADefinition = { through: ['group_members', (g: never) => g] } as unknown as { through: [typeof core.group_members, JoinCondition<typeof core.group_members>] }
+        const notADefinition = { through: ['group_members', (g: never) => g] } as unknown as { through: [typeof ferrobaseTables.group_members, JoinCondition<typeof ferrobaseTables.group_members>] }
         expect(() => withMailMembers((note) => exists(mailMembers, (m) => eq(m.mailbox, note.mailbox), notADefinition))).toThrow(
             /collection "notes": the read rule.*exists.*join step.*collection definition/
         )
@@ -1147,7 +1156,7 @@ describe('the same bytes on two evaluations', () => {
                 rules: {
                     read: (note) => exists(m, (o) => and(eq(o.project, note.project), eq(o.user, user.id))),
                     create: (note) => inList(note.state, ['draft', 'done']),
-                    update: (note) => or(isNull(note.salary), exists(core.users, (u) => eq(u.id, user.id))),
+                    update: (note) => or(isNull(note.salary), exists(ferrobaseTables.users, (u) => eq(u.id, user.id))),
                 },
             })
             return JSON.stringify(defineSchema({ members: m, notes: n }).compiled)
@@ -1184,12 +1193,12 @@ describe('the JSON form of the compiled schema (format 6)', () => {
 
     it('the core schema has format 6 and its read rules in the JSON form, with the manager roles marker', () => {
         expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
-        expect(coreSchema.compiled).toEqual(CORE_COMPILED)
+        expect(ferrobaseSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.
-        expect(Object.keys(coreSchema.compiled.collections.users?.fields ?? {})).toEqual(['name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser'])
+        expect(Object.keys(ferrobaseSchema.compiled.collections.users?.fields ?? {})).toEqual(['name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser'])
         // The server fills the marker of each private field's read rule and of each write rule of the 2 group
         // collections; the marker is in no other place.
-        const text = JSON.stringify(coreSchema.compiled)
+        const text = JSON.stringify(ferrobaseSchema.compiled)
         expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(6 + 2 * 3)
     })
 

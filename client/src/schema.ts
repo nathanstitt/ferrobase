@@ -279,7 +279,7 @@ type OtherProxy<F extends FieldMap> = { readonly id: OtherRef<'ordered'> } & { r
 /**
  * At least one row of the other collection satisfies the condition: one `eq`, or an `and` of `eq`s, each of which
  * compares a field of the other collection (the callback's argument) with a field of the row, a user value or a literal.
- * `other` is a collection definition (the value that `collection` returns), of this schema or of `core`.
+ * `other` is a collection definition (the value that `collection` returns), of this schema or of `ferrobaseTables`.
  *
  * `through` adds one join step (ruling 49 of plan mail-2): the row of the other collection must also have a row of the
  * join collection for which the second condition holds. That condition is one `eq` or an `and` of `eq`s; each compares a
@@ -1330,7 +1330,8 @@ export function isSchema(value: unknown): boolean {
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
     const compiled: CompiledSchema = { formatVersion: 6, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
-    // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
+    // An exists names a collection of this schema by its name, and a built-in collection that is not in it as
+    // `ferrobase/<name>`.
     const names = new Map<object, string>()
     for (const [name, definition] of Object.entries(definitions)) {
         const peer = peerAddresses.get(definition)
@@ -1343,7 +1344,7 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
         }
         names.set(definition, name)
     }
-    const coreNames = new Map<object, string>(Object.entries(core).map(([name, definition]) => [definition, `core/${name}`]))
+    const coreNames = new Map<object, string>(Object.entries(ferrobaseTables).map(([name, definition]) => [definition, `ferrobase/${name}`]))
     const resolve: ResolveCollection = (definition) => names.get(definition) ?? coreNames.get(definition) ?? peerAddresses.get(definition)
     for (const [name, definition] of Object.entries(definitions)) {
         refuseUncarriable('collection name', name)
@@ -1381,11 +1382,12 @@ function managersOnly(): RuleExpr {
 }
 
 /**
- * The core collections, which every app has. `core.users` is the collection definition of `users`, for `exists`
- * in an app's rule; in an app's compiled schema it is named `core/users`. Each signed-in user reads each row's
- * `id` and `name`. The other fields are private: the user of the row and a manager read them. No client can
- * create, update or delete a user: a missing rule denies. The server writes `users` (sign-up, invites, the admin
- * routes).
+ * The core collections, which every app has: the tables of the built-in schema `ferrobase`. `ferrobaseTables.users`
+ * is the collection definition of `users`, for `exists` in an app's rule; in an app's compiled schema it is named
+ * `ferrobase/users`. They are not named `core`: that is a package name that an app can use. Each signed-in user
+ * reads each row's `id` and `name`. The other fields are private: the user of the row and a manager read them. No
+ * client can create, update or delete a user: a missing rule denies. The server writes `users` (sign-up, invites, the
+ * admin routes).
  *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
@@ -1400,7 +1402,7 @@ function managersOnly(): RuleExpr {
  * row: the server's create call makes the row and gives the password text one time, and the server writes
  * `last_used`. The secret is never in this collection.
  */
-export const core: {
+export const ferrobaseTables: {
     readonly users: CollectionDefinition<
         {
             name: TextSpec<true, true>
@@ -1502,8 +1504,8 @@ export const core: {
 })
 
 /**
- * The core schema: `defineSchema(core)`. The server's core package is this schema, and an app subscribes to a core
- * collection with its handle: `ferrobaseCollection({ connection, collection: coreSchema.users })` (no `package`:
- * a core collection is addressed by its name).
+ * The built-in schema `ferrobase`: `defineSchema(ferrobaseTables)`. The server's built-in package is this schema, and
+ * an app subscribes to a core collection with its handle: `ferrobaseCollection({ connection, collection:
+ * ferrobaseSchema.users })` (no `package`: a core collection is addressed by its name).
  */
-export const coreSchema: Schema<typeof core> = defineSchema(core)
+export const ferrobaseSchema: Schema<typeof ferrobaseTables> = defineSchema(ferrobaseTables)

@@ -38,6 +38,8 @@ const RECORDED: &[(u32, &str)] = &[
     (13, "8d56589c1ffca6373567141497d33611324606462d9b952da31c50201d62e61a"),
     // 14: `Cargo.toml` declares the test binaries (one integration binary and the stack test); `src/` is the same.
     (14, "910e0c3dacb0121aaab0228c7b46724968fdd3aeaf78fda84526ae77195cfd71"),
+    // 15: `Cargo.toml`: the test directories come from `ferrobase-testlog` (mode 0700); `src/` is the same.
+    (15, "cc416bccfbaf2608a01c0def8e785e002064293e06d18d1bc3fad67d77ff5b98"),
 ];
 
 fn crate_dir() -> PathBuf {
@@ -111,37 +113,29 @@ fn a_checkout_keeps_the_bytes_of_the_covered_files() {
 
 #[test]
 fn a_changed_added_or_deleted_file_changes_the_hash() {
-    let root = tempfile_dir();
+    let dir = ferrobase_testlog::private_tempdir();
+    let root = dir.path();
     let write = |path: &str, text: &str| {
         let path = root.join(path);
-        std::fs::create_dir_all(path.parent().unwrap_or(&root)).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(path.parent().unwrap_or(root)).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(path, text).unwrap_or_else(|e| panic!("{e}"));
     };
     write("Cargo.toml", "a\n");
     write("src/lib.rs", "b\n");
-    let first = hash(&root);
+    let first = hash(root);
     let expected =
         hex(&Sha256::digest(format!("Cargo.toml\n{}\nsrc/lib.rs\n{}\n", hex(&Sha256::digest(b"a\n")), hex(&Sha256::digest(b"b\n")))));
     assert_eq!(first, expected);
     write("src/lib.rs", "c\n");
-    assert_ne!(hash(&root), first);
+    assert_ne!(hash(root), first);
     write("src/lib.rs", "b\n");
     write("Cargo.toml", "z\n");
-    assert_ne!(hash(&root), first);
+    assert_ne!(hash(root), first);
     write("Cargo.toml", "a\n");
     write("src/inner/new.rs", "");
-    assert_ne!(hash(&root), first);
+    assert_ne!(hash(root), first);
     std::fs::remove_file(root.join("src/inner/new.rs")).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(hash(&root), first);
+    assert_eq!(hash(root), first);
     std::fs::remove_file(root.join("src/lib.rs")).unwrap_or_else(|e| panic!("{e}"));
-    assert_ne!(hash(&root), first);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A new directory for one test.
-fn tempfile_dir() -> PathBuf {
-    let root = std::env::temp_dir().join(format!("ferrobase-wrapper-version-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("{e}"));
-    root
+    assert_ne!(hash(root), first);
 }

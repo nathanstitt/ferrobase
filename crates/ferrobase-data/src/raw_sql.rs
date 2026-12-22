@@ -1316,7 +1316,7 @@ mod tests {
     /// fails there.
     #[test]
     fn a_write_on_a_reader_fails_because_the_reader_is_query_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let db = crate::Database::open(
             dir.path(),
             Schema::default(),

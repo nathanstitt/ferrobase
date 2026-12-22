@@ -25,7 +25,7 @@ impl App {
 
     /// As `new`, in a directory whose name starts with `prefix`.
     fn with_prefix(prefix: &str) -> Self {
-        let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir_with_prefix(prefix);
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes");
         for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_map(Result::ok) {
             let relative = entry.path().strip_prefix(&fixture).unwrap();
@@ -818,7 +818,7 @@ fn lazy_literals(code: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_lazy_id_outside_the_app_is_an_opaque_token() {
     let app = App::new();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     let package = outside.path().canonicalize().unwrap().join("linkedpkg");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(package.join("package.json"), "{ \"name\": \"linkedpkg\", \"version\": \"1.0.0\" }\n").unwrap();
@@ -873,7 +873,7 @@ async fn a_lazy_id_outside_the_app_is_an_opaque_token() {
 #[tokio::test]
 async fn a_dynamic_import_inside_a_linked_package_loads_by_its_token() {
     let app = App::new();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     let package = outside.path().canonicalize().unwrap().join("linkedpkg");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(package.join("package.json"), "{ \"name\": \"linkedpkg\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n").unwrap();

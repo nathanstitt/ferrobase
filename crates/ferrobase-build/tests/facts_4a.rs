@@ -84,7 +84,7 @@ fn two_entries(dir: &Path) {
 /// B7, names: two entries that share a module give `a.js`, `b.js` and one `chunk-<hash>.js`, each with a map.
 #[tokio::test]
 async fn two_entries_that_share_a_module_give_two_entry_files_and_one_chunk() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     two_entries(dir.path());
     let made = build(dir.path(), &["a", "b"]).await;
     let names: BTreeSet<&str> = made.names().into_iter().collect();
@@ -109,7 +109,7 @@ async fn two_entries_that_share_a_module_give_two_entry_files_and_one_chunk() {
 /// chunk imports nothing.
 #[tokio::test]
 async fn an_entry_imports_its_instance_by_name_and_the_chunk_by_a_relative_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     two_entries(dir.path());
     let made = build(dir.path(), &["a", "b"]).await;
     let chunks = made.chunks(&["a.js", "b.js"]);
@@ -128,7 +128,7 @@ async fn an_entry_imports_its_instance_by_name_and_the_chunk_by_a_relative_path(
 /// `import("./chunk-<hash>.js")` in the importing entry.
 #[tokio::test]
 async fn a_literal_dynamic_import_gives_a_chunk_of_its_own_and_stays_a_call() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     write(dir.path(), "late.ts", "export const late = (): string => 'the-late-module'\n");
     write(
         dir.path(),

@@ -393,7 +393,7 @@ async fn super_whoami(auth: &TestAuth, access: &str) -> u16 {
 }
 
 /// Final wave of mail-1b, item R26(a): R12 makes the `_credentials` row of a user who has none from `users`. When the
-/// row of another user holds the user's email or username (server code changed `users` and left the old row), the
+/// row of another user holds the user's email or username (data written outside the runtime), the
 /// change is `address_taken` (409) and writes nothing. The twin: with no such row, the change sets the password.
 #[tokio::test]
 async fn a_password_change_refuses_a_name_that_another_row_holds() {

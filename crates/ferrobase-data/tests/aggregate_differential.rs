@@ -333,7 +333,7 @@ fn open(dir: &Path) -> Database {
 
 /// Runs the 2000 cases with the given runner and returns what they covered.
 fn run_cases(mut runner: TestRunner) -> Coverage {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let coverage = Coverage::default();
     runner.run(&case(), |case| check(&db, &case, &coverage)).unwrap();
@@ -420,7 +420,7 @@ fn the_model_computes_section_8_4() {
 ///   read; the `MAX_INT` check comes after it: `too_many_groups` (the answer is too large).
 #[test]
 fn when_two_refusals_apply_the_server_and_the_model_give_the_same_one() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user("alice");
     let query = AggregateQuery {

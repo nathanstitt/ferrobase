@@ -20,12 +20,6 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 
 const PAGE_SIZE: u64 = 1024;
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// The writer of a source database: each write adds the same `n` to `a` and to `b` in one transaction.
 struct PairWriter {
     conn: Mutex<Connection>,
@@ -182,7 +176,7 @@ fn side_files(dest: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn b4_a_write_between_steps_restarts_the_copy() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, writer) = source_db(dir.path(), 50, true);
     let source = open_source(&file).unwrap();
     let mut dest = connection::open(dir.path().join("b4.sqlite")).unwrap();
@@ -202,7 +196,7 @@ fn b4_a_write_between_steps_restarts_the_copy() {
 
 #[test]
 fn b5_the_copy_needs_no_wal() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, _writer) = source_db(dir.path(), 20, true);
     let source = open_source(&file).unwrap();
     let dest_file = dir.path().join("b5.sqlite");
@@ -221,7 +215,7 @@ fn b5_the_copy_needs_no_wal() {
 
 #[test]
 fn a_copy_is_whole_and_checked() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, _writer) = source_db(dir.path(), 3_000, true);
     let dest = dir.path().join("copy.sqlite");
     let done = plain_copy(&file, &dest, None).unwrap();
@@ -242,7 +236,7 @@ fn a_copy_is_whole_and_checked() {
 
 #[test]
 fn writes_between_steps_give_a_consistent_copy() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, writer) = source_db(dir.path(), 3_000, true);
     let hook: Arc<dyn CopyHooks> = Arc::new(WriteAfter { writer: Arc::clone(&writer), steps: Some(vec![1, 2]) });
     let dest = dir.path().join("copy.sqlite");
@@ -253,7 +247,7 @@ fn writes_between_steps_give_a_consistent_copy() {
 
 #[test]
 fn with_no_write_there_is_no_restart() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, _writer) = source_db(dir.path(), 3_000, true);
     let done = plain_copy(&file, &dir.path().join("copy.sqlite"), None).unwrap();
     assert_eq!(done.restarts, 0);
@@ -261,7 +255,7 @@ fn with_no_write_there_is_no_restart() {
 
 #[test]
 fn a_source_that_never_rests_ends_with_one_step() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, writer) = source_db(dir.path(), 3_000, true);
     let hook: Arc<dyn CopyHooks> = Arc::new(WriteAfter { writer, steps: None });
     let dest = dir.path().join("copy.sqlite");
@@ -272,7 +266,7 @@ fn a_source_that_never_rests_ends_with_one_step() {
 
 #[test]
 fn busy_is_bounded() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, _writer) = source_db(dir.path(), 100, false);
     let source = open_source(&file).unwrap();
     let other = connection::open(&file).unwrap();
@@ -297,7 +291,7 @@ fn busy_is_bounded() {
 
 #[test]
 fn a_cancel_stops_the_copy() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, _writer) = source_db(dir.path(), 3_000, true);
     let flag = Arc::new(AtomicBool::new(false));
     let hook: Arc<dyn CopyHooks> = Arc::new(CancelAfter { step: 1, flag: Arc::clone(&flag) });
@@ -310,7 +304,7 @@ fn a_cancel_stops_the_copy() {
 
 #[test]
 fn a_damaged_copy_is_refused() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, writer) = source_db(dir.path(), 200, true);
     let twin = plain_copy(&file, &dir.path().join("before.sqlite"), None);
     assert!(twin.is_ok(), "{twin:?}");
@@ -333,7 +327,7 @@ fn a_damaged_copy_is_refused() {
 
 #[test]
 fn the_destination_must_be_new() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let (file, _writer) = source_db(dir.path(), 10, true);
     let dest = dir.path().join("copy.sqlite");
     std::fs::write(&dest, b"keep me").unwrap();
@@ -344,7 +338,7 @@ fn the_destination_must_be_new() {
 
 #[test]
 fn a_missing_source_file_is_not_found() {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let result = open_source(&dir.path().join("none.sqlite"));
     assert!(matches!(result, Err(BackupError::Io(std::io::ErrorKind::NotFound))), "{:?}", result.err());
 }

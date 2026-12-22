@@ -28,7 +28,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{CollectionName, FieldType, PackageName, Peers};
+use ferrobase_data::{BUILTIN_PACKAGE, CollectionName, FieldType, PackageName, Peers};
 
 use crate::{
     app::{App, Origin, Package},
@@ -185,7 +185,7 @@ fn field_order(compiled: &str) -> anyhow::Result<Vec<(String, Vec<String>)>> {
 fn collections(app: &App, visible: &BTreeSet<String>) -> anyhow::Result<Vec<(String, Vec<String>)>> {
     let mut all = Vec::new();
     for (package, compiled) in app.compiled.iter().filter(|(name, _)| visible.contains(name)) {
-        let package = if package == PackageName::core().as_str() { PackageName::core() } else { PackageName::parse(package)? };
+        let package = if package == BUILTIN_PACKAGE { PackageName::builtin() } else { PackageName::parse(package)? };
         for (short, order) in field_order(compiled)? {
             let name = CollectionName::new(&package, &short)?;
             let collection = app.schema.collections.get(&name).with_context(|| format!("the schema has no collection {name}"))?;
@@ -288,7 +288,7 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     // The schemas that the code of `package` can address: core's collections come in each case.
     // A Rust peer has no schema types yet (ruling 22): its `@ferrobase/<name>-schema` package comes with the first product
     // one. Its registry types are added below the schemas.
-    let visible: BTreeSet<String> = [package, &PackageName::core()]
+    let visible: BTreeSet<String> = [package, &PackageName::builtin()]
         .into_iter()
         .chain(&peers.required)
         .chain(&peers.optional)
@@ -298,7 +298,7 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     let packages: Vec<PackageName> = app
         .compiled
         .iter()
-        .filter(|(name, _)| name != PackageName::core().as_str() && visible.contains(name))
+        .filter(|(name, _)| name.as_str() != BUILTIN_PACKAGE && visible.contains(name))
         .map(|(name, _)| PackageName::parse(name))
         .collect::<Result<_, _>>()?;
     let mut env = format!("{HEADER}/// <reference types=\"@ferrobase/client/server\" />\n");
@@ -684,7 +684,7 @@ mod tests {
             dir: PathBuf::from("/nowhere"),
             schema: crate::core_package::schema(&[]).unwrap(),
             packages: Vec::new(),
-            compiled: vec![("core".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
             rust: Default::default(),
         };
         let generated = generated_for(&app, &PackageName::parse("solo").unwrap(), &Peers::default()).unwrap();
@@ -697,6 +697,36 @@ mod tests {
             "\n    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),\n";
         assert!(generated.fields.contains(&format!("{users}}} as unknown")), "{}", generated.fields);
         assert!(!generated.env.contains("/nowhere") && !generated.fields.contains("/nowhere"));
+    }
+
+    /// A package named `core` gets its own collection `core/things` once and each built-in collection once: the name
+    /// `core` is not read as the built-in package.
+    #[test]
+    fn a_package_named_core_gets_its_collections_and_the_built_in_ones_once() {
+        const THINGS: &str = r#"{"formatVersion":6,"collections":{"things":{"fields":{"name":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let core = PackageName::parse("core").unwrap();
+        let mut schema = crate::core_package::schema(&[]).unwrap();
+        schema.merge(ferrobase_data::Schema::from_compiled(&core, THINGS).unwrap()).unwrap();
+        let app = App {
+            dir: PathBuf::from("/nowhere"),
+            schema,
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into()), ("core".into(), THINGS.into())],
+            rust: Default::default(),
+        };
+        let generated = generated_for(&app, &core, &Peers::default()).unwrap();
+        let mut wanted: BTreeSet<String> =
+            field_order(crate::core_package::COMPILED_SCHEMA).unwrap().into_iter().map(|(name, _)| name).collect();
+        wanted.insert("core/things".to_string());
+        let listed: Vec<String> = generated
+            .fields
+            .lines()
+            .filter_map(|line| line.split_once(": fieldRefs('")?.1.split_once('\'').map(|(address, _)| address.to_string()))
+            .collect();
+        let unique: BTreeSet<String> = listed.iter().cloned().collect();
+        assert_eq!(unique.len(), listed.len(), "an address is listed twice: {listed:?}");
+        assert_eq!(unique, wanted, "{}", generated.fields);
+        assert!(generated.env.contains("        core: typeof core\n"), "{}", generated.env);
     }
 
     #[test]

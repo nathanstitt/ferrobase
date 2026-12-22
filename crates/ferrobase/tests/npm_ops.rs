@@ -13,7 +13,6 @@ use crate::common;
 use crate::dev_server;
 
 use std::{
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -27,13 +26,6 @@ use ferrobase_packages::npm::{
 use serde_json::{Value, json};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ops");
-
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
 
 fn bytes(text: &str) -> Vec<u8> {
     text.as_bytes().to_vec()
@@ -183,11 +175,11 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn started() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
-        let fixture = Fixture { root, data: private_dir() };
+        let fixture = Fixture { root, data: ferrobase_testlog::private_tempdir() };
         drop(start_app(&fixture.app(), fixture.data()));
         fixture
     }
@@ -511,7 +503,7 @@ async fn a_build_of_data_fills_the_store() {
     for name in ["store", "modules", "sources"] {
         std::fs::remove_dir_all(fixture.data().join("packages").join(name)).unwrap();
     }
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let (registry_set, cidr_set) = (format!("packages.npmRegistry={}", registry.url()), "fetch.allowCidr=127.0.0.0/8".to_string());
     let mut command = ferrobase(&["build", "--app", fixture.app().to_str().unwrap(), "--data", fixture.data().to_str().unwrap()]);
     command.args(["--out", out.path().to_str().unwrap(), "--json", "--set", &registry_set, "--set", &cidr_set]);
@@ -787,7 +779,7 @@ async fn a_source_link_outside_the_tree_is_refused() {
     let fixture = Fixture::started();
     let env = registry_env(&registry);
     fixture.op(&["install", "@acme/todo"], &env).done();
-    let outside = private_dir();
+    let outside = ferrobase_testlog::private_tempdir();
     std::fs::write(outside.path().join("manifest.ts"), manifest_ts("todo", "1.0.0", "", "")).unwrap();
     let link = fixture.data().join("packages/sources/todo/1.0.0");
     std::fs::remove_file(&link).unwrap();

@@ -625,10 +625,8 @@ async fn extra_rows_commit_with_the_copy() {
 /// `TooLarge` and leaves no file row.
 #[tokio::test]
 async fn put_raw_streams_a_file() {
-    use std::os::unix::fs::PermissionsExt as _;
     let fx = fixture().await;
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("the mode");
+    let dir = ferrobase_testlog::private_tempdir();
     let bytes: Vec<u8> = (0..3 * 1024 * 1024).map(|index: u32| u8::try_from(index % 251).expect("a byte")).collect();
     let path = dir.path().join("spool");
     std::fs::File::create(&path).and_then(|mut file| file.write_all(&bytes)).expect("the spool file");

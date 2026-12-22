@@ -399,7 +399,8 @@ async fn impersonation_may_read_only() {
     assert_eq!(scene.register(&own, &"cd".repeat(32)).await.status, 200);
 }
 
-/// H6: the scopes of an API token.
+/// H6: the scopes of an API token. Register answers the stored row, so it needs `read` and `write`; list needs `read`;
+/// remove needs `write` (fix H ruling R6).
 #[tokio::test]
 async fn api_token_scopes() {
     let scene = Scene::start(None).await;
@@ -417,6 +418,19 @@ async fn api_token_scopes() {
     assert_eq!((refused.status, refused.code()), (403, "insufficient_scope"));
     assert_eq!(scene.ids(&read).await, vec![id.clone()]);
     assert_eq!(scene.remove(&write, &id).await.status, 204);
+
+    let write_only = scene.auth.api_token(&a, &["write"]).await;
+    let refused = scene.register(&write_only, &token()).await;
+    assert_eq!((refused.status, refused.code()), (403, "insufficient_scope"), "{}", refused.text);
+    assert!(scene.ids(&read).await.is_empty(), "the refused register wrote nothing");
+    let refused = scene.list(&write_only).await;
+    assert_eq!((refused.status, refused.code()), (403, "insufficient_scope"), "{}", refused.text);
+    // The twin of the write-only path: a remove answers no data, so `write` is enough.
+    let made = scene.register(&write, &token()).await;
+    assert_eq!(made.status, 200, "{}", made.text);
+    let id = made.json["device"]["id"].as_str().unwrap().to_string();
+    assert_eq!(scene.remove(&write_only, &id).await.status, 204);
+    assert!(scene.ids(&read).await.is_empty(), "the remove of a write-only token passes");
 }
 
 fn request(method: &str, path: &str, bearer: &str, body: Body) -> Request<Body> {

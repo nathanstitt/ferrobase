@@ -1186,7 +1186,7 @@ mod tests {
     /// the next build reads it again, also when no task loads the module again.
     #[test]
     fn an_asset_module_with_a_file_that_cannot_be_read_is_read_again_at_the_next_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let (one, two) = (dir.path().join("a.png"), dir.path().join("a@2x.png"));
         std::fs::write(&one, b"one").unwrap();
         let mut record = AssetRecord::default();

@@ -15,7 +15,6 @@ use crate::common;
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::TcpListener,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, mpsc::Receiver},
@@ -37,13 +36,6 @@ const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[]}"#;
 /// The stored grants of the app package `demo`: what its manifest asks.
 const DEMO_ASKED: &str = r#"{"fetch":["127.0.0.1"],"sql":true,"listen":[]}"#;
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A copy of the fixture (`<root>/app` and the operator directories beside it) and an empty data directory.
 struct Fixture {
     root: tempfile::TempDir,
@@ -52,14 +44,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(&Path::new(FIXTURE).join("packages"), &root.path().join("app/packages"));
         for name in OPERATOR_DIRS {
             copy_dir(&Path::new(FIXTURE).join(name), &root.path().join(name));
         }
         std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), root.path().join("app/node_modules"))
             .unwrap();
-        Fixture { root, data: private_dir() }
+        Fixture { root, data: ferrobase_testlog::private_tempdir() }
     }
 
     /// The copy, and a data directory where the app started once (the database and its tables exist).

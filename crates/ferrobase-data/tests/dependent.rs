@@ -256,7 +256,7 @@ fn filters() -> Vec<Expr> {
 
 #[test]
 fn a_query_of_a_dependent_collection_gives_the_rows_of_the_model_for_each_user_with_and_without_a_filter() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let data = sample();
     load(&db, &data);
@@ -282,7 +282,7 @@ fn a_query_of_a_dependent_collection_gives_the_rows_of_the_model_for_each_user_w
 
 #[test]
 fn a_dependent_query_reads_the_member_rows_as_they_are_now() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let data = sample();
     load(&db, &data);
@@ -300,7 +300,7 @@ fn a_dependent_query_reads_the_member_rows_as_they_are_now() {
 
 #[test]
 fn query_ids_gives_the_visible_rows_among_the_ids_once_each_in_id_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let data = sample();
     load(&db, &data);
@@ -331,7 +331,7 @@ fn query_ids_gives_the_visible_rows_among_the_ids_once_each_in_id_order() {
 
 #[test]
 fn query_ids_refuses_an_unknown_collection_and_a_bad_filter_as_query_does() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let unknown = name("nothing");
     let ids = row_id_list(&[&test_id("n1")]);
@@ -344,7 +344,7 @@ fn query_ids_refuses_an_unknown_collection_and_a_bad_filter_as_query_does() {
 
 #[test]
 fn query_ids_with_more_ids_than_one_chunk_reads_every_chunk() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let data = Data {
         projects: vec![test_id("p0"), test_id("p1")],
@@ -375,7 +375,7 @@ fn many_notes(count: usize) -> Data {
 #[test]
 fn a_dependent_query_gives_at_most_ten_thousand_rows_and_refuses_more_with_too_many_rows() {
     assert_eq!(MAX_SNAPSHOT_ROWS, 10_000);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let u0 = user("u0");
     load(&db, &many_notes(10_000));
@@ -396,7 +396,7 @@ fn a_dependent_query_gives_at_most_ten_thousand_rows_and_refuses_more_with_too_m
 /// The limit holds for every collection (spec 2a, section 6): also one whose read rule has no `exists`.
 #[test]
 fn a_collection_whose_read_rule_has_no_exists_has_the_same_row_limit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let data = Data {
         projects: vec![test_id("p0")],
@@ -436,7 +436,7 @@ fn assert_state_at_seq(snapshot: &Snapshot, base: u64, among: Option<&BTreeSet<u
 
 #[test]
 fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user("alice");
     // set-up outside the change feed: no commit, and the number moves up by 1 (the base); commit n has the number n
@@ -584,7 +584,7 @@ fn check(
 
 #[test]
 fn query_ids_equals_query_restricted_to_the_ids_for_a_dependent_and_a_pure_collection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let mut runner = TestRunner::new(Config::with_cases(300));
     runner
@@ -607,7 +607,7 @@ fn query_ids_equals_query_restricted_to_the_ids_for_a_dependent_and_a_pure_colle
 
 #[test]
 fn a_dependent_query_searches_the_index_of_the_dependency() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let projects: Vec<String> = (0..50).map(|p| test_id(&format!("p{p:02}"))).collect();
     let mut members: Vec<Member> = (0..5).map(|p| Member::new(format!("ma{p}"), format!("p{p:02}"), "alice")).collect();
@@ -768,7 +768,7 @@ fn an_unrelated_change_keeps_the_notes(db: &Database, commits: &Mutex<Vec<Arc<Co
 /// again, and the query at the commit's seq has none of them.
 #[test]
 fn a_revoked_group_member_loses_the_rows_at_the_commit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, commits) = open_groups(dir.path());
     an_unrelated_change_keeps_the_notes(&db, &commits);
     let (commit, requery) = commit(&db, &commits, vec![Op::Delete { collection: grp("group_members"), id: test_id("gm1").into() }]);
@@ -780,7 +780,7 @@ fn a_revoked_group_member_loses_the_rows_at_the_commit() {
 /// J4: the delete of the `members` row of the group removes the notes of its mailbox in that commit.
 #[test]
 fn a_deleted_group_membership_of_a_mailbox_loses_the_rows_at_the_commit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, commits) = open_groups(dir.path());
     an_unrelated_change_keeps_the_notes(&db, &commits);
     let (commit, requery) = commit(&db, &commits, vec![Op::Delete { collection: grp("members"), id: test_id("m1").into() }]);
@@ -791,7 +791,7 @@ fn a_deleted_group_membership_of_a_mailbox_loses_the_rows_at_the_commit() {
 /// J4: the delete of the group removes its member rows (cascade), and the notes in that commit.
 #[test]
 fn a_deleted_group_loses_the_rows_at_the_commit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, commits) = open_groups(dir.path());
     an_unrelated_change_keeps_the_notes(&db, &commits);
     let (commit, requery) = commit(&db, &commits, vec![Op::Delete { collection: grp("user_groups"), id: test_id("g1").into() }]);
@@ -825,7 +825,7 @@ fn dependencies_name_the_join() {
 /// gives her the notes of the new one. The twin: an update of bob's row keeps alice's notes.
 #[test]
 fn a_moved_group_member_loses_the_rows_at_the_commit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, commits) = open_groups(dir.path());
     let alice = user("alice");
     let group = |id: &str| -> Row { [("group_id".to_string(), text(&test_id(id)))].into_iter().collect() };

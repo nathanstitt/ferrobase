@@ -30,7 +30,7 @@ fn schema_of(collections: &[(&str, &str, &str, Option<SearchIndex>)]) -> Schema 
     let compiled = |package: &PackageName, body: &str| {
         Schema::from_compiled(package, &format!(r#"{{"formatVersion":6,"collections":{{{body}}}}}"#)).expect("schema")
     };
-    let mut schema = compiled(&PackageName::core(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
+    let mut schema = compiled(&PackageName::builtin(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     let body: Vec<String> = collections
         .iter()
         .map(|(name, fields, indexes, _)| format!(r#""{name}":{{"fields":{{{fields}}},"indexes":[{indexes}],{NO_RULES}}}"#))

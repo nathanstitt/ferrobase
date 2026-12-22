@@ -5,7 +5,6 @@
 //! reaches); no random input; each test has its own 0700 tempdir; a held store step is a `Notify` pair that the test
 //! releases.
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,12 +35,6 @@ impl FileUrlKey for Key {
     }
 }
 
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 struct Fx {
     files: Files,
     root: std::path::PathBuf,
@@ -49,7 +42,7 @@ struct Fx {
 }
 
 fn fixture() -> Fx {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { durability: Durability::Off, ..Options::default() };
     let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());
@@ -171,7 +164,7 @@ impl BlobStore for HeldStore {
 /// T1: each method of the trait on the local store.
 #[tokio::test]
 async fn the_local_store_through_the_trait() {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let blobs = LocalBlobs::at(dir.path()).unwrap();
     let store: &dyn BlobStore = &blobs;
 

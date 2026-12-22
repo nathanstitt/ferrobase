@@ -8,7 +8,7 @@ use crate::common;
 
 use std::path::Path;
 
-use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase_test, private_dir, start_command, token_for};
+use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase_test, start_command, token_for};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::{Value, json};
 
@@ -106,7 +106,7 @@ fn package_send(server: &Server, user: &str) -> (u16, Value) {
 /// P1: a send of the package reaches the capture file: one message with the title and the collapse key, `sent == 1`.
 #[test]
 fn a_package_push_reaches_the_capture() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path(), 600);
     let (user, _token) = user_with_device(&server, data.path(), "push-p1");
 
@@ -123,7 +123,7 @@ fn a_package_push_reaches_the_capture() {
 /// is `rate_limited`: the package and server code use one window.
 #[test]
 fn the_package_shares_the_budget() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path(), 2);
     let (user, token) = user_with_device(&server, data.path(), "push-p2");
     // The budget counts devices and the user has one, so each of the first two sends fits: the twin of the refusal.
@@ -143,7 +143,7 @@ fn the_package_shares_the_budget() {
 /// `push.sendsPerMinute = 1` the second package send is `rate_limited`; the twin: the first one passes.
 #[test]
 fn the_test_server_applies_a_push_set() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path(), 1);
     let (user, _token) = user_with_device(&server, data.path(), "push-p4");
     let (status, answer) = package_send(&server, &user);
@@ -156,7 +156,7 @@ fn the_test_server_applies_a_push_set() {
 /// one user is `too_many_connections`; the first one is ready.
 #[tokio::test]
 async fn the_test_server_applies_a_sync_set() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let server = start_command(&mut serve(app.path(), data.path(), &["sync.maxConnectionsPerUser=1"]));
     let port = server.port();
     let token = token_for(data.path(), "push-p5");
@@ -170,7 +170,7 @@ async fn the_test_server_applies_a_sync_set() {
 /// right key starts (P4).
 #[test]
 fn the_test_server_refuses_a_misspelled_set_key() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let output = exit_output(&mut serve(app.path(), data.path(), &["push.sendsPerMinut=1"]));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the start stops");
@@ -193,13 +193,13 @@ fn entries(data: &Path) -> Vec<String> {
 /// with the right key takes the lock.
 #[test]
 fn the_shared_check_refuses_a_misspelled_key_before_the_start() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let output = exit_output(&mut serve(app.path(), data.path(), &["push.sendsPerMinut=1"]));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the start stops");
     assert!(stderr.contains("push.sendsPerMinut"), "the message names the key: {stderr}");
     assert_eq!(entries(data.path()), Vec::<String>::new(), "the check refused before the start: {stderr}");
-    let twin = private_dir();
+    let twin = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve(app.path(), twin.path(), &["push.sendsPerMinute=1"]));
     assert!(entries(twin.path()).contains(&"lock".to_string()), "the twin takes the lock");
     drop(server);
@@ -211,15 +211,15 @@ fn the_shared_check_refuses_a_misspelled_key_before_the_start() {
 #[test]
 fn the_test_server_reads_http_port() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_without_port(app.path(), data.path(), &["http.port=70000"]));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success() && stderr.contains("http.port"), "a value out of range is refused: {stderr}");
-    let twin = private_dir();
+    let twin = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve_without_port(app.path(), twin.path(), &["http.port=0"]));
     assert_ne!(server.port(), 0, "the twin starts on a free port");
     drop(server);
-    let doubled = private_dir();
+    let doubled = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve(app.path(), doubled.path(), &["http.port=0"]));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the start stops");
@@ -235,11 +235,11 @@ fn the_test_server_checks_the_tls_port_with_its_own_port() {
     const HTTPS_URL: &str = "https://a.example";
     let app = app();
     let tls = ["tls.mode=acme", "tls.port=8080"];
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve_at(app.path(), data.path(), HTTPS_URL, &tls));
     assert_ne!(server.port(), 0, "the server starts on a free port");
     drop(server);
-    let twin = private_dir();
+    let twin = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_at(app.path(), twin.path(), HTTPS_URL, &["tls.mode=acme", "tls.port=8080", "http.port=8080"]));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the twin stops");
@@ -262,11 +262,11 @@ fn map_files(data: &Path) -> Vec<String> {
 #[test]
 fn the_test_server_reads_http_source_maps() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve(app.path(), data.path(), &["http.sourceMaps=true"]));
     assert!(!map_files(data.path()).is_empty(), "with http.sourceMaps the build has maps");
     drop(server);
-    let twin = private_dir();
+    let twin = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve(app.path(), twin.path(), &[]));
     assert_eq!(map_files(twin.path()), Vec::<String>::new(), "the twin: no maps");
     drop(server);

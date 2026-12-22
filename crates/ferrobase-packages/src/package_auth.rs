@@ -5,13 +5,14 @@ use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, Method};
 use ferrobase_auth::AuthAuthenticator;
 use ferrobase_auth::app_passwords::BasicProtocol;
 use ferrobase_auth::basic::{BasicRefusal, VerifiedUser};
 use ferrobase_auth::service::Auth;
 use ferrobase_data::{CommitMark, SessionKindValue, User};
+use ferrobase_js::{RouteScopes, ScopeNeed};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Identity};
 use zeroize::Zeroizing;
 
@@ -59,13 +60,14 @@ impl PackageAuth {
     }
 
     /// The check of a JS route caller (`caller_with` of the server, ruling 48): one `Authorization: Bearer <token>`
-    /// header, the session or the API token read on a blocking thread, and the scope of an API token (`read` for `GET`
-    /// and `HEAD`, else `write`). The throttle of route requests ran before the package got the request.
+    /// header, the session or the API token read on a blocking thread, and the scopes of an API token. The route states
+    /// its need (fix H): an answer that carries data needs `read`, a write needs `write`. The HTTP method does not set
+    /// it. A session has each scope. The throttle of route requests ran before the package got the request.
     ///
     /// # Errors
     /// [`BearerRefusal`]: each refusal has the status and the code of a JS route.
-    pub async fn verify_bearer(&self, headers: &HeaderMap, method: &Method) -> Result<BearerCaller, BearerRefusal> {
-        verify_with(Arc::new(AuthAuthenticator::new(self.0.clone())), headers, method).await
+    pub async fn verify_bearer(&self, headers: &HeaderMap, needed: ScopeNeed) -> Result<BearerCaller, BearerRefusal> {
+        verify_with(Arc::new(AuthAuthenticator::new(self.0.clone())), headers, needed).await
     }
 }
 
@@ -89,19 +91,10 @@ impl PackageAuth {
 #[derive(Clone)]
 pub struct BearerCaller {
     user: User,
-    scopes: Option<BearerScopes>,
+    scopes: Option<RouteScopes>,
     mark: Option<CommitMark>,
     /// The token and its authenticator, for [`BearerCaller::recheck`]. Private: the token never leaves this module.
     check: TokenCheck,
-}
-
-/// The scopes of an API token that a route checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BearerScopes {
-    /// Read: `GET` and `HEAD`.
-    pub read: bool,
-    /// Write: each other method.
-    pub write: bool,
 }
 
 impl BearerCaller {
@@ -113,7 +106,7 @@ impl BearerCaller {
 
     /// The `read` and `write` scopes of an API token; `None` for a session.
     #[must_use]
-    pub fn scopes(&self) -> Option<BearerScopes> {
+    pub fn scopes(&self) -> Option<RouteScopes> {
         self.scopes
     }
 
@@ -179,9 +172,12 @@ pub enum BearerRefusal {
         /// The error code.
         code: &'static str,
     },
-    /// An API token without the scope of the method: 403 `insufficient_scope`.
-    #[error("the token has no scope for this method")]
-    Scope,
+    /// An API token without a scope that the route needs (`read` or `write`): 403 `insufficient_scope`.
+    #[error("the token has no scope {scope}")]
+    Scope {
+        /// The scope that the token does not have, `read` before `write`.
+        scope: &'static str,
+    },
     /// 503 `server_busy` with the seconds to wait.
     #[error("the server is busy")]
     Busy {
@@ -200,7 +196,7 @@ impl BearerRefusal {
         match self {
             BearerRefusal::Missing => 401,
             BearerRefusal::Malformed { status, .. } | BearerRefusal::Refused { status, .. } => *status,
-            BearerRefusal::Scope => 403,
+            BearerRefusal::Scope { .. } => 403,
             BearerRefusal::Busy { .. } => 503,
             BearerRefusal::Storage => 500,
         }
@@ -212,7 +208,7 @@ impl BearerRefusal {
         match self {
             BearerRefusal::Missing => "unauthenticated",
             BearerRefusal::Malformed { code, .. } | BearerRefusal::Refused { code, .. } => code,
-            BearerRefusal::Scope => "insufficient_scope",
+            BearerRefusal::Scope { .. } => "insufficient_scope",
             BearerRefusal::Busy { .. } => "server_busy",
             BearerRefusal::Storage => "server_error",
         }
@@ -240,7 +236,8 @@ impl BearerRefusal {
                 "user_disabled" => "the user is disabled",
                 _ => "the token is not valid",
             },
-            BearerRefusal::Scope => "the token has no scope for this method",
+            BearerRefusal::Scope { scope: "read" } => "the token has no scope read",
+            BearerRefusal::Scope { .. } => "the token has no scope write",
             BearerRefusal::Busy { .. } => "the server is busy; send the request again",
             BearerRefusal::Storage => "the server could not answer this request",
         }
@@ -284,14 +281,14 @@ pub fn bearer_refusal(refusal: &AuthRefusal) -> BearerRefusal {
     }
 }
 
-/// The caller of the bearer of `headers` for `method`, from `authenticator`.
-async fn verify_with(authenticator: Arc<dyn Authenticator>, headers: &HeaderMap, method: &Method) -> Result<BearerCaller, BearerRefusal> {
+/// The caller of the bearer of `headers` with the scopes of `needed`, from `authenticator`. The scope check is the one of
+/// a JS route (`RouteScopes::lacking`).
+async fn verify_with(authenticator: Arc<dyn Authenticator>, headers: &HeaderMap, needed: ScopeNeed) -> Result<BearerCaller, BearerRefusal> {
     let token = bearer_token(headers)?;
     let identity = identity_of(authenticator.clone(), token.clone()).await?;
-    let scopes = identity.scopes.map(|scopes| BearerScopes { read: scopes.read, write: scopes.write });
-    let allowed = scopes.is_none_or(|scopes| if reads(method) { scopes.read } else { scopes.write });
-    if !allowed {
-        return Err(BearerRefusal::Scope);
+    let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+    if let Some(scope) = RouteScopes::lacking(scopes, needed) {
+        return Err(BearerRefusal::Scope { scope });
     }
     Ok(BearerCaller { user: identity.user, scopes, mark: identity.mark, check: TokenCheck { authenticator, token } })
 }
@@ -299,11 +296,6 @@ async fn verify_with(authenticator: Arc<dyn Authenticator>, headers: &HeaderMap,
 /// The token of the one `Authorization` header ([`parse_bearer`]); no header is `Missing`.
 fn bearer_token(headers: &HeaderMap) -> Result<Arc<Zeroizing<String>>, BearerRefusal> {
     parse_bearer(headers)?.map(Arc::new).ok_or(BearerRefusal::Missing)
-}
-
-/// True for a method that reads: a token needs the scope `read` for it, and `write` for each other.
-fn reads(method: &Method) -> bool {
-    method == Method::GET || method == Method::HEAD
 }
 
 /// The identity of `token`, read on a blocking thread: the read of a session is a read of the database.
@@ -331,7 +323,7 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
     use ferrobase_data::test_id;
-    use ferrobase_sync::auth::{Binding, SessionKind, session_user};
+    use ferrobase_sync::auth::{Binding, Scopes, SessionKind, session_user};
 
     const TOKEN: &str = "a-token-text-of-the-test";
 
@@ -342,6 +334,26 @@ mod tests {
 
     impl Authenticator for Fixed {
         fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+            Scoped { user: self.user.clone(), scopes: None }.authenticate(token)
+        }
+
+        fn recheck(&self, _binding: &Binding) -> Result<Identity, AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+
+        fn access_token(&self, _binding: &Binding) -> Result<(String, i64), AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+    }
+
+    /// An authenticator that gives `user` with the API token scopes `scopes` for [`TOKEN`] (`None`: a session).
+    struct Scoped {
+        user: User,
+        scopes: Option<Scopes>,
+    }
+
+    impl Authenticator for Scoped {
+        fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
             if token != TOKEN {
                 return Err(AuthRefusal::InvalidToken);
             }
@@ -349,7 +361,7 @@ mod tests {
                 user: self.user.clone(),
                 kind: SessionKind::User,
                 mfa: false,
-                scopes: None,
+                scopes: self.scopes,
                 binding: Binding::Session("s1".to_owned()),
                 expires_at: None,
                 mark: None,
@@ -379,12 +391,38 @@ mod tests {
     #[tokio::test]
     async fn a_server_code_caller_is_refused() {
         let server = Arc::new(Fixed { user: User::server(test_id("ann").into(), "member".to_owned()) });
-        let refusal = verify_with(server, &headers(), &Method::GET).await.map(|caller| caller.user).expect_err("server code");
+        let refusal = verify_with(server, &headers(), ScopeNeed::Read).await.map(|caller| caller.user).expect_err("server code");
         assert_eq!((refusal.status(), refusal.code()), (500, "server_error"));
 
         let user = Arc::new(Fixed { user: signed_in() });
-        let caller = verify_with(user, &headers(), &Method::GET).await.expect("a signed-in caller");
+        let caller = verify_with(user, &headers(), ScopeNeed::Read).await.expect("a signed-in caller");
         assert_eq!(caller.user, signed_in());
+    }
+
+    /// The route states its need (fix H): an API token needs each scope of it, `read` before `write`. The twins: a token
+    /// with the scopes of the need, and a session, which has each scope.
+    #[tokio::test]
+    async fn the_need_of_the_route_sets_the_scopes() {
+        let token = |read, write| Arc::new(Scoped { user: signed_in(), scopes: Some(Scopes { read, write, admin: false }) });
+        let refused = |scope| Err(BearerRefusal::Scope { scope });
+        let cases = [
+            ((true, false), ScopeNeed::Read, Ok(())),
+            ((true, false), ScopeNeed::Write, refused("write")),
+            ((true, false), ScopeNeed::ReadWrite, refused("write")),
+            ((false, true), ScopeNeed::Read, refused("read")),
+            ((false, true), ScopeNeed::Write, Ok(())),
+            ((false, true), ScopeNeed::ReadWrite, refused("read")),
+            ((false, false), ScopeNeed::ReadWrite, refused("read")),
+            ((true, true), ScopeNeed::ReadWrite, Ok(())),
+        ];
+        for ((read, write), needed, expected) in cases {
+            let got = verify_with(token(read, write), &headers(), needed).await.map(drop);
+            assert_eq!(got, expected, "read {read}, write {write}, need {needed:?}");
+        }
+        let refusal = verify_with(token(false, true), &headers(), ScopeNeed::Read).await.map(drop).expect_err("no read");
+        assert_eq!((refusal.status(), refusal.code(), refusal.message()), (403, "insufficient_scope", "the token has no scope read"));
+        let session = Arc::new(Scoped { user: signed_in(), scopes: None });
+        assert!(verify_with(session, &headers(), ScopeNeed::ReadWrite).await.is_ok(), "a session has each scope");
     }
 
     /// An authenticator that gives `user` for [`TOKEN`] until `fault` is set, then a storage fault.
@@ -415,7 +453,7 @@ mod tests {
     #[tokio::test]
     async fn a_recheck_fault_is_server_busy() {
         let faulty = Arc::new(Faulty { user: signed_in(), fault: std::sync::atomic::AtomicBool::new(false) });
-        let caller = verify_with(faulty.clone(), &headers(), &Method::POST).await.expect("a caller");
+        let caller = verify_with(faulty.clone(), &headers(), ScopeNeed::ReadWrite).await.expect("a caller");
         assert_eq!(caller.recheck().await, Ok(()));
         faulty.fault.store(true, std::sync::atomic::Ordering::SeqCst);
         let refusal = caller.recheck().await.expect_err("a fault");
@@ -442,7 +480,7 @@ mod tests {
     /// The debug text of a caller names its user and not its token.
     #[tokio::test]
     async fn the_debug_text_has_no_token() {
-        let caller = verify_with(Arc::new(Fixed { user: signed_in() }), &headers(), &Method::POST).await.expect("a caller");
+        let caller = verify_with(Arc::new(Fixed { user: signed_in() }), &headers(), ScopeNeed::ReadWrite).await.expect("a caller");
         let text = format!("{caller:?}");
         assert!(text.contains(&test_id("ann")), "{text}");
         assert!(!text.contains(TOKEN), "{text}");

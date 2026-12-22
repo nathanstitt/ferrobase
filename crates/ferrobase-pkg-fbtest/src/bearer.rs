@@ -6,9 +6,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use ferrobase_js::ScopeNeed;
 use ferrobase_packages::package_auth::{BearerCaller, BearerRefusal};
 use ferrobase_packages::rust_package::PackageContext;
 use serde_json::{Value, json};
@@ -22,25 +23,34 @@ struct Whoami {
 
 /// `GET|POST /api/fbtest/whoami`: 200 `{"user", "scopes"}` of the caller, or the refusal as `{"error": {"code"}}` with its
 /// status. `POST /api/fbtest/whoami/hold`: the same, and the route keeps the caller. `POST /api/fbtest/whoami/recheck`:
-/// `recheck()` of the kept caller, 200 `{"recheck": "ok"}` or the refusal; 409 when no caller is kept.
+/// `recheck()` of the kept caller, 200 `{"recheck": "ok"}` or the refusal; 409 when no caller is kept. Each route states
+/// its need as a JS route of its method has it (fix H): `GET` reads; `POST` reads and writes, as its answer has data.
 pub(crate) fn routes(cx: &Arc<PackageContext>) -> Router {
     let state = Arc::new(Whoami { cx: cx.clone(), held: Mutex::new(None) });
     Router::new()
-        .route("/api/fbtest/whoami", get(whoami).post(whoami))
+        .route("/api/fbtest/whoami", get(whoami_read).post(whoami_write))
         .route("/api/fbtest/whoami/hold", post(hold))
         .route("/api/fbtest/whoami/recheck", post(recheck))
         .with_state(state)
 }
 
-async fn whoami(State(state): State<Arc<Whoami>>, method: Method, headers: HeaderMap) -> Response {
-    match verify(&state, &headers, &method).await {
+async fn whoami_read(State(state): State<Arc<Whoami>>, headers: HeaderMap) -> Response {
+    whoami(&state, &headers, ScopeNeed::Read).await
+}
+
+async fn whoami_write(State(state): State<Arc<Whoami>>, headers: HeaderMap) -> Response {
+    whoami(&state, &headers, ScopeNeed::ReadWrite).await
+}
+
+async fn whoami(state: &Whoami, headers: &HeaderMap, needed: ScopeNeed) -> Response {
+    match verify(state, headers, needed).await {
         Ok(caller) => (StatusCode::OK, Json(caller_body(&caller))).into_response(),
         Err(answer) => *answer,
     }
 }
 
-async fn hold(State(state): State<Arc<Whoami>>, method: Method, headers: HeaderMap) -> Response {
-    match verify(&state, &headers, &method).await {
+async fn hold(State(state): State<Arc<Whoami>>, headers: HeaderMap) -> Response {
+    match verify(&state, &headers, ScopeNeed::ReadWrite).await {
         Ok(caller) => {
             let body = caller_body(&caller);
             *state.held.lock().await = Some(caller);
@@ -61,11 +71,11 @@ async fn recheck(State(state): State<Arc<Whoami>>) -> Response {
     }
 }
 
-async fn verify(state: &Whoami, headers: &HeaderMap, method: &Method) -> Result<BearerCaller, Box<Response>> {
+async fn verify(state: &Whoami, headers: &HeaderMap, needed: ScopeNeed) -> Result<BearerCaller, Box<Response>> {
     let Some(auth) = state.cx.auth() else {
         return Err(Box::new((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": { "code": "no_auth" } }))).into_response()));
     };
-    auth.verify_bearer(headers, method).await.map_err(|refusal| Box::new(refused(&refusal)))
+    auth.verify_bearer(headers, needed).await.map_err(|refusal| Box::new(refused(&refusal)))
 }
 
 /// The user id and the scopes (`null` for a session).

@@ -11,7 +11,6 @@ use crate::common;
 use std::{
     io::{BufRead as _, BufReader, Read as _},
     net::TcpStream,
-    os::unix::fs::PermissionsExt as _,
     path::Path,
     process::Stdio,
     thread::JoinHandle,
@@ -26,15 +25,9 @@ const HOSTNAME_ENV: (&str, &str) = ("FERROBASE_PKG_MAILPROTO_HOSTNAME", "mx.exam
 const OUTBOUND_ENV: (&str, &str) = ("FERROBASE_PKG_MAILPROTO_OUTBOUND", "direct");
 const BIND_IMAPS: &str = "mailproto.imaps=127.0.0.1:0/plain";
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A minimal app: a `package.json` that names `mailproto`, and the dependencies of the example.
 fn mail_app() -> tempfile::TempDir {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     std::fs::write(app.path().join("package.json"), json!({"ferrobase": {"packages": ["mailproto"]}}).to_string()).unwrap();
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     app
@@ -113,7 +106,7 @@ fn get_json(server: &Server, path: &str) -> (u16, Value) {
 fn the_package_is_inactive_without_its_two_keys() {
     for (missing, env) in [("hostname", OUTBOUND_ENV), ("outbound", HOSTNAME_ENV)] {
         let app = mail_app();
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let logged = start(app.path(), data.path(), &[BIND_IMAPS], &[env]);
         let (status, body) = get_json(&logged.server, "/api/mailproto/anything");
         assert_eq!(status, 503, "no {missing}: {body}");
@@ -129,7 +122,7 @@ fn the_package_is_inactive_without_its_two_keys() {
 #[test]
 fn a_bad_value_stops_the_start() {
     let app = mail_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command =
         serve_command(app.path(), data.path(), &[], &[HOSTNAME_ENV, OUTBOUND_ENV, ("FERROBASE_PKG_MAILPROTO_DNSBL_ACTION", "drop")]);
     let output = exit_output(&mut command);
@@ -144,7 +137,7 @@ fn a_bad_value_stops_the_start() {
 #[test]
 fn a_placeholder_listener_closes() {
     let app = mail_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[BIND_IMAPS], &[HOSTNAME_ENV, OUTBOUND_ENV]);
     let port = logged.ready["listeners"]["mailproto.imaps"].as_u64().unwrap_or_else(|| panic!("no listener in {}", logged.ready));
     let mut stream = TcpStream::connect(("127.0.0.1", u16::try_from(port).unwrap())).unwrap();
@@ -169,7 +162,8 @@ fn reconcile_refusal(server: &MailServer, authorization: Option<&str>) -> (u16, 
 /// C6 (security T9, ruling 48): `POST /api/mailproto/reconcile` checks the bearer, then the manager role. A manager gets
 /// 200 with the counts of the run (the two users get their profiles and personal mailboxes); a member gets 403
 /// `forbidden`; no bearer is 401 `unauthenticated`; an API token of the manager with `read` only is 403
-/// `insufficient_scope` (the route writes), and the twin with `write` gets 200.
+/// `insufficient_scope` (the route writes), and so is one with `write` only (the answer has data, fix H); the twin with
+/// `read` and `write` gets 200.
 #[test]
 fn the_route_is_for_managers() {
     let server = MailServer::start(MailServerOptions::default());
@@ -188,7 +182,9 @@ fn the_route_is_for_managers() {
     let read = server.api_token(&manager_session, &["read"]);
     assert_eq!(reconcile_refusal(&server, Some(&read.bearer())), (403, json!("insufficient_scope")));
     let write = server.api_token(&manager_session, &["write"]);
-    let answer = server.call("POST", RECONCILE, &[("Authorization", &write.bearer())], "");
+    assert_eq!(reconcile_refusal(&server, Some(&write.bearer())), (403, json!("insufficient_scope")), "the answer has data");
+    let both = server.api_token(&manager_session, &["read", "write"]);
+    let answer = server.call("POST", RECONCILE, &[("Authorization", &both.bearer())], "");
     assert_eq!(answer.status, 200, "{}", answer.body);
     assert_eq!(answer.json()["profiles"], 0, "the profiles exist already");
     drop(server.stop());

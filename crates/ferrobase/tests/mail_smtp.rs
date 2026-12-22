@@ -90,10 +90,8 @@ struct Ca {
 }
 
 fn make_ca() -> Ca {
-    // The development CA refuses a parent that the group can write, and `tempfile` makes a directory with the mode of
-    // the umask (002 on a build machine gives 775): the directory is made private (as `common::dev::private_tempdir`).
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    // The development CA refuses a parent that the group can write: the directory is private (mode 0700).
+    let dir = ferrobase_testlog::private_tempdir();
     let ca = DevCa::load_or_create(&dir.path().join("dev-ca"), OffsetDateTime::now_utc()).unwrap();
     Ca { _dir: dir, ca }
 }

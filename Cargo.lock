@@ -1853,10 +1853,12 @@ dependencies = [
  "anyhow",
  "arcstr",
  "ferrobase-build",
+ "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-react-compiler",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "getrandom 0.3.4",
  "icu_normalizer",
  "json-strip-comments",
@@ -1920,10 +1922,10 @@ name = "ferrobase-config"
 version = "0.0.1"
 dependencies = [
  "ferrobase-config",
+ "ferrobase-testlog",
  "nix 0.30.1",
  "serde",
  "serde_json",
- "tempfile",
  "toml",
  "zeroize",
 ]
@@ -1934,6 +1936,7 @@ version = "0.0.1"
 dependencies = [
  "ferrobase-convert",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "fontconfig-parser",
  "landlock",
  "libc",
@@ -1963,6 +1966,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-migrate",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "getrandom 0.3.4",
  "infer",
  "percent-encoding",
@@ -2070,6 +2074,7 @@ version = "0.0.1"
 dependencies = [
  "ferrobase-mail",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "getrandom 0.4.3",
  "lettre",
  "minijinja",
@@ -2090,6 +2095,7 @@ name = "ferrobase-migrate"
 version = "0.0.1"
 dependencies = [
  "ferrobase-data",
+ "ferrobase-testlog",
  "proptest",
  "rusqlite",
  "serde_json",
@@ -2183,6 +2189,7 @@ dependencies = [
  "ferrobase-listen",
  "ferrobase-packages",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2236,6 +2243,7 @@ dependencies = [
  "ferrobase-push",
  "ferrobase-spawn",
  "ferrobase-sync",
+ "ferrobase-testlog",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -2250,7 +2258,6 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -2265,6 +2272,7 @@ version = "0.0.1"
 dependencies = [
  "ferrobase-react-compiler",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -2276,7 +2284,6 @@ dependencies = [
  "oxc_span",
  "serde_json",
  "sha2",
- "tempfile",
  "walkdir",
 ]
 
@@ -2316,8 +2323,6 @@ name = "ferrobase-spawn"
 version = "0.0.1"
 dependencies = [
  "ferrobase-testlog",
- "futures-util",
- "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2353,6 +2358,7 @@ dependencies = [
 name = "ferrobase-testlog"
 version = "0.0.1"
 dependencies = [
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2361,6 +2367,7 @@ dependencies = [
 name = "ferrobase-thumbs"
 version = "0.0.1"
 dependencies = [
+ "ferrobase-testlog",
  "image",
  "png",
  "tempfile",

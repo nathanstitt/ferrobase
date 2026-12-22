@@ -5,7 +5,7 @@
 //!
 //! Each test starts `ferrobase shard` as a child process, with `shard.memoryMb` and `shard.maxOrgs` set so high that
 //! no ceiling of the shard stops the run (the memory check counts limits, not use: an org of the default sizes counts
-//! 144 MiB, so the default 8192 MiB lets only 56 orgs open). It opens orgs of the example app, each on a new data
+//! 144 MiB, so the default 8192 MiB lets only 56 orgs open). It opens orgs of the example app with no JS listener, each on a new data
 //! directory, up to each count of [`COUNTS`]. After each count it sends one request to each open org on the HTTP socket
 //! (`GET /api/notes/digest/last`, which runs the server code of the org), and then reads the resident size and the
 //! thread count of the shard: from `/proc/<pid>/status` on Linux, from `ps` on macOS. It prints one line for each count.
@@ -24,7 +24,7 @@ use std::{
     process::{Child, Stdio},
 };
 
-use common::{PUBLIC_URL, copy_dir, example_copy, ferrobase, guarded_output, private_dir, start_app, wait_guarded};
+use common::{PUBLIC_URL, copy_dir, ferrobase, guarded_output, shard::example_copy_with_no_js_listener, start_app, wait_guarded};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
@@ -48,11 +48,11 @@ const ROUTE: &str = "/api/notes/digest/last";
 #[test]
 #[ignore = "a measurement: run by hand in release mode with --ignored --nocapture"]
 fn own_build_for_each_org() {
-    let app = example_copy();
-    let build = build_of(app.path(), private_dir().path());
+    let app = example_copy_with_no_js_listener();
+    let build = build_of(app.path(), ferrobase_testlog::private_tempdir().path());
     measure("own builds", app.path(), |_| {
-        let data = private_dir();
-        let copy = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
+        let copy = ferrobase_testlog::private_tempdir();
         copy_dir(build.path(), copy.path());
         OrgDirs { data, build: Build::Own(copy) }
     });
@@ -62,10 +62,10 @@ fn own_build_for_each_org() {
 #[test]
 #[ignore = "a measurement: run by hand in release mode with --ignored --nocapture"]
 fn one_shared_build() {
-    let app = example_copy();
-    let build = build_of(app.path(), private_dir().path());
+    let app = example_copy_with_no_js_listener();
+    let build = build_of(app.path(), ferrobase_testlog::private_tempdir().path());
     let path = build.path().to_path_buf();
-    measure("one shared build", app.path(), |_| OrgDirs { data: private_dir(), build: Build::Shared(path.clone()) });
+    measure("one shared build", app.path(), |_| OrgDirs { data: ferrobase_testlog::private_tempdir(), build: Build::Shared(path.clone()) });
 }
 
 /// The orgs have [`SETS`] distinct package sets: org `n` has the operator package `meas<n % SETS>`. Each set has one
@@ -74,12 +74,12 @@ fn one_shared_build() {
 #[test]
 #[ignore = "a measurement: run by hand in release mode with --ignored --nocapture"]
 fn ten_distinct_builds() {
-    let app = example_copy();
-    let packages = private_dir();
+    let app = example_copy_with_no_js_listener();
+    let packages = ferrobase_testlog::private_tempdir();
     let sets: Vec<(tempfile::TempDir, tempfile::TempDir)> = (0..SETS)
         .map(|index| {
             let package = write_package(packages.path(), index);
-            let data = private_dir();
+            let data = ferrobase_testlog::private_tempdir();
             drop(start_app(app.path(), data.path()));
             let mut install = ferrobase(&["package", "install", path_text(&package), "--app", path_text(app.path()), "--data"]);
             install.arg(data.path()).arg("--json");
@@ -91,7 +91,7 @@ fn ten_distinct_builds() {
         .collect();
     measure("ten distinct builds", app.path(), |n| {
         let (template, build) = &sets[n % SETS];
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         copy_dir(template.path(), data.path());
         OrgDirs { data, build: Build::Shared(build.path().to_path_buf()) }
     });
@@ -99,7 +99,7 @@ fn ten_distinct_builds() {
 
 /// The build of `app` for the package set of the data directory `data` (`ferrobase build --data`, Task 9).
 fn build_of(app: &Path, data: &Path) -> tempfile::TempDir {
-    let out = private_dir();
+    let out = ferrobase_testlog::private_tempdir();
     let mut build = ferrobase(&["build", "--app", path_text(app), "--data", path_text(data), "--out", path_text(out.path())]);
     let output = guarded_output(&mut build);
     assert!(output.status.success(), "the build of {}: {}", data.display(), String::from_utf8_lossy(&output.stderr));
@@ -156,7 +156,7 @@ struct Org {
 
 impl Org {
     fn new(n: usize, dirs: OrgDirs) -> Org {
-        let supervisor = private_dir();
+        let supervisor = ferrobase_testlog::private_tempdir();
         let env = supervisor.path().join("supervisor.env");
         std::fs::write(&env, "").unwrap();
         std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -185,7 +185,7 @@ struct ShardChild {
 impl ShardChild {
     /// Starts `ferrobase shard` with ceilings that do not stop the run, and waits for its ready line.
     fn start() -> ShardChild {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         let stderr = std::fs::File::create(dir.path().join("stderr.log")).unwrap();
         let args = [

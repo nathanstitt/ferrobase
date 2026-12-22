@@ -257,7 +257,7 @@
                   }
                 },
                 "_through": {
-                  "_collection": "core/group_members",
+                  "_collection": "ferrobase/group_members",
                   "_on": {
                     "group_id": {
                       "_other": "group_id"
@@ -395,7 +395,7 @@
                   }
                 },
                 "_through": {
-                  "_collection": "core/group_members",
+                  "_collection": "ferrobase/group_members",
                   "_on": {
                     "group_id": {
                       "_other": "group_id"
@@ -448,7 +448,7 @@
                           "role": "owner"
                         },
                         "_through": {
-                          "_collection": "core/group_members",
+                          "_collection": "ferrobase/group_members",
                           "_on": {
                             "group_id": {
                               "_other": "group_id"
@@ -537,7 +537,7 @@
                           "role": "owner"
                         },
                         "_through": {
-                          "_collection": "core/group_members",
+                          "_collection": "ferrobase/group_members",
                           "_on": {
                             "group_id": {
                               "_other": "group_id"
@@ -637,7 +637,7 @@
                           "role": "owner"
                         },
                         "_through": {
-                          "_collection": "core/group_members",
+                          "_collection": "ferrobase/group_members",
                           "_on": {
                             "group_id": {
                               "_other": "group_id"
@@ -771,7 +771,7 @@
                                   "role": "owner"
                                 },
                                 "_through": {
-                                  "_collection": "core/group_members",
+                                  "_collection": "ferrobase/group_members",
                                   "_on": {
                                     "group_id": {
                                       "_other": "group_id"
@@ -905,7 +905,7 @@
                                   "role": "owner"
                                 },
                                 "_through": {
-                                  "_collection": "core/group_members",
+                                  "_collection": "ferrobase/group_members",
                                   "_on": {
                                     "group_id": {
                                       "_other": "group_id"
@@ -1037,7 +1037,7 @@
                               "role": "owner"
                             },
                             "_through": {
-                              "_collection": "core/group_members",
+                              "_collection": "ferrobase/group_members",
                               "_on": {
                                 "group_id": {
                                   "_other": "group_id"
@@ -1310,7 +1310,7 @@
                           "role": "owner"
                         },
                         "_through": {
-                          "_collection": "core/group_members",
+                          "_collection": "ferrobase/group_members",
                           "_on": {
                             "group_id": {
                               "_other": "group_id"
@@ -1350,7 +1350,7 @@
                           "role": "member"
                         },
                         "_through": {
-                          "_collection": "core/group_members",
+                          "_collection": "ferrobase/group_members",
                           "_on": {
                             "group_id": {
                               "_other": "group_id"
@@ -1418,7 +1418,7 @@
                           "role": "owner"
                         },
                         "_through": {
-                          "_collection": "core/group_members",
+                          "_collection": "ferrobase/group_members",
                           "_on": {
                             "group_id": {
                               "_other": "group_id"
@@ -1458,7 +1458,7 @@
                           "role": "member"
                         },
                         "_through": {
-                          "_collection": "core/group_members",
+                          "_collection": "ferrobase/group_members",
                           "_on": {
                             "group_id": {
                               "_other": "group_id"
@@ -1588,7 +1588,7 @@
                       }
                     },
                     "_through": {
-                      "_collection": "core/group_members",
+                      "_collection": "ferrobase/group_members",
                       "_on": {
                         "group_id": {
                           "_other": "group_id"
@@ -1642,7 +1642,7 @@
                       }
                     },
                     "_through": {
-                      "_collection": "core/group_members",
+                      "_collection": "ferrobase/group_members",
                       "_on": {
                         "group_id": {
                           "_other": "group_id"
@@ -1774,7 +1774,7 @@
                   }
                 },
                 "_through": {
-                  "_collection": "core/group_members",
+                  "_collection": "ferrobase/group_members",
                   "_on": {
                     "group_id": {
                       "_other": "group_id"
@@ -1992,7 +1992,7 @@
                   }
                 },
                 "_through": {
-                  "_collection": "core/group_members",
+                  "_collection": "ferrobase/group_members",
                   "_on": {
                     "group_id": {
                       "_other": "group_id"
@@ -2348,7 +2348,7 @@
                   }
                 },
                 "_through": {
-                  "_collection": "core/group_members",
+                  "_collection": "ferrobase/group_members",
                   "_on": {
                     "group_id": {
                       "_other": "group_id"

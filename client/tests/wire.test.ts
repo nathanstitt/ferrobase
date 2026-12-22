@@ -261,7 +261,7 @@ describe('ruleToWire', () => {
 
     it('writes a join step as _through, and refuses a step with no field of the other collection', () => {
         const step = (where: [RuleExpr, RuleExpr][]): RuleExpr => ({
-            exists: { collection: 'members', where: [[{ other: 'mailbox' }, { field: 'mailbox' }]], through: { collection: 'core/group_members', where } },
+            exists: { collection: 'members', where: [[{ other: 'mailbox' }, { field: 'mailbox' }]], through: { collection: 'ferrobase/group_members', where } },
         })
         expectWire(
             ruleToWire(
@@ -274,7 +274,7 @@ describe('ruleToWire', () => {
                 _exists: {
                     _collection: 'members',
                     _on: { mailbox: { _field: 'mailbox' } },
-                    _through: { _collection: 'core/group_members', _on: { group_id: { _other: 'group_id' }, user: { _user: 'id' } } },
+                    _through: { _collection: 'ferrobase/group_members', _on: { group_id: { _other: 'group_id' }, user: { _user: 'id' } } },
                 },
             }
         )

@@ -18,7 +18,7 @@ struct Dir {
 
 impl Dir {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         Self { _dir: dir, root }
     }

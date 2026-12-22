@@ -89,7 +89,7 @@ fn open_with(limits: HookLimits) -> Fx {
 
 /// Opens with `options`; its `on_commit` is replaced by the recorder of the fixture.
 fn open_options(mut options: Options) -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
@@ -949,7 +949,7 @@ fn a_stored_refusal_keeps_at_most_its_byte_caps_and_gives_the_same_answer_again(
 
 #[test]
 fn an_old_writes_table_is_refused_at_open() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let conn = ferrobase_data::connection::open(data.join("data.sqlite")).unwrap();

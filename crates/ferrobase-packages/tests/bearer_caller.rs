@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::http::{HeaderMap, HeaderValue};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{NoServerCode, PackageAccess, PackageName, Peers, Row, ServerCode, Value, WriteError, test_id};
-use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_js::{PackageSecretError, PackageSecrets, ScopeNeed};
 use ferrobase_packages::package_auth::{BearerCaller, BearerRefusal, PackageAuth};
 use ferrobase_packages::package_data::{DataError, DataOp, DataParts};
 use ferrobase_packages::rust_package::PackageContext;
@@ -57,8 +57,8 @@ fn bearer(token: &str) -> HeaderMap {
     headers
 }
 
-async fn caller(cx: &PackageContext, token: &str, method: &Method) -> Result<BearerCaller, BearerRefusal> {
-    cx.auth().expect("the auth handle").verify_bearer(&bearer(token), method).await
+async fn caller(cx: &PackageContext, token: &str, needed: ScopeNeed) -> Result<BearerCaller, BearerRefusal> {
+    cx.auth().expect("the auth handle").verify_bearer(&bearer(token), needed).await
 }
 
 /// The insert of the note `name` through `as_caller` of `caller`.
@@ -74,7 +74,7 @@ async fn write_note(cx: &PackageContext, caller: &BearerCaller, name: &str) -> R
 }
 
 /// F4: the handle of an API token with `read` only refuses each write with `Scope` (`insufficient_scope`), also when the
-/// route checked the token for a `GET`; the batch and the `batch_also` paths too. The twins: a token with `write` writes,
+/// route checked the token for a read; the batch and the `batch_also` paths too. The twins: a token with `write` writes,
 /// and a caller of a sign-in (no scopes) writes.
 #[tokio::test]
 async fn a_read_only_token_handle_may_not_write() {
@@ -83,7 +83,7 @@ async fn a_read_only_token_handle_may_not_write() {
     let user = auth.make_user("member").await;
 
     let read = auth.api_token(&user, &["read"]).await;
-    let reader = caller(&cx, &read, &Method::GET).await.expect("a read-only token on a GET");
+    let reader = caller(&cx, &read, ScopeNeed::Read).await.expect("a read-only token on a GET");
     let refused = try_note(&cx, &reader, "read-only").await.expect_err("a write of a read-only token");
     assert_eq!((refused.code(), &refused), ("insufficient_scope", &DataError::Scope));
     let data = cx.as_caller(&reader).expect("the data handle");
@@ -98,10 +98,10 @@ async fn a_read_only_token_handle_may_not_write() {
     assert_eq!(batch, (Err(DataError::Scope), Err(DataError::Scope)));
 
     let write = auth.api_token(&user, &["write"]).await;
-    let writer = caller(&cx, &write, &Method::POST).await.expect("a token with write");
+    let writer = caller(&cx, &write, ScopeNeed::Write).await.expect("a token with write");
     write_note(&cx, &writer, "written").await;
     let session = auth.sign_in(&user).await.access_token;
-    let own = caller(&cx, &session, &Method::GET).await.expect("a caller of a sign-in");
+    let own = caller(&cx, &session, ScopeNeed::Read).await.expect("a caller of a sign-in");
     write_note(&cx, &own, "own").await;
 }
 
@@ -126,13 +126,13 @@ async fn the_write_of_an_impersonated_caller_is_marked() {
     let actor = auth.make_superuser().await;
 
     let signed = auth.sign_in(&target).await;
-    let own = caller(&cx, &signed.access_token, &Method::POST).await.expect("a caller of a sign-in");
+    let own = caller(&cx, &signed.access_token, ScopeNeed::ReadWrite).await.expect("a caller of a sign-in");
     assert!(own.mark().is_none());
     write_note(&cx, &own, "own").await;
     assert!(marks(&auth).is_empty(), "the twin: a sign-in writes no mark");
 
     let impersonation = auth.impersonation_session(&target, &actor).await;
-    let acting = caller(&cx, &impersonation.access_token, &Method::POST).await.expect("an impersonated caller");
+    let acting = caller(&cx, &impersonation.access_token, ScopeNeed::ReadWrite).await.expect("an impersonated caller");
     assert_eq!(acting.user().id.as_str(), target.id);
     assert!(acting.mark().is_some());
     write_note(&cx, &acting, "acted").await;
@@ -148,7 +148,7 @@ async fn a_disabled_user_is_403_user_disabled() {
     let cx = context(&auth);
     let user = auth.make_user("member").await;
     let token = auth.sign_in(&user).await.access_token;
-    let held = caller(&cx, &token, &Method::GET).await.expect("the twin: a live user");
+    let held = caller(&cx, &token, ScopeNeed::Read).await.expect("the twin: a live user");
     assert_eq!(held.recheck().await, Ok(()));
 
     auth.auth().fail_next_user_change();
@@ -164,7 +164,7 @@ async fn a_disabled_user_is_403_user_disabled() {
     .expect("the disable is written");
     auth.user_changes_settled().await;
 
-    let refusal = caller(&cx, &token, &Method::GET).await.expect_err("a disabled user");
+    let refusal = caller(&cx, &token, ScopeNeed::Read).await.expect_err("a disabled user");
     assert_eq!((refusal.status(), refusal.code()), (403, "user_disabled"));
     let gone = held.recheck().await.expect_err("the recheck of a disabled user");
     assert_eq!((gone.status(), gone.code()), (401, "session_ended"));
@@ -177,8 +177,8 @@ async fn an_expired_token_is_401_token_expired() {
     let cx = context(&auth);
     let user = auth.make_user("member").await;
     let token = auth.sign_in(&user).await.access_token;
-    assert!(caller(&cx, &token, &Method::GET).await.is_ok(), "the twin: a token in its life");
+    assert!(caller(&cx, &token, ScopeNeed::Read).await.is_ok(), "the twin: a token in its life");
     auth.clock().advance(Duration::from_secs(24 * 60 * 60));
-    let refusal = caller(&cx, &token, &Method::GET).await.expect_err("an expired token");
+    let refusal = caller(&cx, &token, ScopeNeed::Read).await.expect_err("an expired token");
     assert_eq!((refusal.status(), refusal.code()), (401, "token_expired"));
 }

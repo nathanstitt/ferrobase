@@ -309,8 +309,19 @@ impl ShardError {
     }
 
     /// The refusal of an error of `Instance::open`: the code of the first [`StartRefusal`] in its causes, else
-    /// `open_failed`. The text of a cause never gives the code: a text of the app can start with any word.
+    /// `invalid_config` with its message for an `invalid_config` [`ferrobase_auth::AuthError`] (a mistake in the app's
+    /// settings that the auth load refuses), else `open_failed`. The text of a cause never gives the code: a text of the
+    /// app can start with any word.
     fn of_open(error: &anyhow::Error) -> ShardError {
+        let refused_settings = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ferrobase_auth::AuthError>())
+            .filter(|refused| refused.code == "invalid_config");
+        if let Some(refused) = refused_settings
+            && error.chain().all(|cause| cause.downcast_ref::<StartRefusal>().is_none())
+        {
+            return ShardError::new(ShardCode::InvalidConfig, refused.message.clone());
+        }
         let code = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<StartRefusal>())
@@ -1347,7 +1358,7 @@ mod tests {
     /// `..` is refused.
     #[test]
     fn a_missing_path_resolves_through_its_nearest_ancestor() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let real = std::fs::canonicalize(root.path()).unwrap();
         assert_eq!(canonical(&root.path().join("a/b/c")), Ok(real.join("a/b/c")));
         assert_eq!(canonical(root.path()), Ok(real.clone()));

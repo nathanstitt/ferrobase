@@ -395,9 +395,8 @@ fn symlink(target: &Path, link: &Path) {
 
 #[test]
 fn the_scan_skips_symbolic_links_as_the_tool_does() {
-    let root = std::env::temp_dir().join(format!("ferrobase-rc-scan-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let (inside, outside) = (root.join("root"), root.join("outside"));
+    let root = ferrobase_testlog::private_tempdir();
+    let (inside, outside) = (root.path().join("root"), root.path().join("outside"));
     for dir in [&inside, &outside] {
         std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
     }
@@ -407,7 +406,6 @@ fn the_scan_skips_symbolic_links_as_the_tool_does() {
     symlink(&outside, &inside.join("linked-dir"));
     let mut found = Vec::new();
     walk(&inside, &mut found);
-    let _ = std::fs::remove_dir_all(&root);
     assert_eq!(found, [inside.join("a.tsx")]);
     // The tool's walk takes only entries that are a directory or a file, never a link.
     let tool = read(&repo().join(TOOL));

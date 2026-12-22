@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn the_walk_skips_tests_and_dependencies() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let component = "export function A() {\n    return <p>a</p>\n}\n";
         for file in [
             "a.tsx",
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn a_tree_with_no_file_is_an_error() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         touch(root.path(), "node_modules/x/b.tsx", "export const b = 1\n");
         let mut out = Vec::new();
         assert_eq!(run(&[root.path().to_string_lossy().into_owned()], &mut out), 1);
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_run_counts_each_outcome_and_writes_the_report() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         touch(root.path(), "app/a.tsx", "export function A({ x }) {\n    const y = [x]\n    return <p>{y}</p>\n}\n");
         touch(root.path(), "app/b.tsx", "export const b = 1\n");
         touch(root.path(), "app/c.ts", "export const = ;\n");

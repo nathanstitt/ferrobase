@@ -17,7 +17,6 @@ use crate::dev;
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -38,16 +37,10 @@ const BIND_SECOND: &str = "notes.second=127.0.0.1:0/plain";
 
 /// The app of the fixture: its `packages/` and the dependencies of the example.
 fn app() -> tempfile::TempDir {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/packages"), &app.path().join("packages"));
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     app
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
 }
 
 /// `ferrobase serve` (built with `test-support`) of `app` on the HTTP port `port`, with `more` arguments and the log at
@@ -196,7 +189,7 @@ fn bind_checks_stop_the_start() {
         ("0", vec!["notes.hello=127.0.0.1:0".to_owned()], "listener_needs_tls"),
     ];
     for (port, binds, code) in cases {
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let args = listen_args(&as_strs(&binds));
         let output = exit_output(&mut serve_command(app.path(), data.path(), port, &as_strs(&args), "ferrobase=info"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -211,7 +204,7 @@ fn bind_checks_stop_the_start() {
 #[test]
 fn hello_quit() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let args = listen_args(&[BIND_HELLO]);
     let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "ferrobase=info"));
     let token = api_token(&server.server.url, data.path(), "alice");
@@ -233,7 +226,7 @@ fn hello_quit() {
 #[test]
 fn the_ready_line_has_the_js_listener() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let args = listen_args(&[BIND_HELLO, BIND_SECOND]);
     let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "ferrobase=info"));
     let (hello, second) = (server.port(HELLO), server.port("notes.second"));
@@ -253,7 +246,7 @@ fn the_ready_line_has_the_js_listener() {
 fn no_bytes_in_logs() {
     const SECRET: &str = "a secret text of the n5 session";
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let args = listen_args(&[BIND_HELLO]);
     let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "debug"));
     let token = api_token(&server.server.url, data.path(), "bob");
@@ -279,7 +272,7 @@ fn no_bytes_in_logs() {
 #[test]
 fn stop_closes_with_the_reply() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let args = listen_args(&[BIND_HELLO]);
     let server = Logged::start(serve_command(app.path(), data.path(), "0", &as_strs(&args), "ferrobase=info"));
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -359,7 +352,7 @@ fn settings_have_their_bounds() {
     );
     assert_eq!((defaults.wait.as_millis(), defaults.call_limit.as_millis(), defaults.frame.as_millis()), (5_000, 10_000, 60_000));
 
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["config", "show", "--data", dir.path().to_str().unwrap(), "--public-url", PUBLIC_URL]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -471,7 +464,7 @@ fn loopback_key() -> ThrottleKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wrong_token_counts_in_t() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO], ListenerSettings::default()).await;
     let throttle = server.throttle();
     let key = loopback_key();
@@ -526,7 +519,7 @@ async fn greet_and_quit(server: &InProcess, client: &mut Client, ended: &mut tok
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn caps_and_class_l_hold_for_a_js_listener() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let listeners = ListenerSettings { max_connections: 1, ..ListenerSettings::default() };
     let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO], listeners).await;
     let handle = server.handle();
@@ -564,7 +557,7 @@ async fn caps_and_class_l_hold_for_a_js_listener() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_address_cap_holds_for_a_js_listener() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let listeners = ListenerSettings { max_per_address: 1, ..ListenerSettings::default() };
     let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO], listeners).await;
     let handle = server.handle();
@@ -590,7 +583,7 @@ async fn the_address_cap_holds_for_a_js_listener() {
 /// twin, after the first closed, gets `SECOND`. `refused` gives the refusals of the open cap and of the address cap.
 async fn one_cap_for_all_names(listeners: ListenerSettings, refused_counts: (u64, u64)) {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = InProcess::start(app.path(), data.path(), &[BIND_HELLO, BIND_SECOND], listeners).await;
     let handle = server.handle();
     let mut ended = handle.ended();
@@ -709,7 +702,7 @@ fn events<'a>(log: &'a [Value], event: &str) -> Vec<&'a Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn swap_closes_idle_at_once_and_busy_after_its_call() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO]);
     let port = server.port(HELLO);
     let mut idle = Client::connect(port).await;
@@ -742,7 +735,7 @@ async fn swap_closes_idle_at_once_and_busy_after_its_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_connection_runs_the_new_code() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO]);
     let port = server.port(HELLO);
     let mut before = Client::connect(port).await;
@@ -768,7 +761,7 @@ async fn a_new_connection_runs_the_new_code() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_listener_closes_new_connections() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO, BIND_SECOND]);
     let second = server.port("notes.second");
     let mut open = Client::connect(second).await;
@@ -794,7 +787,7 @@ async fn a_dropped_listener_closes_new_connections() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_added_listener_is_not_bound() {
     let app = app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let mut server = Swapping::start(app.path(), data.path(), &[BIND_HELLO]);
     assert!(server.ready["listeners"].get("notes.third").is_none(), "{}", server.ready);
     server.swap(app.path());

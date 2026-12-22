@@ -20,7 +20,7 @@ use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
 use ferrobase_build::{ClientPackages, read_help_topics};
 use ferrobase_data::PackageName;
-use ferrobase_js::PackageConfig;
+use ferrobase_js::{PackageConfig, ScopeNeed};
 
 use crate::app::App;
 use crate::files_http::insecure_bearer;
@@ -147,7 +147,7 @@ async fn answer(State(routes): State<Arc<HelpRoutes>>, ConnectInfo(peer): Connec
 }
 
 /// The checks of a request, in the order of the other core routes: the caller source, the plain HTTP rule, the bearer and
-/// its scope for `GET`. Only a signed-in user passes.
+/// the scope `read` (the answer carries data). Only a signed-in user passes.
 async fn admit(routes: &HelpRoutes, parts: &axum::http::request::Parts, peer: IpAddr) -> Result<(), Box<Response>> {
     let headers = &parts.headers;
     if let Err(refusal) = routes.caller.admit(peer, forwarded_for(headers).as_deref()) {
@@ -159,7 +159,7 @@ async fn admit(routes: &HelpRoutes, parts: &axum::http::request::Parts, peer: Ip
     let Some(token) = bearer(headers)? else {
         return Err(Box::new(refuse(401, "invalid_token", "sign in to read the help values")));
     };
-    caller_with(routes.caller.as_ref(), &token, &parts.method).await?;
+    caller_with(routes.caller.as_ref(), &token, ScopeNeed::Read).await?;
     Ok(())
 }
 

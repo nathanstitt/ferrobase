@@ -6,7 +6,6 @@
 //! failure path of a read only.
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,8 +40,7 @@ impl ConnThrottle for AdmitAll {
 
 /// A context of an active `mailproto` on a real database, with `bound`.
 fn context(bound: BTreeMap<String, BoundListener>) -> (Arc<PackageContext>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("dir");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     let package = PackageName::parse("mailproto").expect("name");
     let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));

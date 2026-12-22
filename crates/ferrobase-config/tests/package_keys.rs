@@ -76,7 +76,7 @@ fn k1_a_bad_key_a_repeated_key_and_a_repeated_package_are_refused() {
 #[test]
 fn k2_values_from_env_file_and_package_json() {
     let registry = registry();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let from_env = with_env("FERROBASE_PKG_CRM_SYNC_DAYS");
     from_env.check(&registry).unwrap();
     assert_eq!(
@@ -97,7 +97,7 @@ fn k2_values_from_env_file_and_package_json() {
 #[test]
 fn k3_an_undeclared_key_of_an_added_package_stops() {
     let registry = registry();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let error = with_env("FERROBASE_PKG_CRM_SYNC_DAYZ").check_packages(&registry).unwrap_err();
     assert!(error.message.contains("FERROBASE_PKG_CRM_SYNC_DAYZ"), "{error}");
     let error = with_file(dir.path(), "pkg.crm.other = 1\n").check_packages(&registry).unwrap_err();
@@ -121,7 +121,7 @@ fn k3_an_undeclared_key_of_an_added_package_stops() {
 #[test]
 fn k4_a_key_of_another_package_warns() {
     let registry = registry();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let from_file = with_file(dir.path(), "pkg.mail.port = 25\n").check_packages(&registry).unwrap();
     assert_eq!(from_file.len(), 1);
     assert_eq!(from_file[0].code, "unknown_package_setting");
@@ -135,7 +135,7 @@ fn k4_a_key_of_another_package_warns() {
 #[test]
 fn k5_the_early_check_skips_pkg() {
     let registry = Registry::new(test_keys()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let layers = Layers {
         env: env(&[("FERROBASE_PKG_CRM_X", "1")]),
         file: Some(file(dir.path(), "pkg.crm.syncDays = 1\n")),
@@ -151,7 +151,7 @@ fn k5_the_early_check_skips_pkg() {
 #[test]
 fn k6_a_secret_is_refused_in_the_file_a_flag_and_package_json() {
     let registry = registry();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let error = with_file(dir.path(), "pkg.crm.apiKey = \"x\"\n").check_packages(&registry).unwrap_err();
     assert!(error.message.contains("pkg.crm.apiKey") && error.message.contains("is a secret"), "{error}");
     assert!(!error.message.contains("\"x\""));
@@ -173,7 +173,7 @@ fn k6_a_secret_is_refused_in_the_file_a_flag_and_package_json() {
 #[test]
 fn k8_a_value_on_the_section_pkg_is_an_error() {
     let registry = registry();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let error = with_file(dir.path(), "pkg = 1\n").check_packages(&registry).unwrap_err();
     assert!(error.message.contains("pkg"), "{error}");
     let error = with_file(dir.path(), "pkg.crm = 1\n").check_packages(&registry).unwrap_err();
@@ -224,7 +224,7 @@ fn env_names_of_dotted_keys() {
 fn a_toml_table_gives_the_dotted_key() {
     let mut registry = Registry::new(test_keys()).unwrap();
     registry.add_package_keys("mailproto", &keys(&["relay.host"])).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let layers = with_file(dir.path(), "[pkg.mailproto.relay]\nhost = \"smtp.test\"\n");
     assert_eq!(layers.check_packages(&registry).unwrap(), vec![]);
     let (value, source) = text(layers.raw(&registry, "pkg.mailproto.relay.host"));
@@ -237,7 +237,7 @@ fn a_toml_table_gives_the_dotted_key() {
 #[test]
 fn k6_the_early_check_still_refuses_a_core_secret_in_the_file() {
     let registry = registry();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let layers = with_file(dir.path(), "probe.secret = \"x\"\n");
     assert!(layers.check(&registry).unwrap_err().message.contains("is a secret"));
 }

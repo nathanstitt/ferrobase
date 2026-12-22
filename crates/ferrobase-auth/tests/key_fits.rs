@@ -26,12 +26,6 @@ fn env_of(value: Option<&str>) -> EnvValues {
     EnvValues::new(process.into_iter().collect::<BTreeMap<_, _>>(), BTreeMap::new())
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
-    dir
-}
-
 fn write_key_file(dir: &Path, byte: u8) {
     let path = dir.join("secret.key");
     std::fs::write(&path, [byte; 32]).expect("write the key file");
@@ -40,7 +34,7 @@ fn write_key_file(dir: &Path, byte: u8) {
 
 /// A data directory with a database that key `bound_to` made (a TOTP row), or a database with no keyed row.
 fn data_dir(bound_to: Option<u8>) -> (tempfile::TempDir, PathBuf) {
-    let dir = private_dir();
+    let dir = ferrobase_testlog::private_tempdir();
     let db_dir = dir.path().join("db");
     let database = Database::open(&db_dir, Schema::default(), Options::default()).expect("open the database");
     database.with_writer(|conn| conn.execute_batch(SIGNING_KEYS)).expect("the writer").expect("make _signing_keys");

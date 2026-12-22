@@ -274,7 +274,7 @@ fn check_order_refuses_each_problem_with_its_error() {
 
 #[test]
 fn an_invalid_order_is_the_query_error_invalid_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let error = db.query_ordered(&alice(), &items(), None, &[asc_last("data")], &Extent::All).unwrap_err();
     assert_eq!(error, QueryError::InvalidOrder(OrderError::NotOrderable { field: "data".into() }));
@@ -304,7 +304,7 @@ fn sample(db: &Database) {
 
 #[test]
 fn a_limit_with_a_tie_at_its_end_returns_the_whole_tie_and_the_end_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let window = ordered(&db, &alice(), &[asc_last("title")], &Extent::Limit(3));
@@ -323,7 +323,7 @@ fn a_limit_with_a_tie_at_its_end_returns_the_whole_tie_and_the_end_value() {
 
 #[test]
 fn fewer_rows_than_the_limit_give_an_open_window_and_all_gives_every_row_in_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let window = ordered(&db, &alice(), &[asc_last("title")], &Extent::Limit(7));
@@ -344,7 +344,7 @@ fn fewer_rows_than_the_limit_give_an_open_window_and_all_gives_every_row_in_orde
 
 #[test]
 fn descending_and_nulls_first_and_last_order_the_window() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let cases = [
@@ -378,7 +378,7 @@ fn descending_and_nulls_first_and_last_order_the_window() {
 /// full order with its whole tie at the end, and the window of a null end holds exactly the null rows.
 #[test]
 fn windows_over_a_sort_field_with_nulls_are_prefixes_of_the_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let titles = [None, None, None, Some("a"), Some("a"), Some("b"), Some("c"), Some("c"), Some("d")];
     let ops =
@@ -429,7 +429,7 @@ fn scalar_of(end: &WindowEnd) -> Scalar {
 
 #[test]
 fn a_filter_and_an_order_work_together() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let filter = expr(json!({ "owner": { "_neq": test_id("bob") } }));
@@ -445,7 +445,7 @@ fn a_filter_and_an_order_work_together() {
 
 #[test]
 fn a_hidden_field_sorts_as_null_for_the_user_who_cannot_read_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let order = [asc_last("secret")];
@@ -468,8 +468,8 @@ fn a_hidden_field_sorts_as_null_for_the_user_who_cannot_read_it() {
 
 #[test]
 fn the_order_of_a_user_does_not_depend_on_the_values_hidden_from_that_user() {
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
+    let first = ferrobase_testlog::private_tempdir();
+    let second = ferrobase_testlog::private_tempdir();
     let (db, other) = (open(first.path()), open(second.path()));
     sample(&db);
     // The same rows, with other secrets in bob's rows (hidden from alice), in reverse order.
@@ -495,7 +495,7 @@ fn the_order_of_a_user_does_not_depend_on_the_values_hidden_from_that_user() {
 
 #[test]
 fn a_field_hidden_in_every_row_cannot_order_and_an_admin_orders_by_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let error = db.query_ordered(&alice(), &items(), None, &[asc_last("grade")], &Extent::All).unwrap_err();
@@ -507,7 +507,7 @@ fn a_field_hidden_in_every_row_cannot_order_and_an_admin_orders_by_it() {
 
 #[test]
 fn a_dependent_collection_gives_the_rows_that_its_rule_allows_in_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let member = |id: &str, project: &str, who: &str| Op::Insert {
         collection: name("members"),
@@ -550,7 +550,7 @@ fn many(db: &Database, count: usize, title: &str) {
 
 #[test]
 fn every_snapshot_holds_at_most_ten_thousand_rows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     many(&db, MAX_SNAPSHOT_ROWS, "t");
     assert_eq!(db.query(&alice(), &items(), None).unwrap().rows.len(), MAX_SNAPSHOT_ROWS);
@@ -578,7 +578,7 @@ fn every_snapshot_holds_at_most_ten_thousand_rows() {
 
 #[test]
 fn a_filter_that_the_range_would_take_past_the_node_limit_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     // 1 + 85 * 3 = 256 nodes: the largest filter. The range adds up to 8 nodes.
@@ -611,7 +611,7 @@ fn a_filter_that_the_range_would_take_past_the_node_limit_is_refused() {
 /// values as text, numbers, booleans and dates, each with null first and last.
 #[test]
 fn the_comparator_and_the_sql_give_the_literal_orders() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let parent = |id: &str| Op::Insert { collection: name("parents"), row: row(&[("id", text(id))]) };
     db.write(&alice(), vec![parent(&test_id("P")), parent(&test_id("p")), parent(&test_id("p1")), parent(&test_id("q"))]).unwrap();
@@ -696,7 +696,7 @@ fn text_orders_by_code_point_which_differs_from_utf16_above_u_ffff() {
     let a = row(&[("id", text(&test_id("1"))), ("title", text(private_use))]);
     let b = row(&[("id", text(&test_id("2"))), ("title", text(emoji))]);
     assert_eq!(compare_rows(&[asc_last("title")], &a, &b), Ordering::Less);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     db.write(
         &alice(),
@@ -756,7 +756,7 @@ fn sorted_ids(rows: &[Row]) -> Vec<String> {
 
 #[test]
 fn a_window_query_puts_a_range_on_a_bool_an_enum_and_a_relation_where_a_client_filter_cannot() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     kinds(&db);
     let filter = expr(json!({ "owner": { "_neq": test_id("nobody") } }));
@@ -793,7 +793,7 @@ fn a_window_query_puts_a_range_on_a_bool_an_enum_and_a_relation_where_a_client_f
 
 #[test]
 fn a_window_query_checks_the_client_filter_the_order_and_the_end_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     kinds(&db);
     let window = |field: &str, end: WindowEnd| Window { order: vec![asc_last(field)], end };
@@ -817,7 +817,7 @@ fn a_window_query_checks_the_client_filter_the_order_and_the_end_value() {
 
 #[test]
 fn a_window_query_on_a_hidden_first_term_reads_the_masked_value_for_each_user() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     for who in [alice(), bob()] {
@@ -838,7 +838,7 @@ fn a_window_query_on_a_hidden_first_term_reads_the_masked_value_for_each_user() 
 
 #[test]
 fn a_window_query_on_a_dependent_collection_follows_its_rule() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let member = Op::Insert {
         collection: name("members"),

@@ -1,59 +1,62 @@
 #!/bin/sh
-# Production code makes each temporary directory with the helper `private_tempdir` (src/private_temp.rs of its crate),
-# mode 0700. `tempfile::tempdir()`, `TempDir::new()` and `Builder::tempdir()` give the directory the mode of the umask
-# (0755 under 022), in the world-readable /tmp. This check fails when the src/ of a crate calls one of them outside
-# private_temp.rs.
+# Each temporary directory has mode 0700. `tempfile::tempdir()`, `TempDir::new()`, `Builder::tempdir()` and
+# `Builder::make()` give the directory (or file) the mode of the umask (0755 under 022), in the world-readable /tmp, and
+# so does a directory made by hand under `std::env::temp_dir()`. Another user of the machine could then read the
+# databases and keys in it.
 #
-# Test code is not checked yet (a later sweep): the check ignores tests/, benches/ and examples/ directories, the files
-# tests.rs and test_support.rs, and each item after an attribute `#[cfg(...)]` that names test (`cfg(test)`,
-# `cfg(any(test, ...))`, `cfg(feature = "test-support")`), but not `cfg(not(test))`. A module file that only a
-# `test-support` attribute in another file turns on is still checked.
+# - Production code makes each temporary directory with `private_tempdir` (src/private_temp.rs of its crate).
+# - Test code (tests/, benches/, examples/, `#[cfg(test)]` and `test-support` code in src/) makes each one with
+#   `ferrobase_testlog::private_tempdir`, `private_tempdir_in`, `private_tempdir_with_prefix` or
+#   `private_tempdir_in_with_prefix` (crates/ferrobase-testlog/src/temp.rs).
+#
+# The check fails when a .rs file of any crate under crates/ (other than those helper files) calls a tempfile function
+# that makes a directory, calls a bare `tempdir(` (an import or a local wrapper of it), or names `temp_dir`. A comment
+# line is not checked. A use of `temp_dir` that makes no directory with the mode of the umask (a path to compare, the
+# path of an error, a parent made private and checked) is in `allowed` below: its file and its line with no indent. A
+# changed line is checked again. tools/check-private-tempdir-test.sh is the test of this check.
 #
 # Usage: tools/check-private-tempdir.sh [root]; the root is the repository by default.
 set -eu
 
 root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 
+allowed='
+crates/ferrobase-convert/src/read_limit.rs|let found = system::read_dirs(Path::new("/etc/fonts"), Path::new("/usr/share/fontconfig"), &std::env::temp_dir());
+crates/ferrobase-build/src/schema_bundle.rs|crate::private_temp::private_tempdir("ferrobase-schema-").map_err(io("create", std::env::temp_dir()))
+crates/ferrobase-build/src/manifest_bundle.rs|crate::private_temp::private_tempdir("ferrobase-manifest-").map_err(io("create", std::env::temp_dir()))
+crates/ferrobase-build/tests/routes.rs|assert_no_machine_path(&files, &[app.path(), out.path(), &std::env::temp_dir()]);
+crates/ferrobase-build/tests/output.rs|assert_no_path(&a, &[first_root.path(), second_root.path(), &std::env::temp_dir()]);
+crates/ferrobase-build/tests/native_hermes.rs|let mut paths = vec![work.path().to_path_buf(), work.path().canonicalize().unwrap(), std::env::temp_dir()];
+crates/ferrobase-build/tests/native_hermes.rs|paths.push(std::env::temp_dir().canonicalize().unwrap());
+crates/ferrobase/tests/build_command.rs|let temp = std::env::temp_dir();
+crates/ferrobase/tests/common/dev.rs|let parent = std::env::temp_dir().join(format!("ferrobase-shared-native-{uid}"));
+'
+export allowed
+
 found=$(
-    find "$root/crates" -path '*/src/*' -name '*.rs' \
-        ! -path '*/tests/*' ! -path '*/benches/*' ! -path '*/examples/*' \
-        ! -name tests.rs ! -name test_support.rs ! -name private_temp.rs -print |
+    find "$root/crates" -name '*.rs' -print |
         sort |
         while IFS= read -r file; do
-            awk -v file="${file#"$root"/}" '
-                # The item after a test attribute is skipped: one line when it ends with ";", when it ends with "," and
-                # closes each brace that it opens (a struct field, a field of a struct literal, an argument), or when
-                # it closes each brace that it opens; a module at the top runs to the end of the file
-                # (clippy::items_after_test_module, and a string of its tests can hold a line "}"); else up to the line
-                # "}" at the indent of the attribute.
-                function starts_item(line,    opened, closed) {
-                    opened = gsub(/\{/, "{", line)
-                    closed = gsub(/\}/, "}", line)
-                    if (line ~ /;[[:space:]]*$/ || (opened > 0 && opened == closed)) { skip = 0; return }
-                    if (line ~ /,[[:space:]]*$/ && opened == closed) { skip = 0; return }
-                    if (indent == "" && line ~ /^(pub(\([^)]*\))? )?mod /) { skip = 3; return }
-                    skip = 2
-                }
-                skip == 3 { next }
-                skip == 2 {
-                    if ($0 ~ ("^" indent "}")) { skip = 0 }
-                    next
-                }
-                skip == 1 {
-                    if ($0 ~ /^[[:space:]]*(#\[|\/\/|$)/) { next }
-                    starts_item($0)
-                    next
-                }
-                /^[[:space:]]*#\[cfg(_attr)?\(.*test/ && !/not\(test\)/ {
-                    match($0, /^[[:space:]]*/)
-                    indent = substr($0, 1, RLENGTH)
-                    rest = $0
-                    sub(/^[[:space:]]*#\[[^]]*\][[:space:]]*/, "", rest)
-                    if (rest == "") { skip = 1 } else { starts_item(rest) }
-                    next
+            rel=${file#"$root"/}
+            crate=${rel#crates/}
+            crate=${crate%%/*}
+            # Only the exact helper files, not another file of the same name.
+            if [ "$rel" = "crates/$crate/src/private_temp.rs" ] || [ "$rel" = "crates/ferrobase-testlog/src/temp.rs" ]; then
+                continue
+            fi
+            awk -v file="$rel" '
+                BEGIN {
+                    n = split(ENVIRON["allowed"], lines, "\n")
+                    for (i = 1; i <= n; i++) {
+                        if (lines[i] != "") { allow[lines[i]] = 1 }
+                    }
                 }
                 /^[[:space:]]*\/\// { next }
-                /tempfile::tempdir[[:space:]]*\(|tempdir_in[[:space:]]*\(|TempDir::(new|new_in|with_prefix|with_prefix_in|with_suffix|with_suffix_in)[[:space:]]*\(|\.tempdir[[:space:]]*\(/ {
+                /tempfile::tempdir[[:space:]]*\(|(^|[^[:alnum:]_])tempdir_in[[:space:]]*\(|TempDir::(new|new_in|with_prefix|with_prefix_in|with_suffix|with_suffix_in)[[:space:]]*\(|\.tempdir[[:space:]]*\(|(^|[^[:alnum:]_.:])tempdir[[:space:]]*\(|\.make(_in)?[[:space:]]*\(([^()|]*,[[:space:]]*)?(move[[:space:]]+)?\||(^|[^[:alnum:]_])temp_dir([^[:alnum:]_]|$)/ {
+                    text = $0
+                    sub(/^[[:space:]]+/, "", text)
+                    sub(/[[:space:]]+$/, "", text)
+                    if ((file "|" text) in allow) { next }
                     print file ":" FNR ": " $0
                 }
             ' "$file"
@@ -62,7 +65,7 @@ found=$(
 
 if [ -n "$found" ]; then
     echo "$found" >&2
-    echo "error: production code makes a temporary directory with the mode of the umask; use private_tempdir (src/private_temp.rs of the crate), mode 0700" >&2
+    echo "error: a temporary directory gets the mode of the umask; production code uses private_tempdir (src/private_temp.rs of the crate), test code uses ferrobase_testlog::private_tempdir (mode 0700)" >&2
     exit 1
 fi
-echo "each temporary directory of production code is made by private_tempdir"
+echo "each temporary directory is made with mode 0700"

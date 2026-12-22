@@ -2,8 +2,8 @@
 //! be reversed when its file is gone; a ledger of an older format stops the runner before it writes.
 use ferrobase_data::PackageName;
 use ferrobase_migrate::{
-    DataStep, Direction, LedgerEntry, MigrationFile, PackageMigrations, RunError, down_section, file_checksum, ledger, parse, parse_down,
-    up, up_with,
+    DataStep, Direction, LedgerEntry, MigrationFile, PackageMigrations, RunError, down_in, down_section, file_checksum, ledger, parse,
+    parse_down, status, up, up_with,
 };
 use rusqlite::Connection;
 
@@ -114,8 +114,7 @@ fn a_data_step_with_a_down_and_no_module_is_refused() {
 
 #[test]
 fn an_old_ledger_stops_the_runner() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("old.sqlite");
     {
         let conn = ferrobase_data::connection::open(&path).expect("open");
@@ -134,6 +133,56 @@ fn an_old_ledger_stops_the_runner() {
     assert!(matches!(ledger(&conn), Err(RunError::LedgerOldFormat)));
     drop(conn);
     assert_eq!(std::fs::read(&path).expect("bytes"), before, "the database file is unchanged");
+}
+
+/// The text of the current ledger (`LEDGER` of run.rs, private there) and one row of the built-in package as an older
+/// Ferrobase named it: `core`.
+const OLD_BUILTIN_LEDGER: &str = "CREATE TABLE _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL, down TEXT, down_step TEXT, data_step INTEGER NOT NULL CHECK (data_step IN (0, 1)), PRIMARY KEY (package, name)) STRICT;
+INSERT INTO _migrations (package, name, checksum, applied_at, down, down_step, data_step) VALUES ('core', '0001_users.sql', 'x', 0, NULL, NULL, 0);";
+
+/// A built-in package with one file, as the binary always gives it.
+fn builtin() -> PackageMigrations {
+    let file = MigrationFile::new("0001_users.sql", format!("{HEADER}-- up\nCREATE TABLE users (id TEXT PRIMARY KEY) STRICT;\n"));
+    PackageMigrations { package: PackageName::builtin(), files: vec![file], private_tables: None }
+}
+
+/// A 0700 directory with a file database that holds the ledger of an older Ferrobase.
+fn old_builtin_database() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = ferrobase_testlog::private_tempdir();
+    let path = dir.path().join("old.sqlite");
+    ferrobase_data::connection::open(&path).expect("open").execute_batch(OLD_BUILTIN_LEDGER).expect("old ledger");
+    (dir, path)
+}
+
+fn assert_old_builtin(error: &RunError) {
+    assert_eq!(error.code(), "ledger_old_builtin_name", "{error}");
+    let message = error.to_string();
+    assert!(message.contains("older Ferrobase"), "{message}");
+    assert!(message.contains("fresh data directory"), "{message}");
+}
+
+/// A ledger with rows and none of the built-in package `ferrobase` was made by an older Ferrobase, whose built-in package
+/// was named `core`: each entry of the runner that has the built-in set refuses it and writes nothing.
+#[test]
+fn an_old_builtin_ledger_stops_the_runner() {
+    let (_dir, path) = old_builtin_database();
+    let before = std::fs::read(&path).expect("bytes");
+    let mut conn = ferrobase_data::connection::open(&path).expect("open");
+    let set = [builtin(), package(vec![init_with_down()])];
+    assert_old_builtin(&up(&mut conn, &set).expect_err("old ledger"));
+    assert_old_builtin(&status(&conn, &set).expect_err("old ledger"));
+    assert_old_builtin(&down_in(&mut conn, &package(vec![init_with_down()]), None, None, &builtin()).expect_err("old ledger"));
+    drop(conn);
+    assert_eq!(std::fs::read(&path).expect("bytes"), before, "the database file is unchanged");
+}
+
+/// The twin: with no built-in package in the run, the same ledger is read (only tests run so).
+#[test]
+fn a_package_ledger_with_no_builtin_run_is_read() {
+    let (_dir, path) = old_builtin_database();
+    let mut conn = ferrobase_data::connection::open(&path).expect("open");
+    let applied = up(&mut conn, &[package(vec![init_with_down()])]).expect("not refused");
+    assert_eq!(applied.len(), 1, "{applied:?}");
 }
 
 #[test]

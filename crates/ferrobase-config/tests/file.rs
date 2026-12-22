@@ -15,7 +15,7 @@ fn euid() -> u32 {
 
 #[test]
 fn c1_leaves_become_dotted_keys() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("ferrobase.toml");
     write(
         &path,
@@ -35,7 +35,7 @@ fn c1_leaves_become_dotted_keys() {
 
 #[test]
 fn c2_other_types_are_refused_with_the_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     for (text, key) in [("a.b = inf\n", "a.b"), ("a.b = 1979-05-27\n", "a.b"), ("a.b = [1, 2]\n", "a.b"), ("[[a.b]]\nc = 1\n", "a.b")] {
         let path = dir.path().join("f.toml");
         write(&path, text, 0o600);
@@ -46,7 +46,7 @@ fn c2_other_types_are_refused_with_the_key() {
 
 #[test]
 fn c3_a_file_that_others_can_write_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("ferrobase.toml");
     for mode in [0o664, 0o646, 0o666] {
         write(&path, "a.b = 1\n", mode);
@@ -59,7 +59,7 @@ fn c3_a_file_that_others_can_write_is_refused() {
 
 #[test]
 fn c4_owner_and_link_checks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("real.toml");
     write(&path, "a.b = 1\n", 0o644);
     let other = euid().wrapping_add(1).max(1);
@@ -75,7 +75,7 @@ fn c4_owner_and_link_checks() {
 
 #[test]
 fn c5_size_limit_and_no_text_in_messages() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("big.toml");
     let mut text = String::from("a.b = \"");
     text.push_str(&"x".repeat(1024 * 1024));
@@ -93,7 +93,7 @@ fn c5_size_limit_and_no_text_in_messages() {
 
 #[test]
 fn c6_find_reads_the_default_or_the_given_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     assert!(ConfigFile::find(dir.path(), None).unwrap().is_none());
     write(&dir.path().join("ferrobase.toml"), "a.b = 1\n", 0o600);
     // The table `a` has an entry of its own beside its leaf `a.b`.
@@ -104,7 +104,7 @@ fn c6_find_reads_the_default_or_the_given_file() {
 
 #[test]
 fn c7_a_fifo_and_a_link_to_a_link_are_refused_with_no_wait() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let fifo = dir.path().join("fifo.toml");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     let error = ConfigFile::read(&fifo).err().unwrap();
@@ -121,7 +121,7 @@ fn c7_a_fifo_and_a_link_to_a_link_are_refused_with_no_wait() {
 
 #[test]
 fn c8_a_quoted_dot_key_and_a_table_key_do_not_merge() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("ferrobase.toml");
     write(&path, "\"a.b\" = 1\n[a]\nb = 2\n", 0o600);
     let error = ConfigFile::read(&path).err().unwrap();
@@ -131,7 +131,7 @@ fn c8_a_quoted_dot_key_and_a_table_key_do_not_merge() {
 /// Final review M2: the messages of the reader do not print a name that is not of the form of a key.
 #[test]
 fn c10_a_name_that_is_not_a_key_is_not_printed_by_the_reader() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("ferrobase.toml");
     let marker = "sk_live_MARKER_7c55";
     for (text, what) in [
@@ -151,7 +151,7 @@ fn c10_a_name_that_is_not_a_key_is_not_printed_by_the_reader() {
 
 #[test]
 fn c12_a_float_is_read_as_its_text() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("ferrobase.toml");
     write(&path, "[probe]\nhost = 0.25\n", 0o600);
     let file = ConfigFile::read(&path).unwrap();
@@ -172,7 +172,7 @@ fn c12_a_float_is_read_as_its_text() {
 /// limit of the rule, named in the message.
 #[test]
 fn g1_a_checked_file_with_a_rule() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let key = FileRule { max_bytes: 100, private: true };
     let path = dir.path().join("key.pem");
@@ -233,7 +233,7 @@ fn g1_a_checked_file_with_a_rule() {
 
 #[test]
 fn c9_a_dangling_link_is_not_called_a_link_to_a_link() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let link = dir.path().join("ferrobase.toml");
     std::os::unix::fs::symlink(dir.path().join("gone.toml"), &link).unwrap();
     let error = ConfigFile::read(&link).err().unwrap();

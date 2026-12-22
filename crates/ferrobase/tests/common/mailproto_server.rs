@@ -87,17 +87,10 @@ pub struct MailServer {
     data: tempfile::TempDir,
 }
 
-/// A temporary directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// The app of `options`: a `package.json` (with `mailproto` when the options name it), the dependencies of the example,
 /// and the JS package `mail` when the options ask for it.
 fn mail_app(options: &MailServerOptions) -> tempfile::TempDir {
-    let app = private_dir();
+    let app = ferrobase_testlog::private_tempdir();
     let packages: Vec<&str> = if options.name_mailproto { vec!["mailproto"] } else { Vec::new() };
     std::fs::write(app.path().join("package.json"), json!({"ferrobase": {"packages": packages}}).to_string()).unwrap();
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
@@ -122,7 +115,7 @@ impl MailServer {
     /// Starts `ferrobase-test serve` of the app of `options` and waits for its ready line.
     pub fn start(options: MailServerOptions) -> MailServer {
         let app = mail_app(&options);
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let mut command = ferrobase_test(&[
             "serve",
             "--app",

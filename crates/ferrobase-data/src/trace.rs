@@ -5,9 +5,15 @@
 //! or that runs in a span (a `write`, a hook call) does not see the events of a worker thread (the writer, a runtime
 //! thread, the blocking pool) unless the worker runs in the context of the caller. The caller captures its context and
 //! the worker runs its work for that caller inside it.
+//!
+//! A context, and the future of [`TraceContext::instrument`], also drop their span in the captured dispatcher (fix I).
+//! When the last handle of a span drops, the registry of the span releases the parent of the span through the default
+//! dispatcher of the thread, not through itself. A context dropped on a worker with another default would send that
+//! release to a dispatcher that does not know the id (a panic, or an early close of an unrelated span with the same
+//! id), and the registry of the span would never close the parent.
 use std::future::Future;
 
-use tracing::instrument::{Instrument, WithSubscriber};
+use tracing::instrument::{Instrument, Instrumented};
 use tracing::{Dispatch, Span};
 
 /// The dispatcher and the span of the thread that captures it.
@@ -55,15 +61,18 @@ impl TraceContext {
         Entered { _span: self.span.enter(), _default: default }
     }
 
-    /// `work`, whose each poll runs with the captured dispatcher and in the captured span.
-    pub fn instrument<F: Future>(&self, work: F) -> impl Future<Output = F::Output> {
-        let work = work.instrument(self.span.clone());
-        let dispatch = self.dispatch.clone();
-        async move {
-            match dispatch {
-                Some(dispatch) => work.with_subscriber(dispatch).await,
-                None => work.await,
-            }
+    /// `work`, whose each poll and whose drop run with the captured dispatcher and in the captured span.
+    pub fn instrument<F: Future>(&self, work: F) -> ferrobase_spawn::Dispatched<Instrumented<F>> {
+        ferrobase_spawn::dispatched(self.dispatch.clone(), work.instrument(self.span.clone()))
+    }
+}
+
+impl Drop for TraceContext {
+    /// Drops the span in the captured dispatcher: see the module doc.
+    fn drop(&mut self) {
+        if let Some(dispatch) = &self.dispatch {
+            let span = std::mem::replace(&mut self.span, Span::none());
+            tracing::dispatcher::with_default(dispatch, || drop(span));
         }
     }
 }
@@ -76,7 +85,39 @@ pub struct Entered<'a> {
 
 #[cfg(test)]
 mod tests {
+    use ferrobase_testlog::closing;
+
     use super::TraceContext;
+
+    /// Under `dispatch`: an `outer` span, an `inner` child, and `carry` called in `inner`. Both spans are dropped, so the
+    /// result of `carry` holds the last handle of `inner`.
+    fn in_inner<T>(dispatch: &tracing::Dispatch, carry: impl FnOnce() -> T) -> T {
+        tracing::dispatcher::with_default(dispatch, || {
+            let outer = tracing::info_span!("outer");
+            let inner = outer.in_scope(|| tracing::info_span!("inner"));
+            inner.in_scope(carry)
+        })
+    }
+
+    /// Fix I: a context dropped on a thread with another default (none here) closes `inner`; the registry releases
+    /// `outer` through the default of that thread unless the context drops its span in its own dispatch.
+    #[test]
+    fn a_context_dropped_on_another_thread_closes_its_parent_in_its_dispatch() {
+        let (dispatch, closed) = closing();
+        let context = in_inner(&dispatch, TraceContext::capture);
+        ferrobase_spawn::spawn_thread(move || drop(context)).join().expect("the thread ends");
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the context closes the span and its parent");
+    }
+
+    /// Fix I: as above, for the future of `instrument`, polled to its end and dropped by a runtime outside the dispatch.
+    #[test]
+    fn an_instrumented_future_dropped_on_another_thread_closes_its_parent_in_its_dispatch() {
+        let (dispatch, closed) = closing();
+        let future = in_inner(&dispatch, || TraceContext::capture().instrument(async {}));
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
+        runtime.block_on(future);
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the context closes the span and its parent");
+    }
 
     #[test]
     fn a_thread_with_no_subscriber_gives_no_dispatcher() {

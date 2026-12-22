@@ -129,7 +129,7 @@ fn key_sources_fail_closed() {
         (".env, 31 bytes", file_env(&short), short.clone()),
         (".env, not base64url", file_env(&bad), bad.clone()),
     ] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = ferrobase_testlog::private_tempdir();
         let before = snapshot(dir.path());
         let error = load_key(dir.path(), &env).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
         assert_names(&error.message, "FERROBASE_SECRET_KEY", &[&secret]);
@@ -137,7 +137,7 @@ fn key_sources_fail_closed() {
     }
     // The positive controls of the environment: a right key from each.
     for env in [process_env(&key_text(1)), file_env(&key_text(1))] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = ferrobase_testlog::private_tempdir();
         let (_key, source) = load_key(dir.path(), &env).expect("a right key");
         assert!(matches!(source, KeySource::Env | KeySource::EnvFile), "{source:?}");
         assert!(snapshot(dir.path()).is_empty(), "a key file was made beside a key of the environment");
@@ -165,20 +165,20 @@ fn key_sources_fail_closed() {
         }),
     ];
     for (case, make) in cases {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = ferrobase_testlog::private_tempdir();
         let path = make(dir.path());
         let before = snapshot(dir.path());
         let error = load_key(dir.path(), &no_env()).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
         assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&[9_u8; 32])]);
         assert_eq!(snapshot(dir.path()), before, "{case}: a file was made or changed");
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     write_key_file(dir.path(), &[9; 32], 0o600);
     let (_key, source) = load_key(dir.path(), &no_env()).expect("a right key file");
     assert_eq!(source, KeySource::File(dir.path().join("secret.key")));
 
     // A key that does not match the check value of a database that holds a signing key.
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = open_database(dir.path());
     let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
     first.check(&database, &[]).expect("a database with no auth rows takes each key");
@@ -194,7 +194,7 @@ fn key_sources_fail_closed() {
 
 #[test]
 fn a_database_with_no_auth_rows_takes_each_key() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = open_database(dir.path());
     for byte in [1, 2, 1] {
         let (key, _) = load_key(dir.path(), &process_env(&key_text(byte))).expect("a key");
@@ -207,7 +207,7 @@ fn a_database_with_no_auth_rows_takes_each_key() {
 /// The security review of Task 3: the database is bound to its key in the transaction of the first keyed write.
 #[test]
 fn the_first_keyed_write_binds_the_key() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = open_database(dir.path());
     let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
     assert_eq!(key_check(&database), None);
@@ -220,7 +220,7 @@ fn the_first_keyed_write_binds_the_key() {
 
 #[test]
 fn master_key_file_is_made_once() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("secret.key");
     let (first, source) = load_key(dir.path(), &no_env()).expect("a new key file");
     assert_eq!(source, KeySource::NewFile(path.clone()));
@@ -231,7 +231,7 @@ fn master_key_file_is_made_once() {
     assert_eq!(fingerprint(&first), fingerprint(&second));
     assert_eq!(std::fs::read(&path).expect("the key file"), bytes, "the second load changed the file");
     // Another directory gets another key.
-    let other = tempfile::tempdir().expect("tempdir");
+    let other = ferrobase_testlog::private_tempdir();
     let (third, _) = load_key(other.path(), &no_env()).expect("a new key file");
     assert_ne!(fingerprint(&first), fingerprint(&third));
     // Only the key file is left: no temporary file.
@@ -244,7 +244,7 @@ fn master_key_file_is_made_once() {
 /// positive control: beside a database with no keyed row the load makes the key file.
 #[test]
 fn no_new_key_beside_keyed_rows() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = open_database(dir.path());
     let path = dir.path().join("secret.key");
     let (first, source) = load_key(dir.path(), &no_env()).expect("a new key file beside a database with no keyed row");
@@ -264,7 +264,7 @@ fn no_new_key_beside_keyed_rows() {
 /// The security review of Task 3: starts that race to make the key file all get the one key, and none stops.
 #[test]
 fn starts_that_race_to_make_the_key_file_get_one_key() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().to_path_buf();
     let loads: Vec<_> = (0..8)
         .map(|_| {
@@ -284,7 +284,7 @@ fn starts_that_race_to_make_the_key_file_get_one_key() {
 /// data directory; with the directory free it does.
 #[test]
 fn an_offline_load_makes_no_key_file_while_the_directory_is_held() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.path().join("lock")).expect("the lock file");
     lock.try_lock().expect("take the lock as a server does");
     let error = load_key_offline(dir.path(), &no_env()).expect_err("a key file was made beside a running server");
@@ -301,7 +301,7 @@ fn an_offline_load_makes_no_key_file_while_the_directory_is_held() {
 /// that starts then cannot remove its temporary file as a stale one; it gives the lock back after.
 #[test]
 fn an_offline_load_holds_the_directory_lock_while_it_makes_the_key_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     let (_key, source) = load_key_offline(&data, &no_env()).expect("a new key file");
     assert_eq!(source, KeySource::NewFile(data.join("secret.key")));
@@ -314,14 +314,14 @@ fn an_offline_load_holds_the_directory_lock_while_it_makes_the_key_file() {
 
 #[test]
 fn env_wins_over_envfile_over_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     write_key_file(dir.path(), &[3; 32], 0o600);
     let both = EnvValues::new(
         BTreeMap::from([("FERROBASE_SECRET_KEY".to_string(), key_text(1))]),
         BTreeMap::from([("FERROBASE_SECRET_KEY".to_string(), key_text(2))]),
     );
     let reference = |byte: u8| {
-        let empty = tempfile::tempdir().expect("tempdir");
+        let empty = ferrobase_testlog::private_tempdir();
         fingerprint(&load_key(empty.path(), &process_env(&key_text(byte))).expect("a key").0)
     };
     let (key, source) = load_key(dir.path(), &both).expect("the process env");
@@ -334,7 +334,7 @@ fn env_wins_over_envfile_over_file() {
 
 #[test]
 fn sub_keys_differ() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (key, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let macs: Vec<[u8; 32]> = MAC_LABELS.iter().map(|label| key.mac_key(*label).mac(&[b"x"])).collect();
     for (i, a) in macs.iter().enumerate() {
@@ -367,7 +367,7 @@ fn key_holders_erase_their_bytes_on_drop() {
 
 #[test]
 fn seal_binds_table_and_row() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (key, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let wrap = key.wrap_key(WrapLabel::Totp);
     let sealed = wrap.seal("_totp", b"u1", b"the secret").expect("seal");
@@ -392,7 +392,7 @@ fn seal_binds_table_and_row() {
 
 #[test]
 fn secrets_wrapped() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let master_bytes = [5_u8; 32];
     let (key, _) = load_key(dir.path(), &process_env(&BASE64URL_NOPAD.encode(&master_bytes))).expect("a key");
     let database = open_database(dir.path());
@@ -430,7 +430,7 @@ fn secrets_wrapped() {
 
 #[test]
 fn rotate_key() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (master, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let database = open_database(dir.path());
     let (clock, shared) = clock_at(START);
@@ -494,7 +494,7 @@ fn rotate_key() {
 /// no trim and no reload ran.
 #[test]
 fn a_retired_key_stops_at_its_time_with_no_trim() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (master, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("a key");
     let database = open_database(dir.path());
     let (clock, shared) = clock_at(START);
@@ -511,7 +511,7 @@ fn a_retired_key_stops_at_its_time_with_no_trim() {
 }
 
 fn check_key_file_mode() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (_key, source) = load_key(dir.path(), &no_env()).expect("a new key file");
     let path = dir.path().join("secret.key");
     assert_eq!(source, KeySource::NewFile(path.clone()));
@@ -541,7 +541,7 @@ fn key_file_mode_on_macos() {
 
 /// The check value that `master` binds into a database: read from a database that its first signing key bound.
 fn bound_check(master: &MasterKey) -> Vec<u8> {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = open_database(dir.path());
     SigningKeys::load(&database, master, clock_at(START).1).expect("the first signing key");
     key_check(&database).expect("a check value")
@@ -565,7 +565,7 @@ fn signing_key_count(database: &Database) -> i64 {
 /// its own check over it.
 #[test]
 fn a_keyed_write_does_not_replace_the_check_of_another_key() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = open_database(dir.path());
     let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
     let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2");
@@ -578,7 +578,7 @@ fn a_keyed_write_does_not_replace_the_check_of_another_key() {
     assert_names(&error.message, "master key", &[]);
     assert_eq!((key_check(&database), signing_key_count(&database)), (Some(second_check.clone()), 0), "the write changed the database");
     // A rotation, with the check of another key in place.
-    let other = tempfile::tempdir().expect("tempdir");
+    let other = ferrobase_testlog::private_tempdir();
     let database = open_database(other.path());
     let (clock, shared) = clock_at(START);
     let keys = SigningKeys::load(&database, &first, shared).expect("the first signing key");
@@ -598,7 +598,7 @@ fn a_keyed_write_does_not_replace_the_check_of_another_key() {
 /// check; its first keyed write fails, and the message names `ferrobase auth reset-secrets`, the way out.
 #[test]
 fn the_first_keyed_write_over_another_check_names_reset_secrets() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = open_database(dir.path());
     let (first, _) = load_key(dir.path(), &process_env(&key_text(1))).expect("key 1");
     let (second, _) = load_key(dir.path(), &process_env(&key_text(2))).expect("key 2");
@@ -616,7 +616,7 @@ fn the_first_keyed_write_over_another_check_names_reset_secrets() {
 /// file.
 #[test]
 fn stale_temporary_key_files_are_removed() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let (_key, _) = load_key(dir.path(), &no_env()).expect("a key file");
     for name in ["secret.key.new-0123456789abcdef", "secret.key.new-ffff", "secret.key.newer", "other.new-1"] {
         std::fs::write(dir.path().join(name), b"x").expect("write");
@@ -634,7 +634,7 @@ fn stale_temporary_key_files_are_removed() {
 /// Settings review 8: a FIFO in place of the key file is refused at once; the open does not wait for a writer.
 #[test]
 fn a_fifo_key_file_is_refused_with_no_wait() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("secret.key");
     nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("mkfifo");
     let data = dir.path().to_path_buf();

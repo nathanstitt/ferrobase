@@ -78,7 +78,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 19;
+pub(crate) const STEP_VERSION: u32 = 21;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn each_outcome_comes_back_as_it_was() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let cache = test_cache(dir.path());
         let outcomes = [
             compiled(),
@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn a_damaged_or_foreign_entry_is_a_miss_with_no_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let cache = test_cache(dir.path());
         let k = some_key("x");
         let entry = Entry::new(&k, &compiled()).unwrap();
@@ -740,7 +740,7 @@ mod tests {
     #[test]
     fn a_read_error_is_a_miss_and_a_warning() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let cache = test_cache(dir.path());
         // A directory at the entry's name: a read error for each user, also root.
         let other = some_key("y");
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn a_write_that_fails_leaves_no_entry_and_is_a_warning() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let cache = test_cache(dir.path());
         let k = some_key("x");
         let entry = Entry::new(&k, &compiled()).unwrap();
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(warning.code, "react_compiler_cache");
         assert!(warning.message.contains("cannot write"), "{}", warning.message);
 
-        let read_only = tempfile::tempdir().unwrap();
+        let read_only = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(read_only.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         if std::fs::create_dir(read_only.path().join("probe")).is_ok() {
             eprintln!("SKIPPED (part): this user (root) can write a directory with mode 555, so it is not read-only");
@@ -802,7 +802,7 @@ mod tests {
     /// renamed onto the entry's name.
     #[test]
     fn writers_and_a_reader_of_one_entry_at_the_same_time_see_whole_entries() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let k = some_key("x");
         let big = Outcome::Compiled { code: "x".repeat(1 << 20), map: None, skipped: vec![], notes: vec![], opted_out: 0 };
         let entry = Entry::new(&k, &big).unwrap();
@@ -841,7 +841,7 @@ mod tests {
     /// writer between the creation and the lock).
     #[test]
     fn the_temporary_file_of_a_killed_write_is_no_entry_and_a_later_write_removes_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let cache = test_cache(dir.path());
         let k = some_key("x");
         let entry = Entry::new(&k, &compiled()).unwrap();
@@ -881,7 +881,7 @@ mod tests {
     #[test]
     fn with_no_lock_support_a_write_goes_on_and_no_temporary_file_is_removed() {
         for errno in [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOLCK] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ferrobase_testlog::private_tempdir();
             let cache = test_cache(dir.path());
             let k = some_key("x");
             let entry = Entry::new(&k, &compiled()).unwrap();
@@ -895,7 +895,7 @@ mod tests {
             cache.put(&entry);
             assert!(other.is_file(), "errno {errno}: a temporary file was removed on a file system with no lock support");
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let cache = test_cache(dir.path());
         let k = some_key("x");
         let entry = Entry::new(&k, &compiled()).unwrap();
@@ -909,7 +909,7 @@ mod tests {
     /// another thread would look dead. The name of a temporary file holds the process id.
     #[test]
     fn a_process_never_removes_its_own_temporary_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let cache = test_cache(dir.path());
         let k = some_key("x");
         let entry = Entry::new(&k, &compiled()).unwrap();
@@ -925,7 +925,7 @@ mod tests {
 
     #[test]
     fn a_cache_directory_is_refused_in_the_output_the_maps_or_the_sources() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let app = root.join("app");
         for dir in ["app", "lib", "packages", "public", "node_modules"] {
@@ -969,7 +969,7 @@ mod tests {
     /// directory, and a directory around the app. Nothing is created for a refused path.
     #[test]
     fn a_cache_path_through_a_link_a_file_or_the_app_is_refused_as_the_system_finds_it() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let app = root.join("w/app");
         std::fs::create_dir_all(app.join("app")).unwrap();
@@ -1008,7 +1008,7 @@ mod tests {
     /// another case is refused, and nothing is created.
     #[test]
     fn a_cache_path_with_another_case_is_refused_before_anything_is_created() {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let app = root.join("w/app");
         std::fs::create_dir_all(app.join("app")).unwrap();

@@ -8,9 +8,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
+use ferrobase_js::ScopeNeed;
 use ferrobase_packages::package_auth::BearerRefusal;
 use serde_json::json;
 
@@ -42,15 +43,16 @@ fn error(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({ "error": { "code": code } }))).into_response()
 }
 
-/// `POST /api/mailproto/reconcile` (spec 11.3): the bearer is checked first (ruling 48), with the scope `write` of this
-/// route; then the caller must be a manager (`auth.managerRoles`, enabled); the caller is read again before the run.
+/// `POST /api/mailproto/reconcile` (spec 11.3): the bearer is checked first (ruling 48), with the scopes `read` and
+/// `write` of this route; then the caller must be a manager (`auth.managerRoles`, enabled); the caller is read again before the run.
 /// 200 with the count of the run; a member gets 403 `forbidden`; a refusal of the bearer gives its status and code.
 async fn reconcile_route(State(inst): State<Arc<MailInstance>>, headers: HeaderMap) -> Response {
     let (Some(auth), Some(users)) = (inst.cx.auth(), inst.cx.users()) else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "mail_no_auth");
     };
-    // The route writes, so the need of the bearer is the one of a write, whatever the method of the request was.
-    let caller = match auth.verify_bearer(&headers, &Method::POST).await {
+    // The route writes and its answer carries data (the count), so the token needs `read` and `write` (fix H): the need
+    // of a JS route of a method other than GET and HEAD.
+    let caller = match auth.verify_bearer(&headers, ScopeNeed::ReadWrite).await {
         Ok(caller) => caller,
         Err(refusal) => return refused(&refusal),
     };

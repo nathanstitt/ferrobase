@@ -330,7 +330,7 @@ async fn s9_list_offline_reads_no_value_and_writes_nothing() {
     assert!(view.updated_at.is_some());
     assert!(!format!("{views:?}").contains(STORED));
     assert_eq!(tree(stopped.data_dir()), before, "no file was made, changed or removed");
-    let empty = tempfile::tempdir().expect("a directory");
+    let empty = ferrobase_testlog::private_tempdir();
     assert!(list_offline(empty.path()).expect("an empty list").is_empty());
     assert!(tree(empty.path()).is_empty(), "no file was made");
 }
@@ -339,7 +339,7 @@ async fn s9_list_offline_reads_no_value_and_writes_nothing() {
 /// file.
 #[test]
 fn s9_list_offline_leaves_a_wal_alone() {
-    let source = tempfile::tempdir().expect("source");
+    let source = ferrobase_testlog::private_tempdir();
     let file = ferrobase_data::database_file(&source.path().join("db"));
     std::fs::create_dir_all(file.parent().expect("dir")).expect("dir");
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
@@ -351,7 +351,7 @@ fn s9_list_offline_leaves_a_wal_alone() {
     .expect("table");
     conn.execute("INSERT INTO _secrets VALUES ('probe.secret', x'0102', 7, 'cli')", []).expect("row");
     // The copy is what a crash leaves: the frames are in the `-wal` file only.
-    let crashed = tempfile::tempdir().expect("crashed");
+    let crashed = ferrobase_testlog::private_tempdir();
     let target = ferrobase_data::database_file(&crashed.path().join("db"));
     std::fs::create_dir_all(target.parent().expect("dir")).expect("dir");
     std::fs::copy(&file, &target).expect("copy db");

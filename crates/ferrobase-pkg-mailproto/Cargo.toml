@@ -17,6 +17,7 @@ test-support = [
     "dep:ferrobase-sync",
     "ferrobase-sync/test-support",
     "dep:tempfile",
+    "dep:ferrobase-testlog",
     "dep:zeroize",
 ]
 
@@ -35,6 +36,8 @@ idna.workspace = true
 # The test clock of the `TestAuth` server.
 ferrobase-sync = { path = "../ferrobase-sync", optional = true }
 tempfile = { workspace = true, optional = true }
+# The directory of the files of the harness, mode 0700 (`private_tempdir`).
+ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 zeroize = { workspace = true, optional = true }
 ferrobase-packages = { path = "../ferrobase-packages" }
 # `RegistryDecl` and `ValueFault` of the four registries.

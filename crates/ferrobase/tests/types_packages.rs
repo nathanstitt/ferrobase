@@ -110,7 +110,7 @@ fn a_rust_peer_has_no_types_yet() {
     // The twin: core and the package of the code itself are there.
     assert!(fields.contains("users:") && env.contains("Schemas"), "{fields}\n{env}");
 
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
 }
@@ -151,7 +151,7 @@ fn only_a_dependant_gets_them() {
     let notes = read(app.path(), "packages/notes/server/ferrobase-env.d.ts");
     assert!(!notes.contains("fbtest") && !notes.contains("Registries"), "{notes}");
 
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
 }

@@ -94,7 +94,7 @@ fn a_registration_for_an_unknown_collection_names_its_typescript_line() {
     let line = code.lines().count() + 1;
     code.push_str("hooks.before('notes/nowhere', 'create', (): void => {})\n");
     std::fs::write(&index, code).unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().join("out").to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -187,7 +187,7 @@ fn the_bundle_keeps_the_non_ascii_text_on_the_line_of_the_throw() {
 fn ferrobase(args: &[&str]) -> Command {
     static EMPTY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
-    command.args(args).env_clear().env("PATH", EMPTY.get_or_init(|| tempfile::tempdir().unwrap()).path());
+    command.args(args).env_clear().env("PATH", EMPTY.get_or_init(ferrobase_testlog::private_tempdir).path());
     command
 }
 
@@ -195,7 +195,7 @@ fn ferrobase(args: &[&str]) -> Command {
 /// server code is the server code of the fixture `stack`. The example's schema has `notes/notes` too.
 fn example_with_stack_server() -> tempfile::TempDir {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example");
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(&example).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();

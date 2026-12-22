@@ -22,7 +22,7 @@ fn write(root: &Path, relative: &str, text: &str) {
 
 /// A web app with a stand-in `one` package (as `build.rs` makes it) and one shell page, by its canonical path.
 fn web_app() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "package.json", "{\"name\": \"tiny\"}");
     write(&root, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
@@ -91,7 +91,7 @@ fn native_options(packages: Vec<ClientPackage>) -> NativeOptions {
 
 /// The `native.json` text of a native build of `app` with `packages`, in a directory that the caller keeps.
 async fn native_json(app: &Path, packages: Vec<ClientPackage>) -> Result<(tempfile::TempDir, String), BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("native");
     build_native(app, &dir, &native_options(packages)).await?;
     let text = std::fs::read_to_string(dir.join("native.json")).unwrap();
@@ -99,7 +99,7 @@ async fn native_json(app: &Path, packages: Vec<ClientPackage>) -> Result<(tempfi
 }
 
 async fn web_result(app: &Path, packages: Vec<ClientPackage>) -> Result<(), BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let watch = CompileWatch::default().with_client_packages(packages);
     build_web(app, &out.path().join("web"), &BuildOptions { minify: false, watch, ..Default::default() }).await.map(|_| ())
 }
@@ -139,7 +139,7 @@ async fn a_listed_and_installed_module_passes() {
 /// hoisted module gone, the web build stops with `not_installed`.
 #[tokio::test]
 async fn a_hoisted_or_linked_module_is_installed() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = ferrobase_testlog::private_tempdir();
     let root = workspace.path().canonicalize().unwrap();
     let store = root.join("store/native-probe-b");
     write(&store, "package.json", "{\"name\": \"native-probe-b\", \"version\": \"1.0.0\"}");

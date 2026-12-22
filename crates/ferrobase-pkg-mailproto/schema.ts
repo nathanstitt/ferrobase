@@ -2,12 +2,12 @@ import {
     and,
     bool,
     collection,
-    core,
     date,
     defineSchema,
     enumOf,
     eq,
     exists,
+    ferrobaseTables,
     file,
     inList,
     int,
@@ -28,7 +28,7 @@ import {
 // 54). The rules decide who reads each message, so each rule is strict:
 //
 // - A member of a mailbox is a user with a `members` row of the mailbox, direct or through a group (ruling 8): two
-//   `exists`, the second with a join step on the core `group_members`. The join step counts 2, so one member test
+//   `exists`, the second with a join step on the built-in `group_members` (`ferrobaseTables`). The join step counts 2, so one member test
 //   counts 3 of the limit of 8.
 // - In each pair of an `exists`, one side cannot be null (a required field, `id` or `user.id`), so that null never
 //   matches null.
@@ -52,7 +52,7 @@ function memberOf(mailbox: Operand, role?: 'owner' | 'member') {
     return or(
         exists(members, (m) => and(eq(m.mailbox, mailbox), eq(m.user, user.id), ...roleIs(m.role, role))),
         exists(members, (m) => and(eq(m.mailbox, mailbox), ...roleIs(m.role, role)), {
-            through: [core.group_members, (g, m) => and(eq(g.group_id, m.group_id), eq(g.user, user.id))],
+            through: [ferrobaseTables.group_members, (g, m) => and(eq(g.group_id, m.group_id), eq(g.user, user.id))],
         })
     )
 }

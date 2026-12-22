@@ -7,7 +7,7 @@ use serde_json::json;
 
 /// A temporary app with a `mail/` directory that holds `files`. The `TempDir` keeps the files alive.
 fn app(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let dir = root.path().join("mail");
     std::fs::create_dir(&dir).unwrap();
     for (name, text) in files {

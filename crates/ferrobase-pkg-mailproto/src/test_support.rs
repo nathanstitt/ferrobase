@@ -123,7 +123,7 @@ impl MailHarness {
         let auth = TestAuth::start(patch).await;
         let database = auth.database().clone();
         database.with_writer(|conn| conn.execute_batch(private_up())).expect("the writer").expect("the private tables of 0001_mail.sql");
-        let files_dir = private_dir();
+        let files_dir = ferrobase_testlog::private_tempdir();
         let limits =
             FileLimits { max_upload_bytes: MAX_UPLOAD_BYTES, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
         let files = Files::open(&files_dir.path().join("files"), database.clone(), Arc::new(FixedUrlKey), limits, TEST_PUBLIC_URL.into())
@@ -245,11 +245,3 @@ impl MailHarness {
 
 /// The reads that [`MailHarness::break_reads`] makes fail: more than one test makes.
 const BROKEN_READS: usize = 4096;
-
-/// A temporary directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("the mode of the directory");
-    dir
-}

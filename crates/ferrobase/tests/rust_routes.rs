@@ -34,12 +34,6 @@ fn fbtest_app() -> tempfile::TempDir {
     app
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn config_file(data: &Path, text: &str) {
     let file = data.join("ferrobase.toml");
     std::fs::write(&file, text).unwrap();
@@ -153,7 +147,7 @@ fn listed(data: &Path, env: &[(&str, &str)]) -> Value {
 #[test]
 fn inactive_without_its_secret() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[]);
     assert_inactive(get_json(&logged.server, "/api/fbtest/state"), "/api/fbtest/state");
     assert_inactive(get_json(&logged.server, "/.well-known/fbtest"), "/.well-known/fbtest");
@@ -169,7 +163,7 @@ fn inactive_without_its_secret() {
 #[test]
 fn a_stored_secret_needs_a_restart() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[]);
     assert_inactive(get_json(&logged.server, "/api/fbtest/state"), "/api/fbtest/state");
     let answer = set_token(app.path(), data.path(), "t1");
@@ -190,7 +184,7 @@ fn a_stored_secret_needs_a_restart() {
 #[test]
 fn active_with_env() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     config_file(data.path(), "[pkg.fbtest]\ngreeting = \"hi\"\n");
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(get_json(&logged.server, "/api/fbtest/state"), (200, json!({"greeting": "hi", "tokens": 0})));
@@ -226,7 +220,7 @@ registries.provide('fbtest.labels', 'crm-label')
 ",
     )
     .unwrap();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(get_json(&logged.server, "/api/fbtest/echo?text=x"), (200, json!([{"package": "crm", "answer": {"text": "crm:x"}}])));
     assert_eq!(get_json(&logged.server, "/api/fbtest/labels"), (200, json!([{"package": "crm", "value": "crm-label"}])));
@@ -238,7 +232,7 @@ registries.provide('fbtest.labels', 'crm-label')
 #[test]
 fn top_level_paths() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     assert_eq!(get(&logged.server, "/.well-known/fbtest"), (200, "fbtest".to_string()));
     assert_eq!(get(&logged.server, "/.well-known/fbtest/deep"), (200, "fbtest".to_string()));
@@ -252,7 +246,7 @@ fn top_level_paths() {
 #[test]
 fn other_first_segments_stay() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let logged = start(app.path(), data.path(), &[TOKEN_ENV]);
     let (status, body) = get_json(&logged.server, "/api/notfbtest/x");
     assert_eq!((status, &body["error"]["code"]), (404, &json!("not_found")), "{body}");
@@ -270,7 +264,7 @@ fn other_first_segments_stay() {
 #[test]
 fn offline_state() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start(app.path(), data.path(), &[]).stop());
     let row = listed(data.path(), &[]);
     assert_eq!((&row["state"], &row["stateSource"]), (&json!("inactive"), &json!("offline")), "{row}");
@@ -286,7 +280,7 @@ fn offline_state() {
 #[test]
 fn offline_state_reads_the_env_file_and_the_config_file() {
     let app = fbtest_app();
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start(app.path(), data.path(), &[]).stop());
 
     let env_file = data.path().join(".env");
@@ -327,7 +321,7 @@ struct Answer {
 impl BearerScene {
     fn start(env: &[(&str, &str)]) -> BearerScene {
         let app = fbtest_app();
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let mut all = vec![TOKEN_ENV];
         all.extend_from_slice(env);
         let logged = start(app.path(), data.path(), &all);
@@ -438,8 +432,9 @@ fn bad_bearer_steps(scene: &mut BearerScene) {
     assert_eq!(scene.call("GET", path, &[&one]).status, 200, "the twin: one header");
 }
 
-/// B3: an API token with `read` reads and does not write (403 `insufficient_scope`); one with `write` writes and does
-/// not read; one with both does both.
+/// B3: the route states its need (fix H): `GET` needs `read`, `POST` needs `read` and `write` (its answer has data). An
+/// API token with `read` reads and does not write (403 `insufficient_scope`); one with `write` only is refused on both,
+/// as each answer has data; one with both does both.
 fn scope_steps(scene: &mut BearerScene) {
     let access = scene.session("ann");
     let path = "/api/fbtest/whoami";
@@ -451,13 +446,13 @@ fn scope_steps(scene: &mut BearerScene) {
     assert_eq!(scene.refusal("POST", "/api/fbtest/whoami/hold", &[&bearer(&read)]), (403, json!("insufficient_scope")));
 
     let write = scene.api_token(&access, &["write"]);
-    let answer = scene.call("POST", path, &[&bearer(&write)]);
-    assert_eq!((answer.status, &answer.body), (200, &json!({"user": test_id("ann"), "scopes": {"read": false, "write": true}})));
+    assert_eq!(scene.refusal("POST", path, &[&bearer(&write)]), (403, json!("insufficient_scope")));
     assert_eq!(scene.refusal("GET", path, &[&bearer(&write)]), (403, json!("insufficient_scope")));
 
     let both = scene.api_token(&access, &["read", "write"]);
     assert_eq!(scene.call("GET", path, &[&bearer(&both)]).status, 200);
-    assert_eq!(scene.call("POST", path, &[&bearer(&both)]).status, 200);
+    let answer = scene.call("POST", path, &[&bearer(&both)]);
+    assert_eq!((answer.status, &answer.body), (200, &json!({"user": test_id("ann"), "scopes": {"read": true, "write": true}})));
 }
 
 /// B4: a caller that a route holds passes its recheck while its session is live (the twin); after the sign-out its
