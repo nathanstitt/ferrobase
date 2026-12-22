@@ -1,6 +1,14 @@
 //! Local time in server JS is UTC on every host (lane js-utc, ruling 1). QuickJS reads the zone of the process from the
-//! C library, which reads `TZ`. Each `main` calls [`exec_on_utc`] first: when `TZ` is not exactly `UTC`, the process
-//! execs its own binary again with the same arguments, the same environment plus `TZ=UTC`, and the same descriptors.
+//! C library, which reads `TZ`. In a zone with an offset, QuickJS also gives wrong instants: `set_date_fields` (used by
+//! the `Date` constructor with fields, the parse of text with no zone, and the local setters) adds
+//! `getTimezoneOffset(ti)` where `ti` is the local time taken as UTC, so it reads the offset at a time that is wrong by the
+//! offset itself, and near a daylight-time change it takes the offset of the other side. With `TZ=UTC` the offset is 0
+//! at each instant, so local and UTC methods agree and the error cannot happen.
+//!
+//! Each `main` calls [`exec_on_utc`] directly after the convert-worker check, before any thread starts and before any
+//! descriptor is opened: when `TZ` is not exactly `UTC`, the process execs its own binary again with the same
+//! arguments, the same environment plus `TZ=UTC`, and the same descriptors. The convert worker runs no JS and keeps the
+//! empty environment of its spawn.
 //! The exec keeps the pid, so a `LISTEN_PID` check still names the process. No `unsafe` (`setenv`, `tzset`) is needed:
 //! the new image starts with `TZ=UTC` in its environment, and so never execs again.
 use std::process::ExitCode;
@@ -18,8 +26,8 @@ pub const SHOW_REEXEC_ENV: &str = "FERROBASE_TEST_SHOW_REEXEC";
 #[cfg(feature = "test-support")]
 pub const REEXEC_LINE: &str = "reexec: TZ=UTC";
 
-/// Execs the running binary with `TZ=UTC` when `TZ` is not exactly `UTC`. Call it first in `main`, before any thread
-/// starts and before any descriptor is opened.
+/// Execs the running binary with `TZ=UTC` when `TZ` is not exactly `UTC`. Call it in `main` directly after the
+/// convert-worker check, before any thread starts and before any descriptor is opened.
 ///
 /// Returns `None` when `TZ` is `UTC` already: `main` goes on. When the exec fails, a line on stderr and `Some` of exit
 /// code 1: the process never goes on in the host zone. On success it does not return.

@@ -87,7 +87,7 @@ impl WorkerCommand {
 ///
 /// # Errors
 ///
-/// Not on Linux: `current_exe()` failed.
+/// Never on Linux (the path is fixed).
 #[cfg(target_os = "linux")]
 pub fn running_binary() -> std::io::Result<PathBuf> {
     Ok(PathBuf::from("/proc/self/exe"))

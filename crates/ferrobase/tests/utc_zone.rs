@@ -1,5 +1,6 @@
-//! Local time in server JS is UTC on every host (lane js-utc): the binary starts itself again with `TZ=UTC` at the first
-//! step of `main` when `TZ` is not `UTC`. The fixture `tests/fixtures/utc_zone` has the package `zone`, whose seed,
+//! Local time in server JS is UTC on every host (lane js-utc): the binary starts itself again with `TZ=UTC` when `TZ` is
+//! not `UTC`, in `main` directly after the convert-worker check, before any thread starts and before any descriptor is
+//! opened. Cron schedules are UTC too. The fixture `tests/fixtures/utc_zone` has the package `zone`, whose seed,
 //! `before` hook and route compute local-time values in server JS.
 //!
 //! The host zones are POSIX TZ strings, so that no tzdata is needed. No test sleeps or bounds a time: each wait is on a
@@ -17,7 +18,7 @@ use std::{
 };
 
 use common::{
-    PUBLIC_URL, copy_dir, ferrobase, guarded_output,
+    PUBLIC_URL, copy_dir, ferrobase, ferrobase_test, guarded_output,
     seed::{db_of, table},
     serve_command, start_command, wait_guarded,
 };
@@ -74,9 +75,45 @@ fn server_js_has_utc_local_time(zone: &str) {
     let db = db_of(data.path());
     assert_eq!(stored(&db, "seed"), utc_values(), "the seed with TZ={zone}");
     assert_eq!(stored(&db, "hook"), utc_values(), "the before hook with TZ={zone}");
+    let started = now_ms();
     let server = start_command(serve_command(app.path(), data.path()).env("TZ", zone));
     let answer = ureq::get(&format!("{}/api/zone/dates", server.url)).call().unwrap().into_string().unwrap();
     assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), utc_values(), "the route with TZ={zone}");
+    let cron = table(&db, "_cron");
+    let gap: Vec<_> = cron.iter().filter(|row| row["package"] == "zone" && row["name"] == "gap").collect();
+    assert_eq!(gap.len(), 1, "the schedule of the fixture: {cron:?}");
+    assert_eq!(gap[0]["next_at"].as_i64(), Some(next_gap_after(started)), "the next run of `30 2 14 3 *` with TZ={zone}");
+}
+
+/// The time now, in ms since the epoch.
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
+/// `year`-03-14T02:30:00Z in ms since the epoch (the days come from the civil-date formula of Howard Hinnant).
+fn march_14_0230_ms(year: i64) -> i64 {
+    // The formula's year starts in March, so for a date in March it is the calendar year.
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    // March is month 0 of the formula's year; the 14th is day 13 of it.
+    let day_of_year = 13;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    (days * 86_400 + 2 * 3_600 + 30 * 60) * 1_000
+}
+
+/// The first 02:30 UTC of 14 March after `ms`: the next run of the cron spec `30 2 14 3 *` in UTC.
+fn next_gap_after(ms: i64) -> i64 {
+    let year = 1970 + ms / 31_556_952_000;
+    (year - 1..=year + 1).map(march_14_0230_ms).find(|at| *at > ms).unwrap()
+}
+
+#[test]
+fn the_civil_date_of_the_cron_check() {
+    assert_eq!(march_14_0230_ms(2027), 1_804_991_400_000);
+    assert_eq!(next_gap_after(1_804_991_400_000 - 1), 1_804_991_400_000);
+    assert_eq!(next_gap_after(1_804_991_400_000), march_14_0230_ms(2028));
 }
 
 #[test]
@@ -142,7 +179,7 @@ fn proc_fields(pid: u32, name: &str) -> Vec<Vec<u8>> {
 }
 
 /// The exec happens once and keeps the process: one `reexec` line before the held line; the held process has the pid
-/// of the spawned child (its parent is this test), `TZ=UTC`, the other variables, and the arguments unchanged (one is
+/// of the spawned child, `TZ=UTC`, the other variables, and the arguments unchanged (one is
 /// not UTF-8); stdin and stderr still work. The twin of `no_exec_when_the_zone_is_utc`.
 #[test]
 fn the_exec_happens_once_and_keeps_the_process() {
@@ -155,6 +192,8 @@ fn the_exec_happens_once_and_keeps_the_process() {
     assert_eq!(before, [REEXEC_LINE], "one exec, just before the held line");
     #[cfg(target_os = "linux")]
     {
+        // `child.id()` is the pid that the spawn gave. The environment there has `TZ=UTC`, which only the exec sets: so
+        // the process at that pid is the one after the exec, and the exec kept the pid.
         let pid = child.id();
         let environ = proc_fields(pid, "environ");
         assert!(environ.contains(&b"TZ=UTC".to_vec()), "TZ=UTC: {environ:?}");
@@ -164,15 +203,28 @@ fn the_exec_happens_once_and_keeps_the_process() {
         let want = [env!("CARGO_BIN_EXE_ferrobase").as_bytes(), b"seed", odd.as_bytes()].map(<[u8]>::to_vec);
         let shown: Vec<_> = cmdline.iter().map(|field| String::from_utf8_lossy(field)).collect();
         assert_eq!(cmdline, want, "the arguments are kept: {shown:?}");
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-        let after_name = stat.rsplit_once(") ").unwrap().1;
-        let parent: u32 = after_name.split(' ').nth(1).unwrap().parse().unwrap();
-        assert_eq!(parent, std::process::id(), "the held process is the spawned child, not a process it started");
     }
     let (status, after) = release(&mut child, &lines);
     assert!(!after.iter().any(|line| line == REEXEC_LINE), "no exec after the first: {after:?}");
     // The binary goes on after the release and reads its arguments: clap refuses the one that is not UTF-8.
     assert_eq!(status.code(), Some(2), "{after:?}");
+}
+
+/// The reexec lines that `ferrobase-test --help` writes with the host zone `zone`.
+fn test_binary_reexec_lines(zone: &str) -> usize {
+    let mut command = ferrobase_test(&["--help"]);
+    command.env("TZ", zone).env(SHOW_REEXEC, "1");
+    let output = guarded_output(&mut command);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stderr).lines().filter(|line| *line == REEXEC_LINE).count()
+}
+
+/// `ferrobase-test` (the binary of the client tests) runs its server JS on UTC too: one exec in another zone, none in
+/// UTC.
+#[test]
+fn the_test_binary_execs_once_on_utc() {
+    assert_eq!(test_binary_reexec_lines(AUCKLAND), 1, "one exec with TZ={AUCKLAND}");
+    assert_eq!(test_binary_reexec_lines("UTC"), 0, "no exec with TZ=UTC");
 }
 
 /// With `TZ=UTC` already set, the binary does not start itself again.
