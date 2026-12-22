@@ -1506,11 +1506,11 @@
         {
             "kind": "compiled",
             "function": [
-                9,
+                11,
                 16
             ],
             "name": "SafeAreaStack",
-            "memoSlots": 6
+            "memoSlots": 5
         }
     ],
     "e2e-native/fixture/app/second.tsx": [
