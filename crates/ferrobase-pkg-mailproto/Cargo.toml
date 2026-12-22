@@ -14,6 +14,8 @@ test-support = [
     "dep:ferrobase-auth",
     "ferrobase-auth/test-support",
     "ferrobase-data/test-support",
+    # `__test.wait` and `Pool::open_for_tests`: a test holds the place of a registry call (tests/extract.rs).
+    "ferrobase-js/test-support",
     "dep:ferrobase-sync",
     "ferrobase-sync/test-support",
     "dep:tempfile",

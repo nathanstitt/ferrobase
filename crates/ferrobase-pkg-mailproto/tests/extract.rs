@@ -15,7 +15,9 @@ use ferrobase_packages::package_data::PackageFiles;
 use ferrobase_packages::rust_package::RustPackage;
 use ferrobase_pkg_mailproto::extract::adapter::{ExtractFailure, ExtractOutcome};
 use ferrobase_pkg_mailproto::extract::fake::FakeExtractor;
-use ferrobase_pkg_mailproto::extract::job::{ExtractCounts, JobStep, extract_message, start_extract_task};
+use ferrobase_pkg_mailproto::extract::job::{
+    ExtractCounts, JobStep, Progress, extract_message, extract_message_with, extract_message_with_hook, start_extract_task,
+};
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::instance::EXTRACT_QUEUE;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
@@ -440,4 +442,143 @@ async fn a_full_queue_loses_nothing() {
     assert_eq!(fx.attachment_text(&first).as_deref(), Some("pdf-text"));
     inst.stop();
     tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");
+}
+
+/// The text of the message `id` that another run writes: a field write of the `system()` handle.
+fn write_field(fx: &Fx, id: &str, name: &str, value: &str) {
+    let set = row(&[(name, text(value))]);
+    fx.h.system().update(MESSAGES, id, set, None).expect("the write of the other run");
+}
+
+/// E9 (fix round 1, item 1): the write of the text lands only on the version of the NULL read. A newer run that wrote
+/// the text between the read and the write wins. The twin: a change of another field (the row is still NULL) does not
+/// stop the write.
+#[tokio::test]
+async fn an_old_write_does_not_land() {
+    let fx = fixture(&[]).await;
+    let fake = FakeExtractor::new();
+    fake.answer(PDF_TYPE, pdf_text("pdf-text"));
+    let inst = fx.instance();
+
+    let id = fx.store("attachments.eml", "msg-e9a").await;
+    let step = extract_message_with_hook(&inst, &fake, &id, &mut || write_field(&fx, &id, "attachment_text", "newer")).await;
+    assert_eq!(step.expect("the job"), JobStep::Done);
+    assert_eq!(fx.attachment_text(&id).as_deref(), Some("newer"), "the old write did not land");
+
+    let other = fx.store_as("attachments.eml", test_id("msg-e9b"), false).await;
+    let step = extract_message_with_hook(&inst, &fake, &other, &mut || write_field(&fx, &other, "snippet", "changed")).await;
+    assert_eq!(step.expect("the job"), JobStep::Done);
+    assert_eq!(fx.attachment_text(&other).as_deref(), Some("pdf-text"), "a row that is still NULL gets the text");
+}
+
+/// E10 (fix round 1, item 2): after a stop and a new start of the same instance, the queue takes an id, and the job
+/// extracts that message.
+#[tokio::test]
+async fn a_new_start_of_the_instance_reads_the_queue() {
+    let fx = fixture_of(MailHarness::with_convert(&[]).await);
+    let mail = Mail::default();
+    let _router = mail.router(fx.h.cx());
+    let handle = mail.start(Arc::clone(fx.h.cx())).await.expect("the first start");
+    handle.stop().await;
+    let inst = mail.made_instance().expect("the instance");
+    let mut counts = inst.extract_counts();
+    let before = *counts.borrow();
+    let handle = mail.start(Arc::clone(fx.h.cx())).await.expect("the second start");
+    assert!(Arc::ptr_eq(&inst, &mail.made_instance().expect("the instance")), "the same instance");
+    wait_counts(&mut counts, "the scan of the second start", |counts| counts.scans > before.scans).await;
+
+    let id = fx.store("plain.eml", "msg-e10").await;
+    let sent = inst.extract_queue.try_send(id.clone());
+    assert!(sent.is_ok(), "the queue takes the id: {sent:?}");
+    wait_counts(&mut counts, "the queued message", |counts| counts.done > before.done).await;
+    assert_eq!(fx.attachment_text(&id).as_deref(), Some(""));
+    handle.stop().await;
+}
+
+/// E11 (fix round 1, item 3): a try after a `Busy` starts at the busy part: the part before it is not converted again.
+#[tokio::test]
+async fn a_busy_part_does_not_redo_the_parts_before() {
+    let fx = fixture(&[]).await;
+    let id = fx.store("attachments.eml", "msg-e11").await;
+    let fake = FakeExtractor::new();
+    fake.answer(PDF_TYPE, pdf_text("pdf-text"));
+    fake.answer_once(DOCX_TYPE, ExtractOutcome::Busy);
+    fake.answer(DOCX_TYPE, pdf_text("docx-text"));
+    let inst = fx.instance();
+    let mut progress = Progress::default();
+    let step = extract_message_with(&inst, &fake, &id, &mut progress).await.expect("the job");
+    assert_eq!(step, JobStep::Busy);
+    assert_eq!(fx.attachment_text(&id), None);
+    fake.free();
+    let step = extract_message_with(&inst, &fake, &id, &mut progress).await.expect("the job");
+    assert_eq!(step, JobStep::Done);
+    assert_eq!(fx.attachment_text(&id).as_deref(), Some("pdf-text\n\ndocx-text"));
+    let mimes: Vec<String> = fake.calls().into_iter().map(|(mime, _)| mime).collect();
+    assert_eq!(mimes, [PDF_TYPE, DOCX_TYPE, DOCX_TYPE], "the PDF is converted one time");
+}
+
+/// The code of an entry that holds its place for the type `text/x-hold` until the gate `hold` opens, and answers a text
+/// for a PDF.
+const HOLDING_EXTRACTOR: &str = "import { registries } from 'ferrobase:server'
+registries.provide('mailproto.extract', async (input) => {
+    if (input.type === 'text/x-hold') { await __test.wait('hold'); return undefined }
+    if (input.type === 'application/pdf') return { text: 'app' }
+    return undefined
+})
+";
+
+/// E12 (fix round 1, item 5): a busy registry entry leaves the message NULL, as a busy convert service does, and the
+/// worker gets no call. The twin: when the place is free, the entry's text wins.
+#[tokio::test]
+async fn a_busy_registry_entry_keeps_null() {
+    let fx = fixture_of(MailHarness::with_one_registry_place(&[], HOLDING_EXTRACTOR).await);
+    let id = fx.store("attachments.eml", "msg-e12").await;
+    let fake = FakeExtractor::new();
+    fake.answer(PDF_TYPE, pdf_text("pdf-text"));
+    fake.answer(DOCX_TYPE, pdf_text("docx-text"));
+    let pool = fx.h.js_pool().expect("the pool");
+    let holder = Arc::clone(&pool);
+    let held = ferrobase_spawn::spawn(async move {
+        holder.call_registry("mailproto.extract", &serde_json::json!({ "type": "text/x-hold" }), None).await.map(|answers| answers.len())
+    });
+    let waiter = Arc::clone(&pool);
+    ferrobase_spawn::spawn_blocking(move || waiter.wait_for_counts(|counts| counts.shared_calls == 1)).await.expect("the wait");
+
+    let inst = fx.instance();
+    let step = extract_message(&inst, &fake, &id).await.expect("the job");
+    assert_eq!(step, JobStep::Busy);
+    assert_eq!(fx.attachment_text(&id), None, "a busy entry keeps the message NULL");
+    assert!(fake.calls().is_empty(), "the worker gets no call for a busy part");
+
+    pool.open_for_tests("hold");
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the held call ends").expect("no panic").expect("the call");
+    let step = extract_message(&inst, &fake, &id).await.expect("the job");
+    assert_eq!(step, JobStep::Done);
+    assert_eq!(fx.attachment_text(&id).as_deref(), Some("app\n\ndocx-text"));
+}
+
+/// The code of an entry that throws for a PDF.
+const THROWING_EXTRACTOR: &str = "import { registries } from 'ferrobase:server'
+registries.provide('mailproto.extract', (input) => {
+    if (input.type === 'application/pdf') throw new Error('the entry fails')
+    return undefined
+})
+";
+
+/// E13 (fix round 1, item 5): an entry that throws gives one `debug` line, and the part falls back to the worker.
+#[tokio::test]
+async fn a_failed_registry_entry_falls_back() {
+    let fx = fixture_of(MailHarness::with_registry(&[], THROWING_EXTRACTOR).await);
+    let id = fx.store("attachments.eml", "msg-e13").await;
+    let fake = FakeExtractor::new();
+    fake.answer(PDF_TYPE, pdf_text("pdf-text"));
+    fake.answer(DOCX_TYPE, pdf_text("docx-text"));
+    let inst = fx.instance();
+    let (log, step) = ferrobase_testlog::capture_async(extract_message(&inst, &fake, &id)).await;
+    assert_eq!(step.expect("the job"), JobStep::Done);
+    assert_eq!(fx.attachment_text(&id).as_deref(), Some("pdf-text\n\ndocx-text"));
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_extract_registry_failed")).collect();
+    assert_eq!(lines.len(), 1, "one line for the entry that threw");
+    assert_eq!(lines[0].level, tracing::Level::DEBUG);
+    assert_eq!(lines[0].field("code"), Some("registry_entry_failed"));
 }

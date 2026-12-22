@@ -81,6 +81,8 @@ pub struct MailHarness {
     cx: Arc<PackageContext>,
     /// The role of each user that [`MailHarness::make_user`] made, by id.
     roles: Mutex<BTreeMap<String, String>>,
+    /// The JS pool of [`MailHarness::with_registry`].
+    js_pool: Option<Arc<Pool>>,
 }
 
 impl std::fmt::Debug for MailHarness {
@@ -127,7 +129,23 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some(code), None).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None).await
+    }
+
+    /// As [`MailHarness::with_registry`], with one place for the registry calls and no wait for it: a call while another
+    /// call holds the place is `Busy` at once. A test holds the place with `__test.wait(gate)` in the code and opens it
+    /// with `Pool::open_for_tests` on [`MailHarness::js_pool`].
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None).await
+    }
+
+    /// The JS pool of [`MailHarness::with_registry`]; `None` for another harness.
+    #[must_use]
+    pub fn js_pool(&self) -> Option<Arc<Pool>> {
+        self.js_pool.clone()
     }
 
     /// As [`MailHarness::start`], with the convert service [`test_convert`] in the context, so that the package starts.
@@ -139,7 +157,13 @@ impl MailHarness {
     }
 
     /// The harness of each constructor.
-    async fn build(settings: &[(&str, &str)], managers: &[&str], registry: Option<&str>, convert: Option<PackageConvert>) -> MailHarness {
+    /// `registry`: the code of the JS pool, and whether the registry calls have one place and no wait.
+    async fn build(
+        settings: &[(&str, &str)],
+        managers: &[&str],
+        registry: Option<(&str, bool)>,
+        convert: Option<PackageConvert>,
+    ) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
         let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
         // The server fills the marker at start (plan mail-2, Task 1c); the harness fills it the same way.
@@ -164,7 +188,8 @@ impl MailHarness {
             access: access.clone(),
         };
         let service = auth.auth().clone();
-        let pool = registry.map(|code| registry_pool(&database, code));
+        let js_pool = registry.map(|(code, one_place)| registry_pool(&database, code, one_place));
+        let pool = js_pool.clone();
         let pool_source: PoolSource = Arc::new(move || pool.clone());
         let cx = PackageContext::new(
             package.clone(),
@@ -190,7 +215,7 @@ impl MailHarness {
             Some(convert) => cx.with_convert(convert),
             None => cx,
         };
-        MailHarness { auth, _files_dir: files_dir, cx: Arc::new(cx), roles: Mutex::default() }
+        MailHarness { auth, _files_dir: files_dir, cx: Arc::new(cx), roles: Mutex::default(), js_pool }
     }
 
     /// The context of the package.
@@ -298,16 +323,21 @@ const BROKEN_READS: usize = 4096;
 const REGISTRY_APP: &str = "crm";
 
 /// A JS pool of the package [`REGISTRY_APP`] with `code`, whose catalogue has `mailproto.extract`: one shared thread.
-fn registry_pool(database: &Arc<Database>, code: &str) -> Arc<Pool> {
+/// With `one_place`, the registry calls have one place and no wait for it.
+fn registry_pool(database: &Arc<Database>, code: &str, one_place: bool) -> Arc<Pool> {
     let app = PackageName::parse(REGISTRY_APP).expect("the package name");
     let bundle = Bundle::single(app, code, None, "mailproto-test");
-    let settings = PoolSettings {
+    let mut settings = PoolSettings {
         registries: Catalogue::new(&[crate::EXTRACT]).expect("the catalogue"),
         write_runtimes: 2,
         server_sessions: 1,
         shared_threads: 1,
         ..PoolSettings::default()
     };
+    if one_place {
+        settings.registry_calls = 1;
+        settings.registry_wait = Duration::ZERO;
+    }
     Pool::start(bundle, database.schema(), settings).expect("the pool starts")
 }
 

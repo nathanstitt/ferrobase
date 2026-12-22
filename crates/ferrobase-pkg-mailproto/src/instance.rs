@@ -179,6 +179,14 @@ impl MailInstance {
         self.extract_jobs.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// Puts the receiver of the extraction queue back, for the task of a later start of this instance. `None` changes
+    /// nothing.
+    pub(crate) fn give_back_extract_jobs(&self, jobs: Option<mpsc::Receiver<String>>) {
+        if let Some(jobs) = jobs {
+            *self.extract_jobs.lock().unwrap_or_else(PoisonError::into_inner) = Some(jobs);
+        }
+    }
+
     /// Starts the tasks of this part (see the module text). [`MailInstance::stop`] ends each; the caller then waits for
     /// each handle.
     pub fn start_tasks(self: &Arc<Self>) -> Vec<JoinHandle<()>> {

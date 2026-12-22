@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::extract::adapter::{ExtractFailure, ExtractOutcome, Extractor, format_of};
 use crate::extract::builtin::{builtin_text, cut_text, is_builtin};
-use crate::extract::registry::call_extract;
+use crate::extract::registry::{RegistryText, call_extract};
 use crate::instance::MailInstance;
 use crate::rows::{MESSAGES, field, int, text};
 use crate::store::parse::{ParseLimits, PartEntry, parse_message};
@@ -33,7 +33,8 @@ const PART_SEPARATOR: &str = "\n\n";
 pub enum JobStep {
     /// `attachment_text` is written, or the message is gone or was done before.
     Done,
-    /// The background pool or the org gate of the convert service was busy: `attachment_text` is still NULL.
+    /// The background pool or the org gate of the convert service, or an entry of `mailproto.extract`, was busy:
+    /// `attachment_text` is still NULL.
     Busy,
 }
 
@@ -113,33 +114,51 @@ fn decoded_body(raw: &[u8], entry: &PartEntry) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// A busy part: its message keeps its NULL.
+struct Busy;
+
 /// The text of one part: the registry first, then the built-in extractor of the server process, then the convert
-/// worker for a type of [`format_of`]. `Err(())` is a busy convert service.
+/// worker for a type of [`format_of`]. `Err(Busy)` is a busy registry entry or a busy convert service. A panic of a
+/// built-in extractor gives no text and one `warn` line `mail_extract_failed` with the code `crash`.
 async fn part_text(
     inst: &Arc<MailInstance>,
     extractor: &dyn Extractor,
     message: &str,
     (part, bytes): (PartEntry, Vec<u8>),
-) -> Result<Option<String>, ()> {
+) -> Result<Option<String>, Busy> {
     let max_input = inst.settings.extract_max_input_bytes;
     let input_fits = u64::try_from(bytes.len()).is_ok_and(|length| length <= max_input);
-    if input_fits
-        && let Some(pool) = inst.cx.pool()
-        && let Some(text) = call_extract(&pool, &part, &bytes).await
-    {
-        return Ok(Some(text));
+    if input_fits && let Some(pool) = inst.cx.pool() {
+        match call_extract(&pool, &part, &bytes).await {
+            RegistryText::Text(text) => return Ok(Some(text)),
+            // An entry of the type replaces the built-in extractor (spec 10.6): a busy entry is a busy part.
+            RegistryText::Busy => return Err(Busy),
+            RegistryText::NoText => {}
+        }
     }
     if is_builtin(&part.part_type) {
         let limits = parse_limits(inst);
-        let text = ferrobase_spawn::spawn_blocking(move || builtin_text(&part, &bytes, &limits)).await.ok().flatten();
-        return Ok(text);
+        let mime = part.part_type.clone();
+        return match ferrobase_spawn::spawn_blocking(move || builtin_text(&part, &bytes, &limits)).await {
+            Ok(text) => Ok(text),
+            Err(_) => {
+                tracing::warn!(
+                    event = "mail_extract_failed",
+                    code = "crash",
+                    mime = mime.as_str(),
+                    id = message,
+                    "a built-in extractor ended with a panic"
+                );
+                Ok(None)
+            }
+        };
     }
     if format_of(&part.part_type).is_none() {
         return Ok(None);
     }
     match extractor.extract(&part.part_type, bytes).await {
         ExtractOutcome::Text(text) => Ok(Some(text)),
-        ExtractOutcome::Busy => Err(()),
+        ExtractOutcome::Busy => Err(Busy),
         ExtractOutcome::NotSupported => Ok(None),
         ExtractOutcome::Failed(kind) => {
             tracing::debug!(
@@ -174,6 +193,74 @@ fn failure_kind(kind: ExtractFailure) -> &'static str {
 /// read or the write; `mail_read_failed` when the raw blob cannot be read; `stopped` when a blocking step did not end. The
 /// row then keeps its NULL, and the next start does it again.
 pub async fn extract_message(inst: &Arc<MailInstance>, extractor: &dyn Extractor, message: &str) -> Result<JobStep, PackageError> {
+    extract_message_with(inst, extractor, message, &mut Progress::default()).await
+}
+
+/// The part texts of the message in progress: the message that a `Busy` stopped, the number of its parts that are done,
+/// and their joined text (at most `maxIndexedTextBytes`). The task keeps one, so a try after a `Busy` starts at the busy
+/// part; a part that is done is not converted again.
+#[derive(Debug, Default)]
+pub struct Progress {
+    message: String,
+    parts_done: usize,
+    joined: String,
+}
+
+/// As [`extract_message`], with the part texts of `progress`: when `progress` holds `message`, the work starts at its
+/// first part that is not done. A `Busy` keeps the texts in `progress`; each other end clears it.
+///
+/// # Errors
+/// As [`extract_message`].
+pub async fn extract_message_with(
+    inst: &Arc<MailInstance>,
+    extractor: &dyn Extractor,
+    message: &str,
+    progress: &mut Progress,
+) -> Result<JobStep, PackageError> {
+    one_message(inst, extractor, message, progress, &mut || {}).await
+}
+
+/// As [`extract_message`] (feature `test-support`): `before_write` runs after the parts are done and before the write of
+/// `attachment_text`, so a test can change the row in between.
+///
+/// # Errors
+/// As [`extract_message`].
+#[cfg(feature = "test-support")]
+pub async fn extract_message_with_hook(
+    inst: &Arc<MailInstance>,
+    extractor: &dyn Extractor,
+    message: &str,
+    before_write: &mut (dyn FnMut() + Send),
+) -> Result<JobStep, PackageError> {
+    one_message(inst, extractor, message, &mut Progress::default(), before_write).await
+}
+
+/// The work of [`extract_message_with`], with the hook `before_write` (a no-op in production).
+async fn one_message(
+    inst: &Arc<MailInstance>,
+    extractor: &dyn Extractor,
+    message: &str,
+    progress: &mut Progress,
+    before_write: &mut (dyn FnMut() + Send),
+) -> Result<JobStep, PackageError> {
+    if progress.message != message {
+        *progress = Progress { message: message.to_string(), ..Progress::default() };
+    }
+    let step = message_steps(inst, extractor, message, progress, before_write).await;
+    if !matches!(step, Ok(JobStep::Busy)) {
+        *progress = Progress::default();
+    }
+    step
+}
+
+/// The steps of one message; see [`extract_message`].
+async fn message_steps(
+    inst: &Arc<MailInstance>,
+    extractor: &dyn Extractor,
+    message: &str,
+    progress: &mut Progress,
+    before_write: &mut (dyn FnMut() + Send),
+) -> Result<JobStep, PackageError> {
     // A system() handle: the job reads the row and writes only `attachment_text`, a field that it derives from the row's
     // own raw blob (spec 10.6, 15.1), and a user may not write it. The caller is the package's own job, not a user or a
     // request; the id comes from its own scan or from `store_copy`, and the read below checks that the row exists and
@@ -193,6 +280,8 @@ pub async fn extract_message(inst: &Arc<MailInstance>, extractor: &dyn Extractor
     if !is_pending(&row) {
         return Ok(JobStep::Done);
     }
+    // The write lands only on this version of the row: a newer run that wrote the text first wins.
+    let version = int(&row, "_version");
     let parts = match blob_of(&files, &row).await? {
         Some(record) if record.size <= inst.settings.max_message_bytes => {
             let raw = read_blob(&files, &record).await.map_err(|_| failure("mail_read_failed", "the raw blob cannot be read"))?;
@@ -204,24 +293,28 @@ pub async fn extract_message(inst: &Arc<MailInstance>, extractor: &dyn Extractor
         _ => Vec::new(),
     };
     let max = usize::try_from(inst.settings.max_indexed_text_bytes).unwrap_or(usize::MAX);
-    let mut joined = String::new();
-    for part in parts {
-        if joined.len() >= max {
+    for (index, part) in parts.into_iter().enumerate().skip(progress.parts_done) {
+        if progress.joined.len() >= max {
             break;
         }
         let Ok(text) = part_text(inst, extractor, message, part).await else {
             return Ok(JobStep::Busy);
         };
+        progress.parts_done = index.saturating_add(1);
         // The white space at the end of a part would add to the blank line between two parts.
         let Some(text) = text.as_deref().map(str::trim_end).filter(|text| !text.is_empty()) else { continue };
-        if !joined.is_empty() {
-            joined.push_str(PART_SEPARATOR);
+        if !progress.joined.is_empty() {
+            progress.joined.push_str(PART_SEPARATOR);
         }
-        joined.push_str(text);
+        progress.joined.push_str(text);
+        // The kept text stays at most `maxIndexedTextBytes` (a registry text is not cut before).
+        progress.joined = cut_text(std::mem::take(&mut progress.joined), max);
     }
-    let joined = cut_text(joined, max);
-    write_text(system, message, joined).await?;
-    inst.count_extract(|counts| counts.done = counts.done.saturating_add(1));
+    before_write();
+    let joined = std::mem::take(&mut progress.joined);
+    if write_text(system, message, joined, version).await? {
+        inst.count_extract(|counts| counts.done = counts.done.saturating_add(1));
+    }
     Ok(JobStep::Done)
 }
 
@@ -235,23 +328,43 @@ async fn blob_of(files: &PackageFiles, row: &Row) -> Result<Option<FileRecord>, 
     record.map_err(|_| failure("mail_read_failed", "the file row of the raw blob cannot be read"))
 }
 
-/// Writes `attachment_text` of the message `message` with the `system()` handle `system` (see [`extract_message`]). A
-/// message that is gone is not an error.
-async fn write_text(system: PackageData, message: &str, joined: String) -> Result<(), PackageError> {
-    let id = message.to_string();
-    let set: Row = [("attachment_text".to_string(), Value::Text(joined))].into_iter().collect();
-    let written = ferrobase_spawn::spawn_blocking(move || system.update(MESSAGES, &id, set, None)).await.map_err(|_| stopped_failure())?;
-    match written {
-        Ok(_) | Err(DataError::NotFound) => Ok(()),
-        Err(fault) => Err(data_failure(&fault)),
+/// The most writes of one text: a row that another writer changes each time gets its text at the next start.
+const MAX_WRITE_TRIES: usize = 8;
+
+/// Writes `attachment_text` of the message `message` with the `system()` handle `system` (see [`extract_message`]),
+/// only when the row still has the `_version` `version` of the read. `true` when the text was written. A message that is
+/// gone is not an error. When the row changed after the read (`Stale`), it is read again: a row that has a text now
+/// (another run wrote it first) gets no write; a row that is still NULL (another field changed, such as the HTML cache)
+/// gets the write with its new version. The text comes from the raw blob, which never changes.
+async fn write_text(system: PackageData, message: &str, joined: String, mut version: Option<i64>) -> Result<bool, PackageError> {
+    for _ in 0..MAX_WRITE_TRIES {
+        let writer = system.clone();
+        let id = message.to_string();
+        let set: Row = [("attachment_text".to_string(), Value::Text(joined.clone()))].into_iter().collect();
+        let written =
+            ferrobase_spawn::spawn_blocking(move || writer.update(MESSAGES, &id, set, version)).await.map_err(|_| stopped_failure())?;
+        match written {
+            Ok(_) => return Ok(true),
+            Err(DataError::NotFound) => return Ok(false),
+            Err(DataError::Stale) => {}
+            Err(fault) => return Err(data_failure(&fault)),
+        }
+        let reader = system.clone();
+        let id = message.to_string();
+        let row = ferrobase_spawn::spawn_blocking(move || reader.get(MESSAGES, &id)).await.map_err(|_| stopped_failure())?;
+        match row.map_err(|fault| data_failure(&fault))? {
+            Some(row) if is_pending(&row) => version = int(&row, "_version"),
+            _ => return Ok(false),
+        }
     }
+    Ok(false)
 }
 
 /// How a scan of the NULL rows ended.
 enum ScanEnd {
     /// Each NULL row was read once.
     Done,
-    /// The convert service was busy: the scan stopped at a message, which keeps its NULL.
+    /// The convert service or a registry entry was busy: the scan stopped at a message, which keeps its NULL.
     Busy,
 }
 
@@ -278,7 +391,7 @@ fn scan_order() -> [OrderTerm; 2] {
 
 /// One scan of the NULL rows, [`SCAN_PAGE`] rows at a time. A message that fails is logged and keeps its NULL; the scan
 /// goes on after it.
-async fn scan(inst: &Arc<MailInstance>, extractor: &dyn Extractor) -> Result<ScanEnd, PackageError> {
+async fn scan(inst: &Arc<MailInstance>, extractor: &dyn Extractor, progress: &mut Progress) -> Result<ScanEnd, PackageError> {
     // A system() handle: the scan reads the ids of the rows that the job derives `attachment_text` for (see
     // `extract_message`). The caller is the package's own job; no user rule applies to it.
     let Some(system) = inst.cx.system() else {
@@ -294,7 +407,7 @@ async fn scan(inst: &Arc<MailInstance>, extractor: &dyn Extractor) -> Result<Sca
             .map_err(|fault| data_failure(&fault))?;
         for row in &page {
             let Some(id) = text(row, "id") else { continue };
-            match extract_message(inst, extractor, id).await {
+            match extract_message_with(inst, extractor, id, progress).await {
                 Ok(JobStep::Done) => {}
                 Ok(JobStep::Busy) => return Ok(ScanEnd::Busy),
                 Err(error) => log_failure(&error, id),
@@ -313,10 +426,18 @@ fn log_failure(error: &PackageError, id: &str) {
     tracing::warn!(event = "mail_extract_message_failed", code = error.code, id = id, "the text of a message was not extracted");
 }
 
-/// Waits for a change of `freed`. A closed counter never changes: the wait then lasts until the stop of the task.
-async fn wait_freed(freed: &mut watch::Receiver<u64>) {
-    if freed.changed().await.is_err() {
-        std::future::pending::<()>().await;
+/// The wait after a `Busy`: for a change of `freed` (a free place of the convert service), or for a new id on the queue
+/// (a busy registry has no counter of its own, and a new message is a reason to try again). The id is not kept: its row
+/// is NULL, and the scan after the wait finds it. A closed counter never changes.
+async fn wait_wake(freed: &mut watch::Receiver<u64>, jobs: &mut Option<mpsc::Receiver<String>>) {
+    let changed = async {
+        if freed.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        () = changed => {}
+        _ = next_id(jobs) => {}
     }
 }
 
@@ -334,16 +455,18 @@ async fn next_id(jobs: &mut Option<mpsc::Receiver<String>>) -> String {
 
 /// The work of the task: the scan, then the queue; after a `Busy`, the wait for a free place and the scan again.
 async fn work(inst: &Arc<MailInstance>, extractor: &dyn Extractor, jobs: &mut Option<mpsc::Receiver<String>>) {
+    // The part texts of the message that a `Busy` stopped: only one message, at most `maxIndexedTextBytes`.
+    let mut progress = Progress::default();
     loop {
         loop {
             // The counter is read before the calls, so a place that is freed after a `Busy` and before the wait
             // still wakes the wait.
             let mut freed = extractor.freed();
-            match scan(inst, extractor).await {
+            match scan(inst, extractor, &mut progress).await {
                 Ok(ScanEnd::Done) => break,
                 Ok(ScanEnd::Busy) => {
                     inst.count_extract(|counts| counts.busy = counts.busy.saturating_add(1));
-                    wait_freed(&mut freed).await;
+                    wait_wake(&mut freed, jobs).await;
                 }
                 Err(error) => {
                     tracing::warn!(event = "mail_extract_scan_failed", code = error.code, "the scan of the messages with no text failed");
@@ -355,11 +478,11 @@ async fn work(inst: &Arc<MailInstance>, extractor: &dyn Extractor, jobs: &mut Op
         loop {
             let id = next_id(jobs).await;
             let mut freed = extractor.freed();
-            match extract_message(inst, extractor, &id).await {
+            match extract_message_with(inst, extractor, &id, &mut progress).await {
                 Ok(JobStep::Done) => {}
                 Ok(JobStep::Busy) => {
                     inst.count_extract(|counts| counts.busy = counts.busy.saturating_add(1));
-                    wait_freed(&mut freed).await;
+                    wait_wake(&mut freed, jobs).await;
                     // The scan finds this message and each other one that a busy pool left NULL.
                     break;
                 }
@@ -371,8 +494,9 @@ async fn work(inst: &Arc<MailInstance>, extractor: &dyn Extractor, jobs: &mut Op
 
 /// The task: at start, the messages with attachment_text IS NULL (oldest first, 100 at a time); then each id on
 /// `MailInstance::extract_queue` (capacity 1024; a full queue drops the id and the next start scan finds it); after a
-/// Busy, it waits for a change of `freed()` and does the NULL scan again. Never in an SMTP or IMAP session (spec 10.6.1
-/// "When"). [`MailInstance::stop`] ends it; the caller then waits for the handle.
+/// Busy, it waits for a change of `freed()` (or a new id) and does the NULL scan again. Never in an SMTP or IMAP session
+/// (spec 10.6.1 "When"). [`MailInstance::stop`] ends it; the caller then waits for the handle. At its end the task gives
+/// the queue back to the instance, so a later start of the same instance reads it (the senders never see it closed).
 pub fn start_extract_task(inst: &Arc<MailInstance>, extractor: Arc<dyn Extractor>) -> JoinHandle<()> {
     let inst = Arc::clone(inst);
     let mut stop = inst.stop_watch();
@@ -387,5 +511,6 @@ pub fn start_extract_task(inst: &Arc<MailInstance>, extractor: Arc<dyn Extractor
             _ = stop.wait_for(|stopped| *stopped) => {}
             () = work(&inst, extractor.as_ref(), &mut jobs) => {}
         }
+        inst.give_back_extract_jobs(jobs);
     })
 }
