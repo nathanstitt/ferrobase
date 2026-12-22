@@ -4209,12 +4209,12 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
 
 ```ts
 import { eq } from '@ferrobase/client/filter'
-import { db, hooks, reject } from 'ferrobase:server'
+import { hooks, reject } from 'ferrobase:server'
 import { fields } from './ferrobase-fields.ts'
 
 const note = fields['notes/notes']
 
-hooks.beforeCommit('notes/notes', async ({ changes }) => {
+hooks.beforeCommit('notes/notes', async ({ changes, db }) => {
     for (const change of changes) {
         const owner = (change.record ?? change.old)?.owner
         if (owner === undefined) continue
@@ -4223,6 +4223,23 @@ hooks.beforeCommit('notes/notes', async ({ changes }) => {
     }
 })
 ```
+
+A hook gets its `db` in its context. The imported `db` throws `unavailable_here` there (see the table below).
+
+The imported `db` and `ctx.db` work in these places:
+
+| Where the code runs | The imported `db` | `ctx.db` |
+|---|---|---|
+| A job | Full authority | The same object as `db` |
+| An `after` hook | Full authority | The same object as `db` |
+| A guard | Throws `unavailable_here` | `get` and `find` only, with the rules of the user of the write |
+| A `before` or `beforeCommit` hook | Throws `unavailable_here` | Full authority, in the transaction of the write. It has no `transaction` |
+| A route | Throws `unavailable_here` | The rights of the caller. A read needs the `read` scope of an API token, and a write needs `write`. With no caller, it throws `unavailable_here`. `ctx.admin.db` has full authority |
+| A function (`rpc.define`) | Throws `unavailable_here` | The rights of the caller. A read needs the `read` scope of an API token, and a write needs `write`. `ctx.admin.db` has full authority |
+| A function rule of a channel | Throws `unavailable_here` | The rights of the user. A rule has no `ctx.admin` |
+| A listener | Throws `unavailable_here` | The rights of the user of the connection. It throws `unavailable_here` until the call after a successful `ctx.authenticate`. `ctx.admin.db` has full authority |
+
+While a `db.transaction` of the call is open, `db`, `ctx.db` and `ctx.admin.db` throw `unavailable_here`: use `tx`.
 
 A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back.
 
