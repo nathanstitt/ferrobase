@@ -306,6 +306,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         files: settings.files.clone(),
         mail: settings.mail.clone(),
         push: settings.push.clone(),
+        timer: crate::hook_timer(&settings),
     }));
     let run = SeedRun {
         inputs: &inputs,

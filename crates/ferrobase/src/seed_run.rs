@@ -141,6 +141,11 @@ pub(crate) struct FreshRun<'a> {
     pub files: FileSettings,
     pub mail: MailSettings,
     pub push: PushSettings,
+    /// The timer of the hook limits of the caller's start (`crate::hook_timer` of its settings): the seed pool and the
+    /// writer of the run share it, as an in-place run shares the timer of its backend. It is the real clock, except in a
+    /// start of the tests with `--test-held-limits`, where a hook of the run ends by its work, never by the speed of the
+    /// machine.
+    pub timer: Arc<dyn HookTimer>,
 }
 
 /// The limit of each seed call of a run (`seed.limitMs`).
@@ -238,7 +243,7 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
     let SeedRun { inputs, kind, env, start_ms, limit, server_code, counts } = run;
     match kind {
         RunKind::Fresh(fresh_run) => {
-            let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;
+            let FreshRun { dir, auth, env_values, secret_keys, files, mail, push, timer } = *fresh_run;
             // A fresh run makes the database: a directory that has one already is a caller's mistake, and the seed clock
             // must not write into a live database.
             if dir.join("db").exists() {
@@ -246,7 +251,7 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
             }
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, env, start_ms, limit).await
+            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts, timer }, env, start_ms, limit).await
         }
         RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, env, start_ms, limit).await,
     }
@@ -270,10 +275,12 @@ pub(crate) fn auth_inputs_of(dir: &Path, settings: AuthSettings, env: EnvValues,
     Ok(AuthInputs::new(dir, settings, env, secret_keys, master, wrapped, Arc::new(ferrobase_sync::time::SystemTimer)))
 }
 
-/// The settings of the backend of a fresh run, and the engine counts that its seed pool gets.
+/// The settings of the backend of a fresh run, the engine counts that its seed pool gets, and the timer of its hook limits
+/// ([`FreshRun::timer`]).
 struct FreshPool<'a> {
     settings: Settings,
     counts: &'a Arc<ferrobase_js::EngineCounts>,
+    timer: Arc<dyn HookTimer>,
 }
 
 async fn fresh(
@@ -285,10 +292,9 @@ async fn fresh(
     start_ms: i64,
     limit: SeedLimit,
 ) -> anyhow::Result<SeedReport> {
-    let FreshPool { settings, counts } = pool;
+    let FreshPool { settings, counts, timer } = pool;
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
-    let timer = crate::hook_timer(&settings);
     let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit.time);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
@@ -1087,6 +1093,8 @@ pub struct SeedForTests {
     pub limit_on_signal: bool,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
+    /// `--test-held-limits`: the hook limits, call limits and turn limits of the run are held (`TestSeams::held_limits`).
+    pub held_limits: bool,
 }
 
 /// Runs the seeds as the hidden command does, and gives the report as JSON text (feature `test-support`).
@@ -1097,7 +1105,7 @@ pub struct SeedForTests {
 #[cfg(feature = "test-support")]
 pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, limit_on_signal, runtime_memory_mb } = args;
+    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, limit_on_signal, runtime_memory_mb, held_limits } = args;
     if !in_place {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).context("cannot protect the scratch directory")?;
@@ -1109,6 +1117,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     if let Some(memory) = runtime_memory_mb {
         settings.server_code.runtime_memory_mb = memory;
     }
+    settings.test.held_limits = held_limits;
     let rust = crate::rust_packages_of(&settings)?;
     let (auth_settings, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     // The operator packages of the data directory are in the set (ruling 36 of plan 4c). No repair of the npm tree here
@@ -1129,7 +1138,8 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     // This command is one start: its backend pool and its seed pool share one value.
     let counts = ferrobase_js::EngineCounts::new();
     let report = if in_place {
-        let defaults = Settings::default();
+        let mut defaults = Settings::default();
+        defaults.test.held_limits = held_limits;
         let auth_inputs = auth_inputs_of(&dir, auth_settings, env_values, secret_keys)?;
         let convert = Arc::new(crate::convert_settings::service_of(defaults.convert)?);
         let started =
@@ -1153,8 +1163,83 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
             files: defaults.files,
             mail: defaults.mail,
             push: defaults.push,
+            timer: crate::hook_timer(&settings),
         }));
         run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, limit, server_code: settings.server_code.clone(), counts }).await?
     };
     Ok(serde_json::to_string(&report)?)
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ferrobase_packages::rust_package::RustPackages;
+
+    use super::*;
+
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/seed");
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A fresh run of the fixture `tests/fixtures/seed` (its `before` hook of `demo/notes` runs at each put) with the hook
+    /// timer `timer` and a record limit of 1 ns, which ends any hook on the real clock.
+    async fn fresh_run_with(timer: Arc<dyn HookTimer>) -> anyhow::Result<SeedReport> {
+        let app = ferrobase_testlog::private_tempdir();
+        copy_dir(Path::new(FIXTURE), app.path());
+        let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+        std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = crate::serve_settings::registry().unwrap();
+        let start =
+            crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..Default::default() };
+        let layers = crate::serve_settings::layers(dir.path(), Some(app.path()), None, &start).unwrap();
+        let (auth, env_values) = crate::load_auth_settings(layers, &registry).unwrap();
+        let inputs = BackendInputs::load(app.path(), &auth.manager_roles, RustPackages::default(), Arc::default(), &[], Some(dir.path()))
+            .await
+            .unwrap();
+        let defaults = Settings::default();
+        let kind = RunKind::Fresh(Box::new(FreshRun {
+            dir: dir.path(),
+            auth,
+            env_values,
+            secret_keys: registry.secret_keys().map(String::from).collect(),
+            files: defaults.files,
+            mail: defaults.mail,
+            push: defaults.push,
+            timer,
+        }));
+        let server_code = ServerCodeSettings { hook_limit: Duration::from_nanos(1), ..ServerCodeSettings::default() };
+        let run = SeedRun {
+            inputs: &inputs,
+            kind,
+            env: SeedEnv::parse("test").unwrap(),
+            start_ms: 1_799_000_000_000,
+            limit: SeedLimit::timer(Duration::from_secs(600)),
+            server_code,
+            counts: ferrobase_js::EngineCounts::new(),
+        };
+        run_seeds(run).await
+    }
+
+    /// The hooks of a fresh run are on the timer of its caller: with a held timer (`--test-held-limits`) a hook ends by
+    /// its work, never by the speed of the machine, so a record limit of 1 ns does not end it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_run_keeps_the_held_timer_of_its_caller() {
+        let report = fresh_run_with(Arc::new(ferrobase_data::FrozenTimer::new())).await;
+        let report = report.map_err(|error| format!("{error:#}"));
+        assert_eq!(report.map(|report| report.seeded), Ok(vec!["demo".to_string(), "extra".to_string()]));
+    }
 }

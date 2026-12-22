@@ -108,6 +108,9 @@ enum Command {
         /// The runtime memory limit of the server code, in MiB (the operator's setting).
         #[arg(long, value_name = "MB")]
         test_runtime_memory_mb: Option<usize>,
+        /// No hook limit, call limit or turn limit of the run comes by real time (as `serve --test-held-limits`).
+        #[arg(long)]
+        test_held_limits: bool,
     },
     /// Runs the start path of the seed (plan 4d, Task 7) on a locked data directory: an empty database gets the snapshot
     /// of its environment, a database with data is left for an in-place run. Prints `{"key","made","inPlace"}` as JSON on
@@ -131,6 +134,9 @@ enum Command {
         /// The runtime memory limit of the server code, in MiB (the operator's setting).
         #[arg(long, value_name = "MB")]
         test_runtime_memory_mb: Option<usize>,
+        /// No hook limit, call limit or turn limit of the make comes by real time (as `serve --test-held-limits`).
+        #[arg(long)]
+        test_held_limits: bool,
     },
 }
 
@@ -192,6 +198,7 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             seed_limit_ms,
             test_seed_limit_on_signal,
             test_runtime_memory_mb,
+            test_held_limits,
         } => {
             let args = ferrobase::seed_run::SeedForTests {
                 app,
@@ -202,11 +209,12 @@ async fn run(command: Command) -> anyhow::Result<u8> {
                 limit_ms: seed_limit_ms,
                 limit_on_signal: test_seed_limit_on_signal,
                 runtime_memory_mb: test_runtime_memory_mb,
+                held_limits: test_held_limits,
             };
             println!("{}", ferrobase::seed_run::seed_for_tests(args).await?);
             return Ok(0);
         }
-        Command::SeedSnapshot { app, data, env, test_hold_make, test_hold_restore, test_runtime_memory_mb } => {
+        Command::SeedSnapshot { app, data, env, test_hold_make, test_hold_restore, test_runtime_memory_mb, test_held_limits } => {
             let args = ferrobase::seed_snapshot::SnapshotForTests {
                 app,
                 data,
@@ -214,6 +222,7 @@ async fn run(command: Command) -> anyhow::Result<u8> {
                 hold_make: test_hold_make,
                 hold_restore: test_hold_restore,
                 runtime_memory_mb: test_runtime_memory_mb,
+                held_limits: test_held_limits,
             };
             println!("{}", ferrobase::seed_snapshot::snapshot_for_tests(args).await?);
             return Ok(0);

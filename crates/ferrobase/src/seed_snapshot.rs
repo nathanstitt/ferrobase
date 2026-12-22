@@ -21,6 +21,7 @@ use anyhow::{Context as _, anyhow, bail};
 use ferrobase_auth::secrets::{EnvValues, SECRET_KEY_ENV};
 use ferrobase_backup::copy::{SystemPacer, copy_database, open_source};
 use ferrobase_config::{Layers, Registry};
+use ferrobase_data::HookTimer;
 use ferrobase_js::seed::SeedEnv;
 use ferrobase_log::spawn::FileLock;
 use rusqlite::OptionalExtension as _;
@@ -602,8 +603,9 @@ pub(crate) async fn seed_at_start(
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
+    timer: &Arc<dyn HookTimer>,
 ) -> anyhow::Result<Started> {
-    let started = start_seed(inputs, data, on, auth, server_code, counts, &Seams::default()).await?;
+    let started = start_seed(inputs, data, on, auth, server_code, counts, timer, &Seams::default()).await?;
     if let Some(key) = &started.key {
         tracing::info!(event = "seed_snapshot_restored", key = %key, made = started.made, "seed_snapshot_restored: {key}");
     }
@@ -611,7 +613,9 @@ pub(crate) async fn seed_at_start(
 }
 
 /// [`seed_at_start`] with its result and its seams, for the hidden command of the tests. `server_code` is the operator's
-/// setting of the server code, and `counts` the engine counts of the start: the seed pool of the make takes both.
+/// setting of the server code, `counts` the engine counts of the start and `timer` the timer of its hook limits: the seed
+/// pool of the make takes all three.
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the start; a struct would only rename them")]
 pub(crate) async fn start_seed(
     inputs: &BackendInputs,
     data: &Path,
@@ -619,6 +623,7 @@ pub(crate) async fn start_seed(
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
+    timer: &Arc<dyn HookTimer>,
     seams: &Seams,
 ) -> anyhow::Result<Started> {
     let owned = data.to_path_buf();
@@ -631,7 +636,7 @@ pub(crate) async fn start_seed(
     let key = snapshot_key(inputs, &on.env, on.start_ms, &binary)?;
     let cache = SeedCache::new(&on.cache);
     // The lock stays until the copy ends: a prune of another start cannot remove the snapshot before.
-    let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, counts, path, seams))).await?;
+    let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, counts, timer, path, seams))).await?;
     let (snapshot, made) = (held.path.clone(), held.made);
     #[cfg(feature = "test-support")]
     if seams.hold_restore {
@@ -657,12 +662,14 @@ pub(crate) async fn hold_line(event: &'static str) -> anyhow::Result<()> {
 }
 
 /// The fresh run and the copy of its result to `path` (ruling 15).
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the make; a struct would only rename them")]
 async fn make_snapshot(
     inputs: &BackendInputs,
     on: &SeedOnStart,
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
+    timer: &Arc<dyn HookTimer>,
     path: PathBuf,
     seams: &Seams,
 ) -> anyhow::Result<()> {
@@ -685,6 +692,7 @@ async fn make_snapshot(
         files: defaults.files,
         mail: defaults.mail,
         push: defaults.push,
+        timer: timer.clone(),
     }));
     let done = run_seeds(SeedRun {
         inputs,
@@ -758,6 +766,8 @@ pub struct SnapshotForTests {
     pub hold_restore: bool,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
+    /// `--test-held-limits`: the hook limits, call limits and turn limits of the make are held (`TestSeams::held_limits`).
+    pub held_limits: bool,
 }
 
 /// Runs [`start_seed`] as the hidden command does and gives `{"key","made","inPlace"}` as JSON text (feature
@@ -768,7 +778,7 @@ pub struct SnapshotForTests {
 /// The errors of the settings, of the load of the app and of [`start_seed`].
 #[cfg(feature = "test-support")]
 pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String> {
-    let SnapshotForTests { app, data, env, hold_make, hold_restore, runtime_memory_mb } = args;
+    let SnapshotForTests { app, data, env, hold_make, hold_restore, runtime_memory_mb, held_limits } = args;
     let _lock = crate::lock_data_dir(&data)?;
     let mut registry = crate::serve_settings::registry()?;
     let start = crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1:1".to_string())], ..Default::default() };
@@ -777,6 +787,7 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     if let Some(memory) = runtime_memory_mb {
         settings.server_code.runtime_memory_mb = memory;
     }
+    settings.test.held_limits = held_limits;
     let rust = crate::rust_packages_of(&settings)?;
     let (auth_settings, env_values) = crate::load_auth_settings(layers.clone(), &registry)?;
     // Before the master key loads: a key that the environment gives is refused by its presence, and not by its form.
@@ -796,7 +807,9 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     let on = on_start_of(env.as_deref(), &app, &layers, &registry, "test")?;
     // The hidden command of the tests is one start of its own.
     let counts = ferrobase_js::EngineCounts::new();
-    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &counts, &Seams { hold_make, hold_restore }).await?;
+    let timer = crate::hook_timer(&settings);
+    let seams = Seams { hold_make, hold_restore };
+    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &counts, &timer, &seams).await?;
     Ok(serde_json::json!({ "key": started.key, "made": started.made, "inPlace": started.in_place.is_some() }).to_string())
 }
 
