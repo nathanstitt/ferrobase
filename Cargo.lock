@@ -1931,6 +1931,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-migrate",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "getrandom 0.3.4",
  "infer",
  "percent-encoding",
@@ -1945,6 +1946,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "zeroize",
 ]
