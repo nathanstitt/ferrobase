@@ -131,7 +131,7 @@ fn change_one_file(app: &Path) {
 /// The four files that the compiler reads: three compiled, one unchanged.
 #[tokio::test]
 async fn the_web_build_gives_equal_bytes_and_reports_with_no_cache_an_empty_cache_and_a_warm_cache() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let cache = root.path().join("cache");
@@ -165,7 +165,7 @@ async fn the_web_build_gives_equal_bytes_and_reports_with_no_cache_an_empty_cach
 /// file that the build compiled in its first run is no hit in its second: a hit is an entry from before the build.
 #[tokio::test]
 async fn the_native_build_gives_equal_bytes_and_reports_and_shares_entries_only_between_ios_and_android() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let out = |name: &str| root.path().join(name);
@@ -232,7 +232,7 @@ fn uniwind_app(to: &Path) {
 /// bytes of a build with no cache.
 #[tokio::test]
 async fn a_cache_inside_the_app_root_is_no_input_of_a_class_scan() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     uniwind_app(&app);
     let index = std::fs::read_to_string(app.join("app/index.tsx")).unwrap();
@@ -270,7 +270,7 @@ async fn a_cache_inside_the_app_root_is_no_input_of_a_class_scan() {
 /// build replaces it.
 #[tokio::test]
 async fn damaged_entries_are_misses_and_the_bytes_are_those_of_no_cache() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let cache = root.path().join("cache");
@@ -303,7 +303,7 @@ async fn damaged_entries_are_misses_and_the_bytes_are_those_of_no_cache() {
 /// `react_compiler_cache`, and the bytes of a build with no cache.
 #[tokio::test]
 async fn a_cache_that_cannot_be_written_gives_one_warning_and_the_bytes_of_no_cache() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let cache = root.path().join("cache");
@@ -325,7 +325,7 @@ async fn a_cache_that_cannot_be_written_gives_one_warning_and_the_bytes_of_no_ca
 #[tokio::test]
 async fn a_read_only_cache_gives_one_warning_and_its_entries_are_still_read() {
     use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let cache = root.path().join("cache");
@@ -364,7 +364,7 @@ async fn a_read_only_cache_gives_one_warning_and_its_entries_are_still_read() {
 /// app, or inside the source map directory, is refused before the build writes anything.
 #[tokio::test]
 async fn a_cache_in_or_around_the_output_or_in_the_sources_is_refused_before_a_write() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let out = root.path().join("o/out");
@@ -492,7 +492,7 @@ fn a_checkout_keeps_the_bytes_of_the_step_files() {
 
 #[test]
 fn a_changed_step_file_changes_the_step_hash() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     for path in STEP_FILES {
         write(root.path(), path, "a\n");
     }

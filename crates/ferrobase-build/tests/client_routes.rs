@@ -19,7 +19,7 @@ fn write(root: &Path, relative: &str, text: &str) {
 
 /// A web app with a stand-in `one` package (as `build.rs` makes it) and one shell page, by its canonical path.
 fn web_app() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "package.json", "{\"name\": \"tiny\"}");
     write(&root, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
@@ -72,7 +72,7 @@ fn assert_no_file_has(dir: &Path, marker: &str) {
 
 /// The `build.json` of a web build of `app` with `packages` on the watch: its routes and the text of its entry chunk.
 async fn web_build(app: &Path, packages: Vec<ClientPackage>) -> (tempfile::TempDir, BTreeMap<String, String>, String) {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let watch = CompileWatch::default().with_client_packages(packages);
     let options = BuildOptions { minify: false, watch, ..Default::default() };
     if let Err(error) = build_web(app, out.path(), &options).await {
@@ -142,7 +142,7 @@ async fn native_build(app: &Path, packages: Vec<ClientPackage>, dir: &Path) -> R
 }
 
 async fn native_bundle(app: &Path, packages: Vec<ClientPackage>) -> Result<String, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     native_build(app, packages, &out.path().join("native")).await
 }
 
@@ -150,7 +150,7 @@ async fn native_bundle(app: &Path, packages: Vec<ClientPackage>) -> Result<Strin
 /// into the same directory: the error, with no file of the output holding `marker`. A failed build leaves the last good
 /// output as it was, so a marker in any file would come from the refused build.
 async fn native_refused(app: &Path, packages: Vec<ClientPackage>, marker: &str) -> BuildError {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("native");
     native_build(app, Vec::new(), &dir).await.unwrap();
     assert!(!texts(&dir).is_empty(), "the good build wrote no file");
@@ -161,7 +161,7 @@ async fn native_refused(app: &Path, packages: Vec<ClientPackage>, marker: &str) 
 
 /// As `native_refused`, for the web build.
 async fn web_refused(app: &Path, packages: Vec<ClientPackage>, marker: &str) -> BuildError {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("web");
     let good = BuildOptions { minify: false, ..Default::default() };
     build_web(app, &dir, &good).await.unwrap();
@@ -291,7 +291,7 @@ async fn the_load_guard_names_a_hidden_file_of_a_linked_package_through_the_link
     let (_dir, web) = web_app();
     let native = App::new();
     for (app, is_web) in [(web.as_path(), true), (native.root.as_path(), false)] {
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let outside_dir = outside.path().canonicalize().unwrap();
         link_notes(app, &outside_dir);
         write(&outside_dir, "notes/.secret", "MARKER_HIDDEN_FILE");
@@ -371,7 +371,7 @@ fn link_notes(app: &Path, outside: &Path) {
 #[tokio::test]
 async fn a_linked_package_routes_build() {
     let (_dir, app) = web_app();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     link_notes(&app, &outside.path().canonicalize().unwrap());
     let (out, routes, entry) = web_build(&app, vec![notes(&app, "routes")]).await;
     assert_has_the_notes_routes(out.path(), &routes, &entry);
@@ -383,7 +383,7 @@ async fn a_linked_package_routes_build() {
 #[tokio::test]
 async fn a_linked_package_routes_build_on_native() {
     let app = App::new();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     link_notes(&app.root, &outside.path().canonicalize().unwrap());
     let bundle = native_bundle(&app.root, vec![notes(&app.root, "routes")]).await.unwrap();
     assert!(bundle.contains("\"/app/notes/index.tsx\"") && bundle.contains("\"/app/notes/[id].tsx\""), "the bundle has no key");
@@ -395,7 +395,7 @@ async fn a_linked_package_routes_build_on_native() {
 #[tokio::test]
 async fn a_linked_package_routes_build_in_dev_native() {
     let app = App::new();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     link_notes(&app.root, &outside.path().canonicalize().unwrap());
     let watch = CompileWatch::default().with_client_packages(vec![notes(&app.root, "routes")]);
     let (dev, first) = DevNative::start(&app.root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
@@ -410,7 +410,7 @@ async fn a_linked_package_routes_build_in_dev_native() {
 #[tokio::test]
 async fn a_linked_package_route_compiles_in_dev() {
     let (_dir, app) = web_app();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     link_notes(&app, &outside.path().canonicalize().unwrap());
     let watch = CompileWatch::default().with_client_packages(vec![notes(&app, "routes")]);
     let (dev, first) = DevWeb::start(&app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
@@ -437,7 +437,7 @@ fn operator_notes(app: &Path, outside: &Path) -> ClientPackage {
 #[tokio::test]
 async fn an_operator_package_route_compiles_in_dev() {
     let (_dir, app) = web_app();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     let outside_dir = outside.path().canonicalize().unwrap();
     let watch = CompileWatch::default().with_client_packages(vec![operator_notes(&app, &outside_dir)]);
     let (dev, first) = DevWeb::start(&app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
@@ -462,7 +462,7 @@ async fn an_operator_package_route_compiles_in_dev() {
 #[tokio::test]
 async fn an_operator_package_route_loads_in_dev_native() {
     let app = App::new();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     let outside_dir = outside.path().canonicalize().unwrap();
     // The native fixture has a package `notes` of its own.
     std::fs::remove_dir_all(app.root.join("packages/notes")).unwrap();

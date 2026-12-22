@@ -84,7 +84,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[tokio::test]
 async fn bundle_is_bytecode_99() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let out = work.path().join("native");
     let output = build(&app, &out, Bytecode::Hermes(hermesc())).await.unwrap();
@@ -104,7 +104,7 @@ async fn bundle_is_bytecode_99() {
 
 #[tokio::test]
 async fn bytecode_has_no_absolute_path() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let out = work.path().join("native");
     build(&app, &out, Bytecode::Hermes(hermesc())).await.unwrap();
@@ -123,7 +123,7 @@ async fn bytecode_has_no_absolute_path() {
 
 #[tokio::test]
 async fn bundle_id_is_equal_with_and_without_bytecode_inputs_changed() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let plain = build(&app, &work.path().join("plain"), Bytecode::PlainJs).await.unwrap();
     let first = build(&app, &work.path().join("first"), Bytecode::Hermes(hermesc())).await.unwrap();
@@ -154,7 +154,7 @@ async fn bundle_id_is_equal_with_and_without_bytecode_inputs_changed() {
 
 #[tokio::test]
 async fn failed_compile_keeps_the_last_output() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let parent = work.path().join("site");
     std::fs::create_dir(&parent).unwrap();
@@ -180,7 +180,7 @@ async fn failed_compile_keeps_the_last_output() {
 
 #[tokio::test]
 async fn compiler_that_writes_another_version_is_refused() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let parent = work.path().join("site");
     std::fs::create_dir(&parent).unwrap();
@@ -219,7 +219,7 @@ const RECORDED_BUNDLE_IDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fi
 /// change and run the test with `FERROBASE_BLESS=1`.
 #[tokio::test]
 async fn the_order_change_keeps_the_bundle_id() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let plain = build(&app, &work.path().join("plain"), Bytecode::PlainJs).await.unwrap();
     let hermes = build(&app, &work.path().join("hermes"), Bytecode::Hermes(hermesc())).await.unwrap();
@@ -256,7 +256,7 @@ async fn build_known(app: &Path, out: &Path, compiler: HermesCompiler, known: Ve
 
 #[tokio::test]
 async fn a_known_bundle_id_gives_its_bytecode_and_runs_no_compiler() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let first = work.path().join("first");
     let compiled = build(&app, &first, Bytecode::Hermes(hermesc())).await.unwrap();
@@ -273,7 +273,7 @@ async fn a_known_bundle_id_gives_its_bytecode_and_runs_no_compiler() {
 
 #[tokio::test]
 async fn another_bundle_id_compiles() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let first = work.path().join("first");
     let compiled = build(&app, &first, Bytecode::Hermes(hermesc())).await.unwrap();
@@ -292,7 +292,7 @@ async fn another_bundle_id_compiles() {
 /// A's file and entry under bundle B's id is not used. Each known file of the id is tried, not only the first.
 #[tokio::test]
 async fn a_known_file_of_another_bundle_is_not_used_and_each_match_is_tried() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let a_out = work.path().join("a");
     let a = build(&app, &a_out, Bytecode::Hermes(hermesc())).await.unwrap();
@@ -326,7 +326,7 @@ async fn a_known_file_of_another_bundle_is_not_used_and_each_match_is_tried() {
 
 #[tokio::test]
 async fn a_changed_known_file_is_not_used() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let first = work.path().join("first");
     let compiled = build(&app, &first, Bytecode::Hermes(hermesc())).await.unwrap();
@@ -359,7 +359,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn bytecode_version_of_a_short_file_is_an_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("short.hbc");
     std::fs::write(&file, [0_u8; 11]).unwrap();
     let error = bytecode_version(&file).unwrap_err();
@@ -399,7 +399,7 @@ fn process_exists(pid: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_during_compile_kills_the_compiler_and_keeps_the_last_output() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let parent = work.path().join("site");
     std::fs::create_dir(&parent).unwrap();
@@ -431,7 +431,7 @@ async fn cancel_during_compile_kills_the_compiler_and_keeps_the_last_output() {
 
 #[tokio::test]
 async fn compiler_stderr_is_cut_and_drained() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let out = work.path().join("native");
     // 4 MB on stderr: more than a pipe holds, so a compiler whose stderr is not read to the end blocks.
@@ -446,7 +446,7 @@ async fn compiler_stderr_is_cut_and_drained() {
 
 #[tokio::test]
 async fn plain_js_work_file_is_beside_the_output_and_gone_after_the_build() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path());
     let parent = work.path().join("site");
     std::fs::create_dir(&parent).unwrap();

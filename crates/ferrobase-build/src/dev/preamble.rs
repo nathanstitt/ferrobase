@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn the_runtime_is_found_in_the_app_then_beside_react_native() {
         // The app has react-refresh: that one, also when react-native has its own.
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         let app = tree.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
         let own = package(&app, "react-refresh");
@@ -123,7 +123,7 @@ mod tests {
         assert_eq!(found, Some(own.join("runtime.js").canonicalize().unwrap()));
 
         // The app has none: the one beside react-native.
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         let app = tree.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
         let native = package(&app, "react-native");
@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(found, Some(beside.join("runtime.js").canonicalize().unwrap()));
 
         // Neither: no Fast Refresh.
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         let app = tree.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
         package(&app, "react-native");
@@ -157,7 +157,7 @@ mod tests {
     /// puts the runtime into React's hook, sets the signature global, and keeps the runtime for the dev runtime.
     #[test]
     fn the_refresh_script_has_the_runtime_then_the_three_statements() {
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         let runtime = refresh_package(tree.path());
         let text = refresh_script(&runtime).unwrap();
         let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?} in:\n{text}"));
@@ -176,7 +176,7 @@ mod tests {
     /// still counts.
     #[test]
     fn a_refresh_runtime_with_no_development_build_is_no_refresh_runtime() {
-        let tree = tempfile::tempdir().unwrap();
+        let tree = ferrobase_testlog::private_tempdir();
         let app = tree.path().join("app");
         std::fs::create_dir_all(&app).unwrap();
         let own = refresh_package(&app);

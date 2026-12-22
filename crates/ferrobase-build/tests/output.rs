@@ -177,7 +177,7 @@ fn manifest_json(out: &Path) -> serde_json::Value {
 
 #[tokio::test]
 async fn build_json_lists_every_file_the_entry_the_styles_and_the_routes_of_one() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-css", &app);
     let out = root.path().join("out");
@@ -222,7 +222,7 @@ async fn build_json_lists_every_file_the_entry_the_styles_and_the_routes_of_one(
 
 #[tokio::test]
 async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newline() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-css", &app);
     let out = root.path().join("out");
@@ -256,7 +256,7 @@ async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newlin
 
 #[tokio::test]
 async fn the_manifest_has_format_version_4_and_lists_the_server_files_apart() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     server_app(&app);
     let out = root.path().join("out");
@@ -285,7 +285,7 @@ async fn the_manifest_has_format_version_4_and_lists_the_server_files_apart() {
 /// is, and the build does not build it again: the `server/index.ts` of the package here does not even parse.
 #[tokio::test]
 async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(&app, &[("app/index.tsx", PAGE), ("packages/notes/server/index.ts", "this is not ( code\n")]);
     let out = root.path().join("out");
@@ -318,7 +318,7 @@ async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
 /// a build that differs only in the text of the module has another id, and a changed file fails the verification.
 #[tokio::test]
 async fn a_stored_step_module_is_listed_and_part_of_the_build_id() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(&app, &[("app/index.tsx", PAGE)]);
     let given = |step_code: &str| ferrobase_build::ServerBundle {
@@ -363,7 +363,7 @@ async fn a_stored_step_module_is_listed_and_part_of_the_build_id() {
 /// text. A minified build, with maps served, keeps both facts.
 #[tokio::test]
 async fn the_server_map_holds_no_source_text_and_the_server_code_is_not_minified() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     server_app(&app);
     let out = root.path().join("out");
@@ -380,7 +380,7 @@ async fn the_server_map_holds_no_source_text_and_the_server_code_is_not_minified
 /// A package with no server code still has its entry module: the entry has no code, and its map has no source.
 #[tokio::test]
 async fn a_package_with_no_server_code_gets_the_two_files_of_an_empty_module() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     std::fs::remove_dir_all(app.join("packages/notes/server")).unwrap();
     write(&app, "packages/notes/migrations/0001_init.sql", "-- ferrobase migration, format 1\n-- up\nSELECT 1;\n");
@@ -395,7 +395,7 @@ async fn a_package_with_no_server_code_gets_the_two_files_of_an_empty_module() {
 /// An app with no package that has server code has no server file.
 #[tokio::test]
 async fn an_app_with_no_server_code_has_no_server_file() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     std::fs::remove_dir_all(app.join("packages")).unwrap();
     let out = root.path().join("out");
@@ -406,7 +406,7 @@ async fn an_app_with_no_server_code_has_no_server_file() {
 
 #[tokio::test]
 async fn the_build_id_changes_when_only_server_code_changes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     server_app(&app);
     let first = ferrobase_build::build_web(&app, &root.path().join("o1"), &options(true, SourceMaps::Served)).await.unwrap();
@@ -426,7 +426,7 @@ async fn the_build_id_changes_when_only_server_code_changes() {
 async fn two_builds_of_an_app_with_server_code_at_two_paths_are_byte_identical() {
     assert_deterministic("server code", server_app, SourceMaps::Served, BTreeMap::new()).await;
     // The tree comparison above holds the server files: check that they are real code, not the empty module.
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     server_app(&app);
     let out = root.path().join("out");
@@ -571,7 +571,7 @@ async fn a_manifest_that_lists_a_server_file_as_served_or_names_a_server_file_th
 
 #[tokio::test]
 async fn a_public_file_under_server_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     write(&app, "public/server/index.js", "export const leak = 1\n");
     let error = ferrobase_build::build_web(&app, &root.path().join("out"), &options(true, SourceMaps::None)).await.unwrap_err();
@@ -607,7 +607,7 @@ async fn names_that_differ_only_by_a_non_ascii_case_form_are_twins() {
 
 #[tokio::test]
 async fn the_routes_map_has_one_s_route_keys_layouts_included_each_with_its_chunk() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-routes", &app);
     let out = root.path().join("out");
@@ -635,8 +635,8 @@ async fn the_routes_map_has_one_s_route_keys_layouts_included_each_with_its_chun
 /// Builds `make`'s app twice: at two paths that differ in depth and in name, into two directories, and
 /// compares every byte, `build.json` included.
 async fn assert_deterministic(what: &str, make: impl Fn(&Path), source_maps: SourceMaps, env: BTreeMap<String, String>) {
-    let first_root = tempfile::tempdir().unwrap();
-    let second_root = tempfile::tempdir().unwrap();
+    let first_root = ferrobase_testlog::private_tempdir();
+    let second_root = ferrobase_testlog::private_tempdir();
     let first_app = first_root.path().join("app");
     let second_app = second_root.path().join("some/deeper/place/with-another-name");
     std::fs::create_dir_all(&second_app).unwrap();
@@ -686,8 +686,8 @@ fn many_components_app(app: &Path, count: usize) {
 #[tokio::test]
 async fn two_builds_with_react_compiler_on_many_files_are_byte_identical_with_one_report() {
     const COUNT: usize = 40;
-    let first_root = tempfile::tempdir().unwrap();
-    let second_root = tempfile::tempdir().unwrap();
+    let first_root = ferrobase_testlog::private_tempdir();
+    let second_root = ferrobase_testlog::private_tempdir();
     let (first_app, second_app) = (first_root.path().join("app"), second_root.path().join("deeper/other-app"));
     many_components_app(&first_app, COUNT);
     many_components_app(&second_app, COUNT);
@@ -716,7 +716,7 @@ const RECORDED_BUILD_ID: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixt
 /// new value. Any other change of the value is a defect: the same sources must give the same id.
 #[tokio::test]
 async fn the_build_id_of_the_routes_fixture_is_the_recorded_value() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-routes", &app);
     let options = BuildOptions { minify: true, source_maps: SourceMaps::Served, ..Default::default() };
@@ -763,7 +763,7 @@ async fn two_builds_of_the_uniwind_fixture_at_two_paths_are_byte_identical() {
 
 #[tokio::test]
 async fn the_source_map_directory_is_not_part_of_the_output_or_the_build_id() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(&app, &[("app/index.tsx", PAGE)]);
     let (out_a, out_b) = (root.path().join("out-a"), root.path().join("out-b"));
@@ -783,7 +783,7 @@ async fn id_of(app: &Path, out: &Path, options: &BuildOptions) -> String {
 
 #[tokio::test]
 async fn the_build_id_follows_the_content_and_the_options_and_nothing_else() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(&app, &[("app/index.tsx", PAGE)]);
     let base = options(true, SourceMaps::None);
@@ -828,7 +828,7 @@ fn good_app(root: &Path) -> PathBuf {
 
 #[tokio::test]
 async fn a_failed_build_leaves_the_previous_output_byte_identical_and_no_temporary_directory() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("site");
     ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
@@ -858,7 +858,7 @@ async fn a_failed_build_leaves_the_previous_output_byte_identical_and_no_tempora
 
 #[tokio::test]
 async fn a_failed_first_build_leaves_nothing_behind() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     write(&app, "app/_layout.tsx", "import './broken.css'\nexport default function L() { return null }\n");
     write(&app, "app/broken.css", ".a { color: red; } }}} @@");
@@ -870,7 +870,7 @@ async fn a_failed_first_build_leaves_nothing_behind() {
 
 #[tokio::test]
 async fn a_build_replaces_the_output_as_a_whole_and_a_removed_public_file_is_gone() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     write(&app, "public/gone.txt", "soon");
     write(&app, "public/dir/deep.txt", "deep");
@@ -896,7 +896,7 @@ async fn a_build_replaces_the_output_as_a_whole_and_a_removed_public_file_is_gon
 
 #[tokio::test]
 async fn a_build_writes_to_a_hidden_sibling_and_a_killed_build_leaves_only_names_that_the_next_build_removes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("site");
     // What a killed build leaves: a half-written directory and a replaced one.
@@ -918,7 +918,7 @@ async fn a_build_writes_to_a_hidden_sibling_and_a_killed_build_leaves_only_names
 
 #[tokio::test]
 async fn a_directory_that_is_not_a_build_is_never_replaced() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("mine");
     write(&out, "notes.txt", "my notes");
@@ -948,7 +948,7 @@ async fn a_directory_that_is_not_a_build_is_never_replaced() {
 
 #[tokio::test]
 async fn an_output_that_is_a_file_a_symlink_or_around_the_app_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     write(root.path(), "file", "x");
     let error = ferrobase_build::build_web(&app, &root.path().join("file"), &options(true, SourceMaps::None)).await.unwrap_err();
@@ -959,7 +959,7 @@ async fn an_output_that_is_a_file_a_symlink_or_around_the_app_is_refused() {
     assert!(matches!(error, BuildError::OutputDir { .. }), "{error}");
     assert!(names(&root.path().join("real")).is_empty());
     // A directory with a build.json that holds the app, or is the app, would delete the app.
-    let outer = tempfile::tempdir().unwrap();
+    let outer = ferrobase_testlog::private_tempdir();
     let inner_app = good_app(outer.path());
     write(outer.path(), "build.json", "{}");
     let error = ferrobase_build::build_web(&inner_app, outer.path(), &options(true, SourceMaps::None)).await.unwrap_err();
@@ -972,7 +972,7 @@ async fn an_output_that_is_a_file_a_symlink_or_around_the_app_is_refused() {
 
 #[tokio::test]
 async fn an_earlier_output_of_the_thin_slice_without_a_manifest_is_replaced() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("web");
     // What the build wrote before there was a manifest: `index.html` of One's SPA, and `assets/`.
@@ -1011,7 +1011,7 @@ fn refused_and_untouched(error: &BuildError, dir: &Path, before: &BTreeMap<Strin
 
 #[tokio::test]
 async fn a_project_with_its_own_build_json_is_never_replaced() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let project = root.path().join("cordova");
     write(&project, "build.json", "{\"android\": {\"release\": {}}}");
@@ -1029,7 +1029,7 @@ async fn a_project_with_its_own_build_json_is_never_replaced() {
 
 #[tokio::test]
 async fn a_build_output_with_an_added_file_or_directory_is_refused_and_the_first_one_is_named() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("site");
     ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
@@ -1054,7 +1054,7 @@ async fn a_build_output_with_an_added_file_or_directory_is_refused_and_the_first
 
 #[tokio::test]
 async fn an_output_inside_the_source_directories_of_the_app_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     for dir in ["app", "lib", "packages", "public", "node_modules"] {
         std::fs::create_dir_all(app.join(dir)).unwrap();
@@ -1070,7 +1070,7 @@ async fn an_output_inside_the_source_directories_of_the_app_is_refused() {
 
 #[tokio::test]
 async fn the_output_of_a_killed_swap_is_put_back_before_the_next_build_cleans_up() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("site");
     ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
@@ -1135,7 +1135,7 @@ fn scripts_and_styles(files: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
 
 #[tokio::test]
 async fn served_maps_are_beside_their_files_with_the_comment_and_listed_in_the_manifest() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-routes", &app);
     let css_app = root.path().join("css-app");
@@ -1167,7 +1167,7 @@ async fn served_maps_are_beside_their_files_with_the_comment_and_listed_in_the_m
 
 #[tokio::test]
 async fn the_sources_of_a_map_are_the_apps_files_and_its_packages_with_their_content() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-routes", &app);
     let out = root.path().join("out");
@@ -1230,7 +1230,7 @@ fn find_in(code: &str, texts: &[&str]) -> (u32, u32) {
 
 #[tokio::test]
 async fn code_inside_a_compiled_function_maps_to_its_exact_place() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-routes", &app);
     write(&app, "app/maps.tsx", MAPS_PAGE);
@@ -1332,7 +1332,7 @@ export default function ArrowsPage() {
 /// test of a second memo slot has no source (it does not get the place of the first dependency).
 #[tokio::test]
 async fn an_arrow_component_and_a_memo_component_map_exactly_with_their_outlined_callbacks() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-routes", &app);
     write(&app, "app/arrows.tsx", ARROWS_PAGE);
@@ -1397,7 +1397,7 @@ fn source_of_marker(out: &Path, manifest: &ferrobase_build::BuildManifest, marke
 
 #[tokio::test]
 async fn the_stylesheet_map_names_each_css_file_and_stays_right_after_a_rewritten_url() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-css", &app);
     let out = root.path().join("out");
@@ -1425,7 +1425,7 @@ async fn the_stylesheet_map_names_each_css_file_and_stays_right_after_a_rewritte
 
 #[tokio::test]
 async fn a_map_directory_gets_the_maps_under_the_same_paths_and_the_output_has_no_comment() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-css", &app);
     let (out, maps) = (root.path().join("out"), root.path().join("maps"));
@@ -1456,7 +1456,7 @@ async fn a_map_directory_gets_the_maps_under_the_same_paths_and_the_output_has_n
 
 #[tokio::test]
 async fn no_source_maps_means_no_map_and_no_comment() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app("fixture-css", &app);
     let out = root.path().join("out");
@@ -1472,7 +1472,7 @@ async fn no_source_maps_means_no_map_and_no_comment() {
 
 #[tokio::test]
 async fn a_map_directory_that_is_not_a_map_directory_or_is_around_the_output_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("out");
     ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
@@ -1495,7 +1495,7 @@ async fn a_map_directory_that_is_not_a_map_directory_or_is_around_the_output_is_
 
 #[tokio::test]
 async fn a_map_directory_is_replaced_only_when_it_holds_maps_beside_the_marker_of_the_build() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     let out = root.path().join("out");
     // Maps with no marker are somebody's files.
@@ -1522,7 +1522,7 @@ async fn a_map_directory_is_replaced_only_when_it_holds_maps_beside_the_marker_o
 #[tokio::test]
 async fn a_secret_of_an_env_file_is_in_no_map() {
     const SECRET: &str = "abc123xyzSECRET";
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(
         &app,
@@ -1555,7 +1555,7 @@ async fn a_secret_of_an_env_file_is_in_no_map() {
 
 /// A built output and a directory to damage: a copy of it.
 async fn built_copy() -> (tempfile::TempDir, PathBuf, WebOutput) {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = good_app(root.path());
     write(&app, "app/other.tsx", PAGE);
     let out = root.path().join("out");
@@ -1750,7 +1750,7 @@ async fn read_manifest_refuses_a_manifest_over_the_size_limit_a_duplicate_key_an
 
 #[tokio::test]
 async fn a_served_map_holds_the_client_sources_and_never_a_server_only_file() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     tiny_app(
         &app,

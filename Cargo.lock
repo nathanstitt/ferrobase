@@ -1825,6 +1825,7 @@ dependencies = [
  "ferrobase-js",
  "ferrobase-react-compiler",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "getrandom 0.3.4",
  "icu_normalizer",
  "json-strip-comments",

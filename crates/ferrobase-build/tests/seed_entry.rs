@@ -15,7 +15,7 @@ fn write(app: &Path, relative: &str, text: &str) {
 
 /// An app in a temporary directory with the files `files`, and a link to the `node_modules` of the example (fact C20).
 fn app(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::os::unix::fs::symlink(Path::new(EXAMPLE_MODULES).canonicalize().unwrap(), dir.path().join("node_modules")).unwrap();
     for (relative, text) in files {
         write(dir.path(), relative, text);

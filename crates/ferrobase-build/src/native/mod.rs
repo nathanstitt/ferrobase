@@ -1550,7 +1550,7 @@ mod tests {
 
     #[test]
     fn the_native_app_name_comes_from_ferrobase_native_app_name_or_the_package_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path();
         let name_with = |package: &str| {
             std::fs::write(app.join("package.json"), package).unwrap();
@@ -1580,7 +1580,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_or_invalid_package_json_is_an_error_for_the_native_app_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path();
         let error = native_app_name(app).unwrap_err();
         assert_eq!(error.code(), "native_app_name");

@@ -13,7 +13,7 @@ fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) {
 /// An app with a stand-in `one` package and `files`, in a subdirectory of its temporary directory (so
 /// that a test can put a file beside it).
 fn app_with(files: &[(&str, &[u8])]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app-dir");
     write(&app, "package.json", "{\"name\": \"styled\"}");
     write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
@@ -58,7 +58,7 @@ impl Built {
 /// Builds `dir`. Every file of the output is listed once and sorted, the lists agree, and no file holds a
 /// path of this machine.
 async fn try_build(dir: &tempfile::TempDir, minify: bool) -> Result<Built, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output =
         ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify, ..Default::default() }).await?;
     let files = walk(out.path());
@@ -79,7 +79,7 @@ async fn build(dir: &tempfile::TempDir) -> Built {
 }
 
 async fn build_error(dir: &tempfile::TempDir) -> BuildError {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
         .await
         .unwrap_err()

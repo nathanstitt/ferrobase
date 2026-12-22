@@ -332,7 +332,7 @@ fn compiled(name: &str, source: &str) -> String {
 /// The output of the native transform hook for the module `file` of a new empty app (the compiler step on), and
 /// the step's report; `None` when no step changed the module.
 fn hook(file: &str, code: &str, worklets: Option<&str>) -> (Option<String>, ReactCompilerReport) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().canonicalize().unwrap();
     let id = app.join(file).display().to_string();
     native_source_transforms_for_tests(&app, &id, code, worklets).unwrap()
@@ -419,7 +419,7 @@ fn an_unmarked_flow_spec_of_the_app_is_not_compiled() {
     assert!(out.contains("NativeComponentRegistry.get") && !out.contains("$ReadOnly"), "{out}");
     // The step's own test lets it through (no `@flow`), and the compiler's parser refuses it: the native gate is
     // what keeps it from the compiler.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(app.join("src/specs")).unwrap();
     std::fs::write(app.join("src/specs/FooNativeComponent.js"), &code).unwrap();
@@ -486,7 +486,7 @@ const FIXTURE_WORKLETS: &str = "0.14.1";
 /// its factory is called, with no directive left over.
 fn worklet_shape(name: &str, source: &str, worklets: usize) -> String {
     let file = format!("app/{name}");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().canonicalize().unwrap();
     let id = app.join(&file).display().to_string();
     let (compiled, report) = native_compile_for_tests(&app, &id, source, Some(FIXTURE_WORKLETS)).unwrap();
@@ -559,7 +559,7 @@ fn an_swc_error_place_does_not_count_a_bom() {
 #[test]
 fn the_report_gives_places_in_the_text_that_the_app_wrote() {
     let source = "\u{feff}import { useRef } from 'react'\nimport Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Bad() {\n    const sv = useSharedValue(0)\n    const renders = useRef(0)\n    const a = useAnimatedStyle(() => ({ w: sv.value })); const b = useAnimatedStyle(() => { return { h: sv.value } }); const é = 'ü'; renders.current += 1\n    return <Animated.View style={[a, b]}>{renders.current}{é}</Animated.View>\n}\n";
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().canonicalize().unwrap();
     let id = app.join("app/bad.tsx").display().to_string();
     let (_, plain) = native_compile_for_tests(&app, &id, source, None).unwrap();

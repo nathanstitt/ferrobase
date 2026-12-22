@@ -9,16 +9,10 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
-/// A temporary directory with mode 0700.
-fn private_tempdir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt as _;
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// A temporary app. Its `node_modules` is a directory with a link for each package of the example's
 /// `node_modules` (One, React and their dependencies), so that the test can add fake packages beside them.
 fn app_with(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::write(dir.path().join("package.json"), "{\"name\": \"t\", \"type\": \"module\"}").unwrap();
     let modules = dir.path().join("node_modules");
     std::fs::create_dir_all(&modules).unwrap();
@@ -80,7 +74,7 @@ impl Built {
 
 /// Builds the web app, and checks that no output file holds a path of this machine.
 async fn try_build(app: &tempfile::TempDir) -> Result<Built, BuildError> {
-    let out = private_tempdir();
+    let out = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await?;
     let files = read_all(out.path());
     for root in [app.path().to_path_buf(), app.path().canonicalize().unwrap(), out.path().to_path_buf(), out.path().canonicalize().unwrap()]
@@ -305,7 +299,7 @@ async fn a_web_file_inside_a_package_wins_and_a_native_only_file_does_not_resolv
 
 #[tokio::test]
 async fn a_linked_package_resolves_to_its_real_path_outside_the_app() {
-    let outside = private_tempdir();
+    let outside = ferrobase_testlog::private_tempdir();
     write(outside.path(), "linked/package.json", r#"{"name": "fx-linked", "version": "1.0.0", "main": "index.js"}"#);
     write(outside.path(), "linked/index.js", &marker("M_LINKED"));
     let app = app_with(&[
@@ -331,7 +325,7 @@ const LIBRARY_FILES: [(&str, &str); 4] = [
 
 #[tokio::test]
 async fn a_linked_package_outside_the_app_and_a_package_in_node_modules_get_the_library_rules() {
-    let outside = private_tempdir();
+    let outside = ferrobase_testlog::private_tempdir();
     for (name, source) in LIBRARY_FILES {
         write(outside.path(), &format!("linked/{name}"), source);
     }
@@ -498,7 +492,7 @@ async fn an_alias_that_points_outside_the_app_is_an_error_that_names_the_alias_a
     let error = build_error(&app).await;
     assert!(error.contains("baseUrl") && error.contains("outside the app"), "{error}");
     // A target in the app's node_modules (a link to a package elsewhere) is inside the app.
-    let outside = private_tempdir();
+    let outside = ferrobase_testlog::private_tempdir();
     write(outside.path(), "pkg/index.ts", &marker("M_LINKED_TARGET"));
     // A linked package is a package: it has a `package.json` with a name.
     write(outside.path(), "pkg/package.json", r#"{"name": "fx-link"}"#);
@@ -539,7 +533,7 @@ async fn a_native_only_file_behind_an_alias_is_named_too() {
 
 #[tokio::test]
 async fn a_tsconfig_alias_does_not_let_a_schema_import_outside_its_allow_list() {
-    let app = private_tempdir();
+    let app = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(app.path().join("node_modules/@ferrobase")).unwrap();
     std::os::unix::fs::symlink(repo().join("client"), app.path().join("node_modules/@ferrobase/client")).unwrap();
     write(app.path(), "tsconfig.json", TSCONFIG_ALIAS);
@@ -571,7 +565,7 @@ fn count(files: &[(String, String)], needle: &str) -> usize {
 async fn the_example_bundle_has_one_copy_of_tanstack_db_and_of_react() {
     use ferrobase_build::ReactCompiler;
     for (react_compiler, internals) in [(ReactCompiler::Off, 3), (ReactCompiler::FromApp, 4)] {
-        let out = private_tempdir();
+        let out = ferrobase_testlog::private_tempdir();
         let options = ferrobase_build::BuildOptions { minify: true, react_compiler, ..Default::default() };
         let output = ferrobase_build::build_web(&repo().join("example"), out.path(), &options).await.unwrap();
         assert_eq!(output.react_compiler.compiled_files > 0, react_compiler == ReactCompiler::FromApp, "{:?}", output.react_compiler);
@@ -624,7 +618,7 @@ async fn the_paths_of_a_referenced_project_apply_and_are_checked_too() {
 
 #[tokio::test]
 async fn an_extended_tsconfig_outside_the_app_with_a_base_url_is_an_error_that_names_that_file() {
-    let outside = private_tempdir();
+    let outside = ferrobase_testlog::private_tempdir();
     write(outside.path(), "tsconfig.base.json", r#"{"compilerOptions": {"baseUrl": "."}}"#);
     let extends = format!("{{\"extends\": \"{}\"}}", outside.path().join("tsconfig.base.json").display());
     let app = app_with(&[("app/index.tsx", &page("./x")), ("app/x.ts", "export default 1\n"), ("tsconfig.json", &extends)]);
@@ -635,7 +629,7 @@ async fn an_extended_tsconfig_outside_the_app_with_a_base_url_is_an_error_that_n
 
 #[tokio::test]
 async fn an_extended_tsconfig_outside_the_app_with_no_paths_or_base_url_works() {
-    let outside = private_tempdir();
+    let outside = ferrobase_testlog::private_tempdir();
     write(outside.path(), "tsconfig.base.json", r#"{"compilerOptions": {"strict": true}}"#);
     let extends = format!("{{\"extends\": \"{}\"}}", outside.path().join("tsconfig.base.json").display());
     let app =

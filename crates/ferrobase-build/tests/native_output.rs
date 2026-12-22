@@ -235,7 +235,7 @@ fn registered(code: &str, name: &str) -> String {
 
 #[tokio::test]
 async fn output_has_the_bundle_the_assets_and_the_manifest() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = pixel_app(work.path());
     for (platform, asset) in [(Platform::Ios, "assets/lib/media/pixel.png"), (Platform::Android, "drawable-mdpi/lib_media_pixel.png")] {
         let out = work.path().join(format!("out-{platform}"));
@@ -307,7 +307,7 @@ async fn output_has_the_bundle_the_assets_and_the_manifest() {
 // BMP drawable type, so the file goes to `raw/`.
 #[tokio::test]
 async fn a_bmp_is_an_image_asset_with_a_size_that_android_puts_in_raw() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path(), &[("marker", "../assets/marker.bmp")], &[("assets/marker.bmp", bmp(16, -12))]);
     let out = work.path().join("out");
     let (output, code) = build(&app, &out, &options(Platform::Android)).await.unwrap();
@@ -326,7 +326,7 @@ async fn a_bmp_is_an_image_asset_with_a_size_that_android_puts_in_raw() {
 
 #[tokio::test]
 async fn android_asset_names_are_resource_names() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(
         work.path(),
         &[("logo", "../lib/My Images/Big-Logo.png"), ("font", "../lib/fonts/Mono.ttf")],
@@ -355,7 +355,7 @@ async fn android_asset_names_are_resource_names() {
     assert_eq!(assets, ["assets/lib/My Images/Big-Logo.png", "assets/lib/fonts/Mono.ttf"]);
 
     // Two assets with one Android name: the build names both files and writes nothing.
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = self::app(
         work.path(),
         &[("a", "../lib/a-b/x.png"), ("b", "../lib/ab/x.png")],
@@ -375,7 +375,7 @@ async fn android_asset_names_are_resource_names() {
 async fn jpeg_and_webp_assets_have_their_real_size() {
     /// The name, the extension, the bytes and the size of one image.
     type Case = (&'static str, &'static str, Vec<u8>, (u32, u32));
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let cases: [Case; 7] = [
         ("photo", "jpg", jpeg(37, 21), (37, 21)),
         ("camera", "jpeg", jpeg_with_exif(4032, 3024), (4032, 3024)),
@@ -409,7 +409,7 @@ async fn asset_with_an_unreadable_size_fails_with_its_name() {
         ("lib/media/zero.png", png(0, 0)),
         ("lib/media/cut.jpg", jpeg(5, 5)[..12].to_vec()),
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = app(work.path(), &[("image", &format!("../{file}"))], &[(file, bytes)]);
         let out = work.path().join("out");
         let error = build(&app, &out, &options(Platform::Ios)).await.unwrap_err();
@@ -424,13 +424,13 @@ async fn asset_with_an_unreadable_size_fails_with_its_name() {
 /// supported on native, and the error says so.
 #[tokio::test]
 async fn size_errors_name_the_types_that_the_build_reads() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = "lib/media/broken.png";
     let app_dir = app(work.path(), &[("image", &format!("../{file}"))], &[(file, b"not an image".to_vec())]);
     let error = build(&app_dir, &work.path().join("out"), &options(Platform::Ios)).await.unwrap_err();
     assert!(error.to_string().contains("PNG, JPEG, GIF, WebP or BMP"), "{error}");
 
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let file = "lib/media/logo.svg";
     let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>".to_vec();
     let app_dir = app(work.path(), &[("image", &format!("../{file}"))], &[(file, svg)]);
@@ -444,7 +444,7 @@ async fn size_errors_name_the_types_that_the_build_reads() {
 
 #[tokio::test]
 async fn scale_files_are_listed() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(
         work.path(),
         &[("icon", "../lib/media/icon.png"), ("logo", "../lib/media/logo.png"), ("badge", "../lib/media/badge.png")],
@@ -510,7 +510,7 @@ async fn scale_files_are_listed() {
     assert_eq!(std::fs::read(android.join("drawable-mdpi/lib_media_badge.png")).unwrap(), png(8, 8));
 
     // Metro does not resolve an import of a scaled file itself: the import names the plain file.
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = self::app(work.path(), &[("icon", "../lib/media/icon@2x.png")], &[("lib/media/icon@2x.png", png(2, 2))]);
     let error = build(&app, &work.path().join("out"), &options(Platform::Ios)).await.unwrap_err();
     assert_eq!(error.code(), "native_asset", "{error}");
@@ -519,8 +519,8 @@ async fn scale_files_are_listed() {
 
 #[tokio::test]
 async fn bundle_id_is_equal_for_the_same_app_in_two_directories() {
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
+    let first = ferrobase_testlog::private_tempdir();
+    let second = ferrobase_testlog::private_tempdir();
     let a = pixel_app(first.path());
     let b = pixel_app(&second.path().join("deeper/place"));
     let out_a = first.path().join("out");
@@ -536,7 +536,7 @@ async fn bundle_id_is_equal_for_the_same_app_in_two_directories() {
 /// build before the output is replaced, so the last good output stays.
 #[tokio::test]
 async fn a_build_that_cannot_be_an_update_keeps_the_last_output() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = pixel_app(work.path());
     let out = work.path().join("out");
     // Android: an iOS build checks its fingerprint against the app's native tree (`native_link_set`).
@@ -551,7 +551,7 @@ async fn a_build_that_cannot_be_an_update_keeps_the_last_output() {
 
 #[tokio::test]
 async fn bundle_id_changes_with_the_platform_the_fingerprint_and_a_source_change() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = pixel_app(work.path());
     // One output directory for all builds: each one replaces the last.
     let out = work.path().join("out");
@@ -582,7 +582,7 @@ async fn bundle_id_changes_with_the_platform_the_fingerprint_and_a_source_change
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_build_keeps_the_last_output() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = pixel_app(work.path());
     let parent = work.path().join("site");
     std::fs::create_dir(&parent).unwrap();
@@ -643,7 +643,7 @@ async fn cancelled_build_keeps_the_last_output() {
 
 #[tokio::test]
 async fn read_native_manifest_refuses_a_web_build_directory() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = pixel_app(work.path());
     let web = work.path().join("web");
     ferrobase_build::build_web(&app, &web, &ferrobase_build::BuildOptions::default()).await.unwrap();
@@ -679,7 +679,7 @@ async fn android_resources_with_one_name_and_two_extensions_fail_with_both_files
     // aapt2 names a resource by its type (`drawable`, `raw`) and the file name without the extension, and
     // React Native looks an embedded asset up by that name only: `a.png` and `a.jpg` are one resource.
     for (kind, first, second) in [("drawable", "lib/a.png", "lib/a.jpg"), ("raw", "lib/s.mp3", "lib/s.wav")] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let bytes = |file: &str| match file.rsplit_once('.').map(|(_, ext)| ext) {
             Some("png") => png(2, 2),
             Some("jpg") => jpeg(2, 2),
@@ -703,7 +703,7 @@ async fn android_resources_with_one_name_and_two_extensions_fail_with_both_files
 
 #[tokio::test]
 async fn ios_registers_only_the_scales_that_it_copies() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(
         work.path(),
         &[("half", "../lib/media/half.png"), ("four", "../lib/media/four.png")],
@@ -748,7 +748,7 @@ async fn android_resource_names_that_android_refuses_fail_with_the_file() {
         ("true.png", "keyword"),
         ("_.png", "keyword"),
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = app(work.path(), &[("image", &format!("../{file}"))], &[(file, png(2, 2))]);
         let error = build(&app, &work.path().join("android"), &options(Platform::Android)).await.unwrap_err();
         assert!(matches!(&error, BuildError::NativeAsset { file: named, .. } if named == file), "{file}: {error}");
@@ -757,7 +757,7 @@ async fn android_resource_names_that_android_refuses_fail_with_the_file() {
         build(&app, &work.path().join("ios"), &options(Platform::Ios)).await.unwrap();
     }
     // A leading underscore and a name with digits after a letter are valid.
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app(work.path(), &[("a", "../_icon.png"), ("b", "../icon2x.png")], &[("_icon.png", png(2, 2)), ("icon2x.png", png(2, 2))]);
     let (output, _) = build(&app, &work.path().join("android"), &options(Platform::Android)).await.unwrap();
     assert_eq!(app_assets(&output), ["drawable-mdpi/_icon.png", "drawable-mdpi/icon2x.png"]);
@@ -767,7 +767,7 @@ async fn android_resource_names_that_android_refuses_fail_with_the_file() {
 async fn package_specifier_of_an_asset_with_only_scaled_files_resolves() {
     // Metro's `resolveAsset` expands `pkg/img/x.png` to `x@2x.png` as it does a relative path, from app
     // code and from package code.
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = app_with_packages(
         work.path(),
         &[("star", "scaledpkg/img/star.png"), ("user", "scaleduser")],

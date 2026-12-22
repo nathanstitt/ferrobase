@@ -20,7 +20,7 @@ fn write(root: &Path, name: &str, source: &str) {
 /// An app with a stand-in `one` package (the two names that the entry imports) and `files`.
 /// It sits in a subdirectory of its temporary directory, so that a test can put a file beside it.
 fn app_with(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app-dir");
     write(&app, "package.json", "{\"name\": \"envapp\"}");
     write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
@@ -89,7 +89,7 @@ impl Built {
 }
 
 async fn try_build(dir: &tempfile::TempDir, minify: bool, env: &BTreeMap<String, String>) -> Result<Built, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase_build::build_web(
         &app_path(dir),
         out.path(),
@@ -304,7 +304,7 @@ async fn a_library_gets_undefined_names_and_an_empty_object_with_no_warning_and_
     let library = "export const flag = process.env.SOME_LIB_FLAG\nexport const all = process.env\nexport const keys = Object.keys(process.env)\nexport const dump = JSON.stringify(process.env)\nexport const meta = import.meta.env.SOME_LIB_FLAG\nexport const metaAll = import.meta.env\nexport const anyName = process.env[globalThis.name]\nexport default 'M_LIB'\n";
     let route = "import lib, { dump } from 'fx-lib'\nexport default function Page() { return lib + dump }\n";
     let environment = env(&[("SECRET_TOKEN", SECRET), ("SOME_LIB_FLAG", SECRET), ("HOME", "/home/someone")]);
-    let linked = tempfile::tempdir().unwrap();
+    let linked = ferrobase_testlog::private_tempdir();
     for (name, source) in [("package.json", r#"{"name": "fx-lib", "version": "1.0.0", "main": "index.js"}"#), ("index.js", library)] {
         write(linked.path(), name, source);
     }

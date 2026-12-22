@@ -62,7 +62,7 @@ fn example_modules(app: &Path) {
 /// uniwind (its real path must be inside the app, so that its `react` and `react-native-web` resolve
 /// from the app), and links to tailwindcss and uniwind's `culori`.
 fn one_app() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     copy_tree(&fixture(), &app);
     example_modules(&app);
@@ -96,7 +96,7 @@ fn read_all(out: &Path) -> Vec<(String, String)> {
 }
 
 async fn build(app: &Path) -> Result<(ferrobase_build::WebOutput, Vec<(String, String)>, tempfile::TempDir), BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase_build::build_web(app, out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await?;
     let files = read_all(out.path());
     Ok((output, files, out))
@@ -144,7 +144,7 @@ async fn two_runs_give_the_same_bytes_and_no_path_of_the_machine() {
 /// A copy of the uniwind fixture whose screen uses `classes`: a copy of uniwind (build code reads only inside the
 /// app) and links to the fixture's other packages.
 fn fixture_with_classes(classes: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     copy_tree(&fixture(), &app);
     let source = fixture().join("node_modules");
@@ -215,7 +215,7 @@ async fn uniwinds_web_visitor_gives_the_css_of_vite_for_theme_rules_with_unusual
 
 /// An app whose `node_modules` has a stand-in `package` of `version` beside the real other package.
 fn app_with_version(package: &str, version: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     write(&app, "package.json", "{\"name\": \"v\", \"dependencies\": {\"uniwind\": \"*\", \"tailwindcss\": \"*\"}}");
     write(&app, "app/_layout.tsx", "import '../global.css'\nexport default function L() { return null }\n");
@@ -281,7 +281,7 @@ fn native_tailwind_version_is_uniwinds_own() {
 /// An app with a stand-in `one` package, the given files and links to the fixture's tailwindcss (and
 /// uniwind when `with_uniwind`).
 fn small_app(files: &[(&str, &str)], with_uniwind: bool) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
     write(&app, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
@@ -434,7 +434,7 @@ async fn a_url_in_an_inlined_package_stylesheet_is_read_from_the_package_not_fro
         ],
         false,
     );
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let error =
         ferrobase_build::build_web(&app_of(&dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
             .await
@@ -506,7 +506,7 @@ async fn a_tailwind_import_that_is_a_link_resolves_from_its_target() {
 
 /// A build of `app` with source maps served; the error, or the whole output as text.
 async fn build_served(app: &Path) -> Result<Vec<(String, String)>, BuildError> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = ferrobase_build::BuildOptions { minify: true, source_maps: ferrobase_build::SourceMaps::Served, ..Default::default() };
     ferrobase_build::build_web(app, out.path(), &options).await?;
     Ok(read_all(out.path()))
@@ -532,7 +532,7 @@ async fn a_forged_rebase_mark_in_a_package_stylesheet_is_a_build_error_and_the_t
         false,
     );
     write(dir.path(), "Documents/passport.jpg", "MARKER_PASSPORT");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = ferrobase_build::BuildOptions { minify: true, source_maps: ferrobase_build::SourceMaps::Served, ..Default::default() };
     let error = ferrobase_build::build_web(&app_of(&dir), out.path(), &options).await.unwrap_err();
     assert!(error.to_string().contains("ferrobase-url"), "{error}");

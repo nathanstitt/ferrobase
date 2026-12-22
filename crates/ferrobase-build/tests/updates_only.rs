@@ -70,7 +70,7 @@ async fn outputs(app: &Path, out: &Path) -> Vec<(&'static str, String)> {
 
 #[tokio::test]
 async fn an_app_that_imports_only_the_updates_module_gets_no_tanstack_db() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     fixture_app(&app);
     for (name, code) in outputs(&app, &root.path().join("only")).await {

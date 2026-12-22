@@ -39,14 +39,14 @@ fn page_count(spec: &Spec) -> usize {
 #[test]
 fn the_same_seed_and_count_give_the_same_bytes_and_another_seed_does_not() {
     let spec = Spec { routes: 40, seed: 7 };
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
+    let first = ferrobase_testlog::private_tempdir();
+    let second = ferrobase_testlog::private_tempdir();
     write_app(first.path(), &spec).unwrap();
     write_app(second.path(), &spec).unwrap();
     let tree = read_tree(first.path());
     assert_eq!(tree, read_tree(second.path()));
     assert_eq!(tree.len(), app_files(&spec).len());
-    let other = tempfile::tempdir().unwrap();
+    let other = ferrobase_testlog::private_tempdir();
     write_app(other.path(), &Spec { routes: 40, seed: 8 }).unwrap();
     assert_ne!(tree, read_tree(other.path()));
 }
@@ -93,7 +93,7 @@ fn fewer_routes_than_kinds_is_refused() {
 
 /// Builds the generated app twice, into two output directories.
 async fn build_twice(routes: usize) -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     write_app(&app, &Spec { routes, seed: 3 }).unwrap();
     link_node_modules(&app, &repo_root()).unwrap();
@@ -102,8 +102,8 @@ async fn build_twice(routes: usize) -> (tempfile::TempDir, tempfile::TempDir, te
         env: BTreeMap::from([("FERROBASE_PUBLIC_BUILD_TAG".to_string(), "from-the-options".to_string())]),
         ..Default::default()
     };
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
+    let first = ferrobase_testlog::private_tempdir();
+    let second = ferrobase_testlog::private_tempdir();
     ferrobase_build::build_web(&app, first.path(), &options).await.unwrap();
     ferrobase_build::build_web(&app, second.path(), &options).await.unwrap();
     (work, first, second)
@@ -132,7 +132,7 @@ async fn a_12_route_app_builds_to_the_same_bytes_with_a_manifest_that_verifies()
 async fn two_directories_with_different_names_give_the_same_bytes_when_package_json_has_no_name() {
     let mut trees = Vec::new();
     for name in ["first-directory", "another-name-2"] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = work.path().join(name);
         write_app(&app, &Spec { routes: KIND_ROUTES, seed: 3 }).unwrap();
         // The generated package.json has a name only to list uniwind: drop the name.
@@ -141,7 +141,7 @@ async fn two_directories_with_different_names_give_the_same_bytes_when_package_j
         // A page that reads the name, as One's runtime does.
         std::fs::write(app.join("app/name.tsx"), "export default function Name() { return String(process.env.ONE_APP_NAME) }\n").unwrap();
         link_node_modules(&app, &repo_root()).unwrap();
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         let options = ferrobase_build::BuildOptions { minify: true, ..Default::default() };
         ferrobase_build::build_web(&app, out.path(), &options).await.unwrap();
         let tree = read_tree(out.path());

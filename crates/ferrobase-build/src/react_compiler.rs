@@ -1261,15 +1261,11 @@ mod tests {
     use super::*;
     use ferrobase_react_compiler::Counters;
 
-    fn app() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
-    }
-
     /// Final pass (Task 11): a companion hoisted above the app (`../node_modules/<npm>`) is source by the normalized
     /// path, the form of a module id that names it through the link.
     #[test]
     fn a_hoisted_companion_is_source_by_its_normalized_path() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = ferrobase_testlog::private_tempdir();
         let root = workspace.path().canonicalize().unwrap();
         let app = root.join("app");
         std::fs::create_dir_all(app.join("app")).unwrap();
@@ -1431,7 +1427,7 @@ export const after = 'AFTER'
 
     #[test]
     fn the_setting_reads_the_option_the_key_and_the_react_version() {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let write = |name: &str, text: &str| {
             let file = root.join(name);
@@ -1460,7 +1456,7 @@ export const after = 'AFTER'
     /// The React of the app in a temporary directory: `package.json` with `version` (and `exports`, when given),
     /// and each file of `files`.
     fn react_app(version: &str, exports: Option<&str>, files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let react = root.join("node_modules/react");
         std::fs::create_dir_all(react.join("cjs")).unwrap();
@@ -1652,7 +1648,7 @@ export const after = 'AFTER'
 
     #[test]
     fn a_failed_file_is_in_the_report_and_is_one_warning() {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let step = Step::new(&root, true, Build::Web, None).unwrap();
         let broken = root.join("app/b.tsx").display().to_string();
@@ -1680,9 +1676,9 @@ export const after = 'AFTER'
     /// module and is not counted again (also not as a cache miss). Another text of the same file counts.
     #[test]
     fn a_file_read_again_with_the_same_text_is_counted_once() {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
+        let cache_dir = ferrobase_testlog::private_tempdir();
         let cache = Arc::new(Cache::at(cache_dir.path().to_path_buf(), "cache".into()));
         let step = Step::new(&root, true, Build::Web, Some(cache)).unwrap();
         let a = root.join("app/a.tsx").display().to_string();
@@ -1732,9 +1728,9 @@ export const after = 'AFTER'
     /// hit in the second run (a hit is an entry from before the build); a later build has a hit for each file.
     #[test]
     fn a_hit_gives_what_a_compile_gives_and_an_entry_of_the_same_build_is_no_hit() {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
+        let cache_dir = ferrobase_testlog::private_tempdir();
         let files = [
             ("app/a.tsx", "export function A() {\n    const r = useRef(0)\n    r.current = 1\n    return <p>{r.current}</p>\n}\n"),
             ("app/b.tsx", "export const = 1\n"),
@@ -1778,9 +1774,9 @@ export const after = 'AFTER'
     /// write a cache entry: the file is built as it is, and the build gives the warning `react_compiler_restart`.
     #[test]
     fn a_process_outside_its_safe_range_does_not_compile_or_write_the_cache_and_says_restart() {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
+        let cache_dir = ferrobase_testlog::private_tempdir();
         let component =
             |name: &str| format!("export function {name}({{ n }}: {{ n: number }}) {{\n    const t = [n]\n    return <p>{{t}}</p>\n}}\n");
         let (a, b) = (component("A"), component("B"));
@@ -1810,7 +1806,7 @@ export const after = 'AFTER'
 
     #[test]
     fn a_file_of_a_linked_package_is_named_through_the_link() {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let (app, outside) = (root.join("app"), root.join("outside/widgets"));
         std::fs::create_dir_all(app.join("packages")).unwrap();
@@ -1829,7 +1825,7 @@ export const after = 'AFTER'
 
     #[test]
     fn the_step_reads_app_and_package_source_only() {
-        let dir = app();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("packages/notes")).unwrap();
         let step = Step::new(&root, false, Build::Web, None).unwrap();
