@@ -46,6 +46,8 @@ pub struct MailInstance {
     passes: watch::Sender<u64>,
     /// What the extraction task did (Task 12).
     extract_counts: watch::Sender<ExtractCounts>,
+    /// The number of runs of the hourly task that ended: the extraction task tries again after a busy part at each.
+    hourly_runs: watch::Sender<u64>,
     /// The run state of the reconciler: one run at a time (security T9).
     pub(crate) reconcile: ReconcileGate,
     /// Wakes the hourly task, which then reads the database clock at once (a test moves the test clock, then wakes it).
@@ -107,6 +109,7 @@ impl MailInstance {
             stop,
             passes,
             extract_counts: watch::Sender::new(ExtractCounts::default()),
+            hourly_runs: watch::Sender::new(0),
             reconcile: ReconcileGate::default(),
             hourly_wake: tokio::sync::Notify::new(),
             html_gates: Mutex::default(),
@@ -236,6 +239,8 @@ impl MailInstance {
                     }
                 }
             }
+            // The extraction task tries a busy part again at each run (a busy registry has no counter of its own).
+            self.hourly_runs.send_modify(|runs| *runs = runs.wrapping_add(1));
             due = clock.now_ms().saturating_add(HOUR_MS);
         }
     }
@@ -253,6 +258,11 @@ impl MailInstance {
     /// The stop of the tasks of the instance: it turns true at [`MailInstance::stop`].
     pub(crate) fn stop_watch(&self) -> watch::Receiver<bool> {
         self.stop.subscribe()
+    }
+
+    /// The number of runs of the hourly task that ended (see [`MailInstance::hourly`]).
+    pub(crate) fn hourly_runs(&self) -> watch::Receiver<u64> {
+        self.hourly_runs.subscribe()
     }
 
     /// Changes the counts of the extraction task with `change`.

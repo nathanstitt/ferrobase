@@ -357,6 +357,12 @@ async fn write_text(system: PackageData, message: &str, joined: String, mut vers
             _ => return Ok(false),
         }
     }
+    tracing::warn!(
+        event = "mail_extract_stale",
+        code = "stale",
+        id = message,
+        "other writers changed the row at each write: the next start writes the text"
+    );
     Ok(false)
 }
 
@@ -426,17 +432,36 @@ fn log_failure(error: &PackageError, id: &str) {
     tracing::warn!(event = "mail_extract_message_failed", code = error.code, id = id, "the text of a message was not extracted");
 }
 
-/// The wait after a `Busy`: for a change of `freed` (a free place of the convert service), or for a new id on the queue
-/// (a busy registry has no counter of its own, and a new message is a reason to try again). The id is not kept: its row
-/// is NULL, and the scan after the wait finds it. A closed counter never changes.
-async fn wait_wake(freed: &mut watch::Receiver<u64>, jobs: &mut Option<mpsc::Receiver<String>>) {
-    let changed = async {
-        if freed.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
+/// The counters that end the wait after a `Busy`. Each is read before the calls, so a change after a `Busy` and before
+/// the wait still ends the wait.
+struct Wakes {
+    /// The free places of the convert service ([`Extractor::freed`]).
+    freed: watch::Receiver<u64>,
+    /// The runs of the hourly task of the instance: a busy registry has no counter of its own, so a NULL row waits at
+    /// most about one hour in an org with no new mail.
+    hourly: watch::Receiver<u64>,
+}
+
+impl Wakes {
+    fn new(inst: &MailInstance, extractor: &dyn Extractor) -> Wakes {
+        Wakes { freed: extractor.freed(), hourly: inst.hourly_runs() }
+    }
+}
+
+/// A change of `counter`; a closed counter never changes.
+async fn changed(counter: &mut watch::Receiver<u64>) {
+    if counter.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The wait after a `Busy`: for a change of `freed` (a free place of the convert service), for a run of the hourly task,
+/// or for a new id on the queue (a new message is a reason to try again). The id is not kept: its row is NULL, and the
+/// scan after the wait finds it.
+async fn wait_wake(wakes: &mut Wakes, jobs: &mut Option<mpsc::Receiver<String>>) {
     tokio::select! {
-        () = changed => {}
+        () = changed(&mut wakes.freed) => {}
+        () = changed(&mut wakes.hourly) => {}
         _ = next_id(jobs) => {}
     }
 }
@@ -459,14 +484,12 @@ async fn work(inst: &Arc<MailInstance>, extractor: &dyn Extractor, jobs: &mut Op
     let mut progress = Progress::default();
     loop {
         loop {
-            // The counter is read before the calls, so a place that is freed after a `Busy` and before the wait
-            // still wakes the wait.
-            let mut freed = extractor.freed();
+            let mut wakes = Wakes::new(inst, extractor);
             match scan(inst, extractor, &mut progress).await {
                 Ok(ScanEnd::Done) => break,
                 Ok(ScanEnd::Busy) => {
                     inst.count_extract(|counts| counts.busy = counts.busy.saturating_add(1));
-                    wait_wake(&mut freed, jobs).await;
+                    wait_wake(&mut wakes, jobs).await;
                 }
                 Err(error) => {
                     tracing::warn!(event = "mail_extract_scan_failed", code = error.code, "the scan of the messages with no text failed");
@@ -477,12 +500,12 @@ async fn work(inst: &Arc<MailInstance>, extractor: &dyn Extractor, jobs: &mut Op
         inst.count_extract(|counts| counts.scans = counts.scans.saturating_add(1));
         loop {
             let id = next_id(jobs).await;
-            let mut freed = extractor.freed();
+            let mut wakes = Wakes::new(inst, extractor);
             match extract_message_with(inst, extractor, &id, &mut progress).await {
                 Ok(JobStep::Done) => {}
                 Ok(JobStep::Busy) => {
                     inst.count_extract(|counts| counts.busy = counts.busy.saturating_add(1));
-                    wait_wake(&mut freed, jobs).await;
+                    wait_wake(&mut wakes, jobs).await;
                     // The scan finds this message and each other one that a busy pool left NULL.
                     break;
                 }

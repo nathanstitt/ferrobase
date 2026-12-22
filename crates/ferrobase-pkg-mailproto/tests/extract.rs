@@ -557,6 +557,43 @@ async fn a_busy_registry_entry_keeps_null() {
     assert_eq!(fx.attachment_text(&id).as_deref(), Some("app\n\ndocx-text"));
 }
 
+/// E14 (fix round 2, item 1): after a busy registry entry, with no new mail and no free place of the convert service,
+/// the run of the hourly task wakes the job, and the message gets its text. The twin: before the hourly run the message
+/// is still NULL, also after the registry place is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hourly_run_wakes_the_job() {
+    let fx = fixture_of(MailHarness::with_one_registry_place(&[], HOLDING_EXTRACTOR).await);
+    let id = fx.store("attachments.eml", "msg-e14").await;
+    let fake = Arc::new(FakeExtractor::new());
+    fake.answer(DOCX_TYPE, pdf_text("docx-text"));
+    let pool = fx.h.js_pool().expect("the pool");
+    let holder = Arc::clone(&pool);
+    let held = ferrobase_spawn::spawn(async move {
+        holder.call_registry("mailproto.extract", &serde_json::json!({ "type": "text/x-hold" }), None).await.map(|answers| answers.len())
+    });
+    let waiter = Arc::clone(&pool);
+    ferrobase_spawn::spawn_blocking(move || waiter.wait_for_counts(|counts| counts.shared_calls == 1)).await.expect("the wait");
+
+    let inst = fx.instance();
+    let mut counts = inst.extract_counts();
+    let mut tasks = inst.start_tasks();
+    tasks.push(start_extract_task(&inst, Arc::clone(&fake) as _));
+    wait_counts(&mut counts, "a busy registry entry", |counts| counts.busy >= 1).await;
+    pool.open_for_tests("hold");
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the held call ends").expect("no panic").expect("the call");
+    assert_eq!(fx.attachment_text(&id), None, "the twin: no wake before the hourly run");
+
+    fx.h.clock().set(T0 + 3_600_000);
+    inst.wake_hourly();
+    wait_counts(&mut counts, "the message after the hourly run", |counts| counts.done >= 1).await;
+    assert_eq!(fx.attachment_text(&id).as_deref(), Some("app\n\ndocx-text"));
+    assert!(fake.calls().iter().all(|(mime, _)| mime != PDF_TYPE), "the worker gets no call for the PDF");
+    inst.stop();
+    for task in tasks {
+        tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");
+    }
+}
+
 /// The code of an entry that throws for a PDF.
 const THROWING_EXTRACTOR: &str = "import { registries } from 'ferrobase:server'
 registries.provide('mailproto.extract', (input) => {
