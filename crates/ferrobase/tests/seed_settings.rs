@@ -52,6 +52,37 @@ fn the_clock() {
     assert!(!error.contains("tomorrow"), "no value in the text: {error}");
 }
 
+/// A day `YYYY-MM-DD` is a start of its own (its noon); a text that is not a real day of the calendar is refused with
+/// `invalid_config` and the key, from each source.
+#[test]
+fn the_clock_takes_a_day() {
+    let registry = serve_settings::registry().unwrap();
+    let noon = 1_773_576_000_000; // 2026-03-15T12:00:00.000Z
+    let parsed = seed_start_of(&from_env("FERROBASE_SEED_CLOCK", "2026-03-15"), &registry);
+    assert!(matches!(parsed, Ok(SeedStart::Day(_))), "{parsed:?}");
+    let day = parsed.unwrap();
+    assert_eq!(day.start_ms(0), noon);
+    let leap = seed_start_of(&from_env("FERROBASE_SEED_CLOCK", "2024-02-29"), &registry).unwrap();
+    assert_eq!(leap.start_ms(0), 1_709_208_000_000);
+    let package = Layers { package_json: json!({ "ferrobase": { "seed": { "clock": "2026-03-15" } } }), ..Layers::default() };
+    package.check(&registry).unwrap();
+    assert_eq!(seed_start_of(&package, &registry).unwrap(), day);
+    let dir = ferrobase_testlog::private_tempdir();
+    let file = from_file(dir.path(), "[seed]\nclock = \"2026-03-15\"\n");
+    file.check(&registry).unwrap();
+    assert_eq!(seed_start_of(&file, &registry).unwrap(), day);
+    for bad in ["2026-13-01", "2026-02-30", "2025-02-29", "15-03-2026", "2026-3-15", "2026-03-15T00:00", "noon", ""] {
+        let refused = seed_start_of(&from_env("FERROBASE_SEED_CLOCK", bad), &registry);
+        assert!(refused.is_err(), "{bad}: {refused:?}");
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(
+            error.contains("invalid_config") && error.contains("seed.clock") && error.contains("FERROBASE_SEED_CLOCK"),
+            "{bad}: {error}"
+        );
+        assert!(error.contains("YYYY-MM-DD"), "the text names the form of a day: {error}");
+    }
+}
+
 /// Ruling 13: `--env` first, then `seed.env`, then the default of the command; the name has the grammar.
 #[test]
 fn the_environment() {

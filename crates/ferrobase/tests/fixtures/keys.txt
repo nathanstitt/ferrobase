@@ -2,6 +2,8 @@ auth.accessTokenSeconds Start Org false - dev
 auth.apiTokenPrefix Start Org false - dev
 auth.apiTokens.defaultDays Start Org false - dev
 auth.apiTokens.maxPerUser Start Org false - dev
+auth.app.link Start Org false - dev
+auth.app.scheme Start Org false - dev
 auth.argon2.iterations Start Org false - dev
 auth.argon2.lanes Start Org false - dev
 auth.argon2.memoryKiB Start Org false - dev

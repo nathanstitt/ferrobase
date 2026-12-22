@@ -97,10 +97,11 @@ pub struct TestServerArgs {
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
 /// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
-/// {"<package>.<name>": port}` when a listener is bound) and stops at the end of its stdin or at SIGTERM or SIGINT, then
-/// removes its data directory and its build directory. It binds its listener itself and serves the instance through a
-/// [`Slot`]; SIGHUP is ignored (plan test-e2e, rulings 1a and 1b). `/_test/reset` opens a new instance on a new data
-/// directory under the same listener (rulings 1-3, 1d, 1e); a reset that fails stops it with an error.
+/// {"<package>.<name>": port}` when a listener is bound, and `"seed": {"day": "YYYY-MM-DD", "startMs": ms}` when the app
+/// has a seed) and stops at the end of its stdin or at SIGTERM or SIGINT, then removes its data directory and its build
+/// directory. It binds its listener itself and serves the instance through a [`Slot`]; SIGHUP is ignored (plan test-e2e,
+/// rulings 1a and 1b). `/_test/reset` opens a new instance on a new data directory under the same listener (rulings 1-3,
+/// 1d, 1e); a reset that fails stops it with an error.
 ///
 /// # Errors
 ///
@@ -123,6 +124,9 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         let mut ready = json!({"event": "ready", "url": line["url"], "buildId": line["buildId"]});
         if let Some(listeners) = line.get("listeners") {
             ready["listeners"] = listeners.clone();
+        }
+        if let Some(seed) = line.get("seed") {
+            ready["seed"] = seed.clone();
         }
         print!("{}", json_line(&ready));
         std::io::stdout().flush()?;

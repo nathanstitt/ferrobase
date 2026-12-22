@@ -756,9 +756,13 @@ fn lan_starts_with_sign_in() {
 #[test]
 fn a_lan_address_that_cannot_be_bound_is_a_start_failure() {
     let lan = private_address();
-    // Another socket holds the LAN address on that port; the loopback address is free.
+    // Another socket holds the LAN address on that port. The loopback address on that port is in use too: this test holds
+    // it, or another process of the run already does. Either way the failure must name the LAN address, which `dev` binds
+    // first when the port is given, so no other process can change the result.
     let holder = std::net::TcpListener::bind((lan, 0)).unwrap();
-    let port = holder.local_addr().unwrap().port().to_string();
+    let port_number = holder.local_addr().unwrap().port();
+    let _loopback = std::net::TcpListener::bind(("127.0.0.1", port_number)).ok();
+    let port = port_number.to_string();
     let (_dir, app, data) = dev::copy_native_app(&[]);
     let lan_text = lan.to_string();
     let output = finished(lan_command(&app, &data, &port, &["--lan", &lan_text, "--device", "10.9.9.9"]));
@@ -1184,4 +1188,75 @@ fn tls_port_0_takes_a_free_port() {
     let (status, text) = https_get(&pem, port, "/");
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("name=\"ferrobase-dev\""), "{text}");
+}
+
+/// Each input of `seed.clock` of `ferrobase dev --seed` (it reads no configuration file): `--set`, the process env, the
+/// `.env` file of the data directory and `ferrobase.seed.clock` of the app's `package.json`. A day starts the seed clock
+/// at its UTC noon.
+mod seed_clock_inputs {
+    use super::*;
+    use common::seed::{CLOCK_DAY, CLOCK_DAY_NOON_MS, assert_notes_start_at, set_package_clock, write_private};
+
+    /// A copy of the dev fixture with the packages `demo` and `extra` of the seed fixture (as `dev_session.rs` adds them),
+    /// and its data directory (made, 0700).
+    fn seeded_dev_copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, app, data) = dev_copy();
+        let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/seed/packages");
+        for name in ["demo", "extra"] {
+            common::copy_dir(&packages.join(name), &app.join("packages").join(name));
+        }
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        (dir, app, data)
+    }
+
+    /// `ferrobase dev --seed` with `more` flags and `env`, until the seed snapshot is in the data directory; then the
+    /// server stops in order (SIGTERM), so the database closes before the test reads it.
+    fn seed_with_dev(app: &Path, data: &Path, more: &[&str], env: &[(&str, &str)]) {
+        let mut command = dev_command(app, data);
+        command.arg("--seed").args(more).envs(env.iter().copied()).env("RUST_LOG", "info");
+        let mut server = start_dev_command(command);
+        server.wait_stderr(|line| line.contains("seed_snapshot_restored"));
+        let stopped = Command::new("kill").args(["-TERM", &server.child.id().to_string()]).status().unwrap();
+        assert!(stopped.success());
+        server.wait_exit();
+    }
+
+    #[test]
+    fn the_set_flag() {
+        let (_dir, app, data) = seeded_dev_copy();
+        seed_with_dev(&app, &data, &["--set", &format!("seed.clock={CLOCK_DAY}")], &[]);
+        assert_notes_start_at(&data, CLOCK_DAY_NOON_MS);
+    }
+
+    #[test]
+    fn the_env() {
+        let (_dir, app, data) = seeded_dev_copy();
+        seed_with_dev(&app, &data, &[], &[("FERROBASE_SEED_CLOCK", CLOCK_DAY)]);
+        assert_notes_start_at(&data, CLOCK_DAY_NOON_MS);
+    }
+
+    #[test]
+    fn the_env_file() {
+        let (_dir, app, data) = seeded_dev_copy();
+        write_private(&data.join(".env"), &format!("FERROBASE_SEED_CLOCK={CLOCK_DAY}\n"));
+        seed_with_dev(&app, &data, &[], &[]);
+        assert_notes_start_at(&data, CLOCK_DAY_NOON_MS);
+    }
+
+    #[test]
+    fn the_package_json() {
+        let (_dir, app, data) = seeded_dev_copy();
+        set_package_clock(&app, CLOCK_DAY);
+        seed_with_dev(&app, &data, &[], &[]);
+        assert_notes_start_at(&data, CLOCK_DAY_NOON_MS);
+    }
+
+    /// The flag wins over the env, which `the_order` of `seed_command.rs` puts above the files and `package.json`.
+    #[test]
+    fn the_set_flag_wins_over_the_env() {
+        let (_dir, app, data) = seeded_dev_copy();
+        seed_with_dev(&app, &data, &["--set", &format!("seed.clock={CLOCK_DAY}")], &[("FERROBASE_SEED_CLOCK", "2026-03-16")]);
+        assert_notes_start_at(&data, CLOCK_DAY_NOON_MS);
+    }
 }
