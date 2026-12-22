@@ -505,8 +505,10 @@ async fn delete_gives_the_bytes_back() {
 
 /// M1 (whole-branch review): a state change on another message of the thread that commits between the reads of a delete
 /// and its write is not lost from the summary. The thread has `x1` and `x2`, both unread. The delete of `x2` reads the
-/// state rows; then (the seam) a writer marks `x1` seen; then the delete writes. No thread task runs in this test, so
-/// only the delete can put the change in the summary: it has `unread` 0 and `total` 1. The seam runs one time.
+/// state rows; then (the seam) a writer marks `x1` seen; then the delete writes. In the server, the thread task of the
+/// follower also puts the change in. No thread task runs in this test, so the test holds the second guard alone: the
+/// compute after the commit, which closes the window while the thread task is behind. The summary has `unread` 0 and
+/// `total` 1. The seam runs one time.
 #[tokio::test]
 async fn a_delete_keeps_a_state_change_made_during_it() {
     let fx = fixture().await;

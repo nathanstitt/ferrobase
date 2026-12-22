@@ -788,9 +788,11 @@ fn delete_checked(
     for number in 0..=MAX_RETRIES {
         let Some(kept) = try_delete(data, message, draft_version, &mut || between(number))? else { continue };
         // The core gives the write no read of a collection in its transaction (the `also` step reaches private tables
-        // only), so the summary of the write can miss a state change that committed after its reads. A second compute
-        // from the committed rows puts that change in. A change that commits after this read is a step of the thread
-        // task, which reads after it.
+        // only), so the summary of the write can miss a state change that committed after its reads. The thread task of
+        // the follower also handles that change: when it writes the summary before the delete commits, the delete gets
+        // `Stale` and reads again; when it reads after the commit, it reads the committed rows; after a stop or a
+        // `Lagged` batch, it resumes or does a full pass. This compute from the committed rows is a second guard: it
+        // closes the window while the thread task is behind.
         if let Some(thread) = kept
             && let Err(error) = thread_state_again(data, &thread)
         {
