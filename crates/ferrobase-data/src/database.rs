@@ -3141,25 +3141,43 @@ fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<u64> {
 }
 
 /// The `_meta` key of the marker of a `with_writer` closure that has not ended. The writer sets it
-/// before the closure, and clears it after the closure in the transaction that raises the horizon. An
-/// open that finds it (a crash between the two) raises the horizon itself.
+/// before the closure, and clears it after the closure in the transaction that moves the number up and
+/// raises the horizon. An open that finds it (a crash between the two) does the raise itself.
 const DIRTY: &str = "dirty";
 
-/// Clears the marker of a `with_writer` closure, and raises the horizon first when `raise` is set, in
-/// one transaction: the marker never goes while the horizon is low.
-fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<()> {
+/// Clears the marker of a `with_writer` closure, and first, when `raise` is set, moves the sequence number up by 1 and
+/// raises the horizon to it (`raise_unstamped`), in one transaction: the marker never goes while the horizon is low.
+/// Gives the new number when it raised.
+fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<Option<u64>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if raise {
-        raise_horizon(&tx)?;
-    }
+    let raised = if raise { Some(raise_unstamped(&tx)?) } else { None };
     tx.execute("DELETE FROM _meta WHERE key = ?1", [DIRTY])?;
-    tx.commit()
+    tx.commit()?;
+    Ok(raised)
+}
+
+/// Marks changes that have no `_seq` (raw SQL of a `with_writer` closure, an operation, a down step, an uninstall, a
+/// restore by another tool): moves the sequence number up by 1 with no commit, and raises the horizon and each horizon of
+/// `_horizons` to the new number (`raise_horizon`). Gives the new number. A cursor at the old number or below is then
+/// refused (a delta, a follow, a DAV token), so its client reads in full and sees the changes; without the move up, a
+/// cursor at the current number would be at the horizon, and get an empty delta.
+///
+/// The caller runs it on the writer's connection in the transaction of the changes (or of the clear of their marker),
+/// so the number and the horizon move with them or not at all.
+///
+/// # Errors
+///
+/// A SQLite failure.
+pub fn raise_unstamped(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.execute("UPDATE _meta SET value = value + 1 WHERE key = 'seq'", [])?;
+    raise_horizon(conn)
 }
 
 /// Sets the horizon, and each horizon of `_horizons` (plan dav-1b, ruling 16), to the current sequence number; none
 /// goes down. Each path that raises the horizon after changes with no stamp (a `with_writer` closure, an operation, an
-/// open after a closure that did not end, `Database::raise_horizon`) comes here, so no departure that such a change
-/// did not write can be missed by a scope read from below it.
+/// open after a closure that did not end, `Database::raise_horizon`) comes here through `raise_unstamped`, which first
+/// moves the number up by 1, so no departure that such a change did not write can be missed by a scope read from below
+/// it, and no cursor at the number before the change gets an empty delta.
 fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
     conn.execute("UPDATE _meta SET value = max(value, (SELECT value FROM _meta WHERE key = 'seq')) WHERE key = 'horizon'", [])?;
     conn.execute("UPDATE _horizons SET seq = max(seq, (SELECT value FROM _meta WHERE key = 'seq'))", [])?;
@@ -3848,7 +3866,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
             .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     }
     // A `with_writer` closure did not end: it may have changed rows with no `_seq` and no tombstone,
-    // so no delta may start below the current number.
+    // so the number moves up by 1 and the horizon follows it: no delta may start at the current number.
     let dirty: Option<i64> = conn
         .query_row("SELECT value FROM _meta WHERE key = ?1", [DIRTY], |r| r.get(0))
         .optional()
@@ -3985,13 +4003,15 @@ enum ClosureEnd<R> {
     NotRun(WriterError),
     /// The connection cannot be restored: the writer stops.
     Died,
-    /// The closure ran: its result (or its panic), and the end of the closure (the horizon and the marker).
-    Ran { ran: std::thread::Result<R>, raised: Result<(), WriterError> },
+    /// The closure ran: its result (or its panic), and the end of the closure (the horizon and the marker): the new
+    /// number when it raised.
+    Ran { ran: std::thread::Result<R>, raised: Result<Option<u64>, WriterError> },
 }
 
 /// The closure path of the writer (`Database::with_writer`, `Database::operation`): `job` runs with change capture off,
 /// between the marker of a closure and its end. `in_scope` runs `job` in the auth scope (an operation). After `job`, also
-/// when it panicked, the connection is restored (`restore_writer`), the horizon rises when `job` changed a row, the chain
+/// when it panicked, the connection is restored (`restore_writer`), the number moves up by 1 and the horizon rises to it
+/// when `job` changed a row (`raised` then holds the new number, for the commit watch), the chain
 /// of the authorizer is set again, the changes of `users` that `job` wrote go out, and the job runner wakes when `job`
 /// wrote `_jobs`. The caller reads the columns.
 fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool, job: impl FnOnce(&mut Connection) -> R) -> ClosureEnd<R> {
@@ -4033,12 +4053,12 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     }
     capture.set_enabled(true);
     capture.clear();
-    // The closure's row changes have no `_seq` and no tombstone: no delta may start below
-    // them, so the horizon rises here, also when the closure panicked after a change.
-    // This runs on the writer thread right after the closure and before any other
-    // command, so no batch commits in between. The raise and the clear of the marker are
-    // one transaction; a crash before it leaves the marker, and the next open raises the
-    // horizon (`open_writer_connection`).
+    // The closure's row changes have no `_seq` and no tombstone: no delta may start at or
+    // below the number before them, so the number moves up by 1 and the horizon rises to it
+    // here, also when the closure panicked after a change. This runs on the writer thread
+    // right after the closure and before any other command, so no batch commits in between.
+    // The raise and the clear of the marker are one transaction; a crash before it leaves
+    // the marker, and the next open raises (`open_writer_connection`).
     let changed = capture.take_unrecorded() > 0;
     let raised = end_closure(conn, changed).map_err(|error| {
         tracing::error!(error = %error, changed, "the closure's marker was not cleared");
@@ -4063,7 +4083,7 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
 /// The status of a closure after its columns were read: a panic, the error of the columns, or the end of the closure.
 fn closure_status<R>(
     ran: std::thread::Result<R>,
-    raised: Result<(), WriterError>,
+    raised: Result<Option<u64>, WriterError>,
     columns_read: rusqlite::Result<BTreeMap<CollectionName, Vec<String>>>,
     columns: &mut BTreeMap<CollectionName, Vec<String>>,
 ) -> Result<(), WriterError> {
@@ -4078,9 +4098,18 @@ fn closure_status<R>(
         }
         (Ok(_), Ok(fresh)) => {
             *columns = fresh;
-            raised
+            raised.map(|_| ())
         }
         (Ok(_), Err(error)) => Err(WriterError::Columns(error)),
+    }
+}
+
+/// After a closure that raised (`end_closure`), the commit watch takes the new number, so that it stays equal to
+/// `_meta.seq` as at open, and each follow that waits wakes and meets the new horizon. Runs on the writer thread, after
+/// the commit of the raise and before the next command.
+fn wake_raised(commit_wake: &tokio::sync::watch::Sender<u64>, raised: &Result<Option<u64>, WriterError>) {
+    if let Ok(Some(seq)) = raised {
+        commit_wake.send_replace(*seq);
     }
 }
 
@@ -4573,7 +4602,10 @@ fn writer_loop(
                         break;
                     }
                     // The closure may have made or changed tables, also when it panicked after that.
-                    ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
+                    ClosureEnd::Ran { ran, raised } => {
+                        wake_raised(&commit_wake, &raised);
+                        closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
+                    }
                 };
                 reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
@@ -4612,12 +4644,14 @@ fn writer_loop(
                         served.install((schema.clone(), packages.clone()));
                         // A write that the hub decided before this point carries an older number: it is refused below.
                         stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        // The commit watch keeps its number (the operation made no commit) but wakes each follow that
-                        // waits, so that it sees the new schema (fix round 2 of mail-1b Task 6).
+                        // The commit watch wakes each follow that waits, so that it sees the new schema (fix round 2 of
+                        // mail-1b Task 6). The operation made no commit: the watch keeps its number, or takes the number
+                        // of the raise when the work changed a row.
                         commit_wake.send_modify(|_| {});
+                        wake_raised(&commit_wake, &raised);
                         // On the writer thread, before the next command: no command sees the old values after it.
                         match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
-                            Ok(()) => raised,
+                            Ok(()) => raised.map(|_| ()),
                             Err(payload) => {
                                 let message = panic_message(payload);
                                 tracing::error!(panic = %message, "the swap of an operation panicked");
@@ -4628,8 +4662,11 @@ fn writer_loop(
                         }
                     }
                     // The work gave `Err` (its transaction rolled back) or panicked: nothing is installed and the swap
-                    // does not run.
-                    ClosureEnd::Ran { ran, raised } => closure_status(ran, raised, load_columns(&conn, &schema), &mut columns),
+                    // does not run. A work that changed a row and then panicked still raised.
+                    ClosureEnd::Ran { ran, raised } => {
+                        wake_raised(&commit_wake, &raised);
+                        closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
+                    }
                 };
                 reload_watches(&conn, &mut watched);
                 let _ = done.send(status);
@@ -6728,8 +6765,11 @@ impl Database {
     /// Runs `work` on the writer thread with its connection, between two write batches, and returns
     /// its result. For the migration runner and set-up; not for serving clients.
     ///
-    /// Change capture is off while `work` runs: its writes make no commit, do not move the sequence
-    /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
+    /// Change capture is off while `work` runs: its writes make no commit, get no `_seq`, do not reach
+    /// `on_commit`, and leave nothing for the next commit. After a change of a row of a collection, the
+    /// sequence number moves up by 1 with no commit and the horizon follows it ([`raise_unstamped`]), so
+    /// each older cursor gets a full read and not an empty delta; the commit watch takes the new number.
+    /// A closure that changes no such row moves neither. Afterwards, also when
     /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
     /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
     /// made or changed. When `work` wrote `_jobs`, the job runner wakes (`Database::job_wake`) before the call returns.
@@ -8393,16 +8433,26 @@ impl Database {
         }
     }
 
-    /// Sets the horizon to the current sequence number and returns it. [`Database::with_writer`]
+    /// Moves the sequence number up by 1, sets the horizon to the new number, and returns it
+    /// ([`raise_unstamped`]): each cursor at the old number or below is then refused. [`Database::with_writer`]
     /// calls the same code itself after a closure that changed a row of a collection, so a caller of
     /// `with_writer` does not need this; it is for a change that the database cannot see, such as
-    /// a restore of a backup by another tool.
+    /// a restore of a backup by another tool. The commit watch takes the new number.
     ///
     /// # Errors
     ///
     /// A stopped writer, or a SQLite failure ([`WriterError::Storage`]).
     pub fn raise_horizon(&self) -> Result<u64, WriterError> {
-        let horizon = self.with_writer(|conn| raise_horizon(conn))?.map_err(WriterError::Storage)?;
+        let commit_wake = self.commit_wake.clone();
+        // The closure changes no row of a collection, so the closure path does not raise again. The watch is sent here,
+        // on the writer thread after the raise committed (autocommit) and before the next command.
+        let horizon = self
+            .with_writer(move |conn| {
+                let horizon = raise_unstamped(conn)?;
+                commit_wake.send_replace(horizon);
+                Ok(horizon)
+            })?
+            .map_err(WriterError::Storage)?;
         tracing::info!(horizon, "the horizon is raised");
         Ok(horizon)
     }
