@@ -188,6 +188,8 @@ it('ready_line_seed_is_read', async () => {
     await plain.stop()
     const bad = readyStub('bad-seed-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":"1"}}')
     await expect(startServer({ app, binary: bad })).rejects.toThrow(/seed/)
+    const badDay = readyStub('bad-day-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-3-15","startMs":1773576000000}}')
+    await expect(startServer({ app, binary: badDay })).rejects.toThrow(/seed/)
 })
 
 // A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.

@@ -27,7 +27,7 @@ pub const MAX_LIMIT_MS: u64 = 86_400_000;
 /// `seed.clock`: `fixed` (the default), `today` or a day `YYYY-MM-DD` (ruling 18).
 ///
 /// # Errors
-/// `invalid_config` for another value, a day that the calendar does not have included; the message names the key and its
+/// `invalid_config` for another value, including a day that the calendar does not have; the message names the key and its
 /// source, not the value.
 pub fn seed_start_of(layers: &Layers, registry: &Registry) -> anyhow::Result<SeedStart> {
     let Some((text, source)) = text_of(layers, registry, "seed.clock")? else { return Ok(SeedStart::Fixed) };
