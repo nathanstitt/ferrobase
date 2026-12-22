@@ -286,6 +286,11 @@ struct Probe {
     frames: Arc<tokio::sync::RwLock<()>>,
     /// The client frames that wait at that gate now.
     at_frame: AtomicUsize,
+    /// Each decision of a channel function rule takes a read guard between its join and its handling;
+    /// `Hub::hold_rule_decisions` holds the write guard.
+    decisions: Arc<tokio::sync::RwLock<()>>,
+    /// The decisions that wait at that gate now.
+    at_decision: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -309,10 +314,23 @@ async fn wait_at_join(hub: &Hub) {
 #[cfg(feature = "test-support")]
 async fn wait_at_frame(hub: &Hub) {
     let probe = &hub.slots.probe;
-    probe.at_frame.fetch_add(1, Ordering::SeqCst);
+    wait_at_gate(hub, &probe.frames, &probe.at_frame).await;
+}
+
+/// Waits while a test holds the gate of the rule decisions (`Hub::hold_rule_decisions`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_decision(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    wait_at_gate(hub, &probe.decisions, &probe.at_decision).await;
+}
+
+/// Waits while a test holds `gate`, with one more in `count` for the time of the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_gate(hub: &Hub, gate: &tokio::sync::RwLock<()>, count: &AtomicUsize) {
+    count.fetch_add(1, Ordering::SeqCst);
     hub.slots.changed();
-    drop(probe.frames.read().await);
-    probe.at_frame.fetch_sub(1, Ordering::SeqCst);
+    drop(gate.read().await);
+    count.fetch_sub(1, Ordering::SeqCst);
     hub.slots.changed();
 }
 
@@ -1037,6 +1055,22 @@ impl Hub {
     #[must_use]
     pub fn frames_at_handle(&self) -> usize {
         self.slots.probe.at_frame.load(Ordering::SeqCst)
+    }
+
+    /// Makes each decision of a channel function rule wait between its join and its handling (the publish of the `chpub`
+    /// frames that waited for it, or the `chready` of a `chsub`), until the guard is dropped. A test hook: a revoke in that
+    /// gap must still discard the waiting publishes.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_rule_decisions(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.decisions.clone().write_owned().await
+    }
+
+    /// The rule decisions that wait at the gate of [`Hub::hold_rule_decisions`] now. A test reading; [`Hub::until`] sees
+    /// each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn rule_decisions_at_handle(&self) -> usize {
+        self.slots.probe.at_decision.load(Ordering::SeqCst)
     }
 
     /// The connection tasks that wait at the gate of [`Hub::hold_closes`] now: each has sent its close frame. A test
@@ -5504,6 +5538,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             // The decision of a function rule: of a `chsub` (its `chready` or its refusal), or of the first `chpub` of a
             // subscription (the publishes that waited for it, or their refusals).
             Some(ended) = connection.channel_rules.join_next(), if !connection.channel_rules.is_empty() => {
+                #[cfg(feature = "test-support")]
+                wait_at_decision(&connection.hub).await;
                 connection.channel_decided(ended)
             }
             // The ping before the channel queue: on a busy channel the queue can be ready at each turn, and a silent client
