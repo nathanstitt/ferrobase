@@ -17,7 +17,7 @@ use std::time::Instant;
 use ferrobase_yjs::{DocError, PRODUCTION_READ_LIMITS, YDoc};
 use y_octo::Awareness;
 
-use crate::record_tests::{item_update, item_update_head, var_string, var_uint, var_uint_len};
+use crate::record_tests::{SERVER_CLIENT_ID, item_update, item_update_head, var_string, var_uint, var_uint_len};
 
 /// The variable that names the case that a child process runs. Only the command of a child sets it.
 const K11_CASE: &str = "FERROBASE_YJS_K11_CASE";
@@ -182,7 +182,7 @@ fn child_body(name: &str) {
     let update = case(name);
     let before = peak_kib();
     let start = Instant::now();
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     let result = if name.starts_with("state_vector_") {
         doc.encode_diff(&update).map(|_| ())
     } else if name.starts_with("awareness_") {
@@ -356,7 +356,7 @@ fn twin_growth_limit_kib(name: &str) -> u64 {
 /// a growth below [`twin_growth_limit_kib`].
 fn k12_body(name: &str) {
     let update = k12_case(name);
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     let before = peak_kib();
     let result = doc.apply(&update);
     let peak = peak_kib();

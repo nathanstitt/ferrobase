@@ -15,6 +15,8 @@ y-octo.workspace = true
 # No code of this crate calls ahash.
 ahash.workspace = true
 thiserror.workspace = true
+# The root extractor of a `yjs` field (`Extractor`, spec 10.1). `ferrobase-data` does not depend on this crate.
+ferrobase-data = { path = "../ferrobase-data" }
 
 [dev-dependencies]
 # y-octo reads the format values and the embeds of a text with `serde_json`. The workspace turns on

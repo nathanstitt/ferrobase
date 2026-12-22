@@ -3,12 +3,14 @@
 //! V2 bytes (K15), the server's client id on the client path (ruling 31), a diff from inside a struct, and the
 //! `_with_limits` forms of the decode and the merge.
 use ferrobase_yjs::{
-    DocError, INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_CLIENT_ID, YDoc, decode_update, decode_update_with_limits,
-    merge_updates, merge_updates_with_limits,
+    DocError, INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, ReadLimits, YDoc, decode_update, decode_update_with_limits, merge_updates,
+    merge_updates_with_limits,
 };
 use y_octo::{Any, StateVector, Value};
 
-use crate::record_tests::{apply, contains, edit, item_update, ok, peer, text_of, text_of_state, value_of, var_int, var_string, var_uint};
+use crate::record_tests::{
+    SERVER_CLIENT_ID, apply, contains, edit, item_update, ok, peer, text_of, text_of_state, value_of, var_int, var_string, var_uint,
+};
 
 /// N1: each field of `PRODUCTION_READ_LIMITS` is the owner's value (2026-12-22), and the step budget is 32 steps for
 /// each struct.
@@ -27,14 +29,14 @@ fn the_read_limits_are_the_approved_values() {
 
 /// An update of JavaScript Yjs 13.6.33 (client id 8): `doc.getMap('m').set('k', 2 ** 40)`. Yjs writes 2^40 as a
 /// float32 (tag 124, the 4 bytes `53 80 00 00`), because the float32 holds it exactly.
-const FLOAT32_2_40_UPDATE: &[u8] = &[1, 1, 8, 0, 40, 1, 1, 109, 1, 107, 1, 124, 83, 128, 0, 0, 0];
+pub(crate) const FLOAT32_2_40_UPDATE: &[u8] = &[1, 1, 8, 0, 40, 1, 1, 109, 1, 107, 1, 124, 83, 128, 0, 0, 0];
 
 /// N2: change (c) (a serde read of `Any::Float32` as an exact f64) is not in the engine. The engine keeps the float32
 /// of 2^40 exactly (the state keeps tag 124 and its 4 bytes), and a serde read of that `Any` gives the rounded
 /// 1099511600000 (spec 26, S7 row "An `Any` float32 of 2^40").
 #[test]
 fn an_any_float32_reads_back_rounded_through_serde() {
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     ok(doc.apply(FLOAT32_2_40_UPDATE));
     let state = ok(doc.encode_state());
     assert!(contains(&state, &[124, 0x53, 0x80, 0, 0]), "{state:?}");
@@ -58,7 +60,7 @@ fn varint_update(value: i64) -> Vec<u8> {
 #[test]
 fn a_wide_integer_is_written_back_as_a_float64() {
     let wide = 1_i64 << 40;
-    let doc = ok(YDoc::load(Some(&varint_update(wide)), &[]));
+    let doc = ok(YDoc::load(SERVER_CLIENT_ID, Some(&varint_update(wide)), &[]));
     let state = ok(doc.encode_state());
     let mut float64 = vec![123];
     float64.extend_from_slice(&(2_f64).powi(40).to_be_bytes());
@@ -69,7 +71,7 @@ fn a_wide_integer_is_written_back_as_a_float64() {
     assert_eq!(value_of(&state), Any::Float64((2_f64).powi(40).into()));
 
     let narrow = i64::from(i32::MAX);
-    let doc = ok(YDoc::load(Some(&varint_update(narrow)), &[]));
+    let doc = ok(YDoc::load(SERVER_CLIENT_ID, Some(&varint_update(narrow)), &[]));
     let state = ok(doc.encode_state());
     let mut varint = vec![125];
     var_int(narrow, &mut varint);
@@ -105,10 +107,10 @@ fn split_by_deletes(n: u64) -> Vec<u8> {
 /// the budget of `octo-prod`): `InvalidUpdate`. The twin, 1,000 delete ranges, applies.
 #[test]
 fn a_split_over_the_step_budget_is_invalid_update() {
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     assert!(matches!(doc.apply(&split_by_deletes(150_000)), Err(DocError::InvalidUpdate)));
 
-    let twin = YDoc::new();
+    let twin = YDoc::new(SERVER_CLIENT_ID);
     ok(twin.apply(&split_by_deletes(1_000)));
     assert_eq!(text_of_state(&ok(twin.encode_state())), "a".repeat(1_001));
 }
@@ -119,7 +121,7 @@ fn a_split_over_the_step_budget_is_invalid_update() {
 fn an_integration_error_poisons_the_document() {
     let a = peer(1);
     let hello = edit(&a, |t| t.insert(0, "hello"));
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     ok(doc.apply(&hello));
     let stored = ok(doc.encode_state());
 
@@ -130,7 +132,7 @@ fn an_integration_error_poisons_the_document() {
     assert!(matches!(doc.encode_diff(&[0]), Err(DocError::Poisoned)));
     assert!(matches!(doc.has_pending(), Err(DocError::Poisoned)));
 
-    let loaded = ok(YDoc::load(Some(&stored), &[]));
+    let loaded = ok(YDoc::load(SERVER_CLIENT_ID, Some(&stored), &[]));
     let state = ok(loaded.encode_state());
     assert_eq!(text_of_state(&state), "hello");
     let vector = StateVector::decode_v1(ok(loaded.state_vector())).unwrap_or_else(|e| panic!("{e}"));
@@ -143,19 +145,19 @@ fn an_integration_error_poisons_the_document() {
 const HELLO_V2: &[u8] = &[0, 0, 1, 7, 0, 0, 1, 4, 9, 6, 116, 104, 101, 108, 108, 111, 1, 5, 1, 1, 0, 0, 1, 1, 0, 0];
 
 /// The same edit as [`HELLO_V2`], with `encodeStateAsUpdate` (V1).
-const HELLO_V1: &[u8] = &[1, 1, 7, 0, 4, 1, 1, 116, 5, 104, 101, 108, 108, 111, 0];
+pub(crate) const HELLO_V1: &[u8] = &[1, 1, 7, 0, 4, 1, 1, 116, 5, 104, 101, 108, 108, 111, 0];
 
 /// K15: V2 bytes are refused (`InvalidUpdate`), never read as V1 or kept as pending; the twin, the V1 bytes of the same
 /// edit, applies.
 #[test]
 fn v2_bytes_are_invalid_update() {
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     assert!(matches!(doc.apply(HELLO_V2), Err(DocError::InvalidUpdate)));
     assert!(matches!(decode_update(HELLO_V2), Err(DocError::InvalidUpdate)));
     assert!(matches!(merge_updates(&[HELLO_V2]), Err(DocError::InvalidUpdate)));
-    assert!(matches!(YDoc::load(Some(HELLO_V2), &[]), Err(DocError::InvalidUpdate)));
+    assert!(matches!(YDoc::load(SERVER_CLIENT_ID, Some(HELLO_V2), &[]), Err(DocError::InvalidUpdate)));
 
-    let twin = ok(YDoc::load(Some(HELLO_V1), &[]));
+    let twin = ok(YDoc::load(SERVER_CLIENT_ID, Some(HELLO_V1), &[]));
     assert!(!ok(twin.has_pending()));
     assert_eq!(text_of_state(&ok(twin.encode_state())), "hello");
 }
@@ -200,22 +202,22 @@ fn any_list_item(n: i64) -> Vec<u8> {
 /// that the document holds; a new block of an old server id.
 #[test]
 fn a_client_block_of_the_server_id_is_invalid_update() {
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     assert!(matches!(doc.apply(&string_item(SERVER_CLIENT_ID, "x")), Err(DocError::InvalidUpdate)));
     assert!(matches!(doc.has_pending(), Err(DocError::Poisoned)));
 
-    let other = YDoc::new();
+    let other = YDoc::new(SERVER_CLIENT_ID);
     ok(other.apply(&string_item(7, "x")));
     assert_eq!(text_of_state(&ok(other.encode_state())), "x");
 
     let held = string_item(SERVER_CLIENT_ID, "x");
-    let loaded = ok(YDoc::load(Some(&held), &[]));
+    let loaded = ok(YDoc::load(SERVER_CLIENT_ID, Some(&held), &[]));
     ok(loaded.apply(&held));
     assert_eq!(text_of_state(&ok(loaded.encode_state())), "x");
 
     // A client deletes the first of the two held server characters: an update with no struct and one delete range
     // (the server's id, clock 0, length 1).
-    let loaded = ok(YDoc::load(Some(&string_item(SERVER_CLIENT_ID, "xy")), &[]));
+    let loaded = ok(YDoc::load(SERVER_CLIENT_ID, Some(&string_item(SERVER_CLIENT_ID, "xy")), &[]));
     let mut delete = Vec::new();
     var_uint(0, &mut delete); // no client with structs
     var_uint(1, &mut delete); // the delete set: one client
@@ -227,7 +229,7 @@ fn a_client_block_of_the_server_id_is_invalid_update() {
     assert_eq!(text_of_state(&ok(loaded.encode_state())), "y");
 
     // A new block of an old server id (the id before the current one).
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     ok(doc.apply(&string_item(SERVER_CLIENT_ID - 1, "x")));
     assert!(!ok(doc.has_pending()));
     assert_eq!(text_of_state(&ok(doc.encode_state())), "x");
@@ -241,7 +243,7 @@ fn a_client_block_of_the_server_id_is_invalid_update() {
 fn a_diff_from_inside_a_struct_starts_at_the_clock() {
     let state_vector = [1, 7, 2];
 
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     ok(doc.apply(&string_item(7, "hello")));
     let diff = ok(doc.encode_diff(&state_vector));
     // One client, one struct, client 7, clock 2; a string (4) with a left origin (0x80): (7, 1).
@@ -251,7 +253,7 @@ fn a_diff_from_inside_a_struct_starts_at_the_clock() {
     apply(&holder, &diff);
     assert_eq!(text_of(&holder), "hello");
 
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     ok(doc.apply(&any_list_item(5)));
     let diff = ok(doc.encode_diff(&state_vector));
     // As above, a list of `Any` (8) with 3 values.

@@ -22,6 +22,9 @@
 //! the log hold the server's earlier edits) and [`YDoc::apply_server_edit`] (the room's restore, made as an update).
 //! A client update that sets the flag holds new blocks of the server's id: [`YDoc::apply`] refuses it and poisons the
 //! document. The flag is never reset in silence.
+//!
+//! Each document gets its client id from its caller (ruling 9): the room gives the server client id of its database
+//! (`server_client_id`), and tests give fixed ids.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +34,23 @@ use y_octo::{Doc, DocOptions, Origin, StateVector, Update};
 
 use crate::limits::{PRODUCTION_READ_LIMITS, ReadLimits};
 
-/// The client id of each edit that the server makes (ruling 9).
-pub const SERVER_CLIENT_ID: u64 = 0x7fff_fffe;
+/// The update of a restore of the room (ruling 31 (g)). Only `restore_update` makes one; its field is private, so no
+/// caller passes the bytes of a client or of server code to [`YDoc::apply_server_edit`].
+#[derive(Debug, Clone)]
+pub struct ServerEdit(Vec<u8>);
+
+impl ServerEdit {
+    /// Wraps the update of a restore. Only `restore_update` (and the unit tests of this module) call it.
+    pub(crate) fn new(update: Vec<u8>) -> ServerEdit {
+        ServerEdit(update)
+    }
+
+    /// The update (lib0 v1 encoding), to store and to send to the connections of the room.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 /// The largest checkpoint or log batch that [`YDoc::load`] reads (spec, `yjs.maxStateBytes`): 128 MiB.
 pub const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
@@ -63,72 +81,80 @@ fn guarded<T>(call: impl FnOnce() -> Result<T, DocError>) -> Result<T, DocError>
     catch_unwind(AssertUnwindSafe(call)).unwrap_or(Err(DocError::InvalidUpdate))
 }
 
-/// One Yjs document of the server, with GC on and the server's client id.
+/// One Yjs document of the server, with GC on and the client id that its caller gave.
 pub struct YDoc {
     doc: Mutex<Doc>,
+    client_id: u64,
     limits: ReadLimits,
     poisoned: AtomicBool,
 }
 
-impl Default for YDoc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl YDoc {
-    /// An empty document with [`PRODUCTION_READ_LIMITS`].
+    /// An empty document with the client id `client_id` and [`PRODUCTION_READ_LIMITS`].
     #[must_use]
-    pub fn new() -> YDoc {
-        YDoc::new_with_limits(PRODUCTION_READ_LIMITS)
+    pub fn new(client_id: u64) -> YDoc {
+        YDoc::new_with_limits(client_id, PRODUCTION_READ_LIMITS)
     }
 
-    /// An empty document whose decodes and applies use `limits`.
+    /// An empty document with the client id `client_id`, whose decodes and applies use `limits`.
     #[must_use]
-    pub fn new_with_limits(limits: ReadLimits) -> YDoc {
-        let doc = DocOptions::from_identity(SERVER_CLIENT_ID, SERVER_GUID.to_string()).auto_gc(true).build();
-        YDoc { doc: Mutex::new(doc), limits, poisoned: AtomicBool::new(false) }
+    pub fn new_with_limits(client_id: u64, limits: ReadLimits) -> YDoc {
+        let doc = DocOptions::from_identity(client_id, SERVER_GUID.to_string()).auto_gc(true).build();
+        YDoc { doc: Mutex::new(doc), client_id, limits, poisoned: AtomicBool::new(false) }
     }
 
-    /// Loads a checkpoint (or nothing) and the log batches after it, in order, with [`PRODUCTION_READ_LIMITS`].
+    /// Loads a checkpoint (or nothing) and the log batches after it, in order, with the client id `client_id` and
+    /// [`PRODUCTION_READ_LIMITS`].
     ///
     /// # Errors
     /// As [`YDoc::load_with_limits`].
-    pub fn load(checkpoint: Option<&[u8]>, log: &[Vec<u8>]) -> Result<YDoc, DocError> {
-        YDoc::load_with_limits(PRODUCTION_READ_LIMITS, checkpoint, log)
+    pub fn load(client_id: u64, checkpoint: Option<&[u8]>, log: &[Vec<u8>]) -> Result<YDoc, DocError> {
+        YDoc::load_with_limits(client_id, PRODUCTION_READ_LIMITS, checkpoint, log)
     }
 
-    /// Loads a checkpoint (or nothing) and the log batches after it, in order, with `limits`.
+    /// Loads a checkpoint (or nothing) and the log batches after it, in order, with the client id `client_id` and
+    /// `limits`.
     ///
     /// # Errors
     /// [`DocError::TooLarge`] when the checkpoint or a batch is larger than [`MAX_STATE_BYTES`] or `max_input_bytes`
     /// (checked before any decode); [`DocError::InvalidUpdate`] when one of them is not a valid update or is over a
     /// read limit.
-    pub fn load_with_limits(limits: ReadLimits, checkpoint: Option<&[u8]>, log: &[Vec<u8>]) -> Result<YDoc, DocError> {
+    pub fn load_with_limits(client_id: u64, limits: ReadLimits, checkpoint: Option<&[u8]>, log: &[Vec<u8>]) -> Result<YDoc, DocError> {
         let parts = checkpoint.into_iter().chain(log.iter().map(Vec::as_slice));
         if parts.clone().any(|part| part.len() > MAX_STATE_BYTES) {
             return Err(DocError::TooLarge);
         }
-        let doc = YDoc::new_with_limits(limits);
+        let doc = YDoc::new_with_limits(client_id, limits);
         doc.run(DocError::InvalidUpdate, |inner| {
             for part in parts {
                 doc.integrate(inner, part)?;
             }
             // The parts hold the server's earlier edits: take the client id again (ruling 31).
-            inner.set_client(SERVER_CLIENT_ID);
+            inner.set_client(client_id);
             Ok(())
         })?;
         Ok(doc)
     }
 
+    /// The client id of the document: the id of each block of an edit that the document makes.
+    #[must_use]
+    pub fn client_id(&self) -> u64 {
+        self.client_id
+    }
+
+    /// The read limits of the document.
+    pub(crate) fn limits(&self) -> &ReadLimits {
+        &self.limits
+    }
+
     /// Sets the poison: each later call gives [`DocError::Poisoned`].
-    fn poison(&self) {
+    pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
     }
 
     /// Runs `call` on the document under its lock, unless the document is poisoned. A panic poisons the document and
     /// gives `on_panic`.
-    fn run<T>(&self, on_panic: DocError, call: impl FnOnce(&mut Doc) -> Result<T, DocError>) -> Result<T, DocError> {
+    pub(crate) fn run<T>(&self, on_panic: DocError, call: impl FnOnce(&mut Doc) -> Result<T, DocError>) -> Result<T, DocError> {
         // `call` runs inside `catch_unwind`, so no panic happens while the lock is held: the lock is never poisoned.
         let mut doc = self.doc.lock().unwrap_or_else(PoisonError::into_inner);
         // Read under the lock: a call that waited for the lock must see a poison set by the call before it.
@@ -170,27 +196,29 @@ impl YDoc {
     /// [`DocError::InvalidUpdate`] when y-octo refuses the bytes or panics on them, or the update holds new blocks of
     /// the server's client id (the document is then poisoned); [`DocError::Poisoned`] when the document is poisoned.
     pub fn apply(&self, update: &[u8]) -> Result<(), DocError> {
-        self.run(DocError::InvalidUpdate, |doc| {
-            self.integrate(doc, update)?;
-            if doc.client_required() {
-                self.poison();
-                return Err(DocError::InvalidUpdate);
-            }
-            Ok(())
-        })
+        self.run(DocError::InvalidUpdate, |doc| self.apply_client_update(doc, update))
     }
 
-    /// Applies a restore of the room itself, made as an update with the server's client id, and then sets the client id
-    /// again, so that the next local edit continues at the next clock (ruling 31 (b)). Only a restore uses it. An
-    /// update of a client, and an `apply` of server code (which never gets the server's client id), go through
-    /// [`YDoc::apply`].
+    /// The body of [`YDoc::apply`], under the lock: the apply, then the refusal of new blocks of the server's id.
+    pub(crate) fn apply_client_update(&self, doc: &Doc, update: &[u8]) -> Result<(), DocError> {
+        self.integrate(doc, update)?;
+        if doc.client_required() {
+            self.poison();
+            return Err(DocError::InvalidUpdate);
+        }
+        Ok(())
+    }
+
+    /// Applies a restore of the room itself, made by `restore_update` with the client id of this document, and then
+    /// sets the client id again, so that the next local edit continues at the next clock (ruling 31 (b)). An update of
+    /// a client, and an `apply` of server code (which never gets the server's client id), go through [`YDoc::apply`].
     ///
     /// # Errors
-    /// As [`YDoc::apply`], except that new blocks of the server's client id are accepted.
-    pub fn apply_server_edit(&self, update: &[u8]) -> Result<(), DocError> {
+    /// As [`YDoc::apply`], except that new blocks of the document's client id are accepted.
+    pub fn apply_server_edit(&self, edit: &ServerEdit) -> Result<(), DocError> {
         self.run(DocError::InvalidUpdate, |doc| {
-            self.integrate(doc, update)?;
-            doc.set_client(SERVER_CLIENT_ID);
+            self.integrate(doc, edit.bytes())?;
+            doc.set_client(self.client_id);
             Ok(())
         })
     }
@@ -290,13 +318,16 @@ pub fn merge_updates_with_limits(updates: &[&[u8]], limits: &ReadLimits) -> Resu
 mod tests {
     use super::*;
 
+    /// The fixed client id of the documents of these tests.
+    const SERVER_CLIENT_ID: u64 = (1 << 32) + 7;
+
     /// No input that makes y-octo panic is known (Task 1b, Task 4i), so this test puts the panic into the call that
     /// [`YDoc::run`] guards. The call gives `on_panic`, the document refuses each later call, and a new document takes
     /// the same good update.
     #[test]
     fn a_panic_in_the_engine_poisons_the_document() {
         let good: &[u8] = &[0, 0];
-        let doc = YDoc::new();
+        let doc = YDoc::new(SERVER_CLIENT_ID);
         let caught: Result<(), DocError> = doc.run(DocError::InvalidUpdate, |_| panic!("a panic of the engine"));
         assert!(matches!(caught, Err(DocError::InvalidUpdate)));
         assert!(matches!(doc.apply(good), Err(DocError::Poisoned)));
@@ -305,13 +336,13 @@ mod tests {
         assert!(matches!(doc.encode_diff(&[0]), Err(DocError::Poisoned)));
         assert!(matches!(doc.has_pending(), Err(DocError::Poisoned)));
 
-        let quiet = YDoc::new();
+        let quiet = YDoc::new(SERVER_CLIENT_ID);
         let caught: Result<(), DocError> = quiet.run(DocError::Poisoned, |_| panic!("a panic of an encode"));
         assert!(matches!(caught, Err(DocError::Poisoned)));
         assert!(matches!(quiet.has_pending(), Err(DocError::Poisoned)));
 
         // The twin: a document with no panic takes the same good update.
-        let other = YDoc::new();
+        let other = YDoc::new(SERVER_CLIENT_ID);
         assert!(other.apply(good).is_ok());
         assert!(matches!(other.has_pending(), Ok(false)));
     }
@@ -371,7 +402,7 @@ mod tests {
         let refused = catch_unwind(AssertUnwindSafe(|| local_edit(&raw)));
         assert!(!matches!(refused, Ok(Ok(()))), "the edit with no set_client must fail");
 
-        let loaded = YDoc::load(Some(&state), &[]).unwrap_or_else(|e| panic!("{e}"));
+        let loaded = YDoc::load(SERVER_CLIENT_ID, Some(&state), &[]).unwrap_or_else(|e| panic!("{e}"));
         let result = loaded.run(DocError::Poisoned, |doc| {
             assert!(!doc.client_required());
             let before = doc.get_state_vector();
@@ -388,8 +419,8 @@ mod tests {
     #[test]
     fn a_server_edit_as_an_update_keeps_local_edits() {
         let state = server_state();
-        let doc = YDoc::new();
-        assert!(doc.apply_server_edit(&state).is_ok());
+        let doc = YDoc::new(SERVER_CLIENT_ID);
+        assert!(doc.apply_server_edit(&ServerEdit::new(state.clone())).is_ok());
         let result = doc.run(DocError::Poisoned, |inner| {
             let before = inner.get_state_vector();
             local_edit(inner).unwrap_or_else(|e| panic!("{e}"));
@@ -398,7 +429,7 @@ mod tests {
         });
         assert!(result.is_ok(), "{result:?}");
 
-        let client_path = YDoc::new();
+        let client_path = YDoc::new(SERVER_CLIENT_ID);
         assert!(matches!(client_path.apply(&state), Err(DocError::InvalidUpdate)));
         assert!(matches!(client_path.has_pending(), Err(DocError::Poisoned)));
     }

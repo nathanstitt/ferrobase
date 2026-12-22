@@ -2,11 +2,14 @@
 //! section 20), with fixed client ids. Also the limits of `YDoc`: a bad update, a deep value, a size.
 use std::process::Command;
 
-use ferrobase_yjs::{DocError, MAX_STATE_BYTES, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_CLIENT_ID, YDoc, decode_update, merge_updates};
+use ferrobase_yjs::{DocError, MAX_STATE_BYTES, PRODUCTION_READ_LIMITS, ReadLimits, YDoc, decode_update, merge_updates, restore_update};
 use y_octo::{
     Any, Awareness, AwarenessState, AwarenessStates, Doc, DocOptions, JwstCodecResult, Origin, StateVector, TextAttributes, TextDeltaOp,
     TextInsert, TextWrite, Value,
 };
+
+/// The fixed client id of the server documents of the tests: a value of the server range (ruling 9).
+pub(crate) const SERVER_CLIENT_ID: u64 = (1 << 32) + 7;
 
 /// A peer with a fixed client id and GC on, as the server and the JavaScript clients.
 pub(crate) fn peer(id: u64) -> Doc {
@@ -65,7 +68,7 @@ fn vector(bytes: &[u8]) -> StateVector {
 fn reconnect_after_gc_and_full_state() {
     let a = peer(1);
     let base = edit(&a, |t| t.insert(0, "ABC"));
-    let server = YDoc::new();
+    let server = YDoc::new(SERVER_CLIENT_ID);
     ok(server.apply(&base));
 
     // `a` goes offline and inserts `!` after `B`. The server does not get it yet.
@@ -80,7 +83,7 @@ fn reconnect_after_gc_and_full_state() {
     // A compaction: the full state, with GC on, then a load of it.
     let state = ok(server.encode_state());
     assert!(!contains(&state, &[1, b'B']), "GC must remove the content of the deleted `B`");
-    let server = ok(YDoc::load(Some(&state), &[]));
+    let server = ok(YDoc::load(SERVER_CLIENT_ID, Some(&state), &[]));
     let d = edit(&c, |t| {
         let end = t.len();
         t.insert(end, "D")
@@ -106,12 +109,12 @@ fn full_state_keeps_pending_updates() {
     let first = edit(&a, |t| t.insert(0, "X"));
     let second = edit(&a, |t| t.insert(1, "Y"));
 
-    let server = YDoc::new();
+    let server = YDoc::new(SERVER_CLIENT_ID);
     ok(server.apply(&second));
     assert!(ok(server.has_pending()), "an update with a missing dependency must be pending");
     assert_eq!(text_of_state(&ok(server.encode_state())), "");
 
-    let server = ok(YDoc::load(Some(&ok(server.encode_state())), &[]));
+    let server = ok(YDoc::load(SERVER_CLIENT_ID, Some(&ok(server.encode_state())), &[]));
     assert!(ok(server.has_pending()), "the full state must keep the pending update");
 
     ok(server.apply(&first));
@@ -124,7 +127,7 @@ fn full_state_keeps_pending_updates() {
 fn duplicate_delivery_is_harmless() {
     let a = peer(1);
     let update = edit(&a, |t| t.insert(0, "hello"));
-    let server = YDoc::new();
+    let server = YDoc::new(SERVER_CLIENT_ID);
     ok(server.apply(&update));
     let once = ok(server.encode_state());
     ok(server.apply(&update));
@@ -148,7 +151,7 @@ fn a_reseed_duplicates_the_base() {
     assert_eq!(text.matches("ABC").count(), 2, "{text}");
 
     // The twin: the same document (its own history) does not duplicate.
-    let kept = ok(YDoc::load(Some(&history), &[]));
+    let kept = ok(YDoc::load(SERVER_CLIENT_ID, Some(&history), &[]));
     ok(kept.apply(&history));
     assert_eq!(text_of_state(&ok(kept.encode_state())), "ABC");
 }
@@ -163,12 +166,12 @@ fn merge_of_a_batch_equals_its_parts() {
     let two = edit(&b, |t| t.insert(2, "cd"));
     let three = edit(&a, |t| t.remove(0, 1));
 
-    let by_parts = YDoc::new();
+    let by_parts = YDoc::new(SERVER_CLIENT_ID);
     for update in [&one, &two, &three] {
         ok(by_parts.apply(update));
     }
     let merged = ok(merge_updates(&[&one, &two, &three]));
-    let by_merge = YDoc::new();
+    let by_merge = YDoc::new(SERVER_CLIENT_ID);
     ok(by_merge.apply(&merged));
 
     assert_eq!(text_of_state(&ok(by_merge.encode_state())), "bcd");
@@ -190,15 +193,15 @@ fn a_bad_update_is_invalid_update() {
     let overlong = [0xff_u8; 12];
 
     for bad in [truncated, &overlong[..]] {
-        let server = YDoc::new();
+        let server = YDoc::new(SERVER_CLIENT_ID);
         assert!(matches!(server.apply(bad), Err(DocError::InvalidUpdate)), "{bad:?}");
         assert!(matches!(server.has_pending(), Err(DocError::Poisoned)), "{bad:?}");
         assert!(matches!(decode_update(bad), Err(DocError::InvalidUpdate)), "{bad:?}");
         assert!(matches!(merge_updates(&[&good, bad]), Err(DocError::InvalidUpdate)), "{bad:?}");
-        assert!(matches!(YDoc::load(Some(bad), &[]), Err(DocError::InvalidUpdate)), "{bad:?}");
-        assert!(matches!(YDoc::load(None, &[bad.to_vec()]), Err(DocError::InvalidUpdate)), "{bad:?}");
+        assert!(matches!(YDoc::load(SERVER_CLIENT_ID, Some(bad), &[]), Err(DocError::InvalidUpdate)), "{bad:?}");
+        assert!(matches!(YDoc::load(SERVER_CLIENT_ID, None, &[bad.to_vec()]), Err(DocError::InvalidUpdate)), "{bad:?}");
     }
-    let server = YDoc::new();
+    let server = YDoc::new(SERVER_CLIENT_ID);
     assert!(matches!(server.encode_diff(&overlong), Err(DocError::InvalidUpdate)));
 
     // The twins: the good bytes pass, and a refused state vector did not change or poison the document.
@@ -217,11 +220,11 @@ fn an_update_over_the_input_limit_is_too_large() {
     let a = peer(1);
     let good = edit(&a, |t| t.insert(0, "hello"));
     let limits = ReadLimits { max_input_bytes: good.len(), ..PRODUCTION_READ_LIMITS };
-    let server = YDoc::new_with_limits(limits.clone());
+    let server = YDoc::new_with_limits(SERVER_CLIENT_ID, limits.clone());
     let mut over = good.clone();
     over.push(0);
     assert!(matches!(server.apply(&over), Err(DocError::TooLarge)));
-    assert!(matches!(YDoc::load_with_limits(limits, None, &[over]), Err(DocError::TooLarge)));
+    assert!(matches!(YDoc::load_with_limits(SERVER_CLIENT_ID, limits, None, &[over]), Err(DocError::TooLarge)));
     ok(server.apply(&good));
     assert_eq!(text_of_state(&ok(server.encode_state())), "hello");
 }
@@ -229,7 +232,7 @@ fn an_update_over_the_input_limit_is_too_large() {
 /// An update of JavaScript Yjs 13.6.33 (client id 7): the text root `t` with `ab` formatted
 /// `{ fontSize: 12, ratio: 1.5 }`, and the embed `{ width: 3 }` after it.
 /// `text.insert(0, 'ab', { fontSize: 12, ratio: 1.5 }); text.insertEmbed(2, { width: 3 })`.
-const K7_UPDATE: &[u8] = &[
+pub(crate) const K7_UPDATE: &[u8] = &[
     1, 6, 7, 0, 6, 1, 1, 116, 8, 102, 111, 110, 116, 83, 105, 122, 101, 2, 49, 50, 134, 7, 0, 5, 114, 97, 116, 105, 111, 3, 49, 46, 53,
     132, 7, 1, 2, 97, 98, 134, 7, 3, 8, 102, 111, 110, 116, 83, 105, 122, 101, 4, 110, 117, 108, 108, 134, 7, 4, 5, 114, 97, 116, 105, 111,
     4, 110, 117, 108, 108, 133, 7, 5, 11, 123, 34, 119, 105, 100, 116, 104, 34, 58, 51, 125, 0,
@@ -240,7 +243,7 @@ const K7_UPDATE: &[u8] = &[
 /// encode and a decode (patch (b) of vendor/y-octo).
 #[test]
 fn a_number_in_a_format_and_in_an_embed_stays_a_number() {
-    let server = YDoc::new();
+    let server = YDoc::new(SERVER_CLIENT_ID);
     ok(server.apply(K7_UPDATE));
     let state = ok(server.encode_state());
     assert!(!contains(&state, b"$serde_json"), "the encoded state holds the private number token of serde_json");
@@ -329,7 +332,7 @@ pub(crate) fn item_update(client: u64, content_ref: u8, count: u64, content: &[u
 }
 
 /// An `Any` value of `depth` nested arrays, each with one element, around a `null`.
-fn nested_arrays(depth: usize) -> Vec<u8> {
+pub(crate) fn nested_arrays(depth: usize) -> Vec<u8> {
     let mut value = Vec::with_capacity(depth * 2 + 1);
     for _ in 0..depth {
         value.extend_from_slice(&[117, 1]);
@@ -391,7 +394,7 @@ fn a_deep_value_is_invalid_update() {
     }
     for depth in [129, 100_000] {
         let update = item_update(5, 8, 1, &nested_arrays(depth));
-        let doc = YDoc::new();
+        let doc = YDoc::new(SERVER_CLIENT_ID);
         assert!(matches!(doc.apply(&update), Err(DocError::InvalidUpdate)), "{depth}");
         assert!(matches!(decode_update(&update), Err(DocError::InvalidUpdate)), "{depth}");
         assert!(matches!(merge_updates(&[&update]), Err(DocError::InvalidUpdate)), "{depth}");
@@ -402,7 +405,7 @@ fn a_deep_value_is_invalid_update() {
 #[test]
 fn a_value_at_the_depth_limit_applies() {
     for depth in [1, 32, 128] {
-        let doc = YDoc::new();
+        let doc = YDoc::new(SERVER_CLIENT_ID);
         ok(doc.apply(&item_update(5, 8, 1, &nested_arrays(depth))));
         assert_eq!(depth_of(&ok(doc.encode_state())), depth);
     }
@@ -411,7 +414,7 @@ fn a_value_at_the_depth_limit_applies() {
 /// The update builder of this file writes what y-octo reads: a `null` at `m.k`.
 #[test]
 fn the_update_builder_writes_an_item() {
-    let doc = YDoc::new();
+    let doc = YDoc::new(SERVER_CLIENT_ID);
     ok(doc.apply(&item_update(5, 8, 1, &[126])));
     assert_eq!(depth_of(&ok(doc.encode_state())), 0);
 }
@@ -439,50 +442,25 @@ pub(crate) fn string_update_of_size(size: usize) -> Vec<u8> {
 #[test]
 fn a_state_over_the_limit_is_too_large() {
     let over = vec![0_u8; MAX_STATE_BYTES + 1];
-    assert!(matches!(YDoc::load(Some(&over), &[]), Err(DocError::TooLarge)));
-    assert!(matches!(YDoc::load(None, &[over]), Err(DocError::TooLarge)));
+    assert!(matches!(YDoc::load(SERVER_CLIENT_ID, Some(&over), &[]), Err(DocError::TooLarge)));
+    assert!(matches!(YDoc::load(SERVER_CLIENT_ID, None, &[over]), Err(DocError::TooLarge)));
     // The twin: a valid update of exactly the limit loads, as the checkpoint and again as a log batch.
     let at = string_update_of_size(MAX_STATE_BYTES);
-    let doc = ok(YDoc::load(Some(&at), std::slice::from_ref(&at)));
+    let doc = ok(YDoc::load(SERVER_CLIENT_ID, Some(&at), std::slice::from_ref(&at)));
     assert!(!ok(doc.has_pending()));
-}
-
-/// The prototype of the generic restore (spec section 15.2): in one transaction with the server's client id, for
-/// each text root, delete its content and insert the content of the version (text and formats). Gives the update.
-fn restore_prototype(current: &[u8], version: &[u8], roots: &[&str]) -> Vec<u8> {
-    let old = peer(SERVER_CLIENT_ID - 1);
-    apply(&old, version);
-    let contents: Vec<Vec<TextDeltaOp>> =
-        roots.iter().map(|root| old.get_or_create_text(*root).unwrap_or_else(|e| panic!("{e}")).to_delta()).collect();
-
-    let server = peer(SERVER_CLIENT_ID);
-    apply(&server, current);
-    let before = server.get_state_vector();
-    let texts: Vec<_> = roots.iter().map(|root| server.get_or_create_text(*root).unwrap_or_else(|e| panic!("{e}"))).collect();
-    server
-        .transact_mut(None::<Origin>, |txn| {
-            for (text, delta) in texts.iter().zip(&contents) {
-                let mut write = txn.text(text)?;
-                let length = write.len();
-                write.remove(0, length)?;
-                write.apply_delta(delta)?;
-            }
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("restore: {e}"));
-    server.encode_state_as_update_v1(&before).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn formatted(doc: &Doc) -> Vec<TextDeltaOp> {
     doc.get_or_create_text("t").unwrap_or_else(|e| panic!("{e}")).to_delta()
 }
 
-/// K9: a restore of a version converges on two peers, one of them with an offline edit.
+/// K9: a restore of a version converges on two peers, one of them with an offline edit. The restore is the generic
+/// restore of Task 7 (`restore_update`), which took the place of the prototype of the spike.
 #[test]
 fn restore_prototype_converges_on_two_peers() {
     let a = peer(1);
     let b = peer(2);
-    let server = YDoc::new();
+    let server = YDoc::new(SERVER_CLIENT_ID);
     let base = edit(&a, |t| {
         t.insert(0, "ABC")?;
         let bold = TextAttributes::from([("bold".to_string(), Any::True)]);
@@ -497,7 +475,7 @@ fn restore_prototype_converges_on_two_peers() {
     // `b` goes offline and appends `X`.
     edit(&b, |t| t.insert(5, "X"));
 
-    let restore = restore_prototype(&ok(server.encode_state()), &version, &["t"]);
+    let restore = ok(restore_update(&server, &ok(YDoc::load(SERVER_CLIENT_ID + 1, Some(&version), &[]))));
     // The restore is the room's own edit, with the server's client id: it goes through the server-edit path
     // (ruling 31); the client path refuses new blocks of the server's id.
     ok(server.apply_server_edit(&restore));
