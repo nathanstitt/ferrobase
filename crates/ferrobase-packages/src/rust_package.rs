@@ -769,10 +769,13 @@ impl PackageContext {
 
     /// A handle that reads and writes as the checked caller of a route ([`crate::package_auth::PackageAuth::verify_bearer`]):
     /// as [`PackageContext::as_user`] with the caller's user, and each write carries the caller's impersonation mark, so
-    /// that the core writes its row of `_impersonation_commits` (spec 21).
+    /// that the core writes its row of `_impersonation_commits` (spec 21). The handle of an API token with no `write`
+    /// scope refuses each write with [`crate::package_data::DataError::Scope`] (`insufficient_scope`), as `ctx.db` of a
+    /// JS route does. `None` when the context has no data parts, or when the mark does not fit the user (fail closed).
     #[must_use]
     pub fn as_caller(&self, caller: &BearerCaller) -> Option<PackageData> {
-        self.as_user(caller.user.clone()).map(|data| data.with_mark(caller.mark.clone()))
+        let may_write = caller.scopes().is_none_or(|scopes| scopes.write);
+        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write)
     }
 
     /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the

@@ -69,16 +69,28 @@ impl PackageAuth {
     }
 }
 
-/// The caller of a bearer, as a JS route sees it. It never gives the token, and its user is never `User::server`.
+/// The caller of a bearer, as a JS route sees it. It never gives the token, and its user is never `User::server`. Its
+/// fields are private: only [`PackageAuth::verify_bearer`] makes one, so package code cannot change the user, the scopes or
+/// the mark of a checked caller.
+///
+/// ```compile_fail
+/// fn forge(caller: &mut ferrobase_packages::package_auth::BearerCaller) {
+///     caller.mark = None;
+/// }
+/// ```
+///
+/// The twin: the getters compile.
+///
+/// ```
+/// fn read(caller: &ferrobase_packages::package_auth::BearerCaller) -> bool {
+///     caller.user().id.as_str().is_empty() || caller.scopes().is_some() || caller.mark().is_some()
+/// }
+/// ```
 #[derive(Clone)]
 pub struct BearerCaller {
-    /// The caller with the values of its session.
-    pub user: User,
-    /// The `read` and `write` scopes of an API token; `None` for a session.
-    pub scopes: Option<BearerScopes>,
-    /// The impersonation mark of the session of the caller; `None` else. Each write of the handle of
-    /// [`crate::rust_package::PackageContext::as_caller`] carries it; a handle of `as_user` does not.
-    pub mark: Option<CommitMark>,
+    user: User,
+    scopes: Option<BearerScopes>,
+    mark: Option<CommitMark>,
     /// The token and its authenticator, for [`BearerCaller::recheck`]. Private: the token never leaves this module.
     check: TokenCheck,
 }
@@ -93,6 +105,25 @@ pub struct BearerScopes {
 }
 
 impl BearerCaller {
+    /// The caller with the values of its session.
+    #[must_use]
+    pub fn user(&self) -> &User {
+        &self.user
+    }
+
+    /// The `read` and `write` scopes of an API token; `None` for a session.
+    #[must_use]
+    pub fn scopes(&self) -> Option<BearerScopes> {
+        self.scopes
+    }
+
+    /// The impersonation mark of the session of the caller; `None` else. Each write of the handle of
+    /// [`crate::rust_package::PackageContext::as_caller`] carries it; a handle of `as_user` does not.
+    #[must_use]
+    pub fn mark(&self) -> Option<&CommitMark> {
+        self.mark.as_ref()
+    }
+
     /// Reads the caller again, as a JS route does before each write.
     ///
     /// # Errors

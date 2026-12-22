@@ -14,7 +14,7 @@ use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{NoServerCode, PackageAccess, PackageName, Peers, Row, ServerCode, Value, WriteError, test_id};
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_packages::package_auth::{BearerCaller, BearerRefusal, PackageAuth};
-use ferrobase_packages::package_data::DataParts;
+use ferrobase_packages::package_data::{DataError, DataOp, DataParts};
 use ferrobase_packages::rust_package::PackageContext;
 use zeroize::Zeroizing;
 
@@ -61,14 +61,48 @@ async fn caller(cx: &PackageContext, token: &str, method: &Method) -> Result<Bea
     cx.auth().expect("the auth handle").verify_bearer(&bearer(token), method).await
 }
 
-/// Writes the note `name` through `as_caller` of `caller`.
-async fn write_note(cx: &PackageContext, caller: &BearerCaller, name: &str) -> Row {
+/// The insert of the note `name` through `as_caller` of `caller`.
+async fn try_note(cx: &PackageContext, caller: &BearerCaller, name: &str) -> Result<Row, DataError> {
     let data = cx.as_caller(caller).expect("the data handle");
     let row: Row = [("id".to_owned(), Value::Text(test_id(name))), ("title".to_owned(), Value::Text(name.to_owned()))].into();
-    ferrobase_spawn::spawn_blocking(move || data.insert("demo/notes", row))
-        .await
-        .expect("the write ends")
-        .unwrap_or_else(|error| panic!("the write of {name}: {error:?}"))
+    ferrobase_spawn::spawn_blocking(move || data.insert("demo/notes", row)).await.expect("the write ends")
+}
+
+/// Writes the note `name` through `as_caller` of `caller`.
+async fn write_note(cx: &PackageContext, caller: &BearerCaller, name: &str) -> Row {
+    try_note(cx, caller, name).await.unwrap_or_else(|error| panic!("the write of {name}: {error:?}"))
+}
+
+/// F4: the handle of an API token with `read` only refuses each write with `Scope` (`insufficient_scope`), also when the
+/// route checked the token for a `GET`; the batch and the `batch_also` paths too. The twins: a token with `write` writes,
+/// and a caller of a sign-in (no scopes) writes.
+#[tokio::test]
+async fn a_read_only_token_handle_may_not_write() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let cx = context(&auth);
+    let user = auth.make_user("member").await;
+
+    let read = auth.api_token(&user, &["read"]).await;
+    let reader = caller(&cx, &read, &Method::GET).await.expect("a read-only token on a GET");
+    let refused = try_note(&cx, &reader, "read-only").await.expect_err("a write of a read-only token");
+    assert_eq!((refused.code(), &refused), ("insufficient_scope", &DataError::Scope));
+    let data = cx.as_caller(&reader).expect("the data handle");
+    let batch = ferrobase_spawn::spawn_blocking(move || {
+        let ops = vec![DataOp::Delete { collection: "demo/notes".into(), id: test_id("none"), version: None }];
+        let batch = data.batch(ops.clone());
+        let also = data.batch_also(ops, |_| Ok(Ok::<(), ()>(())));
+        (batch.map(drop), also.map(drop))
+    })
+    .await
+    .expect("the writes end");
+    assert_eq!(batch, (Err(DataError::Scope), Err(DataError::Scope)));
+
+    let write = auth.api_token(&user, &["write"]).await;
+    let writer = caller(&cx, &write, &Method::POST).await.expect("a token with write");
+    write_note(&cx, &writer, "written").await;
+    let session = auth.sign_in(&user).await.access_token;
+    let own = caller(&cx, &session, &Method::GET).await.expect("a caller of a sign-in");
+    write_note(&cx, &own, "own").await;
 }
 
 /// The rows of `_impersonation_commits`: (session, actor, user).
@@ -93,14 +127,14 @@ async fn the_write_of_an_impersonated_caller_is_marked() {
 
     let signed = auth.sign_in(&target).await;
     let own = caller(&cx, &signed.access_token, &Method::POST).await.expect("a caller of a sign-in");
-    assert!(own.mark.is_none());
+    assert!(own.mark().is_none());
     write_note(&cx, &own, "own").await;
     assert!(marks(&auth).is_empty(), "the twin: a sign-in writes no mark");
 
     let impersonation = auth.impersonation_session(&target, &actor).await;
     let acting = caller(&cx, &impersonation.access_token, &Method::POST).await.expect("an impersonated caller");
-    assert_eq!(acting.user.id.as_str(), target.id);
-    assert!(acting.mark.is_some());
+    assert_eq!(acting.user().id.as_str(), target.id);
+    assert!(acting.mark().is_some());
     write_note(&cx, &acting, "acted").await;
     assert_eq!(marks(&auth), vec![(impersonation.session, actor.id, target.id)]);
 }

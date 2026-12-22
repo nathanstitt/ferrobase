@@ -70,8 +70,8 @@ async fn verify(state: &Whoami, headers: &HeaderMap, method: &Method) -> Result<
 
 /// The user id and the scopes (`null` for a session).
 fn caller_body(caller: &BearerCaller) -> Value {
-    let scopes = caller.scopes.map(|scopes| json!({ "read": scopes.read, "write": scopes.write }));
-    json!({ "user": caller.user.id.as_str(), "scopes": scopes })
+    let scopes = caller.scopes().map(|scopes| json!({ "read": scopes.read, "write": scopes.write }));
+    json!({ "user": caller.user().id.as_str(), "scopes": scopes })
 }
 
 /// The answer of a refusal: its status and code, `WWW-Authenticate: Bearer` for a 401, `Retry-After` for a wait.
