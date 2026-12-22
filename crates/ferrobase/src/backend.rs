@@ -1003,6 +1003,11 @@ pub(crate) fn finish_backend(
         }
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
+        // The audit entries of the JS packages (registry `ferrobase.audit`), before the first write of a client or of server
+        // code. The load checked them against this schema, so a refusal here is a bug: the start stops.
+        ferrobase_js::audit::install(&pool, &database).map_err(|error| {
+            StartFailure::After(anyhow::anyhow!("the audit entries of the server code were not installed: {}", error.message))
+        })?;
         hub.attach_server_code(pool.clone());
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);

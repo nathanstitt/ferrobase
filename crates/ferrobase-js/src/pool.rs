@@ -96,7 +96,8 @@ pub struct PoolSettings {
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
     pub egress: EgressSettings,
-    /// The registries that the embedder declares (part 3c-1). Empty by default: the core declares none.
+    /// The registries that the embedder declares (part 3c-1): the binary gives the core registry `ferrobase.audit`
+    /// ([`crate::audit::AUDIT_DECL`]) and those of its Rust packages. Empty by default.
     pub registries: Catalogue,
     /// The resolved settings of each package (plan 4b, ruling 15). Empty by default.
     pub package_config: Arc<PackageConfig>,

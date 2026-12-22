@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{PackageName, Peers, Schema};
+use ferrobase_data::{AUDIT_REGISTRATION, AuditRegistration, AuditSet, PackageName, Peers, Schema};
 use ferrobase_js::Catalogue;
 
 use crate::manifest::{
@@ -18,6 +18,8 @@ const MAX_ENTRIES: usize = 256;
 const MAX_PATH_SEGMENTS: usize = 8;
 /// The most bytes of a top-level path.
 const MAX_PATH_BYTES: usize = 64;
+/// The most audit decls of a Rust package.
+const MAX_AUDIT_DECLS: usize = 64;
 /// The first line of each migration file (fact C12).
 const MIGRATION_HEADER: &str = "-- ferrobase migration, format 1";
 
@@ -235,7 +237,8 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
     check_registries(&ctx, decl)?;
     check_listeners(&ctx, decl)?;
     check_paths(&ctx, decl)?;
-    check_schema(&ctx, decl, &peer_versions)?;
+    let schema = check_schema(&ctx, decl, &peer_versions)?;
+    check_audit(&ctx, decl, schema.as_ref())?;
     check_migrations(&ctx, decl)?;
     let fetch = decl.capabilities.fetch.iter().map(|host| (*host).to_string()).collect();
     let listen = decl.listeners.iter().map(|listener| listener.name.to_string()).collect();
@@ -560,8 +563,9 @@ fn check_paths(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
     Ok(())
 }
 
-fn check_schema(ctx: &Ctx, decl: &PackageDecl, peer_versions: &BTreeMap<String, String>) -> Checked<()> {
-    let Some(json) = decl.schema else { return Ok(()) };
+/// The schema of the package alone, or `None` when it has none.
+fn check_schema(ctx: &Ctx, decl: &PackageDecl, peer_versions: &BTreeMap<String, String>) -> Checked<Option<Schema>> {
+    let Some(json) = decl.schema else { return Ok(None) };
     let fail = |message: String| ctx.err("manifest_schema", "schema", message);
     let name = PackageName::parse(decl.name).map_err(|error| fail(error.to_string()))?;
     let mut required = BTreeSet::new();
@@ -569,8 +573,38 @@ fn check_schema(ctx: &Ctx, decl: &PackageDecl, peer_versions: &BTreeMap<String, 
         required.insert(PackageName::parse(peer).map_err(|error| fail(error.to_string()))?);
     }
     Schema::from_compiled_with_peers(&name, json, &Peers { required, optional: BTreeSet::new() })
-        .map(|_| ())
+        .map(Some)
         .map_err(|error| fail(error.to_string()))
+}
+
+/// The registrations of the audit log of `decl`, in order, as the package `package`.
+#[must_use]
+pub fn audit_registrations(package: &PackageName, decl: &PackageDecl) -> Vec<AuditRegistration> {
+    decl.audit
+        .iter()
+        .map(|audit| AuditRegistration {
+            package: package.clone(),
+            collection: audit.collection.to_string(),
+            fields: audit.fields.iter().map(|field| (*field).to_string()).collect(),
+            parent: audit.parent.map(str::to_string),
+        })
+        .collect()
+}
+
+/// The checks of the audit decls of `decl` against `schema`, the schema of the package alone (design of the audit log,
+/// section 3.3): `audit_registration` with the reason. The read rule of a built-in target of a parent is not in it, so
+/// the start checks the decls again with the merged schema.
+fn check_audit(ctx: &Ctx, decl: &PackageDecl, schema: Option<&Schema>) -> Checked<()> {
+    let fail = |message: String| ctx.err(AUDIT_REGISTRATION, "audit", message);
+    if decl.audit.is_empty() {
+        return Ok(());
+    }
+    if decl.audit.len() > MAX_AUDIT_DECLS {
+        return Err(fail(format!("the package has {} audit decls; it has at most {MAX_AUDIT_DECLS}", decl.audit.len())));
+    }
+    let name = PackageName::parse(decl.name).map_err(|error| fail(error.to_string()))?;
+    let empty = Schema::default();
+    AuditSet::checked(schema.unwrap_or(&empty), &audit_registrations(&name, decl)).map(|_| ()).map_err(|error| fail(error.reason))
 }
 
 /// `^[0-9]{4}_[a-z0-9_]+\.sql$`; the number.

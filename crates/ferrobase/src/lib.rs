@@ -1770,6 +1770,14 @@ async fn start(
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
     let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
     hub.attach_server_code(server_code.clone());
+    // After each replacement of the live generation (a reload, a grant change, an operation), the writer gets the audit
+    // entries of its pool (registry `ferrobase.audit`). The task ends with the live value.
+    let live_pool: ferrobase_js::audit::CurrentPool = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || live.upgrade().map(|live| live.current().pool.clone()))
+    };
+    ferrobase_js::audit::follow(live_pool, live.replaced(), Arc::downgrade(&database))
+        .map_err(|error| anyhow::anyhow!("the follower of the audit entries did not start: {}", error.message))?;
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);

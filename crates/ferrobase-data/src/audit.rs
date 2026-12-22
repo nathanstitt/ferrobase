@@ -1,18 +1,60 @@
 //! The record audit log (design `docs/specs/2026-12-22-audit-core-design.md`): the collections that packages register
 //! ([`AuditSet`]), and the rows of the core collection `audit` that each commit writes for them, in its own transaction.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
 
 use rusqlite::Connection;
 
 use crate::{
     database::{Feed, WriteError, write_storage},
-    names::CollectionName,
+    expr::Expr,
+    names::{CollectionName, PackageName},
+    rule::RowRule,
     scalar::{Row, Value},
-    schema::Schema,
+    schema::{Field, FieldType, Schema},
     seed::SeedSource,
     session::{Operation, Origin, RecordChange},
 };
+
+/// The code of a refused registration of the audit log.
+pub const AUDIT_REGISTRATION: &str = "audit_registration";
+
+/// The most fields of one registration.
+pub const MAX_AUDIT_FIELDS: usize = 64;
+
+/// The columns of a row that a registration cannot name: they are not values of the record.
+const SYSTEM_COLUMNS: [&str; 4] = ["id", "_seq", "_version", "_doc"];
+
+/// One registration of the audit log, as a package gives it: a Rust `AuditDecl`, or a JS entry of the registry
+/// `ferrobase.audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRegistration {
+    /// The package that gives the registration.
+    pub package: PackageName,
+    /// The short name of a collection of `package`.
+    pub collection: String,
+    /// The fields to record, in order.
+    pub fields: Vec<String>,
+    /// A required relation field of the collection, or `None`.
+    pub parent: Option<String>,
+}
+
+/// A refused registration of the audit log (`audit_registration`), with the reason. A name that server code gave is in
+/// the reason with its control characters escaped.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("audit_registration: {reason}")]
+pub struct AuditRegistrationError {
+    /// Why the registration is refused.
+    pub reason: String,
+}
+
+impl AuditRegistrationError {
+    /// The code: `audit_registration`.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        AUDIT_REGISTRATION
+    }
+}
 
 /// Who made a change, as an audit row records it in `actor_kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,17 +146,65 @@ pub struct AuditEntry {
 
 /// The collections that the audit log records, by collection address. A plain value: the loader of the app builds it
 /// from the registrations, and a test builds it directly. It changes only with the schema that holds it.
+///
+/// It has two parts: the declared entries (the `AuditDecl`s of the Rust packages, which the loader of the app gives) and
+/// the provided entries (the JS entries of the registry `ferrobase.audit` of the current server code). A swap of the
+/// server code replaces the provided part only ([`Schema::audit_with`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditSet {
     entries: BTreeMap<CollectionName, AuditEntry>,
+    /// The collections of `entries` that a JS entry registered.
+    provided: BTreeSet<CollectionName>,
 }
 
 impl AuditSet {
-    /// The set of `entries`. A second entry of one collection replaces the first; the checks of a registration refuse
-    /// two entries of one collection before this.
+    /// The declared set of `entries`. A second entry of one collection replaces the first; the checks of a registration
+    /// ([`AuditSet::checked`]) refuse two entries of one collection.
     #[must_use]
     pub fn new(entries: impl IntoIterator<Item = (CollectionName, AuditEntry)>) -> AuditSet {
-        AuditSet { entries: entries.into_iter().collect() }
+        AuditSet { entries: entries.into_iter().collect(), provided: BTreeSet::new() }
+    }
+
+    /// The declared set of `registrations`, each checked against `schema` (the merged schema of the app).
+    ///
+    /// # Errors
+    ///
+    /// `audit_registration` for the first registration that [`AuditSet::add`] refuses.
+    pub fn checked(schema: &Schema, registrations: &[AuditRegistration]) -> Result<AuditSet, AuditRegistrationError> {
+        let mut set = AuditSet::default();
+        for registration in registrations {
+            set.add(schema, registration, false)?;
+        }
+        Ok(set)
+    }
+
+    /// Adds `registration`, checked against `schema`: a provided entry when `provided`, else a declared one.
+    ///
+    /// # Errors
+    ///
+    /// `audit_registration` when the collection is not a collection of the package (no built-in collection), it is in
+    /// the set already, a field is not a field of the collection, is a system column, has a field read rule or is given
+    /// two times, the count of the fields is not 1 to 64, or `parent` is not a required relation field into a collection
+    /// of the package or a built-in one. A `parent` is refused too when each signed-in user reads its target (the read
+    /// rule `{}`) and the collection has a narrower read rule: after a delete, each user would read the history of a
+    /// record that the user could not read.
+    pub fn add(&mut self, schema: &Schema, registration: &AuditRegistration, provided: bool) -> Result<(), AuditRegistrationError> {
+        let (collection, entry) = check_registration(schema, registration)?;
+        if self.entries.contains_key(&collection) {
+            return Err(AuditRegistrationError { reason: format!("the collection {collection} is registered two times") });
+        }
+        if provided {
+            self.provided.insert(collection.clone());
+        }
+        self.entries.insert(collection, entry);
+        Ok(())
+    }
+
+    /// The declared part: the set with no provided entry.
+    #[must_use]
+    pub fn declared(&self) -> AuditSet {
+        let entries = self.entries.iter().filter(|(name, _)| !self.provided.contains(*name));
+        AuditSet { entries: entries.map(|(name, entry)| (name.clone(), entry.clone())).collect(), provided: BTreeSet::new() }
     }
 
     /// The entry of `collection`, when the audit log records it.
@@ -133,6 +223,83 @@ impl AuditSet {
     pub fn iter(&self) -> impl Iterator<Item = (&CollectionName, &AuditEntry)> {
         self.entries.iter()
     }
+}
+
+impl Schema {
+    /// The audit set of this schema with `provided` (the JS entries of the current server code) in the place of its
+    /// provided part: its declared part stays. Each entry is checked against this schema.
+    ///
+    /// # Errors
+    ///
+    /// `audit_registration` for the first entry that [`AuditSet::add`] refuses.
+    pub fn audit_with(&self, provided: &[AuditRegistration]) -> Result<AuditSet, AuditRegistrationError> {
+        let mut set = self.audit().declared();
+        for registration in provided {
+            set.add(self, registration, true)?;
+        }
+        Ok(set)
+    }
+}
+
+/// The checks of one registration against `schema` (see [`AuditSet::add`]), and its collection and entry. A relation
+/// target that `schema` does not have is a built-in collection only when the schema is the schema of one package alone
+/// (`compile_rust`); its read rule is then checked at the start, with the merged schema.
+fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Result<(CollectionName, AuditEntry), AuditRegistrationError> {
+    let AuditRegistration { package, collection: short, fields, parent } = registration;
+    let refuse = |reason: String| AuditRegistrationError { reason };
+    // A built-in package registers nothing: `CollectionName::new` would give a built-in collection.
+    let owned = CollectionName::new(package, short).ok().filter(|_| !package.is_builtin());
+    let Some((collection, audited)) = owned.and_then(|name| schema.collections.get(&name).map(|found| (name, found))) else {
+        return Err(refuse(format!("the collection {short:?} is not a collection of the package {package}")));
+    };
+    if fields.is_empty() || fields.len() > MAX_AUDIT_FIELDS {
+        return Err(refuse(format!("the registration of {collection} names {} fields; it names 1 to {MAX_AUDIT_FIELDS}", fields.len())));
+    }
+    let mut seen = BTreeSet::new();
+    for field in fields {
+        if SYSTEM_COLUMNS.contains(&field.as_str()) {
+            return Err(refuse(format!("the field {field:?} of {collection} is a system column")));
+        }
+        let Some(found) = audited.fields.get(field) else {
+            return Err(refuse(format!("the collection {collection} has no field {field:?}")));
+        };
+        if found.read.is_some() {
+            return Err(refuse(format!(
+                "the field {field:?} of {collection} has a read rule: an audit row has one read rule for all its values"
+            )));
+        }
+        if !seen.insert(field) {
+            return Err(refuse(format!("the field {field:?} of {collection} is given two times")));
+        }
+    }
+    if let Some(parent) = parent {
+        let Some(Field { field_type: FieldType::Relation { target, .. }, required: true, .. }) = audited.fields.get(parent) else {
+            return Err(refuse(format!("the parent {parent:?} of {collection} is not a required relation field")));
+        };
+        if target.package().is_some_and(|owner| owner != package) {
+            return Err(refuse(format!(
+                "the parent {parent:?} of {collection} points to {target} of another package; a parent points to its own package or the core"
+            )));
+        }
+        // Controller ruling R-P1: the one proof that is cheap. Any other parent wider than its record is a choice of the
+        // package author, and the docs warn of it.
+        let wider = schema.collections.get(target).is_some_and(|found| each_user_reads(found.rules.read.as_ref()))
+            && !each_user_reads(audited.rules.read.as_ref());
+        if wider {
+            return Err(refuse(format!(
+                "the parent {parent:?} of {collection} is wider than the record: each signed-in user reads {target}"
+            )));
+        }
+    }
+    Ok((collection, AuditEntry { fields: fields.clone(), parent: parent.clone() }))
+}
+
+/// True when a read rule lets each signed-in user read each row: `{}`, or an `_and` of such rules.
+fn each_user_reads(rule: Option<&RowRule>) -> bool {
+    fn always(expr: &Expr) -> bool {
+        matches!(expr, Expr::And(items) if items.iter().all(always))
+    }
+    matches!(rule, Some(RowRule::Pure(expr)) if always(expr))
 }
 
 /// What a commit needs to write its audit rows beside the capture: the schema (the field types of a captured row), the

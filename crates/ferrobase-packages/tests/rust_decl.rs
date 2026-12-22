@@ -5,8 +5,8 @@ use std::time::Duration;
 use ferrobase_js::{Cardinality, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::{ClientParts, ConfigType, ManifestError, PackageKind, compile_js};
 use ferrobase_packages::rust::{
-    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
-    WrappedTable, compile_rust, duration_ms, full_key,
+    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
+    SettingsDecl, WrappedTable, compile_rust, duration_ms, full_key,
 };
 use ferrobase_pkg_fbtest::CLIENT_PROBE_DECL;
 use serde_json::{Value, json};
@@ -526,6 +526,68 @@ fn js_manifest(window: &str) -> Result<(), ManifestError> {
         "config": {"window": {"type": "duration", "default": window, "description": "x"}}
     });
     compile_js(dir.path(), "notes", &value.to_string()).map(|_| ())
+}
+
+/// The schema of the audit tests: `notes` is read by its owner only and has a relation of each kind; `projects` is read
+/// by each user, `teams` by a member only.
+const AUDITED: &str = r#"{"formatVersion":6,"collections":{
+    "projects":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
+    "teams":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_eq":"member"}}},"create":null,"update":null,"delete":null}},
+    "notes":{"fields":{
+        "title":{"type":"text","required":false},
+        "secret":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}},
+        "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"},
+        "project":{"type":"relation","target":"projects","required":true,"onDelete":"cascade"},
+        "team":{"type":"relation","target":"teams","required":true,"onDelete":"cascade"},
+        "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"}
+    },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+
+/// One audit decl of `notes` with `title`.
+const NOTES_TITLE: AuditDecl = AuditDecl { collection: "notes", fields: &["title"], parent: None };
+
+/// A1 (design of the audit log, section 3.3): each refusal of an audit decl stops the start in `compile_rust`, with the
+/// code `audit_registration`, the field `audit` and the reason.
+#[test]
+fn audit_decls_are_checked() {
+    const MANY: [AuditDecl; 65] = [NOTES_TITLE; 65];
+    let cases: Vec<(&[AuditDecl], &str)> = vec![
+        (&[AuditDecl { collection: "users", ..NOTES_TITLE }], "the collection \"users\" is not a collection of the package demo"),
+        (&[AuditDecl { collection: "gone", ..NOTES_TITLE }], "the collection \"gone\" is not a collection of the package demo"),
+        (&[NOTES_TITLE, NOTES_TITLE], "the collection demo/notes is registered two times"),
+        (&[AuditDecl { fields: &["nope"], ..NOTES_TITLE }], "the collection demo/notes has no field \"nope\""),
+        (&[AuditDecl { fields: &["id"], ..NOTES_TITLE }], "the field \"id\" of demo/notes is a system column"),
+        (&[AuditDecl { fields: &["title", "title"], ..NOTES_TITLE }], "the field \"title\" of demo/notes is given two times"),
+        (
+            &[AuditDecl { fields: &["secret"], ..NOTES_TITLE }],
+            "the field \"secret\" of demo/notes has a read rule: an audit row has one read rule for all its values",
+        ),
+        (&[AuditDecl { fields: &[], ..NOTES_TITLE }], "the registration of demo/notes names 0 fields; it names 1 to 64"),
+        (&[AuditDecl { parent: Some("loose"), ..NOTES_TITLE }], "the parent \"loose\" of demo/notes is not a required relation field"),
+        (&[AuditDecl { parent: Some("title"), ..NOTES_TITLE }], "the parent \"title\" of demo/notes is not a required relation field"),
+        (
+            &[AuditDecl { parent: Some("project"), ..NOTES_TITLE }],
+            "the parent \"project\" of demo/notes is wider than the record: each signed-in user reads demo/projects",
+        ),
+        (&MANY, "the package has 65 audit decls; it has at most 64"),
+    ];
+    for (audit, reason) in cases {
+        let error = refused(&PackageDecl { schema: Some(AUDITED), audit, ..GOOD });
+        assert_eq!((error.code, error.field.as_str(), error.message.as_str()), ("audit_registration", "audit", reason));
+    }
+    // A decl with no schema has no collection.
+    let error = refused(&PackageDecl { audit: &[NOTES_TITLE], schema: None, ..GOOD });
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        ("audit_registration", "the collection \"notes\" is not a collection of the package demo")
+    );
+    // The twins: a parent whose target has a conditional rule, and a parent into a built-in collection (its read rule is
+    // checked at the start, with the merged schema), compile.
+    const CONDITIONAL: [AuditDecl; 2] =
+        [AuditDecl { parent: Some("team"), ..NOTES_TITLE }, AuditDecl { collection: "projects", fields: &["name"], parent: None }];
+    compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CONDITIONAL, ..GOOD }).expect("a parent with a conditional rule compiles");
+    const CORE_PARENT: [AuditDecl; 1] = [AuditDecl { parent: Some("owner"), ..NOTES_TITLE }];
+    compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CORE_PARENT, ..GOOD })
+        .expect("a parent into a built-in collection compiles");
 }
 
 #[test]

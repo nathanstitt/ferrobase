@@ -1,9 +1,9 @@
 //! The registries of the core (docs/specs/2026-12-14-js-3c-registries-listeners-design.md, section 6).
 //!
 //! A registry is a named extension point that Rust declares with a [`RegistryDecl`]. Server code gives entries to it while
-//! its entry module loads (`registries.provide`). This crate declares no registry: the embedder gives the [`Catalogue`]
-//! in `PoolSettings::registries`, with the declarations of each Rust package of the server that it holds, so no package
-//! name is in the core. A consumer reads the data entries (`Pool::registry_data`) or calls the function entries
+//! its entry module loads (`registries.provide`). The embedder gives the [`Catalogue`] in `PoolSettings::registries`: the
+//! one core registry `ferrobase.audit` ([`crate::audit::AUDIT_DECL`]), and the declarations of each Rust package of the
+//! server that it holds, so no package name is in the core. A consumer reads the data entries (`Pool::registry_data`) or calls the function entries
 //! (`Pool::call_registry`).
 use std::sync::Arc;
 use std::time::Duration;

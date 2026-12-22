@@ -3443,6 +3443,13 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::files::FilesAnswer, DbError>>,
     },
+    /// Replaces the provided part of the audit set (`Database::install_audit`): the writer checks the entries against its
+    /// own schema, then serves a copy of it with the new set. No transaction: the next batch reads the new set.
+    Audit {
+        provided: Vec<crate::audit::AuditRegistration>,
+        span: crate::TraceContext,
+        reply: Sender<Result<(), crate::audit::AuditRegistrationError>>,
+    },
     /// Replaces the live watches of a package (`Database::watch`): its own small transaction on `_horizons` only, with
     /// no sequence number and no `Commit`. The writer then holds the watch set of the table.
     Watch {
@@ -3479,7 +3486,10 @@ impl WriterCommand {
             | WriterCommand::Cron { .. }
             | WriterCommand::Files { .. }
             | WriterCommand::Watch { .. } => true,
-            WriterCommand::Guard { .. } | WriterCommand::Shutdown { .. } | WriterCommand::EnterReadOnly { .. } => false,
+            WriterCommand::Guard { .. }
+            | WriterCommand::Shutdown { .. }
+            | WriterCommand::EnterReadOnly { .. }
+            | WriterCommand::Audit { .. } => false,
             #[cfg(any(test, feature = "test-support"))]
             WriterCommand::StopUnclean | WriterCommand::PanicForTests => false,
         }
@@ -3504,6 +3514,7 @@ impl WriterCommand {
             WriterCommand::Cron { .. } => "cron",
             WriterCommand::Files { .. } => "files",
             WriterCommand::Watch { .. } => "watch",
+            WriterCommand::Audit { .. } => "audit",
             WriterCommand::Guard { .. } => "guard",
             WriterCommand::Shutdown { .. } => "shutdown",
             WriterCommand::EnterReadOnly { .. } => "enter_read_only",
@@ -3566,7 +3577,10 @@ impl WriterCommand {
             WriterCommand::Watch { reply, .. } => {
                 let _ = reply.send(Err(WatchError::ReadOnly));
             }
-            command @ (WriterCommand::Guard { .. } | WriterCommand::Shutdown { .. } | WriterCommand::EnterReadOnly { .. }) => {
+            command @ (WriterCommand::Guard { .. }
+            | WriterCommand::Shutdown { .. }
+            | WriterCommand::EnterReadOnly { .. }
+            | WriterCommand::Audit { .. }) => {
                 return Some(command);
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -4560,6 +4574,18 @@ fn writer_loop(
                 }
                 // The set of the table after the commit: the next commit writes the departures of each live watch.
                 let answer = answer.map(|set| watched = Arc::new(set));
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Audit { provided, span, reply } => {
+                let _entered = span.enter();
+                // The schema of the writer, not the one that the caller read: an operation can have replaced it. Each batch
+                // reads the set once, from `schema`, so a batch runs with the old set or with the new one, never both.
+                let answer = schema.audit_with(&provided).map(|audit| {
+                    let mut next = (*schema).clone();
+                    next.set_audit(audit);
+                    schema = Arc::new(next);
+                    served.install((schema.clone(), packages.clone()));
+                });
                 let _ = reply.send(answer);
             }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
@@ -8487,6 +8513,27 @@ impl Database {
         let command = WriterCommand::StoreRefusal { keyed, error: error.clone(), span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| writer_gone())?;
         answer.recv().map_err(|_| writer_gone())?
+    }
+
+    /// Replaces the provided part of the audit set (the JS entries of the registry `ferrobase.audit`) with `provided`, on
+    /// the writer: each batch after the answer reads the new set, and each batch before it the old one. The writer checks
+    /// each entry against its own schema, which an operation can have replaced since the caller read the entries. The
+    /// declared part (the Rust packages) stays.
+    ///
+    /// # Errors
+    ///
+    /// `audit_registration` for an entry that the checks refuse: the set does not change. `server_busy` when the writer
+    /// has stopped.
+    pub fn install_audit(&self, provided: Vec<crate::audit::AuditRegistration>) -> Result<(), DbError> {
+        let stopped = || DbError::from(&writer_gone());
+        let (reply, answer) = mpsc::channel();
+        self.writer.send(WriterCommand::Audit { provided, span: crate::TraceContext::capture(), reply }).map_err(|_| stopped())?;
+        answer.recv().map_err(|_| stopped())?.map_err(|error| DbError {
+            code: error.code(),
+            message: error.to_string(),
+            field: None,
+            reason: None,
+        })
     }
 
     /// The schema that the database serves now: the schema of the open, or of the last operation
