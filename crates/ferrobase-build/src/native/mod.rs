@@ -267,6 +267,8 @@ struct Findings {
     /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11). The
     /// value is the text that Rolldown parsed, where the error finds the place of the first `await` as production does.
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The one-copy backstop of the plugin (a clone shares its maps): `take_error` judges its files.
+    one_copy: crate::sources::OneCopyRoots,
 }
 
 impl Findings {
@@ -281,6 +283,11 @@ impl Findings {
         let mut errors = take(&self.errors);
         errors.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some((_, error)) = errors.into_iter().next() {
+            return Some(error);
+        }
+        // The files of one-copy packages, judged when the build or the dev task has ended (an HMR stage runs no
+        // `build_end`).
+        if let Err(error) = self.one_copy.report() {
             return Some(error);
         }
         if let Some(error) = self.env_report.lock().unwrap_or_else(PoisonError::into_inner).error() {
@@ -993,6 +1000,15 @@ impl Plugin for NativePlugin {
         Ok(())
     }
 
+    /// A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
+    /// output. `Findings::take_error` gives the error (it judges the same files).
+    async fn build_end(&self, _ctx: &PluginContext, args: Option<&rolldown::plugin::HookBuildEndArgs<'_>>) -> HookNoopReturn {
+        if args.is_none() {
+            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
         HookUsage::BuildStart
             | HookUsage::WatchChange
@@ -1002,6 +1018,7 @@ impl Plugin for NativePlugin {
             | HookUsage::RenderChunk
             | HookUsage::ModuleParsed
             | HookUsage::GenerateBundle
+            | HookUsage::BuildEnd
     }
 }
 
@@ -1118,7 +1135,7 @@ fn plugin(
         resolutions: inputs.resolutions.clone(),
         react_compiler: step,
         link_scan,
-        one_copy: crate::sources::OneCopyRoots::default(),
+        one_copy: findings.one_copy.clone(),
     })
 }
 

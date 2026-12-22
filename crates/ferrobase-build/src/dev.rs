@@ -903,6 +903,16 @@ impl Core {
                 return Err(LazyError::Failed(errors));
             }
         };
+        // A lazy compile runs no `build_end`, and the build that the engine queued after it starts the one-copy backstop
+        // empty: the files that the compile recorded are judged now. The route then leaves the build, as after a failed
+        // build with it (below).
+        if let Err(error) = self.state.one_copy.report() {
+            let _ = self.engine.ensure_latest_bundle_output().await;
+            self.settle(None).await;
+            let _ = self.take_task().await;
+            self.after_failure(id).await;
+            return Err(LazyError::Failed(error.diagnostics()));
+        }
         // The chunk loads from `/__ferrobase/dev/lazy?id=…`, where a relative map name would resolve to no payload.
         let map_url = compiled.sourcemap_filename.as_deref().map(|map| payload_url(self.engine_number, map));
         let code = with_delivery(&page_lazy_ids(&compiled.code, &self.app, &self.external), &compiled.filename, map_url.as_deref());

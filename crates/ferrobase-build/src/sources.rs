@@ -175,17 +175,22 @@ pub(crate) fn one_copy_origin(app: &Path, importer: &str, specifier: &str, packa
 /// query: `@tanstack/db`, `react/jsx-runtime`). A second root of one name is `client_package_two_copies`: an npm package
 /// that holds its own copy, or any other path that [`one_copy_origin`] does not cover. A second file of one entry is
 /// too (G47): two builds of one package in one copy, as a `require()` and an `import` of a dual package give, or a
-/// tsconfig alias to one of its files next to a bare import. Both maps are under one lock, so that two racing first
-/// imports cannot both be first.
-#[derive(Debug, Default)]
-pub(crate) struct OneCopyRoots(std::sync::Mutex<OneCopyState>);
+/// tsconfig alias to one of its files next to a bare import. The files are recorded while the build resolves, and
+/// [`OneCopyRoots::report`] judges them when the build (or a dev compile) has ended, so that its message names every
+/// file and importer whatever the order of resolution. Both maps are under one lock, so that two racing first imports
+/// cannot both be first. A clone shares the maps: the plugin records, the code that ran the build reports.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OneCopyRoots(std::sync::Arc<std::sync::Mutex<OneCopyState>>);
+
+/// The most importers of one file that the message of [`OneCopyRoots::report`] names; it counts the others.
+const LISTED_IMPORTERS: usize = 5;
 
 #[derive(Debug, Default)]
 struct OneCopyState {
     /// Package name -> (canonical root, label of the copy).
     roots: std::collections::BTreeMap<String, (PathBuf, String)>,
-    /// Entry specifier -> (canonical file, label of the file, label of its importer).
-    files: std::collections::BTreeMap<String, (PathBuf, String, String)>,
+    /// Entry specifier -> canonical file -> (label of the file, labels of its importers).
+    files: std::collections::BTreeMap<String, std::collections::BTreeMap<PathBuf, (String, std::collections::BTreeSet<String>)>>,
 }
 
 impl OneCopyRoots {
@@ -198,13 +203,11 @@ impl OneCopyRoots {
     }
 
     /// Records the root of the package that `specifier` of `importer` resolved to (`resolved`, a module id), when the
-    /// package is one of [`ONE_COPY_PACKAGES`], and the file of the entry `specifier`. `origin` is the importer from
-    /// which the build resolved it.
+    /// package is one of [`ONE_COPY_PACKAGES`], and the file of the entry `specifier` with its importer (a second file
+    /// is judged by [`OneCopyRoots::report`]). `origin` is the importer from which the build resolved it.
     ///
     /// # Errors
-    /// `BuildError::ClientPackageTwoCopies` when the build has resolved another root of the same name, or another file
-    /// of the same entry. The two files are named in the order of their names, each with its importer, so that the
-    /// text does not depend on the order in which the build resolved them.
+    /// `BuildError::ClientPackageTwoCopies` when the build has resolved another root of the same name.
     pub(crate) fn check(&self, app: &Path, importer: &str, origin: &str, specifier: &str, resolved: &str) -> Result<(), BuildError> {
         let Some(name) = package_name(specifier).filter(|name| ONE_COPY_PACKAGES.contains(name)) else { return Ok(()) };
         let file = Path::new(resolved.split_once('?').map_or(resolved, |(file, _)| file));
@@ -236,29 +239,41 @@ impl OneCopyRoots {
         let entry = specifier.split_once('?').map_or(specifier, |(entry, _)| entry);
         let file_label = import_label(app, &canonical.to_string_lossy());
         let importer_label = import_label(app, importer);
-        match state.files.get_mut(entry) {
-            None => {
-                state.files.insert(entry.to_string(), (canonical, file_label, importer_label));
-                Ok(())
-            }
-            Some((known, _, known_importer)) if *known == canonical => {
-                // Of several importers of the file, the error names the first by name, not the first resolved.
-                if importer_label < *known_importer {
-                    *known_importer = importer_label;
-                }
-                Ok(())
-            }
-            Some((_, known_label, known_importer)) => {
-                let mut pairs = [(known_label.clone(), known_importer.clone()), (file_label, importer_label)];
-                pairs.sort();
-                let [(file_a, importer_a), (file_b, importer_b)] = pairs;
-                Err(BuildError::ClientPackageTwoCopies {
-                    package: name.to_string(),
-                    copies: format!("{file_a} (imported by {importer_a}) and {file_b}"),
-                    importer: importer_b,
-                })
-            }
-        }
+        let files = state.files.entry(entry.to_string()).or_default();
+        files.entry(canonical).or_insert_with(|| (file_label, std::collections::BTreeSet::new())).1.insert(importer_label);
+        Ok(())
+    }
+
+    /// The judgment of the files that the build recorded, when it has ended: a build's `build_end`, and the code that
+    /// takes the plugin's error after a build or a dev compile (which runs no `build_end`).
+    ///
+    /// # Errors
+    /// `BuildError::ClientPackageTwoCopies` for the first entry (by name) with two or more files: each file by name, with
+    /// its importers by name (at most [`LISTED_IMPORTERS`], then how many more), so that the text does not depend on the
+    /// order in which the build resolved them.
+    pub(crate) fn report(&self) -> Result<(), BuildError> {
+        let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((entry, files)) = state.files.iter().find(|(_, files)| files.len() > 1) else { return Ok(()) };
+        let mut named: Vec<(&String, String)> = files.values().map(|(label, importers)| (label, importer_list(importers))).collect();
+        named.sort();
+        let Some((last, importer)) = named.pop() else { return Ok(()) };
+        let mut copies: Vec<String> = named.into_iter().map(|(label, importers)| format!("{label} (imported by {importers})")).collect();
+        copies.push(last.clone());
+        Err(BuildError::ClientPackageTwoCopies {
+            package: package_name(entry).unwrap_or(entry).to_string(),
+            copies: copies.join(" and "),
+            importer,
+        })
+    }
+}
+
+/// The importers of a file for the message of [`OneCopyRoots::report`]: the first [`LISTED_IMPORTERS`] by name, then
+/// how many more.
+fn importer_list(importers: &std::collections::BTreeSet<String>) -> String {
+    let listed: Vec<&str> = importers.iter().take(LISTED_IMPORTERS).map(String::as_str).collect();
+    match importers.len().saturating_sub(LISTED_IMPORTERS) {
+        0 => listed.join(", "),
+        more => format!("{} and {more} more", listed.join(", ")),
     }
 }
 
@@ -649,37 +664,52 @@ fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// G47, R3: two files of one entry of a one-copy package stop the build, and the message names both files, each with
-    /// its importer, in the order of their names: the order in which the build resolved them does not change it.
+    /// G47, R3: files of one entry of a one-copy package are judged when the build has ended. The message names every
+    /// file by name, each with its importers by name (at most `LISTED_IMPORTERS`, then how many more): each order of
+    /// resolution of three files gives the same text.
     #[test]
-    fn the_two_files_message_does_not_depend_on_the_order() {
+    fn the_files_message_does_not_depend_on_the_order() {
         let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap();
         let package = app.join("node_modules/@tanstack/db");
         std::fs::create_dir_all(package.join("dist")).unwrap();
         std::fs::write(app.join("package.json"), "{\"name\": \"tiny\"}").unwrap();
         std::fs::write(package.join("package.json"), "{\"name\": \"@tanstack/db\"}").unwrap();
-        std::fs::write(package.join("dist/esm.js"), "export {}\n").unwrap();
-        std::fs::write(package.join("dist/cjs.cjs"), "module.exports = {}\n").unwrap();
-        let origin = app.join("package.json").display().to_string();
-        let (esm, cjs) = (package.join("dist/esm.js").display().to_string(), package.join("dist/cjs.cjs").display().to_string());
-        let (one, two) = (app.join("app/one.tsx").display().to_string(), app.join("app/two.tsx").display().to_string());
-        let first = OneCopyRoots::default();
-        first.check(&app, &one, &origin, "@tanstack/db", &esm).unwrap();
-        let forward = first.check(&app, &two, &origin, "@tanstack/db", &cjs).expect_err("two files of one entry were taken").to_string();
-        let second = OneCopyRoots::default();
-        second.check(&app, &two, &origin, "@tanstack/db", &cjs).unwrap();
-        let backward = second.check(&app, &one, &origin, "@tanstack/db", &esm).expect_err("two files of one entry were taken").to_string();
-        assert_eq!(forward, backward);
-        for text in ["@tanstack/db", "dist/cjs.cjs", "dist/esm.js", "app/one.tsx", "app/two.tsx"] {
-            assert!(forward.contains(text), "{text} is not in {forward}");
+        for file in ["dist/esm.js", "dist/cjs.cjs", "dist/umd.js"] {
+            std::fs::write(package.join(file), "\n").unwrap();
         }
-        assert!(!forward.contains(app.to_str().unwrap()), "{forward}");
+        let origin = app.join("package.json").display().to_string();
+        let file = |name: &str| package.join(name).display().to_string();
+        let importer = |name: &str| app.join(name).display().to_string();
+        // (importer, file): seven importers of the ESM file (two past the cap), one of each other file.
+        let mut imports: Vec<(String, String)> =
+            ["app/e1.tsx", "app/e2.tsx", "app/e3.tsx", "app/e4.tsx", "app/e5.tsx", "app/e6.tsx", "app/e7.tsx"]
+                .into_iter()
+                .map(|name| (importer(name), file("dist/esm.js")))
+                .collect();
+        imports.push((importer("app/c.tsx"), file("dist/cjs.cjs")));
+        imports.push((importer("app/u.tsx"), file("dist/umd.js")));
+        let mut texts = std::collections::BTreeSet::new();
+        for order in [imports.clone(), imports.iter().rev().cloned().collect()] {
+            let roots = OneCopyRoots::default();
+            for (from, to) in &order {
+                assert!(roots.check(&app, from, &origin, "@tanstack/db", to).is_ok(), "check judged a file before the end");
+            }
+            texts.insert(roots.report().map_or_else(|error| error.to_string(), |()| "no error".to_string()));
+        }
+        assert_eq!(texts.len(), 1, "the orders gave other texts: {texts:#?}");
+        let text = texts.into_iter().next().unwrap_or_default();
+        let want = "node_modules/@tanstack/db/dist/cjs.cjs (imported by app/c.tsx) and node_modules/@tanstack/db/dist/esm.js \
+                    (imported by app/e1.tsx, app/e2.tsx, app/e3.tsx, app/e4.tsx, app/e5.tsx and 2 more) and node_modules/@tanstack/db/dist/umd.js \
+                    (imported by app/u.tsx)";
+        assert!(text.contains(want), "{text}");
+        assert!(!text.contains(app.to_str().unwrap()), "{text}");
         // Another entry of the package (`@tanstack/db/sub`) and the same file again are no second file.
-        let third = OneCopyRoots::default();
-        third.check(&app, &one, &origin, "@tanstack/db", &esm).unwrap();
-        third.check(&app, &two, &origin, "@tanstack/db", &esm).unwrap();
-        third.check(&app, &two, &origin, "@tanstack/db/sub", &cjs).unwrap();
+        let one_file = OneCopyRoots::default();
+        one_file.check(&app, &importer("app/e1.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
+        one_file.check(&app, &importer("app/e2.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
+        one_file.check(&app, &importer("app/e2.tsx"), &origin, "@tanstack/db/sub", &file("dist/cjs.cjs")).unwrap();
+        one_file.report().unwrap();
     }
 
     /// The path of a file that was opened through a link is the target at the open: a new target of the link after

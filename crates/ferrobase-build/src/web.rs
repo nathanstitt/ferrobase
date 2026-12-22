@@ -920,7 +920,7 @@ impl Plugin for OneEntryPlugin {
     /// each route file in route order, each file once, at its first place. A file that no walk reached
     /// (a dynamic import of a module that is no route) follows, sorted by path. A file that no static or dynamic
     /// import reaches is not in the list: in an incremental build of dev mode, a file whose import was removed.
-    async fn build_end(&self, ctx: &PluginContext, _args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
+    async fn build_end(&self, ctx: &PluginContext, args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
         let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let roots = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clone();
         let mut order: Vec<String> = Vec::new();
@@ -950,6 +950,11 @@ impl Plugin for OneEntryPlugin {
         }
         order.extend(css.into_iter().filter(|id| !seen.contains(id) && reachable.contains(id)));
         *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
+        // A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
+        // output. `PluginState::take_error` gives the error (it judges the same files).
+        if args.is_none() {
+            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
         Ok(())
     }
 
@@ -1374,6 +1379,8 @@ pub(crate) struct PluginState {
     pub(crate) transformed: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) resolved: Arc<Mutex<Resolutions>>,
     pub(crate) loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// The one-copy backstop of the plugin (a clone shares its maps): `take_error` judges its files.
+    pub(crate) one_copy: crate::sources::OneCopyRoots,
 }
 
 impl PluginState {
@@ -1391,6 +1398,7 @@ impl PluginState {
             transformed: Arc::default(),
             resolved: Arc::default(),
             loaded: Arc::default(),
+            one_copy: crate::sources::OneCopyRoots::default(),
         }
     }
 
@@ -1405,6 +1413,11 @@ impl PluginState {
         let mut unsupported = std::mem::take(&mut *self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         unsupported.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some((_, error)) = unsupported.into_iter().next() {
+            return Some(error);
+        }
+        // The files of one-copy packages, judged when the build or the dev compile has ended (a lazy compile and an HMR
+        // stage run no `build_end`).
+        if let Err(error) = self.one_copy.report() {
             return Some(error);
         }
         if let Some(error) = self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error() {
@@ -1460,7 +1473,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         loaded: state.loaded.clone(),
         sources: source_packages(app, &watch.client_packages())?,
         refresh_runtime: inputs.refresh_runtime.filter(|_| matches!(inputs.mode, Mode::Dev { fast_refresh: true })).map(Path::to_path_buf),
-        one_copy: crate::sources::OneCopyRoots::default(),
+        one_copy: state.one_copy.clone(),
     })
 }
 

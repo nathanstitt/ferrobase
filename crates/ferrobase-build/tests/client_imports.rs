@@ -1027,6 +1027,40 @@ async fn two_files_of_one_copy_package_stop_the_build() {
     assert!(took_two.is_empty(), "the build took two files of one entry (mode, shape): {took_two:?}");
 }
 
+/// G47, R3: three files of one entry, and the message names all of them, each with its importer, in the order of their
+/// names. `app/index.tsx` takes a file alias (`dist/umd/index.js`), the stand-in `@tanstack/react-db` imports the
+/// package (`dist/esm/index.js`), and `fx-cjs-user` requires it (`dist/cjs/index.cjs`). A dev web session compiles the
+/// route lazily (no `build_end`), and its message is the same as the build's.
+#[tokio::test]
+async fn three_files_of_one_copy_package_give_one_message() {
+    let mut messages = BTreeMap::new();
+    for mode in [Mode::Web, Mode::DevWeb] {
+        let fixture =
+            alias_app(mode, "\"@tanstack/db\": [\"./node_modules/@tanstack/db/dist/umd/index.js\"]", "@tanstack/db", "@tanstack/react-db");
+        let root = &fixture.root;
+        dual_tanstack_db(root, true);
+        write(&root.join("node_modules/@tanstack/db"), "dist/umd/index.js", "export const marker = 'MARKER_DB_UMD'\n");
+        bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+        let cjs_user = root.join("node_modules/fx-cjs-user");
+        write(&cjs_user, "package.json", "{\"name\": \"fx-cjs-user\", \"main\": \"index.cjs\"}");
+        write(&cjs_user, "index.cjs", "module.exports = require('@tanstack/db')\n");
+        write(
+            root,
+            "app/index.tsx",
+            "import * as db from '@tanstack/db'\nimport { marker } from '@tanstack/react-db'\nimport * as cjs from 'fx-cjs-user'\n\
+             export default function Page() { return JSON.stringify([db, marker, cjs]) }\n",
+        );
+        let Err(errors) = run(mode, root, Vec::new(), "").await else { panic!("{mode:?}: the build took three files of one entry") };
+        let want = "node_modules/@tanstack/db/dist/cjs/index.cjs (imported by node_modules/fx-cjs-user/index.cjs) and \
+                    node_modules/@tanstack/db/dist/esm/index.js (imported by node_modules/@tanstack/react-db/index.js) and \
+                    node_modules/@tanstack/db/dist/umd/index.js (imported by app/index.tsx)";
+        assert_first(mode, &errors, "client_package_two_copies", &["@tanstack/db", want]);
+        messages.insert(format!("{mode:?}"), errors[0].message.clone());
+    }
+    let texts: std::collections::BTreeSet<&String> = messages.values().collect();
+    assert_eq!(texts.len(), 1, "the build and the dev compile gave other messages: {messages:#?}");
+}
+
 /// G47, in a dev session: the package entry of an alias follows a change of the package. A package of the app
 /// (`lib/ui`, not in `node_modules`) renames its `exports` file between two builds; the next build takes the new file,
 /// with no error (a resolver cache kept from the first build would give the old file, which no longer exists).
