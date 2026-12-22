@@ -1,0 +1,170 @@
+//! The state of one start of the package (spec 7.4): the context, the settings, the DNS resolver, the extraction queue
+//! and the tasks of the instance. No `static` holds a state: each start (each org of a shard) has its own instance.
+//!
+//! The tasks of this part: one start pass. It gives each member of each mailbox the state rows of the mailbox and takes
+//! them from each user who is not a member (spec 15.5), then computes each user's thread summaries again (spec 15.4).
+//! The follow of the changes is Task 8b; until then a change of the membership reaches the rows at the next start.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrobase_data::Expr;
+use ferrobase_packages::package_data::{DataError, PackageData};
+use ferrobase_packages::rust_package::{PackageContext, PackageError};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::backfill::backfill_until;
+use crate::dns::{Dns, dns_of};
+use crate::ids::ClockIds;
+use crate::rows::{MAILBOXES, USERS, field, find_all, text};
+use crate::settings::MailSettings;
+use crate::threads::thread_states_of_user;
+
+/// The most message ids that wait on the extraction queue. A sender that finds it full drops the id: the extraction
+/// finds each message with no text at its next start (ruling 6).
+pub const EXTRACT_QUEUE: usize = 1024;
+
+/// The state of one start of the package (spec 7.4). Later parts add their fields here.
+pub struct MailInstance {
+    /// The context of the start.
+    pub cx: Arc<PackageContext>,
+    /// The settings of the start.
+    pub settings: Arc<MailSettings>,
+    /// The DNS resolver (spec 12.6).
+    pub dns: Arc<dyn Dns>,
+    /// The ids of new messages whose attachment text is to be extracted (ruling 6). Each `store_copy` caller sends the id.
+    pub extract_queue: mpsc::Sender<String>,
+    /// The receiver of [`MailInstance::extract_queue`], until the extraction task takes it (Task 12).
+    extract_jobs: Mutex<Option<mpsc::Receiver<String>>>,
+    /// `true` stops each task of the instance.
+    stop: watch::Sender<bool>,
+    /// The number of start passes that ended (with or without an error, not stopped).
+    passes: watch::Sender<u64>,
+}
+
+impl std::fmt::Debug for MailInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailInstance").finish_non_exhaustive()
+    }
+}
+
+/// Every row: no row has a null id.
+fn every_row() -> Expr {
+    Expr::Not(Box::new(Expr::IsNull(field("id"))))
+}
+
+impl MailInstance {
+    /// A new instance of `cx` with `settings` and `dns`.
+    #[must_use]
+    pub fn new(cx: Arc<PackageContext>, settings: MailSettings, dns: Arc<dyn Dns>) -> Arc<MailInstance> {
+        let (extract_queue, extract_jobs) = mpsc::channel(EXTRACT_QUEUE);
+        let (stop, _) = watch::channel(false);
+        let (passes, _) = watch::channel(0);
+        Arc::new(MailInstance {
+            cx,
+            settings: Arc::new(settings),
+            dns,
+            extract_queue,
+            extract_jobs: Mutex::new(Some(extract_jobs)),
+            stop,
+            passes,
+        })
+    }
+
+    /// A new instance of `cx`: its settings are parsed and its DNS resolver is made.
+    ///
+    /// # Errors
+    /// `mail_setting_invalid` for a bad setting (the message names the key); `mail_dns_failed` when the resolver cannot be
+    /// made.
+    pub fn of_context(cx: &Arc<PackageContext>) -> Result<Arc<MailInstance>, PackageError> {
+        let settings = MailSettings::from_context(cx)?;
+        let dns = dns_of(&settings)
+            .map_err(|error| PackageError { code: "mail_dns_failed", message: format!("the DNS resolver cannot be made: {error:?}") })?;
+        Ok(MailInstance::new(Arc::clone(cx), settings, dns))
+    }
+
+    /// The context of the start.
+    #[must_use]
+    pub fn context(&self) -> &Arc<PackageContext> {
+        &self.cx
+    }
+
+    /// The receiver of the extraction queue; `None` after the first call.
+    pub fn take_extract_jobs(&self) -> Option<mpsc::Receiver<String>> {
+        self.extract_jobs.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Starts the tasks of this part (see the module text). [`MailInstance::stop`] ends each; the caller then waits for
+    /// each handle.
+    pub fn start_tasks(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        self.stop.send_replace(false);
+        let instance = Arc::clone(self);
+        let stop = self.stop.subscribe();
+        vec![ferrobase_spawn::spawn(instance.start_pass(stop))]
+    }
+
+    /// Stops each task of the instance. A task in a pass stops after its current batch.
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+
+    /// The number of start passes that ended and were not stopped: a test waits on it.
+    #[must_use]
+    pub fn passes(&self) -> watch::Receiver<u64> {
+        self.passes.subscribe()
+    }
+
+    /// The start pass on a blocking thread, then the wait for the stop.
+    async fn start_pass(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let instance = Arc::clone(&self);
+        let stopped = stop.clone();
+        let pass = ferrobase_spawn::spawn_blocking(move || instance.full_pass(&|| *stopped.borrow()));
+        let ended = match pass.await {
+            Ok(Ok(ended)) => ended,
+            Ok(Err(error)) => {
+                tracing::warn!(event = "mail_start_pass_failed", code = error.code(), "the start pass did not end");
+                true
+            }
+            Err(_) => {
+                tracing::warn!(event = "mail_start_pass_failed", code = "panic", "the start pass did not end");
+                true
+            }
+        };
+        if ended {
+            self.passes.send_modify(|passes| *passes = passes.saturating_add(1));
+        }
+        // A closed watch is a stop too: the instance that holds the sender is gone.
+        let _ = stop.wait_for(|stopped| *stopped).await;
+    }
+
+    /// Blocking. The backfill of each mailbox, then the summaries of each user; `stopped` is read between batches. It
+    /// gives `false` when the stop ended it.
+    fn full_pass(&self, stopped: &dyn Fn() -> bool) -> Result<bool, DataError> {
+        // A system() handle: the pass writes only derived rows. The state rows follow the membership that the backfill
+        // reads before each batch, and the summaries follow the state rows. The caller is the package itself (its own
+        // start), not a user or a request, so no user rule can apply.
+        let Some(data) = self.cx.system() else {
+            tracing::debug!(event = "mail_start_pass_skipped", code = "no_data", "the context has no data handle");
+            return Ok(true);
+        };
+        let ids = ClockIds::new(self.cx.clock());
+        for mailbox in ids_of(&data, MAILBOXES)? {
+            backfill_until(&data, &ids, &mailbox, &mut |_| !stopped())?;
+            if stopped() {
+                return Ok(false);
+            }
+        }
+        for user in ids_of(&data, USERS)? {
+            if stopped() {
+                return Ok(false);
+            }
+            thread_states_of_user(&data, &ids, &user)?;
+        }
+        Ok(true)
+    }
+}
+
+/// The id of each row of `collection`.
+fn ids_of(data: &PackageData, collection: &str) -> Result<Vec<String>, DataError> {
+    Ok(find_all(data, collection, every_row())?.iter().filter_map(|row| text(row, "id")).map(str::to_string).collect())
+}

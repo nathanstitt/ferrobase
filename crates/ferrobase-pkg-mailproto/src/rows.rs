@@ -47,7 +47,7 @@ pub(crate) fn int(row: &Row, name: &str) -> Option<i64> {
 }
 
 /// The order by id, the order of the pages.
-fn by_id() -> [OrderTerm; 1] {
+pub(crate) fn by_id() -> [OrderTerm; 1] {
     [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
 }
 

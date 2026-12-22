@@ -496,17 +496,18 @@ fn an_instance_belongs_to_one_context() {
     let (log, (made, same, made_again, other)) = ferrobase_testlog::capture(|| {
         let _router = mail.router(&first);
         let made = mail.made_instance().expect("the router made an instance");
-        let same = mail.state_for(&first);
+        let same = mail.state_for(&first).expect("an instance");
         let _router = mail.router(&first);
         let made_again = mail.made_instance().expect("the router made an instance");
-        let other = mail.state_for(&second);
+        let other = mail.state_for(&second).expect("an instance");
         (made, same, made_again, other)
     });
     assert!(Arc::ptr_eq(&made, &same), "the start gets the instance that its router made");
     assert!(Arc::ptr_eq(same.context(), &first));
     assert!(!Arc::ptr_eq(&made_again, &other), "another context never gets the router's instance");
     assert!(Arc::ptr_eq(other.context(), &second), "another context gets a new instance");
-    assert!(mail.made_instance().is_none(), "the start took the instance");
+    let kept = mail.made_instance().expect("the instance of the last context is kept");
+    assert!(Arc::ptr_eq(&kept, &other), "a later start of the second context gets its own instance");
     let mismatches = log
         .events
         .iter()

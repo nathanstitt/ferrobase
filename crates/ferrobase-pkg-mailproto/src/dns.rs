@@ -298,7 +298,6 @@ fn tlsa_secure(dane: bool, answers: &[Record]) -> bool {
 ///
 /// # Errors
 /// [`DnsError::Failed`] when the test file or a server cannot be read, or the resolver cannot be built.
-#[cfg_attr(not(test), expect(dead_code, reason = "the instance of Task 8a is the first caller"))]
 pub(crate) fn dns_of(settings: &MailSettings) -> Result<Arc<dyn Dns>, DnsError> {
     #[cfg(feature = "test-support")]
     if let Some(net) = crate::testnet::TestNet::from_env() {

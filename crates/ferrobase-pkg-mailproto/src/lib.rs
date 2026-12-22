@@ -3,9 +3,11 @@
 //! four listeners are placeholders that close each connection until the tasks that serve them land (plan ruling 4).
 #![forbid(unsafe_code)]
 
+pub mod backfill;
 pub mod dns;
 pub mod folders;
 pub mod ids;
+pub mod instance;
 pub mod members;
 pub mod model;
 pub mod quota;
@@ -18,6 +20,7 @@ pub mod store;
 pub mod test_support;
 #[cfg(feature = "test-support")]
 pub mod testnet;
+pub mod threads;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +34,7 @@ use ferrobase_packages::rust_package::{
 };
 use tokio::io::AsyncWriteExt as _;
 
+pub use instance::MailInstance;
 pub use registries::{BEFORE_SEND, DELIVERED, EXTRACT, FILTERS};
 pub use settings::{MailSettings, SettingError};
 
@@ -175,29 +179,9 @@ pub const DECL: PackageDecl = PackageDecl {
     wrapped_tables: &[],
 };
 
-/// The state of one start of the package (spec 7.4). Task 8a adds its tables, buffers and tasks.
-pub struct MailInstance {
-    /// The context of the start.
-    cx: Arc<PackageContext>,
-}
-
-impl MailInstance {
-    /// A new instance of `cx`.
-    #[must_use]
-    pub fn new(cx: &Arc<PackageContext>) -> MailInstance {
-        MailInstance { cx: Arc::clone(cx) }
-    }
-
-    /// The context of the start.
-    #[must_use]
-    pub fn context(&self) -> &Arc<PackageContext> {
-        &self.cx
-    }
-}
-
 /// The mail package (spec 6.1, plan ruling 50).
 ///
-/// `router` runs before `start` and makes the instance of its context; `start` takes it ([`Mail::state_for`]). A value of
+/// `router` runs before `start` and makes the instance of its context; `start` gets it ([`Mail::state_for`]). A value of
 /// the package is made for each list of the binary's packages; no `static` holds a state.
 #[derive(Default)]
 pub struct Mail {
@@ -211,21 +195,27 @@ impl std::fmt::Debug for Mail {
 }
 
 impl Mail {
-    /// The instance that `router` made for `cx`, or a new one. An instance of another context (another org of a shard,
-    /// a reload) is never given to this start: it is dropped with the `error` line `mail_state_mismatch`.
-    pub fn state_for(&self, cx: &Arc<PackageContext>) -> Arc<MailInstance> {
-        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner).take();
-        match made {
-            Some(instance) if Arc::ptr_eq(&instance.cx, cx) => instance,
-            Some(_) => {
-                tracing::error!(event = "mail_state_mismatch", "the start has another context than the router: it gets a new instance");
-                Arc::new(MailInstance::new(cx))
+    /// The instance of `cx`: the one that `router` or an earlier call made for `cx`, else a new one, which later calls
+    /// with `cx` get. An instance of another context (another org of a shard, a reload) is never given to this context
+    /// (security T2, T8a): it is dropped with the `error` line `mail_state_mismatch`.
+    ///
+    /// # Errors
+    /// The errors of [`MailInstance::of_context`] when a new instance cannot be made.
+    pub fn state_for(&self, cx: &Arc<PackageContext>) -> Result<Arc<MailInstance>, PackageError> {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(instance) = made.as_ref() {
+            if Arc::ptr_eq(&instance.cx, cx) {
+                return Ok(Arc::clone(instance));
             }
-            None => Arc::new(MailInstance::new(cx)),
+            tracing::error!(event = "mail_state_mismatch", "the start has another context than the router: it gets a new instance");
         }
+        *made = None;
+        let instance = MailInstance::of_context(cx)?;
+        *made = Some(Arc::clone(&instance));
+        Ok(instance)
     }
 
-    /// The instance that `router` made and that no start took yet (feature `test-support`): a test compares it with the
+    /// The instance that `router` or [`Mail::state_for`] made last (feature `test-support`): a test compares it with the
     /// instance that [`Mail::state_for`] gives.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -293,25 +283,37 @@ impl RustPackage for Mail {
         &DECL
     }
 
-    /// No route yet (Task 9 adds them). It makes the instance of `cx`, which `start` takes.
+    /// No route yet (Task 9 adds them). It makes the instance of `cx`, which `start` gets. When the settings do not parse
+    /// it makes none: the start then gives the error.
     fn router(&self, cx: &Arc<PackageContext>) -> Router {
-        *self.made.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(MailInstance::new(cx)));
+        let instance = MailInstance::of_context(cx);
+        if let Err(error) = &instance {
+            tracing::debug!(event = "mail_router_no_instance", code = error.code, "the router made no instance");
+        }
+        *self.made.lock().unwrap_or_else(PoisonError::into_inner) = instance.ok();
         Router::new()
     }
 
-    /// Parses the settings (a bad value stops the start and names the key), then serves each bound listener with the
-    /// placeholder handler. The handle stops each listener.
+    /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves each bound listener with the
+    /// placeholder handler and starts the tasks of the instance. The handle stops each task and waits for it, then stops
+    /// each listener.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         let instance = self.state_for(&cx);
         Box::pin(async move {
-            let settings = MailSettings::from_context(instance.context())?;
-            let listeners = serve_placeholders(instance.context(), limits_of(&settings))?;
+            let instance = instance?;
+            let listeners = serve_placeholders(instance.context(), limits_of(&instance.settings))?;
+            let tasks = instance.start_tasks();
             Ok(PackageHandle::new(move || {
                 Box::pin(async move {
+                    instance.stop();
+                    for task in tasks {
+                        if task.await.is_err() {
+                            tracing::warn!(event = "mail_task_failed", code = "panic", "a task of the package ended with a panic");
+                        }
+                    }
                     for listener in listeners {
                         listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
                     }
-                    drop(instance);
                 })
             }))
         })

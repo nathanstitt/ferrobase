@@ -16,10 +16,11 @@ use crate::folders::{SpecialIds, ensure_special};
 use crate::ids::RowIds;
 use crate::model::{Direction, SpecialFolder, Verdict};
 use crate::quota::quota_of;
-use crate::rows::{FOLDERS, MAILBOXES, MESSAGES, STATES, THREAD_STATES, THREADS, eq, field, find_all, find_in, int, text};
+use crate::rows::{MAILBOXES, MESSAGES, STATES, THREADS, eq, field, find_all, int, text};
 use crate::settings::MailSettings;
 use crate::store::parse::{ParsedMessage, thread_key};
 use crate::store::pending::PrivateWrite;
+use crate::threads::{Summary, thread_state_op};
 
 /// One copy of a message: the mailbox that gets it, the address that it came to, and the state row of each member.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,94 +273,8 @@ fn participants<'a>(old: &'a str, added: impl IntoIterator<Item = &'a str>) -> S
     list.join(", ")
 }
 
-/// The summary of the state rows of one user in one thread (spec 15.4).
-#[derive(Debug, Default)]
-struct Summary {
-    unread: i64,
-    total: i64,
-    flagged: i64,
-    latest_at: Option<i64>,
-    /// The ids of the folders that hold the rows.
-    folders: BTreeSet<String>,
-}
-
-impl Summary {
-    /// Adds one state row: its flags, its time and the id of its folder.
-    fn add(&mut self, seen: bool, flagged: bool, received_at: Option<i64>, folder: &str) {
-        self.total += 1;
-        self.unread += i64::from(!seen);
-        self.flagged += i64::from(flagged);
-        self.latest_at = self.latest_at.max(received_at);
-        self.folders.insert(folder.to_string());
-    }
-
-    /// Adds a stored state row.
-    fn add_row(&mut self, state: &Row) {
-        let flag = |name: &str| state.get(name) == Some(&Value::Bool(true));
-        self.add(flag("seen"), flag("flagged"), int(state, "received_at"), text(state, "folder").unwrap_or_default());
-    }
-
-    /// The fields of the `thread_states` row: `folders` names the special folders that hold the rows, in the order of
-    /// the spec; a folder that is not special adds no name.
-    fn fields(&self, specials: &BTreeMap<String, SpecialFolder>) -> Row {
-        let held: BTreeSet<&str> = self.folders.iter().filter_map(|id| specials.get(id)).map(|special| special.as_str()).collect();
-        let folders: Vec<&str> = SpecialFolder::ALL.iter().map(|special| special.as_str()).filter(|name| held.contains(name)).collect();
-        row_of(vec![
-            ("unread", Value::Int(self.unread)),
-            ("total", Value::Int(self.total)),
-            ("flagged", Value::Int(self.flagged)),
-            ("latest_at", self.latest_at.map_or(Value::Null, Value::Int)),
-            ("folders", Value::Text(folders.join(" "))),
-        ])
-    }
-}
-
-/// The special of each folder of `ids` that is special.
-fn specials_of(data: &PackageData, ids: &BTreeSet<String>) -> Result<BTreeMap<String, SpecialFolder>, DataError> {
-    let ids: Vec<String> = ids.iter().cloned().collect();
-    Ok(find_in(data, FOLDERS, "id", &ids)?
-        .iter()
-        .filter_map(|row| Some((text(row, "id")?.to_string(), text(row, "special").and_then(SpecialFolder::parse)?)))
-        .collect())
-}
-
-/// The write of the `thread_states` row of `user` in `thread`: an update with the version that was read, an insert of a
-/// new row with an id of `ids`, or (with no state row left) a delete. With no `ids` no row is inserted.
-fn thread_state_op(
-    data: &PackageData,
-    ids: Option<&dyn RowIds>,
-    (thread, user, mailbox): (&str, &str, &str),
-    summary: &Summary,
-) -> Result<Option<DataOp>, DataError> {
-    let stored = find_all(data, THREAD_STATES, Expr::And(vec![eq("thread", thread), eq("user", user)]))?.into_iter().next();
-    let specials = specials_of(data, &summary.folders)?;
-    let collection = THREAD_STATES.to_string();
-    Ok(match (stored, summary.total, ids) {
-        (Some(row), 0, _) => {
-            Some(DataOp::Delete { collection, id: text(&row, "id").unwrap_or_default().to_string(), version: version_of(&row)? })
-        }
-        (Some(row), _, _) => Some(DataOp::Update {
-            collection,
-            id: text(&row, "id").unwrap_or_default().to_string(),
-            set: summary.fields(&specials),
-            version: version_of(&row)?,
-        }),
-        (None, 0, _) | (None, _, None) => None,
-        (None, _, Some(ids)) => {
-            let mut row = summary.fields(&specials);
-            row.extend(row_of(vec![
-                ("id", Value::Text(ids.new_id()?)),
-                ("thread", Value::Text(thread.to_string())),
-                ("user", Value::Text(user.to_string())),
-                ("mailbox", Value::Text(mailbox.to_string())),
-            ]));
-            Some(DataOp::Insert { collection, row })
-        }
-    })
-}
-
 /// The id of the special folder `special` of `ids`.
-fn special_id(ids: &SpecialIds, special: SpecialFolder) -> &str {
+pub(crate) fn special_id(ids: &SpecialIds, special: SpecialFolder) -> &str {
     match special {
         SpecialFolder::Inbox => &ids.inbox,
         SpecialFolder::Sent => &ids.sent,
