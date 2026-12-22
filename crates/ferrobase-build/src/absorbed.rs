@@ -23,7 +23,6 @@ pub(crate) enum Side {
     /// The React Native bundle: `index.native.js`.
     Native,
     /// The web SPA: `index.mjs`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the resolve hook of the web build uses it in the next commit"))]
     Web,
 }
 

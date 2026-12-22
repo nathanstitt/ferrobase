@@ -620,6 +620,9 @@ impl NativePlugin {
                     return Err(self.refuse(importer, args.specifier));
                 }
                 self.check_target(&origin, args.specifier, resolved.id.as_str())?;
+                if let Err(error) = self.one_copy.check(&self.app, importer, &origin, args.specifier, resolved.id.as_str()) {
+                    return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
+                }
                 self.record(importer, args.specifier, resolved.id.as_str());
                 Ok(Some(HookResolveIdOutput::from_resolved_id(resolved)))
             }
