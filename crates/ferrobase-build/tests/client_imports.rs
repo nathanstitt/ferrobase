@@ -30,15 +30,29 @@ struct Fixture {
     _keep: Box<dyn std::any::Any>,
 }
 
-/// Writes `text` to `root/relative` (also for [`fake_package`]). Refuses a target whose real path leaves the temporary
-/// directories of the tests (the system's and Cargo's `CARGO_TARGET_TMPDIR`): a write through a link into a shared
-/// fixture, or into the package store that its files are hard links of, fails here and changes nothing.
+/// Writes `text` to `root/relative` (also for [`fake_package`]). Refuses a target whose real path leaves both the
+/// test's own private temporary directory (see [`write_allowed`]) and Cargo's `CARGO_TARGET_TMPDIR`: a write through a
+/// link into a shared fixture, or into the package store that its files are hard links of, fails here and changes
+/// nothing.
 fn write(root: &Path, relative: &str, text: &str) {
     let file = root.join(relative);
-    let bases = [std::env::temp_dir(), PathBuf::from(env!("CARGO_TARGET_TMPDIR"))].map(|base| base.canonicalize().unwrap());
-    assert!(bases.iter().any(|base| stays_in(base, &file)), "a test write leaves the temporary directories: {}", file.display());
+    assert!(write_allowed(&file), "a test write leaves its private temporary directory: {}", file.display());
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, text).unwrap();
+}
+
+/// Whether [`write`] may write `file`: its real path is inside the private temporary directory of the test that its
+/// path names (the nearest directory on the path that `ferrobase_testlog::private_tempdir` made: a name that starts
+/// with `.tmp`, mode 0700), or inside `CARGO_TARGET_TMPDIR`. A path that names no such directory is refused.
+fn write_allowed(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let own = file.ancestors().find(|dir| {
+        dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".tmp"))
+            && std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o777 == 0o700)
+    });
+    let Some(own) = own.and_then(|dir| dir.canonicalize().ok()) else { return false };
+    let target_tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).canonicalize().unwrap();
+    stays_in(&own, file) || stays_in(&target_tmp, file)
 }
 
 /// Whether the real path of `file` is inside `base` (a real path): the real path of `file` when it exists, else of its
@@ -48,21 +62,24 @@ fn stays_in(base: &Path, file: &Path) -> bool {
     existing.canonicalize().is_ok_and(|real| real.starts_with(base))
 }
 
-/// The guard of [`write`]: a path through a link to a directory outside the base leaves it, also when the file and
-/// its directories do not exist yet; a path with no link stays.
+/// The guard of [`write`]: a path through a link to another test directory leaves the test's own, also when the file
+/// and its directories do not exist yet; a path with no link stays; a path that names no private temporary directory
+/// (the crate's own files) is refused.
 #[test]
 fn a_test_write_through_a_link_out_of_its_directory_is_refused() {
     let dir = ferrobase_testlog::private_tempdir();
-    let top = dir.path().canonicalize().unwrap();
-    let base = top.join("app");
-    std::fs::create_dir_all(base.join("node_modules")).unwrap();
-    std::fs::create_dir_all(top.join("shared/react-db")).unwrap();
-    std::fs::write(top.join("shared/react-db/package.json"), "{}").unwrap();
-    std::os::unix::fs::symlink(top.join("shared/react-db"), base.join("node_modules/react-db")).unwrap();
-    assert!(!stays_in(&base, &base.join("node_modules/react-db/package.json")));
-    assert!(!stays_in(&base, &base.join("node_modules/react-db/new/index.js")));
-    assert!(stays_in(&base, &base.join("node_modules/widget/index.js")));
-    assert!(stays_in(&base, &base.join("app/index.tsx")));
+    let own = dir.path().canonicalize().unwrap();
+    let shared_dir = ferrobase_testlog::private_tempdir();
+    let shared = shared_dir.path().canonicalize().unwrap().join("react-db");
+    std::fs::create_dir_all(own.join("app/node_modules")).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("package.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&shared, own.join("app/node_modules/react-db")).unwrap();
+    assert!(!write_allowed(&own.join("app/node_modules/react-db/package.json")));
+    assert!(!write_allowed(&own.join("app/node_modules/react-db/new/index.js")));
+    assert!(write_allowed(&own.join("app/node_modules/widget/index.js")));
+    assert!(write_allowed(&own.join("app/index.tsx")));
+    assert!(!write_allowed(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/x.js")));
 }
 
 /// An app for `mode`, where `@ferrobase/client/schema` resolves from the app.
