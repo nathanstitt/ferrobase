@@ -20,7 +20,7 @@ struct Recording {
 
 impl ResolvesServerCert for Recording {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let alpn = hello.alpn().map(|it| it.map(<[u8]>::to_vec).collect()).unwrap_or_default();
+        let alpn = hello.alpn().map_or_default(|it| it.map(<[u8]>::to_vec).collect());
         self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((hello.server_name().map(str::to_owned), alpn));
         Some(self.key.clone())
     }

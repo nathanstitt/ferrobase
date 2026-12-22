@@ -269,6 +269,8 @@ struct Findings {
     /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11). The
     /// value is the text that Rolldown parsed, where the error finds the place of the first `await` as production does.
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The one-copy backstop of the plugin (a clone shares its maps): `take_error` judges its files.
+    one_copy: crate::sources::OneCopyRoots,
 }
 
 impl Findings {
@@ -283,6 +285,11 @@ impl Findings {
         let mut errors = take(&self.errors);
         errors.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some((_, error)) = errors.into_iter().next() {
+            return Some(error);
+        }
+        // The files of one-copy packages, judged when the build or the dev task has ended (an HMR stage runs no
+        // `build_end`).
+        if let Err(error) = self.one_copy.report() {
             return Some(error);
         }
         if let Some(error) = self.env_report.lock().unwrap_or_else(PoisonError::into_inner).error() {
@@ -329,6 +336,8 @@ struct NativePlugin {
     entry_code: Arc<Mutex<NativeEntry>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
+    alias_entries: Option<crate::resolve::AliasEntries>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
     errors: Arc<Mutex<Vec<(String, BuildError)>>>,
     /// The imports of server code that were refused: `(importer as the app shows it, import as written)`.
@@ -556,6 +565,43 @@ impl NativePlugin {
         checked.map(|_| ()).map_err(|refusal| self.refused_file(importer, specifier, refusal))
     }
 
+    /// G47: the bare specifier and the resolution (from `origin`) of the `exports` file of a tsconfig alias to a package
+    /// directory (`resolve::AliasEntries`), when it is not the file `resolved` that the alias gave. `None` keeps
+    /// `resolved`.
+    async fn alias_entry(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        origin: &str,
+        args: &HookResolveIdArgs<'_>,
+        resolved: &ResolvedId,
+    ) -> Result<Option<(String, ResolvedId)>, anyhow::Error> {
+        let (Some(entries), Some(tsconfig)) = (&self.alias_entries, &self.tsconfig) else { return Ok(None) };
+        if importer.starts_with('\0') || resolved.id.starts_with('\0') {
+            return Ok(None);
+        }
+        let key = || format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier);
+        let (bare, file) = match entries.package_entry(tsconfig, Path::new(origin), importer, args.specifier, args.kind) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(self.fail(key(), error)),
+        };
+        if Path::new(resolved.id.as_str()).canonicalize().is_ok_and(|current| current == file) {
+            return Ok(None);
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        let Ok(entry) = ctx.resolve(&file.to_string_lossy(), Some(origin), Some(options)).await? else {
+            let reason = format!("the package entry {bare} of the tsconfig alias does not resolve");
+            let error = BuildError::UnsupportedImport {
+                importer: display(&self.app, Path::new(importer)),
+                import: args.specifier.to_string(),
+                reason,
+            };
+            return Err(self.fail(key(), error));
+        };
+        Ok(Some((bare, entry)))
+    }
+
     /// uniwind's resolver rules (`uniwind::native_resolve`) for the request of `args`, which resolved to `resolved`:
     /// the resolution of uniwind's component module when the rules redirect the request, else `None`. With no uniwind,
     /// nothing changes. Each redirected and each kept request is recorded.
@@ -643,6 +689,25 @@ impl NativePlugin {
 impl Plugin for NativePlugin {
     fn name(&self) -> Cow<'static, str> {
         "ferrobase:one-entry-native".into()
+    }
+
+    /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build. The
+    /// files of the one-copy backstop start empty at each scan (Rolldown runs `build_start` for a partial scan too), so
+    /// that it holds no file of a package as it was before a change. Its roots live on (`OneCopyRoots::clear_roots`).
+    async fn build_start(&self, _ctx: &PluginContext, _args: &rolldown::plugin::HookBuildStartArgs<'_>) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        self.one_copy.clear_files();
+        Ok(())
+    }
+
+    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`).
+    async fn watch_change(&self, _ctx: &PluginContext, _path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        Ok(())
     }
 
     /// The entry; the route files that it imports, by their path relative to the app; the refusal of
@@ -750,12 +815,24 @@ impl Plugin for NativePlugin {
             Ok(resolved) => {
                 // An import that One's member rewrite wrote is the build's, not the app's.
                 let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
+                let app_origin = self.app.join("package.json").display().to_string();
+                let copy_origin = if from_app { app_origin.as_str() } else { origin };
+                // G47: an alias to a package directory takes the package's `exports` file, which the steps below judge as
+                // the alias's result (the read rule with the alias as written, the backstop by the bare specifier).
+                let entry = if rewrite { None } else { self.alias_entry(ctx, importer, copy_origin, args, &resolved).await? };
+                let (resolved, copy_specifier, own_entry) = match entry {
+                    Some((bare, entry)) => {
+                        if self.is_server_file(entry.id.as_str()) {
+                            return Err(self.refuse(importer, args.specifier));
+                        }
+                        (entry, bare, true)
+                    }
+                    None => (resolved, args.specifier.to_string(), false),
+                };
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !rewrite {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
-                let app_origin = self.app.join("package.json").display().to_string();
-                let copy_origin = if from_app { app_origin.as_str() } else { origin };
-                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, args.specifier, resolved.id.as_str()) {
+                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, &copy_specifier, resolved.id.as_str()) {
                     return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
                 }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
@@ -763,8 +840,8 @@ impl Plugin for NativePlugin {
                     return Ok(Some(redirected));
                 }
                 self.record(importer, args.specifier, resolved.id.as_str());
-                // Rolldown would resolve the request again from the importer, not from the app.
-                Ok((pinned || from_app).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
+                // Rolldown would resolve the request again from the importer, not from the app (nor the alias's entry).
+                Ok((pinned || from_app || own_entry).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
             Err(error) if uniwind_pinned && !self.is_client_code(importer) => Err(self.fail(
                 format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
@@ -962,13 +1039,25 @@ impl Plugin for NativePlugin {
         Ok(())
     }
 
+    /// A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
+    /// output. `Findings::take_error` gives the error (it judges the same files).
+    async fn build_end(&self, _ctx: &PluginContext, args: Option<&rolldown::plugin::HookBuildEndArgs<'_>>) -> HookNoopReturn {
+        if args.is_none() {
+            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId
+        HookUsage::BuildStart
+            | HookUsage::WatchChange
+            | HookUsage::ResolveId
             | HookUsage::Load
             | HookUsage::Transform
             | HookUsage::RenderChunk
             | HookUsage::ModuleParsed
             | HookUsage::GenerateBundle
+            | HookUsage::BuildEnd
     }
 }
 
@@ -1068,6 +1157,13 @@ fn plugin(
         server_code: crate::server_module::ServerCode::load(app, &inputs.options.watch.server_entries())?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
+        alias_entries: inputs.tsconfig.map(|_| {
+            crate::resolve::AliasEntries::new(
+                app,
+                rolldown_common::Platform::Neutral,
+                resolve::native_resolve_options(inputs.options.platform, app),
+            )
+        }),
         errors: findings.errors.clone(),
         refused: findings.refused.clone(),
         unresolved: findings.unresolved.clone(),
@@ -1080,7 +1176,7 @@ fn plugin(
         resolutions: inputs.resolutions.clone(),
         react_compiler: step,
         link_scan,
-        one_copy: crate::sources::OneCopyRoots::default(),
+        one_copy: findings.one_copy.clone(),
         absorbed: inputs.absorbed.clone(),
     })
 }
@@ -1141,11 +1237,84 @@ pub(crate) fn compile(
         step.flow(id);
         return Ok(None);
     }
+    compile_marked(step, id, code, worklets_version, file)
+}
+
+/// React Compiler on the module `id`, with a `'worklet'` directive in each function of an auto-worklet position
+/// first when the build writes them ([`Build::worklet_directives`](crate::react_compiler::Build::worklet_directives))
+/// and the worklets transform reads the module after the compiler (see [`compile`]). The native build and the web
+/// build share it; only the native build skips a Flow module before it.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the directive step, or the error of [`Step::run`].
+pub(crate) fn compile_marked(
+    step: &Step,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<crate::react_compiler::Module>, BuildError> {
     let marks = step.build().worklet_directives() && worklets_version.is_some() && swc::needs_worklets(id, code) && step.wants(id, code);
     let marked = if marks { swc::worklet_directives(&file(), id, code)? } else { None };
     match marked {
         Some((marked, insertions)) => step.run_marked(id, &marked, &insertions),
         None => step.run(id, code),
+    }
+}
+
+/// The transforms of the web build on the source of the module `id` (after One's patches and the env scan), or
+/// `None` when none changed it: React Compiler (`step`, when the setting is on) with the `'worklet'` directives
+/// ([`compile_marked`]), then the worklets transform for the web (`swc::web_worklets`) when `worklets_version` is
+/// given and the gate takes the module (`swc::needs_worklets`, as in the native build). With `maps`, the map of the
+/// compiler joined with the map of the worklets transform. The web build has no codegen and no Flow strip: a module
+/// that the gate takes and SWC cannot read fails. Each error of an SWC step is a [`BuildError::WebTransform`].
+///
+/// # Errors
+///
+/// A [`BuildError::WebTransform`] of the directive step or of the worklets transform, a module of Reanimated or
+/// worklets in an app with no `react-native-worklets` ([`worklets_missing`]), or the error of [`Step::run`].
+pub(crate) fn web_transforms(
+    app: &Path,
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    maps: bool,
+) -> Result<Option<Stepped>, BuildError> {
+    let file = || display(app, Path::new(id));
+    if worklets_version.is_none() && is_worklets_package_code(id) {
+        return Err(on_web(worklets_missing(app, file())));
+    }
+    let compiled = match step {
+        Some(step) => compile_marked(step, id, code, worklets_version, file).map_err(on_web)?,
+        None => None,
+    };
+    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    let Some(version) = worklets_version.filter(|_| swc::needs_worklets(id, code)) else {
+        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+    };
+    let stepped = swc::web_worklets(&file(), code, version, maps).map_err(on_web)?;
+    let compiler_map = compiled.and_then(|module| module.map);
+    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+}
+
+/// The `version` of the app's `react-native-worklets` for the web build: as [`worklets_version`], with the web
+/// build's error.
+///
+/// # Errors
+///
+/// A [`BuildError::WebTransform`] (step `worklets`) when the package file is not JSON or has no `version` text, and
+/// a [`BuildError::Io`] when it cannot be read.
+pub(crate) fn web_worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
+    worklets_version(app).map_err(on_web)
+}
+
+/// The error of a step that the web build shares with the native build, as the web build reports it.
+fn on_web(error: BuildError) -> BuildError {
+    match error {
+        BuildError::NativeTransform { step, file, reason } => BuildError::WebTransform { step, file, reason },
+        other => other,
     }
 }
 
@@ -1586,7 +1755,7 @@ pub(crate) async fn bundle_native(
     }
     // One's plugin finds the SDK frameworks in the code of the output chunk.
     let ios_link_set = match options.platform {
-        Platform::Ios => Some(bundled.link_scan.map(|scan| scan.finish(&code)).unwrap_or_default()),
+        Platform::Ios => Some(bundled.link_scan.map_or_default(|scan| scan.finish(&code))),
         Platform::Android => None,
     };
     Ok(NativeBundle {

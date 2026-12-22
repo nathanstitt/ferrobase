@@ -240,7 +240,7 @@ fn revocation_table_is_covered() {
             let at = text.find(&format!("async fn {function}()")).or_else(|| text.find(&format!("\nfn {function}()")));
             let at = at.unwrap_or_else(|| panic!("{row}: no test {function} in {file}"));
             let before = &text[..at];
-            let attribute = before.rfind("#[").map(|start| &before[start..]).unwrap_or_default();
+            let attribute = before.rfind("#[").map_or_default(|start| &before[start..]);
             assert!(attribute.starts_with("#[tokio::test]") || attribute.starts_with("#[test]"), "{row}: {function} is not a test");
         }
     }

@@ -1,0 +1,76 @@
+// The registries of the mail package (spec 23). The names of the keys are a public format that apps write.
+// The check of `RustPackages::new` reads only the lines of `interface Registries`, which must come after the other types.
+declare module 'ferrobase:server' {
+    type MailprotoVerdict = 'accept' | 'junk' | 'reject' | 'discard' | 'tempfail'
+
+    /** The input of a filter (spec 23.1). */
+    interface MailprotoFilterInput {
+        envelope: { from: string; to: string[]; clientAddress: string; helo: string; tls: boolean }
+        /** At most 64 KiB of headers, by lower-case name. */
+        headers: Record<string, string[]>
+        auth: Record<string, unknown>
+        verdict: MailprotoVerdict | 'virus'
+        score: number
+        reasons: string[]
+        size: number
+        parts: { type: string; name: string; size: number }[]
+        /** The first 64 KiB of the body text. */
+        text: string
+    }
+
+    /** `undefined` changes nothing. A throw, a time-out or a bad result gives `pkg.mailproto.filterFailure`. */
+    type MailprotoFilterResult =
+        | undefined
+        | {
+              verdict?: MailprotoVerdict
+              score?: number
+              /** At most 64 characters of `[a-z0-9_]`. */
+              reason?: string
+              /** An enhanced status code of class 4 or 5, for example `5.7.1`. */
+              smtpCode?: string
+          }
+
+    /** The input of `mailproto.delivered` (spec 23.2). The result is ignored. */
+    interface MailprotoDeliveredInput {
+        message: string
+        mailbox: string
+        thread: string
+        users: string[]
+        verdict: MailprotoVerdict | 'virus'
+    }
+
+    /** The input of `mailproto.beforeSend` (spec 23.3). */
+    interface MailprotoBeforeSendInput {
+        user: string
+        identity: string
+        from: string
+        to: string[]
+        cc: string[]
+        bcc: string[]
+        subject: string
+        size: number
+        attachments: { type: string; name: string; size: number }[]
+        path: 'web' | 'submission' | 'itip' | 'registry'
+    }
+
+    /** A throw or a time-out refuses the send. `reason` is 1 to 500 characters. */
+    type MailprotoBeforeSendResult = undefined | {} | { refuse: { reason: string } }
+
+    /** The input of `mailproto.extract` (spec 23.4): `bytes` is the base64 of the decoded part. */
+    interface MailprotoExtractInput {
+        type: string
+        name: string
+        size: number
+        bytes: string
+    }
+
+    /** `undefined` when the entry does not read the type. */
+    type MailprotoExtractResult = undefined | { text: string }
+
+    interface Registries {
+        'mailproto.filters': RegistryFunction<MailprotoFilterInput, MailprotoFilterResult>
+        'mailproto.delivered': RegistryFunction<MailprotoDeliveredInput, unknown>
+        'mailproto.beforeSend': RegistryFunction<MailprotoBeforeSendInput, MailprotoBeforeSendResult>
+        'mailproto.extract': RegistryFunction<MailprotoExtractInput, MailprotoExtractResult>
+    }
+}

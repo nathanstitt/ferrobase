@@ -336,7 +336,7 @@ mod tests {
         struct Keep(Arc<Mutex<Vec<String>>>);
         impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Keep {
             fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let span = ctx.event_span(event).map(|span| span.name().to_owned()).unwrap_or_default();
+                let span = ctx.event_span(event).map_or_default(|span| span.name().to_owned());
                 self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(span);
             }
         }

@@ -351,7 +351,7 @@ fn read_indexes(conn: &Connection, table: &str) -> Result<(Vec<IndexShape>, Vec<
         let parsed = sql.as_deref().map(parse_create_index).transpose().map_err(|message| ShapeError::Sql { object, message })?;
         // Each column key from the pragma (with a collation that is not BINARY, also one that the
         // column gives, and DESC); each expression key as the index's SQL writes it.
-        let key_texts: Vec<String> = parsed.as_ref().map(|(keys, _)| keys.clone()).unwrap_or_default();
+        let key_texts: Vec<String> = parsed.as_ref().map_or_default(|(keys, _)| keys.clone());
         let special = (!plain).then(|| {
             keys.iter()
                 .enumerate()

@@ -458,8 +458,8 @@ fn allowed_writers(server: &TestServer, users: &[User], write: &Write) -> Vec<us
         | Write::NoteDelete { note }
         | Write::NoteOwner { note, .. }
         | Write::NoteSecret { note, .. }
-        | Write::NoteScore { note, .. } => project_of(*note).map(|project| in_projects(vec![project])).unwrap_or_default(),
-        Write::NoteMove { note, project } => project_of(*note).map(|old| in_projects(vec![old, project_id(*project)])).unwrap_or_default(),
+        | Write::NoteScore { note, .. } => project_of(*note).map_or_default(|project| in_projects(vec![project])),
+        Write::NoteMove { note, project } => project_of(*note).map_or_default(|old| in_projects(vec![old, project_id(*project)])),
         Write::ThreadInsert { .. } | Write::ThreadDelete { .. } => (0..users.len()).collect(),
     }
 }

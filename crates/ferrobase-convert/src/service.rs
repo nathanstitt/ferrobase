@@ -1,6 +1,8 @@
 //! The convert service: it starts one worker process for each conversion and gives its answer to the caller. The
 //! service holds a fixed number of places (`convert.workers`); a call that gets no place within `convert.waitMs` is
-//! `server_busy`. The worker gets an empty environment, a private temp directory, its limits on the command line, and
+//! `server_busy`. A second pool (`convert.backgroundWorkers`) runs the background calls of the Rust packages (ruling 24
+//! of plan mail-2): such a call never waits, and one org runs one of them at a time (its `BackgroundGate`). The worker
+//! gets an empty environment, a private temp directory, its limits on the command line, and
 //! a wall time: at `convert.timeoutMs` the service kills it. Each failure of the worker is `convert_failed`, with a log
 //! line that has the cause and the exit status (ruling 12).
 use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame_async, write_frame_async};
@@ -31,6 +33,9 @@ pub struct ConvertSettings {
     /// (`convert.requireLandlock`, default true). When false, the worker runs there with no read limit, and the
     /// service logs a WARN. No effect on another system: the worker has no read limit there.
     pub require_landlock: bool,
+    /// The number of workers of the background pool (`convert.backgroundWorkers`, ruling 24 of plan mail-2): the calls
+    /// of [`Convert::text_background`]. They never wait for a place, and they do not take a place of `workers`.
+    pub background_workers: usize,
 }
 
 impl Default for ConvertSettings {
@@ -42,7 +47,28 @@ impl Default for ConvertSettings {
             cpu_ms: 60_000,
             timeout: Duration::from_secs(120),
             require_landlock: true,
+            background_workers: 1,
         }
+    }
+}
+
+/// The org gate (ruling 24 of plan mail-2): one background call of one org at a time. It is made one time for each
+/// backend (an org) and cloned into each `PackageConvert` of that org, so a reload of the package set keeps it and two
+/// orgs of a shard never share it.
+#[derive(Debug, Clone)]
+pub struct BackgroundGate(Arc<Semaphore>);
+
+impl BackgroundGate {
+    /// A new gate with its one place free.
+    #[must_use]
+    pub fn new() -> BackgroundGate {
+        BackgroundGate(Arc::new(Semaphore::new(1)))
+    }
+}
+
+impl Default for BackgroundGate {
+    fn default() -> BackgroundGate {
+        BackgroundGate::new()
     }
 }
 
@@ -264,20 +290,51 @@ pub struct Convert {
     command: Arc<WorkerCommand>,
     /// The folders that each worker can read under its read limit (`read_limit::worker_read_dirs`).
     read_dirs: Arc<Vec<PathBuf>>,
+    /// The places of the foreground pool (`convert.workers`).
     places: Arc<Semaphore>,
+    /// The places of the background pool (`convert.backgroundWorkers`): apart from `places`, so a backlog of
+    /// background work never takes a place of a foreground call.
+    background: Arc<Semaphore>,
+    /// The counter of [`Convert::background_freed`].
+    freed: Arc<tokio::sync::watch::Sender<u64>>,
     probes: Probes,
 }
 
+/// The two places of one background call: a place of the background pool and the org gate. Their drop frees both,
+/// then raises the counter of [`Convert::background_freed`], so a caller that wakes on the counter finds them free.
+struct BackgroundPlaces {
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    gate: Option<tokio::sync::OwnedSemaphorePermit>,
+    freed: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Drop for BackgroundPlaces {
+    fn drop(&mut self) {
+        drop(self.place.take());
+        drop(self.gate.take());
+        self.freed.send_modify(|count| *count = count.wrapping_add(1));
+    }
+}
+
 impl Convert {
-    /// A service with `settings.workers` places. On Linux it finds the font folders of the read limit, and logs one
-    /// line when the kernel has no Landlock: an ERROR when `require_landlock` is true (each call then fails), else a
-    /// WARN (the workers run with no read limit).
+    /// A service with `settings.workers` foreground places and `settings.background_workers` background places. On
+    /// Linux it finds the font folders of the read limit, and logs one line when the kernel has no Landlock: an ERROR
+    /// when `require_landlock` is true (each call then fails), else a WARN (the workers run with no read limit).
     pub fn new(settings: ConvertSettings, command: WorkerCommand) -> Convert {
         // `Semaphore::new` panics over `MAX_PERMITS`; no machine runs that many workers.
         let places = Arc::new(Semaphore::new(settings.workers.min(Semaphore::MAX_PERMITS)));
+        let background = Arc::new(Semaphore::new(settings.background_workers.min(Semaphore::MAX_PERMITS)));
         log_landlock(settings.require_landlock, crate::read_limit::kernel_has_landlock());
         let read_dirs = Arc::new(crate::read_limit::worker_read_dirs());
-        Convert { settings, command: Arc::new(command), read_dirs, places, probes: Probes::default() }
+        Convert {
+            settings,
+            command: Arc::new(command),
+            read_dirs,
+            places,
+            background,
+            freed: Arc::new(tokio::sync::watch::Sender::new(0)),
+            probes: Probes::default(),
+        }
     }
 
     /// The settings that the service was made with.
@@ -345,22 +402,72 @@ impl Convert {
         Ok(ConvertedText { text, warnings: reply.warnings })
     }
 
+    /// The text of `bytes`, a file of `format`, in the background pool (ruling 24 of plan mail-2). The call never
+    /// waits: it is `Busy` at once when no place of the background pool is free, or when `gate` (the org) already runs
+    /// a background call. The wall time of the worker is `min(timeout, convert.timeoutMs)`, and at its end the service
+    /// kills the worker (ruling 23).
+    ///
+    /// # Errors
+    /// See [`ConvertError`].
+    pub async fn text_background(
+        &self,
+        gate: &BackgroundGate,
+        bytes: Vec<u8>,
+        format: &str,
+        timeout: Duration,
+    ) -> Result<ConvertedText, ConvertError> {
+        let op = Op::Text { format: format.to_string() };
+        let reply = self.run_background(gate, op, vec![bytes], timeout).await.map_err(ConvertError::from)?;
+        let text = String::from_utf8(reply.data).map_err(|_| failed_after_answer(&Cause::BadData))?;
+        Ok(ConvertedText { text, warnings: reply.warnings })
+    }
+
+    /// A counter that rises each time a place of the background pool or an org gate is freed. A caller that got `Busy`
+    /// reads it before its call and waits for a change, then tries again.
+    pub fn background_freed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.freed.subscribe()
+    }
+
     async fn call(&self, op: Op, data: Vec<Vec<u8>>) -> Result<Reply, ConvertError> {
         self.run(op, data).await.map_err(ConvertError::from)
     }
 
-    /// The one path of each call: the size check, the place, then the worker in a task of its own. The task holds the
-    /// place until the worker has exited, also when the caller stops waiting.
+    /// The path of each foreground call: the size check, a place of the foreground pool within `convert.waitMs`, then
+    /// the worker with the wall time `convert.timeoutMs`.
     async fn run(&self, op: Op, data: Vec<Vec<u8>>) -> Result<Reply, Cause> {
         check_input(&data, MAX_INPUT_BYTES)?;
-        let gated = self.probes.is_gate(&op);
-        let header = serde_json::to_vec(&Request { op }).map_err(|error| Cause::Start(std::io::Error::other(error)))?;
         // The semaphore is never closed; a closed one has no place either.
         let Ok(Ok(place)) = tokio::time::timeout(self.settings.wait, Arc::clone(&self.places).acquire_owned()).await else {
             return Err(Cause::Busy);
         };
+        self.run_job(op, data, self.settings.timeout, place).await
+    }
+
+    /// The path of each background call (ruling 24 of plan mail-2): the size check, then the org gate and a place of
+    /// the background pool, each with no wait, then the worker with the wall time `min(timeout, convert.timeoutMs)`
+    /// (ruling 23). There is no `.await` before the places are taken, so a `Busy` is the answer of the first poll.
+    async fn run_background(&self, gate: &BackgroundGate, op: Op, data: Vec<Vec<u8>>, timeout: Duration) -> Result<Reply, Cause> {
+        check_input(&data, MAX_INPUT_BYTES)?;
+        // A refused call frees what it took with no rise of the counter: no place was in use, so a caller that waits on
+        // the counter must not wake for it.
+        let Ok(gate) = Arc::clone(&gate.0).try_acquire_owned() else {
+            return Err(Cause::Busy);
+        };
+        let Ok(place) = Arc::clone(&self.background).try_acquire_owned() else {
+            return Err(Cause::Busy);
+        };
+        let held = BackgroundPlaces { place: Some(place), gate: Some(gate), freed: Arc::clone(&self.freed) };
+        self.run_job(op, data, timeout.min(self.settings.timeout), held).await
+    }
+
+    /// The worker of one call in a task of its own, with the wall time `wall`. The task holds `place` (the places of
+    /// the call) until the worker has exited, also when the caller stops waiting.
+    async fn run_job<P: Send + 'static>(&self, op: Op, data: Vec<Vec<u8>>, wall: Duration, place: P) -> Result<Reply, Cause> {
+        let gated = self.probes.is_gate(&op);
+        let header = serde_json::to_vec(&Request { op }).map_err(|error| Cause::Start(std::io::Error::other(error)))?;
         let job = Job {
             settings: self.settings,
+            wall,
             command: Arc::clone(&self.command),
             probes: self.probes.clone(),
             gated,
@@ -520,6 +627,8 @@ fn failed_after_answer(cause: &Cause) -> ConvertError {
 /// One run of one worker.
 struct Job {
     settings: ConvertSettings,
+    /// The wall time of this worker: `convert.timeoutMs`, or less for a background call (ruling 23 of plan mail-2).
+    wall: Duration,
     command: Arc<WorkerCommand>,
     probes: Probes,
     gated: bool,
@@ -553,6 +662,9 @@ impl Job {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            // A process group of its own (fix round 1 of Task 11a): a signal to the group of the worker, for example
+            // `kill(0, …)`, never reaches the server. The kill below names the worker by its pid, so it still works.
+            .process_group(0)
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|error| {
             tracing::warn!(%error, "the convert worker did not start");
@@ -572,14 +684,14 @@ impl Job {
             let status = reap(&mut child, &live).await;
             (answer, status)
         };
-        let outcome = tokio::time::timeout(self.settings.timeout, exchange).await;
+        let outcome = tokio::time::timeout(self.wall, exchange).await;
         let result = match outcome {
             Ok((answer, status)) => finish(answer, status),
             Err(_) => {
                 // A kill is the only stop (spec 18.2). The wait reaps the worker before the place is free.
                 let _ = child.start_kill();
                 let status = reap(&mut child, &live).await;
-                tracing::warn!(?status, timeout = ?self.settings.timeout, "the convert worker was killed at the wall time");
+                tracing::warn!(?status, timeout = ?self.wall, "the convert worker was killed at the wall time");
                 Err(Cause::Timeout)
             }
         };
@@ -828,6 +940,16 @@ impl Convert {
         Ok(Converted { bytes: reply.data, warnings: reply.warnings })
     }
 
+    /// [`Convert::run_test_op`] in the background pool, with the org gate `gate` and the wall time `timeout`, as
+    /// [`Convert::text_background`] runs a call.
+    ///
+    /// # Errors
+    /// The [`Cause`] of the failure.
+    pub async fn run_test_op_background(&self, gate: &BackgroundGate, op: Op, timeout: Duration) -> Result<Converted, Cause> {
+        let reply = self.run_background(gate, op, Vec::new(), timeout).await?;
+        Ok(Converted { bytes: reply.data, warnings: reply.warnings })
+    }
+
     /// The count of workers that hold a place and have started. A test waits on it for an event, not a time.
     pub fn running_workers(&self) -> tokio::sync::watch::Receiver<usize> {
         self.state_ref().running.subscribe()
@@ -862,6 +984,8 @@ mod tests {
         assert_eq!(settings.timeout, Duration::from_secs(120));
         // Fail closed: a kernel with no Landlock fails each call unless the owner of the server allows it.
         assert!(settings.require_landlock);
+        // Ruling 24 of plan mail-2: one background worker by default.
+        assert_eq!(settings.background_workers, 1);
     }
 
     // The log line of a worker that ends with no answer names the reason of its exit code.

@@ -614,7 +614,7 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
 
 /// The text without its first line (the first line is the result, which `--json` gives as a document).
 fn text_after_first_line(text: &str) -> String {
-    text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default()
+    text.split_once('\n').map_or_default(|(_, rest)| rest.to_string())
 }
 
 /// The word of the JSON answer and the text for the master key of the restored directory (ruling 19).

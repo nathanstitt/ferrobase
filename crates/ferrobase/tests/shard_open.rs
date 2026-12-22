@@ -184,7 +184,7 @@ impl ShardChild {
     fn try_request(&self, method: &str, path: &str, body: Option<&Value>) -> Option<(u16, Value)> {
         let mut stream = UnixStream::connect(&self.paths[0]).ok()?;
         stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
-        let body = body.map(Value::to_string).unwrap_or_default();
+        let body = body.map_or_default(Value::to_string);
         let head = format!(
             "{method} {path} HTTP/1.1\r\nhost: shard\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
             body.len()

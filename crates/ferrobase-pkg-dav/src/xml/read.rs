@@ -338,7 +338,7 @@ fn push_text(stack: &mut [Element], text: &str) -> Result<(), DavError> {
 fn propfind(root: &Element) -> Result<RequestBody, DavError> {
     for child in root.elements().filter(|child| child.name.ns == NS_DAV) {
         let request = match child.name.local.as_str() {
-            "allprop" => PropRequest::AllProp { include: root.child("include").map(Element::names).unwrap_or_default() },
+            "allprop" => PropRequest::AllProp { include: root.child("include").map_or_default(Element::names) },
             "propname" => PropRequest::PropName,
             "prop" => PropRequest::Prop(child.names()),
             _ => continue,
@@ -391,7 +391,7 @@ fn sync_collection(root: &Element) -> Result<RequestBody, DavError> {
         }
         None => None,
     };
-    let props = root.child("prop").map(Element::names).unwrap_or_default();
+    let props = root.child("prop").map_or_default(Element::names);
     Ok(RequestBody::SyncCollection { token, level, limit, props })
 }
 

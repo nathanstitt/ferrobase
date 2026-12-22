@@ -106,7 +106,7 @@ So part 3c builds the mechanism only, and proves it with a registry of the tests
 
 - A part of the core declares a registry in Rust with a `RegistryDecl`: its `name`, its `form` (`Data` or `Function`), its `cardinality` (`Many`, or `One` for each package), a check of the value (for `Data`) or of the result (for `Function`), for `Function` a time limit (at most the call limit of 3a, 10 s), and `max_entries` (1 to 64 for `Function`, 1 to 1,024 for `Data`): the most entries that one bundle gives it.
 - The catalogue is a static list in the binary (`ferrobase_js::registries::Catalogue`). Part 3c has no entry in the product build. The feature `test-support` adds the registry `test.greeters` (a `Function` registry) and `test.labels` (a `Data` registry).
-- A registry name is `[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)*`, at most 64 bytes. The core names it by what it is, never by a package.
+- A registry name is 1 to 64 bytes of `[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)*`. The core names it by what it is, never by a package. (Ruling 42 of plan mail-2, 2026-12-21, permits capitals after the first letter of a part, for example `mailproto.beforeSend`.)
 
 ### 6.3 The JS API
 

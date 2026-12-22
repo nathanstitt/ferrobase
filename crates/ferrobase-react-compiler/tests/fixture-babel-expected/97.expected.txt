@@ -1,17 +1,35 @@
 import { c as _c } from "react/compiler-runtime";
-import { Text, View } from 'react-native';
-export default function SafeAreaTabsFirst() {
-  const $ = _c(1);
+// G42: One's <Tabs> reads the safe area insets of One's copy of react-native-safe-area-context
+// (e2e-native/maestro/safe-area.yaml). The tab titles are the names that the flow taps.
+import { Tabs } from 'one';
+export default function SafeAreaTabsLayout() {
+  const $ = _c(3);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View nativeID="MARKER_SAFE_AREA_TABS" style={{
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center"
-    }}><Text testID="safe-area-tabs">tabs:ok</Text></View>;
+    t0 = {
+      headerShown: false
+    };
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  return t0;
+  let t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <Tabs.Screen name="index" options={{
+      title: "First tab"
+    }} />;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Tabs screenOptions={t0}>{t1}<Tabs.Screen name="second" options={{
+        title: "Second tab"
+      }} /></Tabs>;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  return t2;
 }

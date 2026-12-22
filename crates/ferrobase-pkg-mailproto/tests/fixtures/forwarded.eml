@@ -1,0 +1,36 @@
+Message-ID: <forwarded-1@example.test>
+Date: Tue, 15 Dec 2026 11:30:00 +0000
+From: Ann Example <ann@example.test>
+To: bob@example.test
+Subject: Fwd: two messages
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer-boundary"
+
+--outer-boundary
+Content-Type: message/rfc822
+
+From: First Sender <first@example.test>
+Subject: The first message
+Content-Type: text/plain; charset=utf-8
+
+The body of the first message.
+--outer-boundary
+Content-Type: message/rfc822
+Content-Disposition: attachment
+
+From: Second Sender <second@example.test>
+Subject: The second message
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="inner-boundary"
+
+--inner-boundary
+Content-Type: text/plain; charset=utf-8
+
+The body of the second message.
+--inner-boundary
+Content-Type: application/pdf; name="inner.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJWZha2UgcGRmIGZvciBhIHRlc3QKJSVFT0YK
+--inner-boundary--
+--outer-boundary--
