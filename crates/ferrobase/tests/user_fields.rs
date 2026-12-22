@@ -344,3 +344,104 @@ fn an_app_with_no_extension_has_the_builtin_text() {
     let schema = ferrobase::core_package::schema_with_users(&r, Some(EXTENSION)).expect("valid");
     assert!(schema.collections[&users()].rules.update.is_some());
 }
+
+// ---- the paths that make users, with the real binary ----
+
+const PASSWORD: &str = "a long password of a cli user";
+
+/// The `level` of the user with `email` in the database of `data`.
+fn level_of(data: &Path, email: &str) -> Option<i64> {
+    let conn =
+        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open");
+    conn.query_row("SELECT level FROM users WHERE email = ?1", [email], |row| row.get(0)).expect("the user")
+}
+
+/// `auth create-user` of `email` (role `member`), with a password or with `--invite`; through the control socket while a
+/// server runs on `data`, else directly.
+fn create_user(data: &Path, email: &str, invite: bool) {
+    let mut args = vec!["create-user", "--email", email, "--role", "member"];
+    args.push(if invite { "--invite" } else { "--password-stdin" });
+    let answer = crate::common::auth_json(data, &args, &format!("{PASSWORD}\n"));
+    assert_eq!(answer["ok"], true, "{email}: {answer}");
+}
+
+/// The setup token that `serve` writes to stderr while no superuser exists, and the URL of its ready line. The rest of
+/// stderr is read on its own thread, so that the server never waits for a full pipe.
+fn setup_token(child: &mut std::process::Child) -> (String, String) {
+    use std::io::BufRead as _;
+    let mut stderr = std::io::BufReader::new(child.stderr.take().expect("stderr"));
+    let prefix = ferrobase_auth::setup::SETUP_LINE_PREFIX;
+    let mut line = String::new();
+    let token = loop {
+        line.clear();
+        assert!(stderr.read_line(&mut line).expect("a line") > 0, "no setup line");
+        if let Some(rest) = line.trim_end().strip_prefix(prefix) {
+            break rest.to_string();
+        }
+    };
+    ferrobase_log::spawn_thread(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+    let mut ready = String::new();
+    std::io::BufReader::new(child.stdout.take().expect("stdout")).read_line(&mut ready).expect("a line");
+    let ready: serde_json::Value = serde_json::from_str(&ready).expect("the ready line");
+    (token, ready["url"].as_str().expect("url").to_string())
+}
+
+/// Each path that makes a user (ruling 11: `create-user` beside a server and with no server, `--invite`, and the
+/// first-owner setup) makes a user whose extra field has its default.
+#[test]
+fn setup_invite_and_create_user_make_users_with_extra_fields() {
+    let app = crate::common::example_copy();
+    std::fs::write(
+        app.path().join("users.ts"),
+        "import { and, extendUsers, int, text } from '@ferrobase/client/schema'\n\
+         export default extendUsers({\n\
+         \x20   fields: { nickname: text(), level: int({ default: 1 }) },\n\
+         \x20   fieldRules: { nickname: { read: () => and() }, level: { read: () => and() } },\n\
+         })\n",
+    )
+    .expect("users.ts");
+    let generated = crate::common::ferrobase(&[
+        "migrate",
+        "generate",
+        "--app",
+        app.path().to_str().expect("path"),
+        "--package",
+        "app",
+        "--name",
+        "fields",
+    ])
+    .output()
+    .expect("generate");
+    assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+    let settings = ["--set", "auth.roles=admin,member,guest", "--set", "auth.managerRoles=admin"];
+
+    let data = ferrobase_testlog::private_tempdir();
+    let server = crate::common::start_app_with(app.path(), data.path(), &settings);
+    create_user(data.path(), "beside@example.test", false);
+    assert_eq!(level_of(data.path(), "beside@example.test"), Some(1), "beside a server");
+    drop(server);
+    create_user(data.path(), "direct@example.test", false);
+    assert_eq!(level_of(data.path(), "direct@example.test"), Some(1), "with no server");
+    create_user(data.path(), "invited@example.test", true);
+    assert_eq!(level_of(data.path(), "invited@example.test"), Some(1), "an invite");
+
+    let fresh = ferrobase_testlog::private_tempdir();
+    let mut child = crate::common::serve_command(app.path(), fresh.path())
+        .args(settings)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let (token, url) = setup_token(&mut child);
+    let body = json!({"token": token, "id": test_id("owner"), "email": "owner@example.test", "name": "Owner", "password": PASSWORD});
+    let answer = ureq::post(&format!("{url}/api/auth/setup")).set("Content-Type", "application/json").send_string(&body.to_string());
+    let status = match answer {
+        Ok(response) => response.status(),
+        Err(ureq::Error::Status(status, response)) => panic!("{status}: {}", response.into_string().unwrap_or_default()),
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(status, 200);
+    assert_eq!(level_of(fresh.path(), "owner@example.test"), Some(1), "the first-owner setup");
+    let _ = child.kill();
+    let _ = child.wait();
+}

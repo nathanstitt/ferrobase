@@ -53,7 +53,7 @@ use crate::{
     file_steps::FileStep,
     lex,
     read::{ShapeError, read_shape},
-    shape::ObjectKind,
+    shape::{ObjectKind, USERS_TABLE},
 };
 
 const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL, down TEXT, down_step TEXT, data_step INTEGER NOT NULL CHECK (data_step IN (0, 1)), PRIMARY KEY (package, name)) STRICT";
@@ -332,6 +332,12 @@ impl fmt::Display for Violation {
     }
 }
 
+/// The path of a migration file below the app directory: `migrations/<file>` for the app, else
+/// `packages/<package>/migrations/<file>`.
+fn file_path(package: &PackageName, file: &str) -> String {
+    if package.is_app() { format!("migrations/{file}") } else { format!("packages/{package}/migrations/{file}") }
+}
+
 fn violations_text(violations: &[Violation], total: usize) -> String {
     let mut text = violations.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     if total > violations.len() {
@@ -488,7 +494,7 @@ pub enum RunError {
         source: rusqlite::Error,
     },
     /// A package's migration changed, dropped, or added an index or a trigger to a table of core.
-    #[error("the migration packages/{package}/migrations/{file} changes the core table {table}; a package cannot change core tables")]
+    #[error("the migration {} changes the core table {table}; a package cannot change core tables", file_path(.package, .file))]
     CoreTableChanged {
         /// The package.
         package: PackageName,
@@ -519,7 +525,8 @@ pub enum RunError {
     },
     /// A package's migration changed, dropped, or added an index or a trigger to a table of another package.
     #[error(
-        "migration_foreign_table: the migration packages/{package}/migrations/{file} changes the table {table} of the package {owner}; a package changes only its own tables"
+        "migration_foreign_table: the migration {} changes the table {table} of the package {owner}; a package changes only its own tables",
+        file_path(.package, .file)
     )]
     ForeignTableChanged {
         /// The package of the file.
@@ -533,7 +540,8 @@ pub enum RunError {
     },
     /// A package's migration made, changed or dropped an object whose name is not the package's own.
     #[error(
-        "migration_object_name: the migration packages/{package}/migrations/{file} makes, changes or drops the object {object}; a package migration may use only names that start with {package}_ (a name that starts with `_` is private to core and to Rust packages)"
+        "migration_object_name: the migration {} makes, changes or drops the object {object}; a package migration may use only names that start with {package}_ (a name that starts with `_` is private to core and to Rust packages)",
+        file_path(.package, .file)
     )]
     ObjectNotOwned {
         /// The package of the file.
@@ -545,7 +553,8 @@ pub enum RunError {
     },
     /// The migration of a Rust package made, changed or dropped a private table that the package does not declare.
     #[error(
-        "migration_private_table: the migration packages/{package}/migrations/{file} makes the private table {table}, which the package does not declare; add it to private_tables"
+        "migration_private_table: the migration {} makes the private table {table}, which the package does not declare; add it to private_tables",
+        file_path(.package, .file)
     )]
     PrivateTableUndeclared {
         /// The package of the file.
@@ -557,7 +566,8 @@ pub enum RunError {
     },
     /// A package's migration made a TEMP table, view, trigger or index.
     #[error(
-        "migration_temp_object: the migration packages/{package}/migrations/{file} makes the temporary object {object}; a package migration makes no TEMP object, which would live as long as the connection"
+        "migration_temp_object: the migration {} makes the temporary object {object}; a package migration makes no TEMP object, which would live as long as the connection",
+        file_path(.package, .file)
     )]
     TempObject {
         /// The package of the file.
@@ -2264,12 +2274,17 @@ pub struct ShapeMismatch {
 }
 
 impl ShapeMismatch {
-    /// The packages that have a difference, core first, then by name. A table of no installed
-    /// package adds none.
+    /// The packages that have a difference: the built-in package first, then the app, then the packages by name. A
+    /// table of no installed package adds none.
     #[must_use]
     pub fn packages(&self) -> Vec<&PackageName> {
-        let set: BTreeSet<(bool, &PackageName)> =
-            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (!package.is_builtin(), package)).collect();
+        let rank = |package: &PackageName| match (package.is_builtin(), package.is_app()) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        };
+        let set: BTreeSet<(u8, &PackageName)> =
+            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (rank(package), package)).collect();
         set.into_iter().map(|(_, package)| package).collect()
     }
 }
@@ -2327,8 +2342,25 @@ fn table_of(difference: &Difference) -> &str {
     }
 }
 
+/// The package of a difference (see [`Mismatch::package`]): the app for a column of `users` that is no built-in field
+/// (an extra field of `users.ts`, or a column that the schema does not declare: every built-in column is declared),
+/// else the package of its table.
+fn package_of(schema: &Schema, difference: &Difference) -> Option<PackageName> {
+    let app_column = match difference {
+        Difference::ColumnMissing { table, column } | Difference::ColumnChanged { table, column, .. } => {
+            table == USERS_TABLE && schema.app_user_fields().contains(column)
+        }
+        Difference::ColumnExtra { table, .. } => table == USERS_TABLE,
+        _ => false,
+    };
+    if app_column {
+        return Some(PackageName::app());
+    }
+    package_of_table(schema, table_of(difference))
+}
+
 /// The package of a table name (see [`Mismatch::package`]).
-fn package_of(schema: &Schema, table: &str) -> Option<PackageName> {
+fn package_of_table(schema: &Schema, table: &str) -> Option<PackageName> {
     if let Some(name) = schema.collections.keys().find(|name| name.table() == table) {
         return Some(name.package().cloned().unwrap_or_else(PackageName::builtin));
     }
@@ -2373,8 +2405,7 @@ pub fn check_shape(
     if differences.is_empty() {
         return Ok(());
     }
-    let differences =
-        differences.into_iter().map(|difference| Mismatch { package: package_of(schema, table_of(&difference)), difference }).collect();
+    let differences = differences.into_iter().map(|difference| Mismatch { package: package_of(schema, &difference), difference }).collect();
     Err(ShapeCheckError::Mismatch(ShapeMismatch { differences }))
 }
 
@@ -2426,6 +2457,37 @@ mod tests {
         }
         let users = schema_row("table", "Users", "Users", false);
         assert!(check(&users, Change::Changed).is_none());
+    }
+
+    /// Ruling 16: the built-in package first, then the app, then the packages by name (`ab` sorts before `app`).
+    #[test]
+    fn the_packages_of_a_mismatch_are_builtin_then_app_then_the_packages() {
+        let mismatch =
+            |package: PackageName| Mismatch { package: Some(package), difference: Difference::TableMissing { table: "t".into() } };
+        let parse = |name: &str| PackageName::parse(name).unwrap();
+        let shape = ShapeMismatch {
+            differences: vec![
+                mismatch(parse("crm")),
+                mismatch(PackageName::app()),
+                mismatch(parse("ab")),
+                mismatch(PackageName::builtin()),
+            ],
+        };
+        let names: Vec<&str> = shape.packages().into_iter().map(PackageName::as_str).collect();
+        assert_eq!(names, ["ferrobase", "app", "ab", "crm"]);
+    }
+
+    /// A message names the file of the app by its path below the app directory, `migrations/<file>`.
+    #[test]
+    fn a_message_names_the_app_file_by_its_path() {
+        let error = |package: PackageName| RunError::CoreTableChanged { package, file: "0001_x.sql".into(), table: "users".into() };
+        assert!(
+            error(PackageName::app()).to_string().contains("the migration migrations/0001_x.sql changes"),
+            "{}",
+            error(PackageName::app())
+        );
+        let notes = error(PackageName::parse("notes").unwrap());
+        assert!(notes.to_string().contains("the migration packages/notes/migrations/0001_x.sql changes"), "{notes}");
     }
 
     #[test]

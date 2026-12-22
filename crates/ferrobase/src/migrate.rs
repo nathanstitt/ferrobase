@@ -174,14 +174,6 @@ fn all_migrations(app: &Path, packages: &[Package]) -> anyhow::Result<Vec<Packag
     std::iter::once(crate::app_users::app_migrations(app)).chain(packages.iter().map(migrations_of)).collect()
 }
 
-/// The table `users` of a shape alone: the part of the app's migrations.
-fn users_part(shape: &Shape) -> Shape {
-    Shape {
-        tables: shape.tables.iter().filter(|(name, _)| *name == "users").map(|(n, t)| (n.clone(), t.clone())).collect(),
-        objects: Vec::new(),
-    }
-}
-
 /// The database that core's migrations and the migration files of every package of the app make, in memory.
 struct Current {
     conn: Connection,
@@ -237,7 +229,7 @@ impl Current {
         if owner.is_app() {
             let now = read_shape(&self.conn).context("cannot read the tables that the migrations make")?;
             let wanted = wanted_shape(schema).context("cannot make the tables that the schema wants")?;
-            return Ok((users_part(&now), users_part(&wanted)));
+            return Ok((now.users_table(), wanted.users_table()));
         }
         Ok((self.part(schema, owner)?, wanted_part(schema, owner)?))
     }
@@ -479,8 +471,8 @@ fn needs_decision(args: &GenerateArgs, needed: &[Needed]) -> Outcome {
     Outcome { code: NEEDS_DECISION, stdout: String::new(), stderr: text }
 }
 
-/// Compares, for each package of the app (or one), the tables that its migration files make with the
-/// tables that its schema wants. Touches no data directory.
+/// Compares, for the app (the table `users` against `users.ts`) and each package of the app (or one of them, `app`
+/// included), the tables that its migration files make with the tables that its schema wants. Touches no data directory.
 ///
 /// # Errors
 ///
@@ -489,40 +481,58 @@ fn needs_decision(args: &GenerateArgs, needed: &[Needed]) -> Outcome {
 pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Result<Outcome> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = base_set(app, &mut BTreeSet::new(), &rust).await?;
+    // `--package app` checks the app's migrations (the table `users`) against `users.ts`, and no package.
     let listed: Vec<&Package> = match package {
+        Some(APP_PACKAGE) => Vec::new(),
         Some(name) => vec![find_package(&packages, app, name)?],
         None => packages.iter().collect(),
     };
     let schema = crate::schema::compiled_schemas(app, &packages, &[]).await?.0;
+    let all = all_migrations(app, &packages)?;
+    let app_has_files = all.iter().any(|migrations| migrations.package.is_app() && !migrations.files.is_empty());
+    let current = Current::build(owners(&packages), &all)?;
+    // The app part comes first, as the app's files run before the packages. It is checked also when the app has no
+    // `users.ts` and no file: then `users` must be as the built-in files make it.
+    let mut owners_checked: Vec<PackageName> = Vec::new();
+    if package.is_none_or(|name| name == APP_PACKAGE) {
+        owners_checked.push(PackageName::app());
+    }
+    owners_checked.extend(listed.iter().map(|package| package.name.clone()));
     let mut differing = Vec::new();
-    let current = Current::build(owners(&packages), &all_migrations(app, &packages)?)?;
-    for package in listed.iter().copied() {
-        let differences = compare(&current.part(&schema, &package.name)?, &wanted_part(&schema, &package.name)?);
+    for owner in &owners_checked {
+        let (now, wanted) = current.parts(&schema, owner)?;
+        let differences = compare(&now, &wanted);
         if !differences.is_empty() {
-            differing.push((package, differences.iter().map(ToString::to_string).collect::<Vec<_>>()));
+            differing.push((owner, differences.iter().map(ToString::to_string).collect::<Vec<_>>()));
         }
     }
     if differing.is_empty() {
         let stdout = if json {
             document(&json!({"status": "ok"}))
         } else {
-            let names: Vec<&str> = listed.iter().map(|package| package.name.as_str()).collect();
+            // The app is named only when it has a `users.ts` or a file, so that an app with neither has the text of before.
+            let named = |owner: &&PackageName| !owner.is_app() || app_has_files || !schema.app_user_fields().is_empty();
+            let names: Vec<&str> = owners_checked.iter().filter(named).map(PackageName::as_str).collect();
             format!("the migrations match the schema: {}\n", if names.is_empty() { "no packages".to_string() } else { names.join(", ") })
         };
         return Ok(Outcome::success(stdout));
     }
     if json {
         let packages: Vec<Value> =
-            differing.iter().map(|(package, differences)| json!({"package": package.name.as_str(), "differences": differences})).collect();
+            differing.iter().map(|(owner, differences)| json!({"package": owner.as_str(), "differences": differences})).collect();
         return Ok(Outcome { code: 1, stdout: document(&json!({"status": "differences", "packages": packages})), stderr: String::new() });
     }
     let mut text = String::new();
-    for (package, differences) in &differing {
-        let _ = writeln!(text, "error: the migrations of package {} do not match packages/{}/schema.ts:", package.name, package.name);
+    for (owner, differences) in &differing {
+        if owner.is_app() {
+            let _ = writeln!(text, "error: the migrations of the app do not match {}:", ferrobase_build::USERS_FILE);
+        } else {
+            let _ = writeln!(text, "error: the migrations of package {owner} do not match packages/{owner}/schema.ts:");
+        }
         for difference in differences {
             let _ = writeln!(text, "  {difference}");
         }
-        let _ = writeln!(text, "run: {}", generate_command(app, package.name.as_str(), "<name>"));
+        let _ = writeln!(text, "run: {}", generate_command(app, owner.as_str(), "<name>"));
     }
     Ok(Outcome { code: 1, stdout: String::new(), stderr: text })
 }
@@ -686,7 +696,9 @@ async fn refuse_while_required(
         .prepare("SELECT DISTINCT package FROM _migrations ORDER BY package")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    for name in applied.iter().filter(|name| name.as_str() != package.name.as_str() && name.as_str() != BUILTIN_PACKAGE) {
+    // The built-in package and the app require no package (the app's files change only `users`).
+    let others = applied.iter().filter(|name| ![package.name.as_str(), BUILTIN_PACKAGE, APP_PACKAGE].contains(&name.as_str()));
+    for name in others {
         let manifest = match rust.find(name) {
             Some(found) => ferrobase_packages::rust::compile_rust(found.decl())?,
             None => match find_one_package(app, name).await {
@@ -718,6 +730,9 @@ async fn refuse_while_required(
 /// that fails (then nothing is changed).
 pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
     refuse_core(package)?;
+    if package == APP_PACKAGE {
+        return down_app(app, data, to, json);
+    }
     let rust = crate::rust_packages::compiled_in()?;
     refuse_rust(package, &rust)?;
     // The dependants of the package go first (spec ruling 10).
@@ -732,11 +747,8 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
     if has_steps {
         crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(data, app))?;
     }
-    let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .with_context(|| format!("cannot open {}", file.display()))?;
+    let mut conn = open_for_down(&file)?;
     refuse_while_required(app, &conn, &package, &rust).await?;
-    // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
-    // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
     let target = if to == "none" { None } else { Some(to.to_string()) };
     let reversed = if has_steps {
         let pool = steps_pool(app, data).await?;
@@ -753,20 +765,48 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
     } else {
         down_in(&mut conn, &migrations, target.as_deref(), None, &core_package::migrations())?
     };
-    if json {
-        let names: Vec<&str> = reversed.iter().map(|item| item.name.as_str()).collect();
-        let value = json!({"status": "reversed", "package": package.name.as_str(), "reversed": names});
-        return Ok(Outcome::success(document(&value)));
-    }
-    if reversed.is_empty() {
-        return Ok(Outcome::success("nothing to reverse\n".to_string()));
-    }
-    let stdout: String = reversed.iter().map(|item| format!("reversed {}/{}\n", item.package, item.name)).collect();
-    let stderr = format!(
+    let note = format!(
         "note: the next `serve` applies the pending migrations of package {name} again. To leave them out, delete their files and undo their change in packages/{name}/schema.ts: until the schema and the migrations agree, `serve` refuses to start.\n",
         name = package.name
     );
-    Ok(Outcome { code: 0, stdout, stderr })
+    Ok(reversed_outcome(&reversed, &package.name, json, note))
+}
+
+/// The connection of `down`. No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure,
+/// which turns recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
+fn open_for_down(file: &Path) -> anyhow::Result<Connection> {
+    connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("cannot open {}", file.display()))
+}
+
+/// `migrate down --package app`: reverses the app's files (`<app>/migrations`). An app file has no data step (the runner
+/// refuses one), and no package requires the app, so neither the server code nor another manifest is read.
+fn down_app(app: &Path, data: &Path, to: &str, json: bool) -> anyhow::Result<Outcome> {
+    let migrations = crate::app_users::app_migrations(app)?;
+    let file = database_file(data)?;
+    let _lock = crate::lock_data_dir(data)?;
+    let mut conn = open_for_down(&file)?;
+    let target = if to == "none" { None } else { Some(to) };
+    let reversed = down_in(&mut conn, &migrations, target, None, &core_package::migrations())?;
+    let note = format!(
+        "note: the next `serve` applies the pending migrations of the app again. To leave them out, delete their files and undo their change in {}: until users.ts and the migrations agree, `serve` refuses to start.\n",
+        ferrobase_build::USERS_FILE
+    );
+    Ok(reversed_outcome(&reversed, &PackageName::app(), json, note))
+}
+
+/// What `down` prints: the reversed files, and `note` on stderr when one was reversed.
+fn reversed_outcome(reversed: &[ferrobase_migrate::Applied], owner: &PackageName, json: bool, note: String) -> Outcome {
+    if json {
+        let names: Vec<&str> = reversed.iter().map(|item| item.name.as_str()).collect();
+        let value = json!({"status": "reversed", "package": owner.as_str(), "reversed": names});
+        return Outcome::success(document(&value));
+    }
+    if reversed.is_empty() {
+        return Outcome::success("nothing to reverse\n".to_string());
+    }
+    let stdout: String = reversed.iter().map(|item| format!("reversed {}/{}\n", item.package, item.name)).collect();
+    Outcome { code: 0, stdout, stderr: note }
 }
 
 /// Prints the compiled schema of one package, as its `schema.ts` gives it: one line, or indented
