@@ -424,9 +424,9 @@ fn the_org_cap_is_shard_full() {
 }
 
 /// O6 (ruling 20): an org whose app defines a JS listener cannot open in a shard: its open is `listener_in_shard`, the
-/// message names the listener, and the shard holds no slot of it. The twin: the same org name opens on a new data
-/// directory with the app that has no JS listener. Mutation: with no check of the JS listeners, the first open answers
-/// 200.
+/// message names the listener, the shard holds no slot of it, and the main database of the org was not made. The twin:
+/// the same org opens on the same data directory with the app that has no JS listener, so the refusal released the
+/// lock. Mutation: with no check of the JS listeners, the first open answers 200.
 #[test]
 fn a_js_listener_is_listener_in_shard() {
     let shard = ShardChild::start(&[]);
@@ -436,9 +436,9 @@ fn a_js_listener_is_listener_in_shard() {
     let message = answer["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("notes.hello"), "the message names the JS listener: {answer}");
     assert!(shard.org_names().is_empty(), "the refused org holds no slot");
+    assert!(!acme.data.path().join("db/data.sqlite").exists(), "the refusal made no main database");
 
-    let twin = Org::new("acme");
-    assert_eq!(shard.open(&twin), (200, json!({"opened": true})), "{}", shard.stderr.text());
+    assert_eq!(shard.open(&acme), (200, json!({"opened": true})), "{}", shard.stderr.text());
     assert_eq!(shard.org_names(), ["acme"]);
 }
 

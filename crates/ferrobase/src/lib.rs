@@ -1613,7 +1613,7 @@ async fn start(
     // before the database opens, so a bad bind of a JS name changes nothing.
     let js_defined = pool.registrations().listeners.clone();
     // An org of a shard serves no JS listener (plan 9-1, ruling 20): the shard has no door to it, so its open is refused
-    // here, before the database opens, and nothing of the org changes.
+    // here, before the database opens, and nothing of the org's data changes.
     if port.is_none() && !js_defined.is_empty() {
         let names = js_defined.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
         let message =

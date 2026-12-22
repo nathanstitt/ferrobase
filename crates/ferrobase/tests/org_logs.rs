@@ -6,8 +6,9 @@
 //! Each test opens two supervised instances, A and B, in this process, of one copy of the example with no JS listener,
 //! with the server code of `tests/fixtures/org_logs`; each registers its delivery for its `org` span. Each org has its
 //! own data directory and its own env file, whose DSN names its own test Sentry server
-//! (`ferrobase_log::test_support::SentryServer`, an HTTP server on loopback port 0 that keeps each envelope). Requests go to the router of each instance with `oneshot`, as a shard gives them. A test reads the log
-//! database of each org after the close of both, when each line is written.
+//! (`ferrobase_log::test_support::SentryServer`, an HTTP server on loopback port 0 that keeps each envelope). Requests go
+//! to the router of each instance with `oneshot`, as a shard gives them. A test reads the log database of each org
+//! after the close of both, when each line is written.
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, the end count of the job runner or an
 //! envelope; `HANG_GUARD` is a failure path only.
