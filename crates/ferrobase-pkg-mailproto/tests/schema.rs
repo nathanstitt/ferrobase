@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use ferrobase_pkg_mailproto::DECL;
+use ferrobase_pkg_mailproto::test_support::MailHarness;
 
 const PACKAGE: &str = env!("CARGO_MANIFEST_DIR");
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
@@ -28,4 +29,41 @@ async fn schema_ts_gives_the_checked_in_json() {
         checked_in == now,
         "crates/ferrobase-pkg-mailproto/schema.compiled.json is not what schema.ts gives; refresh it with FERROBASE_BLESS=1\n--- now:\n{compiled}"
     );
+}
+
+/// SC5 (rulings 5 and 40): the text keys of `_mailproto_cursors` and `_mailproto_after_commit` are `NOT NULL` (a plain
+/// SQLite table lets a `TEXT PRIMARY KEY` hold NULL). `0001_mail.sql` says `NOT NULL`, and the tables are `STRICT`, which
+/// also makes a key column `NOT NULL`: this test fails only if both go. A row with a NULL key is refused; the twin with a
+/// key is stored.
+#[tokio::test]
+async fn the_private_text_keys_are_not_null() {
+    let h = MailHarness::start(&[]).await;
+    let refused = h
+        .database()
+        .with_writer(|conn| {
+            [
+                conn.execute("INSERT INTO _mailproto_cursors (name, seq) VALUES (NULL, 1)", ()).is_err(),
+                conn.execute(
+                    "INSERT INTO _mailproto_after_commit (id, kind, message, mailbox, created_at, next_at) VALUES (NULL, 'k', 'm', 'b', 1, 1)",
+                    (),
+                )
+                .is_err(),
+            ]
+        })
+        .expect("the writer");
+    assert_eq!(refused, [true, true], "a NULL key is refused in [cursors, after_commit]");
+    let stored = h
+        .database()
+        .with_writer(|conn| {
+            [
+                conn.execute("INSERT INTO _mailproto_cursors (name, seq) VALUES ('threads', 1)", ()).is_ok(),
+                conn.execute(
+                    "INSERT INTO _mailproto_after_commit (id, kind, message, mailbox, created_at, next_at) VALUES ('a', 'k', 'm', 'b', 1, 1)",
+                    (),
+                )
+                .is_ok(),
+            ]
+        })
+        .expect("the writer");
+    assert_eq!(stored, [true, true], "a row with a key is stored in [cursors, after_commit]");
 }

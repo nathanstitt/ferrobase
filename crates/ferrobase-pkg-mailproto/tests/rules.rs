@@ -252,6 +252,18 @@ async fn members_read_and_others_do_not() {
     assert_eq!(domains.len(), 1, "a member reads the domain");
     let addresses = fx.user(&fx.eve).find(ADDRESSES, None, &[], None).expect("a find");
     assert!(addresses.is_empty(), "a guest reads no address: {addresses:?}");
+    assert!(fx.user(&fx.eve).get(ADDRESSES, &fx.address_support).expect("a read").is_none(), "a guest reads no address by id");
+    let addresses = fx.user(&fx.dan).find(ADDRESSES, None, &[], None).expect("a find");
+    let ids: std::collections::BTreeSet<_> = addresses
+        .iter()
+        .filter_map(|address| match address.get("id") {
+            Some(Value::Text(id)) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let expected = std::collections::BTreeSet::from([fx.address_support.clone(), fx.address_sales.clone()]);
+    assert_eq!(ids, expected, "a member reads each address");
+    assert!(fx.user(&fx.dan).get(ADDRESSES, &fx.address_support).expect("a read").is_some(), "a member reads an address by id");
 }
 
 /// R2: when the `group_members` row of `bob` is deleted, `bob` reads nothing of `support` (the join collection is a
@@ -508,6 +520,90 @@ async fn folders_and_profiles_are_the_users_own() {
     refused(bob.update(PROFILES, &profile, row(&[("default_identity", text(&identity_cat))]), None), "an identity of cat");
     passed(bob.update(PROFILES, &profile, row(&[("default_identity", text(&identity_bob))]), None), "his own identity");
     refused(bob.update(PROFILES, &profile, row(&[("inbox", text(&fx.sales))]), None), "bob sets his inbox");
+}
+
+/// R11: a folder that holds states keeps its mailbox (each state row and its folder have one mailbox). `bob` cannot move
+/// a folder that holds his state to `sales`, of which he is a member. The twins: he renames that folder, and he moves an
+/// empty folder to `sales`.
+#[tokio::test]
+async fn a_folder_with_states_keeps_its_mailbox() {
+    let fx = fixture().await;
+    let bob = fx.user(&fx.bob);
+    let folder = |id: &str| row(&[("id", text(id)), ("user", text(&fx.bob)), ("mailbox", text(&fx.support)), ("name", text(id))]);
+    let (full, empty) = (test_id("f-full"), test_id("f-empty"));
+    passed(bob.insert(FOLDERS, folder(&full)), "bob makes a folder");
+    passed(bob.insert(FOLDERS, folder(&empty)), "bob makes a second folder");
+    passed(bob.update(STATES, &fx.state[&fx.bob], row(&[("folder", text(&full))]), None), "bob files his state in it");
+    refused(bob.update(FOLDERS, &full, row(&[("mailbox", text(&fx.sales))]), None), "a folder with a state moves to sales");
+    passed(bob.update(FOLDERS, &full, row(&[("name", text("Projects"))]), None), "bob renames the folder with a state");
+    passed(bob.update(FOLDERS, &empty, row(&[("mailbox", text(&fx.sales))]), None), "an empty folder moves to sales");
+    let stored = fx.system().get(FOLDERS, &full).expect("a read").expect("the row");
+    assert_eq!(stored.get("mailbox"), Some(&text(&fx.support)));
+    assert_eq!(stored.get("name"), Some(&text("Projects")));
+}
+
+/// R12 (ruling of fix round 1): an owner of a shared mailbox who is not a manager (`fay`) makes and changes an address of
+/// it, but not the catch-all `*`, `postmaster`, `abuse`, or a local part that is a profile's `email_name`. A manager
+/// (`ann`) makes each of them. An owner of a personal mailbox makes no address of it.
+#[tokio::test]
+async fn an_owner_makes_no_reserved_address() {
+    let fx = fixture().await;
+    let fay_id = fx.h.make_user("fay", "member");
+    let system = fx.system();
+    let owner = row(&[("id", text(&test_id("m-fay"))), ("mailbox", text(&fx.support)), ("user", text(&fay_id)), ("role", text("owner"))]);
+    system.insert(MEMBERS, owner).expect("fay is an owner of support");
+    system
+        .insert(PROFILES, row(&[("id", text(&test_id("p-bob"))), ("user", text(&fx.bob)), ("email_name", text("bob"))]))
+        .expect("a profile");
+    let address = |id: &str, local: &str, mailbox: &str| {
+        row(&[("id", text(id)), ("local_part", text(local)), ("domain", text(&fx.domain)), ("mailbox", text(mailbox))])
+    };
+    let (fay, ann) = (fx.user(&fay_id), fx.user(&fx.ann));
+    let own = test_id("a-fay");
+    passed(fay.insert(ADDRESSES, address(&own, "help", &fx.support)), "fay makes an address of support");
+    passed(fay.update(ADDRESSES, &own, row(&[("local_part", text("helpdesk"))]), None), "fay changes it");
+    for (n, local) in ["*", "postmaster", "abuse", "bob"].into_iter().enumerate() {
+        refused(fay.insert(ADDRESSES, address(&test_id(&format!("a-fay-{n}")), local, &fx.support)), &format!("fay makes {local}"));
+        refused(fay.update(ADDRESSES, &own, row(&[("local_part", text(local))]), None), &format!("fay changes it to {local}"));
+        passed(ann.insert(ADDRESSES, address(&test_id(&format!("a-ann-{n}")), local, &fx.sales)), &format!("ann makes {local}"));
+    }
+    let stored = system.get(ADDRESSES, &own).expect("a read").expect("the row");
+    assert_eq!(stored.get("local_part"), Some(&text("helpdesk")));
+
+    let personal = test_id("fay-box");
+    let mailbox = row(&[("id", text(&personal)), ("kind", text("personal")), ("name", text("fay")), ("owner", text(&fay_id))]);
+    system.insert(MAILBOXES, mailbox).expect("fay's personal mailbox");
+    let member = row(&[("id", text(&test_id("mp-fay"))), ("mailbox", text(&personal)), ("user", text(&fay_id)), ("role", text("owner"))]);
+    system.insert(MEMBERS, member).expect("fay owns it");
+    refused(fay.insert(ADDRESSES, address(&test_id("a-fay-p"), "fay2", &personal)), "fay makes an address of her personal mailbox");
+    passed(fay.insert(ADDRESSES, address(&test_id("a-fay-s"), "fay2", &fx.support)), "the same local part in support");
+}
+
+/// R13: a client makes only a shared mailbox, and no client changes `kind` or `owner` or deletes a personal mailbox. With
+/// no `kind`, a new mailbox is `shared`. The twins: `ann` makes a mailbox and deletes a shared one.
+#[tokio::test]
+async fn a_client_makes_only_shared_mailboxes() {
+    let fx = fixture().await;
+    let ann = fx.user(&fx.ann);
+    let personal = row(&[("id", text(&test_id("mb-p"))), ("kind", text("personal")), ("name", text("p"))]);
+    refused(ann.insert(MAILBOXES, personal), "ann makes a personal mailbox");
+    let made = test_id("mb-s");
+    passed(ann.insert(MAILBOXES, row(&[("id", text(&made)), ("name", text("s"))])), "ann makes a mailbox with no kind");
+    let stored = fx.system().get(MAILBOXES, &made).expect("a read").expect("the row");
+    assert_eq!(stored.get("kind"), Some(&text("shared")));
+    refused(ann.update(MAILBOXES, &fx.support, row(&[("kind", text("personal"))]), None), "ann sets the kind");
+    refused(ann.update(MAILBOXES, &fx.support, row(&[("owner", text(&fx.ann))]), None), "ann sets the owner");
+
+    let own = test_id("ann-box");
+    let mailbox = row(&[("id", text(&own)), ("kind", text("personal")), ("name", text("ann")), ("owner", text(&fx.ann))]);
+    fx.system().insert(MAILBOXES, mailbox).expect("ann's personal mailbox");
+    let member = row(&[("id", text(&test_id("mp-ann"))), ("mailbox", text(&own)), ("user", text(&fx.ann)), ("role", text("owner"))]);
+    fx.system().insert(MEMBERS, member).expect("ann owns it");
+    refused(ann.delete(MAILBOXES, &own, None), "ann deletes a personal mailbox");
+    assert!(fx.system().get(MAILBOXES, &own).expect("a read").is_some(), "the personal mailbox is kept");
+    let member = row(&[("id", text(&test_id("ms2-ann"))), ("mailbox", text(&made)), ("user", text(&fx.ann)), ("role", text("owner"))]);
+    fx.system().insert(MEMBERS, member).expect("ann owns the new mailbox");
+    passed(ann.delete(MAILBOXES, &made, None), "ann deletes a shared mailbox");
 }
 
 /// R9: an owner of `support` who is not a manager cannot move a member row to a mailbox that he does not own (the check of

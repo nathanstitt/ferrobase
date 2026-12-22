@@ -67,9 +67,24 @@ function exactlyOne(a: Operand, b: Operand) {
     return or(and(not(isNull(a)), isNull(b)), and(isNull(a), not(isNull(b))))
 }
 
-/** A manager, or an owner of `mailbox` when `mailbox` is a shared mailbox (an address of a shared mailbox). */
-function managerOrSharedOwner(mailbox: Operand) {
-    return or(manager(), and(memberOf(mailbox, 'owner'), exists(mailboxes, (b) => and(eq(b.id, mailbox), eq(b.kind, 'shared')))))
+/** The local parts that only a manager gives to an address: the catch-all and the role names of RFC 2142. */
+const RESERVED_LOCAL_PARTS = ['*', 'postmaster', 'abuse']
+
+/** An owner of `mailbox` when `mailbox` is a shared mailbox (an address of a shared mailbox). */
+function sharedOwner(mailbox: Operand) {
+    return and(memberOf(mailbox, 'owner'), exists(mailboxes, (b) => and(eq(b.id, mailbox), eq(b.kind, 'shared'))))
+}
+
+/** A manager, or an owner of a shared mailbox who writes an address that is not reserved and is no user's email name. */
+function managerOrSharedOwnerWrites(row: { mailbox: Operand; local_part: Operand }) {
+    return or(
+        manager(),
+        and(
+            sharedOwner(row.mailbox),
+            not(inList(row.local_part, RESERVED_LOCAL_PARTS)),
+            not(exists(profiles, (p) => eq(p.email_name, row.local_part)))
+        )
+    )
 }
 
 const domains = collection({
@@ -175,10 +190,12 @@ const addresses = collection({
     indexes: [{ fields: ['local_part', 'domain'], unique: true }, { fields: ['mailbox'] }, { fields: ['group_id'] }],
     rules: {
         read: notAGuest,
-        create: (row) => and(managerOrSharedOwner(row.mailbox), exactlyOne(row.mailbox, row.group_id)),
+        // An owner who is not a manager cannot take the catch-all, a role name or the email name of a user: those
+        // addresses get the mail of the domain or of another user.
+        create: (row) => and(managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
         // The rows of coverage (`rule`) are the reconciler's (ruling 11): no client changes or deletes one.
-        update: (row) => and(eq(row.source, 'manual'), managerOrSharedOwner(row.mailbox), exactlyOne(row.mailbox, row.group_id)),
-        delete: (row) => and(eq(row.source, 'manual'), managerOrSharedOwner(row.mailbox)),
+        update: (row) => and(eq(row.source, 'manual'), managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
+        delete: (row) => and(eq(row.source, 'manual'), or(manager(), sharedOwner(row.mailbox))),
     },
     fieldRules: {
         // Only the reconciler writes `rule` (ruling 11).
@@ -253,7 +270,19 @@ const folders = collection({
         read: (row) => eq(row.user, user.id),
         // The special folders are the server's (ruling 7). A user makes a folder only in a mailbox of which it is a member.
         create: (row) => and(eq(row.user, user.id), isNull(row.special), memberOf(row.mailbox)),
-        update: (row) => and(eq(row.user, user.id), isNull(row.special), memberOf(row.mailbox)),
+        // A state row and its folder have one mailbox, so a folder that holds state rows keeps its mailbox: on the new
+        // row of a move, its state rows are of the old mailbox. (An `exists` condition is only `eq`, so the test is "no
+        // state row, or a state row of this mailbox"; the server never files rows of two mailboxes in one folder.)
+        update: (row) =>
+            and(
+                eq(row.user, user.id),
+                isNull(row.special),
+                memberOf(row.mailbox),
+                or(
+                    not(exists(states, (s) => eq(s.folder, row.id))),
+                    exists(states, (s) => and(eq(s.folder, row.id), eq(s.mailbox, row.mailbox)))
+                )
+            ),
         delete: (row) => and(eq(row.user, user.id), isNull(row.special)),
     },
     fieldRules: {

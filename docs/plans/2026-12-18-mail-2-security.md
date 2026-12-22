@@ -31,6 +31,10 @@ Part of each implementer brief of `docs/plans/2026-12-18-mail-2.md`. Each task r
 - [ ] T3: the last owner: an update needs another owner row; a delete needs `role != owner`. Test R6.
 - [ ] T3: a collection with no write rule denies all clients; each server field has the write rule `or()`. Tests R5, R7.
 - [ ] T3: `source = 'rule'` never from a client; an identity's mailbox equals its address's mailbox, and the user is an owner or member. Test R8.
+- [ ] T3: a folder that holds state rows keeps its mailbox (the new-row check of an update). Test R11.
+- [ ] T3: an owner of a shared mailbox who is not a manager cannot write the address `*`, `postmaster`, `abuse`, or a local part that is a profile's `email_name`; a manager can. An owner of a personal mailbox writes no address of it. Test R12.
+- [ ] T3: a client makes only a shared mailbox; no client sets `kind` or `owner` or deletes a personal mailbox. Test R13.
+- [ ] mail-4: `_mailproto_dkim_keys` goes into `DECL.wrapped_tables` (spec 9.3; mail-4 ruling 20, label `dkim`), so that a master key rotation seals the keys again and `secrets.reset` removes them. mail-2 keeps `wrapped_tables: []`. Test: mail-4 Task 8.
 - [ ] T3: an app package `mail` and `mailproto` share no table name. Test SC4.
 - [ ] T2: a JS package `mail` beside `mailproto` passes `package check`; a directory `mailproto` is still refused. Test D6.
 - [ ] T9: the exact path `/mail/config-v1.1.xml` hides only itself; other `/mail/` paths go to the app. Test C8.

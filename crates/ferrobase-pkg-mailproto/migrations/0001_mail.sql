@@ -315,11 +315,11 @@ CREATE TABLE "_mailproto_webhook_events" (
     PRIMARY KEY ("provider", "event_id")
 ) STRICT;
 CREATE TABLE "_mailproto_cursors" (
-    "name" TEXT PRIMARY KEY,
+    "name" TEXT NOT NULL PRIMARY KEY,
     "seq" INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE "_mailproto_after_commit" (
-    "id" TEXT PRIMARY KEY,
+    "id" TEXT NOT NULL PRIMARY KEY,
     "kind" TEXT NOT NULL,
     "message" TEXT NOT NULL,
     "mailbox" TEXT NOT NULL,

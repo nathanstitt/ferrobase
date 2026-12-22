@@ -744,53 +744,78 @@
                 {
                   "_and": [
                     {
-                      "_or": [
+                      "_and": [
                         {
-                          "_exists": {
-                            "_collection": "members",
-                            "_on": {
-                              "mailbox": {
-                                "_field": "mailbox"
-                              },
-                              "user": {
-                                "_user": "id"
-                              },
-                              "role": "owner"
+                          "_or": [
+                            {
+                              "_exists": {
+                                "_collection": "members",
+                                "_on": {
+                                  "mailbox": {
+                                    "_field": "mailbox"
+                                  },
+                                  "user": {
+                                    "_user": "id"
+                                  },
+                                  "role": "owner"
+                                }
+                              }
+                            },
+                            {
+                              "_exists": {
+                                "_collection": "members",
+                                "_on": {
+                                  "mailbox": {
+                                    "_field": "mailbox"
+                                  },
+                                  "role": "owner"
+                                },
+                                "_through": {
+                                  "_collection": "core/group_members",
+                                  "_on": {
+                                    "group_id": {
+                                      "_other": "group_id"
+                                    },
+                                    "user": {
+                                      "_user": "id"
+                                    }
+                                  }
+                                }
+                              }
                             }
-                          }
+                          ]
                         },
                         {
                           "_exists": {
-                            "_collection": "members",
+                            "_collection": "mailboxes",
                             "_on": {
-                              "mailbox": {
+                              "id": {
                                 "_field": "mailbox"
                               },
-                              "role": "owner"
-                            },
-                            "_through": {
-                              "_collection": "core/group_members",
-                              "_on": {
-                                "group_id": {
-                                  "_other": "group_id"
-                                },
-                                "user": {
-                                  "_user": "id"
-                                }
-                              }
+                              "kind": "shared"
                             }
                           }
                         }
                       ]
                     },
                     {
-                      "_exists": {
-                        "_collection": "mailboxes",
-                        "_on": {
-                          "id": {
-                            "_field": "mailbox"
-                          },
-                          "kind": "shared"
+                      "local_part": {
+                        "_nin": [
+                          "*",
+                          "postmaster",
+                          "abuse"
+                        ]
+                      }
+                    },
+                    {
+                      "_not": {
+                        "_exists": {
+                          "_collection": "profiles",
+                          "_on": {
+                            "email_name": {
+                              "_field": "local_part"
+                            }
+                          }
                         }
                       }
                     }
@@ -853,53 +878,78 @@
                 {
                   "_and": [
                     {
-                      "_or": [
+                      "_and": [
                         {
-                          "_exists": {
-                            "_collection": "members",
-                            "_on": {
-                              "mailbox": {
-                                "_field": "mailbox"
-                              },
-                              "user": {
-                                "_user": "id"
-                              },
-                              "role": "owner"
+                          "_or": [
+                            {
+                              "_exists": {
+                                "_collection": "members",
+                                "_on": {
+                                  "mailbox": {
+                                    "_field": "mailbox"
+                                  },
+                                  "user": {
+                                    "_user": "id"
+                                  },
+                                  "role": "owner"
+                                }
+                              }
+                            },
+                            {
+                              "_exists": {
+                                "_collection": "members",
+                                "_on": {
+                                  "mailbox": {
+                                    "_field": "mailbox"
+                                  },
+                                  "role": "owner"
+                                },
+                                "_through": {
+                                  "_collection": "core/group_members",
+                                  "_on": {
+                                    "group_id": {
+                                      "_other": "group_id"
+                                    },
+                                    "user": {
+                                      "_user": "id"
+                                    }
+                                  }
+                                }
+                              }
                             }
-                          }
+                          ]
                         },
                         {
                           "_exists": {
-                            "_collection": "members",
+                            "_collection": "mailboxes",
                             "_on": {
-                              "mailbox": {
+                              "id": {
                                 "_field": "mailbox"
                               },
-                              "role": "owner"
-                            },
-                            "_through": {
-                              "_collection": "core/group_members",
-                              "_on": {
-                                "group_id": {
-                                  "_other": "group_id"
-                                },
-                                "user": {
-                                  "_user": "id"
-                                }
-                              }
+                              "kind": "shared"
                             }
                           }
                         }
                       ]
                     },
                     {
-                      "_exists": {
-                        "_collection": "mailboxes",
-                        "_on": {
-                          "id": {
-                            "_field": "mailbox"
-                          },
-                          "kind": "shared"
+                      "local_part": {
+                        "_nin": [
+                          "*",
+                          "postmaster",
+                          "abuse"
+                        ]
+                      }
+                    },
+                    {
+                      "_not": {
+                        "_exists": {
+                          "_collection": "profiles",
+                          "_on": {
+                            "email_name": {
+                              "_field": "local_part"
+                            }
+                          }
                         }
                       }
                     }
@@ -1600,6 +1650,35 @@
                         "user": {
                           "_user": "id"
                         }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "_or": [
+                {
+                  "_not": {
+                    "_exists": {
+                      "_collection": "states",
+                      "_on": {
+                        "folder": {
+                          "_field": "id"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "_exists": {
+                    "_collection": "states",
+                    "_on": {
+                      "folder": {
+                        "_field": "id"
+                      },
+                      "mailbox": {
+                        "_field": "mailbox"
                       }
                     }
                   }
