@@ -38,7 +38,7 @@ impl Drop for FileLock {
     fn drop(&mut self) {
         // The close follows also on an error; the next lock of the file then refuses, it never shares.
         if let Err(error) = self.file.unlock() {
-            tracing::warn!(error = %error, "a file lock was not unlocked before its close");
+            tracing::warn!(error = %error, file = ?self.file, "a file lock was not unlocked before its close");
         }
     }
 }

@@ -6,6 +6,8 @@ use std::process::{Child, Command, Stdio};
 
 /// `/bin/cat` with a copy of the descriptor of a file as its stdout. Its stdin is an open pipe, so it waits with no
 /// time bound. The drop kills and waits for it, also when the test panics.
+#[derive(Debug)]
+#[must_use = "the child holds the copy only while this value lives"]
 pub struct ChildWithCopy(Child);
 
 impl ChildWithCopy {
@@ -13,7 +15,6 @@ impl ChildWithCopy {
     ///
     /// # Panics
     /// When the descriptor cannot be copied or the child cannot start (a test helper).
-    #[must_use]
     pub fn start(file: &File) -> ChildWithCopy {
         let copy = file.try_clone().expect("a copy of the descriptor");
         let child = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(copy).stderr(Stdio::null()).spawn().expect("a child");
