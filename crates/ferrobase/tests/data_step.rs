@@ -445,8 +445,8 @@ async fn each_bundle_path_carries_the_step_modules() {
 
     // `ferrobase seed`, on a fixture with one more reversible step.
     let seed_app = common::seed::fixture_app();
-    std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.sql"), EMPTY_SQL).unwrap();
-    std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.data.ts"), REVERSIBLE_STEP).unwrap();
+    std::fs::write(seed_app.path().join("packages/demo/migrations/0003_steps.sql"), EMPTY_SQL).unwrap();
+    std::fs::write(seed_app.path().join("packages/demo/migrations/0003_steps.data.ts"), REVERSIBLE_STEP).unwrap();
     let seed_data = ferrobase_testlog::private_tempdir();
     let mut seed = ferrobase(&[
         "seed",
@@ -460,7 +460,7 @@ async fn each_bundle_path_carries_the_step_modules() {
     ]);
     seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
     common::seed::report_of(&common::seed::run(&mut seed));
-    assert_stored("seed", down_step_of(seed_data.path(), "demo", "0002_steps.sql"), "demo");
+    assert_stored("seed", down_step_of(seed_data.path(), "demo", "0003_steps.sql"), "demo");
 
     // A backend restart of `dev`: a new migration with a reversible step.
     let mut h = dev::Harness::start(&dev::repo().join("example"), &[], |_| {}).await;

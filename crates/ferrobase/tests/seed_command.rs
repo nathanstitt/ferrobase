@@ -62,13 +62,13 @@ fn without_n2(app: &Path) {
     std::fs::write(app.join(DEMO_SEED), changed).unwrap();
 }
 
-/// The fixture seed of `demo` with the note `n4` after `n1`.
+/// The fixture seed of `demo` with the note `n4` after `n1` (before `n2`).
 fn with_n4(app: &Path) {
     let seed = std::fs::read_to_string(app.join(DEMO_SEED)).unwrap();
-    let n1 = "    await ctx.put('demo/notes', { id: ctx.id('n1'), title: 'first', owner: ann.id })\n";
+    let n2 = "    await ctx.put('demo/notes', { id: ctx.id('n2'), title: titles, owner: ann.id })\n";
     let n4 = "    await ctx.put('demo/notes', { id: ctx.id('n4'), title: 'fourth', owner: ann.id })\n";
-    assert!(seed.contains(n1));
-    std::fs::write(app.join(DEMO_SEED), seed.replace(n1, &format!("{n1}{n4}"))).unwrap();
+    assert!(seed.contains(n2));
+    std::fs::write(app.join(DEMO_SEED), seed.replace(n2, &format!("{n4}{n2}"))).unwrap();
 }
 
 /// The access token of the user `user` (an id or an email), from `ferrobase auth token`.
@@ -640,5 +640,32 @@ mod clock_inputs {
         let data = ferrobase_testlog::private_tempdir();
         seed_with(app.path(), data.path(), &[]);
         assert_notes_start_at(data.path(), noon(18));
+    }
+}
+
+/// The seed dates of `n1` (plan seed dates, Task 4) through `ferrobase seed`.
+mod dates {
+    use super::*;
+    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_MARCH_15_PLUS_60, dates_of, with_seed_clock};
+
+    /// The direct path takes the clock and the offset of its own environment. Then, while a server holds the directory, the
+    /// command goes through the op `seed.run`, which takes the clock and the offset of the server's start, not of the
+    /// command's environment (ruling 19).
+    #[test]
+    fn the_op_takes_the_clock_of_the_server() {
+        let app = fixture_app();
+        let data = ferrobase_testlog::private_tempdir();
+        let db = db_of(data.path());
+        report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
+        let (due, start, anchor, first) = dates_of(&db);
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"));
+
+        let _server = start_command(with_seed_clock(&mut serve_command(app.path(), data.path()), "2026-04-02", "-300"));
+        let report = report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
+        assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
+        let (due, start, anchor, second) = dates_of(&db);
+        // Three months before April 2026 is January 2026, day 1.
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_MINUS_300, "2026-01-01", "2026-04-02"), "the clock of the server");
+        assert!(second > first, "a new version: {first} then {second}");
     }
 }

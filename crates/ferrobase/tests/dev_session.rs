@@ -1338,11 +1338,12 @@ async fn dev_refuses_an_old_data_directory_and_changes_nothing() {
 }
 
 /// The packages `demo` and `extra` of the seed fixture, added to the copy of the dev fixture.
-const SEEDED: [(&str, &str); 8] = [
+const SEEDED: [(&str, &str); 9] = [
     ("packages/demo/manifest.ts", include_str!("fixtures/seed/packages/demo/manifest.ts")),
     ("packages/demo/schema.ts", include_str!("fixtures/seed/packages/demo/schema.ts")),
     ("packages/demo/seed.ts", include_str!("fixtures/seed/packages/demo/seed.ts")),
     ("packages/demo/migrations/0001_init.sql", include_str!("fixtures/seed/packages/demo/migrations/0001_init.sql")),
+    ("packages/demo/migrations/0002_dates.sql", include_str!("fixtures/seed/packages/demo/migrations/0002_dates.sql")),
     ("packages/demo/server/index.ts", include_str!("fixtures/seed/packages/demo/server/index.ts")),
     ("packages/demo/seed-assets/seed-titles.txt", include_str!("fixtures/seed/packages/demo/seed-assets/seed-titles.txt")),
     ("packages/extra/manifest.ts", include_str!("fixtures/seed/packages/extra/manifest.ts")),
