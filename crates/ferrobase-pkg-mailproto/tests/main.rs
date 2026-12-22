@@ -4,6 +4,7 @@ mod decl;
 mod deliver;
 mod dns;
 mod extract;
+mod follow;
 mod http;
 mod instance;
 mod listeners;

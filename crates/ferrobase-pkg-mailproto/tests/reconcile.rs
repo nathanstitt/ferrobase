@@ -636,7 +636,8 @@ async fn a_stop_ends_a_run() {
 
 /// Fix 5: the start task runs the reconciler: users made before the start get their profiles; and the hourly task runs
 /// it again when the database clock passes one hour (the test wakes the task, which reads the clock). The twin: before
-/// the clock moves, only the start run was made.
+/// the clock moves, the hourly task made no run. (From Task 8b the follow also runs the reconciler after the changes of
+/// the start run, so the count of all requests is not a count of the hourly runs.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_start_and_the_hour_run_the_reconciler() {
     let fx = fixture().await;
@@ -644,10 +645,12 @@ async fn the_start_and_the_hour_run_the_reconciler() {
     let tasks = fx.inst.start_tasks();
     tokio::time::timeout(HANG_GUARD, passes.wait_for(|count| *count >= 1)).await.expect("the pass ends").expect("the watch");
     assert_eq!(fx.email_names().len(), 3, "the start run made the profiles");
-    assert_eq!(*fx.inst.reconcile_gate().requests().borrow(), 1, "the twin: one run before the hour");
+    assert!(*fx.inst.reconcile_gate().requests().borrow() >= 1, "the start run");
+    let mut hourly = fx.inst.hourly_runs();
+    assert_eq!(*hourly.borrow(), 0, "the twin: no hourly run before the hour");
     fx.h.clock().set(T0 + 3_600_000);
     fx.inst.wake_hourly();
-    wait_requests(&fx.inst, 2).await;
+    tokio::time::timeout(HANG_GUARD, hourly.wait_for(|runs| *runs >= 1)).await.expect("the hourly run").expect("the watch");
     fx.inst.stop();
     for task in tasks {
         tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");

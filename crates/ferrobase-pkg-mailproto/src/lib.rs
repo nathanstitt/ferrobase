@@ -7,6 +7,7 @@ pub mod backfill;
 pub mod dns;
 pub mod extract;
 pub mod folders;
+pub mod follower;
 pub mod http;
 pub mod ids;
 pub mod instance;

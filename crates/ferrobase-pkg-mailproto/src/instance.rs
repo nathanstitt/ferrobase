@@ -1,28 +1,26 @@
 //! The state of one start of the package (spec 7.4): the context, the settings, the DNS resolver, the extraction queue
 //! and the tasks of the instance. No `static` holds a state: each start (each org of a shard) has its own instance.
 //!
-//! The tasks of this part: one start pass and the hourly reconcile. The start pass runs the reconciler first (spec 11.3),
-//! then gives each member of each mailbox the state rows of the mailbox and takes them from each user who is not a
-//! member (spec 15.5), then computes each user's thread summaries again (spec 15.4). The follow of the changes is Task
-//! 8b; until then a change of the membership reaches the rows at the next start.
+//! The tasks of this part: the follower and the three tasks of the follow ([`crate::follower`]: the start reconcile, the
+//! start passes when they are due, then the thread summaries, the member backfill and the reconciler from the changes),
+//! and the hourly reconcile.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ferrobase_packages::package_data::{DataError, PackageData};
+#[cfg(feature = "test-support")]
+use ferrobase_packages::package_data::DataError;
+use ferrobase_packages::package_handles::ChangeBatch;
 use ferrobase_packages::rust_package::{PackageContext, PackageError};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::backfill::backfill_until;
 use crate::dns::{Dns, dns_of};
 use crate::extract::job::ExtractCounts;
-use crate::ids::ClockIds;
+use crate::follower::{EVENTS, FollowCounts, FollowEvent, FollowTask, run_follower, run_task};
 use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
-use crate::rows::{MAILBOXES, USERS, every_row, find_all, text};
 use crate::settings::MailSettings;
-use crate::threads::thread_states_of_user;
 
 /// The most message ids that wait on the extraction queue. A sender that finds it full drops the id: the extraction
 /// finds each message with no text at its next start (ruling 6).
@@ -42,8 +40,18 @@ pub struct MailInstance {
     extract_jobs: Mutex<Option<mpsc::Receiver<String>>>,
     /// `true` stops each task of the instance.
     stop: watch::Sender<bool>,
-    /// The number of start passes that ended (with or without an error, not stopped).
+    /// The number of starts of the follow that ended (the start reconcile and the start passes that were due, with or
+    /// without an error, not stopped).
     passes: watch::Sender<u64>,
+    /// The events of the follower for the tasks of the follow, in order.
+    events: broadcast::Sender<FollowEvent>,
+    /// Each batch of the follower ([`MailInstance::changes`]).
+    changes: broadcast::Sender<Arc<ChangeBatch>>,
+    /// What the follow did.
+    follow_counts: watch::Sender<FollowCounts>,
+    /// A test seam (feature `test-support`): it runs before each batch of a task of the follow.
+    #[cfg(feature = "test-support")]
+    batch_hook: Mutex<Option<BatchHook>>,
     /// What the extraction task did (Task 12).
     extract_counts: watch::Sender<ExtractCounts>,
     /// The number of runs of the hourly task that ended: the extraction task tries again after a busy part at each.
@@ -59,6 +67,10 @@ pub struct MailInstance {
     #[cfg(feature = "test-support")]
     http_probe: Arc<crate::http::HttpProbe>,
 }
+
+/// The test seam of the batches of the follow: it gets the task and the batch.
+#[cfg(feature = "test-support")]
+pub type BatchHook = Arc<dyn Fn(FollowTask, &ChangeBatch) + Send + Sync>;
 
 /// The gate of the HTML cache build of one message ([`MailInstance::html_gate`]). Its drop removes the entry of the map
 /// when no other read holds the gate.
@@ -108,6 +120,11 @@ impl MailInstance {
             extract_jobs: Mutex::new(Some(extract_jobs)),
             stop,
             passes,
+            events: broadcast::Sender::new(EVENTS),
+            changes: broadcast::Sender::new(EVENTS),
+            follow_counts: watch::Sender::new(FollowCounts::default()),
+            #[cfg(feature = "test-support")]
+            batch_hook: Mutex::default(),
             extract_counts: watch::Sender::new(ExtractCounts::default()),
             hourly_runs: watch::Sender::new(0),
             reconcile: ReconcileGate::default(),
@@ -194,10 +211,67 @@ impl MailInstance {
     /// each handle.
     pub fn start_tasks(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
         self.stop.send_replace(false);
-        let instance = Arc::clone(self);
-        let stop = self.stop.subscribe();
+        // Each task takes its receiver before the follower starts, so it gets each event of the follower.
+        let receivers = FollowTask::ALL.map(|task| (task, self.events.subscribe()));
         let hourly = Arc::clone(self).hourly(self.stop.subscribe());
-        vec![ferrobase_spawn::spawn(instance.start_pass(stop)), ferrobase_spawn::spawn(hourly)]
+        let mut tasks = vec![ferrobase_spawn::spawn(run_follower(Arc::clone(self), self.stop.subscribe())), ferrobase_spawn::spawn(hourly)];
+        for (task, events) in receivers {
+            tasks.push(ferrobase_spawn::spawn(run_task(Arc::clone(self), task, events, self.stop.subscribe())));
+        }
+        tasks
+    }
+
+    /// Each batch of the follow task, from the time of the call. A receiver that falls behind more than
+    /// [`crate::follower::EVENTS`] batches gets `Lagged`, and does a full pass (it reads its state again from the rows).
+    /// After a resync of the follower (`FollowCounts::resyncs` of [`MailInstance::follow_counts`]) a batch can be
+    /// missing: a receiver that keeps a state reads it again.
+    pub fn changes(&self) -> broadcast::Receiver<Arc<ChangeBatch>> {
+        self.changes.subscribe()
+    }
+
+    /// What the follow did: the counts of each task and the resyncs of the follower.
+    #[must_use]
+    pub fn follow_counts(&self) -> watch::Receiver<FollowCounts> {
+        self.follow_counts.subscribe()
+    }
+
+    /// Changes the counts of the follow with `change`.
+    pub(crate) fn count_follow(&self, change: impl FnOnce(&mut FollowCounts)) {
+        self.follow_counts.send_modify(change);
+    }
+
+    /// Counts one start of the follow that ended.
+    pub(crate) fn count_pass(&self) {
+        self.passes.send_modify(|passes| *passes = passes.saturating_add(1));
+    }
+
+    /// Sends `event` to the tasks of the follow, and a batch also to [`MailInstance::changes`]. A send with no receiver
+    /// is not an error: no task waits.
+    pub(crate) fn send_event(&self, event: FollowEvent) {
+        if let FollowEvent::Batch(batch) = &event {
+            let _ = self.changes.send(Arc::clone(batch));
+        }
+        let _ = self.events.send(event);
+    }
+
+    /// Sets the test seam of the batches (feature `test-support`): `hook` runs before each later batch of a task of the
+    /// follow.
+    #[cfg(feature = "test-support")]
+    pub fn set_batch_hook(&self, hook: BatchHook) {
+        *self.batch_hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Runs the test seam of the batches for `task` and `batch` (feature `test-support`; else nothing).
+    pub(crate) fn batch_hook(&self, task: FollowTask, batch: &ChangeBatch) {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self.batch_hook.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(hook) = hook {
+                hook(task, batch);
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = (task, batch);
     }
 
     /// The run state of the reconciler (feature `test-support`): a test sets its hook and waits on its requests.
@@ -260,8 +334,9 @@ impl MailInstance {
         self.stop.subscribe()
     }
 
-    /// The number of runs of the hourly task that ended (see [`MailInstance::hourly`]).
-    pub(crate) fn hourly_runs(&self) -> watch::Receiver<u64> {
+    /// The number of runs of the hourly task that ended (the hourly reconcile, ruling 29).
+    #[must_use]
+    pub fn hourly_runs(&self) -> watch::Receiver<u64> {
         self.hourly_runs.subscribe()
     }
 
@@ -277,7 +352,7 @@ impl MailInstance {
         self.extract_counts.subscribe()
     }
 
-    /// The number of start passes that ended and were not stopped (feature `test-support`): a test waits on it.
+    /// The number of starts of the follow that ended and were not stopped (feature `test-support`): a test waits on it.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn passes(&self) -> watch::Receiver<u64> {
@@ -294,83 +369,10 @@ impl MailInstance {
     #[cfg(feature = "test-support")]
     pub fn pass_with_hook(&self, hook: &mut dyn FnMut(usize)) -> Result<bool, DataError> {
         let stop = self.stop.subscribe();
-        self.full_pass(&|| *stop.borrow(), hook)
+        let stopped = || *stop.borrow();
+        if !crate::follower::backfill_pass(self, &stopped, hook)? {
+            return Ok(false);
+        }
+        crate::follower::threads_pass(self, &stopped)
     }
-
-    /// The start reconcile, then the start pass on a blocking thread, then the wait for the stop.
-    async fn start_pass(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        // The task ends at the stop and does not wait for the run; the run reads the stop before each step.
-        tokio::select! {
-            _ = stop.wait_for(|stopped| *stopped) => return,
-            answer = reconcile(&self, ReconcileReason::Start) => {
-                if let Err(error) = answer {
-                    tracing::warn!(event = "mail_reconcile_failed", code = error.code, "the start reconcile failed");
-                }
-            }
-        }
-        let instance = Arc::clone(&self);
-        let stopped = stop.clone();
-        let pass = ferrobase_spawn::spawn_blocking(move || instance.full_pass(&|| *stopped.borrow(), &mut |_| {}));
-        let ended = match pass.await {
-            Ok(Ok(ended)) => ended,
-            Ok(Err(error)) => {
-                tracing::warn!(event = "mail_start_pass_failed", code = error.code(), "the start pass did not end");
-                true
-            }
-            Err(_) => {
-                tracing::warn!(event = "mail_start_pass_failed", code = "panic", "the start pass did not end");
-                true
-            }
-        };
-        if ended {
-            self.passes.send_modify(|passes| *passes = passes.saturating_add(1));
-        }
-        // A closed watch is a stop too: the instance that holds the sender is gone.
-        let _ = stop.wait_for(|stopped| *stopped).await;
-    }
-
-    /// Blocking. The backfill of each mailbox, then the summaries of each user; `stopped` is read between batches, after
-    /// `hook` (a test seam; a no-op in production). A failure of one mailbox or one user is logged with its id, and the
-    /// pass goes on with the next. It gives `false` when the stop ended it.
-    fn full_pass(&self, stopped: &dyn Fn() -> bool, hook: &mut dyn FnMut(usize)) -> Result<bool, DataError> {
-        // A system() handle: the pass writes only derived rows. The state rows follow the membership that the backfill
-        // reads before each batch, and the summaries follow the state rows. The caller is the package itself (its own
-        // start), not a user or a request, so no user rule can apply.
-        let Some(data) = self.cx.system() else {
-            tracing::debug!(event = "mail_start_pass_skipped", code = "no_data", "the context has no data handle");
-            return Ok(true);
-        };
-        let ids = ClockIds::new(self.cx.clock());
-        for mailbox in ids_of(&data, MAILBOXES)? {
-            let run = backfill_until(&data, &ids, &mailbox, &mut |batches| {
-                hook(batches);
-                !stopped()
-            });
-            if let Err(error) = run {
-                tracing::warn!(
-                    event = "mail_pass_mailbox_failed",
-                    code = error.code(),
-                    id = mailbox.as_str(),
-                    "the backfill of a mailbox failed"
-                );
-            }
-            if stopped() {
-                return Ok(false);
-            }
-        }
-        for user in ids_of(&data, USERS)? {
-            if stopped() {
-                return Ok(false);
-            }
-            if let Err(error) = thread_states_of_user(&data, &ids, &user, stopped) {
-                tracing::warn!(event = "mail_threads_failed", code = error.code(), id = user.as_str(), "the summaries of a user failed");
-            }
-        }
-        Ok(!stopped())
-    }
-}
-
-/// The id of each row of `collection`.
-fn ids_of(data: &PackageData, collection: &str) -> Result<Vec<String>, DataError> {
-    Ok(find_all(data, collection, every_row())?.iter().filter_map(|row| text(row, "id")).map(str::to_string).collect())
 }
