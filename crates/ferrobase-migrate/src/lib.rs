@@ -11,6 +11,7 @@
 //!
 //! [`up`] and [`down`] run the migration files of the packages and keep the `_migrations` ledger;
 //! [`check_shape`] compares the tables of a database with a schema at start-up.
+mod app_users;
 mod compare;
 mod ddl;
 mod decisions;

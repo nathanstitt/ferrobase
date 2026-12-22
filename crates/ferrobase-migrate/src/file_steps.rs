@@ -103,8 +103,9 @@ impl FileStep {
     }
 
     /// Checks the step against the package of its migration file and against `shape`, the tables after the SQL of its
-    /// section; `Err` says why it does not fit. Each collection is of `package`. A free names a field that is no `file`
-    /// column now (dropped, or cast away). A move goes from a field that is no `file` column now to one that is.
+    /// section; `Err` says why it does not fit. Each collection is of `package`; for the app it is the built-in
+    /// collection `users`, whose extra fields the app owns. A free names a field that is no `file` column now (dropped,
+    /// or cast away). A move goes from a field that is no `file` column now to one that is.
     pub(crate) fn check(&self, package: &PackageName, shape: &Shape) -> Result<(), String> {
         let is_file = |field: &FileField| {
             shape.tables.get(&field.collection.table()).and_then(|table| table.column(&field.field)).is_some_and(is_file_column)
@@ -114,7 +115,8 @@ impl FileStep {
             FileStep::Free(field) => vec![field],
         };
         for field in &fields {
-            let of_package = field.collection.package().map_or(package.is_builtin(), |owner| owner == package);
+            let builtin_of_package = package.is_builtin() || (package.is_app() && field.collection.short() == "users");
+            let of_package = field.collection.package().map_or(builtin_of_package, |owner| owner == package);
             if !of_package {
                 return Err(format!("names {}, a collection of another package than {package}", field.collection));
             }

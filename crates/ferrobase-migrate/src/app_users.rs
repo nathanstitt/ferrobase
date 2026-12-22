@@ -1,0 +1,56 @@
+//! The statements that an app file (`<app>/migrations/`) may hold: `ALTER TABLE "users" ADD [COLUMN] "<c>" …;` and
+//! `ALTER TABLE "users" DROP [COLUMN] "<c>";`, where `<c>` is no built-in column of `users`. Names may be quoted or bare,
+//! in any ASCII case. The runner checks each section before the migration transaction opens; the snapshot check after
+//! the statements is the second layer (see `first_violation` in `run.rs`).
+use std::collections::BTreeSet;
+
+use crate::{
+    lex::{self, Token, TokenKind},
+    run::RunError,
+};
+
+/// Checks each statement of one section of the app file `file`. `builtin_columns` are the lower-case columns of `users`
+/// that the built-in files make.
+///
+/// # Errors
+///
+/// [`RunError::AppFileRefused`] for the first statement that is not an add or a drop of an own column of `users`.
+pub(crate) fn check_app_section(file: &str, statements: &[String], builtin_columns: &BTreeSet<String>) -> Result<(), RunError> {
+    let refused = |reason: String| RunError::AppFileRefused { file: file.to_string(), reason };
+    for statement in statements {
+        let tokens = lex::tokenize(statement).map_err(|error| refused(format!("its SQL cannot be read: {error}")))?;
+        let column = own_column(&tokens).map_err(|reason| refused(format!("{reason}: {}", statement.trim())))?;
+        if builtin_columns.contains(&column.to_ascii_lowercase()) {
+            return Err(refused(format!("{column} is a built-in column of users")));
+        }
+    }
+    Ok(())
+}
+
+/// The column of an `ALTER TABLE users ADD|DROP [COLUMN] <c>` statement; `Err` says why the statement is no such statement.
+fn own_column(tokens: &[Token<'_>]) -> Result<String, &'static str> {
+    const NOT_ALLOWED: &str = "the statement is no ALTER TABLE \"users\" ADD COLUMN or DROP COLUMN";
+    let word = |at: usize, keyword: &str| tokens.get(at).is_some_and(|token| token.is_word(keyword));
+    if !(word(0, "ALTER") && word(1, "TABLE")) {
+        return Err(NOT_ALLOWED);
+    }
+    let table = tokens.get(2).filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::Ident)).and_then(Token::name);
+    if !table.is_some_and(|table| table.eq_ignore_ascii_case("users")) {
+        return Err(NOT_ALLOWED);
+    }
+    let drop = word(3, "DROP");
+    if !(drop || word(3, "ADD")) {
+        return Err(NOT_ALLOWED);
+    }
+    let at = if word(4, "COLUMN") { 5 } else { 4 };
+    let column =
+        tokens.get(at).filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::Ident)).and_then(Token::name).ok_or(NOT_ALLOWED)?;
+    // One statement, and a drop names only its column.
+    let rest = &tokens[at + 1..];
+    let ends = rest.last().is_some_and(|token| token.kind == TokenKind::Semicolon);
+    let semicolons = rest.iter().filter(|token| token.kind == TokenKind::Semicolon).count();
+    if !ends || semicolons != 1 || (drop && rest.len() != 1) {
+        return Err(NOT_ALLOWED);
+    }
+    Ok(column)
+}
