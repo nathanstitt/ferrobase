@@ -13,4 +13,5 @@ mod route;
 mod rules;
 mod schema;
 mod seed;
+mod state_rows;
 mod test_routes;

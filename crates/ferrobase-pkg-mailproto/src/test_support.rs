@@ -232,6 +232,12 @@ impl MailHarness {
         self.auth.database()
     }
 
+    /// The data directory: the database file and its WAL are there.
+    #[must_use]
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.auth.data_dir()
+    }
+
     /// The test clock of the database.
     #[must_use]
     pub fn clock(&self) -> &ferrobase_sync::test_support::TestClock {
@@ -376,6 +382,271 @@ impl MailHarness {
     /// each read. A test of the path of a database fault (spec 11.1: `451 4.3.0`).
     pub fn break_reads(&self) {
         self.database().script_reads_for_tests(&[true; BROKEN_READS]);
+    }
+}
+
+pub mod state_rows {
+    //! The measurement of state rows in a large shared mailbox (plan mail-2, Task 15, ruling 35; spec 32, risk 9). Not a
+    //! test: the example `state_rows` prints its numbers, and the test of the crate checks only its counts.
+    use std::time::Instant;
+
+    use bytes::Bytes;
+    use ferrobase_data::{Row, Value, test_id};
+    use ferrobase_packages::package_data::DataOp;
+
+    use super::MailHarness;
+    use crate::MailSettings;
+    use crate::backfill::backfill_mailbox_with_hook;
+    use crate::ids::{ClockIds, RowIds};
+    use crate::model::{Direction, SpecialFolder, Verdict};
+    use crate::rows::{MAILBOXES, MEMBERS};
+    use crate::store::blob::{RawSource, put_raw};
+    use crate::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
+    use crate::store::parse::{ParseLimits, parse_message};
+
+    /// The result of one [`run`].
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Report {
+        /// The members of the shared mailbox before the backfill.
+        pub members: usize,
+        /// The deliveries to the shared mailbox.
+        pub messages: usize,
+        /// The state rows of the mailbox after the deliveries, before the backfill.
+        pub state_rows: u64,
+        /// The state rows of the mailbox after the backfill of the new member.
+        pub state_rows_after_backfill: u64,
+        /// The median time of one `store_copy` (ms).
+        pub delivery_ms_p50: f64,
+        /// The 99th percentile of the time of one `store_copy` (ms).
+        pub delivery_ms_p99: f64,
+        /// The time of the backfill of the new member (ms).
+        pub backfill_ms: f64,
+        /// The time of each page of the backfill (ms), in page order.
+        pub backfill_ms_per_page: Vec<f64>,
+        /// The bytes of the files of the data directory (the database and its WAL) after the backfill.
+        pub db_bytes: u64,
+    }
+
+    impl Report {
+        /// The JSON form of the report, with `machine`, the name of the machine of the run. The times of the pages are
+        /// also given as their median and their largest value.
+        #[must_use]
+        pub fn json(&self, machine: &str) -> serde_json::Value {
+            let mut pages = self.backfill_ms_per_page.clone();
+            pages.sort_by(f64::total_cmp);
+            serde_json::json!({
+                "machine": machine,
+                "members": self.members,
+                "messages": self.messages,
+                "state_rows": self.state_rows,
+                "state_rows_after_backfill": self.state_rows_after_backfill,
+                "delivery_ms_p50": self.delivery_ms_p50,
+                "delivery_ms_p99": self.delivery_ms_p99,
+                "backfill_ms": self.backfill_ms,
+                "backfill_pages": pages.len(),
+                "backfill_page_ms_p50": percentile(&pages, 500),
+                "backfill_page_ms_max": pages.last().copied().unwrap_or(0.0),
+                "backfill_ms_per_page": self.backfill_ms_per_page,
+                "db_bytes": self.db_bytes,
+            })
+        }
+    }
+
+    /// Why a run stopped.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RunError(pub String);
+
+    impl std::fmt::Display for RunError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for RunError {}
+
+    /// A step that failed: `what` and the error.
+    fn failed<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> RunError {
+        move |error| RunError(format!("{what}: {error:?}"))
+    }
+
+    /// The fixture of each delivery.
+    const FIXTURE: &str = include_str!("../tests/fixtures/plain.eml");
+
+    /// The `Message-ID` line of [`FIXTURE`].
+    const FIXTURE_ID: &str = "Message-ID: <plain-1@example.test>";
+
+    /// The `Subject` line of [`FIXTURE`].
+    const FIXTURE_SUBJECT: &str = "Subject: =?UTF-8?Q?Re:_Caf=C3=A9_meeting?=";
+
+    /// The time of the first delivery (ms).
+    const T0: i64 = 1_800_000_000_000;
+
+    /// The most bytes of one raw blob (the default `maxMessageBytes`, 25 MiB).
+    const BLOB_LIMIT: u64 = 26_214_400;
+
+    /// The parse limits of production (256 parts, 25 MiB) with 1 MiB of body text.
+    const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
+
+    /// The id of the shared mailbox.
+    const MAILBOX_NAME: &str = "box-shared";
+
+    /// The name of the new member of the backfill (a name that no `u<number>` member has).
+    const NEW_MEMBER: &str = "new-member";
+
+    /// The bytes of [`FIXTURE`] with its own `Message-ID` and `Subject` for the delivery `number`: the same bytes would be a
+    /// duplicate (spec 10.1), and the same subject would put each message in one thread.
+    fn delivery_bytes(number: usize) -> Result<Vec<u8>, RunError> {
+        if !FIXTURE.contains(FIXTURE_ID) || !FIXTURE.contains(FIXTURE_SUBJECT) {
+            return Err(RunError("the fixture plain.eml has other headers".into()));
+        }
+        let raw = FIXTURE.replace(FIXTURE_ID, &format!("Message-ID: <plain-{number}@example.test>"));
+        Ok(raw.replace(FIXTURE_SUBJECT, &format!("Subject: Topic {number}")).into_bytes())
+    }
+
+    /// The milliseconds of `since` to now.
+    fn ms_since(since: Instant) -> f64 {
+        since.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// The value at `per_mille` thousandths of `sorted` (nearest rank, rounded down); 0 for an empty list.
+    fn percentile(sorted: &[f64], per_mille: usize) -> f64 {
+        let index = sorted.len().saturating_sub(1).saturating_mul(per_mille) / 1000;
+        sorted.get(index).copied().unwrap_or(0.0)
+    }
+
+    /// The state rows of `mailbox` (static SQL with a bound value).
+    fn state_count(harness: &MailHarness, mailbox: &str) -> Result<u64, RunError> {
+        let mailbox = mailbox.to_string();
+        let count = harness.database().with_writer(move |conn| {
+            conn.query_row("SELECT count(*) FROM mailproto_states WHERE mailbox = ?1", [mailbox], |row| row.get::<_, i64>(0))
+        });
+        let count = count.map_err(failed("the writer"))?.map_err(failed("the count of state rows"))?;
+        u64::try_from(count).map_err(failed("the count of state rows"))
+    }
+
+    /// The bytes of the regular files of `dir` and of its directories.
+    fn dir_bytes(dir: &std::path::Path) -> Result<u64, RunError> {
+        let mut total = 0;
+        for entry in std::fs::read_dir(dir).map_err(failed("the data directory"))? {
+            let entry = entry.map_err(failed("the data directory"))?;
+            let meta = std::fs::symlink_metadata(entry.path()).map_err(failed("a file of the data directory"))?;
+            if meta.is_dir() {
+                total += dir_bytes(&entry.path())?;
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+        Ok(total)
+    }
+
+    /// The time of each page of a backfill from the calls of its hook: `calls` holds the time and the batch count of each
+    /// call. A page starts at a call whose batch count is that of the call before it (the run found no more work in the
+    /// page before and read the next page); the first page starts at `start` and the last ends at `end`. So each time
+    /// holds the work of one page and the read of the next page.
+    fn page_times(start: Instant, calls: &[(Instant, usize)], end: Instant) -> Vec<f64> {
+        let mut marks = vec![start];
+        marks.extend(calls.windows(2).filter(|pair| pair[0].1 == pair[1].1).map(|pair| pair[1].0));
+        marks.push(end);
+        marks.windows(2).map(|pair| pair[1].duration_since(pair[0]).as_secs_f64() * 1000.0).collect()
+    }
+
+    /// A harness with one shared mailbox of `members` members (role `member`), `messages` deliveries of the fixture
+    /// `plain.eml` through `store_copy` (each with its own `Message-ID` and subject, each an unread inbox state for each
+    /// member), then one new member and its `backfill_mailbox`. The database is on disk, in the data directory of the
+    /// harness (a private directory, mode 0700). The time of a delivery is the time of `store_copy` alone: the blob is
+    /// stored before it.
+    ///
+    /// # Errors
+    /// A step that fails.
+    pub async fn run(members: usize, messages: usize) -> Result<Report, RunError> {
+        let harness = MailHarness::start(&[]).await;
+        harness.clock().set(T0);
+        let settings = MailSettings::from_context(harness.cx()).map_err(failed("the settings"))?;
+        let files = harness.cx().files().ok_or_else(|| RunError("the harness has no files service".into()))?;
+        let ids = ClockIds::new(harness.cx().clock());
+        let system = harness.system();
+        let mailbox = test_id(MAILBOX_NAME);
+        let text = |value: &str| Value::Text(value.to_string());
+        let fields = |pairs: Vec<(&str, Value)>| -> Row { pairs.into_iter().map(|(key, value)| (key.to_string(), value)).collect() };
+        system
+            .insert(MAILBOXES, fields(vec![("id", text(&mailbox)), ("kind", text("shared")), ("name", text("shared"))]))
+            .map_err(failed("the mailbox"))?;
+        let mut users = Vec::with_capacity(members);
+        let mut ops = Vec::with_capacity(members);
+        for number in 0..members {
+            let user = harness.make_user(&format!("u{number}"), "member");
+            let row = vec![
+                ("id", text(&test_id(&format!("m{number}")))),
+                ("mailbox", text(&mailbox)),
+                ("user", text(&user)),
+                ("role", text("member")),
+            ];
+            ops.push(DataOp::Insert { collection: MEMBERS.to_string(), row: fields(row) });
+            users.push(user);
+        }
+        if !ops.is_empty() {
+            system.batch(ops).map_err(failed("the members"))?;
+        }
+        let target = CopyTarget {
+            mailbox: mailbox.clone(),
+            delivered_to: None,
+            users: users
+                .iter()
+                .map(|user| StateTarget { user: user.clone(), folder: SpecialFolder::Inbox, seen: false, flagged: false })
+                .collect(),
+        };
+
+        let mut delivery_ms = Vec::with_capacity(messages);
+        for number in 0..messages {
+            let raw = delivery_bytes(number)?;
+            let blob =
+                put_raw(&files, None, RawSource::Bytes(Bytes::copy_from_slice(&raw)), BLOB_LIMIT).await.map_err(failed("the blob"))?;
+            let parsed = parse_message(&raw, &LIMITS);
+            let offset = i64::try_from(number).map_err(failed("the delivery number"))?;
+            let meta = CopyMeta {
+                id: ids.new_id().map_err(failed("the message id"))?,
+                direction: Direction::In,
+                verdict: Verdict::Accept,
+                score: 0.0,
+                reasons: Vec::new(),
+                auth: None,
+                envelope_from: None,
+                sent_by: None,
+                received_at: T0 + offset,
+                quota: QuotaMode::Grace,
+            };
+            let store = Store { data: &system, files: &files, settings: &settings, ids: &ids };
+            let started = Instant::now();
+            let outcome = store_copy(store, &blob, &parsed, &target, &meta, &[]).map_err(failed("a delivery"))?;
+            delivery_ms.push(ms_since(started));
+            if !matches!(outcome, CopyOutcome::Stored { .. }) {
+                return Err(RunError(format!("the delivery {number} was not stored: {outcome:?}")));
+            }
+        }
+        let state_rows = state_count(&harness, &mailbox)?;
+
+        let new_member = harness.make_user(NEW_MEMBER, "member");
+        let row = vec![("id", text(&test_id("m-new"))), ("mailbox", text(&mailbox)), ("user", text(&new_member)), ("role", text("member"))];
+        system.insert(MEMBERS, fields(row)).map_err(failed("the new member"))?;
+        let mut calls = Vec::new();
+        let started = Instant::now();
+        backfill_mailbox_with_hook(&system, &ids, &mailbox, &mut |batches| calls.push((Instant::now(), batches)))
+            .map_err(failed("the backfill"))?;
+        let ended = Instant::now();
+        let state_rows_after_backfill = state_count(&harness, &mailbox)?;
+
+        delivery_ms.sort_by(f64::total_cmp);
+        Ok(Report {
+            members,
+            messages,
+            state_rows,
+            state_rows_after_backfill,
+            delivery_ms_p50: percentile(&delivery_ms, 500),
+            delivery_ms_p99: percentile(&delivery_ms, 990),
+            backfill_ms: ended.duration_since(started).as_secs_f64() * 1000.0,
+            backfill_ms_per_page: page_times(started, &calls, ended),
+            db_bytes: dir_bytes(harness.data_dir())?,
+        })
     }
 }
 
