@@ -19,6 +19,13 @@ test-support = []
 
 [dependencies]
 clap.workspace = true
+# `admin.rs`: the HTTP/1.1 of the admin socket, server and client (ruling 32). The features are in the lock already.
+hyper = { workspace = true, features = ["server", "client", "http1"] }
+hyper-util.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+# `admin.rs`: the limit of a request runs on a `Timer`, so a test moves it with its own clock (Global Constraints).
+ferrobase-sync = { path = "../ferrobase-sync" }
 # `store.rs`: the one module that opens SQLite (`ferrobase_data::connection`, ruling 4), and the ULID of an org id.
 ferrobase-data = { path = "../ferrobase-data" }
 # `store.rs`: the writer thread and the blocking reads of the control store.
@@ -49,8 +56,9 @@ nix = { version = "=0.30.1", default-features = false, features = ["user"] }
 ferrobase-router = { path = ".", features = ["test-support"] }
 # `tests/settings.rs`: the `warn` of the uid checks.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
-# `tests/outside_core.rs`: the output of `cargo metadata`.
-serde_json.workspace = true
+# `tests/admin.rs`: the `TestClock` of the request limit and `HANG_GUARD` (a dev-dependency only, ruling 54: it pulls in
+# `ferrobase-js`).
+ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 
 [[test]]
 name = "integration"

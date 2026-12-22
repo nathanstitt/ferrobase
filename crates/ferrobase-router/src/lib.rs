@@ -5,8 +5,10 @@
 //! core source names it (`tests/outside_core.rs`, ruling 2). It talks to a shard only through the types of
 //! `ferrobase-shard-protocol`.
 
+pub mod admin;
 pub mod keys;
 pub mod private_temp;
 pub mod root;
+pub mod serve;
 pub mod settings;
 pub mod store;

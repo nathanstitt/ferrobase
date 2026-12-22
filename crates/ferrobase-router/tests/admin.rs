@@ -1,0 +1,494 @@
+//! Task 3: the admin socket `<root>/control/admin.sock` and the CLI (plan 9-2, rulings 5, 32 and 51; checklist 24, 32,
+//! 38 and 54). The router of a test runs in the test process with a recording hook and a `TestClock`; the CLI runs as
+//! a child process, as an operator runs it. A4 moves the test clock: no test waits on real time.
+use std::{
+    collections::BTreeSet,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use ferrobase_router::{
+    admin::{self, ADMIN_SOCKET, Admin, AdminHooks, AdminOp, HookFuture, MAX_BODY, REQUEST_TIME, allowed},
+    root::Root,
+    settings::{PrivMode, RouterSettings},
+    store::{NewOrg, OrgRow, OrgStatus, STORE_FILE, Store},
+};
+use ferrobase_sync::test_support::{HANG_GUARD, TestClock};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use crate::common::{MINIMAL, private_dir};
+
+/// The plans of the test settings.
+const PLANS: &str = "[plans.small]\nshared = true\n[plans.large]\nshared = false\n";
+
+/// A hook of the test: it records each call as `(hook, slug, status of the row that it got)`.
+#[derive(Default)]
+struct Recording {
+    calls: Mutex<Vec<(&'static str, String, OrgStatus)>>,
+}
+
+impl Recording {
+    fn record(&self, hook: &'static str, org: &OrgRow) -> HookFuture<'static> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).push((hook, org.slug.clone(), org.status));
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn calls(&self) -> Vec<(&'static str, String, OrgStatus)> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl AdminHooks for Recording {
+    fn on_suspend<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record("on_suspend", org)
+    }
+
+    fn on_delete<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record("on_delete", org)
+    }
+
+    fn on_purge<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record("on_purge", org)
+    }
+
+    fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record("on_plan_now", org)
+    }
+}
+
+/// A root of the test with the plans `small` and `large`, its store, and a router in the test process.
+struct Fixture {
+    _parent: tempfile::TempDir,
+    root: Root,
+    store: Store,
+    hooks: Arc<Recording>,
+    clock: TestClock,
+    admin: Arc<Admin>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+/// A checked root of the test in `parent` (`Direct` mode) with `router.toml` = [`MINIMAL`] and [`PLANS`].
+fn new_root(parent: &tempfile::TempDir) -> Root {
+    let root = parent.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(root.join("router.toml"), format!("{MINIMAL}\n{PLANS}")).unwrap();
+    std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    Root::check(&root, PrivMode::Direct).unwrap()
+}
+
+impl Fixture {
+    /// A router whose peer check compares with `own_uid`.
+    async fn with_uid(own_uid: u32) -> Fixture {
+        let parent = private_dir();
+        let root = new_root(&parent);
+        let store = Store::open(&root).unwrap();
+        let settings = RouterSettings::load(root.path()).unwrap();
+        let clock = TestClock::at(1_000_000);
+        let hooks = Arc::new(Recording::default());
+        let admin = Arc::new(Admin::start(store.clone(), &settings, hooks.clone(), Arc::new(clock.clone())).await.unwrap());
+        let listener = admin::bind(&root).unwrap();
+        let server = ferrobase_spawn::spawn(admin::serve_as(listener, Arc::clone(&admin), own_uid));
+        Fixture { _parent: parent, root, store, hooks, clock, admin, server }
+    }
+
+    /// A router of the test's own uid.
+    async fn new() -> Fixture {
+        Fixture::with_uid(nix::unistd::geteuid().as_raw()).await
+    }
+
+    /// Makes the org `slug` (plan `small`, app `main`) with the status `status`.
+    async fn org(&self, slug: &str, status: OrgStatus) -> OrgRow {
+        let new = NewOrg { slug: slug.to_owned(), plan: "small".to_owned(), app: "main".to_owned(), hidden: false };
+        self.store.create_org(new, 5).await.unwrap();
+        self.store.set_status(slug, status).await.unwrap();
+        self.row(slug).await
+    }
+
+    async fn row(&self, slug: &str) -> OrgRow {
+        self.store.org_by_slug(slug).await.unwrap().unwrap()
+    }
+
+    /// Each org row, for a check that a refusal changed nothing.
+    async fn rows(&self) -> Vec<OrgRow> {
+        self.store.orgs().await.unwrap()
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.root.path().join(ADMIN_SOCKET)
+    }
+}
+
+/// What the CLI gave: true for a zero exit, the JSON of stdout (or `null`), and stderr.
+struct Cli {
+    ok: bool,
+    out: Value,
+    err: String,
+}
+
+/// Runs `ferrobase-router --root <root> <args>` as a child process.
+async fn cli(root: &Path, args: &[&str]) -> Cli {
+    let output =
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router")).arg("--root").arg(root).args(args).kill_on_drop(true).output();
+    let output = tokio::time::timeout(HANG_GUARD, output).await.expect("the CLI ended").unwrap();
+    let out = if output.stdout.is_empty() { Value::Null } else { serde_json::from_slice(&output.stdout).unwrap() };
+    Cli { ok: output.status.success(), out, err: String::from_utf8_lossy(&output.stderr).into_owned() }
+}
+
+/// The CLI with `args` must succeed; its JSON.
+async fn cli_ok(root: &Path, args: &[&str]) -> Value {
+    let done = cli(root, args).await;
+    assert!(done.ok, "{args:?}: {}", done.err);
+    done.out
+}
+
+/// The CLI with `args` must fail with the code `code`.
+async fn cli_refused(root: &Path, args: &[&str], code: &str) {
+    let done = cli(root, args).await;
+    assert!(!done.ok, "{args:?} passed: {}", done.out);
+    assert!(done.err.contains(&format!(": {code}: ")), "{args:?}: {}", done.err);
+}
+
+/// Each path below `root` with its kind and mode, except the store files and the socket.
+fn tree(root: &Path) -> BTreeSet<(PathBuf, bool, u32)> {
+    let mut found = BTreeSet::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            let name = relative.to_string_lossy().into_owned();
+            if name.starts_with(STORE_FILE) || name == ADMIN_SOCKET {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            found.insert((relative, meta.is_dir(), meta.permissions().mode()));
+            if meta.is_dir() {
+                todo.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The kinds of the events of the org `slug`.
+async fn event_kinds(fixture: &Fixture, slug: &str) -> Vec<String> {
+    let org = fixture.row(slug).await;
+    fixture.store.events(&org.id).await.unwrap().into_iter().map(|event| event.kind).collect()
+}
+
+/// A1: each op through the CLI. Each op changes only the store (status, flag, plan, an event) and calls its hook once,
+/// after the change; `org create`, `org package` and `shard list` are `not_ready` and change nothing. Each wrong move
+/// is refused with no change and no hook (the twins of the moves that pass).
+#[tokio::test]
+async fn a1_each_op_through_the_cli() {
+    let fixture = Fixture::new().await;
+    let root = fixture.root.path().to_path_buf();
+    fixture.org("acme", OrgStatus::Active).await;
+    fixture.org("beta", OrgStatus::Suspended).await;
+    let tree_before = tree(&root);
+
+    let listed = cli_ok(&root, &["org", "list"]).await;
+    let slugs: Vec<&str> = listed["orgs"].as_array().unwrap().iter().map(|org| org["slug"].as_str().unwrap()).collect();
+    assert_eq!(slugs, ["acme", "beta"]);
+    let shown = cli_ok(&root, &["org", "show", "acme"]).await;
+    assert_eq!(
+        (shown["org"]["status"].as_str(), shown["org"]["plan"].as_str(), shown["org"]["app"].as_str()),
+        (Some("active"), Some("small"), Some("main"))
+    );
+    assert_eq!(shown["org"]["hidden"], false);
+    assert!(fixture.hooks.calls().is_empty(), "a read calls no hook");
+
+    // Suspend, then resume: one hook call for the suspend, after the change.
+    let suspended = cli_ok(&root, &["org", "suspend", "acme"]).await;
+    assert_eq!(suspended["org"]["status"], "suspended");
+    assert_eq!(fixture.row("acme").await.status, OrgStatus::Suspended);
+    assert_eq!(fixture.hooks.calls(), [("on_suspend", "acme".to_owned(), OrgStatus::Suspended)]);
+    cli_ok(&root, &["org", "resume", "acme"]).await;
+    assert_eq!(fixture.row("acme").await.status, OrgStatus::Active);
+
+    // Hide and unhide: the flag only.
+    cli_ok(&root, &["org", "hide", "acme"]).await;
+    assert!(fixture.row("acme").await.hidden);
+    cli_ok(&root, &["org", "unhide", "acme"]).await;
+    assert!(!fixture.row("acme").await.hidden);
+
+    // A plan change; with --now the hook runs once and the answer says that the org is offline for the build.
+    cli_ok(&root, &["org", "plan", "acme", "large"]).await;
+    assert_eq!(fixture.row("acme").await.plan, "large");
+    let now = cli_ok(&root, &["org", "plan", "acme", "small", "--now"]).await;
+    assert_eq!(fixture.row("acme").await.plan, "small");
+    assert!(now["note"].as_str().is_some_and(|note| note.contains("offline")), "{now}");
+
+    // Delete, then purge.
+    cli_ok(&root, &["org", "delete", "acme"]).await;
+    assert_eq!(fixture.row("acme").await.status, OrgStatus::Archived);
+    let purged = cli_ok(&root, &["org", "purge", "acme", "--confirm", "acme"]).await;
+    assert_eq!(fixture.row("acme").await.status, OrgStatus::Purging);
+    assert!(purged["note"].as_str().is_some_and(|note| note.contains("backups/local")), "{purged}");
+    assert_eq!(
+        fixture.hooks.calls(),
+        [
+            ("on_suspend", "acme".to_owned(), OrgStatus::Suspended),
+            ("on_plan_now", "acme".to_owned(), OrgStatus::Active),
+            ("on_delete", "acme".to_owned(), OrgStatus::Archived),
+            ("on_purge", "acme".to_owned(), OrgStatus::Purging),
+        ]
+    );
+    let events = cli_ok(&root, &["org", "events", "acme"]).await;
+    let kinds: Vec<&str> = events["events"].as_array().unwrap().iter().map(|event| event["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["suspended", "resumed", "hidden", "unhidden", "plan", "plan", "deleted", "purging"]);
+    assert_eq!(kinds, event_kinds(&fixture, "acme").await);
+
+    // The ops of later tasks, and the wrong moves: refused, with no change and no hook.
+    let rows = fixture.rows().await;
+    let calls = fixture.hooks.calls().len();
+    cli_refused(&root, &["org", "create", "new", "--plan", "small", "--app", "main", "--owner-email", "o@example.test"], "not_ready").await;
+    cli_refused(&root, &["org", "package", "beta", "install", "some-package"], "not_ready").await;
+    cli_refused(&root, &["shard", "list"], "not_ready").await;
+    cli_refused(&root, &["org", "resume", "acme"], "bad_status").await;
+    cli_refused(&root, &["org", "suspend", "beta"], "bad_status").await;
+    cli_refused(&root, &["org", "hide", "acme"], "bad_status").await;
+    cli_refused(&root, &["org", "plan", "beta", "small", "--now"], "bad_status").await;
+    cli_refused(&root, &["org", "plan", "beta", "gold"], "unknown_plan").await;
+    cli_refused(&root, &["org", "delete", "acme"], "bad_status").await;
+    cli_refused(&root, &["org", "show", "nobody"], "unknown_org").await;
+    cli_refused(&root, &["org", "suspend", "nobody"], "unknown_org").await;
+    assert_eq!(fixture.rows().await, rows, "a refusal changes no row");
+    assert_eq!(fixture.hooks.calls().len(), calls, "a refusal calls no hook");
+    assert_eq!(tree(&root), tree_before, "the ops change only the store");
+}
+
+/// A1: the router as a child process (`ferrobase-router serve --root`): it writes its ready line after the bind of
+/// `admin.sock` (0600), and the CLI changes its store.
+#[tokio::test]
+async fn a1_the_cli_against_a_router_in_a_child() {
+    let parent = private_dir();
+    let root = new_root(&parent);
+    {
+        let store = Store::open(&root).unwrap();
+        let new = NewOrg { slug: "acme".to_owned(), plan: "small".to_owned(), app: "main".to_owned(), hidden: false };
+        store.create_org(new, 5).await.unwrap();
+        store.set_status("acme", OrgStatus::Active).await.unwrap();
+    }
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+        .args(["serve", "--root"])
+        .arg(root.path())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::time::timeout(HANG_GUARD, tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line)).await.expect("a ready line").unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let socket = root.path().join(ADMIN_SOCKET);
+    assert_eq!(ready, json!({"event": "ready", "adminSocket": socket.to_str().unwrap()}));
+    assert_eq!(std::fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o7777, 0o600);
+    let suspended = cli_ok(root.path(), &["org", "suspend", "acme"]).await;
+    assert_eq!(suspended["org"]["status"], "suspended");
+    let shown = cli_ok(root.path(), &["org", "show", "acme"]).await;
+    assert_eq!(shown["org"]["status"], "suspended");
+    child.kill().await.unwrap();
+}
+
+/// A2 (ruling 32, checklist 54): `allowed` takes the router's own uid and root, and refuses each other uid. The
+/// accept path uses it: a router whose own uid is another than the test's refuses the test (the connection closes with
+/// no answer); the twin, a router of the test's uid, answers.
+#[tokio::test]
+async fn a2_the_peer_check() {
+    let own = 1000;
+    assert!(allowed(own, own));
+    assert!(allowed(0, own));
+    for other in [1, 999, 1001, 65_534, u32::MAX] {
+        assert!(!allowed(other, own), "{other}");
+    }
+    assert!(allowed(0, 0));
+    assert!(!allowed(own, 0), "a root router takes only root");
+
+    let test_uid = nix::unistd::geteuid().as_raw();
+    assert_ne!(test_uid, 0, "the test does not run as root");
+    let refused = Fixture::with_uid(test_uid + 1).await;
+    let done = cli(refused.root.path(), &["org", "list"]).await;
+    assert!(!done.ok && done.out.is_null(), "{}", done.out);
+    assert!(done.err.contains("closed"), "{}", done.err);
+    let answer = admin::call(refused.root.path(), &AdminOp::OrgList).await;
+    assert!(answer.is_err(), "{answer:?}");
+
+    let accepted = Fixture::new().await;
+    let answer = admin::call(accepted.root.path(), &AdminOp::OrgList).await.unwrap();
+    assert!(answer.ok, "{answer:?}");
+}
+
+/// A3 (ruling 5, checklist 38): a purge needs `archived` and `--confirm <slug>`; it writes the `purging` row and calls
+/// `on_purge` once. A purged org is not purged again. A router that starts on a store with a `purging` row sets the
+/// resume flag of that org (Task 9 does the delete); the twin, an `archived` org, gets no flag.
+#[tokio::test]
+async fn a3_purge_needs_archived_and_the_confirm() {
+    let fixture = Fixture::new().await;
+    let root = fixture.root.path().to_path_buf();
+    fixture.org("live", OrgStatus::Active).await;
+    fixture.org("paused", OrgStatus::Suspended).await;
+    fixture.org("gone", OrgStatus::Archived).await;
+    fixture.org("kept", OrgStatus::Archived).await;
+    let rows = fixture.rows().await;
+    for slug in ["live", "paused"] {
+        cli_refused(&root, &["org", "purge", slug, "--confirm", slug], "bad_status").await;
+    }
+    cli_refused(&root, &["org", "purge", "gone", "--confirm", "kept"], "confirm_mismatch").await;
+    cli_refused(&root, &["org", "purge", "gone", "--confirm", "GONE"], "confirm_mismatch").await;
+    let empty = admin::call(&root, &AdminOp::OrgPurge { slug: "gone".to_owned(), confirm: String::new() }).await.unwrap();
+    assert_eq!(empty.error.map(|error| error.code), Some("confirm_mismatch".to_owned()));
+    let missing = cli(&root, &["org", "purge", "gone"]).await;
+    assert!(!missing.ok, "the CLI needs --confirm");
+    assert_eq!(fixture.rows().await, rows, "a refused purge changes nothing");
+    assert!(fixture.hooks.calls().is_empty(), "a refused purge calls no hook");
+
+    cli_ok(&root, &["org", "purge", "gone", "--confirm", "gone"]).await;
+    assert_eq!(fixture.row("gone").await.status, OrgStatus::Purging);
+    assert_eq!(fixture.hooks.calls(), [("on_purge", "gone".to_owned(), OrgStatus::Purging)]);
+    cli_refused(&root, &["org", "purge", "gone", "--confirm", "gone"], "bad_status").await;
+    fixture.store.set_purged("kept").await.unwrap();
+    cli_refused(&root, &["org", "purge", "kept", "--confirm", "kept"], "bad_status").await;
+    assert_eq!(fixture.hooks.calls().len(), 1);
+
+    // The next start: the purge that a restart cut goes on.
+    let settings = RouterSettings::load(&root).unwrap();
+    let again =
+        Admin::start(fixture.store.clone(), &settings, Arc::new(Recording::default()), Arc::new(fixture.clock.clone())).await.unwrap();
+    assert_eq!(again.resume_purges(), ["gone".to_owned()]);
+    fixture.store.set_purged("gone").await.unwrap();
+    let after =
+        Admin::start(fixture.store.clone(), &settings, Arc::new(Recording::default()), Arc::new(fixture.clock.clone())).await.unwrap();
+    assert!(after.resume_purges().is_empty(), "no org is purging");
+}
+
+/// The text of an HTTP request to the admin socket with the body `body`.
+fn request(body: &[u8]) -> Vec<u8> {
+    let mut bytes =
+        format!("POST /admin HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len())
+            .into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// The body `{"op":"org.list"}` with spaces after it, `len` bytes in all.
+fn list_body(len: usize) -> Vec<u8> {
+    let mut body = br#"{"op":"org.list"}"#.to_vec();
+    body.resize(len, b' ');
+    body
+}
+
+/// Writes `bytes` on a new connection to `socket` (on its own task, so a server that stops the read does not block
+/// the test), and gives each byte of the answer up to the close.
+async fn exchange(socket: &Path, bytes: Vec<u8>) -> String {
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let _writer = ferrobase_spawn::spawn(async move {
+        // The server can close first: the error of a write is the expected end then.
+        let _ = writer.write_all(&bytes).await;
+        writer
+    });
+    let mut answer = Vec::new();
+    // A reset after a close with unread bytes ends the read too.
+    let _ = tokio::time::timeout(HANG_GUARD, reader.read_to_end(&mut answer)).await.expect("the server ends the answer");
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// The status line of `answer`.
+fn status_of(answer: &str) -> &str {
+    answer.lines().next().unwrap_or_default()
+}
+
+/// A4 (checklist 32): a body over 64 KiB is refused with 413, with a length in the head and in chunks; the twin, a body
+/// of exactly 64 KiB, passes.
+#[tokio::test]
+async fn a4_the_body_limit() {
+    let fixture = Fixture::new().await;
+    assert_eq!(MAX_BODY, 64 * 1024);
+    let ok = exchange(&fixture.socket(), request(&list_body(MAX_BODY))).await;
+    assert_eq!(status_of(&ok), "HTTP/1.1 200 OK", "{ok}");
+    assert!(ok.contains(r#""ok":true"#), "{ok}");
+    let over = exchange(&fixture.socket(), request(&list_body(MAX_BODY + 1))).await;
+    assert_eq!(status_of(&over), "HTTP/1.1 413 Payload Too Large", "{over}");
+    assert!(over.contains("too_large"), "{over}");
+
+    // The same with chunks and no length: the limit holds for each byte that comes.
+    let chunked = |len: usize| {
+        let body = list_body(len);
+        let mut bytes = b"POST /admin HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+        for chunk in body.chunks(4096) {
+            bytes.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            bytes.extend_from_slice(chunk);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(b"0\r\n\r\n");
+        bytes
+    };
+    let ok = exchange(&fixture.socket(), chunked(MAX_BODY)).await;
+    assert_eq!(status_of(&ok), "HTTP/1.1 200 OK", "{ok}");
+    let over = exchange(&fixture.socket(), chunked(MAX_BODY + 1)).await;
+    assert_eq!(status_of(&over), "HTTP/1.1 413 Payload Too Large", "{over}");
+}
+
+/// Connects to the admin socket and waits until the connection's limit of [`REQUEST_TIME`] waits on the test clock.
+async fn connect_and_wait(fixture: &Fixture) -> tokio::net::UnixStream {
+    let stream = tokio::net::UnixStream::connect(fixture.socket()).await.unwrap();
+    tokio::time::timeout(HANG_GUARD, fixture.clock.sleeping(1)).await.expect("the request limit waits");
+    stream
+}
+
+/// A4 (checklist 32): a request that does not come whole in 30 s on the test clock is refused: the router closes the
+/// connection with no answer, also when the head came and the body did not. The twin: a request that comes 1 ms before
+/// the limit gets its answer.
+#[tokio::test]
+async fn a4_the_request_time() {
+    assert_eq!(REQUEST_TIME, Duration::from_secs(30));
+    // Nothing, and a whole head with 26 of the 100 bytes of its body: the router waits for the head before the clock
+    // moves, so the limit holds also while the body comes.
+    for (sent, heads) in [(Vec::new(), 0), (request(&list_body(100))[..120].to_vec(), 1)] {
+        let fixture = Fixture::new().await;
+        let mut stream = connect_and_wait(&fixture).await;
+        stream.write_all(&sent).await.unwrap();
+        tokio::time::timeout(HANG_GUARD, fixture.admin.heads(heads)).await.expect("the router read the head");
+        fixture.clock.advance(REQUEST_TIME);
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut answer)).await.expect("the router closes the connection");
+        assert!(answer.is_empty(), "no answer: {}", String::from_utf8_lossy(&answer));
+    }
+
+    let fixture = Fixture::new().await;
+    let mut stream = connect_and_wait(&fixture).await;
+    fixture.clock.advance(REQUEST_TIME - Duration::from_millis(1));
+    stream.write_all(&request(&list_body(100))).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut answer)).await.expect("an answer").unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    assert_eq!(status_of(&answer), "HTTP/1.1 200 OK", "{answer}");
+}
+
+/// The admin socket refuses a body that is not an op, an unknown field, and another path; the answer has a fixed code.
+#[tokio::test]
+async fn bad_requests_get_a_fixed_code() {
+    let fixture = Fixture::new().await;
+    for (body, code) in [
+        (br#"{"op":"org.drop","slug":"x"}"#.to_vec(), "invalid_request"),
+        (br#"{"op":"org.show","slug":"x","force":true}"#.to_vec(), "invalid_request"),
+        (b"not json".to_vec(), "invalid_request"),
+    ] {
+        let answer = exchange(&fixture.socket(), request(&body)).await;
+        assert_eq!(status_of(&answer), "HTTP/1.1 400 Bad Request", "{answer}");
+        assert!(answer.contains(code), "{answer}");
+    }
+    let other = exchange(&fixture.socket(), b"GET /other HTTP/1.1\r\nhost: localhost\r\n\r\n".to_vec()).await;
+    assert_eq!(status_of(&other), "HTTP/1.1 404 Not Found", "{other}");
+}

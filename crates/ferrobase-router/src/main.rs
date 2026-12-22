@@ -1,33 +1,216 @@
-//! The binary `ferrobase-router`. This part reads and checks the settings and the root directory; the later tasks of
-//! plan 9-2 add the store, the shards, the front and the commands.
-use std::{path::PathBuf, process::ExitCode};
-
-use clap::Parser;
-use ferrobase_router::{
-    root::Root,
-    settings::{HostSystem, RouterSettings},
+//! The binary `ferrobase-router`: `serve` runs the router; `org …` and `shard …` are the CLI of the operator, which sends
+//! one op to the admin socket `<root>/control/admin.sock` of a running router (ruling 32: run it as the router's user
+//! or as root).
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
 };
+
+use clap::{Parser, Subcommand};
+use ferrobase_router::admin::{self, AdminOp, PackageCommand};
 
 /// The router of many orgs.
 #[derive(Parser)]
 #[command(name = "ferrobase-router", version)]
 struct Args {
     /// The root directory: `router.toml`, the control database and the directories of the orgs and the shards.
-    #[arg(long)]
-    root: PathBuf,
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
 }
 
-fn main() -> ExitCode {
-    let args = Args::parse();
-    let checked = RouterSettings::load(&args.root)
-        .map_err(|error| error.to_string())
-        .and_then(|settings| settings.check_uids(&HostSystem).map_err(|error| error.to_string()))
-        .and_then(|mode| Root::check(&args.root, mode).map_err(|error| error.to_string()));
-    match checked {
-        Ok(_) => ExitCode::SUCCESS,
+#[derive(Subcommand)]
+enum Command {
+    /// Runs the router until SIGTERM or SIGINT.
+    Serve,
+    /// The orgs.
+    Org {
+        #[command(subcommand)]
+        op: OrgCommand,
+    },
+    /// The shards.
+    Shard {
+        #[command(subcommand)]
+        op: ShardCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrgCommand {
+    /// Makes an org and its first superuser.
+    Create {
+        /// The slug: the host label and the directory name of the org.
+        slug: String,
+        /// The plan (a section `[plans.<name>]` of `router.toml`).
+        #[arg(long)]
+        plan: String,
+        /// The app (a key of `[apps]` of `router.toml`).
+        #[arg(long)]
+        app: String,
+        /// The address of the first superuser.
+        #[arg(long)]
+        owner_email: String,
+    },
+    /// Each org.
+    List,
+    /// One org.
+    Show {
+        /// The slug.
+        slug: String,
+    },
+    /// Closes an active org; it does not open until `org resume`.
+    Suspend {
+        /// The slug.
+        slug: String,
+    },
+    /// Lets a suspended org open again.
+    Resume {
+        /// The slug.
+        slug: String,
+    },
+    /// Hides an org (a drill org): the front gives it the 404 page.
+    Hide {
+        /// The slug.
+        slug: String,
+    },
+    /// Shows a hidden org again.
+    Unhide {
+        /// The slug.
+        slug: String,
+    },
+    /// Archives an org and closes it; its directory stays until `org purge`. The slug is never free again.
+    Delete {
+        /// The slug.
+        slug: String,
+    },
+    /// Deletes the directory of an archived org, with its local backups.
+    Purge {
+        /// The slug.
+        slug: String,
+        /// The slug again, to confirm the delete.
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Gives an org another plan.
+    Plan {
+        /// The slug.
+        slug: String,
+        /// The name of the new plan.
+        plan: String,
+        /// Applies the plan now: the router closes the org, builds it and opens it, so the org is offline for the build.
+        #[arg(long)]
+        now: bool,
+    },
+    /// Runs a package operation on an org; the org is offline for the operation.
+    Package {
+        /// The slug.
+        slug: String,
+        /// The command.
+        #[arg(value_enum)]
+        command: PackageCommand,
+        /// The package specs (for `grant` and `revoke`: `<package:capability>`).
+        specs: Vec<String>,
+        /// Grants a capability: `<package:capability>`.
+        #[arg(long = "grant")]
+        grants: Vec<String>,
+        /// Grants each capability that the packages ask for.
+        #[arg(long)]
+        grant_all: bool,
+        /// Shows the plan of the operation and changes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Permits an operation that deletes data.
+        #[arg(long)]
+        allow_data_loss: bool,
+        /// Permits an operation when the files of a package are gone.
+        #[arg(long)]
+        files_gone: bool,
+    },
+    /// The events of an org.
+    Events {
+        /// The slug.
+        slug: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ShardCommand {
+    /// Each shard.
+    List,
+}
+
+/// The admin op of an `org` command.
+fn org_op(command: OrgCommand) -> AdminOp {
+    match command {
+        OrgCommand::Create { slug, plan, app, owner_email } => AdminOp::OrgCreate { slug, plan, app, owner_email },
+        OrgCommand::List => AdminOp::OrgList,
+        OrgCommand::Show { slug } => AdminOp::OrgShow { slug },
+        OrgCommand::Suspend { slug } => AdminOp::OrgSuspend { slug },
+        OrgCommand::Resume { slug } => AdminOp::OrgResume { slug },
+        OrgCommand::Hide { slug } => AdminOp::OrgHide { slug },
+        OrgCommand::Unhide { slug } => AdminOp::OrgUnhide { slug },
+        OrgCommand::Delete { slug } => AdminOp::OrgDelete { slug },
+        OrgCommand::Purge { slug, confirm } => AdminOp::OrgPurge { slug, confirm },
+        OrgCommand::Plan { slug, plan, now } => AdminOp::OrgPlan { slug, plan, now },
+        OrgCommand::Package { slug, command, specs, grants, grant_all, dry_run, allow_data_loss, files_gone } => {
+            AdminOp::OrgPackage { slug, command, specs, grants, grant_all, dry_run, allow_data_loss, files_gone }
+        }
+        OrgCommand::Events { slug } => AdminOp::OrgEvents { slug },
+    }
+}
+
+/// Sends `op` to the router of `root`: the result as JSON on stdout, or the error on stderr.
+async fn send(root: &Path, op: AdminOp) -> ExitCode {
+    match admin::call(root, &op).await {
+        Ok(answer) if answer.ok => {
+            let result = answer.result.unwrap_or_default();
+            println!("{}", serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()));
+            ExitCode::SUCCESS
+        }
+        Ok(answer) => {
+            let (code, message) = answer.error.map_or_else(|| ("unknown".to_owned(), String::new()), |error| (error.code, error.message));
+            eprintln!("ferrobase-router: {code}: {message}");
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("ferrobase-router: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Runs `command` for the root `root`.
+async fn run(root: &Path, command: Command) -> ExitCode {
+    match command {
+        Command::Serve => match ferrobase_router::serve::run(root).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("ferrobase-router: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Org { op } => send(root, org_op(op)).await,
+        Command::Shard { op: ShardCommand::List } => send(root, AdminOp::ShardList).await,
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let Some(root) = args.root else {
+        eprintln!("ferrobase-router: --root <dir> is required");
+        return ExitCode::FAILURE;
+    };
+    if !root.is_absolute() {
+        eprintln!("ferrobase-router: the root {} is not an absolute path", root.display());
+        return ExitCode::FAILURE;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("ferrobase-router: cannot start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(run(&root, args.command))
 }
