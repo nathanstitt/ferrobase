@@ -564,6 +564,26 @@ fn open_proxy_ranges_are_named_and_unknown_package_keys_are_refused() {
     load(&layers(&[], &[], &[], json!({ "ferrobase": known })));
 }
 
+/// A refusal of a mistake in the configuration is `invalid_config` (400), not a fault of the storage.
+#[test]
+fn a_mistake_in_the_configuration_is_invalid_config() {
+    let cases = [
+        layers(&[("auth.passwordMinLength", "many")], &[], &[], Value::Null),
+        layers(&[], &[], &[], json!({ "ferrobase": { "nope": 1 } })),
+        layers(&[], &[], &[], json!({ "ferrobase": [] })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "http": 1 } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "http": { "nope": 1 } } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "auth": { "nope": 1 } } })),
+        layers(&[], &[], &[], package(json!({ "secretKey": "x" }))),
+        layers(&[("secretKey", "x")], &[], &[], Value::Null),
+        layers(&[], &[], &[], json!({ "ferrobase": { "http": { "publicUrl": "https://other.example.test" } } })),
+    ];
+    for each in &cases {
+        let Err(error) = AuthSettings::load(each, &AuthSettings::test_registry()) else { panic!("the settings were taken") };
+        assert_eq!((error.code, error.status), ("invalid_config", 400), "{}", error.message);
+    }
+}
+
 /// Fix G: the keys of `ferrobase` in package.json that other parts of Ferrobase read (`pkg`, `iosBundleId`, `seed`)
 /// do not stop the load, and a `ferrobase` that is not an object is refused.
 #[test]
