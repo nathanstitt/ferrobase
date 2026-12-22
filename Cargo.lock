@@ -2289,6 +2289,7 @@ dependencies = [
 name = "ferrobase-testlog"
 version = "0.0.1"
 dependencies = [
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
