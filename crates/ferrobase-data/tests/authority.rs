@@ -477,6 +477,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
+    ("server_read::Database::find_records_within", Bound::Authority),
     ("server_read::Database::find_records_expanded", Bound::Authority),
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
