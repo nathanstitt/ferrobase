@@ -287,6 +287,8 @@ fn client_of(ctx: &Ctx, decl: &PackageDecl, config: &BTreeMap<String, ConfigKey>
             .collect(),
         help: client.help.map(str::to_string),
         help_tokens,
+        slot_types: BTreeMap::new(),
+        slots: BTreeMap::new(),
     };
     check_client(ctx, &parts, config)?;
     let native_modules = check_native_modules(ctx, client.native_modules.iter().map(|module| (*module).to_string()).collect())?;

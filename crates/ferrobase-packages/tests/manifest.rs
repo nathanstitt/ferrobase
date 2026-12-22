@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use ferrobase_packages::manifest::{CompiledManifest, ManifestError, compile_js};
+use ferrobase_packages::manifest::{CompiledManifest, ManifestError, SlotEntry, compile_js};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -88,7 +88,7 @@ fn the_compiled_form() {
     let manifest = run(&dir, &base()).expect("compiles");
     assert_eq!(
         manifest.to_json().expect("json"),
-        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{}},"nativeModules":[]}"#
+        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{}},"nativeModules":[]}"#
     );
 
     let bare = ok(&base());
@@ -109,7 +109,10 @@ fn the_client_directories_have_defaults() {
     assert_eq!(manifest.client.routes.as_deref(), Some("routes"));
     assert_eq!(manifest.client.help.as_deref(), Some("help"));
     let json = manifest.to_json().expect("json");
-    assert!(json.contains(r#""client":{"routes":"routes","nav":null,"settings":[],"help":"help","helpTokens":{}}"#), "{json}");
+    assert!(
+        json.contains(r#""client":{"routes":"routes","nav":null,"settings":[],"help":"help","helpTokens":{},"slotTypes":{},"slots":{}}"#),
+        "{json}"
+    );
 }
 
 #[test]
@@ -134,7 +137,7 @@ fn help_tokens_name_a_string_setting() {
     let tokens = |value: Value| with(&[("config", config.clone()), ("secrets", secrets.clone()), ("client", json!({"helpTokens": value}))]);
     let manifest = ok(&tokens(json!({"mail-host": {"setting": "mailHost"}})));
     let json = manifest.to_json().expect("json");
-    assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}}}"#), "{json}");
+    assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}},"slotTypes":{},"slots":{}}"#), "{json}");
 
     let field = |value: Value| refused(&tokens(value), "manifest_client").field;
     assert_eq!(field(json!({"server-host": {"setting": "mailHost"}})), "client.helpTokens.server-host");
@@ -348,6 +351,98 @@ fn client() {
     refused(&client(json!({"nav": {"label": "", "icon": "users", "order": 1}})), "manifest_client");
     refused(&client(json!({"nav": {"label": "x".repeat(65), "icon": "users", "order": 1}})), "manifest_client");
     ok(&client(json!({"nav": {"label": "x".repeat(64), "icon": "users", "order": -1}})));
+}
+
+#[test]
+fn client_slots_compile_and_round_trip() {
+    let value = with(&[(
+        "client",
+        json!({
+            "slotTypes": {"searchAdapters": "lib/search#SearchAdapter"},
+            "slots": {"core.searchAdapters": "lib/a", "core.setupSteps": ["setup/a", {"module": "setup/b", "order": -5}]},
+        }),
+    )]);
+    let manifest = ok(&value);
+    let entry = |module: &str, order| SlotEntry { module: module.to_string(), order };
+    assert_eq!(manifest.client.slot_types.get("searchAdapters").map(String::as_str), Some("lib/search#SearchAdapter"));
+    assert_eq!(manifest.client.slots.get("core.searchAdapters"), Some(&vec![entry("lib/a", 0)]));
+    assert_eq!(manifest.client.slots.get("core.setupSteps"), Some(&vec![entry("setup/a", 0), entry("setup/b", -5)]));
+
+    let text = manifest.to_json().expect("json");
+    let compiled = r#""slotTypes":{"searchAdapters":"lib/search#SearchAdapter"},"slots":{"core.searchAdapters":[{"module":"lib/a","order":0}],"core.setupSteps":[{"module":"setup/a","order":0},{"module":"setup/b","order":-5}]}"#;
+    assert!(text.contains(compiled), "{text}");
+    let back: CompiledManifest = serde_json::from_str(&text).expect("parses");
+    assert_eq!(back, manifest);
+}
+
+#[test]
+fn client_slot_values_are_checked() {
+    let client = |value: Value| with(&[("client", value)]);
+    let field = |value: Value| refused(&value, "manifest_client").field;
+
+    let types = |name: &str, target: &str| client(json!({"slotTypes": { name: target }}));
+    let long_name = format!("a{}", "b".repeat(64));
+    for name in ["Search", "a-b", "1a", "", long_name.as_str()] {
+        assert_eq!(field(types(name, "lib/search#T")), format!("client.slotTypes.{name}"), "{name:?}");
+    }
+    ok(&types(&format!("a{}", "B".repeat(63)), "lib/search#T"));
+    let long_type = format!("lib/search#{}", "T".repeat(129));
+    for target in [
+        "lib/search",
+        "lib/search#1x",
+        "lib/search#",
+        "#T",
+        "lib/.hidden/search#T",
+        "node_modules/x#T",
+        "../search#T",
+        "lib/../search#T",
+        "/lib/search#T",
+        "lib/search#T#U",
+        "lib/search#a-b",
+        long_type.as_str(),
+    ] {
+        assert_eq!(field(types("search", target)), "client.slotTypes.search", "{target:?}");
+    }
+    ok(&types("search", &format!("lib/search#{}", "T".repeat(128))));
+    ok(&types("search", "lib/search#$_x9"));
+    let many: serde_json::Map<String, Value> = (0..65).map(|n| (format!("s{n}"), json!("lib/search#T"))).collect();
+    assert_eq!(field(client(json!({ "slotTypes": Value::Object(many.clone()) }))), "client.slotTypes");
+    let most: serde_json::Map<String, Value> = many.into_iter().take(64).collect();
+    ok(&client(json!({ "slotTypes": Value::Object(most) })));
+
+    let slots = |value: Value| client(json!({ "slots": value }));
+    for key in ["Core.x", "core.", "core.x.y", "core", ".x", "app.x", "core.X", "core.a-b"] {
+        assert_eq!(field(slots(json!({ key: "lib/a" }))), format!("client.slots.{key}"), "{key:?}");
+    }
+    let many: serde_json::Map<String, Value> = (0..65).map(|n| (format!("core.s{n}"), json!("lib/a"))).collect();
+    assert_eq!(field(slots(Value::Object(many.clone()))), "client.slots");
+    let most: serde_json::Map<String, Value> = many.into_iter().take(64).collect();
+    ok(&slots(Value::Object(most)));
+
+    let entries = |value: Value| slots(json!({ "core.steps": value }));
+    assert_eq!(field(entries(json!("../a"))), "client.slots.core.steps[0].module");
+    assert_eq!(field(entries(json!(["a", ".hidden/b"]))), "client.slots.core.steps[1].module");
+    assert_eq!(field(entries(json!(["a", "node_modules/b"]))), "client.slots.core.steps[1].module");
+    assert_eq!(field(entries(json!(["a", ""]))), "client.slots.core.steps[1].module");
+    assert_eq!(field(entries(json!(["a", "a"]))), "client.slots.core.steps[1].module");
+    assert_eq!(field(entries(json!(["a", {"module": "a", "order": 3}]))), "client.slots.core.steps[1].module");
+    assert_eq!(field(entries(json!({"module": "a", "order": 1_000_001}))), "client.slots.core.steps[0].order");
+    assert_eq!(field(entries(json!(["b", {"module": "a", "order": -1_000_001}]))), "client.slots.core.steps[1].order");
+    ok(&entries(json!([{"module": "a", "order": 1_000_000}, {"module": "b", "order": -1_000_000}])));
+    let list = |count: usize| entries(Value::Array((0..count).map(|n| json!(format!("lib/e{n}"))).collect()));
+    ok(&list(16));
+    assert_eq!(field(list(17)), "client.slots.core.steps");
+}
+
+#[test]
+fn a_slot_form_error_is_a_field_error() {
+    let entries = |value: Value| with(&[("client", json!({ "slots": { "core.steps": value } }))]);
+    for value in [json!({"module": "a", "x": 1}), json!({"module": "a", "order": "x"}), json!([{"module": "a", "order": 1.5}]), json!(5)] {
+        let error = refused(&entries(value.clone()), "manifest_field");
+        assert_eq!(error.field, "client.slots.core.steps", "{value}: {error}");
+    }
+    let error = refused(&with(&[("client", json!({ "slotTypes": { "search": 1 } }))]), "manifest_field");
+    assert_eq!(error.field, "client.slotTypes.search", "{error}");
 }
 
 #[test]
