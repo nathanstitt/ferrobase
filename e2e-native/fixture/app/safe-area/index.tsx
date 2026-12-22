@@ -6,13 +6,15 @@ import { Text, View } from 'react-native'
 import { useSafeAreaInsets as useNpmInsets } from 'react-native-safe-area-context'
 import { log } from '../../lib/app-log'
 
+const centered = { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 } as const
+
 export default function SafeAreaStack() {
     const same = useNpmInsets() === useOneInsets()
     useEffect(() => {
         log(`safe-area same=${same}`)
     }, [same])
     return (
-        <View nativeID="MARKER_SAFE_AREA_STACK" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_SAFE_AREA_STACK" style={centered}>
             <Text testID="safe-area-stack">stack:ok</Text>
             <Link testID="go-safe-area-tabs" href="/safe-area-tabs">
                 <Text>Tabs</Text>

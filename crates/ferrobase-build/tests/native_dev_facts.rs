@@ -23,7 +23,7 @@ const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
 /// The one client id of part A (plan, Task 2).
 const CLIENT: &str = "spike";
 
-/// The marker text of each route file of `e2e-native/fixture/app`.
+/// The marker text of each route file with a marker of `e2e-native/fixture/app`.
 const MARKERS: [(&str, &str); 17] = [
     ("app/_layout.tsx", "MARKER_LAYOUT"),
     ("app/assets.tsx", "MARKER_ASSETS"),

@@ -616,7 +616,8 @@ impl NativePlugin {
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         match ctx.resolve(&target.display().to_string(), Some(&origin), Some(options)).await? {
             Ok(resolved) => {
-                // As the main path: the dev graph gets the edge before the checks, so a failed check keeps it.
+                // As the web hook: the dev graph gets the edge before the checks. An edge to a refused target only
+                // causes a rebuild when that file changes.
                 self.record(importer, args.specifier, resolved.id.as_str());
                 if self.is_server_file(resolved.id.as_str()) {
                     return Err(self.refuse(importer, args.specifier));

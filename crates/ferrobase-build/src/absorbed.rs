@@ -72,6 +72,7 @@ impl AbsorbedAliases {
                 Ok(found) if found.is_file() => {
                     aliases.insert((*name).to_owned(), target);
                 }
+                // Not a file (for example a directory): not One's copy, so no alias and the npm copy stays (R3).
                 Ok(_) => {}
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
                 Err(error) => return Err(io("read", path_from(app, &target))(error)),

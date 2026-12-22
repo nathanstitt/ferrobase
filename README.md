@@ -794,7 +794,7 @@ The inputs, one line each:
 - each pnpm patch (`patchedDependencies`) of React Native or of a package with native code, from the app and from the pnpm workspace root above it;
 - each file that the app lists in `ferrobase.nativeFiles` of `package.json` (see "The `ferrobase` key of `package.json`").
 
-Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). One's `react-native-config.cjs` turns off the native code of a package that One absorbs (`react-native-safe-area-context`); when the app does not list that package, it is not an input. On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
+Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). One's `react-native-config.cjs` turns off the native code of a package that One absorbs (`react-native-safe-area-context`); when the app does not list that package, it is not an input. When the app lists that package only in `peerDependencies`, the bundle gets One's copy and One turns off the native code of the package, but the fingerprint reads the installed package as an input. On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
 
 ### Styles on native
 
