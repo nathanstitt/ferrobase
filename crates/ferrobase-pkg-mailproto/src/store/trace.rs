@@ -3,6 +3,14 @@
 //! An `Authentication-Results` header that a sender wrote with our `authserv-id` would look like a result of this
 //! server, so it is removed before the store (RFC 8601, section 5). It is the only change of the received bytes (spec
 //! ruling 4). The scan reads the top header block once, with `get` for each byte; it does not panic on any input.
+//!
+//! The scan finds the fields as mail-parser 1.0.6 finds them (`parser/header_block.rs`), so that the store, the index
+//! and the parse agree on which headers there are:
+//! - A line ends at LF only. A CR is white space inside a line.
+//! - At the start of a field, SP, HT, CR and FF are skipped. When an LF comes next, the header block ends there.
+//! - A field ends at an LF that is not followed by SP or HT.
+//! - When the first line of a field has no colon, the name is looked for again at the start of each next line of the
+//!   field (after its white space). A line of only white space there ends the header block.
 
 use std::borrow::Cow;
 
@@ -10,33 +18,27 @@ use std::borrow::Cow;
 const AUTHENTICATION_RESULTS: &[u8] = b"Authentication-Results";
 
 /// The raw message without each `Authentication-Results` header of its top header block whose `authserv-id` is
-/// `authserv_id` (ASCII case is ignored; a folded header is one header). The body and every other header stay as they
-/// are. Input with no such header is given back borrowed, not copied.
+/// `authserv_id` (ASCII case is ignored; a folded header is one header). Each removal is a whole field, from the start
+/// of its line to its final LF, so no CR is left next to the bytes after it. The body and every other header stay as
+/// they are. Input with no such header is given back borrowed, not copied.
 pub fn strip_own_auth_results<'a>(raw: &'a [u8], authserv_id: &str) -> Cow<'a, [u8]> {
     if authserv_id.is_empty() {
         return Cow::Borrowed(raw);
     }
     let mut removed: Vec<(usize, usize)> = Vec::new();
-    // The SMTP DATA path (mail-3) gives CRLF lines. A bare CR also ends a line here, so that a sender cannot hide a
-    // header with our id behind a bare CR from a reader that splits lines at CR.
-    let mut at = 0;
-    while at < raw.len() {
-        let line_end = next_line(raw, at);
-        let line = raw.get(at..line_end).unwrap_or_default();
-        if line == b"\n" || line == b"\r\n" {
-            break;
+    let mut line = 0;
+    while let Some(field_start) = field_start(raw, line) {
+        let field_end = field_end(raw, field_start);
+        match named_line(raw, line, field_start, field_end) {
+            Named::Field { line_start, colon } => {
+                if is_ours(raw.get(line_start..field_end).unwrap_or_default(), colon, authserv_id.as_bytes()) {
+                    removed.push((line_start, field_end));
+                }
+            }
+            Named::BlockEnd => break,
+            Named::None => {}
         }
-        // The field goes on over each next line that starts with white space (RFC 5322, section 2.2.3).
-        let mut field_end = line_end;
-        while matches!(raw.get(field_end), Some(b' ' | b'\t')) {
-            field_end = next_line(raw, field_end);
-        }
-        if let Some(field) = raw.get(at..field_end)
-            && is_ours(field, authserv_id.as_bytes())
-        {
-            removed.push((at, field_end));
-        }
-        at = field_end;
+        line = field_end;
     }
     if removed.is_empty() {
         return Cow::Borrowed(raw);
@@ -51,26 +53,88 @@ pub fn strip_own_auth_results<'a>(raw: &'a [u8], authserv_id: &str) -> Cow<'a, [
     Cow::Owned(out)
 }
 
-/// The offset after the line end (LF, CRLF or a bare CR) of the line that starts at `at` (the end of the input when the
-/// line has none).
-fn next_line(raw: &[u8], at: usize) -> usize {
-    let Some(end) = raw.get(at..).and_then(|rest| rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'))) else {
-        return raw.len();
-    };
-    let end = at.saturating_add(end);
-    match (raw.get(end), raw.get(end.saturating_add(1))) {
-        (Some(b'\r'), Some(b'\n')) => end.saturating_add(2),
-        _ => end.saturating_add(1),
+/// Whether the byte is white space at the start of a field line (mail-parser's `is_line_space`).
+fn is_line_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\x0c')
+}
+
+/// The offset of the first byte after the white space at `line`; `None` at the end of the input or of the header block
+/// (an LF after the white space).
+fn field_start(raw: &[u8], line: usize) -> Option<usize> {
+    let rest = raw.get(line..)?;
+    let skip = rest.iter().take_while(|byte| is_line_space(**byte)).count();
+    match rest.get(skip) {
+        None | Some(b'\n') => None,
+        Some(_) => Some(line.saturating_add(skip)),
     }
 }
 
-/// Whether the field is `Authentication-Results` with the id `ours`.
-fn is_ours(field: &[u8], ours: &[u8]) -> bool {
-    let Some(colon) = field.iter().position(|byte| *byte == b':') else {
-        return false;
+/// The offset after the LF that ends the field at `from` (an LF not followed by SP or HT); the end of the input when
+/// there is none.
+fn field_end(raw: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while let Some(lf) = raw.get(at..).and_then(|rest| rest.iter().position(|byte| *byte == b'\n')) {
+        let after = at.saturating_add(lf).saturating_add(1);
+        if !matches!(raw.get(after), Some(b' ' | b'\t')) {
+            return after;
+        }
+        at = after;
+    }
+    raw.len()
+}
+
+/// Where the name of a field is.
+enum Named {
+    /// A name at `colon` bytes after `line_start` (the start of its line).
+    Field { line_start: usize, colon: usize },
+    /// A line of only white space in a field with no name: the header block ends.
+    BlockEnd,
+    /// No name in the field: the field is skipped.
+    None,
+}
+
+/// The name of the field `field_start..field_end`, whose first line starts at `line`.
+fn named_line(raw: &[u8], line: usize, field_start: usize, field_end: usize) -> Named {
+    let mut next = match colon(raw.get(field_start..field_end).unwrap_or_default()) {
+        Ok(colon) => return Named::Field { line_start: line, colon: colon.saturating_add(field_start.saturating_sub(line)) },
+        Err(next_line) => field_start.saturating_add(next_line),
     };
-    let name = field.get(..colon).unwrap_or_default().trim_ascii();
-    name.eq_ignore_ascii_case(AUTHENTICATION_RESULTS)
+    while next < field_end {
+        let rest = raw.get(next..field_end).unwrap_or_default();
+        let skip = rest.iter().take_while(|byte| is_line_space(**byte)).count();
+        match rest.get(skip) {
+            None => return Named::None,
+            Some(b'\n') => return Named::BlockEnd,
+            Some(_) => {}
+        }
+        let start = next.saturating_add(skip);
+        match colon(raw.get(start..field_end).unwrap_or_default()) {
+            Ok(colon) => return Named::Field { line_start: next, colon: colon.saturating_add(skip) },
+            Err(next_line) => next = start.saturating_add(next_line),
+        }
+    }
+    Named::None
+}
+
+/// The offset of the colon after the name at the start of `field` (leading colons belong to the name); else the offset
+/// after the first LF (an LF comes before any colon), or the length of `field`.
+fn colon(field: &[u8]) -> Result<usize, usize> {
+    let lead = field.iter().take_while(|byte| **byte == b':').count();
+    let rest = field.get(lead..).unwrap_or_default();
+    match rest.iter().position(|byte| matches!(byte, b':' | b'\n')) {
+        Some(at) if rest.get(at) == Some(&b':') => Ok(lead.saturating_add(at)),
+        Some(at) => Err(lead.saturating_add(at).saturating_add(1)),
+        None => Err(field.len()),
+    }
+}
+
+/// Whether the field (from the start of its line, with the name's colon at `colon`) is `Authentication-Results` with
+/// the id `ours`.
+fn is_ours(field: &[u8], colon: usize, ours: &[u8]) -> bool {
+    let name = field.get(..colon).unwrap_or_default();
+    let name = name.trim_ascii_start();
+    let end = name.iter().rposition(|byte| !matches!(byte, b' ' | b'\t')).map_or(0, |last| last.saturating_add(1));
+    name.get(..end).unwrap_or_default().eq_ignore_ascii_case(AUTHENTICATION_RESULTS)
         && authserv_id(field.get(colon.saturating_add(1)..).unwrap_or_default()).is_some_and(|id| id.eq_ignore_ascii_case(ours))
 }
 

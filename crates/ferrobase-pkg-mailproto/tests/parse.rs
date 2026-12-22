@@ -1,8 +1,8 @@
 //! The parse of a message into its index and part list (plan mail-2, Task 5; spec 9.4, 10.1, 10.2, 10.4).
 //!
 //! Every input is hostile mail: no panic, every range inside the input, every limit kept. The messages are the files of
-//! `tests/fixtures/` (see `SOURCES.md`) and a few small texts that a test builds. P6 uses random part sizes and prints
-//! its seed (set `MAILPROTO_PARSE_SEED` to run one seed again).
+//! `tests/fixtures/` (see `SOURCES.md`) and a few small texts that a test builds. P6 (random part sizes) and P10b (random
+//! header blocks) print their seed (set `MAILPROTO_PARSE_SEED` to run one seed again).
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -284,6 +284,16 @@ fn next(state: &mut u64) -> u64 {
     state.wrapping_mul(0x2545_f491_4f6c_dd1d)
 }
 
+/// The seed of a random test, printed: `MAILPROTO_PARSE_SEED`, else the clock.
+fn seed(test: &str) -> u64 {
+    let seed = std::env::var("MAILPROTO_PARSE_SEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or_else(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        u64::try_from(now.as_nanos() & u128::from(u64::MAX)).unwrap_or(1) | 1
+    });
+    println!("{test}: seed {seed}");
+    seed
+}
+
 /// P6: the part list stops at `max_parts`, and the parser stops there too (`MessageParser::max_parts`).
 #[test]
 fn parts_stop_at_the_limit() {
@@ -301,11 +311,7 @@ fn parts_stop_at_the_limit() {
     assert_eq!(wide.parts.len(), 300);
     assert_eq!(range(&raw, wide.parts[255].body), b"p256");
 
-    let seed = std::env::var("MAILPROTO_PARSE_SEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or_else(|| {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        u64::try_from(now.as_nanos() & u128::from(u64::MAX)).unwrap_or(1) | 1
-    });
-    println!("parts_stop_at_the_limit: seed {seed}");
+    let seed = seed("parts_stop_at_the_limit");
     let mut state = seed;
     let mut raw = b"Subject: many\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n".to_vec();
     for n in 0..10_000 {
@@ -399,11 +405,96 @@ fn our_auth_results_are_removed() {
     // CRLF line ends, a quoted id, and the last header of the block.
     let crlf = b"Subject: s\r\nAuthentication-Results: \"mx.example.test\"; none\r\n\r\nbody\r\n";
     assert_eq!(strip_own_auth_results(crlf, "mx.example.test").as_ref(), b"Subject: s\r\n\r\nbody\r\n");
-    // A bare CR ends a line: our header after it does not hide in the header before it.
-    let bare_cr = b"Subject: s\rAuthentication-Results: mx.example.test; spf=pass\r\n\r\nbody\r\n";
-    assert_eq!(strip_own_auth_results(bare_cr, "mx.example.test").as_ref(), b"Subject: s\r\r\nbody\r\n");
+    // Lines end at LF only, as in mail-parser: a CR is white space. Each case also holds for mail-parser (P10b).
+    let strip = |raw: &'static [u8]| strip_own_auth_results(raw, "mx.example.test");
+    let c2: &[u8] =
+        b"X: a\rAuthentication-Results: mx.example.test; x\r\n\nAuthentication-Results: mx.example.test; dkim=pass\r\n\r\nbody\r\n";
+    assert_eq!(String::from_utf8_lossy(&strip(c2)), String::from_utf8_lossy(c2), "C2: the second header is in the body");
+    assert!(matches!(strip(c2), Cow::Borrowed(_)));
+    let c1 = b"Subject: s\r\r\nAuthentication-Results: mx.example.test; dkim=pass\r\n\r\nbody\r\n";
+    assert_eq!(String::from_utf8_lossy(&strip(c1)), "Subject: s\r\r\n\r\nbody\r\n", "C1: CR CR LF ends one line, not the block");
+    let bare_cr: &[u8] = b"Subject: s\rAuthentication-Results: mx.example.test; spf=pass\r\n\r\nbody\r\n";
+    assert!(matches!(strip(bare_cr), Cow::Borrowed(_)), "after a bare CR it is the subject, not a field");
+    let cr_space: &[u8] = b"Subject: s\r Authentication-Results: mx.example.test; x\r\n\r\nbody\r\n";
+    assert!(matches!(strip(cr_space), Cow::Borrowed(_)), "after CR SP it is the subject, not a field");
+    let line_cr_space = b"Subject: s\r\n\r Authentication-Results: mx.example.test; x\r\n\r\nbody\r\n";
+    assert_eq!(strip(line_cr_space).as_ref(), b"Subject: s\r\n\r\nbody\r\n", "a line that starts with CR SP has a field");
     // Input with none of our headers is not copied.
     let plain = fixture("plain.eml");
     assert!(matches!(strip_own_auth_results(&plain, "mx.example.test"), Cow::Borrowed(_)));
     assert!(matches!(strip_own_auth_results(b"", "mx.example.test"), Cow::Borrowed(_)));
+}
+
+/// The `authserv-id` of a results value as the random cases of P10b write it: a token after white space.
+fn written_id(value: &[u8]) -> &[u8] {
+    let start = value.iter().position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n')).unwrap_or(value.len());
+    let rest = value.get(start..).unwrap_or_default();
+    let end = rest.iter().position(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'(')).unwrap_or(rest.len());
+    rest.get(..end).unwrap_or_default()
+}
+
+/// One header that mail-parser shows: the name in lower case, and the raw value.
+type ShownHeader = (String, Vec<u8>);
+
+/// The top headers that mail-parser shows, and the body; `None` when it gives no message.
+fn shown(raw: &[u8]) -> Option<(Vec<ShownHeader>, Vec<u8>)> {
+    let message = MessageParser::new().parse(raw)?;
+    let root = message.root();
+    let headers = root.headers().iter().map(|header| (header.raw_name().to_ascii_lowercase(), header.raw_value().to_vec())).collect();
+    Some((headers, root.root_part().raw_body().to_vec()))
+}
+
+/// P10b: random header blocks of fields, bare CR, LF, CRLF, folds, and results headers of our id and of another id.
+/// After the strip, mail-parser shows no results header of our id, and it shows every other header and the body as it
+/// did before.
+#[test]
+fn our_auth_results_go_for_mail_parser_too() {
+    const OURS: &str = "mx.example.test";
+    const PIECES: [&[u8]; 17] = [
+        b"no colon here",
+        b"\x0c",
+        b":",
+        b"Subject: s",
+        b"X-A: a",
+        b"Received: from relay",
+        b"Authentication-Results: mx.example.test; spf=pass",
+        b"authentication-results :MX.Example.Test; dkim=pass",
+        b"Authentication-Results:\r\n mx.example.test; dmarc=pass",
+        b"Authentication-Results: other.test; dkim=pass",
+        b"\r",
+        b"\n",
+        b"\r\n",
+        b"\r\n ",
+        b"\n\t",
+        b" ",
+        b"\r ",
+    ];
+    let seed = seed("our_auth_results_go_for_mail_parser_too");
+    let mut state = seed;
+    let mut stripped_cases = 0;
+    for case in 0..20_000 {
+        let mut raw = Vec::new();
+        let pieces = 1 + next(&mut state) % 12;
+        for _ in 0..pieces {
+            let pick = usize::try_from(next(&mut state) % 17).unwrap_or(0);
+            raw.extend_from_slice(PIECES[pick]);
+        }
+        raw.extend_from_slice(b"\r\n\r\nbody\r\nAuthentication-Results: mx.example.test; in the body\r\n");
+        let out = strip_own_auth_results(&raw, OURS);
+        let Some((before, body_before)) = shown(&raw) else {
+            continue;
+        };
+        let (after, body_after) = shown(&out).unwrap_or_else(|| panic!("seed {seed} case {case}: no message after the strip"));
+        let ours =
+            |(name, value): &(String, Vec<u8>)| name == "authentication-results" && written_id(value).eq_ignore_ascii_case(OURS.as_bytes());
+        let context = || format!("seed {seed} case {case}: {:?} -> {:?}", String::from_utf8_lossy(&raw), String::from_utf8_lossy(&out));
+        assert!(!after.iter().any(ours), "our header is still shown; {}", context());
+        let others: Vec<_> = before.iter().filter(|header| !ours(header)).collect();
+        assert_eq!(others, after.iter().collect::<Vec<_>>(), "the other headers; {}", context());
+        assert_eq!(body_before, body_after, "the body; {}", context());
+        if before.iter().any(ours) {
+            stripped_cases += 1;
+        }
+    }
+    assert!(stripped_cases > 1_000, "{stripped_cases} cases had our header");
 }
