@@ -1,0 +1,407 @@
+# Sync Part 2d-3: Yjs Documents Implementation Plan, Part 2
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+This file continues `docs/plans/2026-12-18-sync-2d-3-yjs.md`. Its header, rulings (1-24), owner questions, Global Constraints, Review Focus, facts (Y1-Y17, B1-B3) and the names of Tasks 1-8 hold here. Tasks 9-22 start only after Task 4's owner gate (ruling 1).
+
+## File Map (Tasks 9-22)
+
+| Task | Creates | Modifies |
+|---|---|---|
+| 9 | `crates/ferrobase-sync/src/rooms/{mod.rs,room.rs,open.rs}`, `crates/ferrobase-sync/tests/yjs_rooms.rs` | `crates/ferrobase-sync/src/{lib.rs,server.rs (QueuedFrame::Binary(Bytes), the binary arm, the outgoing binary queue, send_all),limits.rs (the binary bucket),test_support.rs (Client::next_binary, next_frame)}` |
+| 10 | `crates/ferrobase-sync/src/rooms/{batch.rs,writer.rs,compact.rs}`, `crates/ferrobase-sync/tests/yjs_write.rs` | `crates/ferrobase-sync/src/rooms/{mod.rs,room.rs}`, `crates/ferrobase/src/backend.rs` (the store notice into the hub) |
+| 11 | `crates/ferrobase-sync/tests/yjs_awareness.rs` | `crates/ferrobase-sync/src/rooms/room.rs`, `server.rs` (the leave at a socket end) |
+| 12 | `crates/ferrobase-sync/tests/yjs_access.rs` | `crates/ferrobase-sync/src/rooms/{mod.rs,room.rs}`, `crates/ferrobase-data/src/schema.rs` (`update_dependents_of`) |
+| 13 | `crates/ferrobase-sync/src/rooms/share.rs`, `crates/ferrobase-sync/tests/yjs_share.rs` | `crates/ferrobase-sync/src/{server.rs (Session::share, refuse by default, Slots.shares),protocol.rs (ReadyUser nullable, auth.kind share),auth.rs}`, `crates/ferrobase/src/{backend.rs,routes_http.rs}` (`ShareVerifier`), `crates/ferrobase-js/src/{tokens.rs,lib.rs}` (`verify` public), `client/src/protocol.ts` |
+| 14 | `crates/ferrobase-sync/src/rooms/text.rs`, `crates/ferrobase-sync/tests/yjs_text.rs` | `crates/ferrobase-sync/src/rooms/room.rs` |
+| 15 | `crates/ferrobase-js/src/yjs.rs`, `crates/ferrobase-js/src/web/yjs.js`, `crates/ferrobase/src/yjs_service.rs`, `crates/ferrobase/tests/yjs_api.rs`, `crates/ferrobase/tests/fixtures/yjs/` | `crates/ferrobase-js/src/{side.rs,primitives.rs,server_module.js,instance.js,pool.rs,lib.rs}`, `crates/ferrobase/src/{backend.rs,lib.rs}`, `client/src/server.d.ts` |
+| 16 | `crates/ferrobase/tests/yjs_trigger.rs` | `crates/ferrobase-js/src/{table.rs,engine.rs,runtime.rs,server_module.js,web/yjs.js,jobs.rs}`, `crates/ferrobase-sync/src/rooms/{room.rs,mod.rs}`, `crates/ferrobase/src/{yjs_service.rs,backend.rs}` |
+| 17 | `crates/ferrobase-packages/src/package_yjs.rs`, `crates/ferrobase-pkg-fbtest/src/yjs.rs`, `crates/ferrobase/tests/rust_yjs.rs` | `crates/ferrobase-packages/src/{lib.rs,rust_package.rs}`, `crates/ferrobase-pkg-fbtest/src/lib.rs`, `crates/ferrobase/src/rust_runtime.rs` |
+| 18 | `client/src/yjs/{index.ts,wire.ts,chunks.ts,provider.ts}`, `client/tests/yjs-wire.test.ts`, `client/tests/yjs-provider.test.ts` | `client/package.json` (peer dependencies, the `./yjs` export), `client/src/connection.ts` (binary frames, `binaryType = 'arraybuffer'`, a binary send), `client/tests/fake-socket.ts` |
+| 19 | `client/src/yjs/{store.ts,idb-store.ts,sql-store.ts,recoverable.ts,react.ts}`, `client/tests/yjs-store.test.ts`, `e2e/yjs.spec.ts` (or the e2e path the README names) | `client/src/{idb-queue.ts (version 2, store "yjs"),sql-storage.ts (table yjs_documents),connection.ts (connection.yjs)}`, `client/src/yjs/index.ts` |
+| 20 | `crates/ferrobase/tests/yjs_durability.rs` | — |
+| 21 | `example/packages/drive-ref/**` (the reference package) | `example/package.json` (only the test script list) |
+| 22 | — | `README.md`, `client/README.md`, `docs/specs/2026-12-17-sync-2d-design.md` (22.3 "Built"; the rulings of this plan), both plan files (answers of B1-B3) |
+
+## Names that Tasks 9-22 share
+
+| Name | Defined in | Used in |
+|---|---|---|
+| `rooms::{Rooms, Room, RoomState, RoomConn, OpenRefusal}`, `Hub::rooms()`, `Client::{next_binary, next_frame}`, `Frame::{Json, Binary}` | Task 9 | 10-16, 20 |
+| `rooms::writer::{YjsWriter, Pending}`, `Rooms::server_append(target, update, AppendOptions) -> Result<u64, ServerAppendError>`, `Rooms::store_notice` | Task 10 | 14-17 |
+| `Session::share`, `ShareSession`, `ShareVerifier`, `ShareClaims`, `Slots.shares` | Task 13 | 15, 17 |
+| `ferrobase_js::yjs::{AppYjs, YjsTarget, YjsCall}`, `Pool::attach_yjs`, `yjs_service::HubYjs` | Task 15 | 16, 17, 21 |
+| `RegistrationKind::YjsTrigger`, `Registrations::yjs_triggers` | Task 16 | 17 |
+| `@ferrobase/client/yjs` (`openDocument`, `YjsProvider`, `ProviderStatus`, `encodeFrame`, `decodeFrame`), `connection.yjs.{open, recoverable}`, `useYjsDocument` | Tasks 18, 19 | 21 |
+
+---
+
+### Task 9: Rooms, open and sync, and the binary path of the socket
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 1, 6, 8; facts Y8, Y10.
+- Produces:
+
+```rust
+// crates/ferrobase-sync/src/rooms/mod.rs — a field of Hub (ruling 24)
+pub struct Rooms { /* Mutex<HashMap<DocumentId, Arc<Room>>>, LRU of idle rooms, limits, database, clock, reassembly budget */ }
+pub enum RoomState { Loading, Open, Idle { since: Duration }, Parking, Broken }
+pub enum OpenRefusal { UnknownDocument, NotAllowed, TooManyDocuments, ServerBusy, Storage }
+impl Rooms {
+    /// Opens the room of `document` for a connection (spec 12.3 steps 2-4): the read rule (Task 12 adds the recompute), the
+    /// count, the room load; returns the state_reply payload and the role.
+    pub async fn open(&self, conn: &RoomConn, document: &DocumentId, client_sv: &[u8], client_seq: u64) -> Result<(u64, Vec<u8>), OpenRefusal>;
+    pub fn leave(&self, conn_id: u64, document: &DocumentId);
+}
+// RoomConn { id, user: Option<User>, share: Option<…> (Task 13), out: mpsc::Sender<Vec<u8>> /* binary frames */ }
+// server.rs: QueuedFrame::Binary(Bytes); a binary arm in serve: decode_frame, the binary bucket (yjs.ratePerSecond/rateBurst,
+//   separate from the JSON bucket), state_request → Rooms::open, close → leave; an outgoing binary queue drained in the select;
+//   a binary frame before hello: invalid_message (as now)
+// test_support.rs: Client::next_binary() -> YjsFrame; Client::next_frame() -> Frame { Json(Value), Binary(YjsFrame) }
+```
+
+**Rules (spec 11.1, 11.4, 12.1-12.3, 12.6):** the room loads with `yjs_load` and `YDoc::load` in `Loading`; frames of the connection for the document that come before its `state_reply` wait in order (at most `RATE_BURST`); a load failure makes the room `Broken` (each waiting connection gets `closed` `storage`; the next open loads again); `maxOpenDocuments` parks the least recently used idle room, and with no idle room the open is `server_busy`; `idle` after the last leave, `parking` after `yjs.parkAfterMs` on the clock (Task 10 adds the checkpoint at park). A frame for a document that the connection did not open (other than `state_request`) is a JSON `error` `invalid_message`. `state_reply` payload: flags, the server's state vector, the diff from `encode_diff(client_sv)` (from the full state, spec 11.4 second bullet); chunked when over `chunkBytes` with `ChunkSender`. `closed` (kind 9) carries `{code, message}` for `unknown_document`, `not_allowed`, `too_many_documents`.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-sync/tests/yjs_rooms.rs`: **R1 `open_gets_a_state_reply`** (a row inserted with a document; the client sends `state_request` with an empty state vector; it gets `state_reply` with the full state; the twin of a client with the state gets an empty diff). **R2 `unknown_document_is_closed`**. **R3 `a_reader_without_the_read_rule_is_not_allowed`**. **R4 `the_33rd_document_is_too_many`**. **R5 `binary_frames_have_their_own_bucket`** (the JSON bucket is untouched by 300 binary frames; frame 401 in a burst is refused `rate_limited` on the test clock). **R6 `a_large_state_reply_is_chunked_with_the_window`** (a 1 MiB document; at most 8 chunks before a `chunk_ack`). **R7 `the_lru_idle_room_parks_at_the_bound`** (bound 2 in the test). **R8 `a_broken_room_loads_again`** (the store fails once by a test hook; `closed` `storage`; a second open succeeds). **R9 `a_frame_for_an_unopened_document_is_invalid_message`**.
+- [ ] **Step 2: Wrong bodies** (`open` returns `UnknownDocument`); run `cargo test -p ferrobase-sync --features test-support --test yjs_rooms` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check R3, R4, R5, R9.
+- [ ] **Step 4: Run** the same and `cargo test -p ferrobase-sync --features test-support` — Expected: PASS. Known-breakable: tests that expect `send text frames` for a binary frame after `hello`. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-sync
+git commit -m "sync: Yjs rooms, open and sync over binary frames"
+```
+
+### Task 10: The write path, compaction and park **[Security]**
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 6, 7, 9.
+- Produces:
+
+```rust
+// crates/ferrobase-sync/src/rooms/writer.rs: one YjsWriter task for the hub; it collects closed batches of all rooms and calls
+// Database::yjs_append once for them (ruling 13; spec 11.2 step 5)
+pub struct AppendOptions { pub expect_seq: Option<u64>, pub version_label: Option<String>, pub notify_from: Option<u64> }
+pub enum ServerAppendError { Stale { seq: u64 }, Gone, InvalidUpdate, TooLarge, Storage }
+impl Rooms {
+    /// A server-code append (spec 15.1 `apply`): its own batch, closed at once.
+    pub async fn server_append(&self, target: &DocTarget, update: Vec<u8>, options: AppendOptions) -> Result<u64, ServerAppendError>;
+    /// The notice of appends that a row transaction committed (ruling 14): the room loads the new log rows.
+    pub fn store_notice(&self, appended: &[Appended]);
+}
+```
+
+**Rules (spec 11.2, 11.3, 11.1 park, 12.4 large updates):**
+- An `update` (whole, or reassembled from chunks) from a read-only connection is dropped; the first drop for each document sends `error` `read_only` with the counter (Task 12 makes the role current).
+- Decode (`invalid_update`), apply with `apply_with_roots` to the room's document in memory; a protected root from a client is `protected_key` (the update is refused and the room rebuilds).
+- A client update over `maxUpdateBytes` is allowed only through chunks and only as the first update after a `state_reply`; else `update_too_large`.
+- The pending batch closes after `batchWindowMs` from its first update (on the clock) or at `batchMaxBytes`; a server append has its own batch.
+- The writer commits closed batches with `yjs_append`; then: each sender gets `ack` (`seq` = the client counter, payload = the new document sequence) for each of its updates; each other connection gets one `update` frame with the merged bytes and the document sequence. Nothing goes out before the commit.
+- A refused batch (`NotAllowed`, `Gone`) or a failed transaction: the room drops its document, loads again from the store, and applies the updates of batches that were not part of the failed transaction; the sender of a refused batch gets `error` `not_allowed` (its client keeps the update); the senders of a rolled-back batch get `error` `storage`.
+- An append that makes `encode_state` larger than `maxStateBytes` is `document_too_large` (refused before the commit).
+- Compaction after an append when `log_bytes > max(compactLogBytes, compactRatio × checkpoint bytes)` or `log_rows > compactMaxRows`, on the writer task between append transactions (`yjs_compact`).
+- Park: a checkpoint when `log_rows > 0`, then free the memory.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-sync/tests/yjs_write.rs` (two clients of one document, a `TestClock`): **W1 `ack_and_broadcast_after_the_commit`** (the store's append is held by a test gate: no ack and no broadcast come while it is held — proved by a probe; after the gate, the sender gets `ack` with seq 1 and the other gets `update` with seq 1). **W2 `a_batch_merges_updates_in_the_window`** (three updates in 20 ms of the clock make one `_yjs_updates` row and one broadcast). **W3 `a_read_only_update_is_dropped_with_one_error`**. **W4 `a_protected_root_from_a_client_is_refused`** (the twin: another root passes). **W5 `a_user_who_lost_the_right_is_refused_and_others_commit`** (Review Focus 1). **W6 `a_rollback_rebuilds_and_storage_is_sent`** (the store fails the transaction once by a hook; the room's state equals the store's; the client sends again). **W7 `update_too_large_outside_the_first_diff`** (twin: the first update after `state_reply` through chunks passes). **W8 `document_too_large`** (bound small in the test). **W9 `compaction_during_constant_typing`** (the rule fires with `compactMaxRows` 3 while the client keeps typing; acks keep their order; a new client loads the same state). **W10 `park_writes_a_checkpoint`**. **W11 `server_append_with_a_stale_expect_seq`** (`Stale { seq }`; no frame goes out).
+- [ ] **Step 2: Wrong bodies** (updates are applied and never committed); run `cargo test -p ferrobase-sync --features test-support --test yjs_write` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check W1, W3, W4, W5, W6, W7, W8.
+- [ ] **Step 4: Run** the same and `--test yjs_rooms` — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-sync crates/ferrobase
+git commit -m "sync: the Yjs write path with ack after commit, compaction and park"
+```
+
+### Task 11: Awareness
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 7, 9.
+
+**Rules (spec 12.5):** the room keeps an `Awareness`; an `awareness` frame (at most `awarenessBytes`) goes through `apply_from` and to the other connections; a new connection gets `snapshot()` after its `state_reply`; a read-only connection may send awareness; more than `awarenessPerSecond` frames of one connection for one document: the server keeps the newest and sends it at the end of the second (on the clock), and drops the others with no error; awareness frames use the binary bucket and are never refused `rate_limited` (dropped instead); at each leave (`close`, a socket end with or without a close frame, an access loss) the room sends `leave(conn)` to the others.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-sync/tests/yjs_awareness.rs`: **A1 `awareness_goes_to_the_others`**. **A2 `a_socket_cut_sends_a_synthetic_leave`** (the TCP stream of one client is dropped with no close frame; the other gets the null states with clock + 1; Review Focus 4). **A3 `another_connections_id_is_not_changed`**. **A4 `over_the_rate_only_the_newest_is_kept`**. **A5 `a_new_connection_gets_the_snapshot`**. **A6 `a_read_only_connection_sends_awareness`**.
+- [ ] **Step 2: Wrong bodies**; run `cargo test -p ferrobase-sync --features test-support --test yjs_awareness` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check A2, A3.
+- [ ] **Step 4: Run** the same — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-sync
+git commit -m "sync: Yjs awareness with a synthetic leave"
+```
+
+### Task 12: Access recompute **[Security]**
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 9, 10; ruling 15; facts Y5, Y8.
+- Produces: `Schema::update_dependents_of(&self, collection) -> Vec<CollectionName>` (collections whose update rule names `collection` in an `exists`); `Rooms::on_commit(&self, commit: &Commit)`, called from `Hub::on_commit` after the feeds.
+
+**Rules (spec 14.1):** for each room whose row collection is in the commit's changes, or whose collection is in `dependents_of` or `update_dependents_of` of a changed collection, the room runs `Database::check` (Read, then Update) for each connection off the writer thread; a lost read right → `closed` `not_allowed` and a leave; a change between read-only and edit → a new `state_reply` with the new flag (and an empty diff), so the client sends its kept updates; a deleted row → `closed` `unknown_document` for each connection and the room parks.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-sync/tests/yjs_access.rs` (rules that read a `members` collection with `exists`): **P1 `losing_read_closes_the_room_for_the_connection`**. **P2 `gaining_edit_sends_a_state_reply_without_the_flag`** (the client's kept update is then accepted). **P3 `losing_edit_makes_the_connection_read_only`**. **P4 `a_change_of_a_table_that_the_update_rule_reads_rechecks`** (`update_dependents_of`). **P5 `a_deleted_row_closes_with_unknown_document`**. **P6 `a_commit_of_an_unrelated_collection_rechecks_nothing`** (a check counter of the test hook stays 0).
+- [ ] **Step 2: Wrong bodies**; run `cargo test -p ferrobase-sync --features test-support --test yjs_access`, `cargo test -p ferrobase-data --lib schema` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check P1, P3, P4.
+- [ ] **Step 4: Run** the same — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-sync crates/ferrobase-data
+git commit -m "sync: Yjs rooms recheck access after the commits that matter"
+```
+
+### Task 13: Share credentials **[Security]**
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 8-12; rulings 16, 17; fact Y11.
+- Produces:
+
+```rust
+// crates/ferrobase-sync/src/rooms/share.rs
+pub struct ShareClaims { pub document: DocTarget, pub edit: bool, pub share: (CollectionName, RowId), pub package: String, pub expires_at: i64 }
+pub trait ShareVerifier: Send + Sync { fn verify(&self, token: &str) -> Result<ShareClaims, AuthRefusal>; }
+pub struct ShareSession { pub claims: ShareClaims, pub expiry: Expiry }
+// Hub::attach_share_verifier(Arc<dyn ShareVerifier>); Session { …, share: Option<ShareSession> } (a share connection has no User:
+// Session for users is unchanged; a share connection has session = None and share = Some); Slots.shares: HashMap<String, usize>
+// protocol.rs: ReadyUser becomes Option in Ready (null for share); ReadyAuth.kind "share"
+// ferrobase-js: pub fn tokens::verify (made public), re-exported
+```
+
+**Rules (spec 14.5):** a `share` hello verifies the token (`invalid_token`, `token_expired` → close 4002); counts against `maxConnectionsPerUser` under `share:<share row id>`; sends `ready` with `user: null`, `auth.kind: "share"`. A share connection: each JSON frame other than `ping` and `token` is refused `not_allowed` before its own handling (ruling 16; so `sub`, `keys`, `agg`, `write`, `call`, `chsub`, `chpub`); a `state_request` for any document other than its own is `closed` `not_allowed`; the open checks that the share row exists in place of the read rule; the role is `edit` or read-only from the claims; each append batch of a share connection is `BatchSource::Share` (the store checks the row); protected keys still hold; the expiry closes the socket with 4002. The binary's `ShareVerifier` verifies with the package's token key (purpose `yjs.share`) and parses the data of ruling 17.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-sync/tests/yjs_share.rs` (a test verifier with fixed tokens): **H1 `a_share_hello_gets_ready_with_no_user`**. **H2 `each_json_frame_of_a_share_connection_is_not_allowed`** (one case for each frame kind of protocol 8, including `call`, `chsub` and `chpub`; `ping` passes). **H3 `a_share_opens_only_its_document`**. **H4 `a_read_share_cannot_edit`** (dropped with `read_only`; the edit twin commits). **H5 `deleting_the_share_row_refuses_the_next_append`** (`not_allowed`, then `closed`). **H6 `an_expired_share_closes_4002`** (on the test clock). **H7 `share_connections_count_under_their_share_key`**. **H8 `hello_with_token_and_share_is_invalid_message`**.
+- [ ] **Step 2: Wrong bodies**; run `cargo test -p ferrobase-sync --features test-support --test yjs_share` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check each H2 case, H3, H5, H6.
+- [ ] **Step 4: Run** the same and `cargo test -p ferrobase-sync --features test-support` and the client protocol tests — Expected: PASS. Known-breakable: tests that read `ready.user.id` with no check. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-sync crates/ferrobase crates/ferrobase-js client
+git commit -m "sync: share connections open one document with one role and nothing else"
+```
+
+### Task 14: Text for search
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 5, 7, 10; ruling 23.
+
+**Rules (spec 17):** after an append of a room whose field has `text`, when no append comes for `yjs.textDelayMs` (on the clock), and at park, the room runs `extract_text` and writes the derived field with `system_write` (one update of the row), then `yjs_mark_text(seq)`; when the text equals the stored text, only the mark moves.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-sync/tests/yjs_text.rs`: **X1 `text_is_written_after_the_delay`** (no write before the clock passes the delay; one after). **X2 `typing_during_the_delay_writes_once`**. **X3 `park_writes_the_text`**. **X4 `a_search_finds_the_text_and_the_row_has_no_text`** (the live search snippet has the word; the `change` frame has no `body_text`). **X5 `the_same_text_moves_only_the_mark`** (no new commit sequence).
+- [ ] **Step 2: Wrong body**; run `cargo test -p ferrobase-sync --features test-support --test yjs_text` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check X2, X5.
+- [ ] **Step 4: Run** the same — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-sync
+git commit -m "sync: the text of a Yjs document goes into its derived search field"
+```
+
+### Task 15: The `yjs` module of `ferrobase:server` **[Security]**
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 6, 7, 10, 13; facts Y11, Y12; ruling 14.
+- Produces:
+
+```rust
+// crates/ferrobase-js/src/yjs.rs
+pub struct YjsTarget { pub collection: CollectionName, pub id: RowId, pub field: String }
+/// Who calls: a user (the row rules of that user hold) or full authority (a job, a hook, ctx.admin.db, a registry entry).
+pub enum YjsCaller { User(ferrobase_data::User), Full }
+pub type YjsFuture<T> = Pin<Box<dyn Future<Output = Result<T, YjsCallError>> + Send>>;
+/// The service that server code reaches (the binary implements it over the hub's rooms). Bytes cross as `bytes::Bytes`.
+pub trait AppYjs: Send + Sync {
+    fn state(&self, caller: YjsCaller, target: YjsTarget, seq: Option<u64>) -> YjsFuture<(bytes::Bytes, u64)>;
+    fn apply(&self, caller: YjsCaller, target: YjsTarget, update: bytes::Bytes, expect_seq: Option<u64>, version: Option<String>) -> YjsFuture<u64>;
+    fn create_version(&self, caller: YjsCaller, target: YjsTarget, label: Option<String>, kind: VersionKind) -> YjsFuture<(String, u64)>;
+    fn versions(&self, caller: YjsCaller, target: YjsTarget) -> YjsFuture<Vec<VersionRow>>;
+    fn delete_version(&self, caller: YjsCaller, target: YjsTarget, id: String) -> YjsFuture<bool>;
+    fn restore(&self, caller: YjsCaller, target: YjsTarget, version: String, expect_seq: Option<u64>) -> YjsFuture<u64>;
+}
+// Pool::attach_yjs(Arc<dyn AppYjs>); SideKind::{YjsState, YjsVersions, YjsCreateVersion, YjsDeleteVersion, YjsShareToken} (side requests);
+// apply and restore are primitive requests (Request::YjsApply, Request::YjsRestore) so that inside db.transaction they become
+// TxRequest::YjsAppend (ruling 14); outside a transaction they call AppYjs.
+// crates/ferrobase/src/yjs_service.rs: HubYjs implements AppYjs over Hub::rooms() and the database
+```
+
+```ts
+// client/src/server.d.ts: export const yjs: { state, apply, createVersion, versions, deleteVersion, restore, shareToken, onAppend (Task 16) }
+// with the types of spec 15.1; YjsTarget = { collection: string; id: string; field: string }
+```
+
+**Rules (spec 15.1, 15.2, 14.1 last bullet):** in a route or an RPC function, `yjs.*` calls check the caller's row rules (read for `state` and `versions`; update for `apply`, `restore`, `createVersion`, `deleteVersion`); in a job, a hook, a registry entry or through `ctx.admin.db`, full authority. A target field of another package is refused (`not_allowed`) unless the calling package names the owner as a required peer. `state` with `seq` uses `yjs_state_at` (`not_retained`). `apply` decodes (`invalid_update`), runs through `Rooms::server_append` (outside a transaction) or `TxRequest::YjsAppend` (inside: the update is applied to a copy of the room's state at the commit; `stale_revision` with `seq` when `expectSeq` differs; the row writes of the transaction roll back with it); protected keys may change. `restore` writes a `before_restore` version, then appends `restore_update(current, version)`. `shareToken(...)` signs the token of ruling 17 (the share row must exist; `expiresAt` 1 s to 30 days). Bytes up to the state size cross with the side-request byte path (`requestBytes` in, the buffer or stream answer out).
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase/tests/yjs_api.rs` (an app fixture with `docs` and server code; a sync client in the same server): **J1 `state_and_apply_from_a_route`** (the route reads the state, builds an update with the `yjs` npm package in the bundle, applies it; a connected client gets the `update` frame). **J2 `a_route_for_a_user_without_the_update_rule_is_not_allowed`** (the twin with `ctx.admin.db` path passes). **J3 `expect_seq_stale_revision`**. **J4 `apply_in_a_transaction_rolls_back_with_its_rows`** (Review Focus 6). **J5 `apply_in_a_transaction_commits_with_its_rows`** (one commit sequence; the client gets the `change` of the row and the `update` of the document). **J6 `versions_and_restore_as_new_edits`** (after restore, a client with an offline edit to kept content keeps it; a `before_restore` version exists). **J7 `state_at_a_seq_and_not_retained`**. **J8 `another_packages_field_needs_the_peer`**. **J9 `share_token_opens_the_document`** (a share client with the token opens it).
+- [ ] **Step 2: Wrong bodies** (`HubYjs` refuses each call); run `cargo test -p ferrobase --features test-support --test yjs_api` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check J2, J3, J4, J8.
+- [ ] **Step 4: Run** the same, `cargo test -p ferrobase-js --features test-support`, `pnpm --dir client exec tsc --noEmit` — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-js crates/ferrobase client
+git commit -m "js: the yjs module of server code: state, apply, versions, restore, share tokens"
+```
+
+### Task 16: The after-append trigger
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 10, 15; rulings 18, 19; fact Y12.
+- Produces: `yjs.onAppend('<collection>.<field>', handler, { delayMs })` (JS); `RegistrationKind::YjsTrigger`; `Registrations::yjs_triggers: BTreeMap<(String /*package*/, String /*collection.field*/), YjsTriggerEntry { delay, job_name }>`; the room's trigger timer; the start scan with `yjs_pending_triggers`.
+
+**Rules (spec 15.3):** at load: the field must be a `yjs` field of the calling package (else a load error), one trigger for each field (`yjs_trigger_taken`), `delayMs` at least 1,000 (default `yjs.appendDelayMs`). The room: after an append, when no append comes for `delayMs` (on the clock), and before a park, it enqueues the job `yjs:<collection>.<field>` of the package with payload `{ target, seq, fromSeq }` and key = the document id, unless a job of that key is `waiting` or `running`; appends during a run make one more job after it ends. The job wrapper calls the handler, then `yjs_mark_notified(seq)` when it ended with no error. A `yjs.apply` from the job's own call passes `notify_from: Some(seq)` (ruling 19). At start (after `Jobs::start_with_source`), each pending document of a field with a trigger is enqueued.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase/tests/yjs_trigger.rs` (a test clock through the harness): **G1 `the_trigger_runs_after_the_delay_once`** (three appends inside the delay make one job with `fromSeq` 0 and `seq` 3). **G2 `appends_during_a_run_make_one_more_job`**. **G3 `a_failed_handler_runs_again_and_notified_stays`**. **G4 `a_restart_enqueues_pending_documents`** (a stop before the job; the next start enqueues it). **G5 `the_handlers_own_apply_does_not_trigger_again`**. **G6 `a_second_trigger_is_a_load_error`**. **G7 `park_runs_a_pending_trigger_first`**.
+- [ ] **Step 2: Wrong bodies**; run `cargo test -p ferrobase --features test-support --test yjs_trigger` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check G2, G3, G5.
+- [ ] **Step 4: Run** the same and `--test yjs_api` — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-js crates/ferrobase-sync crates/ferrobase client
+git commit -m "js: yjs.onAppend, a debounced at-least-once trigger for each document"
+```
+
+### Task 17: The Yjs API of Rust packages
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 15, 16; ruling 20.
+- Produces: `PackageContext::yjs() -> PackageYjs` (full authority, the package's own fields and its required peers'); methods `state`, `apply`, `create_version`, `versions`, `delete_version`, `restore`, `share_token`; `RustPackage::yjs_triggers()` (a default method giving `Vec<RustYjsTrigger { field, delay, handler }>`), whose handler runs as a tokio task under the call limit, with the same at-least-once rule.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase/tests/rust_yjs.rs` with `fbtest` (a `yjs` field in its schema): **U1 `a_rust_package_reads_and_applies`** (a connected client gets the update). **U2 `a_rust_trigger_runs_once_after_the_delay`**. **U3 `a_field_of_a_package_that_is_not_a_peer_is_refused`**.
+- [ ] **Step 2: Wrong bodies**; run `cargo test -p ferrobase --features test-support --test rust_yjs` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check U3.
+- [ ] **Step 4: Run** the same and `--test rust_packages` — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/ferrobase-packages crates/ferrobase-pkg-fbtest crates/ferrobase
+git commit -m "packages: Rust packages read, edit and react to Yjs documents"
+```
+
+### Task 18: The client wire and provider
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Tasks 8-13; ruling 21. Network: `pnpm --dir client add --save-peer yjs@13.6.33 y-protocols@1.0.6` (and as dev dependencies for the tests).
+- Produces:
+
+```ts
+// client/src/yjs/wire.ts: encodeFrame(frame), decodeFrame(bytes) (the layout of Task 8), chunk headers
+// client/src/yjs/provider.ts
+export type ProviderStatus = 'loading' | 'synced' | 'offline' | 'readOnly' | 'closed'
+export interface YjsProvider { readonly status: ProviderStatus; on(event: 'status' | 'closed', fn: (…) => void): () => void; readonly synced: Promise<void>; close(): void }
+// connection.yjs.open(documentId: string, doc: Y.Doc, options?: { awareness?: Awareness }): YjsProvider
+export const UPDATE_BATCH_MS = 30; export const AWARENESS_MS = 100
+```
+
+**Rules (spec 12.3-12.6, 13.2, 21):** the provider subscribes to `doc.on('update')` (not its own remote updates), merges local updates for `UPDATE_BATCH_MS`, numbers them (the client counter), sends whole or chunked (the first update after a `state_reply` may be large; later local changes over `maxUpdateBytes` are split by Yjs transaction), keeps each until its `ack`, answers `chunk_ack`, paces awareness to one frame each `AWARENESS_MS`, re-sends after `rate_limited` with `RATE_RETRY_MS`, keeps dropped updates when `read_only` and sends them after a `state_reply` without the flag, and at reconnect sends `state_request` with its state vector and then its diff against the server's state vector. It refuses the doc when `doc.clientID === 0x7ffffffe` (ruling 9). `connection.ts` sets `binaryType = 'arraybuffer'`, gives binary messages to the Yjs router and arms the keepalive for them.
+
+- [ ] **Step 1: Write the failing tests:** `client/tests/yjs-wire.test.ts`: **CW1** the frame bytes equal the Rust test X1's bytes (the same fixed frames). `client/tests/yjs-provider.test.ts` (the fake socket): **CP1 `open_sync_and_status`**; **CP2 `local_updates_batch_for_30_ms`** (fake timers of vitest); **CP3 `an_update_stays_until_its_ack`** (a reconnect before the ack sends the diff that holds it); **CP4 `read_only_keeps_updates_and_sends_them_later`**; **CP5 `a_large_first_diff_is_chunked_with_the_window`**; **CP6 `awareness_is_paced`**; **CP7 `the_server_client_id_is_refused`**.
+- [ ] **Step 2: Wrong bodies**; run `pnpm --dir client exec vitest run tests/yjs-wire.test.ts tests/yjs-provider.test.ts` — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check CP3, CP4.
+- [ ] **Step 4: Run** the same, `pnpm --dir client exec tsc --noEmit`, `pnpm --dir client exec vitest run tests/connection.test.ts` — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add client
+git commit -m "client: the Yjs wire and provider over the sync socket"
+```
+
+### Task 19: The local store, offline creation, recoverable work and the end-to-end tests
+
+**Files:** see the File Map.
+
+**Interfaces:**
+- Consumes: Task 18; facts Y15.
+- Produces: the local store (`YjsStore { load(id), save(id, state, unacked), recoverable(), discard(id) }`) in the IndexedDB queue database (version 2, store `yjs`) and in the SQL queue file (table `yjs_documents (id TEXT PRIMARY KEY, state BLOB, unacked BLOB, recoverable INTEGER)`); `connection.yjs.recoverable(): Promise<{ id: string; state: Uint8Array }[]>`; `useYjsDocument(documentId)` in `@ferrobase/client/yjs` (React).
+
+**Rules (spec 13):** `open` loads the local state first (the document shows offline); the store has the scope of `QueueStorage` and is deleted with it at sign-out and at a change of user; it compacts its entries at load. Offline creation: an insert with a client id for the `yjs` field; `state_request` gets `unknown_document` until the insert's `writeResult`, then the provider sends it again. A document that is `unknown_document` after its insert was applied, or refused for good, is kept as recoverable.
+
+- [ ] **Step 1: Write the failing tests:** `client/tests/yjs-store.test.ts`: **CS1 `a_document_loads_offline`** (IndexedDB through the test shim that the queue tests use, and the SQL driver of the SQL queue tests); **CS2 `sign_out_deletes_the_documents`**; **CS3 `a_gone_document_is_recoverable`**; **CS4 `offline_creation_waits_for_the_insert`**. E2E (`e2e/yjs.spec.ts`, against `ferrobase test-server` of the example or a fixture app): **E1 `reconnect_after_a_server_restart_with_offline_edits`** (record 9.1 end to end: two clients, one offline edits, the server restarts, the client reconnects; both converge and the offline edit is there); **E2 `reconnect_after_compaction`** (`yjs.compactMaxRows` 2 by flag).
+- [ ] **Step 2: Wrong bodies**; run `pnpm --dir client exec vitest run tests/yjs-store.test.ts` and the e2e command that the README names for the socket — Expected: FAIL.
+- [ ] **Step 3: Implement.** Mutation-check CS2, CS3.
+- [ ] **Step 4: Run** the same and the queue tests (`tests/idb-queue.test.ts`, `tests/sql-storage.test.ts`; the version 2 upgrade) — Expected: PASS. Then the last commands.
+- [ ] **Step 5: Commit**
+
+```bash
+git add client e2e
+git commit -m "client: the local Yjs store, offline creation, recoverable work and useYjsDocument"
+```
+
+### Task 20: Durability tests: backup restore and a crash after ack
+
+**Files:** `crates/ferrobase/tests/yjs_durability.rs`.
+
+**Interfaces:**
+- Consumes: Tasks 10, 13; facts Y13, Y16.
+
+- [ ] **Step 1: Write the failing tests:** **S2 `backup_restore_then_newer_clients_merge`** (spike S2 as a test: a `ferrobase serve` child; appends; `ferrobase backup` online; more appends acked; stop; `ferrobase backup restore`; start; the client with newer local state reconnects and sends its diff; each of its own edits is in the document; Review Focus 2). **S1 `an_acked_update_survives_a_kill`** (the child is killed with SIGKILL after the client read the `ack`; after a restart the update is in the state). **S1b `an_unacked_update_is_sent_again`** (the kill comes while the store's append is held by a test gate of the child, so no ack was sent; after the restart the client sends it again and gets its ack once).
+- [ ] **Step 2:** Run `cargo test -p ferrobase --features test-support --test yjs_durability` — a pass at once is mutation-checked: in S1 the implementer moves the ack before the commit in the room (a scratch change), sees S1 fail, and puts it back.
+- [ ] **Step 3: Run** the same — Expected: PASS. Then the last commands.
+- [ ] **Step 4: Commit**
+
+```bash
+git add crates/ferrobase/tests/yjs_durability.rs
+git commit -m "test: Yjs edits survive a kill after their ack and a backup restore"
+```
+
+### Task 21: The reference package (after 2d-4 merges)
+
+**Files:** `example/packages/drive-ref/**`.
+
+**Interfaces:**
+- Consumes: Tasks 15, 16, 19; the `convert` module of 2d-4 (`convert.read`, `convert.write`, `convert.text`); ruling 22.
+
+**Rules (spec 16, a reference, not core):** a package `drive-ref` with the `items` collection of spec 16.1 (a `yjs` field with a ProseMirror-like layout of `paragraph` nodes only, `body_text`, `file`, `source`, `export_seq`, `export_inputs`, field write rules that no user passes), an `onAppend` handler that exports a docx through `convert.write` and publishes it by the rule of spec 16.2 (a slow export never overwrites a newer one), the route `GET /items/:id/file` with `ETag` and `If-None-Match` (spec 16.3), and `PUT /items/:id/file` with `If-Match` (428 without; 412 on `stale_revision`; the upload maps paragraphs to an update that `yjs.apply` takes with `expectSeq` and `version: 'Before upload'`) (spec 16.4). Its map is the smallest that the tests need; it is not a product.
+
+- [ ] **Step 1: Write the failing tests** in `example/packages/drive-ref/server/drive-ref.test.ts` (vitest with `startServer`): **F1** an edit, the clock past the delay, `GET` gives a docx whose text (`convert.text`) is the edit; **F2** `GET` with the `ETag` gives 304; **F3** `PUT` with the current tag changes the document and a connected provider sees it; **F4** `PUT` with an old tag is 412 with the current tag; **F5** `PUT` with no `If-Match` is 428.
+- [ ] **Step 2:** Run `pnpm --dir example run test:server` with a release binary — Expected: FAIL.
+- [ ] **Step 3: Implement** the package.
+- [ ] **Step 4: Run** the same — Expected: PASS.
+- [ ] **Step 5: Commit**
+
+```bash
+git add example
+git commit -m "example: a reference package that exports and uploads a Yjs document as docx"
+```
+
+### Task 22: Docs and the full suites
+
+- [ ] **Step 1:** `README.md`: "Sync protocol" (the binary frame, its kinds, chunks, the binary bucket, the `hello` `share` field), "Collaborative documents" (the `yjs` field and `derived` text, rooms, offline, versions, restore, access, share credentials, the durability caveat of spec 19 with the S6 number), "The exports of `ferrobase:server`" (`yjs`), "Limits and flags" (each `yjs.*` key and flag), "Sync errors" (each Yjs code of spec 24), the Rust package part (`PackageContext::yjs`, `yjs_triggers`). `client/README.md`: `@ferrobase/client/yjs`, the provider, `useYjsDocument`, `recoverable`, the peer dependencies.
+- [ ] **Step 2:** The spec: under 22.3 "Built (plans `docs/plans/2026-12-18-sync-2d-3-yjs.md` and `-part2.md`)" and rulings 3-24 of this plan in one short list.
+- [ ] **Step 3:** Both plan files: the answers of B1-B3.
+- [ ] **Step 4: Run** the full suites on the Linux machine (the controller): `CARGO_BUILD_WARNINGS=deny cargo test --workspace --features ferrobase/test-support,ferrobase-sync/test-support,ferrobase-js/test-support,ferrobase-data/test-support,ferrobase-yjs/test-support,ferrobase-packages/test-support`, `pnpm --dir client test`, the e2e suite, the example's server tests, and the last commands. Expected: PASS.
+- [ ] **Step 5: Commit**
+
+```bash
+git add README.md client/README.md docs
+git commit -m "docs: Yjs documents (2d-3)"
+```
+
+## Self-review
+
+- **Spec coverage:** section 20 spikes S1-S7 (Tasks 1-3) and the stop of section 6 (Task 4); 10.1 field and `derived` (Task 5), document rows (Task 6); 10.2 tables (Task 6); 11.1 life cycle (Tasks 9, 10); 11.2 write path (Tasks 6, 10); 11.3 compaction (Tasks 6, 10); 11.4 reads (Task 9); 12.1-12.4 frame, kinds, open, chunks (Tasks 8, 9, 10); 12.5 awareness (Tasks 7, 11); 12.6 rate (Task 9); 13 offline and the client store (Tasks 18, 19); 14.1 access (Tasks 9, 10, 12); 14.2 protected keys (Tasks 7, 10); 14.3, 14.4 no code (none needed); 14.5 share (Task 13, Task 15 `shareToken`); 15 server API, restore, trigger (Tasks 15, 16; Rust: Task 17); 16 reference design (Task 21); 17 search (Tasks 5, 14); 19 settings and `ready.limits` (Task 8); 21 client (Tasks 18, 19); 22.3 tests (each line has a test: W1/W6, W4, W3, X4-X7, A2, W9, J3, J4/J5, J6, G1-G4, CS4, E1, S2); 24 codes (each code has a test in Tasks 8-15); 25 risks 1, 2 (Task 4 gate), 4 (W8), 6 (P6), 8 (A1, A7, J5), 9 (H2).
+- **Placeholders:** none in the steps. The e2e path of Task 19 is "the path the README names"; the implementer names it from the README at the rebase.
+- **Type consistency:** `AppendBatch`, `BatchSource`, `Appended`, `AppendRefusal` (Task 6) are used in Tasks 10, 13, 15 with the same fields; `AppendOptions` and `ServerAppendError` (Task 10) in Tasks 15-17; `YjsTarget` (Task 15, JS crate) and `DocTarget` (Task 6, data crate) differ by design (the binary maps them).
+- **Review Focus:** each line of part 1's list has its tests (A4, W5; K1-K3, E1, E2, S2; X4-X7, R6; A2; H2-H5; J4).
