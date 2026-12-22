@@ -78,6 +78,7 @@ where
 }
 
 impl<'a> Read for Cursor<'a> {
+    fn remaining(&self) -> usize { self.buf.len().saturating_sub(self.next) } // ferrobase: local change, see VENDORED.md
     /// Take a slice of the next `len` bytes and advance the position by `len`.
     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
         if self.next + len > self.buf.len() {
@@ -103,6 +104,9 @@ impl<'a> Read for Cursor<'a> {
 pub trait Read: Sized {
     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error>;
 
+    /// The bytes that remain in the input. A decode reserves at most this many entries for a count that it reads, // ferrobase: local change, see VENDORED.md
+    /// because each entry needs at least one byte: a few bytes cannot make it reserve a large block. // ferrobase: local change, see VENDORED.md
+    fn remaining(&self) -> usize; // ferrobase: local change, see VENDORED.md
     /// Read a single byte.
     fn read_u8(&mut self) -> Result<u8, Error> {
         let buf = self.read_exact(1)?;

@@ -105,6 +105,7 @@ impl<'a> From<&'a [u8]> for DecoderV1<'a> {
 }
 
 impl<'a> Read for DecoderV1<'a> {
+    fn remaining(&self) -> usize { self.cursor.remaining() } // ferrobase: local change, see VENDORED.md
     #[inline]
     fn read_u8(&mut self) -> Result<u8, Error> {
         self.cursor.read_u8()
@@ -282,6 +283,9 @@ impl<'a> DecoderV2<'a> {
 }
 
 impl<'a> Read for DecoderV2<'a> {
+    // An entry of V2 can take its bytes from another stream than this cursor, so this caps only the reservation: // ferrobase: local change, see VENDORED.md
+    // a longer list still decodes, and grows on push. // ferrobase: local change, see VENDORED.md
+    fn remaining(&self) -> usize { self.cursor.remaining() } // ferrobase: local change, see VENDORED.md
     #[inline]
     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
         self.cursor.read_exact(len)

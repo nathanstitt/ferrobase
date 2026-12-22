@@ -9,7 +9,7 @@ index 949dd389..5e73441e 100644
 +[lints.rust] # ferrobase: local change, see VENDORED.md
 +warnings = "allow" # ferrobase: local change, see VENDORED.md
 diff --git a/src/any.rs b/src/any.rs
-index 45f9027c..2045da5d 100644
+index 45f9027c..2c15db63 100644
 --- a/src/any.rs
 +++ b/src/any.rs
 @@ -37,6 +37,14 @@ impl Any {
@@ -27,8 +27,13 @@ index 45f9027c..2045da5d 100644
          Ok(match decoder.read_u8()? {
              // CASE 127: undefined
              127 => Any::Undefined,
-@@ -68,7 +76,7 @@ impl Any {
-                 map.try_reserve(len)?;
+@@ -65,10 +73,11 @@ impl Any {
+                 // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
+                 // (see `Update::decode`'s `try_reserve`).
+                 let mut map = HashMap::new();
+-                map.try_reserve(len)?;
++                // An entry needs at least two bytes: the length of its key and the tag of its value. // ferrobase: local change, see VENDORED.md
++                map.try_reserve(len.min(decoder.remaining() / 2))?; // ferrobase: local change, see VENDORED.md
                  for _ in 0..len {
                      let key = decoder.read_string()?;
 -                    map.insert(key.to_owned(), Any::decode(decoder)?);
@@ -36,15 +41,63 @@ index 45f9027c..2045da5d 100644
                  }
                  Any::Map(Arc::new(map))
              }
-@@ -80,7 +88,7 @@ impl Any {
+@@ -78,9 +87,9 @@ impl Any {
+                 // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
+                 // (see `Update::decode`'s `try_reserve`).
                  let mut arr = Vec::new();
-                 arr.try_reserve(len)?;
+-                arr.try_reserve(len)?;
++                arr.try_reserve(len.min(decoder.remaining()))?; // ferrobase: local change, see VENDORED.md
                  for _ in 0..len {
 -                    arr.push(Any::decode(decoder)?);
 +                    arr.push(Any::decode_nested(decoder, depth + 1)?); // ferrobase: local change, see VENDORED.md
                  }
                  Any::Array(Arc::from(arr))
              }
+diff --git a/src/block.rs b/src/block.rs
+index 3dab5dc4..8c6ef25e 100644
+--- a/src/block.rs
++++ b/src/block.rs
+@@ -2039,7 +2039,8 @@ impl ItemContent {
+             BLOCK_ITEM_JSON_REF_NUMBER => {
+                 let mut remaining = decoder.read_len()? as i32;
+                 let mut buf = Vec::new();
+-                buf.try_reserve(remaining as usize)?;
++                // A count of 2^31 or more is negative here: it keeps the old error (a reservation that overflows). // ferrobase: local change, see VENDORED.md
++                buf.try_reserve(if remaining < 0 { usize::MAX } else { (remaining as usize).min(decoder.remaining()) })?; // ferrobase: local change, see VENDORED.md
+
+                 while remaining >= 0 {
+                     buf.push(decoder.read_string()?.to_owned());
+@@ -2062,7 +2063,7 @@ impl ItemContent {
+             BLOCK_ITEM_ANY_REF_NUMBER => {
+                 let len = decoder.read_len()? as usize;
+                 let mut values = Vec::new();
+-                values.try_reserve(len)?;
++                values.try_reserve(len.min(decoder.remaining()))?; // ferrobase: local change, see VENDORED.md
+
+                 let mut i = 0;
+                 while i < len {
+diff --git a/src/encoding/read.rs b/src/encoding/read.rs
+index f833818b..79be9fc4 100644
+--- a/src/encoding/read.rs
++++ b/src/encoding/read.rs
+@@ -78,6 +78,7 @@ where
+ }
+
+ impl<'a> Read for Cursor<'a> {
++    fn remaining(&self) -> usize { self.buf.len().saturating_sub(self.next) } // ferrobase: local change, see VENDORED.md
+     /// Take a slice of the next `len` bytes and advance the position by `len`.
+     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
+         if self.next + len > self.buf.len() {
+@@ -103,6 +104,9 @@ impl<'a> Read for Cursor<'a> {
+ pub trait Read: Sized {
+     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error>;
+
++    /// The bytes that remain in the input. A decode reserves at most this many entries for a count that it reads, // ferrobase: local change, see VENDORED.md
++    /// because each entry needs at least one byte: a few bytes cannot make it reserve a large block. // ferrobase: local change, see VENDORED.md
++    fn remaining(&self) -> usize; // ferrobase: local change, see VENDORED.md
+     /// Read a single byte.
+     fn read_u8(&mut self) -> Result<u8, Error> {
+         let buf = self.read_exact(1)?;
 diff --git a/src/encoding/serde/de.rs b/src/encoding/serde/de.rs
 index 1bfdd962..23aebbda 100644
 --- a/src/encoding/serde/de.rs
@@ -66,3 +119,73 @@ index 1bfdd962..23aebbda 100644
                  while let Some((key, value)) = map.next_entry()? {
                      any_map.insert(key, value);
                  }
+diff --git a/src/state_vector.rs b/src/state_vector.rs
+index d40b438b..8d50ebb5 100644
+--- a/src/state_vector.rs
++++ b/src/state_vector.rs
+@@ -122,7 +122,7 @@ impl Decode for StateVector {
+         // allocation bomb into a recoverable decode error instead of an abort. Mirrors the
+         // `try_reserve` pattern already used for blocks in `Update::decode`.
+         let mut sv = HashMap::with_hasher(BuildHasherDefault::default());
+-        sv.try_reserve(len)?;
++        sv.try_reserve(len.min(decoder.remaining()))?; // ferrobase: local change, see VENDORED.md
+         let mut i = 0;
+         while i < len {
+             let client: u64 = decoder.read_var()?;
+diff --git a/src/sync/awareness.rs b/src/sync/awareness.rs
+index 0cea150e..8b1b56aa 100644
+--- a/src/sync/awareness.rs
++++ b/src/sync/awareness.rs
+@@ -528,7 +528,7 @@ impl Decode for AwarenessUpdate {
+         // `len` is attacker-controlled (awareness updates arrive over the network); a fallible
+         // reservation avoids an allocation bomb (see `Update::decode`'s `try_reserve`).
+         let mut clients = HashMap::new();
+-        clients.try_reserve(len)?;
++        clients.try_reserve(len.min(decoder.remaining()))?; // ferrobase: local change, see VENDORED.md
+         for _ in 0..len {
+             let client_id = ClientID::new(decoder.read_var::<u64>()?);
+             let clock: u32 = decoder.read_var()?;
+diff --git a/src/update.rs b/src/update.rs
+index 60c27798..96932232 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -839,7 +839,7 @@ impl Decode for Update {
+         // read blocks
+         let clients_len: u32 = decoder.read_var()?;
+         let mut clients = HashMap::with_hasher(BuildHasherDefault::default());
+-        clients.try_reserve(clients_len as usize)?;
++        clients.try_reserve((clients_len as usize).min(decoder.remaining()))?; // ferrobase: local change, see VENDORED.md
+
+         let mut blocks = BlockSet { clients };
+         for _ in 0..clients_len {
+@@ -853,7 +853,7 @@ impl Decode for Update {
+                 .or_insert_with(|| VecDeque::new());
+             // Attempt to pre-allocate memory for the blocks. If the capacity overflows and
+             // allocation fails, return an error.
+-            blocks.try_reserve(blocks_len)?;
++            blocks.try_reserve(blocks_len.min(decoder.remaining()))?; // ferrobase: local change, see VENDORED.md
+
+             for _ in 0..blocks_len {
+                 let id = ID::new(client, clock);
+diff --git a/src/updates/decoder.rs b/src/updates/decoder.rs
+index d169ca0c..86a9f050 100644
+--- a/src/updates/decoder.rs
++++ b/src/updates/decoder.rs
+@@ -105,6 +105,7 @@ impl<'a> From<&'a [u8]> for DecoderV1<'a> {
+ }
+
+ impl<'a> Read for DecoderV1<'a> {
++    fn remaining(&self) -> usize { self.cursor.remaining() } // ferrobase: local change, see VENDORED.md
+     #[inline]
+     fn read_u8(&mut self) -> Result<u8, Error> {
+         self.cursor.read_u8()
+@@ -282,6 +283,9 @@ impl<'a> DecoderV2<'a> {
+ }
+
+ impl<'a> Read for DecoderV2<'a> {
++    // An entry of V2 can take its bytes from another stream than this cursor, so this caps only the reservation: // ferrobase: local change, see VENDORED.md
++    // a longer list still decodes, and grows on push. // ferrobase: local change, see VENDORED.md
++    fn remaining(&self) -> usize { self.cursor.remaining() } // ferrobase: local change, see VENDORED.md
+     #[inline]
+     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
+         self.cursor.read_exact(len)

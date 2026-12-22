@@ -1,6 +1,6 @@
 # Vendored: `yrs` 0.28.2
 
-This directory is a copy of the files of the crate `yrs` 0.28.2, as published on crates.io, with three recorded local
+This directory is a copy of the files of the crate `yrs` 0.28.2, as published on crates.io, with four recorded local
 changes (see "Local changes"). Do not edit it otherwise. A test (`the_copy_is_the_crates_io_package` in
 `crates/ferrobase-yjs/tests/vendored.rs`) fails when a file of this directory, after `LOCAL-CHANGES.patch` is
 applied in reverse, is not the file that the table below records, when a file is not listed, or when the patch file
@@ -40,13 +40,15 @@ The directory is a member of the vendor workspace (`vendor/Cargo.toml`), and the
 
 ## Local changes
 
-Three changes, in one file `LOCAL-CHANGES.patch` beside this file (a `git diff` with paths from this directory, made
-with `git diff --relative=vendor/yrs -- vendor/yrs` after the exact copy was staged). Each line that the patch adds
+Four changes, in one file `LOCAL-CHANGES.patch` beside this file (a `git diff` with paths from this directory, made
+with `git diff --relative=vendor/yrs -- vendor/yrs` after the exact copy was staged; for change 4, the same diff made
+in a scratch git repository of the `.crate` files with the four changes copied in, `git diff --abbrev=8`). Each line that the patch adds
 ends with the mark `ferrobase: local change, see VENDORED.md` (`//` in Rust, `#` in TOML). In the patch file, an
 empty context line has no space (`git apply` reads both forms).
 
-The owner approved exactly these three changes, each only after a test or a build showed the need (2026-12-21). Any
-other change needs a new approval.
+The owner approved exactly these four changes, each only after a test or a build showed the need (changes 1-3 on
+2026-12-21; change 4 approved on 2026-12-21, held until the engine test, written on 2026-12-22). Any other change
+needs a new approval.
 
 ### 1. A number of `serde_json` with `arbitrary_precision` reads as a number (`src/encoding/serde/de.rs`)
 
@@ -87,6 +89,44 @@ other change needs a new approval.
   iter(&self) -> AwarenessIter`), and `dead_code`, `unused_imports`, `unused_variables`, `unused_mut`,
   `unused_assignments`.
 
+### 4. A decoded count reserves at most what the remaining input can hold (`src/encoding/read.rs`, `src/updates/decoder.rs`, `src/any.rs`, `src/block.rs`, `src/update.rs`, `src/state_vector.rs`, `src/sync/awareness.rs`)
+
+- What: the trait `Read` gets a required method `remaining()`, the bytes left in the input (`Cursor`: the buffer
+  after `next`; `DecoderV1` and `DecoderV2`: their main cursor). Each reservation that a decode sizes from a count
+  that it read reserves at most `count.min(remaining())` entries; a map of `Any` reserves at most
+  `remaining() / 2` entries, because each entry needs at least two bytes (the length of its key and the tag of its
+  value). Only the reservation changes: the loop still reads `count` entries, so a list that the input really holds
+  decodes as before (it grows on push past the reservation), and a list that the input cannot hold stops at the end
+  of the input (`EndOfBuffer`, `invalid_update`). The JSON content keeps its old error for a count of 2^31 or more
+  (the count is an `i32` there, and a negative count still makes the reservation overflow).
+- The sites (each reservation from a decoded count in `src/`):
+  1. `update.rs` `Update::decode`: `clients.try_reserve` (the client count).
+  2. `update.rs` `Update::decode`: `blocks.try_reserve` (the block count of a client).
+  3. `any.rs` `Any::decode_nested`, tag 118: `map.try_reserve` (the entry count of a map; `/ 2`).
+  4. `any.rs` `Any::decode_nested`, tag 117: `arr.try_reserve` (the entry count of an array).
+  5. `block.rs` `ItemContent::decode`, JSON: `buf.try_reserve` (the string count).
+  6. `block.rs` `ItemContent::decode`, Any: `values.try_reserve` (the value count).
+  7. `state_vector.rs` `StateVector::decode`: `sv.try_reserve` (the client count).
+  8. `sync/awareness.rs` `AwarenessUpdate::decode`: `clients.try_reserve` (the client count).
+  Not changed, because they reserve nothing from a count (they grow on push): `id_set.rs` `IdRanges::decode` and
+  `IdSet::decode`, `id_map.rs` `IdMap::decode`, `state_vector.rs` `Snapshot::decode`, `sync/protocol.rs`
+  (`read_buf` checks the length against the input). Other `with_capacity` calls of `src/` take a length of data
+  already in memory (an encode, a read of a document, a serde size hint of our own value), not a decoded count.
+- Why: the upstream `try_reserve(count)` fails only when the allocator refuses. A `HashMap` writes its control bytes
+  at the reservation, so a count of 2^26 in 4 bytes touched about 128 MiB, and nested maps add up: 4 levels gave
+  515 MiB from 41 bytes, and 128 levels gave 8.1 GiB from an update of 262,144 bytes (the update limit of the spec).
+  A `Vec` reservation is only address space on macOS (no resident memory); on Linux it depends on overcommit.
+- Evidence before the change (`crates/ferrobase-yjs/tests/k11.rs`, debug test build, macOS, peak of the child
+  process): `any_map_2_26` 134,112 KiB; `any_nested_maps_4x2_26` 527,520 KiB; `any_nested_maps_128x2_26_at_size_limit`
+  8,500,416 KiB; `update_clients_2_26` 134,032 KiB (limit 65,536 KiB). With the cap at one byte for each map entry
+  too, the 128-level case gave 73,504 KiB; with two bytes for each map entry, 40,768 KiB.
+- Limit: the cap follows the input size. Nested maps still add up to about depth x input size: a probe (not a test)
+  of 8 nested maps in a 64 MiB input gave a peak of 724,320 KiB (199,472 KiB before the decode). A caller must keep
+  its own size limit for each input (update 262,144 bytes; the larger transfer and state inputs are not bounded by
+  this change).
+- Tests: K11 `a_huge_count_is_invalid_update` (8 cases, each `invalid_update` with a child peak below 64 MiB) and its
+  twin `a_normal_count_applies`, in `crates/ferrobase-yjs/tests/k11.rs`.
+
 ### At an upgrade
 
 Copy the new package as "How it was copied" says, and write the table again with the command below. Stage the
@@ -104,7 +144,7 @@ again with the command above (the patch file must not be in its own diff), and r
 
 SHA-256 of `LOCAL-CHANGES.patch`:
 
-patch: b45e24b59745a274cfae90af0fbd36a61ce2646980b9ffc5d51d0e3009a77e52
+patch: 316716bab854947255fa713d363b09b5651eb0bc4c4df954c4bc483212f1cb9b
 
 ## The files
 

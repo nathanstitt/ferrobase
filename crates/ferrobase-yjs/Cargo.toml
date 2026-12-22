@@ -21,6 +21,10 @@ serde_json.workspace = true
 # The hash of each file of the vendored copy (tests/vendored.rs).
 sha2.workspace = true
 
+# The peak memory of the child processes of K11 (tests/k11.rs): a safe wrapper of `getrusage`.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
+
 [[test]]
 name = "integration"
 path = "tests/main.rs"
