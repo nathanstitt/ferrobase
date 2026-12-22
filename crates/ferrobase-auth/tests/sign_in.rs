@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use ferrobase_auth::test_support::{NewTestUser, Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth};
+use ferrobase_data::{Origin, SqlValue, test_id};
 use serde_json::{Value, json};
 
 const SIGN_IN: &str = "/api/auth/sign-in";
@@ -196,6 +197,30 @@ async fn sign_in_with_username() {
     assert_eq!(sign_in(&default, &user.email, &user.password).await.status, 200);
     assert_eq!(sign_in(&default, "alice_w", &user.password).await.status, 401);
     assert_eq!(default.http().get("/api/auth/config").await.json()["signInWith"], "email");
+}
+
+/// Fix B: only auth writes `users.username`. Raw SQL of server code cannot move the username `ann` from A to `ann2`,
+/// and cannot give `ann` to a new user B (`auth_column`). So `ann` still signs in as A, and `ann2` signs in as no one.
+#[tokio::test]
+async fn server_code_cannot_move_a_username() {
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.signInWith", "username")).await;
+    let a = auth.make_user_with(NewTestUser { username: Some("ann".into()), ..NewTestUser::default() }).await;
+    let origin = || Origin { request_id: "fix-b".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let rename = auth
+        .database()
+        .sql(origin(), "UPDATE users SET username = 'ann2' WHERE id = ?", &[SqlValue::Text(a.id.clone())])
+        .expect_err("server code renames A");
+    assert!(rename.message.contains("users.username"), "{}", rename.message);
+    let b = test_id("fix b user");
+    let insert = auth
+        .database()
+        .sql(origin(), "INSERT INTO users (id, username) VALUES (?, 'ann')", &[SqlValue::Text(b)])
+        .expect_err("server code gives the name to B");
+    assert!(insert.message.contains("auth_column"), "{}", insert.message);
+    let ann = sign_in(&auth, "ann", &a.password).await;
+    assert_eq!((ann.status, &ann.json()["user"]["id"]), (200, &json!(a.id)), "{ann:?}");
+    let ann2 = sign_in(&auth, "ann2", &a.password).await;
+    assert_eq!((ann2.status, code(&ann2).as_str()), (401, "invalid_credentials"));
 }
 
 /// Review Focus 2, the server part: `" Ａlice@Example.COM "` signs in as `alice@example.com`, and each spelling counts

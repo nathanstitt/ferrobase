@@ -209,7 +209,8 @@ BEGIN SELECT RAISE(ABORT, 'last_owner'); END"#,
     (
         "users_auth_columns_insert",
         r#"CREATE TRIGGER "users_auth_columns_insert" BEFORE INSERT ON "users"
-WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL) AND ferrobase_auth_scope() = 0
+WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL OR NEW."username" IS NOT NULL)
+ AND ferrobase_auth_scope() = 0
 BEGIN SELECT RAISE(ABORT, 'auth_column'); END"#,
     ),
     (
@@ -308,7 +309,8 @@ const CORE_TABLE_TRIGGERS: &[(&str, &str)] = &[
 /// The guard of the writer and the readers (spec 5.5).
 pub const AUTH_GUARD: AuthGuard = AuthGuard {
     private_tables: PRIVATE_TABLES,
-    users_columns: &["superuser", "disabled", "email"],
+    // Sign-in reads the names in `_credentials`, so only auth writes `email` and `username`, in both tables at once.
+    users_columns: &["superuser", "disabled", "email", "username"],
     changes_table: "_auth_changes",
     marks_table: "_impersonation_commits",
     triggers: PRIVATE_OBJECTS,

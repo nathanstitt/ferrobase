@@ -423,6 +423,36 @@ fn raw_sql_inserts_and_upserts_a_user() {
     assert_eq!(given(&changes), [(id("ann"), "role".to_string())]);
 }
 
+/// A tempdir that only the owner can open (0700).
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
+    dir
+}
+
+/// Fix B: only auth writes `users.username`, as for `users.email`. Sign-in reads `_credentials`, so a name that server
+/// code sets on `users` would show a name that does not sign in. Raw SQL of server code cannot change the username of a
+/// user, and cannot insert a user with one (`auth_column`). The positive control: raw SQL changes the name of the row.
+#[test]
+fn raw_sql_cannot_write_the_username_of_a_user() {
+    let dir = private_tempdir();
+    let (db, changes) = open(dir.path());
+    let rename =
+        server_sql(&db, "UPDATE users SET username = 'ann2' WHERE id = ?", &[&id("mallory")]).expect_err("raw SQL that sets the username");
+    assert!(rename.contains("auth guard") && rename.contains("users.username"), "{rename}");
+    let insert = server_sql(&db, "INSERT INTO users (id, username) VALUES (?, 'ann')", &[&id("eve")])
+        .expect_err("raw SQL that inserts a user with a username");
+    assert!(insert.contains("auth_column"), "{insert}");
+    assert!(!exists(&db, "eve"));
+    let user = id("mallory");
+    let name: Option<String> =
+        db.auth_read(move |c| c.query_row("SELECT username FROM users WHERE id = ?1", [user], |r| r.get(0))).expect("read");
+    assert_eq!(name, None, "the username stays");
+    assert_eq!(given(&changes), []);
+    server_sql(&db, "UPDATE users SET name = 'M' WHERE id = ?", &[&id("mallory")]).expect("raw SQL that sets the name");
+}
+
 /// Follow-up of item 4 of the final review of 1c: raw SQL refuses a replace of a `users` row (`REPLACE`, `INSERT OR
 /// REPLACE`, `UPDATE OR REPLACE`): a replace deletes the old row first, and with it the user's credentials. The message
 /// names `ON CONFLICT DO UPDATE` as the way. The user and the credentials stay, and no change reaches auth. The positive
