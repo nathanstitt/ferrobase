@@ -1,59 +1,62 @@
-//! Spike S7: the tests of record 9.1 again, in Rust, on the vendored `yrs` (docs/specs/2026-12-17-sync-2d-design.md,
-//! section 20), with fixed client ids. Also the limits of `YDoc`: a bad update, a deep value, a size, a panic.
-use std::collections::HashMap;
+//! Spike S7: the tests of record 9.1 again, in Rust, on the vendored y-octo (docs/specs/2026-12-17-sync-2d-design.md,
+//! section 20), with fixed client ids. Also the limits of `YDoc`: a bad update, a deep value, a size.
 use std::process::Command;
 
-use ferrobase_yjs::{DocError, MAX_STATE_BYTES, SERVER_CLIENT_ID, YDoc, decode_update, merge_updates};
-use yrs::sync::Awareness;
-use yrs::sync::awareness::{AwarenessUpdate, AwarenessUpdateEntry};
-use yrs::types::text::{Diff, YChange};
-use yrs::updates::decoder::Decode;
-use yrs::{
-    Any, ClientID, Doc, GetString, Map, Number, OffsetKind, Options, Out, ReadTxn, StateVector, Text, TextRef, Transact, TransactionMut,
-    Update,
+use ferrobase_yjs::{DocError, MAX_STATE_BYTES, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_CLIENT_ID, YDoc, decode_update, merge_updates};
+use y_octo::{
+    Any, Awareness, AwarenessState, AwarenessStates, Doc, DocOptions, JwstCodecResult, Origin, StateVector, TextAttributes, TextDeltaOp,
+    TextInsert, TextWrite, Value,
 };
 
-/// A peer with a fixed client id, GC on and UTF-16 offsets, as the server and the JavaScript clients.
-fn peer(id: u64) -> Doc {
-    Doc::with_options(Options { client_id: ClientID::new(id), offset_kind: OffsetKind::Utf16, skip_gc: false, ..Options::default() })
+/// A peer with a fixed client id and GC on, as the server and the JavaScript clients.
+pub(crate) fn peer(id: u64) -> Doc {
+    DocOptions::from_identity(id, format!("peer-{id}")).auto_gc(true).build()
 }
 
-/// Makes one edit of the text root `t` of `doc` in one transaction, and gives the update of that transaction.
-fn edit(doc: &Doc, change: impl FnOnce(&TextRef, &mut TransactionMut)) -> Vec<u8> {
-    let text = doc.get_or_insert_text("t");
-    let mut txn = doc.transact_mut();
-    change(&text, &mut txn);
-    txn.encode_update_v1()
+/// Makes one edit of the text root `t` of `doc` in one transaction, and gives the update of that transaction (the
+/// diff from the state vector before it).
+pub(crate) fn edit(doc: &Doc, change: impl FnOnce(&mut TextWrite<'_, '_>) -> JwstCodecResult) -> Vec<u8> {
+    let before = doc.get_state_vector();
+    let text = doc.get_or_create_text("t").unwrap_or_else(|e| panic!("text root: {e}"));
+    doc.transact_mut(None::<Origin>, |txn| {
+        let mut write = txn.text(&text)?;
+        change(&mut write)
+    })
+    .unwrap_or_else(|e| panic!("edit: {e}"));
+    doc.encode_state_as_update_v1(&before).unwrap_or_else(|e| panic!("encode: {e}"))
 }
 
-fn apply(doc: &Doc, update: &[u8]) {
-    let update = Update::decode_v1(update).unwrap_or_else(|e| panic!("decode: {e}"));
-    doc.transact_mut().apply_update(update).unwrap_or_else(|e| panic!("apply: {e}"));
+/// Applies an update to a peer, with the production limits.
+pub(crate) fn apply(doc: &Doc, update: &[u8]) {
+    doc.apply_update_from_binary_v1_with_origin_and_limits(update, None::<Origin>, &PRODUCTION_READ_LIMITS)
+        .unwrap_or_else(|e| panic!("apply: {e}"));
 }
 
-fn text_of(doc: &Doc) -> String {
-    let text = doc.get_or_insert_text("t");
-    text.get_string(&doc.transact())
+pub(crate) fn text_of(doc: &Doc) -> String {
+    doc.get_or_create_text("t").unwrap_or_else(|e| panic!("text root: {e}")).to_string()
 }
 
 fn state_vector_of(doc: &Doc) -> Vec<u8> {
-    use yrs::updates::encoder::Encode;
-    doc.transact().state_vector().encode_v1()
+    doc.get_state_vector().encode_v1().unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn ok<T>(result: Result<T, DocError>) -> T {
+pub(crate) fn ok<T>(result: Result<T, DocError>) -> T {
     result.unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The text of the root `t` of a full state, read by a new peer.
-fn text_of_state(state: &[u8]) -> String {
+pub(crate) fn text_of_state(state: &[u8]) -> String {
     let reader = peer(99);
     apply(&reader, state);
     text_of(&reader)
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+fn vector(bytes: &[u8]) -> StateVector {
+    StateVector::decode_v1(bytes).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// K1: a client that edited offline comes back after a delete, GC, and a load of the full state. Its diff against
@@ -61,32 +64,32 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn reconnect_after_gc_and_full_state() {
     let a = peer(1);
-    let base = edit(&a, |t, txn| t.insert(txn, 0, "ABC"));
+    let base = edit(&a, |t| t.insert(0, "ABC"));
     let server = YDoc::new();
     ok(server.apply(&base));
 
     // `a` goes offline and inserts `!` after `B`. The server does not get it yet.
-    edit(&a, |t, txn| t.insert(txn, 2, "!"));
+    edit(&a, |t| t.insert(2, "!"));
 
     // Another client deletes `B` through the server.
     let c = peer(3);
     apply(&c, &ok(server.encode_state()));
-    let delete = edit(&c, |t, txn| t.remove_range(txn, 1, 1));
+    let delete = edit(&c, |t| t.remove(1, 1));
     ok(server.apply(&delete));
 
     // A compaction: the full state, with GC on, then a load of it.
     let state = ok(server.encode_state());
     assert!(!contains(&state, &[1, b'B']), "GC must remove the content of the deleted `B`");
     let server = ok(YDoc::load(Some(&state), &[]));
-    let d = edit(&c, |t, txn| {
-        let end = t.len(txn);
-        t.insert(txn, end, "D");
+    let d = edit(&c, |t| {
+        let end = t.len();
+        t.insert(end, "D")
     });
     ok(server.apply(&d));
 
     // `a` reconnects: it sends its diff against the server's state vector, and gets the server's diff.
-    let server_vector = StateVector::decode_v1(&ok(server.state_vector())).unwrap_or_else(|e| panic!("{e}"));
-    let from_a = a.transact().encode_state_as_update_v1(&server_vector);
+    let server_vector = vector(&ok(server.state_vector()));
+    let from_a = a.encode_state_as_update_v1(&server_vector).unwrap_or_else(|e| panic!("{e}"));
     ok(server.apply(&from_a));
     apply(&a, &ok(server.encode_diff(&state_vector_of(&a))));
 
@@ -100,8 +103,8 @@ fn reconnect_after_gc_and_full_state() {
 #[test]
 fn full_state_keeps_pending_updates() {
     let a = peer(1);
-    let first = edit(&a, |t, txn| t.insert(txn, 0, "X"));
-    let second = edit(&a, |t, txn| t.insert(txn, 1, "Y"));
+    let first = edit(&a, |t| t.insert(0, "X"));
+    let second = edit(&a, |t| t.insert(1, "Y"));
 
     let server = YDoc::new();
     ok(server.apply(&second));
@@ -120,7 +123,7 @@ fn full_state_keeps_pending_updates() {
 #[test]
 fn duplicate_delivery_is_harmless() {
     let a = peer(1);
-    let update = edit(&a, |t, txn| t.insert(txn, 0, "hello"));
+    let update = edit(&a, |t| t.insert(0, "hello"));
     let server = YDoc::new();
     ok(server.apply(&update));
     let once = ok(server.encode_state());
@@ -135,10 +138,10 @@ fn duplicate_delivery_is_harmless() {
 #[test]
 fn a_reseed_duplicates_the_base() {
     let a = peer(1);
-    let history = edit(&a, |t, txn| t.insert(txn, 0, "ABC"));
+    let history = edit(&a, |t| t.insert(0, "ABC"));
 
     let reseeded = peer(SERVER_CLIENT_ID);
-    edit(&reseeded, |t, txn| t.insert(txn, 0, "ABC"));
+    edit(&reseeded, |t| t.insert(0, "ABC"));
     apply(&reseeded, &history);
     let text = text_of(&reseeded);
     assert_eq!(text.len(), 6, "{text}");
@@ -155,10 +158,10 @@ fn a_reseed_duplicates_the_base() {
 fn merge_of_a_batch_equals_its_parts() {
     let a = peer(1);
     let b = peer(2);
-    let one = edit(&a, |t, txn| t.insert(txn, 0, "ab"));
+    let one = edit(&a, |t| t.insert(0, "ab"));
     apply(&b, &one);
-    let two = edit(&b, |t, txn| t.insert(txn, 2, "cd"));
-    let three = edit(&a, |t, txn| t.remove_range(txn, 0, 1));
+    let two = edit(&b, |t| t.insert(2, "cd"));
+    let three = edit(&a, |t| t.remove(0, 1));
 
     let by_parts = YDoc::new();
     for update in [&one, &two, &three] {
@@ -170,35 +173,56 @@ fn merge_of_a_batch_equals_its_parts() {
 
     assert_eq!(text_of_state(&ok(by_merge.encode_state())), "bcd");
     assert_eq!(text_of_state(&ok(by_parts.encode_state())), "bcd");
-    let vector = |doc: &YDoc| StateVector::decode_v1(&ok(doc.state_vector())).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(vector(&by_merge), vector(&by_parts));
-    assert!(ok(decode_update(&merged)).state_vector() == vector(&by_parts));
+    let parts_vector = vector(&ok(by_parts.state_vector()));
+    assert_eq!(vector(&ok(by_merge.state_vector())), parts_vector);
+    ok(decode_update(&merged));
+    let merged_vector = y_octo::encode_state_vector_from_update_v1(&merged).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(vector(&merged_vector), parts_vector);
 }
 
-/// K6: bytes that are not an update or a state vector are `InvalidUpdate`, never a success; the twins pass.
+/// K6: bytes that are not an update or a state vector are `InvalidUpdate`, never a success; the twins pass. A refused
+/// apply poisons its document (ruling 27); a refused state vector does not (it changes nothing).
 #[test]
 fn a_bad_update_is_invalid_update() {
     let a = peer(1);
-    let good = edit(&a, |t, txn| t.insert(txn, 0, "hello"));
+    let good = edit(&a, |t| t.insert(0, "hello"));
     let truncated = &good[..good.len() - 3];
     let overlong = [0xff_u8; 12];
 
-    let server = YDoc::new();
     for bad in [truncated, &overlong[..]] {
+        let server = YDoc::new();
         assert!(matches!(server.apply(bad), Err(DocError::InvalidUpdate)), "{bad:?}");
+        assert!(matches!(server.has_pending(), Err(DocError::Poisoned)), "{bad:?}");
         assert!(matches!(decode_update(bad), Err(DocError::InvalidUpdate)), "{bad:?}");
         assert!(matches!(merge_updates(&[&good, bad]), Err(DocError::InvalidUpdate)), "{bad:?}");
         assert!(matches!(YDoc::load(Some(bad), &[]), Err(DocError::InvalidUpdate)), "{bad:?}");
         assert!(matches!(YDoc::load(None, &[bad.to_vec()]), Err(DocError::InvalidUpdate)), "{bad:?}");
     }
+    let server = YDoc::new();
     assert!(matches!(server.encode_diff(&overlong), Err(DocError::InvalidUpdate)));
 
-    // The twins: the good bytes pass, and a refused update did not change the document.
+    // The twins: the good bytes pass, and a refused state vector did not change or poison the document.
     assert_eq!(text_of_state(&ok(server.encode_state())), "");
     ok(server.apply(&good));
     ok(decode_update(&good));
     ok(merge_updates(&[&good]));
     ok(server.encode_diff(&state_vector_of(&a)));
+    assert_eq!(text_of_state(&ok(server.encode_state())), "hello");
+}
+
+/// An update over `max_input_bytes` is `TooLarge` before any decode, and does not poison the document; the twin at
+/// the limit applies.
+#[test]
+fn an_update_over_the_input_limit_is_too_large() {
+    let a = peer(1);
+    let good = edit(&a, |t| t.insert(0, "hello"));
+    let limits = ReadLimits { max_input_bytes: good.len(), ..PRODUCTION_READ_LIMITS };
+    let server = YDoc::new_with_limits(limits.clone());
+    let mut over = good.clone();
+    over.push(0);
+    assert!(matches!(server.apply(&over), Err(DocError::TooLarge)));
+    assert!(matches!(YDoc::load_with_limits(limits, None, &[over]), Err(DocError::TooLarge)));
+    ok(server.apply(&good));
     assert_eq!(text_of_state(&ok(server.encode_state())), "hello");
 }
 
@@ -212,7 +236,8 @@ const K7_UPDATE: &[u8] = &[
 ];
 
 /// K7: the workspace turns on `serde_json/arbitrary_precision`. A number in a format value and in an embed (JSON
-/// text in the update) must stay a number through a load, an encode and a decode.
+/// text in the update) must stay a number of y-octo (an `Integer` or a `Float64`, never a map) through a load, an
+/// encode and a decode (patch (b) of vendor/y-octo).
 #[test]
 fn a_number_in_a_format_and_in_an_embed_stays_a_number() {
     let server = YDoc::new();
@@ -222,19 +247,18 @@ fn a_number_in_a_format_and_in_an_embed_stays_a_number() {
 
     let reader = peer(99);
     apply(&reader, &state);
-    let text = reader.get_or_insert_text("t");
-    let diff: Vec<Diff<YChange>> = text.diff(&reader.transact(), YChange::identity);
-    assert_eq!(diff.len(), 2, "{diff:?}");
-    assert_eq!(diff[0].insert, Out::Any(Any::from("ab")));
-    let attributes = diff[0].attributes.as_deref().unwrap_or_else(|| panic!("no format: {diff:?}"));
-    let font_size = attributes.get("fontSize").unwrap_or_else(|| panic!("{attributes:?}"));
-    assert!(matches!(font_size, Any::Number(Number::Int(12))), "{font_size:?}");
-    let ratio = attributes.get("ratio").unwrap_or_else(|| panic!("{attributes:?}"));
-    assert_eq!(ratio, &Any::Number(Number::Float(1.5)));
+    let delta = reader.get_or_create_text("t").unwrap_or_else(|e| panic!("{e}")).to_delta();
+    assert_eq!(delta.len(), 2, "{delta:?}");
+    let TextDeltaOp::Insert { insert: TextInsert::Text(text), format: Some(format) } = &delta[0] else {
+        panic!("not formatted text: {delta:?}")
+    };
+    assert_eq!(text, "ab");
+    assert_eq!(format.get("fontSize"), Some(&Any::Integer(12)), "{format:?}");
+    assert_eq!(format.get("ratio"), Some(&Any::Float64(1.5.into())), "{format:?}");
 
-    let Out::Any(Any::Map(embed)) = &diff[1].insert else { panic!("not an embed map: {diff:?}") };
-    let width = embed.get("width").unwrap_or_else(|| panic!("{embed:?}"));
-    assert!(matches!(width, Any::Number(Number::Int(3))), "{width:?}");
+    let TextDeltaOp::Insert { insert: TextInsert::Embed(values), format: None } = &delta[1] else { panic!("not an embed: {delta:?}") };
+    let [Any::Object(embed)] = &values[..] else { panic!("not an embed map: {values:?}") };
+    assert_eq!(embed.get("width"), Some(&Any::Integer(3)), "{embed:?}");
 }
 
 /// Writes `value` as an unsigned variable-length integer of lib0.
@@ -250,27 +274,55 @@ pub(crate) fn var_uint(mut value: u64, out: &mut Vec<u8>) {
     }
 }
 
+/// The number of bytes of `value` as an unsigned variable-length integer of lib0.
+pub(crate) fn var_uint_len(value: u64) -> usize {
+    let mut out = Vec::new();
+    var_uint(value, &mut out);
+    out.len()
+}
+
+/// Writes `value` as a signed variable-length integer of lib0 (`writeVarInt`): the first byte holds a continue bit, the
+/// sign bit and 6 bits of the magnitude; each next byte a continue bit and 7 bits.
+pub(crate) fn var_int(value: i64, out: &mut Vec<u8>) {
+    let mut magnitude = value.unsigned_abs();
+    let mut first = u8::try_from(magnitude & 0x3f).unwrap_or_else(|e| panic!("{e}"));
+    magnitude >>= 6;
+    if value < 0 {
+        first |= 0x40;
+    }
+    if magnitude == 0 {
+        out.push(first);
+        return;
+    }
+    out.push(first | 0x80);
+    var_uint(magnitude, out);
+}
+
 /// Writes a string of lib0: its length in bytes, then its bytes.
 pub(crate) fn var_string(text: &str, out: &mut Vec<u8>) {
     var_uint(u64::try_from(text.len()).unwrap_or_else(|e| panic!("{e}")), out);
     out.extend_from_slice(text.as_bytes());
 }
 
-/// A lib0 v1 update, written byte by byte with no `yrs` type (so that the same bytes can feed another engine): one
-/// client `client` with one item at clock 0 in the map root `m`, key `k`. Its content has the reference number
-/// `content_ref` (8: a list of `Any`, 2: a list of JSON strings), the count `count`, and the bytes `content`. The
-/// delete set is empty.
+/// Writes the start of the update of [`item_update`] (all bytes before the content) to `out`.
+pub(crate) fn item_update_head(client: u64, content_ref: u8, count: u64, out: &mut Vec<u8>) {
+    var_uint(1, out); // one client
+    var_uint(1, out); // one block
+    var_uint(client, out);
+    var_uint(0, out); // clock
+    out.push(content_ref | 0x20); // no origin, a parent key
+    var_uint(1, out); // the parent is a root, by name
+    var_string("m", out);
+    var_string("k", out);
+    var_uint(count, out);
+}
+
+/// A lib0 v1 update, written byte by byte with no type of the engine: one client `client` with one item at clock 0 in
+/// the map root `m`, key `k`. Its content has the reference number `content_ref` (8: a list of `Any`, 2: a list of
+/// JSON strings, 4: a string), the count `count`, and the bytes `content`. The delete set is empty.
 pub(crate) fn item_update(client: u64, content_ref: u8, count: u64, content: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    var_uint(1, &mut out); // one client
-    var_uint(1, &mut out); // one block
-    var_uint(client, &mut out);
-    var_uint(0, &mut out); // clock
-    out.push(content_ref | 0x20); // no origin, a parent key
-    var_uint(1, &mut out); // the parent is a root, by name
-    var_string("m", &mut out);
-    var_string("k", &mut out);
-    var_uint(count, &mut out);
+    item_update_head(client, content_ref, count, &mut out);
     out.extend_from_slice(content);
     var_uint(0, &mut out); // the delete set: no client
     out
@@ -286,16 +338,20 @@ fn nested_arrays(depth: usize) -> Vec<u8> {
     value
 }
 
-/// The depth of the nested arrays at `m.k` of a full state.
-fn depth_of(state: &[u8]) -> usize {
+/// The value at `m.k` of a full state, read by a new peer.
+pub(crate) fn value_of(state: &[u8]) -> Any {
     let reader = peer(99);
     apply(&reader, state);
-    let map = reader.get_or_insert_map("m");
-    let txn = reader.transact();
-    let mut value = match map.get(&txn, "k") {
-        Some(Out::Any(any)) => any,
+    let map = reader.get_or_create_map("m").unwrap_or_else(|e| panic!("{e}"));
+    match map.get("k") {
+        Some(Value::Any(any)) => any,
         other => panic!("not a value: {other:?}"),
-    };
+    }
+}
+
+/// The depth of the nested arrays at `m.k` of a full state.
+fn depth_of(state: &[u8]) -> usize {
+    let mut value = value_of(state);
     let mut depth = 0;
     while let Any::Array(items) = value {
         depth += 1;
@@ -324,22 +380,25 @@ fn in_child(name: &str) {
     assert!(text.contains("test result: ok. 1 passed"), "the child run of {name} did not run the test:\n{text}");
 }
 
-/// K8: 100,000 nested arrays in one map value. Without a depth limit the recursive decode overflows the stack, and
-/// that aborts the process (catch_unwind does not catch it), so the decode runs in a child process.
+/// K8: a value one level over `max_any_depth` (129), and 100,000 nested arrays, in one map value. A recursive decode
+/// with no depth limit overflows the stack, and that aborts the process (catch_unwind does not catch it), so the
+/// decode runs in a child process.
 #[test]
 fn a_deep_value_is_invalid_update() {
     if std::env::var_os(CHILD).is_none() {
         in_child("a_deep_value_is_invalid_update");
         return;
     }
-    let update = item_update(5, 8, 1, &nested_arrays(100_000));
-    let doc = YDoc::new();
-    assert!(matches!(doc.apply(&update), Err(DocError::InvalidUpdate)));
-    assert!(matches!(decode_update(&update), Err(DocError::InvalidUpdate)));
+    for depth in [129, 100_000] {
+        let update = item_update(5, 8, 1, &nested_arrays(depth));
+        let doc = YDoc::new();
+        assert!(matches!(doc.apply(&update), Err(DocError::InvalidUpdate)), "{depth}");
+        assert!(matches!(decode_update(&update), Err(DocError::InvalidUpdate)), "{depth}");
+        assert!(matches!(merge_updates(&[&update]), Err(DocError::InvalidUpdate)), "{depth}");
+    }
 }
 
-/// The twins of K8: a value 32 deep applies, and so does a value at the depth limit of the local change
-/// (vendor/yrs/VENDORED.md, change 2); one level more is `InvalidUpdate`.
+/// The twins of K8: a value 1 and 32 deep applies, and so does a value at the depth limit (`max_any_depth`, 128).
 #[test]
 fn a_value_at_the_depth_limit_applies() {
     for depth in [1, 32, 128] {
@@ -347,16 +406,33 @@ fn a_value_at_the_depth_limit_applies() {
         ok(doc.apply(&item_update(5, 8, 1, &nested_arrays(depth))));
         assert_eq!(depth_of(&ok(doc.encode_state())), depth);
     }
-    let doc = YDoc::new();
-    assert!(matches!(doc.apply(&item_update(5, 8, 1, &nested_arrays(129))), Err(DocError::InvalidUpdate)));
 }
 
-/// The update builder of this file writes what `yrs` reads: a `null` at `m.k`.
+/// The update builder of this file writes what y-octo reads: a `null` at `m.k`.
 #[test]
 fn the_update_builder_writes_an_item() {
     let doc = YDoc::new();
     ok(doc.apply(&item_update(5, 8, 1, &[126])));
     assert_eq!(depth_of(&ok(doc.encode_state())), 0);
+}
+
+/// A valid update of exactly `size` bytes, written into one buffer of that size: one item at `m.k` of client 5 whose
+/// value is an `Any` string (tag 119) filled with `x`.
+pub(crate) fn string_update_of_size(size: usize) -> Vec<u8> {
+    // The update with an empty string, less the 1 byte of its length.
+    let frame = item_update(5, 8, 1, &[119, 0]).len() - 1;
+    let mut chars = size - frame;
+    while frame + var_uint_len(u64::try_from(chars).unwrap_or_else(|e| panic!("{e}"))) + chars > size {
+        chars -= 1;
+    }
+    let mut out = Vec::with_capacity(size);
+    item_update_head(5, 8, 1, &mut out);
+    out.push(119);
+    var_uint(u64::try_from(chars).unwrap_or_else(|e| panic!("{e}")), &mut out);
+    out.resize(out.len() + chars, b'x');
+    var_uint(0, &mut out); // the delete set: no client
+    assert_eq!(out.len(), size);
+    out
 }
 
 /// `load` refuses a checkpoint or a log batch over [`MAX_STATE_BYTES`] before it decodes; at the limit it decodes.
@@ -365,32 +441,10 @@ fn a_state_over_the_limit_is_too_large() {
     let over = vec![0_u8; MAX_STATE_BYTES + 1];
     assert!(matches!(YDoc::load(Some(&over), &[]), Err(DocError::TooLarge)));
     assert!(matches!(YDoc::load(None, &[over]), Err(DocError::TooLarge)));
-    // The twin: bytes at the limit are read (zeros: an empty update, then bytes that the decode does not read).
-    let at = vec![0_u8; MAX_STATE_BYTES];
-    ok(YDoc::load(Some(&at), std::slice::from_ref(&at)));
-}
-
-/// A panic inside `yrs` is caught at the `YDoc` boundary: the call gives `InvalidUpdate`, and the document refuses
-/// each later call. In a debug build, `ClientID::new` asserts that a client id has 53 bits; a release build has no
-/// such panic, so this test is for debug builds (the test profile).
-#[cfg(debug_assertions)]
-#[test]
-fn a_panic_in_yrs_poisons_the_document() {
-    let good = item_update(5, 8, 1, &[126]);
-    let doc = YDoc::new();
-    let panics = item_update(1 << 53, 8, 1, &[126]);
-    assert!(matches!(doc.apply(&panics), Err(DocError::InvalidUpdate)));
-    assert!(matches!(doc.apply(&good), Err(DocError::Poisoned)));
-    assert!(matches!(doc.encode_state(), Err(DocError::Poisoned)));
-    assert!(matches!(doc.state_vector(), Err(DocError::Poisoned)));
-    assert!(matches!(doc.encode_diff(&[0]), Err(DocError::Poisoned)));
-    assert!(matches!(doc.has_pending(), Err(DocError::Poisoned)));
-    assert!(matches!(decode_update(&panics), Err(DocError::InvalidUpdate)));
-    assert!(matches!(merge_updates(&[&panics]), Err(DocError::InvalidUpdate)));
-    assert!(matches!(YDoc::load(Some(&panics), &[]), Err(DocError::InvalidUpdate)));
-    // The twin: a document with no panic takes the same good update.
-    let other = YDoc::new();
-    ok(other.apply(&good));
+    // The twin: a valid update of exactly the limit loads, as the checkpoint and again as a log batch.
+    let at = string_update_of_size(MAX_STATE_BYTES);
+    let doc = ok(YDoc::load(Some(&at), std::slice::from_ref(&at)));
+    assert!(!ok(doc.has_pending()));
 }
 
 /// The prototype of the generic restore (spec section 15.2): in one transaction with the server's client id, for
@@ -398,37 +452,29 @@ fn a_panic_in_yrs_poisons_the_document() {
 fn restore_prototype(current: &[u8], version: &[u8], roots: &[&str]) -> Vec<u8> {
     let old = peer(SERVER_CLIENT_ID - 1);
     apply(&old, version);
-    let contents: Vec<Vec<Diff<YChange>>> = roots
-        .iter()
-        .map(|root| {
-            let text = old.get_or_insert_text(*root);
-            text.diff(&old.transact(), YChange::identity)
-        })
-        .collect();
+    let contents: Vec<Vec<TextDeltaOp>> =
+        roots.iter().map(|root| old.get_or_create_text(*root).unwrap_or_else(|e| panic!("{e}")).to_delta()).collect();
 
     let server = peer(SERVER_CLIENT_ID);
     apply(&server, current);
-    let texts: Vec<TextRef> = roots.iter().map(|root| server.get_or_insert_text(*root)).collect();
-    let mut txn = server.transact_mut();
-    for (text, chunks) in texts.iter().zip(contents) {
-        let length = text.len(&txn);
-        text.remove_range(&mut txn, 0, length);
-        let mut at = 0;
-        for chunk in chunks {
-            let Out::Any(Any::String(part)) = chunk.insert else { panic!("the prototype restores text only") };
-            match chunk.attributes {
-                Some(attributes) => text.insert_with_attributes(&mut txn, at, &part, *attributes),
-                None => text.insert(&mut txn, at, &part),
+    let before = server.get_state_vector();
+    let texts: Vec<_> = roots.iter().map(|root| server.get_or_create_text(*root).unwrap_or_else(|e| panic!("{e}"))).collect();
+    server
+        .transact_mut(None::<Origin>, |txn| {
+            for (text, delta) in texts.iter().zip(&contents) {
+                let mut write = txn.text(text)?;
+                let length = write.len();
+                write.remove(0, length)?;
+                write.apply_delta(delta)?;
             }
-            at += u32::try_from(part.encode_utf16().count()).unwrap_or_else(|e| panic!("{e}"));
-        }
-    }
-    txn.encode_update_v1()
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("restore: {e}"));
+    server.encode_state_as_update_v1(&before).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn formatted(doc: &Doc) -> Vec<Diff<YChange>> {
-    let text = doc.get_or_insert_text("t");
-    text.diff(&doc.transact(), YChange::identity)
+fn formatted(doc: &Doc) -> Vec<TextDeltaOp> {
+    doc.get_or_create_text("t").unwrap_or_else(|e| panic!("{e}")).to_delta()
 }
 
 /// K9: a restore of a version converges on two peers, one of them with an offline edit.
@@ -437,54 +483,56 @@ fn restore_prototype_converges_on_two_peers() {
     let a = peer(1);
     let b = peer(2);
     let server = YDoc::new();
-    let base = edit(&a, |t, txn| {
-        t.insert(txn, 0, "ABC");
-        let bold = HashMap::from([(std::sync::Arc::from("bold"), Any::Bool(true))]);
-        t.format(txn, 1, 1, bold);
+    let base = edit(&a, |t| {
+        t.insert(0, "ABC")?;
+        let bold = TextAttributes::from([("bold".to_string(), Any::True)]);
+        t.format(1, 1, bold)
     });
     ok(server.apply(&base));
     let version = ok(server.encode_state());
 
-    let later = edit(&a, |t, txn| t.insert(txn, 3, "DE"));
+    let later = edit(&a, |t| t.insert(3, "DE"));
     ok(server.apply(&later));
     apply(&b, &ok(server.encode_state()));
     // `b` goes offline and appends `X`.
-    edit(&b, |t, txn| t.insert(txn, 5, "X"));
+    edit(&b, |t| t.insert(5, "X"));
 
     let restore = restore_prototype(&ok(server.encode_state()), &version, &["t"]);
     ok(server.apply(&restore));
     apply(&a, &ok(server.encode_diff(&state_vector_of(&a))));
 
     // `b` reconnects.
-    let server_vector = StateVector::decode_v1(&ok(server.state_vector())).unwrap_or_else(|e| panic!("{e}"));
-    ok(server.apply(&b.transact().encode_state_as_update_v1(&server_vector)));
+    let server_vector = vector(&ok(server.state_vector()));
+    ok(server.apply(&b.encode_state_as_update_v1(&server_vector).unwrap_or_else(|e| panic!("{e}"))));
     apply(&b, &ok(server.encode_diff(&state_vector_of(&b))));
     apply(&a, &ok(server.encode_diff(&state_vector_of(&a))));
 
-    assert_eq!(text_of(&a), "ABCX");
-    assert_eq!(text_of(&b), "ABCX");
-    assert_eq!(text_of_state(&ok(server.encode_state())), "ABCX");
+    // The order of JavaScript Yjs (spec section 26, K9): the restore inserts after the deleted `E`, as `X` does, and
+    // the lower client id (`b`) goes first. The engine before y-octo gave `ABCX`.
+    assert_eq!(text_of(&a), "XABC");
+    assert_eq!(text_of(&b), "XABC");
+    assert_eq!(text_of_state(&ok(server.encode_state())), "XABC");
     assert_eq!(formatted(&a), formatted(&b));
-    let bold = formatted(&a).into_iter().filter(|chunk| chunk.attributes.is_some()).count();
+    let bold = formatted(&a).into_iter().filter(|op| matches!(op, TextDeltaOp::Insert { format: Some(_), .. })).count();
     assert_eq!(bold, 1, "the restore keeps the format of `B`: {:?}", formatted(&a));
 }
 
-/// K10: a leave (the client's state `null` with its clock + 1) on a second `Awareness` removes the state; a stale
-/// leave (an older clock) does not.
+/// K10: a leave (the client's state `null` with its clock + 1) on a second `Awareness` marks the state offline; a
+/// stale leave (an older clock) does not. y-octo keeps the entry of a client that left, with the content `null`.
 #[test]
 fn awareness_leave_removes_the_state() {
-    let mut a = Awareness::new(peer(1));
-    a.set_local_state_raw(r#"{"name":"a"}"#);
-    let mut b = Awareness::new(peer(2));
-    b.apply_update(a.update().unwrap_or_else(|e| panic!("{e}"))).unwrap_or_else(|e| panic!("{e}"));
-    let client = ClientID::new(1);
-    assert!(b.state::<serde_json::Value>(client).is_some());
-    let (clock, _) = b.meta(client).unwrap_or_else(|| panic!("no meta"));
+    let mut a = Awareness::new(1);
+    a.set_local_state(r#"{"name":"a"}"#.to_string());
+    let mut b = Awareness::new(2);
+    b.apply_update_v1(&a.encode_update(None).unwrap_or_else(|e| panic!("{e}"))).unwrap_or_else(|e| panic!("{e}"));
+    let state = |b: &Awareness| b.get_states().get(&1).cloned().unwrap_or_else(|| panic!("no state of client 1"));
+    assert!(!state(&b).is_deleted());
+    let clock = state(&b).clock();
 
-    let leave = |clock| AwarenessUpdate { clients: HashMap::from([(client, AwarenessUpdateEntry { clock, json: "null".into() })]) };
+    let leave = |clock| -> AwarenessStates { [(1, AwarenessState::new(clock, "null".to_string()))].into_iter().collect() };
     assert!(clock >= 1, "the first state has the clock 1");
-    b.apply_update(leave(clock - 1)).unwrap_or_else(|e| panic!("{e}"));
-    assert!(b.state::<serde_json::Value>(client).is_some(), "a leave with an older clock is stale");
-    b.apply_update(leave(clock + 1)).unwrap_or_else(|e| panic!("{e}"));
-    assert!(b.state::<serde_json::Value>(client).is_none(), "the leave must remove the state");
+    b.apply_update(leave(clock - 1));
+    assert!(!state(&b).is_deleted(), "a leave with an older clock is stale");
+    b.apply_update(leave(clock + 1));
+    assert!(state(&b).is_deleted(), "the leave must remove the state");
 }

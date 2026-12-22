@@ -105,8 +105,10 @@ Each line that it adds ends with `// ferrobase: local change, see VENDORED.md`.
 - Hash: the exact copy had `88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295`. Then `vendor/Cargo.toml`
   got the member `quick-xml` (a change of a file beside the crate, not of the crate), and the exact copy has
   `3dddf0b848b49d66514d72b23355fa0fa3a84f612cb74eb7d904bd53eed72777`. Then `vendor/Cargo.toml` got the member `yrs`
-  (again a change of a file beside the crate), and the exact copy has
-  `faea1fdfee40aec2eb728f80c00450c7cdcbc7175ebf00cefbacb5f206386dad` (now `UPSTREAM_HASH`). The copy with change 1 had `6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933`.
+  (again a change of a file beside the crate), and the exact copy had
+  `faea1fdfee40aec2eb728f80c00450c7cdcbc7175ebf00cefbacb5f206386dad`. Then the member `yrs` was replaced by the
+  members `y-octo` and `y-octo-core` (again a change of `vendor/Cargo.toml` only), and the exact copy has
+  `feb0de2b5f19c2e51c5ff1d6895d9aae346d99075bb36cf4ce650bbbc636abf6` (now `UPSTREAM_HASH`). The copy with change 1 had `6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933`.
   The copy with both changes has the hash below.
 
 The files beside this directory are this repository's, not Oxc's:
@@ -119,7 +121,7 @@ The files beside this directory are this repository's, not Oxc's:
 ## The hash
 
 SHA-256 over a list of the files of `vendor/`, this file (`oxc_react_compiler/VENDORED.md`) and the directories
-`vendor/quick-xml/` and `vendor/yrs/` (other copies, each with its own record) not included: for
+`vendor/quick-xml/`, `vendor/y-octo/` and `vendor/y-octo-core/` (other copies, each with its own record) not included: for
 each file, sorted by its path from `vendor/` (bytes, `/` between the parts), the path on one line and the SHA-256
 of its bytes (hex) on the next line. The list includes `vendor/Cargo.toml` (it sets the dependency features and
 the `rust-version` of the crate) and `vendor/.rustfmt.toml`. `.gitattributes` has `vendor/** -text`, so that git
@@ -127,11 +129,11 @@ does not change a line end of these files on checkout.
 
 ```sh
 cd vendor
-find . -type f ! -path ./oxc_react_compiler/VENDORED.md ! -path './quick-xml/*' ! -path './yrs/*' | sed 's|^\./||' | LC_ALL=C sort \
+find . -type f ! -path ./oxc_react_compiler/VENDORED.md ! -path './quick-xml/*' ! -path './y-octo/*' ! -path './y-octo-core/*' | sed 's|^\./||' | LC_ALL=C sort \
   | while read -r f; do printf '%s\n%s\n' "$f" "$(shasum -a 256 < "$f" | cut -d' ' -f1)"; done | shasum -a 256
 ```
 
-hash: f4585c7a136a4cdfcb08a47892befa7172d9c557dae3f63e003a5944353291c9
+hash: 5dafa2c3b320277ce44978b5ba5e1789a2545a689a157de18b12b7d008363921
 
 ## When the toolchain changes
 

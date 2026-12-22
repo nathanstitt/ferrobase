@@ -1,0 +1,81 @@
+diff --git a/src/doc/codec/any.rs b/src/doc/codec/any.rs
+--- a/src/doc/codec/any.rs
++++ b/src/doc/codec/any.rs
+@@ -160,6 +160,14 @@ impl Any {
+         }
+     }
+
++    // ferrobase patch (a) and (b): an integer as a number of JavaScript: `Integer` when it fits 32 bits, else a
++    // float64 (exact up to 53 bits; `Any::write` writes it as tag 123, which Yjs reads as the same number). ferrobase patch (a)
++    fn from_js_integer(value: i64) -> Any { // ferrobase patch (a)
++        match i32::try_from(value) { // ferrobase patch (a)
++            Ok(small) => Any::Integer(small), // ferrobase patch (a)
++            Err(_) => Any::Float64((value as f64).into()), // ferrobase patch (a)
++        } // ferrobase patch (a)
++    } // ferrobase patch (a)
+     fn read_nested_head<R: CrdtReader>(reader: &mut R, depth: usize, max_depth: usize) -> JwstCodecResult<AnyHead> {
+         if depth > max_depth {
+             return Err(JwstCodecError::IncompleteDocument(format!(
+@@ -176,13 +184,13 @@ impl Any {
+             1 => Any::Null,
+             // in yjs implementation, flag 2 only save 32bit integer
+             2 => {
+-                let (value, negative) = reader.read_var_i32_with_sign()?;
++                let (value, negative) = reader.read_var_i64_with_sign()?; // ferrobase patch (a)
+                 // Yjs can encode -0 with the integer tag; use a float to retain
+                 // its sign.
+                 if value == 0 && negative {
+                     Any::Float32((-0.0_f32).into())
+                 } else {
+-                    Any::Integer(value)
++                    Any::from_js_integer(value) // ferrobase patch (a)
+                 }
+             }
+             3 => Any::Float32(reader.read_f32_be()?.into()), // Float32
+@@ -642,6 +650,16 @@ impl<'de> serde::Deserialize<'de> for Any {
+                 V: MapAccess<'de>,
+             {
+                 match visitor.next_key::<String>()? {
++                    // ferrobase patch (b): with `arbitrary_precision`, serde_json gives each number as a map of one
++                    // entry, this key and the number's text: read it as a number (an integer as in patch (a)). ferrobase patch (b)
++                    Some(k) if k == "$serde_json::private::Number" => { // ferrobase patch (b)
++                        let text: String = visitor.next_value()?; // ferrobase patch (b)
++                        if let Ok(int) = text.parse::<i64>() { // ferrobase patch (b)
++                            Ok(Any::from_js_integer(int)) // ferrobase patch (b)
++                        } else { // ferrobase patch (b)
++                            text.parse::<f64>().map(|float| Any::Float64(OrderedFloat(float))).map_err(V::Error::custom) // ferrobase patch (b)
++                        } // ferrobase patch (b)
++                    } // ferrobase patch (b)
+                     Some(k) => {
+                         let mut values = HashMap::new();
+
+diff --git a/src/doc/codec/io/codec_v1.rs b/src/doc/codec/io/codec_v1.rs
+--- a/src/doc/codec/io/codec_v1.rs
++++ b/src/doc/codec/io/codec_v1.rs
+@@ -84,6 +84,11 @@ impl CrdtReader for RawDecoder<'_> {
+         Ok((self.read_var_i32()?, negative))
+     }
+
++    // ferrobase patch (a): the `Any` varInt of lib0 has 53 bits; the sign is the 0x40 bit of the first byte.
++    fn read_var_i64_with_sign(&mut self) -> JwstCodecResult<(i64, bool)> { // ferrobase patch (a)
++        let negative = self.rest_ref().first().is_some_and(|byte| byte & 0x40 != 0); // ferrobase patch (a)
++        Ok((self.read_var_i64()?, negative)) // ferrobase patch (a)
++    } // ferrobase patch (a)
+     fn read_var_string(&mut self) -> JwstCodecResult<String> {
+         read_with_cursor(&mut self.buffer, read_var_string)
+     }
+diff --git a/src/doc/codec/io/reader.rs b/src/doc/codec/io/reader.rs
+--- a/src/doc/codec/io/reader.rs
++++ b/src/doc/codec/io/reader.rs
+@@ -22,6 +22,11 @@ pub trait CrdtReader {
+         let value = self.read_var_i32()?;
+         Ok((value, value < 0))
+     }
++    // ferrobase patch (a): the `Any` varInt of lib0 has 53 bits; the same sign rule as above.
++    fn read_var_i64_with_sign(&mut self) -> JwstCodecResult<(i64, bool)> { // ferrobase patch (a)
++        let value = self.read_var_i64()?; // ferrobase patch (a)
++        Ok((value, value < 0)) // ferrobase patch (a)
++    } // ferrobase patch (a)
+     fn read_var_string(&mut self) -> JwstCodecResult<String>;
+     fn read_var_buffer(&mut self) -> JwstCodecResult<Vec<u8>>;
+     fn read_u8(&mut self) -> JwstCodecResult<u8>;
