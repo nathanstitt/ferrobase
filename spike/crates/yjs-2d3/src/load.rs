@@ -751,11 +751,16 @@ pub(crate) struct LoadConfig {
     pub(crate) full: bool,
     /// Task 4h: the writer's auto-checkpoint off, and a checkpoint task with its own connection.
     pub(crate) controlled: bool,
+    /// Task 4h, arm `controlled-restart`: the task runs a RESTART checkpoint when the WAL has at least this many
+    /// frames.
+    pub(crate) restart_frames: Option<i32>,
 }
 
 /// Task 4h: the checkpoint task runs a PASSIVE checkpoint after a commit that leaves at least this many WAL frames
 /// (SQLite's default `wal_autocheckpoint`, which the control arm keeps).
 pub(crate) const CONTROLLED_FRAMES: i32 = 1000;
+/// Task 4h (fix round 1): the arm `controlled-restart` runs a RESTART checkpoint at this many frames.
+pub(crate) const RESTART_FRAMES: i32 = 4000;
 
 pub(crate) struct LoadRun {
     /// From the arrival at the queue to the commit return.
@@ -792,6 +797,9 @@ pub(crate) struct LoadRun {
     pub(crate) wal_frames_bytes: u64,
     /// Set when the WAL file passed [`WAL_CUT`] and the load ended early.
     pub(crate) cut: Option<String>,
+    /// Each RESTART checkpoint, with the writer's wait ([`restart_listing`]), and the largest wait (microseconds).
+    pub(crate) restart_lines: Vec<String>,
+    pub(crate) restart_wait_max: u64,
 }
 
 /// The WAL file size at which a load run ends early (Task 4h): a controlled checkpoint whose WAL is never reset must
@@ -849,7 +857,49 @@ fn checkpoint_line(origin: Instant, c: &store::WalCheckpoint, by_task: bool) -> 
     } else {
         String::new()
     };
-    format!("{at}: {} by the {}, {} frames at the ask{lag}; {result}", ms_of(c.took), if by_task { "task" } else { "commit" }, c.pages)
+    let who = match (by_task, c.restart) {
+        (false, _) => "commit",
+        (true, false) => "task (PASSIVE)",
+        (true, true) => "task (RESTART)",
+    };
+    format!("{at}: {} by the {who}, {} frames at the ask{lag}; {result}", ms_of(c.took), c.pages)
+}
+
+/// Each RESTART checkpoint in full (Task 4h, arm `controlled-restart`), with the wait of the writer: the longest Yjs
+/// append transaction (pick-up to return) and the longest row write that overlapped it. Gives the lines and the
+/// largest of those waits (microseconds).
+fn restart_listing(
+    origin: Instant,
+    task: &[store::WalCheckpoint],
+    transactions: &[crate::room::Transaction],
+    rows: &[RowWrite],
+) -> (Vec<String>, u64) {
+    let overlaps = |start: Instant, end: Instant, from: Instant, to: Instant| start < to && end > from;
+    let (mut lines, mut largest) = (Vec::new(), 0);
+    for c in task.iter().filter(|c| c.restart) {
+        let (from, to) = (c.started, c.started + c.took);
+        let append = transactions
+            .iter()
+            .filter_map(|t| t.times.map(|times| (t.picked, times.returned)))
+            .filter(|(picked, returned)| overlaps(*picked, *returned, from, to))
+            .map(|(picked, returned)| micros(returned.saturating_duration_since(picked)))
+            .max()
+            .unwrap_or(0);
+        let row = rows
+            .iter()
+            .filter(|r| overlaps(r.started, r.started + Duration::from_micros(r.took), from, to))
+            .map(|r| r.took)
+            .max()
+            .unwrap_or(0);
+        largest = largest.max(append).max(row);
+        lines.push(format!(
+            "{}; writer wait: longest append transaction that overlapped {}, longest row write that overlapped {}",
+            checkpoint_line(origin, c, true),
+            ms(append),
+            ms(row)
+        ));
+    }
+    (lines, largest)
 }
 
 pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, String> {
@@ -890,8 +940,11 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
         autocheckpoint_reads.push(("before the load".to_string(), store::autocheckpoint(&db)?));
     }
     let autocheckpoint = store::watch_wal(&db, config.warm + config.window)?;
-    let checkpoint_task =
-        if config.controlled { Some(store::CheckpointTask::start(&dir.join("data.sqlite"), CONTROLLED_FRAMES)?) } else { None };
+    let checkpoint_task = if config.controlled {
+        Some(store::CheckpointTask::start(&dir.join("data.sqlite"), CONTROLLED_FRAMES, config.restart_frames)?)
+    } else {
+        None
+    };
     let writer = YjsWriter::start(db.clone())?;
     // A log for the big room, so that its compaction prunes rows.
     if let Some(big) = &big {
@@ -1052,13 +1105,18 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
     let writer_checkpoints = wal_events.checkpoints.len();
     let task_checkpoints = task_events.len();
     let checkpoint_lines = checkpoint_listing(measure_from, &wal_events.checkpoints, &task_events);
+    let (restart_lines, restart_wait_max) = restart_listing(measure_from, &task_events, &writer_stats.log, &row_writes);
     wal_events.checkpoints.extend(task_events);
     wal_events.checkpoints.sort_by_key(|c| c.started);
     let wal_frames_max = wal_events.largest_pages;
-    let checkpointer = if config.controlled {
-        "the checkpoint task on its own connection, PASSIVE, asked by the writer's WAL hook; the writer's auto-checkpoint is off"
-    } else {
-        "hook on the writer connection, the same work as SQLite's auto-checkpoint"
+    let checkpointer = match (config.controlled, config.restart_frames) {
+        (false, _) => "hook on the writer connection, the same work as SQLite's auto-checkpoint",
+        (true, None) => {
+            "the checkpoint task on its own connection, PASSIVE, asked by the writer's WAL hook; the writer's auto-checkpoint is off"
+        }
+        (true, Some(_)) => {
+            "the checkpoint task on its own connection, PASSIVE, and RESTART from 4,000 frames, asked by the writer's WAL hook; the writer's auto-checkpoint is off"
+        }
     };
     let stall_text = Timeline {
         origin: measure_from,
@@ -1127,6 +1185,8 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
         wal_frames_max,
         wal_frames_bytes: 32 + wal_frames_max * (page_size + 24),
         cut: cut_line,
+        restart_lines,
+        restart_wait_max,
     })
 }
 
@@ -1199,7 +1259,7 @@ fn s4<E: RoomEngine>(runs: &[u32]) -> Result<(), String> {
         "100 rooms typing ({BATCH_INTERVAL:?} per batch per room), rows each {ROW_INTERVAL:?}, search rows each {SEARCH_INTERVAL:?}, 17 MB room {} bytes, {warm:?} warm-up, {window:?} measured. Latency from the arrival at the queue to the commit return.\n\n",
         big.len()
     ));
-    let config = LoadConfig { warm, window, rows: true, big: Some(big), full: false, controlled: false };
+    let config = LoadConfig { warm, window, rows: true, big: Some(big), full: false, controlled: false, restart_frames: None };
     let (mut worst_p99, mut wal_max, mut failed, mut records) = (0_u64, 0_u64, Vec::new(), Vec::new());
     for run in runs {
         let dir = scratch.fresh(&format!("run-{run}"))?.join("db");
@@ -1277,7 +1337,7 @@ fn s6<E: RoomEngine>() -> Result<(), String> {
         for with_full in [false, true] {
             let label = format!("{} round {round}", if with_full { "FULL" } else { "NORMAL" });
             let dir = scratch.fresh(&format!("{}-{round}", if with_full { "full" } else { "normal" }))?.join("db");
-            let config = LoadConfig { warm, window, rows: false, big: None, full: with_full, controlled: false };
+            let config = LoadConfig { warm, window, rows: false, big: None, full: with_full, controlled: false, restart_frames: None };
             let run = load_run::<E>(&dir, &config)?;
             text.push_str(&describe(&label, &run));
             let want = if with_full { 2 } else { 1 };

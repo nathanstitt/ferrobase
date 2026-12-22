@@ -490,6 +490,8 @@ pub struct WalCheckpoint {
     /// `sqlite3_wal_checkpoint_v2`: frames in the log, and frames checkpointed (`None`: the checkpoint gave an error,
     /// for example busy).
     pub result: Option<(i32, i32)>,
+    /// A `RESTART` checkpoint of the checkpoint task (Task 4h, arm `controlled-restart`); else PASSIVE.
+    pub restart: bool,
 }
 
 /// The WAL events of the writer connection, from [`watch_wal`]: one process runs one S4 load at a time.
@@ -519,7 +521,7 @@ fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Res
     if limit > 0 && pages >= limit {
         let started = Instant::now();
         let result = wal.checkpoint_v2(rusqlite::hooks::CheckpointMode::PASSIVE).ok();
-        let event = WalCheckpoint { asked: started, started, took: started.elapsed(), pages, result };
+        let event = WalCheckpoint { asked: started, started, took: started.elapsed(), pages, result, restart: false };
         if let Ok(mut events) = WAL_CHECKPOINTS.lock() {
             events.push(event);
         }
@@ -536,8 +538,10 @@ fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Res
 }
 
 /// Task 4h: the request channel from [`wal_hook`] to the checkpoint task, with the frames at which a commit asks.
-/// `rusqlite`'s WAL hook takes a `fn` pointer with no data, so the hook can reach the task only through a static, as
-/// the other WAL records above; one process runs one load at a time. Production code (Task 6) cannot copy this.
+/// Accepted for the spike only (controller, fix round 1). The WAL hook of rusqlite 0.37 (`Connection::wal_hook`) takes a
+/// `fn` pointer with no data, so the hook can reach the task only through a static, as the other WAL records above;
+/// one process runs one load at a time. Task 6 must not copy this: the plan allows no process-wide state there (a
+/// checkpoint task that `Database` owns).
 type Request = (Instant, i32);
 static CHECKPOINT_SIGNAL: std::sync::Mutex<Option<(i32, std::sync::mpsc::SyncSender<Request>)>> = std::sync::Mutex::new(None);
 
@@ -570,13 +574,23 @@ pub fn page_size(db: &Database) -> Result<u64, String> {
 /// Task 4h: the checkpoint task. Its own connection to the database runs `PRAGMA wal_checkpoint(PASSIVE)` after a
 /// commit of the writer that leaves at least `frames` frames in the WAL ([`wal_hook`] asks). A PASSIVE checkpoint
 /// takes no write lock and calls no busy handler, so the writer never waits for it; at most one runs at a time.
+///
+/// With `restart_frames`, a request at or above that many frames runs `PRAGMA wal_checkpoint(RESTART)` instead: it
+/// waits (the busy handler of the connection, 5 s) until no write runs, blocks new writes while it copies the frames,
+/// and leaves the WAL so that the next write starts it again from the beginning. The writer waits for it: that wait is
+/// the controlled stall.
 pub struct CheckpointTask {
     handle: std::thread::JoinHandle<Vec<WalCheckpoint>>,
 }
 
+/// The constant text of each checkpoint mode (no SQL is built from a value).
+const PASSIVE_SQL: &str = "PRAGMA wal_checkpoint(PASSIVE)";
+const RESTART_SQL: &str = "PRAGMA wal_checkpoint(RESTART)";
+
 impl CheckpointTask {
-    pub fn start(file: &std::path::Path, frames: i32) -> Result<CheckpointTask, String> {
+    pub fn start(file: &std::path::Path, frames: i32, restart_frames: Option<i32>) -> Result<CheckpointTask, String> {
         let conn = ferrobase_data::connection::open(file).map_err(|e| format!("open the checkpoint connection: {e}"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| format!("busy_timeout: {e}"))?;
         let (sender, requests) = std::sync::mpsc::sync_channel::<Request>(1);
         *CHECKPOINT_SIGNAL.lock().map_err(|_| "the checkpoint signal is poisoned")? = Some((frames, sender));
         let handle = ferrobase_spawn::thread("s4-checkpoint")
@@ -584,15 +598,16 @@ impl CheckpointTask {
                 let mut events = Vec::new();
                 // The channel ends when `stop` drops the sender.
                 while let Ok((asked, pages)) = requests.recv() {
+                    let restart = restart_frames.is_some_and(|limit| pages >= limit);
                     let started = Instant::now();
                     let result = conn
-                        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                        .query_row(if restart { RESTART_SQL } else { PASSIVE_SQL }, [], |r| {
                             Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?, r.get::<_, i32>(2)?))
                         })
                         .ok()
                         .filter(|(busy, _, _)| *busy == 0)
                         .map(|(_, log, done)| (log, done));
-                    events.push(WalCheckpoint { asked, started, took: started.elapsed(), pages, result });
+                    events.push(WalCheckpoint { asked, started, took: started.elapsed(), pages, result, restart });
                     // A request that came while this checkpoint ran is old: the next commit asks again when the WAL
                     // still has the frames.
                     while requests.try_recv().is_ok() {}

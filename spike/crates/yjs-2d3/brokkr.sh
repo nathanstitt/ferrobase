@@ -9,8 +9,8 @@
 #   spike/crates/yjs-2d3/brokkr.sh <worktree> s4-checkpoint octo-prod [--run <1|2|3>]
 #
 # - s4-checkpoint (Task 4h): with no --run, runs 1, 2 and 3 in one call, each in a new process; one run is a run of
-#   each arm (control and controlled, the order turns with the run), about 5 min, so the call (six runs) takes about
-#   15 min after the build. Each run starts only with no other build and a load average of at most 12.0 (`busy`
+#   each arm (control, controlled-passive, controlled-restart; the order turns with the run), about 7.5 min, so the
+#   call (nine arm runs) takes about 23 min after the build. Each run starts only with no other build and a load average of at most 12.0 (`busy`
 #   otherwise; the runs after it do not run). The parts are results/parts/s4-checkpoint-linux-octo-prod-run-<n>.md.
 #
 # - s3-slices (Task 4g): with no --round, rounds 1, 2 and 3 in one call, each in a new process (its own baseline);
