@@ -535,6 +535,13 @@ impl Instance {
         self.span.clone()
     }
 
+    /// The auth service of the instance, which its control socket serves: a shard runs the ops of `POST /org/control` on
+    /// it (plan 9-2, ruling 42).
+    #[must_use]
+    pub(crate) fn auth(&self) -> Arc<Auth> {
+        Arc::clone(&self.mail)
+    }
+
     /// The sync sockets of the hub that are open now (`Hub::open_sockets`).
     #[must_use]
     pub fn open_sockets(&self) -> usize {

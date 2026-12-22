@@ -170,6 +170,7 @@ mod server_runtime;
 mod server_sql;
 mod settings;
 mod shard_close;
+mod shard_control;
 mod shard_convert;
 mod shard_http;
 mod shard_isolation;

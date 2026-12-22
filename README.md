@@ -4651,7 +4651,7 @@ ferrobase shard \
     --set shard.memoryMb=16384
 ```
 
-The directory of each socket must exist, must not be a link, must belong to the user of the shard and must have the mode 0700. The shard makes each socket file with the mode 0600. If a socket file is there and a connect to it fails, the shard removes the file. If the socket answers, the start fails with `socket_in_use`: a shard never takes the socket of a live shard. When the three sockets accept, stdout gets one line:
+The directory of each socket must exist, must not be a link, must belong to the user of the shard and must have the mode 0700. The shard makes each socket file with the mode 0600. A supervisor that runs as another user gives `--supervisor-gid <gid>` and `--supervisor-uid <uid>` (both or neither; a value of 0 is refused). Then each socket directory must have the mode 0710 and the supervisor group (its owner is still the user of the shard), each socket file gets the mode 0660 and the supervisor group, and the config socket closes at once each connection whose uid is not the uid of the shard or the supervisor uid. Without the two flags, only the uid of the shard can use the config socket. The supervisor group must hold no other user: the HTTP socket and the listener socket are open to it. If a socket file is there and a connect to it fails, the shard removes the file. If the socket answers, the start fails with `socket_in_use`: a shard never takes the socket of a live shard. When the three sockets accept, stdout gets one line:
 
 ```json
 {"event":"ready","configSocket":"/run/fb/config.sock","httpSocket":"/run/fb/http.sock","listenSocket":"/run/fb/listen.sock"}
@@ -4672,10 +4672,11 @@ The routes of the config socket:
 | `POST /org/read-only` | `{on}` | `{readOnly, seq}`; no `seq` when the mode is off |
 | `POST /org/snapshot` | `{dir}` | `{seq, files}` |
 | `GET /org/events` | none | `{events, dropped}` |
+| `POST /org/control` | `{org, op, args}` | the answer of the control op: `{ok, result}` or `{ok: false, error}` |
 
-A request of `/org/*` names its org with exactly one `Ferrobase-Org` header. A refusal has a status that is not 2xx and the body `{"error": {"code", "message"}}`. The codes are: `invalid_org`, `invalid_request`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `prebuilt_mismatch`, `private_target`, `invalid_config` (400); `not_open` (404); `already_open`, `data_dir_locked`, `not_read_only` (409); `shard_full`, `memory_full`, `stopping`, `closing` (503); `open_failed`, `stop_failed`, `read_only_failed`, `snapshot_failed` (500).
+A request of `/org/*` names its org with exactly one `Ferrobase-Org` header; `POST /org/control` names it in its body. A refusal has a status that is not 2xx and the body `{"error": {"code", "message"}}`. The codes are: `invalid_org`, `invalid_request`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `prebuilt_mismatch`, `private_target`, `invalid_config` (400); `op_not_allowed` (403); `not_open`, `unknown_org` (404); `already_open`, `data_dir_locked`, `not_read_only` (409); `shard_full`, `memory_full`, `stopping`, `closing` (503); `open_failed`, `stop_failed`, `read_only_failed`, `snapshot_failed` (500).
 
-The supervisor is trusted. Only the user of the shard can reach the sockets.
+The supervisor is trusted. Only the user of the shard, and the supervisor uid of `--supervisor-uid`, can reach the sockets.
 
 ### Open
 
@@ -4743,6 +4744,10 @@ While the mode is on:
 - No route of the shard gives the names that an org holds now. After a lost answer, or when `dropped` is true, the supervisor must make its view of the names of the org again outside the shard (part 9-2).
 - A `claim` is a request from the code of the org, not a fact. The supervisor must verify each claim before it routes a name to the org, for example that the org owns the domain. Else one org can claim a name of another org and get its traffic.
 - The queue stays after the close of the org until a poll takes its last event, so the `release` events of the stop are not lost. A poll of an org that is not open and has no event gets `not_open`.
+
+### Control ops
+
+`POST /org/control` with `{"org": "acme", "op": "user.create", "args": {...}}` runs one control op of an open org, as the control socket of the org (`<data>/control.sock`) runs it, with the CLI actor of the uid of the caller. The answer is the answer of the control socket. Only these ops run: `user.create`, `user.set_superuser`, `user.password_reset_link`, `backup.now` and `backup.list`. Each other op gets `op_not_allowed` and runs nothing. An org that is not open, or whose close started, gets `unknown_org`. A body with an unknown field, or a body larger than 64 KiB, gets `invalid_request`. The shard logs the name of the op and the org only, never the arguments or the answer: the answer of `user.password_reset_link` holds a sign-in link. The supervisor uses this route, not the control socket of the org: that socket takes only the user of the shard and root.
 
 ### The header and the preamble
 

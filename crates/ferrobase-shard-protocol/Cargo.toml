@@ -6,10 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 autotests = false
 publish = false
-description = "The wire types of the three sockets of a shard: std and serde only, so that a supervisor does not link the server."
+description = "The wire types of the three sockets of a shard: std, serde and serde_json only, so that a supervisor does not link the server."
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 
 [[test]]
 name = "integration"
