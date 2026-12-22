@@ -7,6 +7,7 @@
 //!
 //! Test rules: no sleep, no poll, no random input. A test waits on a count that the follow publishes; the one time bound
 //! is `HANG_GUARD`, on a failure path only. Each statement is static with bound values.
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -34,6 +35,7 @@ const MAILBOXES: &str = "mailproto/mailboxes";
 const MEMBERS: &str = "mailproto/members";
 const ADDRESSES: &str = "mailproto/addresses";
 const THREADS: &str = "mailproto/threads";
+const FOLDERS: &str = "mailproto/folders";
 const STATES: &str = "mailproto/states";
 const THREAD_STATES: &str = "mailproto/thread_states";
 
@@ -462,6 +464,35 @@ async fn a_group_change_reconciles() {
     started.stop().await;
 }
 
+/// FW1 (task S6): a new shared mailbox gives a reconcile run from the follow, which makes its six special folders. The
+/// twin: a change of an existing mailbox (its counters change at each delivery) gives no run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_mailbox_reconciles() {
+    let fx = fixture().await;
+    let started = fx.start().await;
+    let requests = started.inst.reconcile_gate().requests();
+    let sales = test_id("box-sales");
+    let folders = || fx.rows(FOLDERS, eq("mailbox", &sales));
+    let before = *requests.borrow();
+    fx.insert(MAILBOXES, &[("id", text(&sales)), ("kind", text("shared")), ("name", text("sales"))]);
+    // A delivery to support after the insert: a state row (no input of the reconciler) that the task reads after it.
+    let marker = fx.deliver("m1", "plan", T0).await;
+    started.wait_cursor(FollowTask::Reconcile, fx.seq_of(Table::States, &marker.bob_state)).await;
+    assert!(*requests.borrow() > before, "the insert of sales gave a reconcile run");
+    let specials: BTreeSet<String> = folders().iter().map(|folder| text_of(folder, "special").to_string()).collect();
+    let all: BTreeSet<String> = SpecialFolder::ALL.iter().map(|special| special.as_str().to_string()).collect();
+    assert_eq!(specials, all, "the six special folders of sales");
+
+    let after_insert = *requests.borrow();
+    let mailbox = fx.system().get(MAILBOXES, &sales).expect("the read").expect("sales");
+    let set = row(&[("used_bytes", Value::Int(5)), ("message_count", Value::Int(1))]);
+    fx.system().update(MAILBOXES, &sales, set, Some(int_of(&mailbox, "_version"))).expect("a counter change");
+    let marker = fx.deliver("m2", "plan", T0 + 1).await;
+    started.wait_cursor(FollowTask::Reconcile, fx.seq_of(Table::States, &marker.bob_state)).await;
+    assert_eq!(*requests.borrow(), after_insert, "the twin: a counter change gives no reconcile run");
+    started.stop().await;
+}
+
 /// F7 (fix item A; ruling 57): a write to `states` by `with_writer` between two runs has no `_seq`; it raises the
 /// horizon, so the next start does a full pass and the summary is right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -620,8 +651,8 @@ async fn a_failed_start_reconcile_writes_no_cursor() {
 }
 
 /// The names of the collections whose changes a task reads, and the fields of a row that a batch holds.
-const SLIM_COLLECTIONS: [&str; 6] = [STATES, "group_members", DOMAINS, DOMAIN_GROUPS, ADDRESSES, "user_groups"];
-const SLIM_FIELDS: [&str; 3] = ["user", "thread", "mailbox"];
+const SLIM_COLLECTIONS: [&str; 7] = [STATES, "group_members", DOMAINS, DOMAIN_GROUPS, ADDRESSES, "user_groups", MAILBOXES];
+const SLIM_FIELDS: [&str; 4] = ["user", "thread", "mailbox", "_version"];
 
 /// F10 (fix round 2, item 2; security): a message with a large text body is delivered. The batches of `changes()` hold
 /// only the collections that a task reads, with only the fields that the tasks read: no body, no `messages` row. The

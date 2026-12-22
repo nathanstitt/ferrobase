@@ -3,7 +3,7 @@
 //!
 //! - The thread task computes again the summary of each thread of a changed `states` row (spec 15.4).
 //! - The reconcile task runs the reconciler after a change of `domains`, `domain_groups`, `addresses`, `user_groups` or
-//!   `group_members` (ruling 29).
+//!   `group_members` (ruling 29), and after a new `mailboxes` row (its special folders, task S6).
 //!
 //! A task writes its summaries first and its cursor after, so a stop or a crash between the two does the batch again:
 //! each step is a recompute. A batch with a deleted row of the task (`row: None`: no old value is given), a follow below
@@ -30,7 +30,7 @@ use tokio::sync::{broadcast, watch};
 use crate::ids::ClockIds;
 use crate::instance::MailInstance;
 use crate::reconcile::{ReconcileReason, reconcile};
-use crate::rows::{DOMAIN_GROUPS, DOMAINS, GROUP_MEMBERS, MAILBOXES, STATES, every_row, find_all, text};
+use crate::rows::{DOMAIN_GROUPS, DOMAINS, GROUP_MEMBERS, MAILBOXES, STATES, every_row, find_all, int, text};
 use crate::threads::{thread_states_for, thread_states_of_mailbox};
 
 /// The most events that wait for the slowest task of the follow, and the most batches that wait for a receiver of
@@ -51,13 +51,25 @@ const USER_GROUPS: &str = "user_groups";
 /// The collections whose change runs the reconciler (ruling 29).
 const RECONCILE_INPUTS: [&str; 5] = [DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS, GROUP_MEMBERS];
 
+/// The collections whose new row runs the reconciler (task S6): a new mailbox gets its special folders. A change of a
+/// row that exists does not: the counters of a mailbox change at each delivery. A new row that changed again before the
+/// follow read it shows as a change; the delivery and the hourly run make its folders then.
+const RECONCILE_NEW_ROWS: [&str; 1] = [MAILBOXES];
+
 /// The collections whose changes a task reads: the batches of the tasks and of [`MailInstance::changes`] hold only
 /// these.
-const SLIM_COLLECTIONS: [&str; 6] = [STATES, GROUP_MEMBERS, DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS];
+const SLIM_COLLECTIONS: [&str; 7] = [STATES, GROUP_MEMBERS, DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS, MAILBOXES];
 
 /// The fields of a row that a task or a receiver of [`MailInstance::changes`] reads: the rows of a batch hold only these
-/// (no body, no address text).
-const SLIM_FIELDS: [&str; 3] = ["user", "thread", "mailbox"];
+/// (no body, no address text). `_version` 1 marks a new row.
+const SLIM_FIELDS: [&str; 4] = ["user", "thread", "mailbox", "_version"];
+
+/// True when `batch` has, after `after`, a change that runs the reconciler: a change of [`RECONCILE_INPUTS`], or a new
+/// row of [`RECONCILE_NEW_ROWS`].
+fn reconcile_due(batch: &ChangeBatch, after: u64) -> bool {
+    let new_row = |change: &FollowChange| change.row.as_ref().is_some_and(|row| int(row, "_version") == Some(1));
+    changes_in(batch, after, &RECONCILE_INPUTS).next().is_some() || changes_in(batch, after, &RECONCILE_NEW_ROWS).any(new_row)
+}
 
 /// The batch of the tasks from a batch of the follow: only the changes of [`SLIM_COLLECTIONS`], each row with only
 /// [`SLIM_FIELDS`]. `None` when no change is left: no task acts on the batch.
@@ -463,8 +475,7 @@ async fn batch_step(
         FollowTask::Threads => blocking(inst, stop, move |inst, stopped| threads_batch(inst, &batch, after, stopped)).await,
         FollowTask::Reconcile => {
             let through = batch.through;
-            if changes_in(&batch, after, &RECONCILE_INPUTS).next().is_some() && !reconcile_now(inst, stop, ReconcileReason::Changes).await?
-            {
+            if reconcile_due(&batch, after) && !reconcile_now(inst, stop, ReconcileReason::Changes).await? {
                 return Ok(Step::Stopped);
             }
             blocking(inst, stop, move |inst, _| cursor_set(inst.cx.db(), task.cursor_name(), through).map_err(Failed::from)).await?;
