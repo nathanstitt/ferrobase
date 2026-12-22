@@ -51,14 +51,16 @@ pub struct CalIndex {
 
 /// One date or date-time value in its zone. A DATE is in UTC: an all-day event is indexed from 00:00 UTC.
 #[derive(Debug, Clone, Copy)]
-struct When {
+pub(super) struct When {
     local: NaiveDateTime,
     zone: Tz,
-    date: bool,
+    /// True for a DATE value.
+    pub(super) date: bool,
 }
 
 impl When {
-    fn instant(&self) -> i64 {
+    /// The value in ms UTC (ruling P5 for a local time in a DST gap or overlap).
+    pub(super) fn instant(&self) -> i64 {
         if self.date { self.local.and_utc().timestamp_millis() } else { to_instant(self.local, &self.zone) }
     }
 
@@ -70,7 +72,7 @@ impl When {
 
 /// The length of an instance: exact ms (DTEND, DUE), or a DURATION whose days are nominal (local) days.
 #[derive(Debug, Clone, Copy)]
-enum Length {
+pub(super) enum Length {
     Exact(i64),
     Nominal { days: i64, ms: i64 },
 }
@@ -84,7 +86,7 @@ impl Length {
     }
 
     /// The end of an instance that starts at `start`.
-    fn end(self, start: &When) -> i64 {
+    pub(super) fn end(self, start: &When) -> i64 {
         match self {
             Length::Exact(ms) => start.instant() + ms,
             Length::Nominal { days, ms } => start.at(start.local + TimeDelta::days(days)).instant() + ms,
@@ -94,17 +96,21 @@ impl Length {
 
 /// One override: its RECURRENCE-ID, its span and its range.
 #[derive(Debug, Clone, Copy)]
-struct Override {
-    rid: i64,
-    start: i64,
-    end: i64,
-    this_and_future: bool,
+pub(super) struct Override {
+    /// The RECURRENCE-ID, in ms UTC.
+    pub(super) rid: i64,
+    /// The start, in ms UTC.
+    pub(super) start: i64,
+    /// The end, in ms UTC.
+    pub(super) end: i64,
+    /// True for `RANGE=THISANDFUTURE`.
+    pub(super) this_and_future: bool,
 }
 
 /// The reader of the times of a text: its zones, and the zone of a floating time.
-struct Reader<'a> {
-    zones: &'a Zones,
-    floating: Tz,
+pub(super) struct Reader<'a> {
+    pub(super) zones: &'a Zones,
+    pub(super) floating: Tz,
 }
 
 impl Reader<'_> {
@@ -122,7 +128,7 @@ impl Reader<'_> {
     }
 
     /// The first value of the property `name`, as a time.
-    fn prop(&self, component: &ICalendarComponent, name: &ICalendarProperty) -> Result<Option<When>, DavError> {
+    pub(super) fn prop(&self, component: &ICalendarComponent, name: &ICalendarProperty) -> Result<Option<When>, DavError> {
         let Some(entry) = component.property(name) else { return Ok(None) };
         match entry.values.first() {
             Some(ICalendarValue::PartialDateTime(value)) => self.when(value, entry.tz_id()).map(Some),
@@ -153,7 +159,7 @@ impl Reader<'_> {
 
     /// The start and the length of a component (spec 14.6 for a VTODO). `None`: a VTODO with no DTSTART, DUE or
     /// CREATED.
-    fn base(&self, component: &ICalendarComponent, todo: bool) -> Result<Option<(When, Length)>, DavError> {
+    pub(super) fn base(&self, component: &ICalendarComponent, todo: bool) -> Result<Option<(When, Length)>, DavError> {
         let Some(start) = self.prop(component, &ICalendarProperty::Dtstart)? else {
             if !todo {
                 return Err(invalid_data());
@@ -179,7 +185,13 @@ impl Reader<'_> {
         Ok(Some((start, length)))
     }
 
-    fn read_override(&self, component: &ICalendarComponent, todo: bool, master: Option<(When, Length)>) -> Result<Override, DavError> {
+    /// The RECURRENCE-ID and the span of the override `component` (with the length of `master` when it has no start).
+    pub(super) fn read_override(
+        &self,
+        component: &ICalendarComponent,
+        todo: bool,
+        master: Option<(When, Length)>,
+    ) -> Result<Override, DavError> {
         let entry = component.property(&ICalendarProperty::RecurrenceId).ok_or_else(invalid_data)?;
         let rid = self.prop(component, &ICalendarProperty::RecurrenceId)?.ok_or_else(invalid_data)?;
         let this_and_future = entry.parameter(&ICalendarParameterName::Range).is_some();
@@ -284,43 +296,63 @@ pub(crate) fn recurrence_ids(ical: &ICalendar, zones: &Zones, calendar_tz: Optio
 }
 
 /// The instances of a master with its overrides.
-struct Series<'a> {
-    reader: &'a Reader<'a>,
-    master: &'a ICalendarComponent,
-    base: (When, Length),
-    overrides: &'a [Override],
-    max: usize,
+pub(super) struct Series<'a> {
+    pub(super) reader: &'a Reader<'a>,
+    pub(super) master: &'a ICalendarComponent,
+    pub(super) base: (When, Length),
+    pub(super) overrides: &'a [Override],
+    pub(super) max: usize,
+}
+
+/// One instance of the master (its DTSTART, an RRULE start or an RDATE) that no EXDATE and no override takes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Occurrence {
+    /// The value of its RECURRENCE-ID: the start before a THISANDFUTURE shift, in ms UTC.
+    pub(super) rid: i64,
+    /// The start, in ms UTC.
+    pub(super) start: i64,
+    /// The end, in ms UTC.
+    pub(super) end: i64,
+    /// The THISANDFUTURE override that moved it: an index in `Series::overrides`.
+    pub(super) moved_by: Option<usize>,
+}
+
+/// The instances of one walk of the master.
+#[derive(Debug, Clone)]
+pub(super) struct Occurrences {
+    /// The instances, in no fixed order.
+    pub(super) list: Vec<Occurrence>,
+    /// True when the RRULE has more starts than the walk read up to the walk end.
+    pub(super) cut: bool,
+    /// The starts that the walk read, the one past the walk limit included (ruling 13).
+    pub(super) steps: usize,
 }
 
 impl Series<'_> {
-    /// `start` and `end` of the first instance, `recurrenceEnd`, and true when the walk of a series with an end was cut.
-    fn span(&self, rrule: Option<&ICalendarRecurrenceRule>) -> Result<(i64, i64, Option<i64>, bool), DavError> {
+    /// The instances of the master from DTSTART to `walk_end` (a local time in the zone of DTSTART), with at most
+    /// `walk` RRULE starts, then the RDATEs. EXDATE and the overrides take their instance by RECURRENCE-ID only (G8),
+    /// also for an RDATE and for a master with no RRULE (G11); they match the value before a THISANDFUTURE shift (G12).
+    pub(super) fn occurrences(
+        &self,
+        rrule: Option<&ICalendarRecurrenceRule>,
+        walk_end: NaiveDateTime,
+        walk: usize,
+    ) -> Result<Occurrences, DavError> {
         let (start, length) = self.base;
         let exdates: BTreeSet<i64> =
             self.reader.list(self.master, &ICalendarProperty::Exdate)?.iter().map(|(when, _)| when.instant()).collect();
         let rdates = self.reader.list(self.master, &ICalendarProperty::Rdate)?;
         let replaced: BTreeSet<i64> = self.overrides.iter().map(|item| item.rid).collect();
-        let mut futures: Vec<&Override> = self.overrides.iter().filter(|item| item.this_and_future).collect();
-        futures.sort_by_key(|item| item.rid);
+        let mut futures: Vec<(usize, &Override)> = self.overrides.iter().enumerate().filter(|(_, item)| item.this_and_future).collect();
+        futures.sort_by_key(|(_, item)| item.rid);
 
         let mut originals: Vec<(i64, i64)> = Vec::new();
-        let has_end = rrule.is_some_and(|rule| rule.until.is_some() || rule.count.is_some());
-        // The end of a series with an end whose walk is cut: for UNTIL, UNTIL in the zone of DTSTART plus the instance
-        // length (a bound, not the last instance); for COUNT, none (`null`, as a series with no end).
-        let mut cut_end: Option<Option<i64>> = None;
+        let (mut cut, mut steps) = (false, 0);
         match rrule {
             Some(rule) => {
-                // A series with no end needs only its first instance that no EXDATE or override takes.
-                let walk = if has_end { self.max } else { self.max.min(exdates.len() + self.overrides.len() + 1) };
-                let walk_end =
-                    NaiveDate::from_ymd_opt(2100, 12, 31).and_then(|day| day.and_hms_opt(23, 59, 59)).ok_or_else(invalid_data)?;
                 let starts = local_starts(start.local, &rule.to_string(), &start.zone, walk_end, walk)?;
-                if starts.cut && has_end {
-                    cut_end = Some(match &rule.until {
-                        Some(until) => Some(length.end(&start.at(local_until(until, &start.zone)?))),
-                        None => None,
-                    });
-                }
+                cut = starts.cut;
+                steps = starts.starts.len() + usize::from(starts.cut);
                 for local in starts.starts {
                     let when = start.at(local);
                     originals.push((when.instant(), length.end(&when)));
@@ -331,21 +363,48 @@ impl Series<'_> {
         for (when, end) in &rdates {
             originals.push((when.instant(), end.unwrap_or_else(|| length.end(when))));
         }
-        // EXDATE and the overrides match the values before a THISANDFUTURE shift (G12).
-        let instances: Vec<(i64, i64)> = originals
+        let list = originals
             .into_iter()
             .filter(|(at, _)| !exdates.contains(at) && !replaced.contains(at))
-            .map(|(at, end)| match futures.iter().rev().find(|item| item.rid < at) {
-                Some(item) => {
+            .map(|(at, end)| match futures.iter().rev().find(|(_, item)| item.rid < at) {
+                Some((index, item)) => {
                     let shifted = at + (item.start - item.rid);
-                    (shifted, shifted + (item.end - item.start))
+                    Occurrence { rid: at, start: shifted, end: shifted + (item.end - item.start), moved_by: Some(*index) }
                 }
-                None => (at, end),
+                None => Occurrence { rid: at, start: at, end, moved_by: None },
             })
             .collect();
+        Ok(Occurrences { list, cut, steps })
+    }
+
+    /// `start` and `end` of the first instance, `recurrenceEnd`, and true when the walk of a series with an end was cut.
+    fn span(&self, rrule: Option<&ICalendarRecurrenceRule>) -> Result<(i64, i64, Option<i64>, bool), DavError> {
+        let (start, length) = self.base;
+        let has_end = rrule.is_some_and(|rule| rule.until.is_some() || rule.count.is_some());
+        // A series with no end needs only its first instance that no EXDATE or override takes.
+        let walk = if has_end {
+            self.max
+        } else {
+            let exdates =
+                self.master.entries.iter().filter(|entry| entry.name == ICalendarProperty::Exdate).map(|entry| entry.values.len());
+            self.max.min(exdates.sum::<usize>() + self.overrides.len() + 1)
+        };
+        let walk_end = NaiveDate::from_ymd_opt(2100, 12, 31).and_then(|day| day.and_hms_opt(23, 59, 59)).ok_or_else(invalid_data)?;
+        let walked = self.occurrences(rrule, walk_end, walk)?;
+        // The end of a series with an end whose walk is cut: for UNTIL, UNTIL in the zone of DTSTART plus the instance
+        // length (a bound, not the last instance); for COUNT, none (`null`, as a series with no end).
+        let cut_end: Option<Option<i64>> = match rrule {
+            Some(rule) if walked.cut && has_end => Some(match &rule.until {
+                Some(until) => Some(length.end(&start.at(local_until(until, &start.zone)?))),
+                None => None,
+            }),
+            _ => None,
+        };
+        let has_rdates = self.master.entries.iter().any(|entry| entry.name == ICalendarProperty::Rdate && !entry.values.is_empty());
+        let instances: Vec<(i64, i64)> = walked.list.iter().map(|item| (item.start, item.end)).collect();
         let candidates = || instances.iter().copied().chain(self.overrides.iter().map(|item| (item.start, item.end)));
         let first = candidates().min_by_key(|(at, _)| *at).unwrap_or((start.instant(), length.end(&start)));
-        let recurring = rrule.is_some() || !rdates.is_empty() || !self.overrides.is_empty();
+        let recurring = rrule.is_some() || has_rdates || !self.overrides.is_empty();
         let recurrence_end = match cut_end {
             _ if !recurring || (rrule.is_some() && !has_end) => None,
             Some(None) => None,
