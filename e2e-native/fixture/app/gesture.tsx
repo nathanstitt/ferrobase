@@ -3,9 +3,14 @@
 // the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
 // dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
 // tap shows `tap:<n>`.
+// The pan box (G43): its pan gesture has no `runOnJS(true)`, so gesture-handler runs its callbacks on the UI runtime,
+// and its own pan code there (the `changeEventCalculator` of panGesture.ts) must be a worklet. That is so only when
+// the build runs the worklets transform on node_modules; without it the pan throws on the device. The tap box uses
+// `runOnJS(true)`, so its callbacks run on the JS thread and it does not find this fault. Each pan shows `pan:<n>`.
 import { Component, type ReactNode, useState } from 'react'
 import { Text, View } from 'react-native'
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler'
+import { runOnJS } from 'react-native-reanimated'
 
 class Probe extends Component<{ name: string; children: ReactNode }, { error?: string }> {
     state: { error?: string } = {}
@@ -42,11 +47,26 @@ function TapBox() {
     )
 }
 
+function PanBox() {
+    const [pans, setPans] = useState(0)
+    const pan = Gesture.Pan().onEnd(() => {
+        runOnJS(setPans)(pans + 1)
+    })
+    return (
+        <GestureDetector gesture={pan}>
+            <View testID="pan-box" style={{ width: 160, height: 160, backgroundColor: 'purple', justifyContent: 'center' }}>
+                <Text testID="gesture-pans" style={{ color: 'white', textAlign: 'center' }}>{`pan:${pans}`}</Text>
+            </View>
+        </GestureDetector>
+    )
+}
+
 export default function GestureScreen() {
     return (
         <GestureHandlerRootView nativeID="MARKER_GESTURE" style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
             <Probe name="gesture">
                 <TapBox />
+                <PanBox />
             </Probe>
         </GestureHandlerRootView>
     )
