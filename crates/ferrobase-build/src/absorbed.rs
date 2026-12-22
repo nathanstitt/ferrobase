@@ -1,4 +1,9 @@
 //! The npm packages that One absorbs: an app that does not list one of them gets One's own copy, on native and web.
+//!
+//! One's rule (One 2.24.0): a name is absorbed when it is not a key of the `dependencies` or `devDependencies` of the
+//! app's `package.json`. One then sends each import of exactly that name, from every importer, to its own copy: in its
+//! Metro resolver (`buildOneMetroResolverOverrides.ts:72-75`), its Vite config (`one.ts:366-376`) and `one build`
+//! (`build.ts:1504`). The build does the same in the `resolve_id` hooks of `native` and `web` (`absorbed_target`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
