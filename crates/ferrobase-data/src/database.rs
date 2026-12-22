@@ -3158,19 +3158,21 @@ fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<Option<u6
 
 /// Marks changes that have no `_seq` (raw SQL of a `with_writer` closure, an operation, a down step, an uninstall, a
 /// restore by another tool): moves the sequence number up by 1 with no commit, and raises the horizon and each horizon of
-/// `_horizons` to the new number (`raise_horizon`). Gives the new number. A cursor at the old number or below is then
-/// refused (a delta, a follow, a DAV token), so its client reads in full and sees the changes; without the move up, a
-/// cursor at the current number would be at the horizon, and get an empty delta.
+/// `_horizons` to the new number (`raise_horizon`). Gives the new `_meta.seq` (the value of the commit watch). A cursor
+/// at the old number or below is then refused (a delta, a follow, a DAV token), so its client reads in full and sees
+/// the changes; without the move up, a cursor at the current number would be at the horizon, and get an empty delta.
 ///
-/// The caller runs it on the writer's connection in the transaction of the changes (or of the clear of their marker),
-/// so the number and the horizon move with them or not at all.
+/// The caller runs it on the writer's connection inside a transaction: the one of the changes (or of the clear of their
+/// marker), so the number and the horizon move with them or not at all. In autocommit the two moves would commit apart,
+/// and a reader between them would see the new number with the old horizon.
 ///
 /// # Errors
 ///
 /// A SQLite failure.
 pub fn raise_unstamped(conn: &Connection) -> rusqlite::Result<u64> {
     conn.execute("UPDATE _meta SET value = value + 1 WHERE key = 'seq'", [])?;
-    raise_horizon(conn)
+    raise_horizon(conn)?;
+    read_meta(conn, "seq")
 }
 
 /// Sets the horizon, and each horizon of `_horizons` (plan dav-1b, ruling 16), to the current sequence number; none
@@ -3729,7 +3731,8 @@ pub struct Database {
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
     wake: Arc<tokio::sync::watch::Sender<u64>>,
-    /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`.
+    /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`,
+    /// and to the new `_meta.seq` of a raise after changes with no `_seq` (`raise_unstamped`).
     commit_wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// The fallback count of the ids of jobs and operations when the system gives no random bytes; the writer thread holds
     /// the same count. It belongs to the database, so two databases of one process never share it.
@@ -6527,10 +6530,12 @@ impl Database {
         self.wake.subscribe()
     }
 
-    /// A receiver of the `_meta.seq` of the newest commit that published changes (at open, the stored
-    /// `_meta.seq`). A rolled-back write does not change it. The value moves after the commit is durable and after
-    /// `on_commit` returned. When the database closes, the sender drops and `changed()` returns `Err`: a follower
-    /// treats that as the end of the stream.
+    /// A receiver of `_meta.seq`: the number of the newest commit that published changes (at open, the stored
+    /// `_meta.seq`), or of the newest raise after changes with no `_seq` ([`raise_unstamped`]: a closure of
+    /// [`Database::with_writer`] or [`Database::operation`] that changed a row, also when it panicked after the change,
+    /// and [`Database::raise_horizon`]). A rolled-back write does not change it. After a commit the value moves when
+    /// the commit is durable and `on_commit` returned; after a raise, when the raise committed. When the database
+    /// closes, the sender drops and `changed()` returns `Err`: a follower treats that as the end of the stream.
     #[must_use]
     pub fn commit_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.commit_wake.subscribe()
@@ -8444,12 +8449,17 @@ impl Database {
     /// A stopped writer, or a SQLite failure ([`WriterError::Storage`]).
     pub fn raise_horizon(&self) -> Result<u64, WriterError> {
         let commit_wake = self.commit_wake.clone();
-        // The closure changes no row of a collection, so the closure path does not raise again. The watch is sent here,
-        // on the writer thread after the raise committed (autocommit) and before the next command.
+        // One transaction: in autocommit the move of the number and the raise of the horizon would commit apart, and a
+        // reader between them would see the new number with the old horizon, and give a cursor at the new number with
+        // no refusal. The closure changes no row of a collection, so the closure path does not raise again: the watch is
+        // sent here, on the writer thread after the commit and before the next command.
         let horizon = self
             .with_writer(move |conn| {
-                let horizon = raise_unstamped(conn)?;
-                commit_wake.send_replace(horizon);
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let seq = raise_unstamped(&tx)?;
+                let horizon = read_meta(&tx, "horizon")?;
+                tx.commit()?;
+                commit_wake.send_replace(seq);
                 Ok(horizon)
             })?
             .map_err(WriterError::Storage)?;
