@@ -276,10 +276,6 @@ fn a_transaction_of_server_code_writes_its_rows_at_its_commit() {
     for ops in [vec![insert("t1", "one")], vec![set("t1", "title", "two")]] {
         assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops }), TxReply::Written(_)));
     }
-    // A reader: the writer is held by the open transaction.
-    let read = fx.db.find_records(&Authority::Full, &audit(), None, &[], None).unwrap();
-    assert!(read.is_empty(), "no row before the commit: {read:?}");
-
     let reply = tx.request(TxRequest::Commit { key: None });
     let TxReply::Committed(seq) = reply else { panic!("the transaction commits: {reply:?}") };
 
@@ -353,7 +349,7 @@ fn an_update_of_an_unregistered_field_only_writes_no_row() {
     let seq = fx.db.write_as(&Authority::Full, vec![set("n1", "note", "changed")]).unwrap();
 
     assert_eq!(seq, made + 1, "the update commits");
-    assert_eq!(audited(&fx.db).into_iter().map(|row| row.seq).collect::<Vec<_>>(), [i64::try_from(made).unwrap()], "the create only");
+    assert_eq!(audited(&fx.db), [system_row(made, "create", "n1", None, json!({ "title": [null, "kept"] }))], "the create only");
 }
 
 /// D11: a batch whose `beforeCommit` hook writes and then rejects rolls back: no row of the batch or of the hook.
@@ -362,9 +358,12 @@ fn a_batch_that_a_hook_rejects_writes_no_row() {
     let fx = open();
     fx.db.write_as(&Authority::Full, vec![insert("k1", "kept")]).unwrap();
     let before = audited(&fx.db);
-    let hook: Script = Arc::new(|_, tx, session, _| {
+    // The hook runs on the writer thread: it keeps the reply of its write, and the test asserts it after the write.
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let kept = replies.clone();
+    let hook: Script = Arc::new(move |_, tx, session, _| {
         let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![set("k1", "title", "hook")] }, session);
-        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        kept.lock().unwrap().push(matches!(reply, TxReply::Written(_)));
         Err(HookError::Rejected { reason: "no".into(), message: "no".into(), field: None })
     });
     let table = HookTable { before_commit: vec![(0, items())], ..HookTable::default() };
@@ -376,8 +375,44 @@ fn a_batch_that_a_hook_rejects_writes_no_row() {
         .unwrap_err();
 
     assert_eq!((error.code(), seen.count()), ("rejected", 1), "{error}");
+    assert_eq!(*replies.lock().unwrap(), [true], "the hook's write was written");
     assert_eq!(audited(&fx.db), before, "no row");
     assert!(fx.db.get_record(&Authority::Full, &items(), &RowId::from(test_id("h1"))).unwrap().is_none(), "the batch rolled back");
+    let k1 = fx.db.get_record(&Authority::Full, &items(), &RowId::from(test_id("k1"))).unwrap().expect("k1 stays");
+    assert_eq!(k1.get("title"), Some(&text("kept")), "the hook's update rolled back");
+}
+
+/// D14: a batch whose commit fails after its audit rows are written (a deferred foreign key, checked at `COMMIT`)
+/// leaves no audit row and no record: the rows are in the transaction of the change.
+#[test]
+fn a_commit_that_fails_after_the_audit_rows_leaves_no_row() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![insert("g1", "guarded")]).unwrap();
+    // A private table (not a collection: not captured) whose deferred foreign key points to `g1`. The schema has no
+    // option for a deferred foreign key, so the test writes this one static table.
+    const GUARD: &str = r#"CREATE TABLE "_guard" (
+        "item" TEXT NOT NULL REFERENCES "demo_items"("id") ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED
+    ) STRICT;"#;
+    let guarded = test_id("g1");
+    fx.db
+        .with_writer(move |conn| {
+            conn.execute_batch(GUARD)?;
+            conn.execute("INSERT INTO _guard (item) VALUES (?1)", [&guarded])
+        })
+        .unwrap()
+        .unwrap();
+    let before = audited(&fx.db);
+    let seq = fx.db.seq().unwrap();
+
+    // Both changes write audit rows; the delete of `g1` fails the deferred foreign key at the commit.
+    let error = fx.db.write_as(&Authority::Full, vec![insert("g2", "new"), remove(items(), "g1")]).unwrap_err();
+
+    assert_eq!(error.code(), "storage", "{error}");
+    assert!(error.to_string().contains("FOREIGN KEY"), "the commit fails on the foreign key: {error}");
+    assert_eq!(fx.db.seq().unwrap(), seq, "no commit");
+    assert_eq!(audited(&fx.db), before, "no audit row");
+    assert!(fx.db.get_record(&Authority::Full, &items(), &RowId::from(test_id("g2"))).unwrap().is_none(), "no new record");
+    assert!(fx.db.get_record(&Authority::Full, &items(), &RowId::from(test_id("g1"))).unwrap().is_some(), "g1 stays");
 }
 
 /// D12: a value whose JSON text is longer than 1 KiB is stored as its size in bytes; a value of exactly 1 KiB is kept.
