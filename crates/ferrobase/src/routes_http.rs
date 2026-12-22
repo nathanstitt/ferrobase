@@ -33,7 +33,7 @@ use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::{Clock, DbError, PackageName};
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
-    RouteResponse, RouteResponseBody, RouteScopes,
+    RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
 };
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
 use futures_util::StreamExt;
@@ -486,14 +486,14 @@ pub(crate) fn refused(refusal: &CallerRefusal) -> Response {
 }
 
 /// The caller of a bearer: the refusal of the caller, or of its scopes (an API token needs each scope of `needed`).
-async fn caller_of(service: &RouteService, token: &str, needed: RouteScopes) -> Result<RouteIdentity, Box<Response>> {
+async fn caller_of(service: &RouteService, token: &str, needed: ScopeNeed) -> Result<RouteIdentity, Box<Response>> {
     caller_with(service.caller.as_ref(), token, needed).await
 }
 
 /// The caller of a bearer from the caller source `caller`, with the scope check of [`caller_of`]: the file, push and
 /// help-value routes use it with no route service. Each entry point states its need: an answer that carries data needs
 /// `read` (fix H). A session has each scope.
-pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, needed: RouteScopes) -> Result<RouteIdentity, Box<Response>> {
+pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, needed: ScopeNeed) -> Result<RouteIdentity, Box<Response>> {
     let identity = caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
     match RouteScopes::lacking(identity.scopes, needed) {
         None => Ok(identity),
@@ -824,7 +824,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     };
     // A route answers data, so it needs `read`. A route of another method also needs `write`: it can write through
     // `ctx.admin.db`, which no inner check covers (fix H ruling R4).
-    let needed = if reads(&parts.method) { RouteScopes::READ } else { RouteScopes::READ_WRITE };
+    let needed = if reads(&parts.method) { ScopeNeed::Read } else { ScopeNeed::ReadWrite };
     let caller = match bearer(&parts.headers) {
         Err(refusal) => return *refusal,
         Ok(None) if !matched.entry.public => return refuse(401, "invalid_token", "sign in to use this route"),

@@ -385,7 +385,8 @@ pub static ROUTES: &[RouteInfo] = &[
         auth: RouteAuth::Manager,
         limit: LimitClass::M,
         impersonation: false,
-        api_token: ApiTokenUse::Admin,
+        // The answer has an invite token: a credential that becomes a session with every scope.
+        api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
     RouteInfo {
@@ -395,7 +396,9 @@ pub static ROUTES: &[RouteInfo] = &[
         auth: RouteAuth::Manager,
         limit: LimitClass::M,
         impersonation: false,
-        api_token: ApiTokenUse::Admin,
+        // The answer has an invite token, and `sendTo` mails it to any address: a credential that becomes a session with
+        // every scope.
+        api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
     RouteInfo {

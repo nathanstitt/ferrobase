@@ -80,22 +80,41 @@ pub struct RouteScopes {
     pub write: bool,
 }
 
-impl RouteScopes {
-    /// The need of an entry point that answers data and does not write.
-    pub const READ: RouteScopes = RouteScopes { read: true, write: false };
-    /// The need of an entry point that writes and answers no data (a receipt only).
-    pub const WRITE: RouteScopes = RouteScopes { read: false, write: true };
-    /// The need of an entry point that writes and answers data.
-    pub const READ_WRITE: RouteScopes = RouteScopes { read: true, write: true };
+/// What an entry point needs of an API token (fix H): an answer that carries data needs `read`. A closed set, so that no
+/// entry point can need nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeNeed {
+    /// An answer with data and no write.
+    Read,
+    /// A write whose answer is a receipt only, with no data.
+    Write,
+    /// A write whose answer carries data.
+    ReadWrite,
+}
 
+impl ScopeNeed {
+    /// True when the need has `read`.
+    #[must_use]
+    pub fn reads(self) -> bool {
+        matches!(self, ScopeNeed::Read | ScopeNeed::ReadWrite)
+    }
+
+    /// True when the need has `write`.
+    #[must_use]
+    pub fn writes(self) -> bool {
+        matches!(self, ScopeNeed::Write | ScopeNeed::ReadWrite)
+    }
+}
+
+impl RouteScopes {
     /// The first scope of `needed` that `scopes` does not have, `read` before `write`. `None` scopes are a session,
     /// which has each scope: the answer is `None`.
     #[must_use]
-    pub fn lacking(scopes: Option<RouteScopes>, needed: RouteScopes) -> Option<&'static str> {
+    pub fn lacking(scopes: Option<RouteScopes>, needed: ScopeNeed) -> Option<&'static str> {
         let scopes = scopes?;
-        if needed.read && !scopes.read {
+        if needed.reads() && !scopes.read {
             Some("read")
-        } else if needed.write && !scopes.write {
+        } else if needed.writes() && !scopes.write {
             Some("write")
         } else {
             None

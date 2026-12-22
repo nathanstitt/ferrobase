@@ -20,7 +20,7 @@ use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
 use ferrobase_build::{ClientPackages, read_help_topics};
 use ferrobase_data::PackageName;
-use ferrobase_js::{PackageConfig, RouteScopes};
+use ferrobase_js::{PackageConfig, ScopeNeed};
 
 use crate::app::App;
 use crate::files_http::insecure_bearer;
@@ -159,7 +159,7 @@ async fn admit(routes: &HelpRoutes, parts: &axum::http::request::Parts, peer: Ip
     let Some(token) = bearer(headers)? else {
         return Err(Box::new(refuse(401, "invalid_token", "sign in to read the help values")));
     };
-    caller_with(routes.caller.as_ref(), &token, RouteScopes::READ).await?;
+    caller_with(routes.caller.as_ref(), &token, ScopeNeed::Read).await?;
     Ok(())
 }
 
