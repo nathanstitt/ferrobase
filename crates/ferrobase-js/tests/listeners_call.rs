@@ -95,9 +95,9 @@ impl CallerCheck for Switch {
     }
 }
 
-/// The fake bearer check: it knows the tokens `alice-token`, `alice-read` (read only), `alice-marked` (an
-/// impersonation session with a mark) and `bob-token`. It counts the tokens that it checked and the failures that Rust
-/// refused before the check.
+/// The fake bearer check: it knows the tokens `alice-token`, `alice-read` (read only), `alice-write` (write only),
+/// `alice-marked` (an impersonation session with a mark) and `bob-token`. It counts the tokens that it checked and the
+/// failures that Rust refused before the check.
 struct Tokens {
     known: BTreeMap<&'static str, (Arc<Switch>, Option<CommitMark>)>,
     asked: AtomicUsize,
@@ -211,6 +211,7 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
     let known = BTreeMap::from([
         ("alice-token", (alice.clone(), None)),
         ("alice-read", (switch(self::user("alice"), Some(RouteScopes { read: true, write: false })), None)),
+        ("alice-write", (switch(self::user("alice"), Some(RouteScopes { read: false, write: true })), None)),
         ("alice-marked", (switch(acting, None), Some(mark))),
         ("bob-token", (switch(self::user("bob"), None), None)),
     ]);
@@ -478,6 +479,30 @@ fn a_read_only_token_cannot_write() {
     server.call(&mut twin, "MAKE").unwrap();
     assert!(twin.written().ends_with("made"));
     assert_eq!(server.count_notes_of(&test_id("alice")), 1);
+}
+
+/// Fix H ruling R8: `ctx.authenticate` of a valid token with no `read` scope throws `insufficient_scope`; the connection
+/// keeps the identity it had (none, or an earlier user), and no throttle failure is counted (the token is valid). The
+/// twin: `alice-token` reads.
+#[test]
+fn a_token_with_no_read_scope_cannot_sign_in() {
+    let server = server(&on_frame(IDENTITY));
+    server.insert("a1", "alice note", &test_id("alice"));
+    let mut conn = server.conn();
+    let (_, refused) = server.auth.counts();
+    server.call(&mut conn, "AUTH alice-write").unwrap();
+    assert!(conn.written().ends_with("insufficient_scope"));
+    assert_eq!(conn.slot.identity(), None);
+    server.call(&mut conn, "WHO").unwrap();
+    assert_eq!(conn.written(), r#"{"user":null,"read":"unavailable_here"}"#);
+    assert_eq!(server.auth.counts().1, refused, "a valid token is no throttle failure");
+
+    let mut twin = server.conn();
+    server.call(&mut twin, "AUTH alice-token").unwrap();
+    server.call(&mut twin, "AUTH alice-write").unwrap();
+    assert!(twin.written().ends_with("insufficient_scope"));
+    server.call(&mut twin, "WHO").unwrap();
+    assert_eq!(twin.written(), format!(r#"{{"user":{{"id":"{}","role":"member"}},"read":"alice note"}}"#, test_id("alice")));
 }
 
 /// D5 (spec 8.15, test 6): a state that names another user changes nothing: `ctx.user` stays null, `ctx.db` throws, and

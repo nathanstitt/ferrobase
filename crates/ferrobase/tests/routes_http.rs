@@ -28,7 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 /// Gives the user alice for `t-alice` (a session: no scopes), for `t-read` and `t-write` (an API token with one scope),
-/// and refuses each other bearer.
+/// for `t-both` (an API token with `read` and `write`), and refuses each other bearer.
 struct TestCaller;
 
 fn alice(scopes: Option<RouteScopes>) -> RouteIdentity {
@@ -42,6 +42,7 @@ impl RouteCaller for TestCaller {
                 "t-alice" => Ok(alice(None)),
                 "t-read" => Ok(alice(Some(RouteScopes { read: true, write: false }))),
                 "t-write" => Ok(alice(Some(RouteScopes { read: false, write: true }))),
+                "t-both" => Ok(alice(Some(RouteScopes { read: true, write: true }))),
                 _ => Err(CallerRefusal {
                     code: "invalid_token",
                     status: 401,
@@ -381,10 +382,10 @@ async fn dot_segments_below_a_package_are_removed_before_the_route() {
     }
 }
 
-/// Minor 2: an API token needs `read` for `GET` and `HEAD` and `write` for each other method, and a refused request
-/// never starts the route.
+/// Minor 2 and fix H ruling R4: an API token needs `read` for each route (its answer carries data), and also `write` for
+/// a method that is not `GET` or `HEAD`; a refused request never starts the route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_token_without_the_scope_of_the_method_is_403_and_the_route_does_not_run() {
+async fn a_token_without_both_scopes_of_the_method_is_403_and_the_route_does_not_run() {
     let served = serve_routes().await;
     let post = |token: &'static str| served.request(reqwest::Method::POST, "/upload", Some(token)).body("0123").send();
     let (status, body) = json_of(post("t-read").await.unwrap()).await;
@@ -393,9 +394,11 @@ async fn a_token_without_the_scope_of_the_method_is_403_and_the_route_does_not_r
     assert_eq!((status, code(&body)), (403, "insufficient_scope"));
     let head = served.request(reqwest::Method::HEAD, "/me", Some("t-write")).send().await.unwrap();
     assert_eq!(head.status().as_u16(), 403);
+    let (status, body) = json_of(post("t-write").await.unwrap()).await;
+    assert_eq!((status, code(&body)), (403, "insufficient_scope"));
     assert_eq!(served.kv_rows(), 0, "no refused request started its route");
     assert_eq!(json_of(served.get("/me", Some("t-read")).await).await.0, 200);
-    assert_eq!(json_of(post("t-write").await.unwrap()).await, (200, json!({ "bytes": 4 })));
+    assert_eq!(json_of(post("t-both").await.unwrap()).await, (200, json!({ "bytes": 4 })));
     assert_eq!(served.kv_rows(), 1);
 }
 

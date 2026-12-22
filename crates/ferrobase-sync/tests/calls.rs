@@ -161,11 +161,62 @@ async fn a_read_token_cannot_call_a_write_function() {
     let token = TestAuthenticator::read_only_api_token(&test_id("alice"), "t1");
     let (mut client, _ready) = Client::connect_with_token(server.port, &token).await;
     client.send(call("c1", "notes.add")).await;
-    assert_eq!(refusal(&client.next().await, "c1"), "not_allowed");
+    assert_eq!(refusal(&client.next().await, "c1"), "insufficient_scope");
     assert!(calls.requests().is_empty(), "a refused write function reaches no request");
     client.send(call("c2", "notes.list")).await;
     passed(&client.next().await, "c2");
     assert_eq!(calls.requests().len(), 1);
+}
+
+/// Fix H: an answer that carries data needs `read`, so a token with only `write` cannot call a `read` function or a
+/// `write` function, and no request reaches the call service. The twin: a session calls both.
+#[tokio::test]
+async fn a_write_token_cannot_call_any_function() {
+    let calls = FakeCalls::new();
+    calls.answer("notes.add", FunctionScope::Write, ok(json!(1), None));
+    calls.answer("notes.list", FunctionScope::Read, ok(json!([]), None));
+    let server = serve(&calls).await;
+    let token = TestAuthenticator::write_only_api_token(&test_id("alice"), "t1");
+    let (mut client, _ready) = Client::connect_with_token(server.port, &token).await;
+    client.send(call("c1", "notes.list")).await;
+    assert_eq!(refusal(&client.next().await, "c1"), "insufficient_scope");
+    client.send(call("c2", "notes.add")).await;
+    assert_eq!(refusal(&client.next().await, "c2"), "insufficient_scope");
+    assert!(calls.requests().is_empty(), "a refused call reaches no request");
+
+    let mut session = Client::connect(server.port, &test_id("alice")).await;
+    session.send(call("s1", "notes.list")).await;
+    passed(&session.next().await, "s1");
+    session.send(call("s2", "notes.add")).await;
+    passed(&session.next().await, "s2");
+    assert_eq!(calls.requests().len(), 2);
+}
+
+/// Fix H: a token with no `read` is refused before the name is looked up, so it cannot probe which functions exist: an
+/// unknown name gets `insufficient_scope` too, not `unknown_function`. A token with no scope and a token with `admin`
+/// only are refused the same way. The twin: a `read` token gets `unknown_function` for the unknown name.
+#[tokio::test]
+async fn a_token_with_no_read_cannot_probe_or_call_a_function() {
+    let calls = FakeCalls::new();
+    calls.answer("notes.list", FunctionScope::Read, ok(json!([]), None));
+    let server = serve(&calls).await;
+    let alice = test_id("alice");
+    for token in [
+        TestAuthenticator::write_only_api_token(&alice, "w1"),
+        TestAuthenticator::no_scope_api_token(&alice, "n1"),
+        TestAuthenticator::admin_only_api_token(&alice, "a1"),
+    ] {
+        let (mut client, _ready) = Client::connect_with_token(server.port, &token).await;
+        client.send(call("c1", "nope.none")).await;
+        assert_eq!(refusal(&client.next().await, "c1"), "insufficient_scope", "{token}");
+        client.send(call("c2", "notes.list")).await;
+        assert_eq!(refusal(&client.next().await, "c2"), "insufficient_scope", "{token}");
+    }
+    assert!(calls.requests().is_empty(), "a refused call reaches no request");
+    let reader = TestAuthenticator::read_only_api_token(&alice, "r1");
+    let (mut client, _ready) = Client::connect_with_token(server.port, &reader).await;
+    client.send(call("c1", "nope.none")).await;
+    assert_eq!(refusal(&client.next().await, "c1"), "unknown_function");
 }
 
 #[tokio::test]

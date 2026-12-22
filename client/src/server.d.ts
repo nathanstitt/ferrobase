@@ -388,9 +388,10 @@ declare module 'ferrobase:server' {
      * Defines a function that a client calls by name (`client.call('<package>.<name>', args)`); it works only while the entry
      * module loads. `name` is `<package>.<name>`: the package part is the package of this module and the rest matches
      * `[a-z][a-zA-Z0-9]{0,63}`; a name that two `define` calls give refuses the bundle. `args` and the result are JSON; an
-     * `undefined` result is `null`, and a result that JSON cannot write is a `server_error`. `scope` is `'write'` by default: a
-     * token with no `write` scope cannot call such a function; a `'read'` function can be called with it, and a write through
-     * `ctx.db` of that call is still refused. The function runs as a route does (the same limit and the same places).
+     * `undefined` result is `null`, and a result that JSON cannot write is a `server_error`. `scope` is `'write'` by
+     * default. An API token needs the `read` scope for each call (the answer carries data), and a `'write'` function also
+     * needs `write`; else the call gets `insufficient_scope`. A read through `ctx.db` needs `read`, and a write needs
+     * `write`. The function runs as a route does (the same limit and the same places).
      */
     export const rpc: {
         define<Name extends `${string}.${string}`, Args, Result>(
@@ -483,8 +484,9 @@ declare module 'ferrobase:server' {
         readonly admin: { readonly db: Db }
         /**
          * Checks a bearer (an API token or an access token of part 1c). On success the connection has this user for each
-         * later call, and the promise gives the user. On failure it throws `invalid_token`. `ctx.user` and `ctx.db` of the
-         * call that authenticates do not change: they act for the new user from the next call on.
+         * later call, and the promise gives the user. On failure it throws `invalid_token`. A valid token with no `read`
+         * scope throws `insufficient_scope`, and the connection keeps the user it had. `ctx.user` and `ctx.db` of the call
+         * that authenticates do not change: they act for the new user from the next call on.
          */
         authenticate(token: string): Promise<Caller>
         /** Sends bytes to the peer (a text is sent as UTF-8). The promise resolves when the server took the bytes. */
