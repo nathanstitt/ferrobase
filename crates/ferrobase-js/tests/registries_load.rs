@@ -211,7 +211,7 @@ fn a_long_path_is_cut_and_the_reason_stays() {
     let key = "é".repeat(300);
     let (code, message, _) = refusal(&format!("registries.provide('test.labels', {{ '{key}': () => 1 }})\n"));
     assert_eq!(code, "registry_value");
-    let fault = message.split_once("is not JSON: ").map(|(_, fault)| fault).unwrap_or_default();
+    let fault = message.split_once("is not JSON: ").map_or_default(|(_, fault)| fault);
     assert!(fault.ends_with(": is a function"), "{message}");
     assert!(fault.starts_with("$.éé"), "{message}");
     assert!(fault.len() <= 256, "{} bytes", fault.len());

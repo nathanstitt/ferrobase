@@ -44,7 +44,7 @@ fn raw(port: u16, head: &str) -> (u16, String) {
     }
     let text = String::from_utf8_lossy(&answer).to_string();
     let status = text.split(' ').nth(1).unwrap_or_else(|| panic!("no status: {text:?}")).parse().unwrap();
-    let body = text.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
+    let body = text.split_once("\r\n\r\n").map_or_default(|(_, body)| body.to_string());
     (status, body)
 }
 

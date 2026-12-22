@@ -376,6 +376,39 @@ fn the_worker_cannot_connect() {
     );
 }
 
+/// The errno of a `test.kill` of `pid` (the worker's own pid for `None`).
+fn kill_errno(pid: Option<i32>) -> serde_json::Value {
+    let run = run_op(Op::TestKill { pid }, None);
+    assert!(run.ok() && run.status.success(), "answer: {:?}, status: {:?}", run.answer, run.status);
+    let report: serde_json::Value = serde_json::from_slice(run.data()).expect("the report is JSON");
+    report["errno"].clone()
+}
+
+// CV3 (ruling 22) runs on Linux only: the filter is a Linux feature. A worker cannot signal another process (here the
+// test process, which the same user runs, so with no filter the kernel would allow it); a signal to itself passes, and
+// `abort()` still ends the worker with `SIGABRT` (glibc sends it with `tgkill` on its own pid).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_cannot_signal_another_process() {
+    use std::os::unix::process::ExitStatusExt;
+    let test_pid = i32::try_from(std::process::id()).expect("a process id fits in i32");
+    assert_eq!(kill_errno(Some(test_pid)), serde_json::json!(nix::errno::Errno::EPERM as i32), "a signal to the test process");
+    // The twin: the own pid passes the filter.
+    assert_eq!(kill_errno(None), serde_json::json!(0), "a signal to the worker itself");
+    let crash = run_op(Op::TestCrash, None);
+    assert_eq!(crash.status.signal(), Some(nix::sys::signal::Signal::SIGABRT as i32), "status: {:?}", crash.status);
+}
+
+// The twin of CV3 on another system: there is no filter there (ruling 6), so the same `test.kill` of the test process
+// passes. It shows that the `EPERM` of CV3 comes from the filter, not from the test operation.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn with_no_filter_a_worker_can_signal_the_test_process() {
+    let test_pid = i32::try_from(std::process::id()).expect("a process id fits in i32");
+    assert_eq!(kill_errno(Some(test_pid)), serde_json::json!(0), "a signal to the test process");
+    assert_eq!(kill_errno(None), serde_json::json!(0), "a signal to the worker itself");
+}
+
 // The twin of L4 for the fallback of the close: `--test-close-by-listing` makes the worker close its descriptors by the
 // listing of `/proc/self/fd`, as on a kernel with no `close_range` (ENOSYS) or a seccomp profile that refuses it (EPERM).
 #[cfg(target_os = "linux")]

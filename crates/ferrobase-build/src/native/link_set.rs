@@ -436,8 +436,7 @@ pub fn compiled_link_set(catalog: &LinkCatalog, one_xcconfig: &str, sdk_xcconfig
     let groups = catalog.groups().iter().filter(|group| flags.contains(&format!("ONE_GROUP_{}", group.to_uppercase()))).cloned();
     let frameworks = sdk_xcconfig
         .and_then(|text| text.lines().find_map(|line| line.strip_prefix("ONE_IOS_SDK_FRAMEWORKS =")))
-        .map(|list| list.split_whitespace().map(String::from).collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|list| list.split_whitespace().map(String::from).collect::<Vec<_>>());
     IosLinkSet::new(groups.collect::<Vec<_>>(), frameworks)
 }
 
@@ -770,7 +769,7 @@ fn pattern_name(key: &PropertyKey<'_>, computed: bool) -> Option<String> {
         PropertyKey::BooleanLiteral(b) => Some(b.value.to_string()),
         PropertyKey::NullLiteral(_) => Some("null".into()),
         PropertyKey::BigIntLiteral(b) => Some(b.value.to_string()),
-        PropertyKey::RegExpLiteral(r) => Some(r.raw.map(|raw| raw.to_string()).unwrap_or_default()),
+        PropertyKey::RegExpLiteral(r) => Some(r.raw.map_or_default(|raw| raw.to_string())),
         _ => None,
     }
 }

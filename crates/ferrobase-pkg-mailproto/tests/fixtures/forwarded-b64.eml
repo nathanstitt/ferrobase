@@ -1,0 +1,19 @@
+Message-ID: <forwarded-b64-1@example.test>
+Date: Tue, 15 Dec 2026 11:40:00 +0000
+From: Ann Example <ann@example.test>
+To: bob@example.test
+Subject: Fwd: an encoded message
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b64-boundary"
+
+--b64-boundary
+Content-Type: text/plain; charset=utf-8
+
+The forwarded message is below.
+--b64-boundary
+Content-Type: message/rfc822
+Content-Transfer-Encoding: base64
+
+RnJvbTogSW5uZXIgU2VuZGVyIDxpbm5lckBleGFtcGxlLnRlc3Q+ClN1YmplY3Q6IFRoZSBpbm5l
+ciBtZXNzYWdlCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbgoKVGhlIGlubmVyIGJvZHkuCg==
+--b64-boundary--

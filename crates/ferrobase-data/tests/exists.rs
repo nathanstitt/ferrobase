@@ -120,6 +120,7 @@ fn exists(collection: &str, pairs: Vec<(&str, Operand)>) -> RuleTree {
     RuleTree::Exists(Exists {
         collection: name(collection),
         pairs: pairs.into_iter().map(|(other, operand)| (other.to_string(), operand)).collect(),
+        through: None,
     })
 }
 
@@ -620,6 +621,28 @@ fn a_candidate_with_a_json_value_in_a_field_that_the_rule_reads_fails_closed() {
     // a json value in a field that the rule does not read changes nothing
     let other = row(&[("project", Value::Text(test_id("p3"))), ("owner", Value::Json(serde_json::json!([1])))]);
     assert!(candidate(&conn, &schema, &not_member, &alice(), &other));
+}
+
+/// An `in` of texts only in a rule with `exists` (one kind guard and SQL's `IN`): the candidate form binds the row's
+/// value, and gives what the stored form gives. A null value is unknown, a value of another kind is false.
+#[test]
+fn an_in_of_texts_in_a_candidate_rule() {
+    let (schema, conn) = fixture();
+    let owners = vec![text(&test_id("alice")), text(&test_id("carol"))];
+    let owned = rule(RuleTree::And(vec![
+        condition(Expr::In(Box::new(Expr::Field("owner".into())), owners)),
+        exists("members", vec![("project", field("project"))]),
+    ]));
+    // n1 (alice, p1 with m1) is kept; n4 (carol) has the project p3, with no member; n2 is bob's
+    assert_eq!(matching(&conn, &schema, &owned, &alice()), ids(&["n1"]));
+    let candidate_of = |owner: Value| row(&[("id", Value::Text(test_id("c"))), ("owner", owner), ("project", Value::Text(test_id("p1")))]);
+    let truth = |owner: Value| candidate_truth(&conn, &schema, &owned, &alice(), &candidate_of(owner));
+    assert_eq!(truth(Value::Text(test_id("alice"))), Some(true));
+    assert_eq!(truth(Value::Text(test_id("carol"))), Some(true));
+    assert_eq!(truth(Value::Text(test_id("bob"))), Some(false));
+    assert_eq!(truth(Value::Text(test_id("alice").to_lowercase())), Some(false), "by bytes: the other case does not match");
+    assert_eq!(truth(Value::Int(1)), Some(false), "a value of another kind");
+    assert_eq!(truth(Value::Null), None, "a null value is unknown");
 }
 
 #[test]
@@ -1286,4 +1309,289 @@ fn the_differential_strategy_makes_an_exists_true_and_false_often() {
     let total = yes + no;
     eprintln!("exists evaluations: {yes} true, {no} false");
     assert!(yes * 100 >= total * 15 && no * 100 >= total * 15, "{yes} true, {no} false");
+}
+
+// ---- One join step (`_through`; Task 1e and ruling 49 of plan mail-2) ----
+
+/// The membership of ruling 8 of plan mail-2, by group: a `members` row of the note's mailbox, joined to a
+/// `group_members` row of its group for the user.
+const BY_GROUP: &str = r#"{"_exists": {"_collection": "members", "_on": {"mailbox": {"_field": "mailbox"}},
+    "_through": {"_collection": "group_members", "_on": {"group_id": {"_other": "group_id"}, "user": {"_user": "id"}}}}}"#;
+
+/// The direct membership of ruling 8: a `members` row of the note's mailbox for the user.
+const DIRECT: &str = r#"{"_exists": {"_collection": "members", "_on": {"mailbox": {"_field": "mailbox"}, "user": {"_user": "id"}}}}"#;
+
+/// The schema of the join tests, package `j`, with `read` as the read rule of `notes`. `group_members.group_id` is
+/// required (NOT NULL), and `members.group_id` is null for a direct member. `wide` has the fields `f0` to `f8`.
+fn join_schema(read: &str) -> Result<Schema, ferrobase_data::SchemaError> {
+    let wide = (0..9).map(|n| format!(r#""f{n}": {{ "type": "text", "required": false }}"#)).collect::<Vec<_>>().join(", ");
+    let json = format!(
+        r#"{{
+        "formatVersion": 6,
+        "collections": {{
+            "mailboxes": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{}} }},
+            "user_groups": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{}} }},
+            "group_members": {{
+                "fields": {{
+                    "group_id": {{ "type": "relation", "target": "user_groups", "onDelete": "cascade", "required": true }},
+                    "user": {{ "type": "text", "required": true }}
+                }},
+                "indexes": [], "rules": {{}}
+            }},
+            "members": {{
+                "fields": {{
+                    "mailbox": {{ "type": "relation", "target": "mailboxes", "onDelete": "cascade", "required": true }},
+                    "user": {{ "type": "text", "required": false }},
+                    "group_id": {{ "type": "relation", "target": "user_groups", "onDelete": "cascade", "required": false }},
+                    "role": {{ "type": "text", "required": false }}
+                }},
+                "indexes": [], "rules": {{}}
+            }},
+            "wide": {{ "fields": {{ {wide} }}, "indexes": [], "rules": {{}} }},
+            "notes": {{
+                "fields": {{
+                    "mailbox": {{ "type": "relation", "target": "mailboxes", "onDelete": "cascade", "required": true }},
+                    "title": {{ "type": "text", "required": false }}
+                }},
+                "indexes": [], "rules": {{ "read": {read} }}
+            }}
+        }}
+    }}"#
+    );
+    let mut schema = Schema::from_compiled(&PackageName::parse("j").unwrap(), &json)?;
+    schema.validate()?;
+    Ok(schema)
+}
+
+fn jname(short: &str) -> CollectionName {
+    CollectionName::parse(&format!("j/{short}")).unwrap()
+}
+
+/// The read rule of `notes` in a join schema.
+fn read_rule_of(schema: &Schema) -> RowRule {
+    schema.collections[&jname("notes")].rules.read.clone().expect("a read rule")
+}
+
+/// The ids of the notes of the join fixture for which the rule's SQL is 1.
+fn join_matching(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User) -> Vec<String> {
+    let (condition, params) = rule.to_sql(schema, &jname("notes"), user);
+    let sql = format!("SELECT \"id\", {condition} FROM \"{}\" AS r ORDER BY \"id\"", jname("notes").table());
+    let mut statement = conn.prepare(&sql).unwrap();
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
+        .unwrap();
+    let mut ids = Vec::new();
+    for row in rows {
+        let (id, value) = row.unwrap();
+        match value {
+            Some(1) => ids.push(id),
+            Some(0) | None => {}
+            other => panic!("the condition gave {other:?} for {id}: {condition}"),
+        }
+    }
+    ids
+}
+
+const INSERT_GROUP_MEMBER: &str = r#"INSERT INTO "j_group_members" ("id", "group_id", "user") VALUES (?, ?, ?)"#;
+const INSERT_MEMBER: &str = r#"INSERT INTO "j_members" ("id", "mailbox", "user", "group_id", "role") VALUES (?, ?, ?, ?, ?)"#;
+const INSERT_NOTE: &str = r#"INSERT INTO "j_notes" ("id", "mailbox", "title") VALUES (?, ?, ?)"#;
+
+/// The join fixture, with the rule `read` on `notes`.
+///
+/// group_members: gm1 (g1, alice), gm2 (g2, bob). members: m1 (b1, group g1), m2 (b2, group g2), m3 (b3, alice, no
+/// group: a direct member), m4 (b4, no user, no group). notes: n1 in b1, n2 in b2, n3 in b3, n4 in b4.
+fn join_fixture(read: &str) -> (Schema, Connection) {
+    let schema = join_schema(read).unwrap();
+    let conn = open(&schema);
+    let id = |name: &str| text(&test_id(name));
+    for (row, group, member) in [("gm1", "g1", "alice"), ("gm2", "g2", "bob")] {
+        conn.execute(INSERT_GROUP_MEMBER, rusqlite::params_from_iter([id(row), id(group), id(member)])).unwrap();
+    }
+    let members = [
+        ("m1", "b1", Scalar::Null, id("g1")),
+        ("m2", "b2", Scalar::Null, id("g2")),
+        ("m3", "b3", id("alice"), Scalar::Null),
+        ("m4", "b4", Scalar::Null, Scalar::Null),
+    ];
+    for (row, mailbox, member, group) in members {
+        conn.execute(INSERT_MEMBER, rusqlite::params_from_iter([id(row), id(mailbox), member, group, text("member")])).unwrap();
+    }
+    for (row, mailbox) in [("n1", "b1"), ("n2", "b2"), ("n3", "b3"), ("n4", "b4")] {
+        conn.execute(INSERT_NOTE, rusqlite::params_from_iter([id(row), id(mailbox), text("t")])).unwrap();
+    }
+    (schema, conn)
+}
+
+/// J1: the join step gives the notes of the user's groups only. A direct member row (`group_id` NULL) does not match
+/// the join pair: `group_members.group_id` cannot be null, so the null-safe pair never matches null to null.
+#[test]
+fn a_join_finds_a_group_member() {
+    let (schema, conn) = join_fixture(BY_GROUP);
+    let rule = read_rule_of(&schema);
+    assert_eq!(join_matching(&conn, &schema, &rule, &alice()), ids(&["n1"]));
+    assert_eq!(join_matching(&conn, &schema, &rule, &user(&test_id("bob"), "member")), ids(&["n2"]));
+    assert_eq!(join_matching(&conn, &schema, &rule, &user(&test_id("carol"), "member")), ids(&[]));
+    // The NOT NULL side of the join pair: the table refuses a group member row with no group.
+    let no_group = [text(&test_id("gm9")), Scalar::Null, text(&test_id("alice"))];
+    assert!(conn.execute(INSERT_GROUP_MEMBER, rusqlite::params_from_iter(no_group)).is_err());
+    // The twin: the direct rule finds alice's direct row, and ruling 8's two rules together give both notes.
+    let (schema, conn) = join_fixture(DIRECT);
+    assert_eq!(join_matching(&conn, &schema, &read_rule_of(&schema), &alice()), ids(&["n3"]));
+    let (schema, conn) = join_fixture(&format!(r#"{{"_or": [{DIRECT}, {BY_GROUP}]}}"#));
+    assert_eq!(join_matching(&conn, &schema, &read_rule_of(&schema), &alice()), ids(&["n1", "n3"]));
+}
+
+/// J2: the SQL of a join holds no value of the user, of the row or of a literal: each is a bound parameter.
+#[test]
+fn join_pairs_are_bound() {
+    let (schema, conn) = join_fixture(BY_GROUP);
+    let rule = read_rule_of(&schema);
+    let alice_id = test_id("alice");
+    let (sql, params) = rule.to_sql(&schema, &jname("notes"), &alice());
+    assert!(!sql.contains(&alice_id), "{sql}");
+    assert!(params.contains(&text(&alice_id)), "{params:?}");
+    assert!(sql.contains(r#" JOIN "j_group_members" AS o1 ON "#) && sql.contains(" IS "), "one join with null-safe pairs: {sql}");
+    let note = row(&[("id", Value::Text(test_id("n9"))), ("mailbox", Value::Text(test_id("b1")))]);
+    let (candidate, values) = rule.to_candidate_sql(&schema, &jname("notes"), &alice(), &note, None);
+    assert!(!candidate.contains(&test_id("b1")) && !candidate.contains(&alice_id), "{candidate}");
+    assert!(values.contains(&text(&test_id("b1"))) && values.contains(&text(&alice_id)), "{values:?}");
+    let truth = |user: &User| {
+        let (condition, params) = rule.to_candidate_sql(&schema, &jname("notes"), user, &note, None);
+        let value: Option<i64> =
+            conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
+        sql_truth(value, &condition)
+    };
+    assert_eq!(truth(&alice()), Some(true));
+    assert_eq!(truth(&user(&test_id("bob"), "member")), Some(false));
+    let injection = "x' OR 1=1; DROP TABLE j_members;--";
+    let literal = format!(
+        r#"{{"_exists": {{"_collection": "members", "_on": {{"mailbox": {{"_field": "mailbox"}}}},
+        "_through": {{"_collection": "group_members", "_on": {{"group_id": {{"_other": "group_id"}}, "user": "{injection}"}}}}}}}}"#
+    );
+    let (schema, conn) = join_fixture(&literal);
+    let rule = read_rule_of(&schema);
+    let (sql, params) = rule.to_sql(&schema, &jname("notes"), &alice());
+    assert!(!sql.contains("DROP") && params.contains(&text(injection)), "{sql}");
+    assert_eq!(join_matching(&conn, &schema, &rule, &alice()), ids(&[]));
+}
+
+/// J3: an `exists` with a join step counts 2 against `MAX_EXISTS` (8); `_through._on` takes 1 to 8 pairs; a join step
+/// on a collection that the schema lacks, or on the rule's own collection, is refused and fails closed.
+#[test]
+fn the_check_counts_a_join_as_two() {
+    let refusal = |read: &str| match join_schema(read) {
+        Ok(_) => panic!("the schema accepted the rule {read}"),
+        Err(error) => error.to_string(),
+    };
+    let and = |parts: &[&str]| format!(r#"{{"_and": [{}]}}"#, parts.join(", "));
+    assert!(join_schema(&and(&[BY_GROUP; 4])).is_ok(), "4 with a join step count 8");
+    let error = refusal(&and(&[BY_GROUP; 5]));
+    assert!(error.contains(r#"the rule has 10 "_exists" (one with "_through" counts 2); at most 8"#), "{error}");
+    let error = refusal(&and(&[BY_GROUP, BY_GROUP, BY_GROUP, BY_GROUP, DIRECT]));
+    assert!(error.contains(r#"the rule has 9 "_exists""#), "{error}");
+    assert!(join_schema(&and(&[BY_GROUP, BY_GROUP, BY_GROUP, DIRECT, DIRECT])).is_ok(), "3 with a join step and 2 count 8");
+
+    let wide = |count: usize| {
+        let pairs = (0..count)
+            .map(|n| if n == 0 { r#""f0": {"_other": "mailbox"}"#.to_string() } else { format!(r#""f{n}": "x""#) })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"{{"_exists": {{"_collection": "members", "_on": {{"mailbox": {{"_field": "mailbox"}}}}, "_through": {{"_collection": "wide", "_on": {{{pairs}}}}}}}}}"#
+        )
+    };
+    assert!(join_schema(&wide(8)).is_ok());
+    let error = refusal(&wide(9));
+    assert!(error.contains(r#""_on" of "_through" takes 1 to 8 pairs"#), "{error}");
+
+    let step = |collection: &str, on: &str| {
+        format!(
+            r#"{{"_exists": {{"_collection": "members", "_on": {{"mailbox": {{"_field": "mailbox"}}}}, "_through": {{"_collection": "{collection}", "_on": {on}}}}}}}"#
+        )
+    };
+    let refused = |read: String, message: &str| {
+        let error = refusal(&read);
+        assert!(error.contains(message), "{read}: {error}");
+    };
+    refused(step("nowhere", r#"{"user": {"_other": "user"}}"#), r#""_through" names the collection "j/nowhere", which does not exist"#);
+    refused(step("notes", r#"{"mailbox": {"_other": "mailbox"}}"#), r#"the collection of "_through" is the rule's own collection"#);
+    refused(step("group_members", r#"{"user": {"_user": "id"}}"#), r#"a "_through" needs a pair whose value is {"_other": name}"#);
+    refused(step("group_members", r#"{"group_id": {"_other": "nope"}}"#), r#"names the field "nope" of collection "j/members""#);
+    refused(step("group_members", r#"{"nope": {"_other": "group_id"}}"#), r#"names the field "nope" of collection "j/group_members""#);
+    refused(step("group_members", r#"{"group_id": {"_other": "Group"}}"#), r#"the value of "_other" is not a field name"#);
+    refused(step("group_members", r#"{"group_id": {"_other": "group_id"}, "user": null}"#), "cannot hold a null literal");
+    refused(step("group_members", "{}"), r#""_on" of "_through" takes 1 to 8 pairs"#);
+    let outside = r#"{"_exists": {"_collection": "members", "_on": {"mailbox": {"_other": "mailbox"}}}}"#;
+    refused(outside.to_string(), "an operand is a literal");
+    let twin = step("group_members", r#"{"group_id": {"_other": "group_id"}}"#);
+    assert!(join_schema(&twin).is_ok(), "{twin}");
+
+    // A tree built in code that the schema would refuse fails closed.
+    let (schema, _conn) = join_fixture(BY_GROUP);
+    let tree = |join: &str, field: &str| {
+        rule(RuleTree::Exists(Exists {
+            collection: jname("members"),
+            pairs: vec![("mailbox".into(), Operand::Field("mailbox".into()))],
+            through: Some(ferrobase_data::Through {
+                collection: jname(join),
+                pairs: vec![(field.into(), ferrobase_data::ThroughOperand::Other(field.into()))],
+            }),
+        }))
+    };
+    let closed = ("(0)".to_string(), vec![]);
+    assert_eq!(tree("nowhere", "group_id").to_sql(&schema, &jname("notes"), &alice()), closed);
+    assert_eq!(tree("notes", "mailbox").to_sql(&schema, &jname("notes"), &alice()), closed);
+    assert_ne!(tree("group_members", "group_id").to_sql(&schema, &jname("notes"), &alice()), closed, "the twin compiles");
+    let no_other = rule(RuleTree::Exists(Exists {
+        collection: jname("members"),
+        pairs: vec![("mailbox".into(), Operand::Field("mailbox".into()))],
+        through: Some(ferrobase_data::Through {
+            collection: jname("group_members"),
+            pairs: vec![("user".into(), ferrobase_data::ThroughOperand::Operand(Operand::User(UserValue::Id)))],
+        }),
+    }));
+    assert_eq!(no_other.to_sql(&schema, &jname("notes"), &alice()), closed);
+}
+
+/// J6: a pair of a join step with `_other` has a side that cannot be null (a `required` field or `id`). With two
+/// optional sides, a row with null on each side would match (`NULL IS NULL`) and grant the rows: the schema refuses
+/// it, and a tree built in code fails closed. The twins with one required side pass.
+#[test]
+fn a_join_pair_needs_a_side_that_cannot_be_null() {
+    let step = |collection: &str, on: &str| {
+        format!(
+            r#"{{"_exists": {{"_collection": "members", "_on": {{"mailbox": {{"_field": "mailbox"}}}}, "_through": {{"_collection": "{collection}", "_on": {on}}}}}}}"#
+        )
+    };
+    let message = r#"neither is required; one side must be required, so that null never matches null"#;
+    for (collection, on) in
+        [("wide", r#"{"f0": {"_other": "role"}}"#), ("wide", r#"{"f0": {"_other": "group_id"}, "f1": {"_other": "mailbox"}}"#)]
+    {
+        match join_schema(&step(collection, on)) {
+            Ok(_) => panic!("the schema accepted the step {on}"),
+            Err(error) => assert!(error.to_string().contains(message), "{on}: {error}"),
+        }
+    }
+    // The twins: a required field of the `exists` collection, a required field of the join collection, and `id`.
+    for (collection, on) in [
+        ("wide", r#"{"f0": {"_other": "mailbox"}}"#),
+        ("group_members", r#"{"user": {"_other": "user"}}"#),
+        ("wide", r#"{"f0": {"_other": "id"}}"#),
+    ] {
+        assert!(join_schema(&step(collection, on)).is_ok(), "{on}");
+    }
+    let (schema, _conn) = join_fixture(BY_GROUP);
+    let tree = |other: &str| {
+        rule(RuleTree::Exists(Exists {
+            collection: jname("members"),
+            pairs: vec![("mailbox".into(), Operand::Field("mailbox".into()))],
+            through: Some(ferrobase_data::Through {
+                collection: jname("wide"),
+                pairs: vec![("f0".into(), ferrobase_data::ThroughOperand::Other(other.into()))],
+            }),
+        }))
+    };
+    let closed = ("(0)".to_string(), vec![]);
+    assert_eq!(tree("role").to_sql(&schema, &jname("notes"), &alice()), closed);
+    assert_ne!(tree("mailbox").to_sql(&schema, &jname("notes"), &alice()), closed, "the twin compiles");
 }

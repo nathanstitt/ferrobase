@@ -706,11 +706,30 @@ fn a_default_on_a_relation_is_refused() {
 
 #[test]
 fn an_index_on_id_or_on_version_is_refused() {
-    let fields = r#""title":{"type":"text","required":false}"#;
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false}"#;
     let error = refused(&one(fields, r#"{"fields":["id"],"unique":true}"#, "null"));
     assert!(error.contains("notes/things") && error.contains("\"id\"") && error.contains("primary key"), "{error}");
     let error = refused(&one(fields, r#"{"fields":["title","_version"],"unique":false}"#, "null"));
     assert!(error.contains("notes/things") && error.contains("\"_version\""), "{error}");
+    // `id` only as the last field of a plain index of two or more fields
+    for index in [
+        r#"{"fields":["id"],"unique":false}"#,
+        r#"{"fields":["id","title"],"unique":false}"#,
+        r#"{"fields":["title","id","x"],"unique":false}"#,
+        r#"{"fields":["title","id"],"unique":true}"#,
+    ] {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains("notes/things") && error.contains("\"id\"") && error.contains("primary key"), "{index}: {error}");
+    }
+}
+
+#[test]
+fn a_plain_index_can_end_with_id() {
+    let fields = r#""title":{"type":"text","required":false}"#;
+    let schema = Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","id"],"unique":false}"#, "null")).unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.indexes.len(), 1);
+    assert_eq!(things.indexes[0].fields, ["title", "id"]);
 }
 
 #[test]
@@ -958,13 +977,13 @@ fn exists_nested_in_exists_or_in_a_comparison_is_refused() {
 }
 
 #[test]
-fn a_rule_has_at_most_4_exists_and_an_exists_has_1_to_8_pairs() {
+fn a_rule_has_at_most_8_exists_and_an_exists_has_1_to_8_pairs() {
     let one = exists_on("members", r#""user":{"_user":"id"}"#);
-    let four = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}}]}}"#);
-    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&four)).is_ok());
-    let five = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}},{{"_not":{one}}}]}}"#);
-    let error = refused_read(&five);
-    assert!(error.contains('5') && error.contains('4'), "{error}");
+    let eight = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}},{one},{one},{one},{one}]}}"#);
+    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&eight)).is_ok());
+    let nine = format!(r#"{{"_and":[{one},{one},{{"_or":[{one},{one}]}},{one},{one},{one},{one},{{"_not":{one}}}]}}"#);
+    let error = refused_read(&nine);
+    assert!(error.contains(r#"the rule has 9 "_exists""#) && error.contains("at most 8"), "{error}");
     let error = refused_read(&exists_on("members", ""));
     assert!(error.contains(r#""_on" takes 1 to 8 pairs"#), "{error}");
     // A key of `_on` appears once: eight pairs need eight fields of the other collection.
@@ -1279,7 +1298,7 @@ const SEARCH_FIELDS: &str = r#""title":{"type":"text","required":true},"body":{"
 /// A compiled schema of format 6 with one collection `things` that has `SEARCH_FIELDS`, and this `search`
 /// (the JSON text after `"search":`), or no key `search` for `None`.
 fn searched(search: Option<&str>) -> String {
-    let search = search.map(|search| format!(r#","search":{search}"#)).unwrap_or_default();
+    let search = search.map_or_default(|search| format!(r#","search":{search}"#));
     format!(
         r#"{{"formatVersion":6,"collections":{{"things":{{"fields":{{{SEARCH_FIELDS}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}{search}}}}}}}"#
     )

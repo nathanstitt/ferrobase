@@ -1036,7 +1036,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
     fn edge_spec(&self, key: &Key, entry: &str) -> String {
         match self.rows.get(key) {
             Some(Node::Fresh { dependencies, peers, .. }) => {
-                dependencies.get(entry).or_else(|| peers.get(entry)).map(|(edge, _)| edge.range.clone()).unwrap_or_default()
+                dependencies.get(entry).or_else(|| peers.get(entry)).map_or_default(|(edge, _)| edge.range.clone())
             }
             _ => String::new(),
         }

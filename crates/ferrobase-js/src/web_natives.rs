@@ -16,10 +16,10 @@ const MAX_URL_BYTES: usize = 1024 * 1024;
 fn parts<'js>(ctx: &Ctx<'js>, url: &Url) -> rquickjs::Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
     let hostname = url.host_str().unwrap_or("");
-    let port = url.port().map(|port| port.to_string()).unwrap_or_default();
+    let port = url.port().map_or_default(|port| port.to_string());
     let host = if port.is_empty() { hostname.to_string() } else { format!("{hostname}:{port}") };
-    let search = url.query().filter(|query| !query.is_empty()).map(|query| format!("?{query}")).unwrap_or_default();
-    let hash = url.fragment().filter(|fragment| !fragment.is_empty()).map(|fragment| format!("#{fragment}")).unwrap_or_default();
+    let search = url.query().filter(|query| !query.is_empty()).map_or_default(|query| format!("?{query}"));
+    let hash = url.fragment().filter(|fragment| !fragment.is_empty()).map_or_default(|fragment| format!("#{fragment}"));
     object.set("href", url.as_str())?;
     object.set("protocol", format!("{}:", url.scheme()))?;
     object.set("username", url.username())?;
