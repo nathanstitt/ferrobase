@@ -140,7 +140,7 @@ export default defineManifest({
 2. The version parses. Each range parses (`manifest_version`, `manifest_range`).
 3. Each path is relative, stays inside the package directory, and names a file or a directory that exists (`manifest_path`).
 4. Each `optionalPeers` name is a key of `peerVersions`. `ferrobase` is not optional.
-5. The `config` and `secrets` key names match `^[a-z][a-zA-Z0-9]{0,47}$`, and a key is not in both.
+5. The `config` and `secrets` key names are 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (plan mail-2, ruling 2; before it, `^[a-z][a-zA-Z0-9]{0,47}$`), and a key is not in both.
 6. Each `client.settings` id is unique in the package. Each `component` is a module path with no `..` segment.
 7. Each capability value has its form (section 16).
 8. `manifest.ts` bundles and evaluates (`manifest_bundle_failed` when it does not build, `manifest_import` for an import that is not allowed, `manifest_eval` when the evaluation throws or is not pure). A file that it reads and that is a link to a file outside the package directory is `manifest_path`. `@ferrobase/client/manifest` is supplied by the server, not read from `node_modules`.

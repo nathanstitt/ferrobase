@@ -24,7 +24,8 @@ const MIGRATION_HEADER: &str = "-- ferrobase migration, format 1";
 /// One setting or secret of a Rust package (spec 12.2). The full key is `pkg.<package>.<key>`.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyDecl {
-    /// The short key, `^[a-z][a-zA-Z0-9]{0,47}$`.
+    /// The short key: 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`relay.host`). The registry of
+    /// the settings refuses a key below another key (`relay` with `relay.host`).
     pub key: &'static str,
     /// The type (a secret is a text; its `key_type` is `ConfigType::String`).
     pub key_type: ConfigType,
@@ -512,7 +513,8 @@ fn check_listeners(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
     Ok(())
 }
 
-/// Ruling 13: `/` and 1 to 8 segments of `[a-z0-9._-]`, none of them `.` or `..`, at most 64 bytes, no `/` at the end. The
+/// Ruling 13 (and ruling 38 of plan mail-2): `/` and 1 to 8 segments of `[A-Za-z0-9._-]`, none of them `.` or `..`, at most
+/// 64 bytes, no `/` at the end. The match of a request is exact, so a path that differs only in case is another path. The
 /// binary checks a claimed path (a shared path) with the same rule.
 #[must_use]
 pub fn is_top_level_path(path: &str) -> bool {
@@ -521,7 +523,7 @@ pub fn is_top_level_path(path: &str) -> bool {
     path.len() <= MAX_PATH_BYTES
         && segments.len() <= MAX_PATH_SEGMENTS
         && segments.iter().all(|segment| {
-            !matches!(*segment, "" | "." | "..") && segment.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            !matches!(*segment, "" | "." | "..") && segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         })
 }
 
@@ -534,7 +536,7 @@ fn check_paths(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
     for path in decl.top_level_paths {
         if !is_top_level_path(path) {
             return Err(fail(format!(
-                "\"{}\" is not a path of 1 to {MAX_PATH_SEGMENTS} segments of a-z, 0-9, ., _ and - (at most {MAX_PATH_BYTES} bytes, no / at the end)",
+                "\"{}\" is not a path of 1 to {MAX_PATH_SEGMENTS} segments of A-Z, a-z, 0-9, ., _ and - (at most {MAX_PATH_BYTES} bytes, no / at the end)",
                 clip(path)
             )));
         }

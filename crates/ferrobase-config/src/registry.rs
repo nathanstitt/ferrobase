@@ -198,11 +198,12 @@ impl Registry {
         format!("FERROBASE_{}", words.join("_"))
     }
 
-    /// Adds the keys of `package` as `pkg.<package>.<key>`.
+    /// Adds the keys of `package` as `pkg.<package>.<key>`. A key is 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`,
+    /// at most 48 bytes (ruling 2 of plan mail-2).
     ///
     /// # Errors
-    /// A key of a bad form, a key given two times, two keys with one env name, or a package added two times. The
-    /// registry is unchanged after an error.
+    /// A key of a bad form, a key given two times, a key below another key, two keys with one env name, or a package
+    /// added two times. The registry is unchanged after an error.
     pub fn add_package_keys(&mut self, package: &str, keys: &[PackageKey]) -> Result<(), ConfigError> {
         if !is_package_text(package) {
             return Err(refuse(format!(
@@ -216,16 +217,23 @@ impl Registry {
         let mut added: BTreeMap<String, (String, bool)> = BTreeMap::new();
         for key in keys {
             let full = format!("pkg.{package}.{}", key.key);
-            if key.key.contains('.') || check_form(&full).is_err() {
+            if !is_package_key(&key.key) {
                 return Err(refuse(format!(
-                    "the key {} of the package {package} is not a lower-case letter and then letters or digits",
+                    "the key {} of the package {package} is not 1 to {MAX_PACKAGE_KEY_PARTS} parts of a lower-case letter and \
+                     then letters or digits, joined by \".\", at most {MAX_PACKAGE_KEY_BYTES} bytes",
                     shown_key(&key.key)
                 )));
             }
             let env = Registry::env_name(&full);
             if let Some((other, _)) = added.get(&env) {
-                let message = if *other == full { "is given two times" } else { "has the env name of another key" };
-                return Err(refuse(format!("the key {full} {message}")));
+                if *other == full {
+                    return Err(refuse(format!("the key {full} is given two times")));
+                }
+                return Err(refuse(format!("the keys {other} and {full} have one env name, {env}")));
+            }
+            if let Some((other, _)) = added.values().find(|(other, _)| is_below(&full, other) || is_below(other, &full)) {
+                let (inner, outer) = if is_below(&full, other) { (full.as_str(), other.as_str()) } else { (other.as_str(), full.as_str()) };
+                return Err(refuse(format!("the key {inner} is below the key {outer}, which holds a value")));
             }
             if let Some(other) = self.by_env.get(&env) {
                 return Err(refuse(format!("the keys {other} and {full} have one env name, {env}")));
@@ -316,6 +324,16 @@ pub(crate) fn is_key_text(key: &str) -> bool {
 #[must_use]
 pub fn shown_key(key: &str) -> &str {
     if is_key_text(key) { key } else { "<a name that is not of the form of a key>" }
+}
+
+/// The most parts of the short key of a package (ruling 2 of plan mail-2).
+const MAX_PACKAGE_KEY_PARTS: usize = 3;
+/// The most bytes of the short key of a package.
+const MAX_PACKAGE_KEY_BYTES: usize = 48;
+
+/// True when `key` is 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes: the short key of a package.
+fn is_package_key(key: &str) -> bool {
+    key.len() <= MAX_PACKAGE_KEY_BYTES && key.split('.').count() <= MAX_PACKAGE_KEY_PARTS && is_key_text(key)
 }
 
 /// True when `text` is `[a-z][a-z0-9]*`: the form of a package name (no underscore, so an env name gives one package).

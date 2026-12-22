@@ -370,16 +370,16 @@ mod tests {
     fn a_bad_path_is_refused() {
         let long = format!("/{}", "a".repeat(64));
         assert_eq!(long.len(), 65);
-        assert_refused(&["calendar", "/Calendar", "/a/../b", "/a//b", "/a/./b", "/x/", "", "/", &long], ClaimRefusal::NotTopLevel);
+        assert_refused(&["calendar", "/Cal endar", "/a/../b", "/a//b", "/a/./b", "/x/", "", "/", &long], ClaimRefusal::NotTopLevel);
     }
 
-    // K4 twin
+    // K4 twin; a path with A-Z is a path (ruling 38 of plan mail-2).
     #[test]
     fn a_path_of_64_bytes_is_accepted() {
         let path = format!("/{}", "a".repeat(63));
         assert_eq!(path.len(), 64);
-        let table = check_claims(&declared(), vec![("dav".to_string(), claim(&path))]);
-        assert_eq!(table.accepted.len(), 1);
+        let table = check_claims(&declared(), vec![("dav".to_string(), claim(&path)), ("cal".to_string(), claim("/Calendar"))]);
+        assert_eq!(table.accepted.len(), 2);
     }
 
     #[test]

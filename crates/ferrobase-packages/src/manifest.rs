@@ -501,10 +501,19 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
     Ok(sources)
 }
 
-/// `^[a-z][a-zA-Z0-9]{0,47}$`
+/// The most parts of a setting key (ruling 2 of plan mail-2).
+const MAX_KEY_PARTS: usize = 3;
+/// The most bytes of a setting key.
+const MAX_KEY_BYTES: usize = 48;
+
+/// 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`relay.host`, `queue.perDomain`).
 fn is_setting_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    key.len() <= 48 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+    key.len() <= MAX_KEY_BYTES
+        && key.split('.').count() <= MAX_KEY_PARTS
+        && key.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTreeMap<String, SecretKey>) -> Checked<()> {
@@ -512,7 +521,14 @@ pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, se
         if is_setting_key(key) {
             return Ok(());
         }
-        Err(ctx.err("manifest_key", section, format!("the key \"{}\" must match ^[a-z][a-zA-Z0-9]{{0,47}}$", clip(key))))
+        Err(ctx.err(
+            "manifest_key",
+            section,
+            format!(
+                "the key \"{}\" must be 1 to {MAX_KEY_PARTS} parts of [a-z][a-zA-Z0-9]* joined by \".\", at most {MAX_KEY_BYTES} bytes",
+                clip(key)
+            ),
+        ))
     };
     for (section, count) in [("config", config.len()), ("secrets", secrets.len())] {
         if count > MAX_ENTRIES {
