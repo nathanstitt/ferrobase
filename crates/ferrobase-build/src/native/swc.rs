@@ -1,7 +1,7 @@
 //! The SWC passes of the native build: the view-config codegen (the work of
 //! `@react-native/babel-plugin-codegen`), the Flow strip (React Native ships Flow source), the
-//! Reanimated worklets transform, and the lowering of block scoping (Hermes gives a loop one binding
-//! for all its turns).
+//! Reanimated worklets transform, and the lowering for Hermes: async generators (Hermes has none) and
+//! block scoping (Hermes gives a loop one binding for all its turns).
 //!
 //! Each pass parses the text, runs its transform and prints the result. SWC reports through a
 //! thread-local handler; here it prints nothing, and the first error that it records fails the pass
@@ -996,16 +996,33 @@ impl VisitMut for HermesSyntax {
     }
 }
 
-/// Lowers `let` and `const` to `var`, with a function for each loop turn where a closure captures the
-/// binding. Hermes gives a loop one binding, so a closure made in a loop would read the last value.
+/// Lowers async generators (functions and methods) to generators that SWC's helpers wrap. Hermes has no async
+/// generators (hermesc: "async generators are unsupported"); Metro's preset lowers them
+/// (`@react-native/babel-preset`, `src/configs/main.js`, lines 192-197). Plain async functions, and `for await` in
+/// them, stay: Hermes compiles them. `unresolved` is the mark of the global names.
+fn async_generators(unresolved: Mark) -> impl Pass {
+    let mut options = swc_ecma_transformer::Options::default();
+    options.unresolved_ctxt = SyntaxContext::empty().apply_mark(unresolved);
+    options.env.es2017.async_generator_functions = true;
+    swc_ecma_transformer::hook_pass(swc_ecma_transformer::transform_hook(options))
+}
+
+/// The lowering for Hermes: async generators, then block scoping. The caller injects the helpers once, after it.
+fn hermes_lowering(unresolved: Mark) -> impl Pass {
+    (async_generators(unresolved), swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
+}
+
+/// The lowering for Hermes ([`hermes_lowering`]), with the helpers it uses at the start of the script.
+///
+/// It lowers async generators (Hermes has none) and lowers `let` and `const` to `var`, with a function for each loop
+/// turn where a closure captures the binding (Hermes gives a loop one binding, so a closure made in a loop would read
+/// the last value).
 ///
 /// # Errors
 ///
 /// A [`BuildError::NativeTransform`] with the step `block-scoping` when `code` does not parse.
 pub(crate) fn lower_block_scoping(code: &str, minify: bool) -> Result<String, BuildError> {
-    run(BLOCK_SCOPING, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), minify, |_, unresolved, _| {
-        Box::new(swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
-    })
+    run(BLOCK_SCOPING, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), minify, |_, unresolved, _| Box::new(hermes_lowering(unresolved)))
 }
 
 #[cfg(test)]

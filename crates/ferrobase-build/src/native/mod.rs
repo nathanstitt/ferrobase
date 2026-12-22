@@ -6,9 +6,9 @@
 //! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
 //! run-time path for most core components), then strips Flow types from React Native's source, or
-//! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and it
-//! lowers block scoping in the final chunk (`render_chunk`), because Hermes
-//! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
+//! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and in
+//! the final chunk (`render_chunk`) it lowers async generators, because Hermes has none, and block
+//! scoping, because Hermes gives a loop one binding for all its turns. The guards of the web build stay: the read rule
 //! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `packages/<p>/server/`, and a
 //! package's `server.*` until the old hook path goes).
 use std::{

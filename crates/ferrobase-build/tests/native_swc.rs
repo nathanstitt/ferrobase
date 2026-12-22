@@ -1,7 +1,7 @@
 //! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
 //! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
-use crate::worklets;
+use crate::{hermes_vm, worklets};
 
 use ferrobase_build::{
     BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_compile_for_tests,
@@ -103,6 +103,41 @@ fn block_scoping_gives_each_loop_turn_its_own_binding() {
 fn block_scoping_error_is_a_native_transform_error() {
     let error = lower_block_scoping_for_tests("for (let = ;", false).unwrap_err();
     assert!(matches!(error, BuildError::NativeTransform { step: "block-scoping", .. }), "{error:?}");
+}
+
+/// Async generators of each form (a declaration, `yield*` of another one, a method), with `for await` in plain async
+/// functions, and a plain async function.
+const ASYNC_GENERATORS: &str = "async function* inner(){ yield 2; yield 3 }\nasync function* numbers(){ yield 1; yield* inner() }\nconst o = { async *gen(){ yield 4 } };\nasync function plain(){ return 5 }\nasync function main(){ const out=[]; for await (const n of numbers()) out.push(n); for await (const n of o.gen()) out.push(n); out.push(await plain()); print(out.join(',')) }\nmain().catch(e => print('error ' + e));\n";
+
+/// G39: Hermes has no async generators, so the lowering for Hermes lowers them, as Metro's preset does. A plain async
+/// function stays: Hermes compiles it.
+#[test]
+fn the_hermes_lowering_lowers_async_generators_only() {
+    let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
+    assert!(!out.contains("async function*"), "{out}");
+    assert!(!out.contains("async *"), "{out}");
+    assert!(!out.contains("async*"), "{out}");
+    assert!(out.contains("_wrap_async_generator"), "{out}");
+    assert!(out.contains("async function plain("), "{out}");
+}
+
+/// G39: hermesc compiles the lowered text, and the Hermes VM runs it: the lowered generators give their values, in
+/// order, to the native `for await` of a plain async function.
+#[test]
+fn the_lowered_async_generators_run_in_hermes() {
+    let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
+    let work = ferrobase_testlog::private_tempdir();
+    let js = work.path().join("x.js");
+    std::fs::write(&js, &out).unwrap();
+    let hermesc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    let compiled =
+        std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(work.path().join("x.hbc")).arg(&js).output().unwrap();
+    assert!(compiled.status.success(), "hermesc failed: {}", String::from_utf8_lossy(&compiled.stderr));
+    let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
+    let run = std::process::Command::new(&vm).arg(&js).output().unwrap();
+    assert!(run.status.success(), "the Hermes VM failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "1,2,3,4,5");
 }
 
 #[test]
