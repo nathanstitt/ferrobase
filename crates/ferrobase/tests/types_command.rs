@@ -542,6 +542,7 @@ fn types_of_the_client_fixture_equal_its_files() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/tests/fixtures/server");
     let app = ferrobase_testlog::private_tempdir();
     copy_dir(&fixture.join("packages"), &app.path().join("packages"));
+    std::fs::copy(fixture.join("users.ts"), app.path().join("users.ts")).unwrap();
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     for file in [ENV, FIELDS] {
         std::fs::remove_file(app.path().join(file)).unwrap();
