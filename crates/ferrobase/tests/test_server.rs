@@ -19,6 +19,7 @@ use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
 use ferrobase::test_server::{Control, NewUser, UserRefusal, control_router};
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
+use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
 /// The app of these tests and its web build: the example, one more package (`kinds`, which the client tests use too) and
@@ -116,15 +117,14 @@ fn start_test_server_with_env(app: &Path, web: &Path, tmp: &Path, env: &[(&str, 
 
 /// As `start_test_server_with_env`, with more arguments, and the stderr of the child where `stderr` says.
 fn start_test_server_with(app: &Path, web: &Path, tmp: &Path, env: &[(&str, &str)], more: &[&str], stderr: Stdio) -> TestServer {
-    let mut child = ferrobase(&["test-server", "--app", app.to_str().unwrap(), "--prebuilt", web.to_str().unwrap()])
-        .args(more)
-        .env("TMPDIR", tmp)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .unwrap();
+    let mut command = ferrobase(&["test-server", "--app", app.to_str().unwrap(), "--prebuilt", web.to_str().unwrap()]);
+    command.args(more).env("TMPDIR", tmp).envs(env.iter().copied()).stderr(stderr);
+    ready_server(command)
+}
+
+/// Spawns `command` (a `test-server` with its arguments) with piped stdin and stdout, and reads its ready line.
+fn ready_server(mut command: std::process::Command) -> TestServer {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let stdin = child.stdin.take();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
@@ -198,6 +198,71 @@ fn test_server_stops_at_sigterm_and_removes_its_data() {
     let status = wait_guarded(&mut server.child).unwrap();
     assert!(status.success(), "{status}");
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "the data directory is removed");
+}
+
+/// Ruling 1b of plan test-e2e: SIGHUP neither stops nor reloads `test-server` (its build is a prebuilt directory): it logs
+/// `sighup_ignored` and serves on.
+#[test]
+fn sighup_neither_stops_nor_reloads_the_test_server() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let harness = harness();
+    let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), &[("RUST_LOG", "info")], &[], Stdio::piped());
+    let stderr = server.child.stderr.take().unwrap();
+    let (sent, lines) = std::sync::mpsc::channel::<String>();
+    let _reader = ferrobase_log::spawn_thread(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sent.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let pid = i32::try_from(server.child.id()).unwrap();
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGHUP).unwrap();
+    let seen = loop {
+        let line = lines.recv_timeout(HANG_GUARD).expect("a line about the SIGHUP");
+        if line.contains("sighup_ignored") || line.contains("reload_requested") {
+            break line;
+        }
+    };
+    assert!(seen.contains("sighup_ignored"), "the SIGHUP is ignored: {seen}");
+    assert_eq!(server.get("/api/notes/ping")["pong"], true, "it serves on");
+    let status = server.end_stdin();
+    assert!(status.success(), "{status}");
+    let rest: Vec<String> = lines.iter().collect();
+    assert!(!rest.iter().any(|line| line.contains("reload_requested") || line.contains("reloaded")), "no reload: {rest:?}");
+}
+
+/// Ruling 1c of plan test-e2e: without `--prebuilt`, `test-server` builds the web app one time into a private directory
+/// beside its data directory (not in it, so a new data directory needs no new build), and removes both at the end.
+#[test]
+fn without_prebuilt_the_build_is_private_and_outside_the_data_directory() {
+    const DATA: &str = "ferrobase-test-server-";
+    const BUILD: &str = "ferrobase-test-build-";
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut command = ferrobase(&["test-server", "--app", harness().app.to_str().unwrap()]);
+    command.env("TMPDIR", tmp.path()).stderr(Stdio::inherit());
+    let mut server = ready_server(command);
+    assert_eq!(server.get("/api/notes/ping")["pong"], true);
+    let made: std::collections::BTreeMap<String, PathBuf> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .collect();
+    let kind = |name: &str| [DATA, BUILD].into_iter().find(|prefix| name.starts_with(prefix)).unwrap_or(name).to_string();
+    let kinds: std::collections::BTreeSet<String> = made.keys().map(|name| kind(name)).collect();
+    let expected: std::collections::BTreeSet<String> = [DATA, BUILD].into_iter().map(String::from).collect();
+    assert_eq!(kinds, expected, "{made:?}");
+    for path in made.values() {
+        assert_eq!(mode_of(path), 0o700, "{}", path.display());
+    }
+    let data = made.iter().find(|(name, _)| name.starts_with(DATA)).unwrap().1;
+    let in_data: std::collections::BTreeSet<String> =
+        std::fs::read_dir(data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(!in_data.contains("build") && !in_data.contains("cache"), "no build in the data directory: {in_data:?}");
+    let status = server.end_stdin();
+    assert!(status.success(), "{status}");
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "the data and the build directories are removed: {left:?}");
 }
 
 /// X2: a job with `delay: 60_000` has not run; `/_test/clock` moves the clock by 60 s, `/_test/jobs-idle` waits for the

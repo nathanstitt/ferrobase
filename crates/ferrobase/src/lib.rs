@@ -1263,7 +1263,8 @@ struct Started {
     hub: Arc<Hub>,
     /// The web files; a reload replaces them.
     site: Arc<static_files::Site>,
-    /// The HTTP listener on 127.0.0.1; `None` for a supervised instance, which binds no socket.
+    /// The HTTP listener on 127.0.0.1; `None` for a supervised instance, which binds no socket, and for `Listen::Bound`,
+    /// whose caller holds its listener.
     listener: Option<tokio::net::TcpListener>,
     seq: u64,
     build_id: String,
@@ -1422,20 +1423,43 @@ struct StartParts {
     convert: Option<Arc<ferrobase_convert::service::Convert>>,
 }
 
-/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
-/// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
+/// The HTTP port of a start (plan test-e2e, ruling 1a).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Listen {
+    /// `serve`: the start binds 127.0.0.1 and this port (0 for a free one).
+    Bind(u16),
+    /// `test-server`: the caller has bound 127.0.0.1 and this port and serves it. Each check is the one of `Bind`; the
+    /// start binds no HTTP socket.
+    Bound(u16),
+    /// A supervised instance: no HTTP port.
+    None,
+}
+
+impl Listen {
+    /// The port of the checks: the one of `Bind` or `Bound`; `None` for a supervised instance.
+    fn port(self) -> Option<u16> {
+        match self {
+            Listen::Bind(port) | Listen::Bound(port) => Some(port),
+            Listen::None => None,
+        }
+    }
+}
+
+/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With
+/// `Listen::None` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
 /// supervisor can give) refuses the start, a JS listener of the bundle refuses it with `listener_in_shard`, and each
 /// listener of an active Rust package gets a channel source that the listener socket of the shard feeds (plan 9-1,
-/// rulings 19 and 20).
+/// rulings 19 and 20). With `Listen::Bound` it is the start of `Listen::Bind` with no HTTP listener.
 async fn start(
     app_dir: &Path,
     data: &Path,
-    port: Option<u16>,
+    listen: Listen,
     source_maps: bool,
     prebuilt: Option<&Path>,
     mut settings: Settings,
     parts: StartParts,
 ) -> anyhow::Result<Started> {
+    let port = listen.port();
     let StartParts { auth_timer, counts, held, supervisor, convert: shard_convert } = parts;
     let timer = hook_timer(&settings);
     // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
@@ -2059,11 +2083,11 @@ async fn start(
         .install(&auth)?;
         let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
         let control = backend::start_control(auth.clone(), data).await?;
-        let listener = match port {
-            Some(port) => Some(
+        let listener = match listen {
+            Listen::Bind(port) => Some(
                 tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?,
             ),
-            None => None,
+            Listen::Bound(_) | Listen::None => None,
         };
         anyhow::Ok((backup, control, listener, operations))
     }

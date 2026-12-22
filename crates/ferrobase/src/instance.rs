@@ -1,7 +1,8 @@
 //! One app as a value (plan 9-1, Task 1): [`Instance::open`] is the start of one app (its database, hub, pool,
 //! services and router), and [`Instance::close`] is its stop in order. `serve` is an instance with a port
 //! ([`Embedding::Standalone`]). A shard holds many instances that bind no socket ([`Embedding::Supervised`]): it gives
-//! each request to the router of its instance.
+//! each request to the router of its instance. `test-server` binds its port itself and opens each instance under it
+//! ([`Embedding::Bound`]).
 
 use std::{future::Future, path::Path, sync::Arc};
 
@@ -23,6 +24,14 @@ pub enum Embedding {
     /// listeners of `listeners.bind`, the reload on SIGHUP, the setup token on stderr.
     Standalone {
         /// The port on 127.0.0.1.
+        port: u16,
+    },
+    /// `test-server` (plan test-e2e, ruling 1a): `Standalone` in all but the HTTP listener. The caller has bound
+    /// 127.0.0.1 and this port, and serves it with [`Instance::router`]: the open binds no HTTP socket and gives no
+    /// listeners to serve, so a new instance can open under the same listener. TLS is refused: its listeners would have
+    /// no server.
+    Bound {
+        /// The port on 127.0.0.1 that the caller has bound.
         port: u16,
     },
     /// One org of a shard: no TCP socket, no TLS service, no SIGHUP, no ready line and no setup token. The control socket
@@ -227,17 +236,25 @@ impl Instance {
                 let span = org_log.span.clone();
                 Instance::open_in(spec, Some(org_log)).instrument(span).await
             }
-            Embedding::Standalone { .. } => Instance::open_in(spec, None).await,
+            Embedding::Standalone { .. } | Embedding::Bound { .. } => Instance::open_in(spec, None).await,
         }
     }
 
     /// The open of `spec`; `org_log` is the log of a supervised instance, whose span the caller has entered.
     async fn open_in(spec: InstanceSpec<'_>, org_log: Option<ferrobase_log::OrgDispatch>) -> anyhow::Result<Opened> {
         let InstanceSpec { app_dir, data, prebuilt, source_maps, settings, auth, engine_counts, embedding } = spec;
-        let port = match &embedding {
-            Embedding::Standalone { port } => Some(*port),
-            Embedding::Supervised { .. } => None,
+        let listen = match &embedding {
+            Embedding::Standalone { port } => crate::Listen::Bind(*port),
+            Embedding::Bound { port } => {
+                if settings.tls.on() {
+                    let message = "a bound instance serves plain HTTP on the listener of its caller, and starts no TLS service";
+                    return Err(StartRefusal::new("invalid_config", message).into());
+                }
+                crate::Listen::Bound(*port)
+            }
+            Embedding::Supervised { .. } => crate::Listen::None,
         };
+        let port = listen.port();
         if port.is_none() && settings.harness.is_some() {
             return Err(StartRefusal::new("invalid_config", "the test server listens on a port; a supervised instance has none").into());
         }
@@ -256,7 +273,7 @@ impl Instance {
         }
         // An org of a shard reads its own layers, before the lock and before the database opens (plan 9-1, ruling 7).
         let (settings, held) = match &embedding {
-            Embedding::Standalone { .. } => (settings, None),
+            Embedding::Standalone { .. } | Embedding::Bound { .. } => (settings, None),
             Embedding::Supervised { layers, .. } => {
                 let org = crate::shard_settings::org_start(layers, data, app_dir, prebuilt, settings)?;
                 let mut settings = org.settings;
@@ -277,7 +294,7 @@ impl Instance {
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends) = (settings.test.kill_writer, settings.test.hold_job_ends);
         let (supervisor, shard_convert) = match &embedding {
-            Embedding::Standalone { .. } => (None, None),
+            Embedding::Standalone { .. } | Embedding::Bound { .. } => (None, None),
             Embedding::Supervised { supervisor, convert, .. } => (Some(Arc::clone(supervisor)), Some(Arc::clone(convert))),
         };
         let parts = StartParts { auth_timer, counts: engine_counts.clone(), held, supervisor, convert: shard_convert };
@@ -308,8 +325,13 @@ impl Instance {
             rust,
             listeners,
             js_listeners,
-        } = crate::start(app_dir, data, port, source_maps, prebuilt, settings, parts).await?;
-        let listener_port = listener.as_ref().map(tokio::net::TcpListener::local_addr).transpose()?.map(|address| address.port());
+        } = crate::start(app_dir, data, listen, source_maps, prebuilt, settings, parts).await?;
+        let listener_port = match &embedding {
+            Embedding::Standalone { .. } | Embedding::Supervised { .. } => {
+                listener.as_ref().map(tokio::net::TcpListener::local_addr).transpose()?.map(|address| address.port())
+            }
+            Embedding::Bound { port } => Some(*port),
+        };
         // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
         // address of the listener, so that a client of the test server can fetch them.
         if let (Some(_), Some(port)) = (&harness, listener_port) {
@@ -330,7 +352,7 @@ impl Instance {
         match (&url, &embedding) {
             (Some(url), _) => tracing::info!(%url, "listening"),
             (None, Embedding::Supervised { org, .. }) => tracing::info!(%org, "the instance is open; it listens on no port"),
-            (None, Embedding::Standalone { .. }) => {}
+            (None, Embedding::Standalone { .. } | Embedding::Bound { .. }) => {}
         }
         // Each line of the start is in the log database when the ready line comes.
         if let Some(log) = &log {

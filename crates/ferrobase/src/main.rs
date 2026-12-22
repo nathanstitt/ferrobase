@@ -1722,7 +1722,9 @@ fn main() -> ExitCode {
         // `serve` tries again at its start, and fails there when it cannot catch the signal.
         tracing::warn!(error = %error, "the first step could not catch SIGHUP");
     }
-    if !matches!(cli.command, Command::Serve { .. } | Command::TestServer { .. }) {
+    // `test-server` ignores SIGHUP too (plan test-e2e, ruling 1b): it serves a prebuilt directory, and a reload would
+    // build nothing that a test wants.
+    if !matches!(cli.command, Command::Serve { .. }) {
         // A task of the whole process: a detached task, with no span of its caller (the rule of `ferrobase_log::spawn`).
         ferrobase_log::spawn_detached_on(runtime.handle(), ferrobase::ignore_hangups());
     }

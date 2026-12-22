@@ -29,7 +29,7 @@ use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{Ends, Serve, Settings, build_command::json_line};
+use crate::{Settings, build_command::json_line};
 
 /// What the control routes act on.
 pub trait Control: Send + Sync {
@@ -98,7 +98,8 @@ pub struct TestServerArgs {
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
 /// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
 /// {"<package>.<name>": port}` when a listener is bound) and stops at the end of its stdin or at SIGTERM or SIGINT, then
-/// removes its data directory.
+/// removes its data directory and its build directory. It binds its listener itself and serves the instance through a
+/// [`Slot`]; SIGHUP is ignored (plan test-e2e, rulings 1a and 1b).
 ///
 /// # Errors
 ///
@@ -123,9 +124,8 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         std::io::stdout().flush()?;
         Ok(())
     };
-    // As `dev` (1c spec 24): the public URL is the server's own address. The port is 0 (a free one) and not known yet, so
-    // the URL has none; a local origin may open a socket on any port. The URLs of files must be exact: `serve_until` gives
-    // them the port of the listener once it is bound.
+    // As `dev` (1c spec 24): the public URL is the server's own address, with no port; a local origin may open a socket on
+    // any port. The URLs of files must be exact: the open gives them the port of the listener.
     let mut flags = vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())];
     // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
     flags.extend(args.listeners.flags());
@@ -152,27 +152,251 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         seed_on_start: Some(seed_on_start),
         ..Settings::default()
     };
-    let serve = Serve {
-        app_dir: &args.app,
-        data: data.path(),
-        port: 0,
-        source_maps: false,
-        prebuilt: args.prebuilt.as_deref(),
-        settings,
-        auth: crate::AuthServe::product(),
-        engine_counts: ferrobase_js::EngineCounts::new(),
+    // The one listener of the process (ruling 1a): each instance opens under it, so the URL stays.
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("cannot listen on 127.0.0.1")?;
+    // Without `--prebuilt`, one build for the life of the process, outside the data directory (ruling 1c).
+    let web = match &args.prebuilt {
+        Some(dir) => Web::Prebuilt(dir.clone()),
+        None => Web::Build(
+            crate::private_temp::private_tempdir("ferrobase-test-build-").context("cannot make the build directory of the test server")?,
+        ),
     };
-    let served = crate::serve_until(serve, Ends { stop, ready: Box::new(ready) }).await;
-    // The database closed in order before `serve_until` returned: nothing writes in the directory now.
+    let served = serve_bound(Bound { app: &args.app, data: data.path(), web: &web, settings }, tcp, stop, ready).await;
+    // The database closed in order before `serve_bound` returned: nothing writes in the directories now.
     let removed = data.close().context("cannot remove the temporary data directory of the test server");
+    let removed = removed.and(web.close().context("cannot remove the build directory of the test server"));
     match (served, removed) {
         (Err(error), removed) => {
             if let Err(removal) = removed {
-                tracing::warn!(error = %removal, "the temporary data directory was not removed");
+                tracing::warn!(error = %removal, "a temporary directory of the test server was not removed");
             }
             Err(error)
         }
         (Ok(()), removed) => removed,
+    }
+}
+
+/// The web build that each instance of the test server opens.
+enum Web {
+    /// `--prebuilt`: a directory of `ferrobase build`, used as it is.
+    Prebuilt(PathBuf),
+    /// No `--prebuilt`: a private directory (0700) that holds the one build of the process, in `web`, and its React
+    /// Compiler cache. It is outside the data directory, so that a new data directory needs no new build (ruling 1c).
+    Build(tempfile::TempDir),
+}
+
+impl Web {
+    /// Removes the build directory; a prebuilt directory stays.
+    fn close(self) -> std::io::Result<()> {
+        match self {
+            Web::Prebuilt(_) => Ok(()),
+            Web::Build(dir) => dir.close(),
+        }
+    }
+}
+
+/// What each instance of the test server opens: the app, the data directory, the web build and the settings.
+struct Bound<'a> {
+    app: &'a Path,
+    data: &'a Path,
+    web: &'a Web,
+    settings: Settings,
+}
+
+/// The test server on `tcp` until `stop`: the build when there is no prebuilt directory, then the instance, opened with
+/// `Embedding::Bound` and served through its [`Slot`]. As `serve_until`, it stops in order at `stop` and at the kept
+/// runtimes (then with an error), and with an error at the end of the writer; it ignores SIGHUP (ruling 1b: `main` does).
+async fn serve_bound(
+    bound: Bound<'_>,
+    tcp: tokio::net::TcpListener,
+    stop: impl Future<Output = &'static str>,
+    ready: impl FnOnce(&serde_json::Value) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let Bound { app, data, web, settings } = bound;
+    tokio::pin!(stop);
+    let port = tcp.local_addr().context("cannot read the port of the listener")?.port();
+    let built;
+    let prebuilt = match web {
+        Web::Prebuilt(dir) => dir.as_path(),
+        Web::Build(dir) => {
+            built = tokio::select! {
+                built = build_once(app, dir.path()) => built?,
+                signal = &mut stop => {
+                    tracing::info!(event = "stopping", signal, "a signal stops the server during its build");
+                    return Ok(());
+                }
+            };
+            built.as_path()
+        }
+    };
+    let engine_counts = ferrobase_js::EngineCounts::new();
+    let kept = engine_counts.clone().full();
+    tokio::pin!(kept);
+    let spec = crate::InstanceSpec {
+        app_dir: app,
+        data,
+        prebuilt: Some(prebuilt),
+        source_maps: false,
+        settings,
+        auth: crate::AuthServe::product(),
+        engine_counts,
+        embedding: crate::Embedding::Bound { port },
+    };
+    let crate::Opened { instance, ready: line } = tokio::select! {
+        opened = crate::Instance::open(spec) => opened?,
+        signal = &mut stop => {
+            // As `serve_until`: the dropped open is the orderly stop of the database.
+            tracing::info!(event = "stopping", signal, "a signal stops the server during its start");
+            return Ok(());
+        }
+        () = &mut kept => {
+            tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops during its start");
+            anyhow::bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
+        }
+    };
+    if let Err(error) = ready(&line) {
+        instance.drop_unclosed();
+        return Err(error);
+    }
+    // A writer that dies takes no more writes: the server stops (part 1 fixes, M3).
+    let writer_end = instance.writer_end();
+    tokio::pin!(writer_end);
+    let slot = Slot::new(instance);
+    let mut served = slot.serve(tcp);
+    let kept_full = tokio::select! {
+        served = &mut served => {
+            slot.drop_unclosed().await;
+            served?;
+            return Ok(());
+        }
+        signal = &mut stop => {
+            tracing::info!(event = "stopping", signal, "a signal stops the server");
+            false
+        }
+        () = &mut kept => {
+            tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
+            true
+        }
+        end = &mut writer_end => {
+            tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
+            slot.drop_unclosed().await;
+            anyhow::bail!("writer_died: the writer of the database ended ({end}); the server stopped");
+        }
+    };
+    // The listener serves during the close, so that each sync socket gets its close frame; it stops after it.
+    slot.close(ferrobase_sync::server::CLOSE_GOING_AWAY).await?;
+    drop(served);
+    if kept_full {
+        anyhow::bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
+    }
+    Ok(())
+}
+
+/// The one web build of a test server with no `--prebuilt` (ruling 1c), by the code path of `ferrobase build`, into
+/// `<dir>/web` with its React Compiler cache in `<dir>/cache`. As `serve` with no `--prebuilt`, the generated types of the
+/// server code are written first. The output has no schema-version define, which the test server does not check (F9).
+async fn build_once(app_dir: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    let app = crate::app::App::load(app_dir, &[], crate::rust_packages::compiled_in()?).await?;
+    if let crate::types_command::ServeTypes::NotWritten(error) = crate::types_command::write_types_for_serve(&app) {
+        tracing::warn!(error = %format!("{error:#}"), "the generated types of the server code were not written; the build checks them");
+    }
+    let out = dir.join("web");
+    let args = crate::build_command::BuildArgs {
+        app: app_dir.to_path_buf(),
+        out: out.clone(),
+        data: None,
+        source_maps: None,
+        minify: false,
+        max_memory_mb: None,
+        time_limit_seconds: None,
+        json: false,
+        react_compiler: true,
+        cache: Some(dir.join("cache")),
+        runtime_load_limit: None,
+    };
+    match crate::build_command::build(&args).await {
+        Ok(report) => {
+            for warning in &report.warnings {
+                tracing::warn!(code = %warning.code, "{}", warning.message);
+            }
+            Ok(out)
+        }
+        Err(failure) => {
+            let text = crate::build_command::render_failure(false, &failure).stderr;
+            anyhow::bail!("build_failed: the web build of the test server failed\n{}", text.trim_end())
+        }
+    }
+}
+
+/// The instance that `test-server` serves now, under the one listener of the process (plan test-e2e, ruling 1a): the
+/// instance and a clone of its router, as an org of a shard holds them. Each request, a WebSocket upgrade too, goes to the
+/// router of the current instance, so a new instance can take the place of the old one under the same port.
+pub struct Slot {
+    /// The router of the current instance; `None` after the close. A request clones it and lets the lock go before it
+    /// runs.
+    router: tokio::sync::RwLock<Option<Router>>,
+    /// The current instance, until the close takes it.
+    instance: tokio::sync::Mutex<Option<crate::Instance>>,
+}
+
+impl Slot {
+    /// A slot that holds `instance`, opened with `Embedding::Bound`.
+    #[must_use]
+    pub fn new(instance: crate::Instance) -> Arc<Slot> {
+        let router = instance.router();
+        Arc::new(Slot { router: tokio::sync::RwLock::new(Some(router)), instance: tokio::sync::Mutex::new(Some(instance)) })
+    }
+
+    /// Serves the slot on `tcp` until the listener ends: each request goes to the router of the current instance, with the
+    /// peer address (`ConnectInfo`) that the router reads.
+    pub fn serve(self: &Arc<Self>, tcp: tokio::net::TcpListener) -> crate::tls_service::Serving {
+        let outer = Router::new().fallback(forward).with_state(self.clone());
+        crate::tls_service::serving(ferrobase_sync::server::listener(tcp), outer)
+    }
+
+    /// The sync sockets of the current instance that are open now; 0 after the close.
+    pub async fn open_sockets(&self) -> usize {
+        self.instance.lock().await.as_ref().map_or(0, crate::Instance::open_sockets)
+    }
+
+    /// Closes the current instance in order: its sync sockets close with `close_code`. A request that comes after the
+    /// close gets 503 `server_stopped`.
+    ///
+    /// # Errors
+    ///
+    /// A stop that failed (`StopError`).
+    pub async fn close(&self, close_code: u16) -> Result<(), crate::StopError> {
+        let instance = self.instance.lock().await.take();
+        let closed = match instance {
+            Some(instance) => instance.close(close_code).await,
+            None => Ok(()),
+        };
+        *self.router.write().await = None;
+        closed
+    }
+
+    /// Drops the current instance with no stop in order (`Instance::drop_unclosed`), at an end that has no stop: a
+    /// listener that ended, a writer that died.
+    async fn drop_unclosed(&self) {
+        *self.router.write().await = None;
+        if let Some(instance) = self.instance.lock().await.take() {
+            instance.drop_unclosed();
+        }
+    }
+}
+
+/// The fallback of the listener of `test-server`: the request goes to the router of the current instance.
+async fn forward(State(slot): State<Arc<Slot>>, request: Request) -> Response {
+    let router = slot.router.read().await.clone();
+    match router {
+        Some(router) => match tower::ServiceExt::oneshot(router, request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        },
+        None => {
+            let body = json!({"error": {"code": "server_stopped", "message": "the test server stops"}});
+            (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+        }
     }
 }
 
