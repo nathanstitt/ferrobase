@@ -371,6 +371,8 @@ impl OneEntryPlugin {
             }
         };
         let id = resolved.id.as_str();
+        // As the main path: the dev graph gets the edge before the checks, so a failed check keeps it.
+        self.record(importer, args.specifier, id);
         if self.is_server_file(id) {
             return Err(self.refuse(importer, args.specifier));
         }
@@ -384,7 +386,6 @@ impl OneEntryPlugin {
             check_script(&self.app, Path::new(&origin), args.specifier, by_alias, Path::new(file))
                 .map_err(|refusal| self.refused_file(importer, args.specifier, refusal))?;
         }
-        self.record(importer, args.specifier, id);
         Ok(Some(with_facts(&resolved, id.to_string())))
     }
 

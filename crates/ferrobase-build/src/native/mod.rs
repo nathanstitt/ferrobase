@@ -616,6 +616,8 @@ impl NativePlugin {
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         match ctx.resolve(&target.display().to_string(), Some(&origin), Some(options)).await? {
             Ok(resolved) => {
+                // As the main path: the dev graph gets the edge before the checks, so a failed check keeps it.
+                self.record(importer, args.specifier, resolved.id.as_str());
                 if self.is_server_file(resolved.id.as_str()) {
                     return Err(self.refuse(importer, args.specifier));
                 }
@@ -623,7 +625,6 @@ impl NativePlugin {
                 if let Err(error) = self.one_copy.check(&self.app, importer, &origin, args.specifier, resolved.id.as_str()) {
                     return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
                 }
-                self.record(importer, args.specifier, resolved.id.as_str());
                 Ok(Some(HookResolveIdOutput::from_resolved_id(resolved)))
             }
             Err(error) => {
