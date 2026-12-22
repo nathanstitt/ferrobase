@@ -475,3 +475,74 @@ async fn a_client_that_goes_away_drops_the_stream() {
     drop(body);
     assert_eq!(*drops.borrow(), 1, "the drop of the body drops the stream");
 }
+
+/// Fix round 1: a `style` value that can load a URL, or that hides a word with a CSS escape, goes whole (the CSP of the
+/// answer is not there when a client renders the HTML in another page); a plain style stays (the twin).
+#[tokio::test]
+async fn styles_that_can_load_go() {
+    for style in [
+        "background:url(/api/files/x)",
+        "background:URL(https://x.test/a.png)",
+        "background:u\\72l(/x)",
+        "background-image:image-set('/x' 1x)",
+        "width:expression(alert(1))",
+        "@import 'https://x.test/a.css'",
+        "list-style:src(/x)",
+    ] {
+        let out = sanitize(&format!("<p style=\"{style}\">t</p>"), "m1", &[]);
+        assert_eq!(out, "<p>t</p>", "{style}");
+    }
+    let out = sanitize("<p style=\"color:red;text-align:center\">t</p>", "m1", &[]);
+    assert_eq!(out, "<p style=\"color:red;text-align:center\">t</p>");
+}
+
+/// Fix round 1: a read of `/html` that is dropped in the build (a client that goes away) gives back the gate of the
+/// message: the map of the gates is empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_goes_away_gives_back_its_gate() {
+    let fx = fixture().await;
+    let id = fx.store("related.eml", "related", Verdict::Accept).await;
+    let path = format!("/api/mailproto/messages/{id}/html");
+    let (builds, mut built) = tokio::sync::watch::channel(0_usize);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    fx.inst.http_probe().set_html_hook(Arc::new(move |step| {
+        if step == HtmlStep::Build {
+            builds.send_modify(|count| *count += 1);
+            // The build waits on its blocking thread until the test has dropped the read.
+            let wait = released.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+            assert!(wait.is_ok(), "the test released the build");
+        }
+    }));
+    let read = fx.get(&path, Some(&fx.bob_bearer));
+    tokio::select! {
+        answer = read => panic!("the read ended in the build: {}", answer.status()),
+        seen = built.wait_for(|count| *count >= 1) => {
+            seen.expect("the hook is alive");
+        }
+    }
+    assert_eq!(fx.inst.html_gate_count(), 0, "the dropped read gave back its gate");
+    release.send(()).expect("the build waits");
+}
+
+/// Fix round 1: an answer that the router makes before the handler (a 405, a path that is not UTF-8) has the CSP and
+/// `nosniff` too.
+#[tokio::test]
+async fn answers_before_the_handler_have_the_headers() {
+    let fx = fixture().await;
+    let cases = [
+        ("POST", "/api/mailproto/messages/m1/html", HTML_CSP, StatusCode::METHOD_NOT_ALLOWED),
+        ("POST", "/api/mailproto/messages/m1/raw", SANDBOX_CSP, StatusCode::METHOD_NOT_ALLOWED),
+        ("DELETE", "/api/mailproto/messages/m1/parts/1", SANDBOX_CSP, StatusCode::METHOD_NOT_ALLOWED),
+        ("GET", "/api/mailproto/messages/%FF/html", HTML_CSP, StatusCode::BAD_REQUEST),
+        ("GET", "/api/mailproto/messages/%FF/raw", SANDBOX_CSP, StatusCode::BAD_REQUEST),
+        ("GET", "/api/mailproto/messages/m1/parts/%FF", SANDBOX_CSP, StatusCode::BAD_REQUEST),
+    ];
+    for (method, path, csp, status) in cases {
+        let request = Request::builder().method(method).uri(path).body(Body::empty()).expect("a request");
+        let answer = fx.router.clone().oneshot(request).await.expect("an answer");
+        assert_eq!(answer.status(), status, "{method} {path}");
+        assert_eq!(header_of(&answer, header::CONTENT_SECURITY_POLICY), csp, "{method} {path}");
+        assert_eq!(header_of(&answer, header::X_CONTENT_TYPE_OPTIONS), "nosniff", "{method} {path}");
+    }
+}

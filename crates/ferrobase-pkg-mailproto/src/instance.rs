@@ -55,6 +55,25 @@ pub struct MailInstance {
     http_probe: Arc<crate::http::HttpProbe>,
 }
 
+/// The gate of the HTML cache build of one message ([`MailInstance::html_gate`]). Its drop removes the entry of the map
+/// when no other read holds the gate.
+pub(crate) struct HtmlGate<'a> {
+    inst: &'a MailInstance,
+    message: String,
+    /// The lock: one build at a time for the message.
+    pub(crate) gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for HtmlGate<'_> {
+    fn drop(&mut self) {
+        let mut gates = self.inst.html_gates.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map and this handle hold it: no other read waits. A clone is made only under this lock.
+        if Arc::strong_count(&self.gate) <= 2 {
+            gates.remove(&self.message);
+        }
+    }
+}
+
 /// The time between two hourly runs of the reconciler, on the database clock (ruling 29).
 const HOUR_MS: i64 = 3_600_000;
 
@@ -92,19 +111,19 @@ impl MailInstance {
         })
     }
 
-    /// The gate of the HTML cache build of `message`. The caller gives it back with [`MailInstance::release_html_gate`].
-    pub(crate) fn html_gate(&self, message: &str) -> Arc<tokio::sync::Mutex<()>> {
+    /// The gate of the HTML cache build of `message`. The drop of the returned handle gives it back, also when the read is
+    /// dropped while it waits or builds (a client that goes away).
+    pub(crate) fn html_gate(&self, message: &str) -> HtmlGate<'_> {
         let mut gates = self.html_gates.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(gates.entry(message.to_string()).or_default())
+        let gate = Arc::clone(gates.entry(message.to_string()).or_default());
+        HtmlGate { inst: self, message: message.to_string(), gate }
     }
 
-    /// Gives back the gate of [`MailInstance::html_gate`]: the entry goes when no other read holds it.
-    pub(crate) fn release_html_gate(&self, message: &str, gate: Arc<tokio::sync::Mutex<()>>) {
-        let mut gates = self.html_gates.lock().unwrap_or_else(PoisonError::into_inner);
-        // The map and this caller hold it: no other read waits. A clone is made only under this lock.
-        if Arc::strong_count(&gate) <= 2 {
-            gates.remove(message);
-        }
+    /// The number of messages with an HTML gate (feature `test-support`): 0 when no read builds.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn html_gate_count(&self) -> usize {
+        self.html_gates.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// Tells the probe of a step of the HTML read (feature `test-support`; else nothing).

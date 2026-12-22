@@ -13,6 +13,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use ferrobase_js::ScopeNeed;
@@ -27,9 +28,11 @@ use crate::reconcile::{ReconcileCount, ReconcileReason, reconcile};
 pub fn routes(inst: Arc<MailInstance>) -> Router {
     let mut router = Router::new()
         .route("/api/mailproto/reconcile", post(reconcile_route))
-        .route("/api/mailproto/messages/{id}/parts/{part}", get(parts::part_route))
-        .route("/api/mailproto/messages/{id}/raw", get(parts::raw_route))
-        .route("/api/mailproto/messages/{id}/html", get(html::html_route));
+        // The layer also covers each answer that the router makes before the handler (a 405, a path that does not
+        // decode): each answer of these routes has the CSP and `nosniff` (security T10).
+        .route("/api/mailproto/messages/{id}/parts/{part}", get(parts::part_route).layer(map_response(sandbox_headers)))
+        .route("/api/mailproto/messages/{id}/raw", get(parts::raw_route).layer(map_response(sandbox_headers)))
+        .route("/api/mailproto/messages/{id}/html", get(html::html_route).layer(map_response(html_headers)));
     for path in DECL.top_level_paths {
         router = router.route(path, any(not_served));
         // Core gives only the path itself of an exact path to the package (ruling 62); each other declared path also
@@ -39,6 +42,16 @@ pub fn routes(inst: Arc<MailInstance>) -> Router {
         }
     }
     router.with_state(inst)
+}
+
+/// The headers of a part or raw answer: the sandbox CSP and `nosniff`.
+async fn sandbox_headers(answer: Response) -> Response {
+    parts::secure(answer, parts::SANDBOX_CSP)
+}
+
+/// The headers of an HTML answer: the CSP of spec 10.5 and `nosniff`.
+async fn html_headers(answer: Response) -> Response {
+    parts::secure(answer, html::HTML_CSP)
 }
 
 /// The answer of a declared top-level path until mail-8 serves it (ruling 62).

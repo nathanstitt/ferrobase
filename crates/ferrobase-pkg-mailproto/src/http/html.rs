@@ -108,6 +108,17 @@ fn cid_of(url: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The words of a `style` value that can load a URL or run code (`url(`, `image-set(`, `expression(`, `@import`, `src(`),
+/// and the CSS escape `\`, which can hide them.
+const STYLE_BANNED: [&str; 6] = ["url", "image", "expression", "@", "\\", "src"];
+
+/// True when a `style` value, case folded, holds no word of [`STYLE_BANNED`]. The CSS is not parsed: a value that holds
+/// one of them goes whole, because a client can render the HTML without the CSP of the answer (fix round 1).
+fn style_is_plain(value: &str) -> bool {
+    let folded = value.to_lowercase();
+    !STYLE_BANNED.iter().any(|banned| folded.contains(banned))
+}
+
 /// A new random marker for one call of [`sanitize`]; `None` when the system gives no random bytes (each remote image is
 /// then removed).
 fn new_marker() -> Option<String> {
@@ -130,6 +141,9 @@ struct FilterContext {
 impl FilterContext {
     /// The attribute filter of ruling 18. `ammonia` has already removed each URL whose scheme is not in [`URL_SCHEMES`].
     fn filter<'u>(&self, element: &str, attribute: &str, value: &'u str) -> Option<Cow<'u, str>> {
+        if attribute == "style" {
+            return style_is_plain(value).then_some(Cow::Borrowed(value));
+        }
         if !is_url_attribute(element, attribute) {
             return Some(Cow::Borrowed(value));
         }
@@ -301,12 +315,11 @@ async fn html_answer(inst: &Arc<MailInstance>, headers: &HeaderMap, id: &str) ->
         return answer;
     }
     inst.http_step(crate::http::HtmlStep::Miss);
+    // The handle is made before the lock and dropped after it, also when this future is dropped in the wait or the
+    // build: its drop removes the entry of the map.
     let gate = inst.html_gate(id);
-    let held = gate.lock().await;
-    let answer = build_once(inst, &caller, id).await;
-    drop(held);
-    inst.release_html_gate(id, gate);
-    answer
+    let _held = gate.gate.lock().await;
+    build_once(inst, &caller, id).await
 }
 
 /// The build of the cache under the gate of the message: another read can have made the cache while this one waited, so
