@@ -7,7 +7,8 @@
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use crate::{
-    ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeyInfo, Level, Place, Registry,
+    AppKey, ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeyInfo, Level, Place, Registry, app_key,
+    app_keys::{app_value, value_to_refuse},
     registry::{is_below, shown_key as shown},
 };
 
@@ -204,7 +205,7 @@ impl Layers {
         {
             return Err(refused(key, &Source::File(file.path().to_path_buf())));
         }
-        if let Some(spec) = registry.keys().find(|spec| of_shard(spec.key) && self.package_value(spec.key).is_some()) {
+        if let Some(spec) = registry.keys().find(|spec| of_shard(spec.key) && value_to_refuse(&self.package_json, spec.key).is_some()) {
             return Err(refused(spec.key, &Source::Package));
         }
         Ok(())
@@ -287,8 +288,8 @@ impl Layers {
     }
 
     fn check_package_json(&self, registry: &Registry, warnings: &mut Vec<ConfigWarning>) -> Result<(), ConfigError> {
-        let Some(section) = self.package_json.get("ferrobase").and_then(|ferrobase| ferrobase.get("pkg")).filter(|value| !value.is_null())
-        else {
+        let pkg = app_key(&self.package_json, AppKey::Pkg).map_err(|_| refuse("package.json ferrobase must be an object".to_string()))?;
+        let Some(section) = pkg.filter(|value| !value.is_null()) else {
             return Ok(());
         };
         let Some(packages) = section.as_object() else {
@@ -376,13 +377,10 @@ impl Layers {
         Some((Raw::Texts(texts), self.flag_source(spec.key, set)))
     }
 
-    /// The value of `ferrobase.<key>` in `package.json`, when it is there and is not null.
+    /// The value of `ferrobase.<key>` in `package.json`, when it is there and is not null and its section is a key of
+    /// the one list ([`AppKey`]).
     fn package_value(&self, key: &str) -> Option<&serde_json::Value> {
-        let mut at = self.package_json.get("ferrobase")?;
-        for part in key.split('.') {
-            at = at.get(part)?;
-        }
-        (!at.is_null()).then_some(at)
+        app_value(&self.package_json, key)
     }
 
     fn check_flags(&self, registry: &Registry) -> Result<(), ConfigError> {
@@ -466,7 +464,9 @@ impl Layers {
 
     fn check_package(&self, registry: &Registry) -> Result<(), ConfigError> {
         for spec in registry.keys().filter(|spec| spec.package.is_none()) {
-            if self.package_value(spec.key).is_none() {
+            // Also below a section that is not in the list: such a value is never read, but a secret or a deployment
+            // value in package.json is named as one.
+            if value_to_refuse(&self.package_json, spec.key).is_none() {
                 continue;
             }
             match spec.place {

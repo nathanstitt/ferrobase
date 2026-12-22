@@ -1821,6 +1821,7 @@ dependencies = [
  "anyhow",
  "arcstr",
  "ferrobase-build",
+ "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-react-compiler",

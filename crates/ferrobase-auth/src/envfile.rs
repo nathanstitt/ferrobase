@@ -29,22 +29,22 @@ fn read_checked(path: &Path) -> AuthResult<String> {
     let file = std::fs::OpenOptions::new().read(true).custom_flags(flags.bits()).open(path).map_err(|error| unreadable(&error))?;
     let meta = file.metadata().map_err(|error| unreadable(&error))?;
     if !meta.is_file() {
-        return Err(AuthError::storage(format!("the .env file {shown} is not a file")));
+        return Err(AuthError::invalid_config(format!("the .env file {shown} is not a file")));
     }
     let mode = meta.mode() & 0o777;
     // Ruling of the Task 5 review: a read-only file of the owner (0400) is as safe as 0600.
     if mode != 0o600 && mode != 0o400 {
-        return Err(AuthError::storage(format!("the .env file {shown} has mode {mode:03o}; set its mode to 0600 or 0400")));
+        return Err(AuthError::invalid_config(format!("the .env file {shown} has mode {mode:03o}; set its mode to 0600 or 0400")));
     }
     let owner = nix::unistd::geteuid().as_raw();
     if meta.uid() != owner {
-        return Err(AuthError::storage(format!(
+        return Err(AuthError::invalid_config(format!(
             "the .env file {shown} belongs to the user {}, not to the user of this process ({owner})",
             meta.uid()
         )));
     }
     if meta.nlink() != 1 {
-        return Err(AuthError::storage(format!(
+        return Err(AuthError::invalid_config(format!(
             "the .env file {shown} has {} names (a hard link); a second name can be a file of the app: copy the file",
             meta.nlink()
         )));
@@ -52,9 +52,9 @@ fn read_checked(path: &Path) -> AuthResult<String> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|error| unreadable(&error))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_BYTES {
-        return Err(AuthError::storage(format!("the .env file {shown} is larger than {MAX_BYTES} bytes")));
+        return Err(AuthError::invalid_config(format!("the .env file {shown} is larger than {MAX_BYTES} bytes")));
     }
-    String::from_utf8(bytes).map_err(|_| AuthError::storage(format!("the .env file {shown} is not UTF-8 text")))
+    String::from_utf8(bytes).map_err(|_| AuthError::invalid_config(format!("the .env file {shown} is not UTF-8 text")))
 }
 
 /// The path with its symbolic links resolved, or the path as it is when it cannot be resolved.
@@ -82,8 +82,9 @@ fn unquoted(value: &str) -> &str {
 ///
 /// # Errors
 ///
-/// `storage`, with a message that names the file, when the file is inside `app` or `prebuilt`, fails a check of the
-/// module documentation, cannot be read, or has a line that is not `NAME=value` (the message names the line number).
+/// `invalid_config`, with a message that names the file, when the file is inside `app` or `prebuilt`, fails a check of
+/// the module documentation, or has a line that is not `NAME=value` (the message names the line number). `storage`
+/// when it cannot be read.
 pub fn read(path: &Path, app: &Path, prebuilt: Option<&Path>) -> AuthResult<BTreeMap<String, String>> {
     read_with(path, Some(app), prebuilt)
 }
@@ -100,7 +101,7 @@ pub fn read_with(path: &Path, app: Option<&Path>, prebuilt: Option<&Path>) -> Au
         if let Some(dir) = dir
             && file.starts_with(resolved(dir))
         {
-            return Err(AuthError::storage(format!(
+            return Err(AuthError::invalid_config(format!(
                 "the .env file {shown} is inside {what}, which the build reads; move it, for example into the data directory"
             )));
         }
@@ -113,11 +114,11 @@ pub fn read_with(path: &Path, app: Option<&Path>, prebuilt: Option<&Path>) -> Au
             continue;
         }
         let Some((name, value)) = line.split_once('=') else {
-            return Err(AuthError::storage(format!("the .env file {shown}: line {} is not NAME=value", index + 1)));
+            return Err(AuthError::invalid_config(format!("the .env file {shown}: line {} is not NAME=value", index + 1)));
         };
         let name = name.trim();
         if !is_name(name) {
-            return Err(AuthError::storage(format!("the .env file {shown}: line {} does not start with a name", index + 1)));
+            return Err(AuthError::invalid_config(format!("the .env file {shown}: line {} does not start with a name", index + 1)));
         }
         if name.starts_with("FERROBASE_") {
             values.insert(name.to_string(), unquoted(value.trim()).to_string());

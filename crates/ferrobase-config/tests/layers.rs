@@ -23,37 +23,37 @@ fn text(raw: Option<(Raw, Source)>) -> (String, Source) {
 }
 const MARKER: &str = "fb-marker-secret-value-7c21";
 
+/// The key is of the section `seed`: `package.json` is read only below a top key of the one list (`AppKey`).
 #[test]
 fn l1_sources_in_order() {
     let dir = tempfile::tempdir().unwrap();
-    let registry = Registry::new(test_keys()).unwrap();
+    let mut keys = test_keys();
+    keys.push(KeySpec { key: "seed.number", place: Place::Start, repeat: false, level: Level::Org });
+    let registry = Registry::new(keys).unwrap();
     let mut layers = Layers {
-        flags: vec![("probe.number".into(), "1".into())],
-        env: env(&[("FERROBASE_PROBE_NUMBER", "2")], &[("FERROBASE_PROBE_NUMBER", "3")]),
-        file: Some(file(dir.path(), "probe.number = 4\n")),
-        package_json: json!({"ferrobase": {"probe": {"number": 5}}}),
+        flags: vec![("seed.number".into(), "1".into())],
+        env: env(&[("FERROBASE_SEED_NUMBER", "2")], &[("FERROBASE_SEED_NUMBER", "3")]),
+        file: Some(file(dir.path(), "seed.number = 4\n")),
+        package_json: json!({"ferrobase": {"seed": {"number": 5}}}),
         ..Layers::default()
     };
     layers.check(&registry).unwrap();
-    assert_eq!(text(layers.raw(&registry, "probe.number")), ("1".to_string(), Source::Flag("--set probe.number".into())));
+    assert_eq!(text(layers.raw(&registry, "seed.number")), ("1".to_string(), Source::Flag("--set seed.number".into())));
     layers.flags.clear();
     assert_eq!(
-        text(layers.raw(&registry, "probe.number")),
-        ("2".to_string(), Source::Env("FERROBASE_PROBE_NUMBER".into(), EnvSource::Process))
+        text(layers.raw(&registry, "seed.number")),
+        ("2".to_string(), Source::Env("FERROBASE_SEED_NUMBER".into(), EnvSource::Process))
     );
-    layers.env = env(&[], &[("FERROBASE_PROBE_NUMBER", "3")]);
-    assert_eq!(
-        text(layers.raw(&registry, "probe.number")),
-        ("3".to_string(), Source::Env("FERROBASE_PROBE_NUMBER".into(), EnvSource::File))
-    );
+    layers.env = env(&[], &[("FERROBASE_SEED_NUMBER", "3")]);
+    assert_eq!(text(layers.raw(&registry, "seed.number")), ("3".to_string(), Source::Env("FERROBASE_SEED_NUMBER".into(), EnvSource::File)));
     layers.env = env(&[], &[]);
-    let (value, source) = text(layers.raw(&registry, "probe.number"));
+    let (value, source) = text(layers.raw(&registry, "seed.number"));
     assert_eq!(value, "4");
     assert!(matches!(source, Source::File(_)));
     layers.file = None;
-    assert_eq!(text(layers.raw(&registry, "probe.number")), ("5".to_string(), Source::Package));
+    assert_eq!(text(layers.raw(&registry, "seed.number")), ("5".to_string(), Source::Package));
     layers.package_json = json!(null);
-    assert!(layers.raw(&registry, "probe.number").is_none());
+    assert!(layers.raw(&registry, "seed.number").is_none());
 }
 
 #[test]
@@ -66,6 +66,14 @@ fn l2_a_deployment_key_never_reads_package_json() {
     let twin = Layers { flags: vec![("probe.host".into(), "a".into())], ..Layers::default() };
     twin.check(&registry).unwrap();
     assert_eq!(text(twin.raw(&registry, "probe.host")).0, "a", "the twin: a flag gives a deployment key");
+    // The same below a section that the layers read (`seed` is in `AppKey`): the refusal and no read.
+    let mut keys = test_keys();
+    keys.push(KeySpec { key: "seed.host", place: Place::Deployment, repeat: false, level: Level::Org });
+    let listed = Registry::new(keys).unwrap();
+    let layers = Layers { package_json: json!({"ferrobase": {"seed": {"host": "a"}}}), ..Layers::default() };
+    let error = layers.check(&listed).err().unwrap();
+    assert!(error.message.contains("seed.host"), "{}", error.message);
+    assert!(layers.raw(&listed, "seed.host").is_none());
 }
 
 #[test]
@@ -261,10 +269,27 @@ fn l11_the_source_of_a_secret() {
 
 #[test]
 fn l12_a_key_of_another_section_in_package_json_is_not_checked_here() {
-    let registry = Registry::new(test_keys()).unwrap();
-    let layers = Layers { package_json: json!({"ferrobase": {"other": {"x": 1}}, "name": "app"}), ..Layers::default() };
+    let mut keys = test_keys();
+    keys.push(KeySpec { key: "seed.number", place: Place::Start, repeat: false, level: Level::Org });
+    let registry = Registry::new(keys).unwrap();
+    let layers =
+        Layers { package_json: json!({"ferrobase": {"other": {"x": 1}, "seed": {"number": 2}}, "name": "app"}), ..Layers::default() };
     layers.check(&registry).unwrap();
     assert!(layers.raw(&registry, "probe.number").is_none());
+    assert_eq!(text(layers.raw(&registry, "seed.number")), ("2".to_string(), Source::Package), "the twin: a key of the registry is read");
+}
+
+/// Fix G: the check of the section `pkg` refuses a `ferrobase` that is not an object; the start never reads it.
+#[test]
+fn check_packages_refuses_a_ferrobase_that_is_not_an_object() {
+    let registry = Registry::new(test_keys()).unwrap();
+    for wrong in [json!({"ferrobase": []}), json!({"ferrobase": "x"}), json!({"ferrobase": 1})] {
+        let layers = Layers { package_json: wrong, ..Layers::default() };
+        let message = layers.check_packages(&registry).err().unwrap().message;
+        assert!(message.contains("package.json ferrobase must be an object"), "{message}");
+    }
+    let twin = Layers { package_json: json!({"ferrobase": {"pkg": {}}}), ..Layers::default() };
+    twin.check_packages(&registry).unwrap();
 }
 
 #[test]
@@ -329,4 +354,17 @@ fn an_allowed_env_name_is_not_refused() {
     let longer = Layers { env: env(&[("FERROBASE_PROBE_KEYS", "mk-allowed")], &[]), ..Layers::default() };
     let error = longer.check(&registry).expect_err("the longer name still stops").to_string();
     assert!(error.contains("FERROBASE_PROBE_KEYS") && !error.contains("mk-allowed"), "{error}");
+}
+
+/// Fix G: `package.json` is read only below a top key of the one list (`AppKey`); the auth load refuses each other
+/// top key, so no part reads a value that the start refuses.
+#[test]
+fn a_key_of_a_section_not_in_the_list_is_not_read_from_package_json() {
+    let mut keys = test_keys();
+    keys.push(KeySpec { key: "zzz.x", place: Place::Start, repeat: false, level: Level::Org });
+    keys.push(KeySpec { key: "seed.x", place: Place::Start, repeat: false, level: Level::Org });
+    let registry = Registry::new(keys).unwrap();
+    let layers = Layers { package_json: json!({"ferrobase": {"zzz": {"x": 1}, "seed": {"x": 2}}}), ..Layers::default() };
+    assert!(layers.raw(&registry, "zzz.x").is_none());
+    assert_eq!(text(layers.raw(&registry, "seed.x")), ("2".to_string(), Source::Package), "the twin: a section of the list is read");
 }

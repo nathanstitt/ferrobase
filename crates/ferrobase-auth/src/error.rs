@@ -40,8 +40,16 @@ impl AuthError {
         self
     }
 
-    /// `storage` (500): a database or file error. A failure of the start (a key source, the key check) is one too: it
-    /// is never an HTTP answer, and the message says what to do.
+    /// `invalid_config` (400): a mistake in the configuration of a start (a flag, the env, the `.env` file, the
+    /// configuration file or `package.json`). The message names the key and its source, never a value.
+    #[must_use]
+    pub fn invalid_config(message: impl Into<String>) -> AuthError {
+        AuthError::new("invalid_config", 400, message)
+    }
+
+    /// `storage` (500): a database or file error. A failure of the start to read a key source or to check the key is
+    /// one too: it is never an HTTP answer, and the message says what to do. A mistake in the configuration is
+    /// [`AuthError::invalid_config`].
     ///
     /// The write errors reach this crate as text (`storage(format!("...: {error}"))`): a text that holds the refusal of
     /// the read-only mode (`ferrobase_data::READ_ONLY_MESSAGE`) gives [`AuthError::read_only`], so each write of auth that
