@@ -231,7 +231,7 @@ fn a_toml_table_gives_the_dotted_key() {
     assert_eq!(value, "smtp.test");
     assert!(matches!(source, Source::File(_)));
     let error = with_file(dir.path(), "pkg.mailproto.relay = 1\n").check_packages(&registry).unwrap_err();
-    assert!(error.message.contains("pkg.mailproto.relay"), "{error}");
+    assert!(error.message.contains("pkg.mailproto.relay") && error.message.contains("is not a key of the package"), "{error}");
 }
 
 #[test]

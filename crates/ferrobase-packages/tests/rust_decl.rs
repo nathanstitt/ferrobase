@@ -580,6 +580,27 @@ fn dotted_keys_pass() {
     }
 }
 
+/// K1 (plan mail-2, ruling 2): a key below another key is `manifest_key`, also across config and secrets; a key that
+/// only starts with the same letters passes (the twin).
+#[test]
+fn a_key_below_another_key_is_refused() {
+    const RELAY: KeyDecl = KeyDecl { key: "relay", key_type: ConfigType::String, default: None, description: "R" };
+    const RELAY_HOST: KeyDecl = KeyDecl { key: "relay.host", key_type: ConfigType::String, default: None, description: "H" };
+    const RELAYS_HOST: KeyDecl = KeyDecl { key: "relays.host", key_type: ConfigType::String, default: None, description: "H" };
+    let cases = [
+        PackageDecl { config: &[RELAY, RELAY_HOST], required: &[], ..GOOD },
+        PackageDecl { config: &[RELAY_HOST, RELAY], required: &[], ..GOOD },
+        PackageDecl { config: &[RELAY], secrets: &[RELAY_HOST], required: &[], ..GOOD },
+    ];
+    for decl in &cases {
+        let error = refused(decl);
+        assert_eq!(error.code, "manifest_key", "{error}");
+        assert!(error.message.contains("is below the key"), "{error}");
+    }
+    let manifest = compile_rust(&PackageDecl { config: &[RELAY, RELAYS_HOST], required: &[], ..GOOD }).expect("the twin compiles");
+    assert_eq!(manifest.config.keys().map(String::as_str).collect::<Vec<_>>(), ["relay", "relays.host"]);
+}
+
 /// K4 (plan mail-2, ruling 38): a segment of a top-level path may hold `A-Z`. Each refused path has a twin that compiles.
 #[test]
 fn an_upper_case_path_is_a_path() {

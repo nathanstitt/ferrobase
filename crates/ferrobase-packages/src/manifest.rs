@@ -506,7 +506,9 @@ const MAX_KEY_PARTS: usize = 3;
 /// The most bytes of a setting key.
 const MAX_KEY_BYTES: usize = 48;
 
-/// 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`relay.host`, `queue.perDomain`).
+/// 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`relay.host`, `queue.perDomain`). The same form is
+/// in `is_package_key` of `ferrobase-config` (the registry) and in `hidden_when_of` of `ferrobase-build` (help): neither
+/// crate depends on this one, so a change of the form changes all three.
 fn is_setting_key(key: &str) -> bool {
     key.len() <= MAX_KEY_BYTES
         && key.split('.').count() <= MAX_KEY_PARTS
@@ -562,6 +564,14 @@ pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, se
     }
     if let Some(key) = config.keys().find(|key| secrets.contains_key(*key)) {
         return Err(ctx.err("manifest_key", &format!("secrets.{key}"), "a key is in config and in secrets"));
+    }
+    // The registry refuses this at the start too; the check here shows it at build time (ruling 2 of plan mail-2).
+    let keys: Vec<&String> = config.keys().chain(secrets.keys()).collect();
+    for inner in &keys {
+        if let Some(outer) = keys.iter().find(|outer| inner.strip_prefix(outer.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
+            let message = format!("the key \"{}\" is below the key \"{}\", which holds a value", clip(inner), clip(outer));
+            return Err(ctx.err("manifest_key", "config", message));
+        }
     }
     Ok(())
 }
