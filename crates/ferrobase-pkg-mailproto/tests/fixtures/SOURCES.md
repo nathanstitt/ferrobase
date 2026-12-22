@@ -20,6 +20,7 @@ The signatures and the attachment bytes are not real:
 | `related.eml` | `multipart/related`: an HTML body (no text part) and a `cid` image with no name |
 | `attachments.eml` | `multipart/mixed`: a text part, a PDF, a DOCX and an `.exe` |
 | `forwarded.eml` | Two `message/rfc822` parts: one with a text body, one with a `multipart/mixed` body |
+| `text-parts.eml` | `multipart/mixed`: a text part, a base64 `text/csv` attachment and a `text/html` attachment (Task 12) |
 | `forwarded-b64.eml` | A `message/rfc822` part with `Content-Transfer-Encoding: base64` (plan B6) |
 | `calendar.eml` | `multipart/alternative` with `text/calendar; method=REQUEST` |
 | `charsets.eml` | Text in a charset that does not exist (with bytes that are not UTF-8), ISO-8859-1 and Shift_JIS |

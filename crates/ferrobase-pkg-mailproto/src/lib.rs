@@ -37,6 +37,8 @@ use ferrobase_packages::rust_package::{
 };
 use tokio::io::AsyncWriteExt as _;
 
+use extract::adapter::ExtractAdapter;
+use extract::job::start_extract_task;
 pub use instance::MailInstance;
 pub use registries::{BEFORE_SEND, DELIVERED, EXTRACT, FILTERS};
 pub use settings::{MailSettings, SettingError};
@@ -301,14 +303,25 @@ impl RustPackage for Mail {
     }
 
     /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves each bound listener with the
-    /// placeholder handler and starts the tasks of the instance. The handle stops each task and waits for it, then stops
-    /// each listener.
+    /// placeholder handler and starts the tasks of the instance and the extraction task. The handle stops each task and
+    /// waits for it, then stops each listener.
+    ///
+    /// A context with no convert service stops the start (`mail_no_convert`): the text of an attachment comes only from
+    /// the convert worker (ruling 21), and the server process never parses an attachment.
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         let instance = self.state_for(&cx);
         Box::pin(async move {
             let instance = instance?;
+            let Some(convert) = instance.context().convert().cloned() else {
+                return Err(PackageError {
+                    code: "mail_no_convert",
+                    message: "the context has no convert service: the text of attachments needs the convert worker".to_string(),
+                });
+            };
             let listeners = serve_placeholders(instance.context(), limits_of(&instance.settings))?;
-            let tasks = instance.start_tasks();
+            let mut tasks = instance.start_tasks();
+            let extractor = Arc::new(ExtractAdapter::new(convert, &instance.settings));
+            tasks.push(start_extract_task(&instance, extractor));
             Ok(PackageHandle::new(move || {
                 Box::pin(async move {
                     instance.stop();

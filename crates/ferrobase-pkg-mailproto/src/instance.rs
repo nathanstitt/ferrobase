@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::backfill::backfill_until;
 use crate::dns::{Dns, dns_of};
+use crate::extract::job::ExtractCounts;
 use crate::ids::ClockIds;
 use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
 use crate::rows::{MAILBOXES, USERS, every_row, find_all, text};
@@ -43,6 +44,8 @@ pub struct MailInstance {
     stop: watch::Sender<bool>,
     /// The number of start passes that ended (with or without an error, not stopped).
     passes: watch::Sender<u64>,
+    /// What the extraction task did (Task 12).
+    extract_counts: watch::Sender<ExtractCounts>,
     /// The run state of the reconciler: one run at a time (security T9).
     pub(crate) reconcile: ReconcileGate,
     /// Wakes the hourly task, which then reads the database clock at once (a test moves the test clock, then wakes it).
@@ -103,6 +106,7 @@ impl MailInstance {
             extract_jobs: Mutex::new(Some(extract_jobs)),
             stop,
             passes,
+            extract_counts: watch::Sender::new(ExtractCounts::default()),
             reconcile: ReconcileGate::default(),
             hourly_wake: tokio::sync::Notify::new(),
             html_gates: Mutex::default(),
@@ -236,6 +240,23 @@ impl MailInstance {
     /// True after [`MailInstance::stop`], until the next [`MailInstance::start_tasks`].
     pub(crate) fn stopped(&self) -> bool {
         *self.stop.borrow()
+    }
+
+    /// The stop of the tasks of the instance: it turns true at [`MailInstance::stop`].
+    pub(crate) fn stop_watch(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    /// Changes the counts of the extraction task with `change`.
+    pub(crate) fn count_extract(&self, change: impl FnOnce(&mut ExtractCounts)) {
+        self.extract_counts.send_modify(change);
+    }
+
+    /// What the extraction task did (feature `test-support`): a test waits on it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn extract_counts(&self) -> watch::Receiver<ExtractCounts> {
+        self.extract_counts.subscribe()
     }
 
     /// The number of start passes that ended and were not stopped (feature `test-support`): a test waits on it.

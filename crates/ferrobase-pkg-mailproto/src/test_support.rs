@@ -11,16 +11,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TEST_PUBLIC_URL, TestAuth};
+use ferrobase_convert::service::{BackgroundGate, Convert, ConvertSettings, WorkerCommand};
 use ferrobase_data::files::{FileLimits, FileUrlKey, Files};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
     Authority, CollectionName, Database, DbError, NoServerCode, Op, PackageAccess, PackageName, Peers, Row, ServerCode, User, UserId, Value,
 };
-use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings};
 use ferrobase_packages::package_auth::PackageAuth;
+use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
 use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
-use ferrobase_packages::rust_package::PackageContext;
+use ferrobase_packages::rust_package::{PackageContext, PoolSource};
 use zeroize::Zeroizing;
 
 use crate::DECL;
@@ -116,6 +118,28 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn start_with_managers(settings: &[(&str, &str)], managers: &[&str]) -> MailHarness {
+        MailHarness::build(settings, managers, None, None).await
+    }
+
+    /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
+    /// imports `ferrobase:server`), and whose catalogue has the registry `mailproto.extract`. The context gives the pool.
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_registry(settings: &[(&str, &str)], code: &str) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, Some(code), None).await
+    }
+
+    /// As [`MailHarness::start`], with the convert service [`test_convert`] in the context, so that the package starts.
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_convert(settings: &[(&str, &str)]) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert())).await
+    }
+
+    /// The harness of each constructor.
+    async fn build(settings: &[(&str, &str)], managers: &[&str], registry: Option<&str>, convert: Option<PackageConvert>) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
         let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
         // The server fills the marker at start (plan mail-2, Task 1c); the harness fills it the same way.
@@ -140,10 +164,12 @@ impl MailHarness {
             access: access.clone(),
         };
         let service = auth.auth().clone();
+        let pool = registry.map(|code| registry_pool(&database, code));
+        let pool_source: PoolSource = Arc::new(move || pool.clone());
         let cx = PackageContext::new(
             package.clone(),
             PackageDb::new(database.clone(), scope.clone()),
-            Arc::new(|| None),
+            pool_source,
             settings_map(settings),
             Arc::new(NoSecrets),
             BTreeMap::new(),
@@ -160,6 +186,10 @@ impl MailHarness {
             entries: Arc::new(|| None),
             files: Some(Arc::new(files)),
         });
+        let cx = match convert {
+            Some(convert) => cx.with_convert(convert),
+            None => cx,
+        };
         MailHarness { auth, _files_dir: files_dir, cx: Arc::new(cx), roles: Mutex::default() }
     }
 
@@ -263,3 +293,29 @@ impl MailHarness {
 
 /// The reads that [`MailHarness::break_reads`] makes fail: more than one test makes.
 const BROKEN_READS: usize = 4096;
+
+/// The name of the JS package of [`MailHarness::with_registry`].
+const REGISTRY_APP: &str = "crm";
+
+/// A JS pool of the package [`REGISTRY_APP`] with `code`, whose catalogue has `mailproto.extract`: one shared thread.
+fn registry_pool(database: &Arc<Database>, code: &str) -> Arc<Pool> {
+    let app = PackageName::parse(REGISTRY_APP).expect("the package name");
+    let bundle = Bundle::single(app, code, None, "mailproto-test");
+    let settings = PoolSettings {
+        registries: Catalogue::new(&[crate::EXTRACT]).expect("the catalogue"),
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        ..PoolSettings::default()
+    };
+    Pool::start(bundle, database.schema(), settings).expect("the pool starts")
+}
+
+/// A convert service whose worker never starts (a program that does not exist): the start of the package needs a
+/// convert service, and the tests of the job use [`crate::extract::fake::FakeExtractor`]. `convert.requireLandlock`
+/// keeps its default, true.
+#[must_use]
+pub fn test_convert() -> PackageConvert {
+    let command = WorkerCommand { program: std::path::PathBuf::from("/nonexistent/ferrobase-convert-worker"), args: Vec::new() };
+    PackageConvert::new(Arc::new(Convert::new(ConvertSettings::default(), command)), BackgroundGate::new())
+}

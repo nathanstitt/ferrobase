@@ -2230,6 +2230,7 @@ dependencies = [
  "ammonia",
  "axum",
  "bytes",
+ "data-encoding",
  "ferrobase-auth",
  "ferrobase-build",
  "ferrobase-convert",

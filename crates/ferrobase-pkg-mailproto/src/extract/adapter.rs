@@ -73,7 +73,7 @@ pub enum ExtractFailure {
 }
 
 /// The result of one extraction.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractOutcome {
     /// The text of the part, at most `maxIndexedTextBytes` bytes.
     Text(String),

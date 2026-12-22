@@ -14,6 +14,7 @@ use ferrobase_data::{Database, Options, PackageAccess, PackageName, Peers, Schem
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::rust_package::{BoundListener, PackageContext, RustPackage};
+use ferrobase_pkg_mailproto::test_support::test_convert;
 use ferrobase_pkg_mailproto::{DECL, Mail};
 use serde_json::json;
 use tokio::io::AsyncReadExt as _;
@@ -38,7 +39,7 @@ impl ConnThrottle for AdmitAll {
     }
 }
 
-/// A context of an active `mailproto` on a real database, with `bound`.
+/// A context of an active `mailproto` on a real database, with `bound` and a convert service (the start needs one).
 fn context(bound: BTreeMap<String, BoundListener>) -> (Arc<PackageContext>, tempfile::TempDir) {
     let dir = ferrobase_testlog::private_tempdir();
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
@@ -59,7 +60,8 @@ fn context(bound: BTreeMap<String, BoundListener>) -> (Arc<PackageContext>, temp
         Arc::new(NoSecrets),
         BTreeMap::new(),
     )
-    .with_bound(bound);
+    .with_bound(bound)
+    .with_convert(test_convert());
     (Arc::new(cx), dir)
 }
 

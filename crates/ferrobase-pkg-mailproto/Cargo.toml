@@ -55,6 +55,8 @@ bytes.workspace = true
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 # The transaction of the private statements of a copy (`PackageData::batch_also`, ruling 39).
 rusqlite.workspace = true
+# The base64 bytes of a part in the input of `mailproto.extract` (ruling 25). In Cargo.lock already.
+data-encoding.workspace = true
 # The resolver of `HickoryDns` (spec 12.6).
 hickory-resolver.workspace = true
 # The parse of a message into its index and part list (spec 10.2).
