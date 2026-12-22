@@ -36,13 +36,29 @@ import {
 //   empty setting, no user is a manager.
 // - A field that only the server writes has the write rule `or()`, which no user passes. A collection with no write
 //   rule refuses each client write (only `system()` writes it).
-// - A user who is not signed in reads nothing. A guest reads no row of the shared lists (domains, addresses).
+// - A user who is not signed in reads nothing. A guest reads no row of the shared lists (domains, addresses), and no row
+//   of a mailbox, also with a `members` row (spec 11.3).
+// - Each mailbox has shared state: one `states` row for each message, one `thread_states` row for each thread, and one
+//   set of folders. A `reader` member reads them and writes none of them (spec 9.1). A draft is private to its author:
+//   its message and its state row (`states.user` holds the author) are read only by that author.
+// - The cost of each rule in `exists` (at most 8; a join step counts 2) is in the comment of the rule. `member` costs 3
+//   and `writer` costs 6. `states.update` and `folders.update` are at 8 of 8.
 
 /** A user whose role is a manager role. */
 const manager = () => inList(user.role, [MANAGER_ROLES_MARKER])
 
 /** A signed-in user who is not a guest. */
 const notAGuest = () => ne(user.role, 'guest')
+
+/** A user who is not a guest and is a member of `mailbox` with any role: the read test of the mailbox's rows [3]. */
+function member(mailbox: Operand) {
+    return and(notAGuest(), memberOf(mailbox))
+}
+
+/** A user who is not a guest and is an `owner` or a `member` of `mailbox` (not a `reader`): the write test [6]. */
+function writer(mailbox: Operand) {
+    return and(notAGuest(), or(memberOf(mailbox, 'owner'), memberOf(mailbox, 'member')))
+}
 
 /** The write rule of a field that only the server writes: no user passes it. */
 const serverOnly = { write: () => or() }
@@ -140,7 +156,8 @@ const mailboxes = collection({
     },
     indexes: [{ fields: ['owner'] }],
     rules: {
-        read: (row) => memberOf(row.id),
+        // [3]
+        read: (row) => member(row.id),
         create: (row) => and(manager(), eq(row.kind, 'shared')),
         update: manager,
         delete: (row) => and(manager(), eq(row.kind, 'shared')),
@@ -162,7 +179,8 @@ const members = collection({
     },
     indexes: [{ fields: ['mailbox', 'user', 'group_id'], unique: true }, { fields: ['group_id'] }, { fields: ['user'] }],
     rules: {
-        read: (row) => memberOf(row.mailbox),
+        // [3]
+        read: (row) => member(row.mailbox),
         create: (row) => and(or(manager(), memberOf(row.mailbox, 'owner')), exactlyOne(row.user, row.group_id)),
         // The last-owner guard (ruling 10). An update runs on the stored row and on the new row, and in an update an
         // `exists` on this collection leaves out the row itself: so another owner row of the mailbox must exist, before
@@ -256,34 +274,35 @@ const identities = collection({
 
 const folders = collection({
     fields: {
-        user: relation('users', { required: true, onDelete: 'cascade' }),
         mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
         name: text({ required: true }),
         special: enumOf(['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash']),
-        subscribed: bool({ required: true, default: true }),
     },
+    // The folders are the mailbox's: each member sees the same folders.
     indexes: [
-        { fields: ['user', 'mailbox', 'name'], unique: true },
-        { fields: ['user', 'mailbox', 'special'], unique: true },
+        { fields: ['mailbox', 'name'], unique: true },
+        { fields: ['mailbox', 'special'], unique: true },
     ],
     rules: {
-        read: (row) => eq(row.user, user.id),
-        // The special folders are the server's (ruling 7). A user makes a folder only in a mailbox of which it is a member.
-        create: (row) => and(eq(row.user, user.id), isNull(row.special), memberOf(row.mailbox)),
+        // [3]
+        read: (row) => member(row.mailbox),
+        // The special folders are the server's (ruling 7). [6]
+        create: (row) => and(isNull(row.special), writer(row.mailbox)),
         // A state row and its folder have one mailbox, so a folder that holds state rows keeps its mailbox: on the new
         // row of a move, its state rows are of the old mailbox. (An `exists` condition is only `eq`, so the test is "no
-        // state row, or a state row of this mailbox"; the server never files rows of two mailboxes in one folder.)
+        // state row, or a state row of this mailbox"; the server never files rows of two mailboxes in one folder.) [8]
         update: (row) =>
             and(
-                eq(row.user, user.id),
                 isNull(row.special),
-                memberOf(row.mailbox),
+                writer(row.mailbox),
                 or(
                     not(exists(states, (s) => eq(s.folder, row.id))),
                     exists(states, (s) => and(eq(s.folder, row.id), eq(s.mailbox, row.mailbox)))
                 )
             ),
-        delete: (row) => and(eq(row.user, user.id), isNull(row.special)),
+        // Only an empty folder is deleted: a delete must not take the messages of the other members with it. The
+        // `exists` reads every state row, also a draft of another member (the read rule of `states` does not apply). [7]
+        delete: (row) => and(isNull(row.special), writer(row.mailbox), not(exists(states, (s) => eq(s.folder, row.id)))),
     },
     fieldRules: {
         special: serverOnly,
@@ -302,14 +321,16 @@ const threads = collection({
     },
     indexes: [{ fields: ['mailbox', 'latest_at'] }],
     rules: {
-        read: (row) => memberOf(row.mailbox),
+        // [3]
+        read: (row) => member(row.mailbox),
     },
 })
 
 const messages = collection({
     fields: {
         mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
-        thread: relation('threads', { required: true, onDelete: 'cascade' }),
+        // Null for a draft: a draft gets no thread until it is sent (the send stores a new `out` row).
+        thread: relation('threads', { onDelete: 'cascade' }),
         raw: file({ required: true }),
         size: int({ required: true }),
         direction: enumOf(['in', 'out', 'draft'], { required: true }),
@@ -345,26 +366,27 @@ const messages = collection({
         { fields: ['mailbox', 'message_id'] },
         { fields: ['thread', 'date'] },
         { fields: ['mailbox', 'received_at'] },
-        // A page of the messages of a mailbox in id order (`mailbox = ? AND id > ?`) reads from this index: no sort, and no
-        // read of the messages before the cursor.
-        { fields: ['mailbox', 'id'] },
         { fields: ['raw'] },
     ],
     search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },
     rules: {
-        read: (row) => memberOf(row.mailbox),
+        // A draft is read only by its author (`sent_by`). [3]
+        read: (row) => and(member(row.mailbox), or(ne(row.direction, 'draft'), eq(row.sent_by, user.id))),
     },
 })
 
 const states = collection({
     fields: {
         message: relation('messages', { required: true, onDelete: 'cascade' }),
-        user: relation('users', { required: true, onDelete: 'cascade' }),
+        // The author of a draft; null on each row that is not a draft. The server keeps `user = sent_by` of the message
+        // exactly when its `direction` is `draft`. A nullable field: no `exists` pair names it.
+        user: relation('users', { onDelete: 'cascade' }),
+        // The watched scope of All Mail and Starred (IMAP).
         mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
-        thread: relation('threads', { required: true, onDelete: 'cascade' }),
+        // Null only for a draft.
+        thread: relation('threads', { onDelete: 'cascade' }),
+        // The watched scope of a real folder and of Drafts (IMAP).
         folder: relation('folders', { required: true, onDelete: 'cascade' }),
-        // `<user>:<mailbox>`, set by the server: the watched scope of the virtual folders.
-        user_mailbox: text({ required: true }),
         seen: bool({ required: true, default: false }),
         flagged: bool({ required: true, default: false }),
         answered: bool({ required: true, default: false }),
@@ -376,24 +398,32 @@ const states = collection({
         received_at: date({ required: true }),
     },
     indexes: [
-        { fields: ['message', 'user'], unique: true },
+        { fields: ['message'], unique: true },
         { fields: ['folder', 'received_at'] },
-        { fields: ['user', 'thread'] },
-        { fields: ['user_mailbox'] },
+        { fields: ['mailbox', 'received_at'] },
+        { fields: ['thread'] },
+        { fields: ['user'] },
     ],
     rules: {
-        read: (row) => eq(row.user, user.id),
-        // A field rule cannot use `exists`, so the folder check is here (ruling 54). It runs on the stored row and on the
-        // new row: the folder is one of the user's own, of the same mailbox.
+        // A shared row is read by each member; a draft only by its author. [3]
+        read: (row) => and(member(row.mailbox), or(isNull(row.user), eq(row.user, user.id))),
+        // A field rule cannot use `exists`, so the folder checks are here (ruling 54). They run on the stored row and on
+        // the new row: a writer changes a shared row, and the author changes a draft; the folder is of the same mailbox;
+        // a shared row does not go into Drafts. [8]
         update: (row) =>
-            and(eq(row.user, user.id), exists(folders, (f) => and(eq(f.id, row.folder), eq(f.user, user.id), eq(f.mailbox, row.mailbox)))),
+            and(
+                or(and(isNull(row.user), writer(row.mailbox)), eq(row.user, user.id)),
+                exists(folders, (f) => and(eq(f.id, row.folder), eq(f.mailbox, row.mailbox))),
+                or(not(isNull(row.user)), not(exists(folders, (f) => and(eq(f.id, row.folder), eq(f.special, 'drafts')))))
+            ),
     },
     fieldRules: {
+        // A draft stays in Drafts until it is sent.
+        folder: { write: (row) => isNull(row.user) },
         message: serverOnly,
         user: serverOnly,
         mailbox: serverOnly,
         thread: serverOnly,
-        user_mailbox: serverOnly,
         received_at: serverOnly,
     },
 })
@@ -401,21 +431,21 @@ const states = collection({
 const thread_states = collection({
     fields: {
         thread: relation('threads', { required: true, onDelete: 'cascade' }),
-        user: relation('users', { required: true, onDelete: 'cascade' }),
         mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
         latest_at: date(),
         unread: int({ required: true, default: 0 }),
         total: int({ required: true, default: 0 }),
         flagged: int({ required: true, default: 0 }),
-        // The special names of the folders that hold the user's messages of the thread.
+        // The special names of the folders that hold the messages of the thread.
         folders: text({ required: true, default: '' }),
     },
     indexes: [
-        { fields: ['thread', 'user'], unique: true },
-        { fields: ['user', 'mailbox', 'latest_at'] },
+        { fields: ['thread'], unique: true },
+        { fields: ['mailbox', 'latest_at'] },
     ],
     rules: {
-        read: (row) => eq(row.user, user.id),
+        // [3]
+        read: (row) => member(row.mailbox),
     },
 })
 
@@ -435,7 +465,8 @@ const deliveries = collection({
     },
     indexes: [{ fields: ['message', 'recipient'], unique: true }, { fields: ['mailbox'] }],
     rules: {
-        read: (row) => memberOf(row.mailbox),
+        // [3]
+        read: (row) => member(row.mailbox),
     },
 })
 

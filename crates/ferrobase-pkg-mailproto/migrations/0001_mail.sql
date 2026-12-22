@@ -60,13 +60,11 @@ CREATE TABLE "mailproto_folders" (
     "mailbox" TEXT NOT NULL REFERENCES "mailproto_mailboxes"("id") ON DELETE CASCADE,
     "name" TEXT NOT NULL,
     "special" TEXT CONSTRAINT "ck_mailproto_folders_special" CHECK ("special" IN ('inbox', 'sent', 'drafts', 'archive', 'junk', 'trash')),
-    "subscribed" INTEGER NOT NULL DEFAULT 1 CONSTRAINT "ck_mailproto_folders_subscribed" CHECK ("subscribed" IN (0, 1)),
-    "user" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
     "_version" INTEGER NOT NULL DEFAULT 1,
     "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;
-CREATE UNIQUE INDEX "ix_mailproto_folders:user,mailbox,name" ON "mailproto_folders" ("user", "mailbox", "name");
-CREATE UNIQUE INDEX "ix_mailproto_folders:user,mailbox,special" ON "mailproto_folders" ("user", "mailbox", "special");
+CREATE UNIQUE INDEX "ix_mailproto_folders:mailbox,name" ON "mailproto_folders" ("mailbox", "name");
+CREATE UNIQUE INDEX "ix_mailproto_folders:mailbox,special" ON "mailproto_folders" ("mailbox", "special");
 CREATE INDEX "ix_mailproto_folders:_seq" ON "mailproto_folders" ("_seq");
 CREATE TABLE "mailproto_identities" (
     "id" TEXT PRIMARY KEY NOT NULL,
@@ -135,7 +133,7 @@ CREATE TABLE "mailproto_messages" (
     "size" INTEGER NOT NULL CONSTRAINT "ck_mailproto_messages_size" CHECK ("size" BETWEEN -9007199254740991 AND 9007199254740991),
     "snippet" TEXT,
     "subject" TEXT,
-    "thread" TEXT NOT NULL REFERENCES "mailproto_threads"("id") ON DELETE CASCADE,
+    "thread" TEXT REFERENCES "mailproto_threads"("id") ON DELETE CASCADE,
     "to_text" TEXT,
     "verdict" TEXT,
     "_version" INTEGER NOT NULL DEFAULT 1,
@@ -145,7 +143,6 @@ CREATE TABLE "mailproto_messages" (
 CREATE INDEX "ix_mailproto_messages:mailbox,message_id" ON "mailproto_messages" ("mailbox", "message_id");
 CREATE INDEX "ix_mailproto_messages:thread,date" ON "mailproto_messages" ("thread", "date");
 CREATE INDEX "ix_mailproto_messages:mailbox,received_at" ON "mailproto_messages" ("mailbox", "received_at");
-CREATE INDEX "ix_mailproto_messages:mailbox,id" ON "mailproto_messages" ("mailbox", "id");
 CREATE INDEX "ix_mailproto_messages:raw" ON "mailproto_messages" ("raw");
 CREATE INDEX "ix_mailproto_messages:_seq" ON "mailproto_messages" ("_seq");
 CREATE VIRTUAL TABLE "_mailproto_messages:fts" USING fts5(
@@ -189,16 +186,16 @@ CREATE TABLE "mailproto_states" (
     "message" TEXT NOT NULL REFERENCES "mailproto_messages"("id") ON DELETE CASCADE,
     "received_at" INTEGER NOT NULL CONSTRAINT "ck_mailproto_states_received_at" CHECK ("received_at" BETWEEN -8640000000000000 AND 8640000000000000),
     "seen" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_mailproto_states_seen" CHECK ("seen" IN (0, 1)),
-    "thread" TEXT NOT NULL REFERENCES "mailproto_threads"("id") ON DELETE CASCADE,
-    "user" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
-    "user_mailbox" TEXT NOT NULL,
+    "thread" TEXT REFERENCES "mailproto_threads"("id") ON DELETE CASCADE,
+    "user" TEXT REFERENCES "users"("id") ON DELETE CASCADE,
     "_version" INTEGER NOT NULL DEFAULT 1,
     "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;
-CREATE UNIQUE INDEX "ix_mailproto_states:message,user" ON "mailproto_states" ("message", "user");
+CREATE UNIQUE INDEX "ix_mailproto_states:message" ON "mailproto_states" ("message");
 CREATE INDEX "ix_mailproto_states:folder,received_at" ON "mailproto_states" ("folder", "received_at");
-CREATE INDEX "ix_mailproto_states:user,thread" ON "mailproto_states" ("user", "thread");
-CREATE INDEX "ix_mailproto_states:user_mailbox" ON "mailproto_states" ("user_mailbox");
+CREATE INDEX "ix_mailproto_states:mailbox,received_at" ON "mailproto_states" ("mailbox", "received_at");
+CREATE INDEX "ix_mailproto_states:thread" ON "mailproto_states" ("thread");
+CREATE INDEX "ix_mailproto_states:user" ON "mailproto_states" ("user");
 CREATE INDEX "ix_mailproto_states:_seq" ON "mailproto_states" ("_seq");
 CREATE TABLE "mailproto_thread_states" (
     "id" TEXT PRIMARY KEY NOT NULL,
@@ -209,12 +206,11 @@ CREATE TABLE "mailproto_thread_states" (
     "thread" TEXT NOT NULL REFERENCES "mailproto_threads"("id") ON DELETE CASCADE,
     "total" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_mailproto_thread_states_total" CHECK ("total" BETWEEN -9007199254740991 AND 9007199254740991),
     "unread" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_mailproto_thread_states_unread" CHECK ("unread" BETWEEN -9007199254740991 AND 9007199254740991),
-    "user" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
     "_version" INTEGER NOT NULL DEFAULT 1,
     "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;
-CREATE UNIQUE INDEX "ix_mailproto_thread_states:thread,user" ON "mailproto_thread_states" ("thread", "user");
-CREATE INDEX "ix_mailproto_thread_states:user,mailbox,latest_at" ON "mailproto_thread_states" ("user", "mailbox", "latest_at");
+CREATE UNIQUE INDEX "ix_mailproto_thread_states:thread" ON "mailproto_thread_states" ("thread");
+CREATE INDEX "ix_mailproto_thread_states:mailbox,latest_at" ON "mailproto_thread_states" ("mailbox", "latest_at");
 CREATE INDEX "ix_mailproto_thread_states:_seq" ON "mailproto_thread_states" ("_seq");
 CREATE TABLE "mailproto_threads" (
     "id" TEXT PRIMARY KEY NOT NULL,
@@ -268,32 +264,31 @@ CREATE TABLE "_mailproto_queue_rcpts" (
 ) STRICT;
 CREATE INDEX "_mailproto_queue_rcpts_status_next_at" ON "_mailproto_queue_rcpts" ("status", "next_at");
 CREATE INDEX "_mailproto_queue_rcpts_domain" ON "_mailproto_queue_rcpts" ("domain");
+-- The IMAP UID maps of each mailbox (spec 18.4). The map keys: `<folder id>` for each real folder except Drafts;
+-- `all:<mailbox>` and `starred:<mailbox>` (no drafts); `drafts:<mailbox>:<user>` (one for each author).
 CREATE TABLE "_mailproto_imap_folders" (
-    "user" TEXT NOT NULL,
-    "folder" TEXT NOT NULL,
+    "map" TEXT NOT NULL PRIMARY KEY,
+    "mailbox" TEXT NOT NULL,
     "uid_validity" INTEGER NOT NULL,
     "uid_next" INTEGER NOT NULL,
     "synced_seq" INTEGER NOT NULL DEFAULT 0,
-    "database_id" INTEGER NOT NULL,
-    PRIMARY KEY ("user", "folder")
+    "database_id" INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE "_mailproto_imap_uids" (
-    "user" TEXT NOT NULL,
-    "folder" TEXT NOT NULL,
+    "map" TEXT NOT NULL,
     "uid" INTEGER NOT NULL,
     "state" TEXT NOT NULL,
     "message" TEXT NOT NULL,
     "modseq" INTEGER NOT NULL,
-    PRIMARY KEY ("user", "folder", "uid"),
-    UNIQUE ("user", "folder", "state")
+    PRIMARY KEY ("map", "uid"),
+    UNIQUE ("map", "state")
 ) STRICT;
 CREATE TABLE "_mailproto_imap_vanished" (
-    "user" TEXT NOT NULL,
-    "folder" TEXT NOT NULL,
+    "map" TEXT NOT NULL,
     "uid" INTEGER NOT NULL,
     "modseq" INTEGER NOT NULL,
     "at" INTEGER NOT NULL,
-    PRIMARY KEY ("user", "folder", "uid")
+    PRIMARY KEY ("map", "uid")
 ) STRICT;
 CREATE TABLE "_mailproto_send_log" (
     "user" TEXT NOT NULL,

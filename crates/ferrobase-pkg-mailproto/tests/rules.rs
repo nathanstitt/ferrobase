@@ -1,14 +1,21 @@
-//! The rules of the collections of `mailproto` (plan mail-2, Task 3; spec 9.1 and 9.2; rulings 7-11, 49, 53 and 54). Each
-//! test starts a `MailHarness` with the fixture of this file: the users `ann` (admin, a manager), `bob`, `cat`, `dan`
-//! (members) and `eve` (a guest); the core group `team` with `bob`; a shared mailbox `support` with `ann` an owner (a
-//! direct row), `team` a member (a group row) and `cat` a reader (a direct row); a shared mailbox `sales` of which `ann`
-//! is an owner and `bob` a member; one message of `support` with its thread, its delivery, and a state row and an inbox
-//! for each member of `support`. The fixture rows are written with `system()`.
+//! The rules of the collections of `mailproto` (plan mail-2, Task 3 and task S2; spec 9.1, 9.2 and 11.3; rulings 7-11, 49,
+//! 53 and 54; shared-state choices A1, A2 and A4). Each test starts a `MailHarness` with the fixture of this file: the
+//! users `ann` (admin, a manager), `bob`, `cat`, `dan` (members) and `eve` (a guest); the core group `team` with `bob`; a
+//! shared mailbox `support` with `ann` an owner (a direct row), `team` a member (a group row), `cat` a reader (a direct
+//! row) and `eve` a member (a direct row, but a guest); a shared mailbox `sales` of which `ann` is an owner and `bob` a
+//! member. `support` has the folders Inbox, Drafts and Archive, one received message with its thread, its delivery, its
+//! one shared state row and its one `thread_states` row, and one draft of `bob` (no thread) with its private state row.
+//! `sales` has an Inbox. The fixture rows are written with `system()`.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Each "refused" case has a twin that passes.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
 
-use ferrobase_data::{Authority, CollectionName, Op, Row, Value, test_id};
+use ferrobase_data::departures::WatchError;
+use ferrobase_data::{
+    Authority, CollectionName, Field, Op, Operand, Row, RowRule, RuleTree, Scalar, ThroughOperand, UserValue, Value, test_id,
+};
 use ferrobase_packages::package_data::{DataError, PackageData};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
 
@@ -51,7 +58,7 @@ struct Fx {
     domain: String,
     support: String,
     sales: String,
-    /// The `members` rows of `support`: `ann` (owner), `team` (member), `cat` (reader).
+    /// The `members` rows of `support`: `ann` (owner), `team` (member), `cat` (reader), `eve` (member, a guest).
     member_ann: String,
     member_cat: String,
     address_support: String,
@@ -59,12 +66,19 @@ struct Fx {
     thread: String,
     message: String,
     delivery: String,
-    /// The inbox of each user of `support`, by user id.
-    inbox: BTreeMap<String, String>,
-    /// The archive of `bob` in `support`.
-    archive_bob: String,
-    /// The state row of each user of `support`, by user id.
-    state: BTreeMap<String, String>,
+    /// The folders of `support`.
+    inbox: String,
+    drafts: String,
+    archive: String,
+    /// The inbox of `sales`.
+    inbox_sales: String,
+    /// The one state row of `message` (shared: no user).
+    state: String,
+    /// The one `thread_states` row of `thread`.
+    thread_state: String,
+    /// The draft of `bob` in `support` (no thread) and its state row (user `bob`).
+    draft: String,
+    draft_state: String,
 }
 
 impl Fx {
@@ -91,7 +105,7 @@ impl Fx {
         files.put(None, "message.eml", Some("message/rfc822"), rx, None).await.expect("the file").id
     }
 
-    /// The fields of a message of `support` with the raw file `raw`.
+    /// The fields of a received message of `support` with the raw file `raw`.
     fn message_row(&self, id: &str, raw: &str) -> Row {
         row(&[
             ("id", text(id)),
@@ -101,6 +115,18 @@ impl Fx {
             ("size", Value::Int(17)),
             ("direction", text("in")),
             ("subject", text("hello")),
+            ("received_at", Value::Int(AT)),
+        ])
+    }
+
+    /// The fields of the shared state row `id` of `message` in `folder` of `support`.
+    fn state_row(&self, id: &str, message: &str, folder: &str) -> Row {
+        row(&[
+            ("id", text(id)),
+            ("message", text(message)),
+            ("mailbox", text(&self.support)),
+            ("thread", text(&self.thread)),
+            ("folder", text(folder)),
             ("received_at", Value::Int(AT)),
         ])
     }
@@ -116,7 +142,7 @@ async fn fixture_with(h: MailHarness) -> Fx {
     let cat = h.make_user("cat", "member");
     let dan = h.make_user("dan", "member");
     let eve = h.make_user("eve", "guest");
-    let mut fx = Fx {
+    let fx = Fx {
         h,
         ann,
         bob,
@@ -135,9 +161,14 @@ async fn fixture_with(h: MailHarness) -> Fx {
         thread: test_id("thread"),
         message: test_id("message"),
         delivery: test_id("delivery"),
-        inbox: BTreeMap::new(),
-        archive_bob: test_id("arch-bob"),
-        state: BTreeMap::new(),
+        inbox: test_id("f-inbox"),
+        drafts: test_id("f-drafts"),
+        archive: test_id("f-archive"),
+        inbox_sales: test_id("fs-inbox"),
+        state: test_id("st-shared"),
+        thread_state: test_id("ts"),
+        draft: test_id("d-bob"),
+        draft_state: test_id("st-draft"),
     };
     fx.core_insert("user_groups", &[("id", text(&fx.team)), ("name", text("team"))]);
     fx.core_insert("group_members", &[("id", text(&fx.team_bob)), ("group_id", text(&fx.team)), ("user", text(&fx.bob))]);
@@ -155,15 +186,23 @@ async fn fixture_with(h: MailHarness) -> Fx {
         &[("id", text(&test_id("m-team"))), ("mailbox", text(&fx.support)), ("group_id", text(&fx.team)), ("role", text("member"))],
     );
     insert(MEMBERS, &[("id", text(&fx.member_cat)), ("mailbox", text(&fx.support)), ("user", text(&fx.cat)), ("role", text("reader"))]);
+    insert(MEMBERS, &[("id", text(&test_id("m-eve"))), ("mailbox", text(&fx.support)), ("user", text(&fx.eve)), ("role", text("member"))]);
     insert(MEMBERS, &[("id", text(&test_id("ms-ann"))), ("mailbox", text(&fx.sales)), ("user", text(&fx.ann)), ("role", text("owner"))]);
     insert(MEMBERS, &[("id", text(&test_id("ms-bob"))), ("mailbox", text(&fx.sales)), ("user", text(&fx.bob)), ("role", text("member"))]);
     for (id, local, mailbox) in [(&fx.address_support, "support", &fx.support), (&fx.address_sales, "sales", &fx.sales)] {
         insert(ADDRESSES, &[("id", text(id)), ("local_part", text(local)), ("domain", text(&fx.domain)), ("mailbox", text(mailbox))]);
     }
+    for (id, mailbox, name, special) in [
+        (&fx.inbox, &fx.support, "Inbox", "inbox"),
+        (&fx.drafts, &fx.support, "Drafts", "drafts"),
+        (&fx.archive, &fx.support, "Archive", "archive"),
+        (&fx.inbox_sales, &fx.sales, "Inbox", "inbox"),
+    ] {
+        insert(FOLDERS, &[("id", text(id)), ("mailbox", text(mailbox)), ("name", text(name)), ("special", text(special))]);
+    }
     insert(THREADS, &[("id", text(&fx.thread)), ("mailbox", text(&fx.support)), ("subject", text("hello")), ("latest_at", Value::Int(AT))]);
     let raw = fx.put_file(b"Subject: hello\r\n\r\n").await;
-    let message = fx.message_row(&fx.message, &raw);
-    system.insert(MESSAGES, message).expect("the message");
+    system.insert(MESSAGES, fx.message_row(&fx.message, &raw)).expect("the message");
     insert(
         DELIVERIES,
         &[
@@ -174,42 +213,43 @@ async fn fixture_with(h: MailHarness) -> Fx {
             ("status", text("delivered")),
         ],
     );
-    for (name, user) in [("ann", fx.ann.clone()), ("bob", fx.bob.clone()), ("cat", fx.cat.clone())] {
-        let (inbox, state) = (test_id(&format!("in-{name}")), test_id(&format!("st-{name}")));
-        insert(
-            FOLDERS,
-            &[
-                ("id", text(&inbox)),
-                ("user", text(&user)),
-                ("mailbox", text(&fx.support)),
-                ("name", text("Inbox")),
-                ("special", text("inbox")),
-            ],
-        );
-        insert(
-            STATES,
-            &[
-                ("id", text(&state)),
-                ("message", text(&fx.message)),
-                ("user", text(&user)),
-                ("mailbox", text(&fx.support)),
-                ("thread", text(&fx.thread)),
-                ("folder", text(&inbox)),
-                ("user_mailbox", text(&format!("{user}:{}", fx.support))),
-                ("received_at", Value::Int(AT)),
-            ],
-        );
-        fx.inbox.insert(user.clone(), inbox);
-        fx.state.insert(user, state);
-    }
+    system.insert(STATES, fx.state_row(&fx.state, &fx.message, &fx.inbox)).expect("the shared state");
     insert(
-        FOLDERS,
+        THREAD_STATES,
         &[
-            ("id", text(&fx.archive_bob)),
+            ("id", text(&fx.thread_state)),
+            ("thread", text(&fx.thread)),
+            ("mailbox", text(&fx.support)),
+            ("latest_at", Value::Int(AT)),
+            ("unread", Value::Int(1)),
+            ("total", Value::Int(1)),
+            ("folders", text("inbox")),
+        ],
+    );
+    let draft_raw = fx.put_file(b"Subject: draft\r\n\r\n").await;
+    insert(
+        MESSAGES,
+        &[
+            ("id", text(&fx.draft)),
+            ("mailbox", text(&fx.support)),
+            ("raw", text(&draft_raw)),
+            ("size", Value::Int(17)),
+            ("direction", text("draft")),
+            ("sent_by", text(&fx.bob)),
+            ("subject", text("draft")),
+            ("received_at", Value::Int(AT)),
+        ],
+    );
+    insert(
+        STATES,
+        &[
+            ("id", text(&fx.draft_state)),
+            ("message", text(&fx.draft)),
             ("user", text(&fx.bob)),
             ("mailbox", text(&fx.support)),
-            ("name", text("Archive")),
-            ("special", text("archive")),
+            ("folder", text(&fx.drafts)),
+            ("draft", Value::Bool(true)),
+            ("received_at", Value::Int(AT)),
         ],
     );
     drop(system);
@@ -222,14 +262,41 @@ fn reads_support(fx: &Fx, data: &PackageData) -> [bool; 4] {
         .map(|(collection, id)| data.get(collection, id).expect("a read").is_some())
 }
 
+/// True when `data` reads the shared state row, the `thread_states` row, the inbox and the received message.
+fn reads_shared(fx: &Fx, data: &PackageData) -> [bool; 4] {
+    [(STATES, &fx.state), (THREAD_STATES, &fx.thread_state), (FOLDERS, &fx.inbox), (MESSAGES, &fx.message)]
+        .map(|(collection, id)| data.get(collection, id).expect("a read").is_some())
+}
+
+/// The ids of the rows of `collection` that `data` finds with no filter.
+fn found_ids(data: &PackageData, collection: &str) -> BTreeSet<String> {
+    data.find(collection, None, &[], None)
+        .expect("a find")
+        .iter()
+        .filter_map(|found| match found.get("id") {
+            Some(Value::Text(id)) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn refused<T: std::fmt::Debug>(result: Result<T, DataError>, what: &str) {
     assert_eq!(result.expect_err(what), DataError::Rule, "{what}");
+}
+
+fn not_found<T: std::fmt::Debug>(result: Result<T, DataError>, what: &str) {
+    assert_eq!(result.expect_err(what), DataError::NotFound, "{what}");
 }
 
 fn passed<T>(result: Result<T, DataError>, what: &str) {
     if let Err(error) = result {
         panic!("{what}: {error}");
     }
+}
+
+/// The stored value of `field` of the row `id` of `collection`.
+fn stored(fx: &Fx, collection: &str, id: &str, field: &str) -> Option<Value> {
+    fx.system().get(collection, id).expect("a read").expect("the row").get(field).cloned()
 }
 
 /// R1: a member through a group (`bob`) and a reader (`cat`) read the message, the thread, the mailbox and the delivery
@@ -244,7 +311,7 @@ async fn members_read_and_others_do_not() {
     let members = fx.user(&fx.dan).find(MEMBERS, None, &[], None).expect("a find");
     assert!(members.is_empty(), "dan reads no member row: {members:?}");
     let members = fx.user(&fx.cat).find(MEMBERS, None, &[], None).expect("a find");
-    assert_eq!(members.len(), 3, "cat reads the three member rows of support: {members:?}");
+    assert_eq!(members.len(), 4, "cat reads the four member rows of support: {members:?}");
 
     let domains = fx.user(&fx.eve).find(DOMAINS, None, &[], None).expect("a find");
     assert!(domains.is_empty(), "a guest reads no domain: {domains:?}");
@@ -253,16 +320,8 @@ async fn members_read_and_others_do_not() {
     let addresses = fx.user(&fx.eve).find(ADDRESSES, None, &[], None).expect("a find");
     assert!(addresses.is_empty(), "a guest reads no address: {addresses:?}");
     assert!(fx.user(&fx.eve).get(ADDRESSES, &fx.address_support).expect("a read").is_none(), "a guest reads no address by id");
-    let addresses = fx.user(&fx.dan).find(ADDRESSES, None, &[], None).expect("a find");
-    let ids: std::collections::BTreeSet<_> = addresses
-        .iter()
-        .filter_map(|address| match address.get("id") {
-            Some(Value::Text(id)) => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    let expected = std::collections::BTreeSet::from([fx.address_support.clone(), fx.address_sales.clone()]);
-    assert_eq!(ids, expected, "a member reads each address");
+    let expected = BTreeSet::from([fx.address_support.clone(), fx.address_sales.clone()]);
+    assert_eq!(found_ids(&fx.user(&fx.dan), ADDRESSES), expected, "a member reads each address");
     assert!(fx.user(&fx.dan).get(ADDRESSES, &fx.address_support).expect("a read").is_some(), "a member reads an address by id");
 }
 
@@ -282,25 +341,8 @@ async fn a_group_member_who_leaves_loses_the_mailbox() {
     assert!(members.iter().all(|member| member.get("mailbox") != Some(&text(&fx.support))), "{members:?}");
 }
 
-/// R3: a state row is its user's own. `bob` sets `seen` on his row, and not on `cat`'s (which he cannot read). He moves his
-/// row to his own archive, and not to a folder of `cat`. He cannot change the `message` of his row.
-#[tokio::test]
-async fn states_are_the_users_own() {
-    let fx = fixture().await;
-    let bob = fx.user(&fx.bob);
-    let (own, cats) = (&fx.state[&fx.bob], &fx.state[&fx.cat]);
-    passed(bob.update(STATES, own, row(&[("seen", Value::Bool(true))]), None), "bob sets seen on his row");
-    assert_eq!(bob.update(STATES, cats, row(&[("seen", Value::Bool(true))]), None).expect_err("cat's row"), DataError::NotFound);
-    refused(bob.update(STATES, own, row(&[("folder", text(&fx.inbox[&fx.cat]))]), None), "a folder of cat");
-    passed(bob.update(STATES, own, row(&[("folder", text(&fx.archive_bob))]), None), "his own archive");
-    refused(bob.update(STATES, own, row(&[("message", text(&test_id("other")))]), None), "the message of his row");
-    let stored = fx.system().get(STATES, own).expect("a read").expect("the row");
-    assert_eq!(stored.get("folder"), Some(&text(&fx.archive_bob)));
-    assert_eq!(stored.get("message"), Some(&text(&fx.message)));
-}
-
-/// R4: a reader cannot change the mailbox data: `cat` cannot set the display name of `support` or add a member; she can
-/// change the flags of her own state row. The twins: `ann` (a manager) sets the display name and adds a member.
+/// R4: a reader cannot change the mailbox data: `cat` cannot set the display name of `support` or add a member. The
+/// twins: `ann` (a manager) sets the display name and adds a member.
 #[tokio::test]
 async fn a_reader_cannot_change_the_mailbox() {
     let fx = fixture().await;
@@ -308,7 +350,6 @@ async fn a_reader_cannot_change_the_mailbox() {
     refused(cat.update(MAILBOXES, &fx.support, row(&[("display_name", text("Help"))]), None), "cat sets the display name");
     let new_member = |id: &str| row(&[("id", text(id)), ("mailbox", text(&fx.support)), ("user", text(&fx.dan)), ("role", text("member"))]);
     refused(cat.insert(MEMBERS, new_member(&test_id("m-dan-1"))), "cat adds a member");
-    passed(cat.update(STATES, &fx.state[&fx.cat], row(&[("flagged", Value::Bool(true))]), None), "cat flags her row");
 
     let ann = fx.user(&fx.ann);
     passed(ann.update(MAILBOXES, &fx.support, row(&[("display_name", text("Help"))]), None), "ann sets the display name");
@@ -372,9 +413,9 @@ async fn the_last_owner_is_kept() {
     assert!(fx.system().get(MEMBERS, own).expect("a read").is_none());
 }
 
-/// R7 (fact B5): no client inserts a message, a thread, a thread state, a delivery or a state row (no create rule).
-/// `system()` inserts a message with a `raw` file id, and the write attaches the file to the row. A relation to the core
-/// `user_groups` is accepted.
+/// R7 (fact B5): no client inserts a message, a thread, a thread state, a delivery or a state row (no create rule), and
+/// no client deletes a state row. `system()` inserts a message with a `raw` file id, and the write attaches the file to
+/// the row. A relation to the core `user_groups` is accepted.
 #[tokio::test]
 async fn server_fields_and_files() {
     let fx = fixture().await;
@@ -383,10 +424,7 @@ async fn server_fields_and_files() {
     refused(ann.insert(MESSAGES, fx.message_row(&test_id("msg-ann"), &raw)), "a client message");
     refused(ann.insert(THREADS, row(&[("id", text(&test_id("th-ann"))), ("mailbox", text(&fx.support))])), "a client thread");
     refused(
-        ann.insert(
-            THREAD_STATES,
-            row(&[("id", text(&test_id("ts-ann"))), ("thread", text(&fx.thread)), ("user", text(&fx.ann)), ("mailbox", text(&fx.support))]),
-        ),
+        ann.insert(THREAD_STATES, row(&[("id", text(&test_id("ts-ann"))), ("thread", text(&fx.thread)), ("mailbox", text(&fx.support))])),
         "a client thread state",
     );
     refused(
@@ -402,13 +440,9 @@ async fn server_fields_and_files() {
         ),
         "a client delivery",
     );
-    let own_state = fx.system().get(STATES, &fx.state[&fx.ann]).expect("a read").expect("the row");
-    let mut state = own_state.clone();
-    state.insert("id".into(), text(&test_id("st-ann-2")));
-    state.retain(|key, _| !key.starts_with('_'));
-    refused(ann.delete(STATES, &fx.state[&fx.ann], None), "a client delete of a state row");
-    fx.system().delete(STATES, &fx.state[&fx.ann], None).expect("the server deletes the row");
-    refused(ann.insert(STATES, state), "a client state");
+    refused(ann.delete(STATES, &fx.state, None), "a client delete of a state row");
+    fx.system().delete(STATES, &fx.state, None).expect("the server deletes the row");
+    refused(ann.insert(STATES, fx.state_row(&test_id("st-ann"), &fx.message, &fx.inbox)), "a client state");
 
     let id = test_id("msg-sys");
     passed(fx.system().insert(MESSAGES, fx.message_row(&id, &raw)), "the server inserts a message");
@@ -477,34 +511,28 @@ async fn rule_addresses_are_server_only() {
     passed(bob.update(IDENTITIES, &own, row(&[("display_name", text("Bob"))]), None), "bob renames his identity");
 }
 
-/// R10: a folder and a profile are their user's own. A member makes, renames and deletes a folder with no special name in
-/// a mailbox of which it is a member; a special folder is the server's; a user who is not a member makes no folder there.
-/// A user sets `notify` and a default identity of their own; only a manager sets `email_name`; another user reads no
-/// profile of the user.
+/// R10: the folders are the mailbox's. A writer (`bob`, a member through `team`) makes, renames and deletes a folder with
+/// no special name; another writer (`ann`) renames it too; a special folder is the server's; a user who is not a member
+/// makes no folder there. A user sets `notify` and a default identity of their own; only a manager sets `email_name`;
+/// another user reads no profile of the user.
 #[tokio::test]
-async fn folders_and_profiles_are_the_users_own() {
+async fn folders_are_the_mailboxs_and_profiles_the_users() {
     let fx = fixture().await;
-    let (bob, cat, dan) = (fx.user(&fx.bob), fx.user(&fx.cat), fx.user(&fx.dan));
-    let folder = |id: &str, user: &str, special: Option<&str>| {
-        row(&[
-            ("id", text(id)),
-            ("user", text(user)),
-            ("mailbox", text(&fx.support)),
-            ("name", text(id)),
-            ("special", special.map_or(Value::Null, text)),
-        ])
+    let (bob, dan) = (fx.user(&fx.bob), fx.user(&fx.dan));
+    let folder = |id: &str, special: Option<&str>| {
+        row(&[("id", text(id)), ("mailbox", text(&fx.support)), ("name", text(id)), ("special", special.map_or(Value::Null, text))])
     };
     let own = test_id("f-bob");
-    passed(bob.insert(FOLDERS, folder(&own, &fx.bob, None)), "bob makes a folder");
-    refused(bob.insert(FOLDERS, folder(&test_id("f-bob-t"), &fx.bob, Some("trash"))), "bob makes a special folder");
-    refused(bob.insert(FOLDERS, folder(&test_id("f-bob-c"), &fx.cat, None)), "bob makes a folder of cat");
-    refused(dan.insert(FOLDERS, folder(&test_id("f-dan"), &fx.dan, None)), "dan is no member of support");
-    passed(bob.update(FOLDERS, &own, row(&[("name", text("Projects")), ("subscribed", Value::Bool(false))]), None), "bob renames it");
+    passed(bob.insert(FOLDERS, folder(&own, None)), "bob makes a folder");
+    refused(bob.insert(FOLDERS, folder(&test_id("f-bob-t"), Some("trash"))), "bob makes a special folder");
+    refused(dan.insert(FOLDERS, folder(&test_id("f-dan"), None)), "dan is no member of support");
+    passed(bob.update(FOLDERS, &own, row(&[("name", text("Projects"))]), None), "bob renames it");
+    passed(fx.user(&fx.ann).update(FOLDERS, &own, row(&[("name", text("Work"))]), None), "ann renames the folder of the mailbox");
     refused(bob.update(FOLDERS, &own, row(&[("special", text("junk"))]), None), "bob makes it special");
-    refused(bob.update(FOLDERS, &fx.archive_bob, row(&[("name", text("Old"))]), None), "bob renames his archive");
-    refused(bob.delete(FOLDERS, &fx.archive_bob, None), "bob deletes his archive");
-    assert_eq!(cat.delete(FOLDERS, &own, None).expect_err("cat cannot read it"), DataError::NotFound);
-    passed(bob.delete(FOLDERS, &own, None), "bob deletes his folder");
+    refused(bob.update(FOLDERS, &fx.archive, row(&[("name", text("Old"))]), None), "bob renames the archive");
+    refused(bob.delete(FOLDERS, &fx.archive, None), "bob deletes the archive");
+    not_found(dan.delete(FOLDERS, &own, None), "dan cannot read it");
+    passed(bob.delete(FOLDERS, &own, None), "bob deletes the folder");
 
     let system = fx.system();
     let (profile, identity_bob, identity_cat) = (test_id("p-bob"), test_id("id-bob"), test_id("id-cat"));
@@ -523,23 +551,22 @@ async fn folders_and_profiles_are_the_users_own() {
 }
 
 /// R11: a folder that holds states keeps its mailbox (each state row and its folder have one mailbox). `bob` cannot move
-/// a folder that holds his state to `sales`, of which he is a member. The twins: he renames that folder, and he moves an
-/// empty folder to `sales`.
+/// a folder that holds the shared state to `sales`, of which he is a member. The twins: he renames that folder, and he
+/// moves an empty folder to `sales`.
 #[tokio::test]
 async fn a_folder_with_states_keeps_its_mailbox() {
     let fx = fixture().await;
     let bob = fx.user(&fx.bob);
-    let folder = |id: &str| row(&[("id", text(id)), ("user", text(&fx.bob)), ("mailbox", text(&fx.support)), ("name", text(id))]);
+    let folder = |id: &str| row(&[("id", text(id)), ("mailbox", text(&fx.support)), ("name", text(id))]);
     let (full, empty) = (test_id("f-full"), test_id("f-empty"));
     passed(bob.insert(FOLDERS, folder(&full)), "bob makes a folder");
     passed(bob.insert(FOLDERS, folder(&empty)), "bob makes a second folder");
-    passed(bob.update(STATES, &fx.state[&fx.bob], row(&[("folder", text(&full))]), None), "bob files his state in it");
+    passed(bob.update(STATES, &fx.state, row(&[("folder", text(&full))]), None), "bob files the state in it");
     refused(bob.update(FOLDERS, &full, row(&[("mailbox", text(&fx.sales))]), None), "a folder with a state moves to sales");
     passed(bob.update(FOLDERS, &full, row(&[("name", text("Projects"))]), None), "bob renames the folder with a state");
     passed(bob.update(FOLDERS, &empty, row(&[("mailbox", text(&fx.sales))]), None), "an empty folder moves to sales");
-    let stored = fx.system().get(FOLDERS, &full).expect("a read").expect("the row");
-    assert_eq!(stored.get("mailbox"), Some(&text(&fx.support)));
-    assert_eq!(stored.get("name"), Some(&text("Projects")));
+    assert_eq!(stored(&fx, FOLDERS, &full, "mailbox"), Some(text(&fx.support)));
+    assert_eq!(stored(&fx, FOLDERS, &full, "name"), Some(text("Projects")));
 }
 
 /// R12 (ruling of fix round 1): an owner of a shared mailbox who is not a manager (`fay`) makes and changes an address of
@@ -567,8 +594,7 @@ async fn an_owner_makes_no_reserved_address() {
         refused(fay.update(ADDRESSES, &own, row(&[("local_part", text(local))]), None), &format!("fay changes it to {local}"));
         passed(ann.insert(ADDRESSES, address(&test_id(&format!("a-ann-{n}")), local, &fx.sales)), &format!("ann makes {local}"));
     }
-    let stored = system.get(ADDRESSES, &own).expect("a read").expect("the row");
-    assert_eq!(stored.get("local_part"), Some(&text("helpdesk")));
+    assert_eq!(stored(&fx, ADDRESSES, &own, "local_part"), Some(text("helpdesk")));
 
     let personal = test_id("fay-box");
     let mailbox = row(&[("id", text(&personal)), ("kind", text("personal")), ("name", text("fay")), ("owner", text(&fay_id))]);
@@ -599,9 +625,8 @@ async fn an_owner_cannot_move_an_address() {
     refused(fay.update(ADDRESSES, &fx.address_support, to_mailbox(&fx.sales), None), "a move to sales");
     refused(fay.update(ADDRESSES, &fx.address_support, to_mailbox(&personal), None), "a move to her personal mailbox");
     passed(fay.update(ADDRESSES, &fx.address_support, row(&[("local_part", text("helpdesk"))]), None), "a change in support");
-    let stored = system.get(ADDRESSES, &fx.address_support).expect("a read").expect("the row");
-    assert_eq!(stored.get("mailbox"), Some(&text(&fx.support)));
-    assert_eq!(stored.get("local_part"), Some(&text("helpdesk")));
+    assert_eq!(stored(&fx, ADDRESSES, &fx.address_support, "mailbox"), Some(text(&fx.support)));
+    assert_eq!(stored(&fx, ADDRESSES, &fx.address_support, "local_part"), Some(text("helpdesk")));
 }
 
 /// R13: a client makes only a shared mailbox, and no client changes `kind` or `owner` or deletes a personal mailbox. With
@@ -614,8 +639,7 @@ async fn a_client_makes_only_shared_mailboxes() {
     refused(ann.insert(MAILBOXES, personal), "ann makes a personal mailbox");
     let made = test_id("mb-s");
     passed(ann.insert(MAILBOXES, row(&[("id", text(&made)), ("name", text("s"))])), "ann makes a mailbox with no kind");
-    let stored = fx.system().get(MAILBOXES, &made).expect("a read").expect("the row");
-    assert_eq!(stored.get("kind"), Some(&text("shared")));
+    assert_eq!(stored(&fx, MAILBOXES, &made, "kind"), Some(text("shared")));
     refused(ann.update(MAILBOXES, &fx.support, row(&[("kind", text("personal"))]), None), "ann sets the kind");
     refused(ann.update(MAILBOXES, &fx.support, row(&[("owner", text(&fx.ann))]), None), "ann sets the owner");
 
@@ -642,7 +666,387 @@ async fn a_member_owner_cannot_move_a_row() {
     let fay = fx.user(&fay);
     refused(fay.update(MEMBERS, &fx.member_cat, row(&[("mailbox", text(&fx.sales))]), None), "a move to sales");
     passed(fay.update(MEMBERS, &fx.member_cat, row(&[("role", text("member"))]), None), "a role change in support");
-    let stored = fx.system().get(MEMBERS, &fx.member_cat).expect("a read").expect("the row");
-    assert_eq!(stored.get("mailbox"), Some(&text(&fx.support)));
-    assert_eq!(stored.get("role"), Some(&text("member")));
+    assert_eq!(stored(&fx, MEMBERS, &fx.member_cat, "mailbox"), Some(text(&fx.support)));
+    assert_eq!(stored(&fx, MEMBERS, &fx.member_cat, "role"), Some(text("member")));
+}
+
+/// SS1 (A1): one state row for each message, one `thread_states` row for each thread, and one set of folders for each
+/// mailbox: a second row is refused by the unique index, also for `system()`. The twins: a state row of another message,
+/// and a folder name of `support` in `sales`.
+#[tokio::test]
+async fn one_row_for_each_message_thread_and_folder_name() {
+    let fx = fixture().await;
+    let system = fx.system();
+    let conflict = |result: Result<Vec<Row>, DataError>, what: &str| assert_eq!(result.expect_err(what), DataError::Conflict, "{what}");
+    conflict(system.insert(STATES, fx.state_row(&test_id("st-2"), &fx.message, &fx.archive)).map(|row| vec![row]), "a second state");
+    let ts = row(&[("id", text(&test_id("ts-2"))), ("thread", text(&fx.thread)), ("mailbox", text(&fx.support))]);
+    conflict(system.insert(THREAD_STATES, ts).map(|row| vec![row]), "a second thread state");
+    let folder = |id: &str, mailbox: &str, name: &str, special: Option<&str>| {
+        row(&[("id", text(id)), ("mailbox", text(mailbox)), ("name", text(name)), ("special", special.map_or(Value::Null, text))])
+    };
+    conflict(system.insert(FOLDERS, folder(&test_id("f-2"), &fx.support, "Inbox", None)).map(|row| vec![row]), "a second Inbox name");
+    conflict(system.insert(FOLDERS, folder(&test_id("f-3"), &fx.support, "In 2", Some("inbox"))).map(|row| vec![row]), "a second inbox");
+
+    let raw = fx.put_file(b"Subject: two\r\n\r\n").await;
+    let other = test_id("message-2");
+    passed(system.insert(MESSAGES, fx.message_row(&other, &raw)), "a second message");
+    passed(system.insert(STATES, fx.state_row(&test_id("st-3"), &other, &fx.inbox)), "the state of the second message");
+    passed(system.insert(FOLDERS, folder(&test_id("fs-arch"), &fx.sales, "Archive", Some("archive"))), "an archive of sales");
+    passed(system.insert(FOLDERS, folder(&test_id("fs-p"), &fx.sales, "Projects", None)), "a folder of sales");
+    passed(system.insert(FOLDERS, folder(&test_id("f-p"), &fx.support, "Projects", None)), "the same name in support");
+}
+
+/// SS2 (A2): the members of a mailbox share its state. `bob` (a member through `team`) sets `seen` on the one state row;
+/// `ann` (an owner) and `cat` (a reader) read the change; `ann` moves the row to Archive, and `bob` reads the new folder.
+/// The owner, the member and the reader read the one `thread_states` row.
+#[tokio::test]
+async fn the_members_share_one_state() {
+    let fx = fixture().await;
+    let (ann, bob, cat) = (fx.user(&fx.ann), fx.user(&fx.bob), fx.user(&fx.cat));
+    passed(bob.update(STATES, &fx.state, row(&[("seen", Value::Bool(true))]), None), "bob sets seen");
+    for (name, data) in [("ann", &ann), ("cat", &cat)] {
+        let read = data.get(STATES, &fx.state).expect("a read").expect("the shared row");
+        assert_eq!(read.get("seen"), Some(&Value::Bool(true)), "{name} reads seen");
+    }
+    passed(ann.update(STATES, &fx.state, row(&[("folder", text(&fx.archive))]), None), "ann moves the row to Archive");
+    let read = bob.get(STATES, &fx.state).expect("a read").expect("the shared row");
+    assert_eq!(read.get("folder"), Some(&text(&fx.archive)));
+    for (name, data) in [("ann", &ann), ("bob", &bob), ("cat", &cat)] {
+        assert_eq!(found_ids(data, THREAD_STATES), BTreeSet::from([fx.thread_state.clone()]), "{name} reads the thread state");
+    }
+}
+
+/// SS3 (spec 11.3): a guest with a `member` row writes nothing of the mailbox: `eve` changes no state row (she cannot read
+/// it), and makes no folder. The twin: `bob` does both.
+#[tokio::test]
+async fn a_guest_member_writes_nothing() {
+    let fx = fixture().await;
+    let (eve, bob) = (fx.user(&fx.eve), fx.user(&fx.bob));
+    not_found(eve.update(STATES, &fx.state, row(&[("seen", Value::Bool(true))]), None), "eve sets seen");
+    let folder = |id: &str| row(&[("id", text(id)), ("mailbox", text(&fx.support)), ("name", text(id))]);
+    refused(eve.insert(FOLDERS, folder(&test_id("f-eve"))), "eve makes a folder");
+    passed(bob.update(STATES, &fx.state, row(&[("seen", Value::Bool(true))]), None), "bob sets seen");
+    passed(bob.insert(FOLDERS, folder(&test_id("f-bob"))), "bob makes a folder");
+    assert_eq!(stored(&fx, STATES, &fx.state, "seen"), Some(Value::Bool(true)));
+}
+
+/// SS4 (spec 9.1, A2): a reader reads the state of the mailbox and writes none of it. `cat` reads the state row, the
+/// message and the folders; she sets no flag, moves no row, and makes, renames and deletes no folder. The twins: `bob` (a
+/// member) does each write.
+#[tokio::test]
+async fn a_reader_reads_and_does_not_write() {
+    let fx = fixture().await;
+    let (cat, bob) = (fx.user(&fx.cat), fx.user(&fx.bob));
+    assert_eq!(reads_shared(&fx, &cat), [true; 4], "cat reads the shared rows");
+    refused(cat.update(STATES, &fx.state, row(&[("flagged", Value::Bool(true))]), None), "cat flags the row");
+    refused(cat.update(STATES, &fx.state, row(&[("folder", text(&fx.archive))]), None), "cat moves the row");
+    let folder = |id: &str| row(&[("id", text(id)), ("mailbox", text(&fx.support)), ("name", text(id))]);
+    refused(cat.insert(FOLDERS, folder(&test_id("f-cat"))), "cat makes a folder");
+    let made = test_id("f-bob");
+    passed(bob.insert(FOLDERS, folder(&made)), "bob makes a folder");
+    refused(cat.update(FOLDERS, &made, row(&[("name", text("Mine"))]), None), "cat renames it");
+    refused(cat.delete(FOLDERS, &made, None), "cat deletes it");
+    passed(
+        bob.update(STATES, &fx.state, row(&[("flagged", Value::Bool(true)), ("folder", text(&fx.archive))]), None),
+        "bob flags and moves",
+    );
+    passed(bob.update(FOLDERS, &made, row(&[("name", text("Mine"))]), None), "bob renames it");
+    passed(bob.delete(FOLDERS, &made, None), "bob deletes it");
+    assert_eq!(stored(&fx, STATES, &fx.state, "flagged"), Some(Value::Bool(true)));
+}
+
+/// SS5 (A1, A2): a draft is private to its author. `bob` reads his draft message and its state row; `ann` (an owner) and
+/// `cat` (a reader) read neither, by id or by a find, and `ann` cannot change the draft's state. The twin: each of them
+/// reads the shared row.
+#[tokio::test]
+async fn a_draft_is_private_to_its_author() {
+    let fx = fixture().await;
+    let (bob, ann, cat) = (fx.user(&fx.bob), fx.user(&fx.ann), fx.user(&fx.cat));
+    assert!(bob.get(MESSAGES, &fx.draft).expect("a read").is_some(), "bob reads his draft");
+    assert!(bob.get(STATES, &fx.draft_state).expect("a read").is_some(), "bob reads the state of his draft");
+    assert_eq!(found_ids(&bob, STATES), BTreeSet::from([fx.state.clone(), fx.draft_state.clone()]), "bob finds both rows");
+    for (name, data) in [("ann", &ann), ("cat", &cat)] {
+        assert!(data.get(MESSAGES, &fx.draft).expect("a read").is_none(), "{name} reads no draft of bob");
+        assert!(data.get(STATES, &fx.draft_state).expect("a read").is_none(), "{name} reads no draft state of bob");
+        assert_eq!(found_ids(data, STATES), BTreeSet::from([fx.state.clone()]), "{name} finds only the shared row");
+        assert_eq!(found_ids(data, MESSAGES), BTreeSet::from([fx.message.clone()]), "{name} finds only the received message");
+    }
+    not_found(ann.update(STATES, &fx.draft_state, row(&[("seen", Value::Bool(true))]), None), "ann changes the draft state");
+    passed(bob.update(STATES, &fx.draft_state, row(&[("seen", Value::Bool(true))]), None), "bob changes it");
+}
+
+/// SS6 (A2): a draft stays in Drafts: its author cannot move its state row (the field rule of `folder`). The twin: he
+/// sets a flag on it, and he moves the shared row.
+#[tokio::test]
+async fn a_draft_keeps_its_folder() {
+    let fx = fixture().await;
+    let bob = fx.user(&fx.bob);
+    refused(bob.update(STATES, &fx.draft_state, row(&[("folder", text(&fx.inbox))]), None), "bob moves his draft to Inbox");
+    refused(bob.update(STATES, &fx.draft_state, row(&[("folder", text(&fx.archive))]), None), "bob moves his draft to Archive");
+    passed(bob.update(STATES, &fx.draft_state, row(&[("flagged", Value::Bool(true))]), None), "bob flags his draft");
+    passed(bob.update(STATES, &fx.state, row(&[("folder", text(&fx.archive))]), None), "bob moves the shared row");
+    assert_eq!(stored(&fx, STATES, &fx.draft_state, "folder"), Some(text(&fx.drafts)));
+}
+
+/// SS7 (A2): a shared row stays out of Drafts and in its mailbox: `bob` cannot move it to Drafts or to the Inbox of
+/// `sales` (of which he is a member). The twin: he moves it to Archive.
+#[tokio::test]
+async fn a_shared_row_stays_out_of_drafts_and_in_its_mailbox() {
+    let fx = fixture().await;
+    let bob = fx.user(&fx.bob);
+    refused(bob.update(STATES, &fx.state, row(&[("folder", text(&fx.drafts))]), None), "a move to Drafts");
+    refused(bob.update(STATES, &fx.state, row(&[("folder", text(&fx.inbox_sales))]), None), "a move to a folder of sales");
+    passed(bob.update(STATES, &fx.state, row(&[("folder", text(&fx.archive))]), None), "a move to Archive");
+    assert_eq!(stored(&fx, STATES, &fx.state, "folder"), Some(text(&fx.archive)));
+}
+
+/// SS8 (A2): only an empty folder is deleted, so a delete never takes a message from the other members. Neither `bob` nor
+/// `ann` deletes a folder that holds the shared row. The twin: after `bob` moves the row out, he deletes it.
+#[tokio::test]
+async fn only_an_empty_folder_is_deleted() {
+    let fx = fixture().await;
+    let (bob, ann) = (fx.user(&fx.bob), fx.user(&fx.ann));
+    let projects = test_id("f-projects");
+    passed(bob.insert(FOLDERS, row(&[("id", text(&projects)), ("mailbox", text(&fx.support)), ("name", text("Projects"))])), "a folder");
+    passed(bob.update(STATES, &fx.state, row(&[("folder", text(&projects))]), None), "bob files the row in it");
+    refused(bob.delete(FOLDERS, &projects, None), "bob deletes a folder with a row");
+    refused(ann.delete(FOLDERS, &projects, None), "ann deletes a folder with a row");
+    assert!(fx.system().get(STATES, &fx.state).expect("a read").is_some(), "the row is kept");
+    passed(bob.update(STATES, &fx.state, row(&[("folder", text(&fx.inbox))]), None), "bob moves the row out");
+    passed(bob.delete(FOLDERS, &projects, None), "bob deletes the empty folder");
+}
+
+/// SS9 (A2): the server writes `message`, `user`, `mailbox`, `thread` and `received_at` of a state row. `bob` changes
+/// none of them on the shared row (also not `user`, which would make it his own), and does not clear `user` of his draft.
+/// The twin: he sets the keywords.
+#[tokio::test]
+async fn the_server_fields_of_a_state_stay() {
+    let fx = fixture().await;
+    let bob = fx.user(&fx.bob);
+    let other_thread = test_id("thread-2");
+    fx.system().insert(THREADS, row(&[("id", text(&other_thread)), ("mailbox", text(&fx.support))])).expect("a second thread");
+    for (field, value) in [
+        ("message", text(&fx.draft)),
+        ("user", text(&fx.bob)),
+        ("mailbox", text(&fx.sales)),
+        ("thread", text(&other_thread)),
+        ("received_at", Value::Int(AT + 1)),
+    ] {
+        refused(bob.update(STATES, &fx.state, row(&[(field, value)]), None), &format!("bob sets {field}"));
+    }
+    refused(bob.update(STATES, &fx.draft_state, row(&[("user", Value::Null)]), None), "bob clears the user of his draft");
+    passed(bob.update(STATES, &fx.state, row(&[("keywords", text("work"))]), None), "bob sets the keywords");
+    assert_eq!(stored(&fx, STATES, &fx.state, "user"), Some(Value::Null));
+}
+
+/// SS10 (A4): the watched scope columns of IMAP are `folder` (the real folders and Drafts) and `mailbox` (All Mail and
+/// Starred) of `states`. A watch of both is stored; the old column `user_mailbox` is gone, so its watch is refused.
+#[tokio::test]
+async fn the_scope_columns_of_states_are_folder_and_mailbox() {
+    let fx = fixture().await;
+    let changes = fx.h.cx().changes().expect("the changes handle");
+    let day = Duration::from_secs(24 * 3600);
+    let refused = changes.watch(vec![(STATES.to_string(), "user_mailbox".to_string(), day)]).expect_err("user_mailbox");
+    assert!(matches!(refused, WatchError::BadColumn { .. }), "{refused:?}");
+    changes
+        .watch(vec![(STATES.to_string(), "folder".to_string(), day), (STATES.to_string(), "mailbox".to_string(), day)])
+        .expect("the watch of folder and mailbox");
+    assert!(changes.horizon(STATES, "folder").expect("a read").is_some(), "the watch of folder is live");
+    assert!(changes.horizon(STATES, "mailbox").expect("a read").is_some(), "the watch of mailbox is live");
+}
+
+/// SS11 (spec 11.3): a guest reads nothing of a mailbox, also with a `member` row: `eve` reads no mailbox, member, thread
+/// or delivery row of `support`. The twin: `bob` reads each.
+#[tokio::test]
+async fn a_guest_reads_nothing_of_a_mailbox() {
+    let fx = fixture().await;
+    let (eve, bob) = (fx.user(&fx.eve), fx.user(&fx.bob));
+    assert_eq!(reads_support(&fx, &eve), [false; 4], "eve reads none of support");
+    for collection in [MAILBOXES, MEMBERS, THREADS, DELIVERIES] {
+        assert!(found_ids(&eve, collection).is_empty(), "eve finds no row of {collection}");
+        assert!(!found_ids(&bob, collection).is_empty(), "bob finds rows of {collection}");
+    }
+    assert_eq!(reads_support(&fx, &bob), [true; 4], "bob reads support");
+}
+
+/// SG1 (spec 11.3): a guest member reads no message, state, folder or `thread_states` row of the mailbox, by id or by a
+/// find. The twin: `bob` reads each.
+#[tokio::test]
+async fn a_guest_member_reads_no_message_state_folder_or_thread_state() {
+    let fx = fixture().await;
+    let (eve, bob) = (fx.user(&fx.eve), fx.user(&fx.bob));
+    assert_eq!(reads_shared(&fx, &eve), [false; 4], "eve reads no shared row");
+    assert_eq!(reads_shared(&fx, &bob), [true; 4], "bob reads the shared rows");
+    for collection in [MESSAGES, STATES, FOLDERS, THREAD_STATES] {
+        assert!(found_ids(&eve, collection).is_empty(), "eve finds no row of {collection}");
+        assert!(!found_ids(&bob, collection).is_empty(), "bob finds rows of {collection}");
+    }
+}
+
+/// SR-leave: a member who leaves reads no state of the mailbox. `bob` (through `team`) and `cat` (a direct row) read the
+/// shared state row and the `thread_states` row; after `bob` leaves `team` and the row of `cat` is deleted, neither reads
+/// either row, by id or by a find.
+#[tokio::test]
+async fn a_member_who_leaves_reads_no_state() {
+    let fx = fixture().await;
+    let (bob, cat) = (fx.user(&fx.bob), fx.user(&fx.cat));
+    for (name, data) in [("bob", &bob), ("cat", &cat)] {
+        assert!(data.get(STATES, &fx.state).expect("a read").is_some(), "{name} reads the state before");
+        assert!(data.get(THREAD_STATES, &fx.thread_state).expect("a read").is_some(), "{name} reads the thread state before");
+    }
+    let group_members = CollectionName::parse("group_members").expect("core");
+    fx.h.database()
+        .write_as(&Authority::Full, vec![Op::Delete { collection: group_members, id: fx.team_bob.as_str().into() }])
+        .expect("bob leaves team");
+    fx.system().delete(MEMBERS, &fx.member_cat, None).expect("the row of cat goes");
+    for (name, data) in [("bob", &bob), ("cat", &cat)] {
+        assert!(data.get(STATES, &fx.state).expect("a read").is_none(), "{name} reads no state after");
+        assert!(data.get(THREAD_STATES, &fx.thread_state).expect("a read").is_none(), "{name} reads no thread state after");
+        assert!(found_ids(data, STATES).is_empty(), "{name} finds no state after");
+        assert!(found_ids(data, THREAD_STATES).is_empty(), "{name} finds no thread state after");
+    }
+}
+
+/// The rules of the `mailproto` collections in the schema of a harness, by (collection, rule name).
+fn package_rules(h: &MailHarness) -> (Arc<ferrobase_data::Schema>, Vec<(CollectionName, &'static str, RowRule)>) {
+    let schema = h.database().schema();
+    let mut rules = Vec::new();
+    for (name, collection) in &schema.collections {
+        if !name.to_string().starts_with("mailproto/") {
+            continue;
+        }
+        let set = &collection.rules;
+        for (rule, value) in [("read", &set.read), ("create", &set.create), ("update", &set.update), ("delete", &set.delete)] {
+            if let Some(value) = value {
+                rules.push((name.clone(), rule, value.clone()));
+            }
+        }
+    }
+    (schema, rules)
+}
+
+/// Each `exists` node of a tree.
+fn exists_nodes(tree: &RuleTree) -> Vec<&ferrobase_data::Exists> {
+    match tree {
+        RuleTree::Condition(_) => Vec::new(),
+        RuleTree::Exists(exists) => vec![exists],
+        RuleTree::And(items) | RuleTree::Or(items) => items.iter().flat_map(exists_nodes).collect(),
+        RuleTree::Not(inner) => exists_nodes(inner),
+    }
+}
+
+/// The `exists` nodes of a rule; none for a pure rule.
+fn nodes_of(rule: &RowRule) -> Vec<&ferrobase_data::Exists> {
+    match rule {
+        RowRule::Pure(_) => Vec::new(),
+        RowRule::WithExists(tree) => exists_nodes(tree),
+    }
+}
+
+/// True when the field `name` of `fields` can hold null (`id` never does).
+fn can_be_null(fields: &BTreeMap<String, Field>, name: &str) -> bool {
+    name != "id" && fields.get(name).is_none_or(Field::nullable)
+}
+
+/// T-S2a (A2; the header of `schema.ts`): in each pair of each `exists` of each rule, one side cannot be null, so that
+/// null never matches null (a pair is null-safe). The nullable `states.user` is in no pair. The list of pairs is not empty.
+#[tokio::test]
+async fn each_exists_pair_has_a_side_that_is_not_null() {
+    let h = MailHarness::start(&[]).await;
+    let (schema, rules) = package_rules(&h);
+    let fields_of = |name: &CollectionName| &schema.collections.get(name).unwrap_or_else(|| panic!("the collection {name}")).fields;
+    let states = CollectionName::parse(STATES).expect("states");
+    let users = CollectionName::parse("users").expect("users");
+    let operand_can_be_null = |own: &CollectionName, operand: &Operand| match operand {
+        Operand::Field(name) => can_be_null(fields_of(own), name),
+        Operand::User(UserValue::Id) => false,
+        Operand::User(UserValue::Role) => can_be_null(fields_of(&users), "role"),
+        Operand::Value(value) => matches!(value, Scalar::Null),
+    };
+    let mut pairs = 0;
+    for (own, rule, value) in &rules {
+        for exists in nodes_of(value) {
+            let other = fields_of(&exists.collection);
+            for (field, operand) in &exists.pairs {
+                pairs += 1;
+                let what = format!("{own}.{rule}: {}.{field} = {operand:?}", exists.collection);
+                assert!(!(can_be_null(other, field) && operand_can_be_null(own, operand)), "both sides can be null: {what}");
+                assert!(!(exists.collection == states && field == "user"), "states.user is in a pair: {what}");
+                assert!(!(*own == states && *operand == Operand::Field("user".into())), "states.user is in a pair: {what}");
+            }
+            let Some(through) = &exists.through else { continue };
+            let join = &through.collection;
+            for (field, operand) in &through.pairs {
+                pairs += 1;
+                let what = format!("{own}.{rule}: through {join}.{field} = {operand:?}");
+                let side = match operand {
+                    ThroughOperand::Other(name) => can_be_null(other, name),
+                    ThroughOperand::Operand(operand) => operand_can_be_null(own, operand),
+                };
+                assert!(!(can_be_null(fields_of(join), field) && side), "both sides can be null: {what}");
+                assert!(!(exists.collection == states && *operand == ThroughOperand::Other("user".into())), "states.user: {what}");
+            }
+        }
+    }
+    assert!(pairs > 0, "the rules have pairs");
+}
+
+/// T-S2b (A2, ruling 49): the cost of each rule in `exists` (a join step counts 2) is at most 8, and is the cost of the
+/// table of task S2: `member` 3, `writer` 6, `states.update` and `folders.update` at 8 of 8.
+#[tokio::test]
+async fn each_rule_is_at_most_8_exists() {
+    let h = MailHarness::start(&[]).await;
+    let (_, rules) = package_rules(&h);
+    let costs: BTreeMap<String, usize> = rules
+        .iter()
+        .map(|(name, rule, value)| {
+            let cost = nodes_of(value).iter().map(|exists| if exists.through.is_some() { 2 } else { 1 }).sum();
+            (format!("{name}.{rule}"), cost)
+        })
+        .collect();
+    assert!(!costs.is_empty(), "the package has rules");
+    let over: Vec<_> = costs.iter().filter(|(_, cost)| **cost > ferrobase_data::MAX_EXISTS).collect();
+    assert!(over.is_empty(), "rules over {}: {over:?}", ferrobase_data::MAX_EXISTS);
+    let expected: BTreeMap<String, usize> = [
+        ("addresses.create", 5),
+        ("addresses.delete", 4),
+        ("addresses.read", 0),
+        ("addresses.update", 5),
+        ("deliveries.read", 3),
+        ("domain_groups.create", 0),
+        ("domain_groups.delete", 0),
+        ("domain_groups.read", 0),
+        ("domain_groups.update", 0),
+        ("domains.create", 0),
+        ("domains.delete", 0),
+        ("domains.read", 0),
+        ("domains.update", 0),
+        ("folders.create", 6),
+        ("folders.delete", 7),
+        ("folders.read", 3),
+        ("folders.update", 8),
+        ("identities.create", 7),
+        ("identities.delete", 0),
+        ("identities.read", 0),
+        ("identities.update", 7),
+        ("mailboxes.create", 0),
+        ("mailboxes.delete", 0),
+        ("mailboxes.read", 3),
+        ("mailboxes.update", 0),
+        ("members.create", 3),
+        ("members.delete", 3),
+        ("members.read", 3),
+        ("members.update", 4),
+        ("messages.read", 3),
+        ("profiles.read", 0),
+        ("profiles.update", 1),
+        ("states.read", 3),
+        ("states.update", 8),
+        ("thread_states.read", 3),
+        ("threads.read", 3),
+    ]
+    .into_iter()
+    .map(|(name, cost)| (format!("mailproto/{name}"), cost))
+    .collect();
+    assert_eq!(costs, expected, "the cost table of task S2");
 }
