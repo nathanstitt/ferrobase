@@ -203,6 +203,41 @@ async fn native_bundle_has_no_block_scoped_loop() {
     assert!(!has_block_scoped_loop(&code));
 }
 
+/// G39: an async generator of the app and one of a package build to Hermes bytecode (hermesc refuses async generators),
+/// with and without minify, and the plain JavaScript has none.
+#[tokio::test]
+async fn async_generators_build_to_hermes_bytecode() {
+    let (_work, app) = app();
+    std::fs::write(
+        app.join("app/agen.tsx"),
+        "import { Text } from 'react-native'\nimport { stream } from 'agen-pkg'\nasync function* numbers() { yield 1 }\nexport default function Agen() { return <Text onPress={() => { numbers().next(); stream([1]).next() }}>agen</Text> }\n",
+    )
+    .unwrap();
+    add_package(
+        &app,
+        "agen-pkg",
+        &[
+            ("package.json", "{\"name\": \"agen-pkg\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export async function* stream(s) { for await (const e of s) yield e }\n"),
+        ],
+    );
+    let hermesc = repo_root().join("target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        for minify in [false, true] {
+            let work = ferrobase_testlog::private_tempdir();
+            let hermes =
+                NativeOptions { minify, bytecode: Bytecode::Hermes(HermesCompiler { path: hermesc.clone() }), ..options(platform) };
+            let built = build_native(&app, &work.path().join("hbc"), &hermes).await;
+            assert!(built.is_ok(), "{name}, minify {minify}: {:?}", built.err());
+        }
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("\"agen\""), "{name}: the route is not in the bundle");
+        assert!(!code.contains("async function*"), "{name}: the plain JavaScript has an async generator");
+    }
+}
+
 #[tokio::test]
 async fn native_bundle_has_the_view_configs_of_react_natives_components() {
     let (_work, app) = app();

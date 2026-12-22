@@ -795,6 +795,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     let tokenAttempt = 0
     // The end of the wait for a sign-in, while the token source has no token (an `Auth` that is signed out).
     let stopWaiting: (() => void) | null = null
+    // The source gave no token in `signedIn` and the connection tried again at once: the next such null waits for a change
+    // of the state. A token that opens a socket ends it.
+    let triedAgainAtOnce = false
     // The removal of the `auth.onSignOut` hook of the connection.
     let stopSignOutHook: (() => void) | null = null
     // The removal of the watch of `auth.user`.
@@ -2197,7 +2200,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     }
 
     // The token source has no token: no user is signed in. An `Auth` reports its sign-in, and the connection tries again
-    // then; a function source cannot report one, so the connection stops.
+    // then; a function source cannot report one, so the connection stops. A sign-in that ended while the source ran is
+    // already reported (a refresh that began before it gives null): the connection tries again at once, one time only, so
+    // that a source that gives null in `signedIn` at each request cannot make a loop; then it waits for the next change.
     function waitForToken() {
         state = 'closed'
         if (auth === null) {
@@ -2205,16 +2210,23 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             return
         }
         const signedIn = auth
+        if (signedIn.state === 'signedIn' && !triedAgainAtOnce) {
+            triedAgainAtOnce = true
+            open()
+            return
+        }
         stopWaiting = signedIn.subscribe(() => {
             if (signedIn.state === 'signedIn' && !stopped) {
                 stopWaiting?.()
                 stopWaiting = null
+                triedAgainAtOnce = false
                 open()
             }
         })
     }
 
     function openSocket(token: string) {
+        triedAgainAtOnce = false
         isReady = false
         epoch += 1
         refusal = null

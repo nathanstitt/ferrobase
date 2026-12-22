@@ -71,6 +71,11 @@ fn start_error(compiler: &HermesCompiler, error: &std::io::Error) -> BuildError 
 /// Compiles the plain JavaScript `js` to Hermes bytecode at `out` with `-O`, and checks that the
 /// compiler ran well and wrote [`BYTECODE_VERSION`]. A cancel of `cancel` kills the compiler.
 ///
+/// `-w` (no warnings) and `-max-diagnostic-width=80` are the flags of React Native's Android task
+/// (`BundleHermesCTask.kt` of `@react-native/gradle-plugin`). A bundle is strict code on few long
+/// lines: each warning (an undeclared global) copies its line, and the warnings filled the kept
+/// [`STDERR_LIMIT`] bytes before the error line. Warnings do not change the bytecode.
+///
 /// # Errors
 ///
 /// `BuildError::Cancelled` after a cancel. `BuildError::Hermes`: the compiler does not start or fails
@@ -85,7 +90,7 @@ pub(crate) async fn compile(compiler: &HermesCompiler, js: &Path, out: &Path, ca
     let name = js.file_name().ok_or_else(|| hermes(format!("{} has no file name", js.display())))?;
     let mut child = tokio::process::Command::new(&compiler.path)
         .current_dir(dir)
-        .args(["-emit-binary", "-O", "-out"])
+        .args(["-w", "-emit-binary", "-max-diagnostic-width=80", "-O", "-out"])
         .arg(&out)
         .arg(name)
         .stdin(Stdio::null())

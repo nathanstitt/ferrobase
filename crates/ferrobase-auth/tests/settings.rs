@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, path::Path};
 
 use ferrobase_auth::{
+    app_link::AppLink,
     envfile,
     secrets::EnvValues,
     settings::{AuthSettings, SignInWith},
@@ -142,8 +143,9 @@ fn settings_env_names() {
         ("auth.apiTokens.defaultDays", "FERROBASE_AUTH_API_TOKENS_DEFAULT_DAYS"),
         ("auth.apiTokens.maxPerUser", "FERROBASE_AUTH_API_TOKENS_MAX_PER_USER"),
         ("http.csp", "FERROBASE_HTTP_CSP"),
+        ("auth.app.scheme", "FERROBASE_AUTH_APP_SCHEME"),
+        ("auth.app.link", "FERROBASE_AUTH_APP_LINK"),
     ];
-    assert_eq!(expected.len(), 44);
     let keys: Vec<&str> = AuthSettings::KEYS.iter().map(|key| key.key).collect();
     assert_eq!(keys, expected.iter().map(|(key, _)| *key).collect::<Vec<_>>());
     for (key, name) in expected {
@@ -163,7 +165,7 @@ fn settings_env_names() {
 #[test]
 fn settings_defaults() {
     // The row of spec 24.3, the key and its default.
-    let rows: [(u32, &str, &str); 44] = [
+    let rows: &[(u32, &str, &str)] = &[
         (1, "http.publicUrl", ""),
         (2, "http.trustedProxy", ""),
         (4, "auth.signInWith", "email"),
@@ -208,8 +210,12 @@ fn settings_defaults() {
         (43, "auth.apiTokens.defaultDays", "90"),
         (44, "auth.apiTokens.maxPerUser", "50"),
         (45, "http.csp", "{}"),
+        (49, "auth.app.scheme", ""),
+        (50, "auth.app.link", ""),
     ];
-    assert_eq!(AuthSettings::KEYS.len(), 44);
+    let listed: std::collections::BTreeSet<&str> = rows.iter().map(|(_, key, _)| *key).collect();
+    let keys: std::collections::BTreeSet<&str> = AuthSettings::KEYS.iter().map(|setting| setting.key).collect();
+    assert_eq!(keys, listed, "the keys are the rows of the table");
     for ((row, key, default), setting) in rows.iter().zip(AuthSettings::KEYS) {
         assert_eq!((setting.key, setting.default), (*key, *default), "row {row}");
         assert_eq!(setting.from_package_json, !key.starts_with("http.") || *key == "http.csp", "row {row}: package.json");
@@ -242,6 +248,7 @@ fn settings_defaults() {
     assert_eq!([s.otp_minutes, s.mfa_verify_minutes, s.mfa_enrol_minutes, s.step_up_minutes, s.impersonation_minutes], [10, 5, 15, 10, 60]);
     assert_eq!([s.api_tokens_default_days, s.api_tokens_max_per_user], [90, 50]);
     assert!(s.csp.is_empty());
+    assert!(s.app.is_none(), "the hand-off to the app is off");
 }
 
 #[test]
@@ -325,6 +332,39 @@ fn settings_bounds() {
     }
     let csp = load(&layers(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "img-src": ["https://images.example.test"] } } } })));
     assert_eq!(csp.csp["img-src"], ["https://images.example.test"]);
+}
+
+/// `auth.app.scheme` and `auth.app.link` (the hand-off of a mail link to the app): both or neither; a bad value stops
+/// the start, with a message that names the key and the source.
+#[test]
+fn app_settings() {
+    let (scheme, link) = ("auth.app.scheme", "auth.app.link");
+    let good_link = "tinycld://a/{page}?server={server}";
+    let app = load(&layers(&[(scheme, "TinyCld"), (link, good_link)], &[], &[], Value::Null)).app;
+    assert_eq!(app.as_ref().map(AppLink::scheme), Some("tinycld"), "the positive control, in lower case");
+    // One of the two with no other.
+    let message = refused(&layers(&[(scheme, "tinycld")], &[], &[], Value::Null));
+    assert!(message.contains(scheme) && message.contains(link) && message.contains("--set"), "{message}");
+    let message = refused(&layers(&[(link, good_link)], &[], &[], Value::Null));
+    assert!(message.contains(link) && message.contains(scheme) && message.contains("--set"), "{message}");
+    // A bad scheme, from a flag and from the process env.
+    for bad in ["https", "JavaScript", "ms-settings", "1ab", "a b", " "] {
+        let message = refused(&layers(&[(scheme, bad), (link, good_link)], &[], &[], Value::Null));
+        assert!(message.contains(scheme) && message.contains("--set"), "{bad:?}: {message}");
+    }
+    let name = AuthSettings::env_name(scheme);
+    let message = refused(&layers(&[(link, "http://a/{page}")], &[(&name, "http")], &[], Value::Null));
+    assert!(message.contains(scheme) && message.contains(&name), "{message}");
+    // A bad link: another scheme, a fragment, the token, no page.
+    for bad in ["other://a/{page}", "tinycld://a/{page}#x", "tinycld://a/{page}?t={token}", "tinycld://a/"] {
+        let message = refused(&layers(&[(scheme, "tinycld"), (link, bad)], &[], &[], Value::Null));
+        assert!(message.contains(link) && message.contains("--set"), "{bad:?}: {message}");
+    }
+    // From package.json, as the other keys of auth.
+    let from_package = load(&layers(&[], &[], &[], package(json!({ "app": { "scheme": "tinycld", "link": good_link } })))).app;
+    assert_eq!(from_package.as_ref().map(AppLink::scheme), Some("tinycld"));
+    let message = refused(&layers(&[], &[], &[], package(json!({ "app": { "scheme": "tinycld" } }))));
+    assert!(message.contains(link) && message.contains("package.json"), "{message}");
 }
 
 #[test]

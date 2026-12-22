@@ -582,7 +582,7 @@ All counters are in memory, in sliding windows. A restart forgets them. There is
 | T (opaque tokens: R3, R14, R16, R18, R19, R20, R34 to R37) | Failures only, by client address | 30 in 15 minutes | 429 |
 | P (second factor: R24, R25, R26) | Wrong codes of one pending step (`_pending.tries`), or of one enrolment of R26 with a bearer (`_totp.tries`) | 5 | The step or the enrolment ends (`pending_expired`). The user starts again at the first factor, where class A counts |
 | Second factor of a user (R24, R8) | Wrong second-factor codes (TOTP or recovery), by user, in `_totp.tries`; the window starts at the first wrong code | The account limit of class A in its window (10 in 15 minutes) | R2 for that user and each check of a second factor of that user answer 429 with `retryAfter` until the window ends |
-| S (setup: R21) | Wrong tokens, for the server as a whole | 5 | The route answers 429 for 10 minutes |
+| S (setup: R21) | Wrong tokens, by client address | 5 | The route answers 429 to that address for 10 minutes |
 | G (each route) | Each request, by client address | 600 in 5 minutes | 429 |
 
 - A correct sign-in does not clear the address counter. It clears the account counter.
@@ -617,6 +617,9 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - The start fails when a template breaks a rule.
 - With no template, a mail holds the bare token and no link, and an admin answer has `link: null`. The answer to an admin always has `token`.
 - A link opens the app's page. The page reads the fragment and calls the confirm route. The fragment does not reach a server log or a `Referer` header.
+- **The hand-off to the native app (G48).** A self-hosted server cannot put a link of the app scheme into a mail template: a mail template must have the origin of the public URL. With `auth.app.scheme` and `auth.app.link` set (rows 49 and 50 of 24.3), each mail link and the setup line is `<public origin>/api/auth/open/<page>#token=<token>`, with or without a template of the kind. The pages are `reset`, `verify`, `email-change`, `invite` and `setup`. The owner's decision: the mail keeps an https link; the token is never in a scheme link of a mail.
+- `GET /api/auth/open/<page>` (and `HEAD`) is a fixed HTML page. It is 404 `not_found` when the hand-off is off or the page is unknown. Its headers are `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and a policy that allows only the hash of its one inline script and of its one inline style (`default-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`). HTML attributes hold the data, escaped: the app URL of the page (`auth.app.link` with `{page}`, and `{server}` as the public origin in query encoding), the token prefix of the kind, and the template of the kind (or empty).
+- The script of the page takes only `#token=<prefix>[A-Za-z0-9_-]{1,128}`. Then it sets "Open in the app" to `<app URL>#token=<token>` and, when the kind has a template, "Continue in the browser" to the template with the token. Else it shows "This link is not valid" and no button. Only a press of the user opens a link: no automatic move, no timer. The server never reads the token, and the origin in the app URL comes from the public URL, never from the `Host` header.
 
 ### 15.3 The tokens (D18)
 
@@ -685,9 +688,9 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - At each start, while no user has `superuser` true, the server makes a new setup token and writes it to stderr directly, not through the logger, so it is not in Sentry and not in the log database. It writes the link of `auth.urls.setup` when the app set that template, else the bare token.
 - R1 has `setupRequired: true` in this state.
 - R21 with the token makes the first user: `superuser` true, the role `auth.firstRole`, the password from the body. The write checks "no superuser exists" inside its transaction, so two requests cannot both pass. The user is signed in.
-- 5 wrong tokens lock R21 for 10 minutes (class S). After the first superuser, R21 answers `not_found` and the server makes no setup token.
+- 5 wrong tokens from one client address lock R21 for that address for 10 minutes (class S; the address of section 4, /32 or /64 for IPv6). The check comes before the compare, so a locked address tests no token. After the first superuser, R21 answers `not_found` and the server makes no setup token.
 - The risk stays: a person who reads the server's stderr before the owner can take the server.
-- **Accepted risk (review of Task 21, item 4; the owner can veto).** Class S counts the wrong tokens of each client together, so any person who can reach R21 can keep it locked: 5 wrong tokens every 10 minutes. This is the design of class S: a lock for each client address would let a person with many addresses try more tokens. The way around the lock is the CLI path (section 16.3): `ferrobase auth create-user --superuser` makes the first superuser with no setup token and no route, also while the server runs.
+- **The lock is per address (owner ruling, 2026-12-22; it replaces the accepted risk of the review of Task 21, item 4).** A lock for the server as a whole let any person who can reach R21 keep it closed with 5 wrong tokens every 10 minutes. The token has 128 random bits, so a global count added no protection. A person with many addresses gets 5 tries for each address in 10 minutes. An operator behind the same address as an attacker (or behind a proxy that is not in `http.trustedProxy`, where each client has the proxy's address) uses the CLI path (section 16.3): `ferrobase auth create-user --superuser` makes the first superuser with no setup token and no route, also while the server runs.
 
 ### 16.3 The CLI path (D20)
 
@@ -917,7 +920,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `key.rotated`, `key.master_rotated`, `secrets.reset` | The CLI | The `kid` |
 | `secret.set`, `secret.removed` | `config secret set`, `config secret remove` (part 1e-1) | The key; never the value |
 | `setup.completed` | R21, `create-user --superuser` for the first superuser | The path |
-| `setup.locked` | 5 wrong setup tokens | |
+| `setup.locked` | 5 wrong setup tokens from one client address | |
 | `token.cli` | `ferrobase auth token` | The session |
 | `mail.failed` | The mailer refused a mail (section 15.1) | The kind of the mail; no address |
 | `mail.dropped` | The mail queue was full (section 15.1) | The kind of the mail; no address |
@@ -999,8 +1002,10 @@ An org setting is a row of `_settings`. It is not in the order above. A superuse
 | 46 | `requireMfa` | org | false | R50, `auth settings set` |
 | 47 | `--env-file` | flag only | `<data>/.env` | Section 24.1 |
 | 48 | `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` | env or .env only | none: the stored secret | Section 20.1. A secret |
+| 49 | `auth.app.scheme` | start | none: no hand-off to the app | `[a-z][a-z0-9+.-]*`, 2 to 64 characters, lower-cased; not a web or system scheme (section 15.2). Set with row 50 or not at all |
+| 50 | `auth.app.link` | start | none | Section 15.2. `{page}` one time, `{server}` at most one time, no other brace, no `#`; the scheme of row 49 |
 
-There are 48 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
+There are 50 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
 
 ## 25. Client API changes
 
@@ -1244,7 +1249,7 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 | The last superuser stays | `last_superuser_guard`: with one enabled superuser, R43 `superuser: false`, R43 `disabled: true`, R44, and the same three through the control socket and through the CLI with no server: each is `last_superuser` and changes nothing. A disabled second superuser does not count. Two requests at once that each remove one of two superusers: exactly one passes | The org can lock itself out |
 | Mail tokens work one time and expire | `mail_token_one_use`, `mail_token_expiry`, `mail_token_replaced` for each kind | A link works two times |
 | A reset keeps MFA and ends sessions | `reset_effects` | A reset is a way around MFA |
-| The setup route closes | `setup_once`: two requests at once make one superuser; then `not_found`; 5 wrong tokens lock for 10 minutes; the token is not in the log output | A second person takes the server |
+| The setup route closes | `setup_once`: two requests at once make one superuser; then `not_found`; 5 wrong tokens lock for 10 minutes; the token is not in the log output. `the_setup_lock_is_per_client_address`: the lock holds one address (an IPv6 /64), and another address makes the first superuser | A second person takes the server; a stranger keeps the setup closed |
 | A provider links only by issuer and subject | `oidc_no_email_link`: an ID token with the email of a user and `email_verified: true`, and a new subject, gets `identity_not_linked`, and makes no user | An email claim opens an account |
 | The ID token is checked | `oidc_id_token_checks`: against a test provider in the process, one test for each check of section 20.3 (a wrong `iss`, `aud`, `nonce`, signature, `alg: none`, an HMAC algorithm, an old `exp`) | One check is missing |
 | The flow belongs to its starter | `oauth_flow_binding`: R36 with another browser's cookie, a used `state`, a wrong `clientVerifier` in R37, a code used two times, and a `link` exchange with another user's bearer: each fails | A flow can be moved to a victim |
@@ -1444,7 +1449,7 @@ Each line is one ruling of the build that changed the first text of this spec. T
 | Review of Task 17 | A sign-out never waits for the network or a store; each route call has a timeout | 25 |
 | After Task 18 | A long control-socket path binds in a short private directory, with a pointer file | 26.2 |
 | After Task 20 | The checks of the actor and the target of a manager's act run inside the write transaction | 6 |
-| Review of Task 21 | The lock of setup by class S is an accepted risk; the CLI path is the way around it | 16.2 |
+| Review of Task 21 | The lock of setup by class S is an accepted risk; the CLI path is the way around it (replaced 2026-12-22: the lock is per client address) | 16.2 |
 | Review of Task 22 | Each change of trust ends each open mail token; mails go through a bounded queue | 15.1, 15.3 |
 | Review of Task 23 | R45 keeps `revoke_all`; the CLI's `set-password` activates an invited user | 15.3, 15.4 |
 | Review of Task 25 | The wrong second-factor codes of a user are counted in `_totp`, across a restart, and a right password never clears them; R26 with a bearer counts its tries and needs step-up | 14.2, 18 |
