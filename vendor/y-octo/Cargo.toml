@@ -109,7 +109,7 @@ path = "benches/update_benchmarks.rs"
 harness = false
 
 [dependencies.ahash]
-version = ">=0.8.0, <0.8.13"
+version = ">=0.8.0, <0.8.16" # ferrobase patch (e)
 features = [
     "std",
     "compile-time-rng",

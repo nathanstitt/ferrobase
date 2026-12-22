@@ -1,7 +1,7 @@
 # Vendored: `y-octo` 0.5.0
 
-This directory is a copy of the files of the crate `y-octo` 0.5.0, as published on crates.io, with two recorded local
-changes, patches (a) and (b) (see "Local changes"). Do not edit it otherwise. It is the Yjs engine of the server
+This directory is a copy of the files of the crate `y-octo` 0.5.0, as published on crates.io, with three recorded local
+changes, patches (a), (b) and (e) (see "Local changes"). Do not edit it otherwise. It is the Yjs engine of the server
 (`crates/ferrobase-yjs`); its decode engine is `vendor/y-octo-core` (vendor/y-octo-core/VENDORED.md). The tests of
 `crates/ferrobase-yjs/tests/vendored.rs` check it:
 
@@ -10,7 +10,7 @@ changes, patches (a) and (b) (see "Local changes"). Do not edit it otherwise. It
 - `the_copy_is_upstream_after_the_patch_file_is_reversed` (V2) fails when this directory, with `LOCAL-CHANGES.patch`
   applied in reverse, does not have the hash of the package (the `upstream:` line below).
 - `each_added_line_of_the_local_change_is_marked` (V3) fails when a line that the patch adds has no marker or the
-  marker of another patch than (a) or (b), when a marker is on a line that the patch does not add, or when the patch
+  marker of another patch than (a), (b) or (e), when a marker is on a line that the patch does not add, or when the patch
   file is not the one whose hash the `patch:` line below records.
 - `a_changed_added_or_deleted_file_changes_the_hash` (V4) shows that V1 and V2 can fail.
 
@@ -30,7 +30,8 @@ changes, patches (a) and (b) (see "Local changes"). Do not edit it otherwise. It
 
 Spec ruling 39 (revised by the owner on 2026-12-22, docs/specs/2026-12-17-sync-2d-design.md) and spec section 26,
 "Engine choice": the server Yjs engine is y-octo, which bounds the decode memory of each input with `ReadLimits`
-(yrs did not). It needs patches (a) and (b) to read real tinycld data. A copy in the repository lets the build use it
+(yrs did not). It needs patches (a) and (b) to read real tinycld data, and patch (e) so that the workspace keeps the
+hardened ahash 0.8.15. A copy in the repository lets the build use it
 with no network, and makes each local change visible and tested.
 
 ## How it was copied
@@ -71,8 +72,8 @@ y-octo keys its maps of client ids and of map keys, which come from the wire, wi
 
 - **The seed.** y-octo's `Cargo.toml` asks for ahash with `default-features = false` and `std`, `compile-time-rng`
   only: a seed made at build time and fixed in the binary. With `runtime-rng`, ahash takes its seed from the OS once
-  for each process, and this choice comes first (ahash 0.8.12 `src/random_state.rs:68`, before the
-  `compile-time-rng` branch at line 81). The `random` feature of y-octo, which is off, is what turns `runtime-rng` on.
+  for each process, and this choice comes first (ahash 0.8.15 `src/random_state.rs:73`, before the
+  `compile-time-rng` branch at line 86; the branch at line 53 is for ahash's own tests and fuzzing only). The `random` feature of y-octo, which is off, is what turns `runtime-rng` on.
   So `ferrobase-yjs` asks for ahash itself, with `std` and `runtime-rng` (the root `[workspace.dependencies]` entry
   `ahash`), and the seed does not depend on another crate of the build (before, `runtime-rng` came only by feature
   unification from another crate of the workspace). The check (run 2026-12-22, it shows `runtime-rng` from
@@ -82,24 +83,22 @@ y-octo keys its maps of client ids and of map keys, which come from the wire, wi
   cargo tree --offline -p ferrobase-yjs -e features -i ahash
   ```
 
-- **The version.** y-octo asks for `ahash = ">=0.8.0, <0.8.13"`. Cargo keeps one version of ahash 0.8 for the whole
-  workspace, so this bound takes the workspace down from 0.8.15 to 0.8.12 (`Cargo.lock`), also for the other crates
-  that use ahash 0.8. ahash 0.8.13 to 0.8.15 change the hash rounds of the AES hasher (`src/aes_hash.rs`) and of
-  the fallback hasher (`src/fallback_hash.rs`, the one that a build with no `aes` target feature uses, as the Linux
-  build does): in 0.8.15 a difference in one block of the input cannot be cancelled by the next block, and the
-  fallback hasher of 0.8.12 makes long inputs that are mostly zeros collide (the comment of `combine` in 0.8.15).
-  That is a hardening against hash flooding (many keys with one hash). Accepted for now (controller, 2026-12-22); a
-  patch (e) that widens the bound is an owner item. Do not widen the bound without it.
+- **The version.** The package asks for `ahash = ">=0.8.0, <0.8.13"`. Cargo keeps one version of ahash 0.8 for the
+  whole workspace, so that bound took the workspace down from 0.8.15 to 0.8.12 (`Cargo.lock`), also for the other
+  crates that use ahash 0.8. Patch (e) widens the bound to `<0.8.16`, and the workspace is on ahash 0.8.15 again
+  (the root `[workspace.dependencies]` entry `ahash` asks for `0.8.15`). See "(e)" below.
 
 ## Local changes
 
-Two changes, in `LOCAL-CHANGES.patch` beside this file: a unified diff with paths from this directory (`a/src/...`),
-from the package to the copy, with no `index` lines. `git apply --check -R --directory=vendor/y-octo
-vendor/y-octo/LOCAL-CHANGES.patch` checks it. Each line that it adds has the comment `ferrobase patch (a)` or
-`ferrobase patch (b)`. The patch is the spike's patch (`spike/vendor/y-octo/LOCAL-CHANGES.patch`, Task 4b) with the
-word `spike` taken out of each marker, a marker on each added line, and no added empty line; the code is the same.
+Three changes, in `LOCAL-CHANGES.patch` beside this file: a unified diff with paths from this directory (`a/src/...`,
+`a/Cargo.toml`), from the package to the copy, with no `index` lines. `git apply --check -R --directory=vendor/y-octo
+vendor/y-octo/LOCAL-CHANGES.patch` checks it. Each line that it adds has the comment `ferrobase patch (a)`,
+`ferrobase patch (b)` or `ferrobase patch (e)`. Patches (a) and (b) are the spike's patch
+(`spike/vendor/y-octo/LOCAL-CHANGES.patch`, Task 4b) with the word `spike` taken out of each marker, a marker on each
+added line, and no added empty line; the code is the same.
 
-The owner approved exactly these two changes for production on 2026-12-22 (plan ruling 7). Changes (c) (a serde read
+The owner approved exactly these three changes for production on 2026-12-22 (plan ruling 7): (a) and (b) at the
+Task 4 gate, (e) after it. Changes (c) (a serde read
 of `Any::Float32` as an exact f64) and (d) (a write of a wide integer as Yjs writes it) are refused (plan ruling 26);
 any other change needs a new approval.
 
@@ -131,6 +130,28 @@ any other change needs a new approval.
 - Tests: K7 `a_number_in_a_format_and_in_an_embed_stays_a_number` in `crates/ferrobase-yjs/tests/record_tests.rs`
   (a fixed update of JavaScript Yjs 13.6.33).
 
+### (e) The ahash bound allows 0.8.15 (`Cargo.toml`)
+
+- What: one line of the published manifest, `[dependencies.ahash]`: `version = ">=0.8.0, <0.8.13"` becomes
+  `version = ">=0.8.0, <0.8.16" # ferrobase patch (e)`. Cargo reads `Cargo.toml` (the normalized manifest);
+  `Cargo.toml.orig` is not read (it takes ahash from y-octo's own workspace) and is not changed. The bound is the
+  smallest that allows 0.8.15: a later ahash needs a new approval. Nothing else of the manifest changes.
+- Why: the bound took the whole workspace down to ahash 0.8.12. ahash 0.8.13 to 0.8.15 harden the hash against forced
+  collisions (hash flooding: many keys with one hash), which y-octo's maps of client ids and map keys from the wire
+  need: they change the hash rounds of the AES hasher (`src/aes_hash.rs`) and of the fallback hasher
+  (`src/fallback_hash.rs`, the one that a build with no `aes` target feature uses, as the Linux build does); in
+  0.8.15 a difference in one block of the input cannot be cancelled by the next block, and the fallback hasher of
+  0.8.12 makes long inputs that are mostly zeros collide (the comment of `combine` in 0.8.15).
+- Approval: the owner, 2026-12-22 (through the coordinator): "widen its ahash bound so the workspace returns to ahash
+  0.8.15 ... keep it minimal (the bound only)".
+- Evidence: `cargo tree -i ahash --offline` shows ahash 0.8.15 only for ahash 0.8 (and 0.7.9 for its own users);
+  `Cargo.lock` has ahash 0.8.15 with the checksum
+  `3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519` (the SHA-256 of `ahash-0.8.15.crate` of the
+  cargo cache). The tests of `ferrobase-yjs` (the fixture loads, the K tests and the S5 rows) pass with it
+  (brokkr, 2026-12-22).
+- Tests: V1 and V3 (`crates/ferrobase-yjs/tests/vendored.rs`): the hash of `Cargo.toml` in the table, and the marker
+  (e) is allowed in `y-octo` only.
+
 ### Not in this copy
 
 N2 `an_any_float32_reads_back_rounded_through_serde` (`crates/ferrobase-yjs/tests/engine.rs`) proves that change (c)
@@ -155,7 +176,7 @@ with the commands below.
 
 SHA-256 of `LOCAL-CHANGES.patch`:
 
-patch: 9b5a1348b7458817074f22c6f6fc617f0d414e2b500bfc3805f2d99013939a92
+patch: 35c30ead6c1d71cd3ea6be5cb440ae1df8bb4a9c7ded5b8ef946ecb5ccc63d09
 
 The hash of the package (the untouched extraction of the `.crate` file), by the scheme of
 `vendor/oxc_react_compiler/VENDORED.md` ("The hash") over each file but this file and `LOCAL-CHANGES.patch`:
@@ -182,7 +203,7 @@ find . -type f ! -path ./VENDORED.md ! -path ./LOCAL-CHANGES.patch | sed 's|^\./
 | --- | --- |
 | `.cargo_vcs_info.json` | dfcba89a681a06ef8b8e1a661de54637db6c4bed845c227c7fa9afa6142d5e29 |
 | `Cargo.lock` | 05ec0651e757fe79c1090d8e08ff835835ffa2ebc2848894dc8ce5ca4a1b5df5 |
-| `Cargo.toml` | e397f1290d1aa7f2dfeea7cdf8d74f322f0c20604cd1fc85a426bdf2c32a3a7c |
+| `Cargo.toml` | d02d69c0fb0f6fb330c52c20e2f801792e0cb92b9491ececbdaa69a978c6c653 |
 | `Cargo.toml.orig` | 44166677dbfe89504bee7562b3d1322cf48731b3b7a3d0b5aecf2c4d5eb0805c |
 | `LICENSE` | 464b92746f3d366a41e5637a2c8d4401efcc8c9358480a21eb70334664907f0c |
 | `README.md` | 82f0174075efa8743e70d9f9865386b5785aa202f0e1bc8b81a479c7cada3d4f |

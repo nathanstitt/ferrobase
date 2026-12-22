@@ -1,5 +1,5 @@
 //! The vendored `y-octo` and `y-octo-core` are the copies that their `VENDORED.md` record: the crates.io packages
-//! plus only the recorded local changes, patches (a) and (b). A local edit cannot go in unseen. Each check runs over
+//! plus only the recorded local changes, patches (a), (b) and (e). A local edit cannot go in unseen. Each check runs over
 //! both copies. The table of each `VENDORED.md` holds the SHA-256 of each file of the copy as it is (patched);
 //! `LOCAL-CHANGES.patch` applied in reverse gives the package (its hash is `UPSTREAM_HASH`), and the patch file has
 //! the hash that `VENDORED.md` records.
@@ -14,14 +14,14 @@ const RECORD: &str = "VENDORED.md";
 /// The diff of the recorded local changes, from the package to the copy. It is not in the table or in the hash.
 const PATCH: &str = "LOCAL-CHANGES.patch";
 
-/// The text of each marker of a local change: `ferrobase patch (a)` or `ferrobase patch (b)`.
+/// The text of each marker of a local change: `ferrobase patch (a)`, `ferrobase patch (b)` or `ferrobase patch (e)`.
 const MARK: &str = "ferrobase patch (";
 
 /// The copies: the directory below `vendor/`, the patches that it may hold, and the hash of the package (the hash of
 /// [`hash`] over the untouched extraction of its `.crate` file, computed when the copy was made; also in its
 /// `VENDORED.md`, line `upstream:`).
 const COPIES: [(&str, &[char], &str); 2] = [
-    ("y-octo", &['a', 'b'], "8e162edb3121b55217a0c1183757620539b2b3be22cf8159b40d4096984b0cc7"),
+    ("y-octo", &['a', 'b', 'e'], "8e162edb3121b55217a0c1183757620539b2b3be22cf8159b40d4096984b0cc7"),
     ("y-octo-core", &['a'], "00bbe55c73329a059324fa7d1a85bb036d24d3bd7054c56957fdee4fd97ebf0f"),
 ];
 
@@ -211,7 +211,7 @@ fn the_copy_is_upstream_after_the_patch_file_is_reversed() {
     }
 }
 
-/// V3: each line that the local changes add carries the marker of an approved patch of its copy ((a) and (b) in
+/// V3: each line that the local changes add carries the marker of an approved patch of its copy ((a), (b) and (e) in
 /// `y-octo`, (a) in `y-octo-core`), and no other marker; the copy holds no marker outside the added lines; and the
 /// patch file is the one whose hash `VENDORED.md` records, so a change (c) or (d) cannot come in without a changed
 /// patch file, a new hash and a new test.
