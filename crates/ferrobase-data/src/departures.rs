@@ -448,7 +448,8 @@ impl Database {
         })
     }
 
-    /// The rows of one scope that changed after `after` (ruling 19), in the order of their sequence numbers.
+    /// The rows of one scope that changed after `after` (ruling 19), in the order of their sequence numbers. `None` reads
+    /// from the start, and also lists the rows with `_seq` 0 (written by raw SQL, with no number).
     ///
     /// # Errors
     ///
@@ -459,7 +460,7 @@ impl Database {
         collection: &CollectionName,
         scope_column: &str,
         scope: &RowId,
-        after: u64,
+        after: Option<u64>,
         limit: usize,
     ) -> Result<ScopeChanges, QueryError> {
         let schema = self.schema();
@@ -547,7 +548,7 @@ impl Database {
     ) -> Result<(Vec<(RowId, u64)>, i32), QueryError> {
         let schema = self.schema();
         self.with_reader(|conn| {
-            scope_changes_on(conn, &schema, collection, scope_column, scope, 0, MAX_SCOPE_READ)
+            scope_changes_on(conn, &schema, collection, scope_column, scope, None, MAX_SCOPE_READ)
                 .map(|(changes, scans)| (changes.rows, scans))
         })
     }

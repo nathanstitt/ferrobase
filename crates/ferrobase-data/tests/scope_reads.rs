@@ -121,7 +121,7 @@ impl Fx {
     }
 
     fn changes(&self, scope: &str, after: u64, limit: usize) -> ScopeChanges {
-        self.db.scope_changes(&name("events"), "calendar", &id(scope), after, limit).unwrap()
+        self.db.scope_changes(&name("events"), "calendar", &id(scope), Some(after), limit).unwrap()
     }
 
     fn departed(&self, column: &str, scope: &str, after: u64, limit: usize) -> Vec<(RowId, u64)> {
@@ -324,14 +324,33 @@ fn a_bad_name_is_refused() {
     let nothing = name("nothing");
     let scope = id("A");
     let events = name("events");
-    assert_eq!(fx.db.scope_changes(&events, "calendar", &scope, 0, 10).unwrap().rows.len(), 1);
-    assert!(matches!(fx.db.scope_changes(&nothing, "calendar", &scope, 0, 10), Err(QueryError::UnknownCollection(_))));
+    assert_eq!(fx.db.scope_changes(&events, "calendar", &scope, Some(0), 10).unwrap().rows.len(), 1);
+    assert!(matches!(fx.db.scope_changes(&nothing, "calendar", &scope, Some(0), 10), Err(QueryError::UnknownCollection(_))));
     assert!(matches!(fx.db.departed(&nothing, "calendar", &scope, 0, 10), Err(QueryError::UnknownCollection(_))));
     assert!(matches!(fx.db.newest_in_scope(&nothing, "calendar", &scope), Err(QueryError::UnknownCollection(_))));
     let unknown = |error: Result<_, QueryError>| matches!(error, Err(QueryError::InvalidExpression(ExprError::UnknownField(_))));
-    assert!(unknown(fx.db.scope_changes(&events, "colour", &scope, 0, 10).map(|_| ())));
+    assert!(unknown(fx.db.scope_changes(&events, "colour", &scope, Some(0), 10).map(|_| ())));
     assert!(unknown(fx.db.departed(&events, "colour", &scope, 0, 10).map(|_| ())));
     assert!(unknown(fx.db.newest_in_scope(&events, "colour", &scope).map(|_| ())));
     assert!(fx.db.departed(&events, "calendar", &scope, 0, 10).is_ok());
     assert!(fx.db.newest_in_scope(&events, "calendar", &scope).is_ok());
+}
+
+/// Fix A: a row that raw SQL wrote has `_seq` 0. A read from the start (`after` = `None`, a DAV first sync) lists it with
+/// the written row; a read after a number lists only rows above it.
+#[test]
+fn a_read_from_the_start_lists_a_row_with_seq_0() {
+    let fx = open();
+    let (raw, calendar) = (test_id("raw"), test_id("A"));
+    fx.db
+        .with_writer(move |conn| {
+            conn.execute("INSERT INTO cal_events (id, title, calendar) VALUES (?1, 't', ?2)", [raw, calendar]).unwrap();
+        })
+        .unwrap();
+    let seq = fx.write(vec![event("written", "A", None)]);
+    let ids = |changes: ScopeChanges| changes.rows.into_iter().map(|(id, _)| id).collect::<std::collections::BTreeSet<_>>();
+    let all = fx.db.scope_changes(&name("events"), "calendar", &id("A"), None, 10).unwrap();
+    assert_eq!(ids(all), [id("raw"), id("written")].into_iter().collect());
+    let after = fx.db.scope_changes(&name("events"), "calendar", &id("A"), Some(seq - 1), 10).unwrap();
+    assert_eq!(ids(after), [id("written")].into_iter().collect());
 }

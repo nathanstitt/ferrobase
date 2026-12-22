@@ -269,7 +269,8 @@ fn too_many_rows() -> DavError {
 fn first_rows(changes: &PackageChanges, scope: &SyncScope, most: usize) -> Result<Vec<(String, u64)>, DavError> {
     let mut rows: Vec<(String, u64)> = Vec::new();
     loop {
-        let after = rows.last().map_or(0, |(_, seq)| *seq);
+        // The first page reads from the start (`None`), so that a row with `_seq` 0 (raw SQL wrote it) is a member too.
+        let after = rows.last().map(|(_, seq)| *seq);
         let page = changes
             .changed(&scope.collection, &scope.scope_column, &scope.scope, after, MAX_SCOPE_READ)
             .map_err(|error| read_error(&error))?;
@@ -311,7 +312,7 @@ fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>
         let (events, more) = page(&rows, &[], (false, false), cap, horizon);
         return Ok(Read { database, newest, events, more });
     };
-    let changed = changes.changed(collection, column, folder, after, read_limit).map_err(|error| read_error(&error))?;
+    let changed = changes.changed(collection, column, folder, Some(after), read_limit).map_err(|error| read_error(&error))?;
     let changed: Vec<(String, u64)> = changed.rows.into_iter().map(|(id, seq)| (id.as_str().to_string(), seq)).collect();
     let departed: Vec<(String, u64)> = changes
         .departed(collection, column, folder, after, read_limit)
@@ -397,7 +398,9 @@ pub async fn sync_collection(
 }
 
 /// Spec 17.3: `"<database id>-<seq>"`: the largest of the newest `_seq` of the rows of the scope, the newest `seq` of its
-/// departures, and `parent_seq`.
+/// departures, `parent_seq`, and the horizon of the scope. The horizon is in it because a change with no sequence number
+/// (a migration, an uninstall) raises only the horizon: without it, the ctag would not change, and a client would not sync.
+/// A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT for each client.
 ///
 /// # Errors
 /// 503 for a stopped read; 500 for a fault of the storage.
@@ -407,7 +410,8 @@ pub async fn ctag(state: &DavState, scope: &SyncScope, parent_seq: u64) -> Resul
     blocking(move || {
         let database = changes.database_id().map_err(|error| query_error(&error))?;
         let newest = changes.newest_in_scope(&scope.collection, &scope.scope_column, &scope.scope).map_err(|error| read_error(&error))?;
-        Ok(format!("{database}-{}", newest.max(parent_seq)))
+        let horizon = changes.horizon(&scope.collection, &scope.scope_column).map_err(|error| read_error(&error))?;
+        Ok(format!("{database}-{}", newest.max(parent_seq).max(horizon.unwrap_or(0))))
     })
     .await
 }

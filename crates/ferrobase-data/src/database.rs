@@ -5367,10 +5367,17 @@ fn scope_condition<'a>(schema: &'a Schema, collection: &CollectionName, column: 
 /// The statement of a scope read and its bound values: the id and `_seq` of each row of the condition whose `_seq` is above
 /// `after`, ordered by `_seq` then id, at most `limit`. The order is on `_seq` so that SQLite reads the index of `_seq` in
 /// order and stops at the limit. Only this text is new; the source, the rule and the filter are the compiler's.
-fn scope_statement(condition: &Condition<'_>, after: u64, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+///
+/// `after` = `None` is a read from the start: it binds -1, so that a row with `_seq` 0 (raw SQL in a migration or in
+/// `with_writer` writes no number) is also listed. The text is the same for both reads.
+fn scope_statement(condition: &Condition<'_>, after: Option<u64>, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
     let Condition { source, sql, params, .. } = condition;
     let mut values = params.clone();
-    values.push(Scalar::Int(i64::try_from(after).map_err(storage)?));
+    let after = match after {
+        Some(after) => i64::try_from(after).map_err(storage)?,
+        None => -1,
+    };
+    values.push(Scalar::Int(after));
     values.push(sql_limit(limit));
     let text = format!(
         "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" > ? ORDER BY {ROW_ALIAS}.\"_seq\", {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?"
@@ -5394,15 +5401,16 @@ fn scope_rows(conn: &Connection, text: &str, params: &[Scalar]) -> Result<(Vec<(
     Ok((rows, statement.get_status(rusqlite::StatementStatus::FullscanStep)))
 }
 
-/// The live rows of one scope after `after`, with `newest`, on `conn` (a reader's transaction): `newest` is read first, so
-/// that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the steps of full table scan.
+/// The live rows of one scope after `after` (all of them with `None`), with `newest`, on `conn` (a reader's transaction):
+/// `newest` is read first, so that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the
+/// steps of full table scan.
 pub(crate) fn scope_changes_on(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
     column: &str,
     scope: &RowId,
-    after: u64,
+    after: Option<u64>,
     limit: usize,
 ) -> Result<(ScopeChanges, i32), QueryError> {
     let condition = scope_condition(schema, collection, column, scope)?;

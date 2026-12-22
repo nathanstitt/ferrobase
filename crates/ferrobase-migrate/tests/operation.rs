@@ -552,9 +552,6 @@ fn seq_and_horizon(conn: &Connection) -> (i64, i64) {
     (read("seq"), read("horizon"))
 }
 
-/// Fix A: a down step that changes no row (a `DROP COLUMN`, for which SQLite calls no change hook) still loses data
-/// that no client can get as a delta, so the operation moves the number up by 1 and the horizon follows it. The twin:
-/// an operation with only ups and no data step leaves both as they were.
 /// The schema of `demo/notes` with `body` and `pinned`.
 fn notes_schema() -> ferrobase_data::Schema {
     let schema_json = r#"{"formatVersion":6,"collections":{
@@ -596,6 +593,9 @@ fn private_dir() -> tempfile::TempDir {
     dir
 }
 
+/// Fix A: a down step that changes no row (a `DROP COLUMN`, for which SQLite calls no change hook) still loses data
+/// that no client can get as a delta, so the operation moves the number up by 1 and the horizon follows it. The twin:
+/// an operation with only ups and no data step leaves both as they were.
 #[test]
 fn a_down_raises_the_number_and_the_horizon() {
     let dir = private_dir();
@@ -647,8 +647,8 @@ fn a_down_in_an_operation_moves_the_commit_watch_to_the_new_number() {
     assert_eq!(*db.commit_wake().borrow(), db.seq().expect("seq"), "the watch follows the raise of the down");
 }
 
-/// An uninstall raises twice, in one transaction: once after its downs and once in `uninstall_on`. A cursor at S or at S + 1
-/// (a number that no commit had) is refused; the gap is accepted.
+/// An uninstall raises twice, in one transaction: once after its downs and once in `uninstall_on`. So the number and the
+/// horizon are S + 2; S + 1 is a number that no commit had, and the gap is accepted.
 #[test]
 fn an_uninstall_operation_raises_after_its_downs_and_in_uninstall_on() {
     let dir = private_dir();
