@@ -26,6 +26,16 @@ pub const KEYCHAIN_SERVICE: &str = "ferrobase-remote";
 /// prompt (B9); the client then goes on with an error, and with no explicit `--token-store` it uses the file.
 pub const KEYCHAIN_BOUND: Duration = Duration::from_secs(5);
 
+/// The hint of a keychain call that did not answer within [`KEYCHAIN_BOUND`]: the call goes on, so its outcome is not
+/// known.
+pub const KEYCHAIN_TIMEOUT_HINT: &str = "the keychain call goes on after the client stops waiting: it is not known if it changed the entry";
+
+/// `true` for the error of a keychain call that did not answer in time: a put or a delete may or may not be done.
+#[must_use]
+pub fn outcome_unknown(error: &RemoteError) -> bool {
+    error.code == "token_store" && error.hint.as_deref() == Some(KEYCHAIN_TIMEOUT_HINT)
+}
+
 /// The account that [`open_store`] reads to see if the keychain answers. No credential is stored under it.
 const PROBE_ACCOUNT: &str = "probe@ferrobase-remote";
 
@@ -75,7 +85,10 @@ pub trait CredentialStore: Send + Sync {
     /// `token_store` when the store cannot be read or refuses (for example a file with loose modes).
     fn get(&self, context: &str, origin: &str) -> Result<Option<Credential>, RemoteError>;
 
-    /// Stores `credential` for `context` and `origin`, in place of an earlier one of `context`.
+    /// Stores `credential` for `context` and `origin`. The file store and the memory store keep one credential for each
+    /// context, so a put replaces the earlier one of `context` whatever its origin. The keychain keeps one entry for each
+    /// `<context>@<origin>`, so a put with a new origin leaves the entry of the old origin: the caller deletes it first,
+    /// with the old origin (see [`CredentialStore::delete`]).
     ///
     /// # Errors
     ///
@@ -173,7 +186,9 @@ fn bounded<T: Send + 'static>(work: impl FnOnce() -> keyring::Result<T> + Send +
         .map_err(|error| store_error(format!("cannot start the keychain call: {error}")))?;
     match receiver.recv_timeout(KEYCHAIN_BOUND) {
         Ok(result) => result.map_err(|error| keychain_error(&error)),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(store_error(format!("the keychain did not answer in {} s", KEYCHAIN_BOUND.as_secs()))),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(store_error(format!("the keychain did not answer in {} s", KEYCHAIN_BOUND.as_secs())).with_hint(KEYCHAIN_TIMEOUT_HINT))
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(store_error("the keychain call stopped with no result")),
     }
 }

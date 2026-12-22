@@ -63,6 +63,28 @@ impl<'a> Out<'a> {
         self.io.stdout.flush()
     }
 
+    /// Writes the success document `doc` as one `key: value` line for each key (ruling 25: the text of `status`,
+    /// `login` and `logout`): a text value as it is, `null` as `-`, another value as compact JSON, each through
+    /// [`terminal_safe`]. With `--json` it is [`Out::success`].
+    ///
+    /// # Errors
+    ///
+    /// The error of the write to stdout.
+    pub fn success_lines(&mut self, doc: Map<String, Value>) -> io::Result<()> {
+        if self.json {
+            return self.success(doc);
+        }
+        for (key, value) in &doc {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                Value::Null => "-".to_owned(),
+                other => other.to_string(),
+            };
+            writeln!(self.io.stdout, "{key}: {}", terminal_safe(&text))?;
+        }
+        self.io.stdout.flush()
+    }
+
     /// Writes `error`: with `--json` its document on stdout first, then its text on stderr.
     ///
     /// # Errors

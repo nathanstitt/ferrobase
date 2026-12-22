@@ -2,7 +2,7 @@
 
 use ferrobase_remote::{
     Env, Exit,
-    contexts::{ContextEntry, ContextsFile, Source, resolve},
+    contexts::{Choice, ContextEntry, ContextsFile, Source, check_name, choose, resolve},
     env::{ENV_CONTEXT, ENV_TOKEN, ENV_URL},
     output::ErrorDoc,
     store::{Credential, CredentialStore, FileStore, MemoryStore, StoreKind},
@@ -191,4 +191,41 @@ fn url_without_token() {
     assert_eq!(resolved.origin, "https://env.example");
     assert!(resolved.credential.expose() == "token-env", "the env token");
     assert!(!format!("{resolved:?}").contains("token-env"), "Debug never shows the credential");
+}
+
+/// K11: a context name with `.tmp-` is `usage`: the temp files of the file store of a context `<name>` are
+/// `.<name>.tmp-*`, so the temp file of `work.tmp-x` would match the clean-up of `work`. Twin: names without it pass.
+#[test]
+fn a_name_with_the_temp_mark_is_refused() {
+    for name in ["work.tmp-x", "a.tmp-", "x.tmp-.tmp-y"] {
+        match check_name(name) {
+            Err(error) => assert_eq!((error.code.as_str(), error.exit), ("usage", Exit::Usage), "{name}: {error}"),
+            Ok(()) => panic!("{name}: a name with `.tmp-` is not refused"),
+        }
+    }
+    for name in ["work", "work.tmp", "work-tmp-x", "tmp-x", "a.b"] {
+        assert!(check_name(name).is_ok(), "twin: {name} passes");
+    }
+}
+
+/// K12: `choose` gives the context of the order of choice before any store is read, so that the caller opens the store
+/// of that context (`token_store`).
+#[test]
+fn choose_names_the_context_before_the_store() {
+    let (file, _) = three_contexts();
+    let (url, token, context) = ((ENV_URL, "https://env.example"), (ENV_TOKEN, "token-env"), (ENV_CONTEXT, "b"));
+    let stored = |name: &str, source| Choice::Stored { name: name.to_owned(), source };
+    let cases = [
+        (Some("a"), vec![url, token, context], stored("a", Source::Flag)),
+        (None, vec![url, token, context], Choice::Env),
+        (None, vec![context], stored("b", Source::EnvContext)),
+        (None, vec![], stored("c", Source::Current)),
+    ];
+    for (flag, pairs, expected) in cases {
+        assert_eq!(choose(&file, &Env::from_pairs(&pairs), flag).unwrap(), expected, "flag {flag:?}");
+    }
+    let error = choose(&ContextsFile::default(), &Env::from_pairs(&[]), None).unwrap_err();
+    assert_eq!((error.code.as_str(), error.exit), ("not_signed_in", Exit::SignIn), "{error}");
+    let error = choose(&file, &Env::from_pairs(&[url]), None).unwrap_err();
+    assert_eq!((error.code.as_str(), error.exit), ("usage", Exit::Usage), "{error}");
 }

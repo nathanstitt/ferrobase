@@ -83,7 +83,7 @@ pub enum RemoteCommand {
 /// The arguments of `login`.
 #[derive(Debug, Args)]
 pub struct LoginArgs {
-    /// The URL of the server (https, or http to a loopback address).
+    /// The URL of the server (https, or http to a loopback address). With no --url, the URL of the stored context.
     #[arg(long)]
     pub url: Option<String>,
     /// Read an API token from stdin.
@@ -98,6 +98,12 @@ pub struct LoginArgs {
     /// Read the code of the second factor from the next line of stdin.
     #[arg(long, requires = "password_stdin")]
     pub mfa_code_stdin: bool,
+    /// Make a token with the scope `read` only (with a password).
+    #[arg(long, requires = "password_stdin")]
+    pub read_only: bool,
+    /// Add the scope `admin` to the new token (with a password; the user must be a superuser).
+    #[arg(long, requires = "password_stdin")]
+    pub admin: bool,
 }
 
 /// The arguments of `logout`.

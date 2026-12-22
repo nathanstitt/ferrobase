@@ -8,6 +8,7 @@
 
 pub mod body;
 pub mod cli;
+pub mod commands;
 pub mod contexts;
 pub mod env;
 pub mod error;
@@ -19,9 +20,13 @@ pub mod output;
 pub mod private_fs;
 pub mod store;
 pub mod usage;
+pub mod wire;
 
-use std::ffi::OsString;
-use std::io::Write as _;
+use std::{
+    ffi::OsString,
+    io::Write as _,
+    sync::{Arc, Mutex},
+};
 
 pub use env::Env;
 pub use error::RemoteError;
@@ -29,7 +34,8 @@ pub use exit::Exit;
 pub use io::Io;
 
 use crate::{
-    cli::{ContextCommand, FileCommand, RecordCommand, RemoteCli, RemoteCommand},
+    cli::{FileCommand, RecordCommand, RemoteCli, RemoteCommand},
+    commands::{Done, Form, Run, SharedWriter},
     output::{ErrorDoc, Out},
     usage::UsageFailure,
 };
@@ -41,10 +47,17 @@ pub async fn run(args: Vec<OsString>, env: Env, mut io: Io) -> u8 {
         Err(failure) => return usage_failure(&failure, &mut io),
     };
     let json = cli.global.json || cli.global.ndjson;
-    let result = dispatch(cli, &env).await;
+    // The notes of a command and the `--verbose` lines share stderr with the error text that `Out` writes at the end.
+    let stderr = SharedWriter(Arc::new(Mutex::new(std::mem::replace(&mut io.stderr, Box::new(std::io::sink())))));
+    io.stderr = Box::new(stderr.clone());
+    let stdin = std::mem::replace(&mut io.stdin, Box::new(std::io::empty()));
+    let RemoteCli { global, command } = cli;
+    let mut run = Run { global: &global, env: &env, stderr, stdin: Some(stdin) };
+    let result = dispatch(command, &mut run).await;
     let mut out = Out::new(&mut io, json);
     let (written, exit) = match result {
-        Ok(doc) => (out.success(doc), Exit::Success),
+        Ok((doc, Form::Lines)) => (out.success_lines(doc), Exit::Success),
+        Ok((doc, Form::Json)) => (out.success(doc), Exit::Success),
         Err(error) => (out.error(&error), error.exit),
     };
     if written.is_ok() { exit.code() } else { Exit::Failure.code() }
@@ -67,21 +80,22 @@ fn usage_failure(failure: &UsageFailure, io: &mut Io) -> u8 {
     if document.unwrap_or(text).is_ok() { Exit::Usage.code() } else { Exit::Failure.code() }
 }
 
-/// Runs the parsed command. The commands come in later steps of the plan; until then each one is `not_implemented`.
-async fn dispatch(cli: RemoteCli, env: &Env) -> Result<serde_json::Map<String, serde_json::Value>, RemoteError> {
-    let _ = env;
-    Err(RemoteError::not_implemented(command_name(&cli.command)))
+/// Runs the parsed command. The data commands come in later steps of the plan; until then each one is
+/// `not_implemented`.
+async fn dispatch(command: RemoteCommand, run: &mut Run<'_>) -> Result<Done, RemoteError> {
+    match command {
+        RemoteCommand::Login(args) => commands::login::login(run, args).await,
+        RemoteCommand::Status => commands::status::status(run).await,
+        RemoteCommand::Context { command } => commands::context::context(run, command).await,
+        RemoteCommand::Logout(args) => commands::logout::logout(run, args).await,
+        other => Err(RemoteError::not_implemented(command_name(&other))),
+    }
 }
 
-/// The name of a command for a message, such as `record list`.
+/// The name of a data command for a message, such as `record list`.
 fn command_name(command: &RemoteCommand) -> &'static str {
     match command {
-        RemoteCommand::Login(_) => "login",
-        RemoteCommand::Status => "status",
-        RemoteCommand::Context { command: ContextCommand::List } => "context list",
-        RemoteCommand::Context { command: ContextCommand::Use { .. } } => "context use",
-        RemoteCommand::Context { command: ContextCommand::Remove { .. } } => "context remove",
-        RemoteCommand::Logout(_) => "logout",
+        RemoteCommand::Login(_) | RemoteCommand::Status | RemoteCommand::Context { .. } | RemoteCommand::Logout(_) => "sign-in",
         RemoteCommand::Record { command } => match command {
             RecordCommand::List(_) => "record list",
             RecordCommand::Get { .. } => "record get",

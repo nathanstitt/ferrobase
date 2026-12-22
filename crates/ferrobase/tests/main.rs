@@ -29,6 +29,8 @@ mod native_rows;
 mod ota_support;
 mod own_process;
 mod proof_support;
+#[allow(dead_code, reason = "the remote tests of steps 2 and 3 use the rest of the harness")]
+mod remote_support;
 #[path = "common/server_code.rs"]
 mod server_code;
 #[path = "common/tls.rs"]
@@ -134,7 +136,14 @@ mod push_serve;
 mod read_only;
 mod readme;
 mod reload;
+mod remote_env;
 mod remote_json;
+mod remote_login_again;
+mod remote_logout;
+mod remote_plain_http;
+mod remote_redirect;
+mod remote_token_current;
+mod remote_token_never_printed;
 mod reserved_names;
 mod route_keys;
 mod route_settings;
