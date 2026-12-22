@@ -540,6 +540,7 @@ Out of part 5e (decision G2). Each item names where it can go.
 - `MAESTRO_DRIVER_STARTUP_TIMEOUT=600000` in the device runners is the named exception to "no upper bound of a time": Maestro's driver start takes long under a loaded host (Task 25). The runners' own reads wait on events and have no limit, so a device whose system died (a new AVD in its first boot, for example) hangs a run until the owner stops it.
 - A style change with a new scanner word reruns the style module (about 62 ms for the app of 300 routes) (Review 12).
 - A debug fingerprint that cannot be computed (no installed One, no link-set file) gives a log warning and no comparison for that platform (Task 36).
+- Open item (G40, 2026-12-22): the engine reads a `package.json` of a failed import (web and native) only when its canonical path is inside the roots, with `O_NOFOLLOW`, a regular-file check and the same (dev, ino) before the open and after it. A parent directory that becomes a link before the first stat and goes back before `canonicalize` is not refused: that needs several swaps by a user who can write the project tree, while the dev server runs. Effect: the dev server can read one `package.json` outside the roots (at most 1 MiB) as resolution data. The full fix is `openat2` with `RESOLVE_BENEATH` from the root directory, which is Linux only; macOS has no equal call, so the fix waits for a portable form.
 
 ## 25. Each setting and flag
 
