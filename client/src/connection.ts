@@ -2197,7 +2197,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     }
 
     // The token source has no token: no user is signed in. An `Auth` reports its sign-in, and the connection tries again
-    // then; a function source cannot report one, so the connection stops.
+    // then; a function source cannot report one, so the connection stops. A sign-in that ended while the source ran is
+    // already reported (a refresh that began before it gives null): the connection tries again at once.
     function waitForToken() {
         state = 'closed'
         if (auth === null) {
@@ -2205,6 +2206,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             return
         }
         const signedIn = auth
+        if (signedIn.state === 'signedIn') {
+            open()
+            return
+        }
         stopWaiting = signedIn.subscribe(() => {
             if (signedIn.state === 'signedIn' && !stopped) {
                 stopWaiting?.()
