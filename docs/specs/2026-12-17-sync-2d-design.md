@@ -1027,7 +1027,7 @@ New codes. "JSON" means an `error` frame with the id, or the error of a `callRes
 | `too_many_documents` | Binary `closed` | `yjs.maxDocumentsPerConnection` |
 | `read_only` | Binary `error` | The connection may read and not edit; updates are dropped |
 | `protected_key` | Binary `error` | A client update changes a protected root key |
-| `invalid_update` | Binary `error`; Server | The update does not decode |
+| `invalid_update` | Binary `error`; Server | The update does not decode, passes a decode limit, or does not integrate. Also a client update with a new block of the current server client id (section 26, S2). A block that the document already has (a duplicate) passes, and so does a block of an older server client id |
 | `update_too_large` | Binary `error` | Over `yjs.maxUpdateBytes` outside the first diff |
 | `transfer_too_large` | Binary `error` | Over `yjs.maxTransferBytes` |
 | `transfer_order` | Binary `error` | A chunk out of order, a changed header, a second transfer, or a stalled one |
@@ -1138,9 +1138,9 @@ Files: `s3.md`, `parts/s3-linux-{yrs,octo}-round-{1,2,3}.md` (Linux, commit `113
 | Lock held | 46.0 / 62.0 / 51.5 ms | 51.6 / 48.9 / 49.7 ms |
 | Commit of the 5 MB update, after the lock | 23.0 / 21.5 / 26.6 ms | 20.5 / 21.2 / 21.5 ms |
 
-- A typing append that comes during the import waits for the lock and then for the import's commit. The import max is about the lock time plus the commit: about 70 ms on both engines, which is the bound. The cause is the design of the import (the encode of the full state and the apply under the room lock, then a 5 MB commit), not one engine. The engine work (encode and apply) is 45 to 62 ms on each engine.
+- A typing append that comes during the import waits for the lock and then for the import's commit. The import max is about the lock time plus the commit: about 70 ms on both engines, which is the bound. The cause is the design of the import (the encode of the full state and the apply under the room lock, then a 5 MB commit), not one engine. The engine work (encode and apply) is 46 to 62 ms on each engine.
 - The yrs encode varies more (25.3 to 40.6 ms; y-octo 29.8 to 32.4 ms). The yrs round-2 fail comes from its 40.6 ms encode.
-- History: the unpatched parts of 2026-12-21 (`parts/unpatched-s3-linux-*.md`; three rounds in one part, engines in blocks) gave import maxes of yrs 77.593 / 64.699 / 62.636 ms and y-octo 67.284 / 55.598 / 51.391 ms, with a y-octo encode of 8.7 and 6.9 ms in rounds 2 and 3. The runs in turn do not repeat that gap. The data do not show why the old y-octo encode was shorter.
+- History: the unpatched parts of 2026-12-21 (`parts/unpatched-s3-linux-*.md`; three rounds in one part, engines in blocks) gave import maxes of yrs 77.593 / 64.699 / 62.636 ms and y-octo 67.284 / 55.598 / 51.391 ms, with a y-octo encode of 8.7 and 6.9 ms in rounds 2 and 3. The old part ran its 3 rounds in one process. Its round-1 encodes (yrs 25.7 ms, y-octo 23.3 ms) agree with the new rounds, which each start a new process (yrs 25.3 to 40.6 ms, y-octo 29.8 to 32.4 ms). Only the old rounds 2 and 3 were faster, on both engines (yrs 17.0 and 16.7 ms, y-octo 8.7 and 6.9 ms). So a warm process, not the patches, is the probable cause. A server process is warm, so the old warm result (the y-octo encode about 2 times faster than yrs) can be real engine evidence. A warm-process round with the engines in turn is necessary to show it.
 - **Breaks the pass rule of spec 20 row S3** on both engines (yrs: round 2; y-octo: round 1 and the all-runs rule). No plan ruling names this bound.
 - Mitigation candidates (not measured): (a) the import reads the state outside the room lock, then applies with `expectSeq` and tries again on `stale` (cost: a retry loop under typing); this takes the encode (25 to 41 ms) out of the lock on both engines; (b) the import commits its 5 MB update in parts (cost: the import is no longer one atomic append).
 - The fallback of risk 1 (a separate SQLite file for the Yjs tables) does not remove this time.
@@ -1169,14 +1169,15 @@ Files: `s4.md`, `parts/s4-linux-{yrs,octo}-runs-{1,2,3}.md` (Linux, commit `1133
    - The room lock is not the cause: the room-lock wait is 0.000 ms in each stall.
    - The commit (122.8 to 216.6 ms) writes the 17 MB state through the one data writer. Inside it, a WAL checkpoint of 4,203 to 5,148 frames takes 40.352 to 53.014 ms. The row and search writes wait too (the longest row write in the stall: 122.435 to 216.663 ms).
    - The engine work is only the encode: yrs 33.6 to 61.8 ms, y-octo 22.4 to 59.3 ms. The commit is SQLite and disk work. Its two longest values (216.6 ms, yrs run 1; 185.1 ms, y-octo run 2) are on different engines.
-2. **A slow WAL checkpoint**, yrs run 1, 403.689 ms at 29.468 s (100 appends). One append transaction of 1 batch took 399.842 ms: Yjs SQL 0.043 ms, commit 399.755 ms. In the commit, an ordinary checkpoint of 1,001 frames took 399.622 ms (the checkpoint p50 of the run is 6.778 ms). The row writes waited for it (398.967 ms). In that second the host had an IO stall of 305 ms (io some) and 304 ms (io full); the other seconds of the run have 5 to 63 ms (io some). The load was 0.9 and no other build ran.
-   - Cause: the writes and the fsync of the checkpoint waited about 0.4 s for the virtual disk. A checkpoint copies WAL pages into the database file and does no engine work.
-   - Not shown: why the disk was slow. `/proc/pressure` covers the whole virtual machine and counts our own fsync too. The IO latency of the device each second (`/proc/diskstats`) in the VM and on the host, or a run on a dedicated disk, would show it.
+2. **A slow WAL checkpoint**, yrs run 1, 403.689 ms at 29.468 s (100 appends). One append transaction of 1 batch took 399.842 ms: Yjs SQL 0.043 ms, commit 399.755 ms. In the commit, an ordinary checkpoint of 1,001 frames took 399.622 ms (the checkpoint p50 of the run is 6.778 ms). The row writes waited for it (398.967 ms). The pressure sample that the stall line names (from 28.487 s) has 63 ms (io some). The next sample (from 29.506 s to 30.525 s), which holds most of the stall, has 305 ms (io some) and 304 ms (io full); the other seconds of the run have 5 to 63 ms (io some). The load was 0.9 and no other build ran.
+   - Cause: the writes and the fsync of the checkpoint waited about 0.4 s: the disk was slow. A checkpoint copies WAL pages into the database file and does no engine work.
+   - Not shown: why the disk was slow. `/proc/pressure` covers the whole virtual machine and counts the wait of our own fsync, so the 305 ms agrees with the checkpoint's own wait and does not show an external stall of the host. The IO latency of the device each second (`/proc/diskstats`) in the VM and on the host, or a run on a dedicated disk, would show it.
+   - This checkpoint is the largest of a class that occurs only in the yrs runs (next block). Its cause ("the disk was slow") and the "not explained" of that class are the same open question.
 
-No other stall is over 100 ms. The next largest (up to 95.412 ms, yrs run 2) are WAL checkpoints of about 1,000 frames that take longer in a second with more IO stall, and row writes ahead in the data-writer queue.
+No other stall is over 100 ms. The next largest (up to 95.412 ms, yrs run 2) are WAL checkpoints of about 1,000 frames and row writes ahead in the data-writer queue. The IO pressure does not explain them: the 60.461 ms checkpoint of yrs run 2 at 36.785 s is in a second with io some 25 ms, near the usual value of that run (about 35 ms).
 
-- The checkpoint times differ by engine, and the data do not explain it. Outside the compaction, the yrs runs have 8 checkpoints of 29.318 to 399.622 ms (the "5 longest" lines); the y-octo runs have none over 21.531 ms. The p50 is the same (6.5 to 7.2 ms). A checkpoint does no engine work, the typing updates have the same size (mean 200 bytes), and the runs alternate. But three runs of each engine are few. More runs in turn, with the time of each checkpoint split into page writes and fsync, can show if it repeats.
-- History: the unpatched runs of 2026-12-21 (`parts/unpatched-s4-linux-*.md`, engines in blocks, no stall analysis) had yrs maxes of 330.688 and 649.394 ms. The new analysis shows two kinds of stall (the compaction; a long checkpoint under host IO stall). It does not prove the cause of the old values.
+- The checkpoint times differ by engine, and the data do not explain it. Outside the compaction, the yrs runs have 8 checkpoints of 29.318 to 399.622 ms (the "5 longest" lines); the y-octo runs have none over 21.531 ms. The p50 is the same (6.5 to 7.2 ms). All 3 yrs p99.9 values (35.6 to 45.3 ms) are above all 3 y-octo values (9.0 to 11.2 ms); by chance alone, this order has a probability of 1 in 20 (one-sided, computed). This is weak evidence against yrs, not nothing. A checkpoint does no engine work, the typing updates have the same size (mean 200 bytes), and the runs alternate. More runs in turn, with the time of each checkpoint split into page writes and fsync, can show if it repeats.
+- History: the unpatched runs of 2026-12-21 (`parts/unpatched-s4-linux-*.md`, engines in blocks, no stall analysis) had yrs maxes of 330.688 and 649.394 ms. The new analysis shows two kinds of stall (the compaction; a long checkpoint while the disk was slow). It does not prove the cause of the old values.
 - No spec bound covers the max. Mitigations for part 2, for both engines (not measured): run the WAL checkpoint outside a commit of the one writer (for example on a separate connection); do the compaction encode before the job enters the Yjs writer queue.
 - Resident memory with the 100 rooms and the 17 MB room: 68.06 to 68.75 MiB; after the load: 196.90 to 205.89 MiB (the parts). The 100 rooms hold empty documents, so this does not measure risk 7 for many large documents.
 - Not tested: the WAL never came near the 256 MiB ceiling, so S4 does not show that a Yjs-only commit does not start the stop round (`s4.md`).
@@ -1217,7 +1218,7 @@ Files: `s6.md`, `parts/s6-linux-yrs.md`, `parts/s6-linux-octo.md` (Linux). The S
 
 ### S7. The engines: the record tests pass in both patched engines; open defects in both
 
-File: `s7-engines.md` (Mac, release build, commit `356daa85`; not timed). The record tests of Task 1 are in `crates/ferrobase-yjs/tests/record_tests.rs`, and K11 in `crates/ferrobase-yjs/tests/k11.rs`; `s7-engines.md` runs the same cases (K1-K11) in both engines and across them.
+File: `s7-engines.md` (Mac, release build; made again in Task 4d fix round 1 on commit `913663b1` with the spike changes of that round; not timed). The record tests of Task 1 are in `crates/ferrobase-yjs/tests/record_tests.rs`, and K11 in `crates/ferrobase-yjs/tests/k11.rs`; `s7-engines.md` runs the same cases (K1-K11) in both engines and across them.
 
 | Check | yrs | y-octo |
 |---|---|---|
@@ -1226,12 +1227,33 @@ File: `s7-engines.md` (Mac, release build, commit `356daa85`; not timed). The re
 | K9 order equals JavaScript Yjs (`XABC`) | FAIL: a yrs-made restore gives `ABCX` (both converge) | pass |
 | K7 a number in a format and an embed (JS bytes) | pass (local change 1) | pass with patch (b) (unpatched: FAIL, the float becomes a map) |
 | K8 depth: 32 and 128 load; 129 and 100,000 are `invalid_update`; no signal | pass (local change 2) | pass |
-| K11 a small update with a huge count: `invalid_update` and a peak below 64 MiB (the 9 cases of `s7-engines.md`) | pass with local change 4: peak at most 44,256 KiB (128 nested maps at the 262,144-byte update limit); before change 4: FAIL in 4 cases (`k11.rs`, Task 4b report) | pass: peak at most 7,440 KiB |
+| K11 a small update with a huge count: `invalid_update` and a peak below 64 MiB (the 9 cases of `s7-engines.md`) | pass with local change 4: peak at most 44,560 KiB (128 nested maps at the 262,144-byte update limit); before change 4: FAIL in 4 cases (`k11.rs`, Task 4b report) | pass: peak at most 7,424 KiB (`octo`; the plain apply `octo-plain`: 7,456 KiB) |
+| A valid update of one chain of items, under the 256 KiB update limit (counted rows of "K11 at the transfer and state sizes"; information rows) | **FAIL** by the K11 rule (a peak of 64 MiB or more): `text_chain` 39,800 items (262,094 bytes) grows 1,024.4 MiB; `struct_chain` 20,000 items (123,494 bytes) grows 4,762.7 MiB | 14.2 and 8.2 MiB |
 | K10 awareness leave; UTF-16 offsets; cross-engine convergence | pass | pass |
 
 - Spec 20 row S7: pass for both engines (the record 9.1 tests and the restore on two peers). The K7, K8, K11 and V2 rows are engine checks.
-- K11 runs only at the 256 KiB update limit. yrs change 4 caps each count by the remaining input, so the peak grows with the input size and the depth: 8 nested maps in a 64 MiB input peaked at 724 MiB (a probe of Task 4b, not committed; `s7-engines.md` owner item 3). y-octo bounds every input with `ReadLimits` (input bytes, structs, clients, entries, depth 128, content bytes) and capped preallocation (by code; not run at 64 MiB).
+- The chain rows: yrs memory grows with the square of the items of one chain of one client (`struct_chain` 10,000 items: 1,226.0 MiB; 20,000: 4,762.7 MiB). From the code: at the commit, `ClientBlockList::squash_left` (`vendor/yrs/src/block_store.rs:222`) merges the chain from right to left; each step appends a clone of the merged content on its right (`ItemContent::try_squash`, `block.rs:2124-2139`), and the merged blocks are dropped only after the loop (`s7-engines.md` owner item 8). A Yjs client merges its own adjacent items in its store, so the diff of a normal client holds few such chains (from the Yjs code, not tested); a hostile client can send one. y-octo grows linearly (about 370 bytes for each struct).
 - K11 measures resident memory, so an unwritten `Vec` reservation does not show. A mutation (one cap removed) turns K11 red for yrs change-4 sites 1, 3, 7 and 8 (HashMap). Sites 2, 4, 5 and 6 (`Vec`) stay green with the cap removed: they rest on code reading only (`s7-engines.md` owner item 7).
+
+### K11 at the transfer and state sizes (64 MiB, 128 MiB)
+
+File: `s7-engines.md`, section "K11 at the transfer and state sizes" (Mac; memory only, no times). Each input is valid lib0 v1, and the same bytes go to each engine, in a child process. "Growth" is the child's peak resident memory after the apply less the peak before it (the input is in memory before). Three engines: yrs with changes 1-4; `octo`, y-octo with the default `ReadLimits` (`max_structs` 2,000,000, `max_clients` 100,000, `max_collection_entries` 10,000,000, `max_any_depth` 128, `max_content_bytes` 1 GiB, `max_input_bytes` 128 MiB); `octo-prod`, the candidate production limits below.
+
+| Input (bytes) | yrs growth | `octo` | `octo-prod` |
+|---|---|---|---|
+| 8 nested maps that declare 2^26 entries, 64 MiB / 128 MiB | 576.5 / 1,152.6 MiB (9.0 × input), refused | refused by the entry limit before it allocates: 0.4 MiB | the same |
+| The same content with honest counts, 64 / 128 MiB | 64.5 / 128.5 MiB (1.0 × input, the string), applied | 64.6 / 128.6 MiB, applied | the same |
+| One `Any` array of `null`s, 64 / 128 MiB | 3,072.5 / 6,144.5 MiB (48 × input), applied | refused (entries): 0.4 MiB | the same |
+| One item with a content list of `null`s, 64 / 128 MiB | 1,536.5 / 3,072.5 MiB (24 × input), applied | refused (entries): 0.3 MiB | the same |
+| One chain of items, 64 / 128 MiB | not run: 9.6 / 19 million items, growth with the square (a manual 64 MiB probe ended with no result at a peak of about 26 GiB) | refused (structs): 0.3 MiB | the same |
+| Just under the `octo` limits: 1,999,999 chain items (13,983,487 bytes); 9,999,990 `null`s (about 10 MB) | not run (chain; by the square rule, about 45 TiB); `null`s: 229.3 (content list) and 458.2 MiB (`Any` array) | 722.3 MiB; 307.8 MiB | refused (structs; entries): 0.3 MiB |
+| Just under the `octo-prod` limits: 999,999 chain items (6,983,487 bytes); 1,999,990 `null`s (2,000,004 bytes) | not run (about 11 TiB); 46.2 and 92.0 MiB | 363.4 MiB; 61.6 MiB | 361.4 MiB; 61.6 MiB |
+
+- yrs has no count limit. Its memory follows the input: about 24 to 48 times the input for dense honest content, 9 times for false counts (change 4 caps each reservation by the remaining input, and the 8 levels hold their reservations at the same time), and the square of the items for a chain.
+- y-octo checks each declared count against `ReadLimits` before it reads the entries, so an input over a limit costs no memory. Under the limits, its memory is linear: about 370 bytes for each struct and 32 to 36 bytes for each entry (computed from the rows). The default limits permit 722 MiB (2 million structs) from a 14 MB input.
+- **Candidate production `ReadLimits`** (`octo-prod`, `spike/crates/yjs-2d3/src/engine.rs`): `max_input_bytes` 128 MiB (`yjs.maxStateBytes`); `max_structs` 1,000,000; `max_clients` 10,000; `max_collection_entries` 2,000,000; `max_any_depth` 128; `max_content_bytes` 128 MiB. Why: structs cost the most memory (about 370 bytes each), so 1,000,000 structs keep a decode at about 365 MiB; entries cost about 32 bytes, so 2,000,000 entries add about 62 MiB; string content is at most the input (1.0 × input). The worst case for one input is thus about 0.5 GiB more than the input. Halving `max_structs` halves the largest part. The memory budget for one decode is an owner item.
+- Real data under `octo-prod`: the S3/S4 workbook state (50,000 cells, 17,001,915 bytes) and the Text, Calc and Boards fixtures (each update, then the full state) apply. Each struct and each entry takes at least 1 input byte, so an input under 1,000,000 bytes (each 256 KiB update; each S5 row, at most 72,692 bytes) can never pass these count limits. A real document over 1,000,000 structs would be refused (no such document was seen; the base is small, S5).
+- The yrs option "a constant cap at the 8 change-4 sites" (a cap of 1,024 entries for each reservation, as y-octo does): not measured (a spike-only change of `vendor/yrs` is not allowed). Estimate from the rows: it closes the false-count case (the nested-map growth would drop from 9.0 × to about the 1.0 × of the honest twin). It does not change the honest dense content (24 to 48 × input) or the chain (the square). Those need count limits (a vendored change in the yrs decoder, or a scan with limits in our wrapper before yrs decodes) and a vendored change of the squash.
 
 ### Engine checks (tinycld clients and formats)
 
@@ -1251,15 +1273,16 @@ File: `s7-engines.md`, sections "tinycld client updates", "JavaScript yjs reads 
 
 **Pick: y-octo** 0.5.0 (with y-octo-core 0.2.0), vendored, with patches (a) and (b) and the changes in "Work in part 2". It replaces the engine code of `ferrobase-yjs` (ruling 8). The owner decides at the gate below.
 
-**Main reason:** y-octo fails closed on each hostile-input check, for each input size, and it acts as JavaScript Yjs where yrs does not. The memory gap of yrs is open to a client and needs new vendored work to close. The open gaps of y-octo are narrow read and write fixes, and the tests show patches (a) and (b) green.
+**Main reason:** y-octo has configurable count limits that bound the decode memory of each input, measured at 64 MiB and 128 MiB: with the candidate production limits, a hostile input in the measured shapes costs at most 361.4 MiB (about 0.5 GiB in the computed worst case), and an input over a limit costs nothing. yrs has no count limit: a valid 262,094-byte update (under the 256 KiB update limit) costs it 1 GiB, and a 64 MiB input 0.6 to 3 GiB. To close that, yrs needs at least two new vendored changes (count limits in the decoder and a new squash) or a scan of our own before each decode. The open gaps of y-octo are narrow read and write fixes, and the tests show patches (a) and (b) green.
 
 | Evidence | yrs 0.28.2 + local changes 1-4 | y-octo 0.5.0 + patches (a), (b) | File |
 |---|---|---|---|
-| K11 counts at the 256 KiB update limit | pass: peak at most 44,256 KiB | pass: peak at most 7,440 KiB | `s7-engines.md` |
-| Decode memory of a 64 MiB transfer or a 128 MiB state | not bounded: 724 MiB from 8 nested maps in a 64 MiB input (probe, not committed) | bounded by `ReadLimits` and capped preallocation (by code; not run at 64 MiB) | `s7-engines.md` owner item 3 |
+| K11 counts at the 256 KiB update limit | pass: peak at most 44,560 KiB | pass: peak at most 7,424 KiB | `s7-engines.md` |
+| A valid chain of items under the 256 KiB update limit | FAIL: 1,024.4 MiB (39,800 text items, 262,094 bytes); 4,762.7 MiB (20,000 `null` items, 123,494 bytes); growth with the square | 14.2 MiB; 8.2 MiB | `s7-engines.md` counted rows, owner item 8 |
+| Decode memory of a 64 MiB / 128 MiB input | not bounded: 576.5 / 1,152.6 MiB (false counts); 1,536.5 / 3,072.5 and 3,072.5 / 6,144.5 MiB (honest `null`s); chain not run (about 26 GiB at 64 MiB, manual) | each 64 / 128 MiB shape refused before it allocates (0.3 to 0.4 MiB). Under the limits: default up to 722.3 MiB (2 million structs); `octo-prod` up to 361.4 MiB (1 million structs) | `s7-engines.md` "K11 at the transfer and state sizes" |
 | Proof of each count cap by a mutation | 4 of 8 change-4 sites; the 4 `Vec` sites by code reading only | not done (K11 measures resident memory) | `s7-engines.md` owner item 7 |
 | V2 bytes | accepted as V1, kept as pending (fail-open) | refused | `s7-engines.md` |
-| An update with a value as an item's parent (Yjs applies it) | refused, and a part stays | applied as Yjs does | `s7-engines.md` |
+| An update with a value as an item's parent (made by hand; Yjs applies it; no tinycld client is shown to send one) | refused, and a part stays | applied as Yjs does | `s7-engines.md` |
 | Atomic apply | no; `YDoc` poisons only on a panic | no; the spike `Octo` re-decodes with the public decoder and poisons; the decoder of apply (`decode_batch_v1_with_limits`) is not public | `s7-engines.md` owner items 4, 6 |
 | K9 restore order | `ABCX`; JavaScript Yjs gives `XABC` (both converge) | `XABC`, as JavaScript Yjs | `s7-engines.md` |
 | tinycld client fixtures; JavaScript reads the state | pass; 3 of 3 | pass with (a), (b); 3 of 3 | `s7-engines.md` |
@@ -1274,45 +1297,52 @@ File: `s7-engines.md`, sections "tinycld client updates", "JavaScript yjs reads 
 | Licence | MIT (manifest; no licence file) | MIT (LICENSE file) | `vendor/yrs/VENDORED.md`, Task 1b report |
 
 **Reasons for y-octo:**
-1. A memory bound for each input. Spec 12.4 lets a client send its offline diff as one chunked update of up to 64 MiB (`yjs.maxTransferBytes`). With change 4, yrs decodes such an input with a peak that grows with the size and the nesting depth (724 MiB in the probe). To close that, yrs needs a new vendored change in many decode sites, a smaller transfer limit, or a decode in a contained process. y-octo has the bound by design (`ReadLimits`).
+1. A memory bound for each input, measured. Spec 12.4 lets a client send its offline diff as one chunked update of up to 64 MiB (`yjs.maxTransferBytes`), and a state is up to 128 MiB. yrs, with change 4, grows 9 to 48 times the input on these inputs, and with the square of the items for a chain, also under the 256 KiB update limit. A constant cap at the change-4 sites closes only the false counts (estimate, "K11 at the transfer and state sizes"). yrs also needs count limits (a vendored change in its decoder, or a scan with limits in our wrapper before each decode) and a vendored change of its squash. y-octo has the count limits and a linear cost; the production values are an owner item.
 2. Fail-closed defaults: y-octo refuses V2 bytes; yrs keeps them as a pending update with no error.
-3. Yjs behaviour: y-octo applies the value-parent update and gives the Yjs order in K9. yrs refuses an update that JavaScript Yjs applies, so a client that sends one diverges from the server for good. Its restore order also differs from Yjs (spec 15.2).
-4. No `unsafe` in the engine (owner rule: each `unsafe` case by case).
+3. No `unsafe` in the engine (owner rule: each `unsafe` case by case).
+
+**Behaviour against JavaScript Yjs: each engine differs, so this is no reason for either.**
+- y-octo differs: patch (a) writes a wide integer back as a float64 (other bytes than Yjs and the Go server, the same JavaScript value); a float32 of 2^40 reads back rounded through serde (FAIL; needs a third change).
+- yrs differs: a yrs-made restore gives the order `ABCX`, JavaScript Yjs `XABC` (both converge; spec 15.2 must not depend on the order); it refuses an update with a value as an item's parent, which Yjs applies. That update was made by hand, and no tinycld client is shown to send one. With the poison that the wrapper needs for both engines, the result is a refused update and a room reload, not a lasting divergence.
 
 **Evidence against y-octo (the same weight):**
 1. It does not read real tinycld data without our patches. (a) and (b) are approved for the spike only. A third change is necessary for the float32 serde read (not approved). Patch (a) writes a wide integer back as a float64: the bytes differ from the Go server and from Yjs, so a byte check of a re-encoded state differs.
 2. It is not vendored, and no production wrapper exists. `ferrobase-yjs` (Task 1) wraps yrs today; the change rewrites its engine code. The observer of changed roots (`Doc::subscribe`) has not run.
 3. Its apply is not atomic. The production wrapper must poison the document on each apply error after the size check (then each malformed client update reloads the room), or a vendored change must make the batch decoder public.
 4. The real data is small for both engines: about 3 distinct documents with content and no Calc row. A y-octo defect on real Calc or large Text data is possible. yrs had none on the data seen.
-5. The y-octo bound for the 64 MiB path comes from code reading. No test ran it at that size.
+5. Its count limits can refuse a real document: with `octo-prod`, a document of more than 1,000,000 structs or 2,000,000 entries. None was seen, but the base is small. yrs refuses no large document (and has no memory bound).
 
-**S3 and S4 do not separate the engines.** Both engines are at the S3 bound, and the cause is the import design. The S4 stalls over 100 ms are a compaction and a checkpoint, not engine work (S3 and S4 blocks).
+**S3 and S4 do not separate the engines, with one exception.** Both engines are at the S3 bound, and the cause is the import design. The S4 stalls over 100 ms are a compaction and a checkpoint, not engine work (S3 and S4 blocks). The exception: the slow WAL checkpoints outside the compaction occur only in the yrs runs (8 against 0; the p99.9 of all 3 yrs runs is above that of all 3 y-octo runs, 1 in 20 by chance). Its cause is not shown; it is weak evidence against yrs.
 
 **Work in part 2 for this pick:**
 1. Vendor y-octo 0.5.0 and y-octo-core 0.2.0 in `vendor/` as yrs is (copy, hash table, reverse-patch test, VENDORED.md with each change).
 2. Vendored changes: (a) and (b) from the spike; (c) a serde write of `Any::Float32` as an f64; if the owner wants Yjs bytes, (d) a wide integer written as Yjs writes it. Each needs the owner.
-3. `ferrobase-yjs`: replace the yrs code with y-octo (ruling 8). Apply with `ReadLimits`; poison on each apply error after the size check; the panic boundary; the read functions for search; the observer of changed roots (run it); the server client id per database id (below 2^53; compare decoded ids).
-4. Port the record tests K1-K11 and the tinycld fixtures to the new code. Add a K11 case at the 64 MiB transfer size.
+3. `ferrobase-yjs`: replace the yrs code with y-octo (ruling 8). Apply with the production `ReadLimits` (the owner's values); poison on each apply error after the size check; the panic boundary; the read functions for search; the observer of changed roots (run it); the server client id per database id (below 2^53; compare decoded ids; a new block of the current server id from a client is `invalid_update`, spec 24).
+4. Port the record tests K1-K11, the big K11 cases (64 MiB, 128 MiB, the chains) and the tinycld fixtures to the new code.
 5. Remove `vendor/yrs` and its 4 changes when the new code is green.
 6. For both engines: the S3 import reads the state outside the room lock (S3 mitigation (a)); the S4 checkpoint runs outside a commit of the one writer; the compaction encode runs before the job enters the Yjs writer queue.
 
-**Cost if the pick is wrong:** the engine code of `ferrobase-yjs` is replaced again (one crate, ruling 8; the spike's `Engine` trait and its two backends show the shape). `vendor/yrs` with changes 1-4 and K11 stays in git history. Both engines store Yjs Update V1, so no data migrates; wide integers that y-octo wrote as float64 stay float64 (the same value in JavaScript). Back on yrs, the 64 MiB memory gap is open again and needs its own fix.
+**Cost if the pick is wrong:** the engine code of `ferrobase-yjs` is replaced again (one crate, ruling 8; the spike's `Engine` trait and its two backends show the shape). `vendor/yrs` with changes 1-4 and K11 stays in git history. Both engines store Yjs Update V1, so no data migrates; wide integers that y-octo wrote as float64 stay float64 (the same value in JavaScript). Back on yrs, the memory gaps are open again and need their own fixes (count limits, the squash, the constant cap).
 
-**What would reverse the pick:** a y-octo read or write defect on real tinycld Text or Calc data that no narrow patch repairs; or a yrs decode budget (a vendored change) that keeps the K11 peak below 64 MiB for a 64 MiB input.
+**What would reverse the pick:** a y-octo read or write defect on real tinycld Text or Calc data that no narrow patch repairs; or real documents that need more structs than a memory budget permits in y-octo; or a yrs with count limits and a linear squash (vendored changes) that passes the big K11 cases in the same budget.
 
 ### Owner gate (Task 4d)
 
 Open:
-1. **The engine.** Approve y-octo (above), or keep yrs. With y-octo, items 2 and 3 follow. With yrs: a fix for the 64 MiB decode memory (a vendored decode budget, a smaller `yjs.maxTransferBytes`, or a decode in a contained process), the V2 guard, a poison on each error after the decode, and a ruling on the K9 order.
-2. **Vendored y-octo changes for production:** (a) the 53-bit `Any` varInt and (b) the `arbitrary_precision` number map (approved for the spike only); (c) the float32 serde read (not approved); the float64 write of wide integers: accept it, or approve (d), a write as Yjs does.
-3. **The atomic apply of y-octo:** poison the document on each apply error after the size check (our wrapper; a room reload for each malformed update), or approve a vendored change that makes the batch decoder public.
-4. **The K11 proof gap:** yrs change-4 sites 2, 4, 5 and 6 rest on code reading; the capped preallocations of y-octo have the same limit (an inference: K11 measures resident memory). Approve a test-only counting allocator (an `unsafe impl GlobalAlloc` in a test binary), or accept code reading.
-5. **S3 fails on both engines** (yrs round 2 by 11.718 ms; y-octo round 1 by 1.119 ms and the all-runs rule by 0.167 ms). Approve mitigation (a) (the state read outside the room lock) for part 2, or change the bound.
-6. **The S4 max** (no spec bound): 154 to 271 ms at each 17 MB compaction, and one 404 ms checkpoint under host IO stall. Accept it with the part-2 mitigations of S4, or set a bound.
+1. **The engine.** Approve y-octo (above), or keep yrs. The precondition of the old gate (a committed 64 MiB and 128 MiB K11 probe for both engines) is done: "K11 at the transfer and state sizes". With y-octo, items 2, 3 and 4 follow. With yrs: count limits (a vendored change in the decoder, or a scan with limits in our wrapper), a vendored change of the squash (the chain rows), a constant cap at the change-4 sites, the V2 guard, a poison on each error after the decode, and a ruling on the K9 order.
+2. **The production `ReadLimits` and the memory budget of one decode.** Candidate: `max_input_bytes` 128 MiB, `max_structs` 1,000,000, `max_clients` 10,000, `max_collection_entries` 2,000,000, `max_any_depth` 128, `max_content_bytes` 128 MiB (measured: at most 361.4 MiB in the probe shapes; about 0.5 GiB computed worst case). Approve these values, or set a budget (for example 256 MiB: `max_structs` 500,000), with the risk that a real document over the limit is refused.
+3. **Vendored y-octo changes for production:** (a) the 53-bit `Any` varInt and (b) the `arbitrary_precision` number map (approved for the spike only); (c) the float32 serde read (not approved); the float64 write of wide integers: accept it, or approve (d), a write as Yjs does.
+4. **The atomic apply of y-octo:** poison the document on each apply error after the size check (our wrapper; a room reload for each malformed update), or approve a vendored change that makes the batch decoder public.
+5. **The K11 proof gap:** yrs change-4 sites 2, 4, 5 and 6 rest on code reading; the capped preallocations of y-octo have the same limit (an inference: K11 measures resident memory). Approve a test-only counting allocator (an `unsafe impl GlobalAlloc` in a test binary), or accept code reading.
+6. **S3 fails on both engines** (yrs round 2 by 11.718 ms; y-octo round 1 by 1.119 ms and the all-runs rule by 0.167 ms). Approve mitigation (a) (the state read outside the room lock) for part 2, or change the bound.
+7. **The S4 max** (no spec bound): 154 to 271 ms at each 17 MB compaction, and one 404 ms checkpoint while the disk was slow. Accept it with the part-2 mitigations of S4, or set a bound.
+8. **Two consequences of the server client id ruling** (old gate items 3 and 4), recorded here as following from the ruling: after a restore, blocks of an old server id from a client are accepted and only a new block of the current id is refused (`invalid_update`, spec 24); the check compares the decoded id (`ClientID::get()` in yrs), and a derived id stays below 2^53. Confirm, or rule on each.
 
-Decided (recorded):
-- The server client id per database id: below 2^53; a new id after a restore or an unclean start; after a restore, blocks of an old server id are accepted and only the current id is refused; the check compares decoded ids (owner, 2026-12-22). Part 2 Tasks 1, 7, 9, 10, 15, 17, 18 and 20 change.
+Decided by the owner (recorded):
+- The server client id per database id: a new id after a restore or an unclean start (owner, 2026-12-22, "Per database id"). Part 2 Tasks 1, 7, 9, 10, 15, 17, 18 and 20 change.
 - `synchronous` = NORMAL (owner, 2026-12-22; S6).
 - S5 production rows: one read-only run of a closed backup (owner, 2026-12-22). Done; the result is in S5.
 - The engine is settled by test (owner, 2026-12-22): Tasks 4b and 4c; this section is the result.
-- The fallback of risk 1 is not needed: S4 passes on both engines.
+
+Results of the spikes (not owner rulings):
+- The fallback of risk 1 (a separate SQLite file for the Yjs tables) is not needed: S4 passes on both engines.
