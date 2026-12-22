@@ -332,7 +332,7 @@ const MAX_PACKAGE_KEY_PARTS: usize = 3;
 const MAX_PACKAGE_KEY_BYTES: usize = 48;
 
 /// True when `key` is 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes: the short key of a package.
-/// The same form is in `is_setting_key` of `ferrobase-packages` (the manifest) and in `hidden_when_of` of
+/// The same form is in `is_setting_key` of `ferrobase-packages` (the manifest) and in `is_setting_key` of
 /// `ferrobase-build` (help): neither crate depends on this one, so a change of the form changes all three.
 fn is_package_key(key: &str) -> bool {
     key.len() <= MAX_PACKAGE_KEY_BYTES && key.split('.').count() <= MAX_PACKAGE_KEY_PARTS && is_key_text(key)

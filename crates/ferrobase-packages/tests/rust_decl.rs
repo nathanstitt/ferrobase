@@ -581,20 +581,21 @@ fn dotted_keys_pass() {
 }
 
 /// K1 (plan mail-2, ruling 2): a key below another key is `manifest_key`, also across config and secrets; a key that
-/// only starts with the same letters passes (the twin).
+/// only starts with the same letters passes (the twin). The field names the entry of the inner key (`secrets.…` for a
+/// secret).
 #[test]
 fn a_key_below_another_key_is_refused() {
     const RELAY: KeyDecl = KeyDecl { key: "relay", key_type: ConfigType::String, default: None, description: "R" };
     const RELAY_HOST: KeyDecl = KeyDecl { key: "relay.host", key_type: ConfigType::String, default: None, description: "H" };
     const RELAYS_HOST: KeyDecl = KeyDecl { key: "relays.host", key_type: ConfigType::String, default: None, description: "H" };
     let cases = [
-        PackageDecl { config: &[RELAY, RELAY_HOST], required: &[], ..GOOD },
-        PackageDecl { config: &[RELAY_HOST, RELAY], required: &[], ..GOOD },
-        PackageDecl { config: &[RELAY], secrets: &[RELAY_HOST], required: &[], ..GOOD },
+        (PackageDecl { config: &[RELAY, RELAY_HOST], required: &[], ..GOOD }, "config.relay.host"),
+        (PackageDecl { config: &[RELAY_HOST, RELAY], required: &[], ..GOOD }, "config.relay.host"),
+        (PackageDecl { config: &[RELAY], secrets: &[RELAY_HOST], required: &[], ..GOOD }, "secrets.relay.host"),
     ];
-    for decl in &cases {
+    for (decl, field) in &cases {
         let error = refused(decl);
-        assert_eq!(error.code, "manifest_key", "{error}");
+        assert_eq!((error.code, error.field.as_str()), ("manifest_key", *field), "{error}");
         assert!(error.message.contains("is below the key"), "{error}");
     }
     let manifest = compile_rust(&PackageDecl { config: &[RELAY, RELAYS_HOST], required: &[], ..GOOD }).expect("the twin compiles");
