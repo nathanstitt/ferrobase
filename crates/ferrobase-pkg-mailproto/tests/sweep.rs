@@ -1,6 +1,7 @@
-//! The sweep of orphan drafts (plan mail-2, task S5; ruling F3 of the S2 review): a reconcile run deletes each draft
-//! whose author is not a writer (`owner` or `member`) of its mailbox, and each draft with no author (`sent_by` null). It
-//! deletes through `delete_message`, so the quota is free at once. It never deletes a message that is not a draft.
+//! The sweep of orphan drafts (plan mail-2, task S5; ruling F3 of the S2 review): a `Start` or `Hourly` reconcile run
+//! deletes each draft whose author is not a writer (`owner` or `member`, directly or by a group) of its mailbox, and
+//! each draft with no author (`sent_by` null). It deletes through `delete_draft`, so the quota is free at once. It never
+//! deletes a message that is not a draft, or a draft that changed after its read.
 //!
 //! Each test starts a `MailHarness` with the users `ann`, `bob`, `cat` and `dan` (core members) and the shared mailbox
 //! `support` with a direct `members` row of each: `ann` an `owner`, the others `member`. The start reconcile makes the
@@ -17,7 +18,9 @@ use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::reconcile::{ReconcileReason, reconcile};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
-use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
+use ferrobase_pkg_mailproto::store::deliver::{
+    CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, StoreError, delete_draft, store_copy,
+};
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
 use ferrobase_pkg_mailproto::{MailInstance, MailSettings};
@@ -270,4 +273,100 @@ async fn the_sweep_deletes_only_drafts() {
         .map(|(id, dir)| (test_id(id), dir.to_string()))
         .collect();
     assert_eq!(directions, kept, "each message that is not a draft stays, with its direction");
+}
+
+/// Sweep fix (a): the sweep runs only at a `Start` and an `Hourly` run. A run that the follow starts (`Changes`) and a
+/// run of the route (`Route`) keep the draft of an author who left, so a remove and a re-add in a short time do not cost
+/// the draft. The twins: a `Start` run and an `Hourly` run delete such a draft.
+#[tokio::test]
+async fn only_a_start_or_an_hourly_run_sweeps() {
+    let fx = fixture().await;
+    fx.draft("d-bob", &fx.bob).await;
+    fx.draft("d-cat", &fx.cat).await;
+    fx.remove_member("bob");
+    fx.remove_member("cat");
+    for reason in [ReconcileReason::Changes, ReconcileReason::Route] {
+        let count = reconcile(&fx.inst, reason.clone()).await.expect("the run");
+        assert_eq!(count.drafts, 0, "{reason:?}");
+        assert!(fx.kept("d-bob") && fx.kept("d-cat"), "a {reason:?} run does not sweep");
+    }
+    let count = reconcile(&fx.inst, ReconcileReason::Start).await.expect("the start run");
+    assert_eq!(count.drafts, 2, "the start run sweeps");
+    assert!(!fx.kept("d-bob") && !fx.kept("d-cat"));
+
+    fx.draft("d-dan", &fx.dan).await;
+    fx.remove_member("dan");
+    reconcile(&fx.inst, ReconcileReason::Changes).await.expect("the follow run");
+    assert!(fx.kept("d-dan"), "a follow run does not sweep");
+    let count = reconcile(&fx.inst, ReconcileReason::Hourly).await.expect("the hourly run");
+    assert_eq!(count.drafts, 1, "the hourly run sweeps");
+    assert!(!fx.kept("d-dan"));
+}
+
+/// Sweep fix (b): the sweep reads the writers of the mailbox again just before each delete. The seam runs after the
+/// first read of the writers and before the delete: it gives bob his `member` row again, so his draft stays. The twin:
+/// with the same seam, the same run deletes the draft of cat, who is not back.
+#[tokio::test]
+async fn an_author_who_is_back_before_the_delete_keeps_the_draft() {
+    let fx = fixture().await;
+    fx.draft("d-bob", &fx.bob).await;
+    fx.draft("d-cat", &fx.cat).await;
+    fx.remove_member("bob");
+    fx.remove_member("cat");
+    let (system, support, bob, draft) = (fx.system(), fx.support.clone(), fx.bob.clone(), test_id("d-bob"));
+    fx.inst.reconcile_gate().set_sweep_hook(Arc::new(move |id: &str| {
+        if id == draft {
+            let fields =
+                [("id", text(&test_id("m-bob-again"))), ("mailbox", text(&support)), ("user", text(&bob)), ("role", text("member"))];
+            system.insert(MEMBERS, row(&fields)).expect("bob is a member again");
+        }
+    }));
+    fx.run().await;
+    assert!(fx.kept("d-bob"), "bob is a writer again before the delete");
+    assert!(!fx.kept("d-cat"), "the twin: cat is not back");
+}
+
+/// Sweep fix 2: an author who is a `member` through a core group keeps the draft. The twin: when the author leaves the
+/// group, the draft is deleted.
+#[tokio::test]
+async fn an_author_who_is_a_member_by_a_group_keeps_the_draft() {
+    let fx = fixture().await;
+    let eve = fx.h.make_user("eve", "member");
+    let team = fx.h.make_group("team", &[&eve]);
+    let fields = [("id", text(&test_id("m-team"))), ("mailbox", text(&fx.support)), ("group_id", text(&team)), ("role", text("member"))];
+    fx.system().insert(MEMBERS, row(&fields)).expect("the group row");
+    fx.draft("d-eve", &eve).await;
+    fx.run().await;
+    assert!(fx.kept("d-eve"), "eve is a member by the group");
+
+    let group_members = CollectionName::parse("group_members").expect("core");
+    fx.h.database()
+        .write_as(&Authority::Full, vec![Op::Delete { collection: group_members, id: test_id("team-0").into() }])
+        .expect("eve leaves the group");
+    fx.run().await;
+    assert!(!fx.kept("d-eve"), "the draft of eve, who left the group, is deleted");
+}
+
+/// Sweep fix (c): the delete of the sweep refuses a row that is not a draft, and a draft whose `_version` is not the one
+/// that the sweep read. Each refused row stays. The twin: the draft with its current `_version` is deleted.
+#[tokio::test]
+async fn the_sweep_delete_refuses_a_changed_row() {
+    let fx = fixture().await;
+    fx.store("i-1", Direction::In, None, SpecialFolder::Inbox).await;
+    fx.draft("d-bob", &fx.bob).await;
+    let version = |id: &str| int_of(&fx.system().get(MESSAGES, &test_id(id)).expect("the read").expect("the row"), "_version");
+
+    let refused = delete_draft(&fx.system(), &test_id("i-1"), version("i-1"));
+    assert!(matches!(refused, Err(StoreError::DraftChanged)), "a received message: {refused:?}");
+    assert!(fx.kept("i-1"));
+
+    let read = version("d-bob");
+    let changed = row(&[("snippet", text("a new snippet"))]);
+    fx.system().update(MESSAGES, &test_id("d-bob"), changed, Some(read)).expect("the draft changes");
+    let refused = delete_draft(&fx.system(), &test_id("d-bob"), read);
+    assert!(matches!(refused, Err(StoreError::DraftChanged)), "a stale _version: {refused:?}");
+    assert!(fx.kept("d-bob"));
+
+    delete_draft(&fx.system(), &test_id("d-bob"), version("d-bob")).expect("the twin: the current _version");
+    assert!(!fx.kept("d-bob"));
 }

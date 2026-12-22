@@ -125,6 +125,10 @@ pub enum StoreError {
     /// Nothing is written.
     #[error("draft")]
     Draft,
+    /// The sweep delete ([`delete_draft`]) found a row that is not a draft, or a draft with another `_version` than the
+    /// one that the sweep read. Nothing is written.
+    #[error("draft_changed")]
+    DraftChanged,
 }
 
 impl From<DataError> for StoreError {
@@ -651,9 +655,16 @@ pub fn store_copy_with_hook(
     copy_with_tries(store, (blob, parsed), target, meta, extra, |number| Ok(Seam { stale: hook(number)? }))
 }
 
-/// One try of a delete: the reads, then the one write.
-fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
+/// One try of a delete: the reads, then the one write. With `draft_version`, the row must still be a draft with that
+/// `_version`; the delete op carries the `_version` of the read, so a change after the read gives `Stale`, and the next
+/// try refuses it.
+fn try_delete(data: &PackageData, message: &str, draft_version: Option<i64>) -> Tried<()> {
     let row = data.get(MESSAGES, message)?.ok_or(DataError::NotFound)?;
+    if let Some(version) = draft_version
+        && (text(&row, "direction") != Some(Direction::Draft.as_str()) || version_of(&row)? != Some(version))
+    {
+        return Err(StoreError::DraftChanged);
+    }
     let mailbox_id = text(&row, "mailbox").unwrap_or_default().to_string();
     let mailbox = data.get(MAILBOXES, &mailbox_id)?.ok_or(DataError::NotFound)?;
     let size = int(&row, "size").unwrap_or(0);
@@ -710,14 +721,31 @@ fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
 /// and the files trim removes a blob that no row names (ruling 31). A `Stale` answer reads again, at most
 /// [`MAX_RETRIES`] times.
 ///
-/// `data` is a `system()` handle: only the server deletes a message (spec 9.1); the caller checked the user's right to
-/// the delete (an expunge, a draft replace) before the call.
+/// `data` is a `system()` handle: only the server deletes a message (spec 9.1). This function has no user-facing caller
+/// yet. Its one system caller is the sweep of orphan drafts, through its variant [`delete_draft`]. A later user-facing
+/// caller (an expunge, a draft replace) must check the user's right to the delete before the call, and must give the
+/// delete a real actor for the audit log (S5-S7 review, item 1).
 ///
 /// # Errors
 /// `Data(NotFound)` for no row; `Data(Stale)` after the last retry; `Data` for each other read or write error.
 pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreError> {
+    delete_checked(data, message, None)
+}
+
+/// Blocking. The delete of the sweep of orphan drafts: as [`delete_message`], but it deletes the row `message` only when
+/// it is still a draft (`direction = draft`) with the `_version` `version` that the sweep read.
+///
+/// # Errors
+/// `DraftChanged` for a row that is not a draft or that has another `_version`; else the errors of [`delete_message`].
+pub fn delete_draft(data: &PackageData, message: &str, version: i64) -> Result<(), StoreError> {
+    delete_checked(data, message, Some(version))
+}
+
+/// [`delete_message`] and [`delete_draft`]: `draft_version` is the `_version` of the draft that the sweep read, or `None`
+/// for a delete of any message.
+fn delete_checked(data: &PackageData, message: &str, draft_version: Option<i64>) -> Result<(), StoreError> {
     for _ in 0..=MAX_RETRIES {
-        if try_delete(data, message)?.is_some() {
+        if try_delete(data, message, draft_version)?.is_some() {
             return Ok(());
         }
     }

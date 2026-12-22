@@ -41,10 +41,11 @@ use crate::rows::{
     ADDRESSES, DOMAIN_GROUPS, DOMAINS, FOLDERS, MAILBOXES, MEMBERS, MESSAGES, PROFILES, USERS, each_page, eq, every_row, field, find_all,
     int, text,
 };
-use crate::store::deliver::{MAX_RETRIES, StoreError, delete_message, row_of, version_of};
+use crate::store::deliver::{MAX_RETRIES, StoreError, delete_draft, row_of, version_of};
 
-/// Why a run starts. Each reason runs the same steps; only [`ReconcileReason::Route`] computes the counters of each
-/// mailbox again.
+/// Why a run starts. Each reason runs the same steps, with two exceptions: only [`ReconcileReason::Route`] computes the
+/// counters of each mailbox again, and only [`ReconcileReason::Start`] and [`ReconcileReason::Hourly`] sweep the orphan
+/// drafts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconcileReason {
     /// The start of the package.
@@ -194,14 +195,24 @@ pub struct ReconcileGate {
     /// The request number of the last [`ReconcileReason::Route`] request. It changes only while the write lock of
     /// `requested` is held, so a run that reads the two under the read lock sees a pair that agrees.
     route: AtomicU64,
+    /// The request number of the last [`ReconcileReason::Start`] or [`ReconcileReason::Hourly`] request (the requests
+    /// that sweep the orphan drafts). It changes only while the write lock of `requested` is held, as `route`.
+    sweep: AtomicU64,
     /// A test seam (feature `test-support`): it runs at the start of each run, on the blocking thread of the run.
     #[cfg(feature = "test-support")]
     hook: std::sync::Mutex<Option<Hook>>,
+    /// A test seam (feature `test-support`): it runs in the sweep between the two reads of the writers.
+    #[cfg(feature = "test-support")]
+    sweep_hook: std::sync::Mutex<Option<SweepHook>>,
 }
 
 /// The test seam of a run: an error ends the run with that error (a fault that writes nothing).
 #[cfg(feature = "test-support")]
 type Hook = Arc<dyn Fn() -> Result<(), PackageError> + Send + Sync>;
+
+/// The sweep seam: it gets the id of a draft that the first read of the writers found orphan.
+#[cfg(feature = "test-support")]
+pub type SweepHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The last run that ended: the last request number that it covers, the last `Route` request number whose counters a run
 /// computed, and its answer.
@@ -209,6 +220,7 @@ type Hook = Arc<dyn Fn() -> Result<(), PackageError> + Send + Sync>;
 struct Covered {
     through: u64,
     counters_through: u64,
+    sweep_through: u64,
     last: Option<Result<ReconcileCount, PackageError>>,
 }
 
@@ -219,8 +231,11 @@ impl Default for ReconcileGate {
             runs: Arc::default(),
             requested,
             route: AtomicU64::new(0),
+            sweep: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             hook: std::sync::Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            sweep_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -237,6 +252,19 @@ impl ReconcileGate {
     #[cfg(feature = "test-support")]
     pub fn set_hook(&self, hook: Hook) {
         *self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Sets the sweep seam (feature `test-support`): `hook` gets the id of each draft that the sweep found orphan at its
+    /// first read of the writers, before the second read and the delete.
+    #[cfg(feature = "test-support")]
+    pub fn set_sweep_hook(&self, hook: SweepHook) {
+        *self.sweep_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// The sweep seam, when one is set.
+    #[cfg(feature = "test-support")]
+    fn sweep_hook(&self) -> Option<SweepHook> {
+        self.sweep_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// The number of requests so far (feature `test-support`): a test waits on it.
@@ -271,6 +299,9 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
         if reason == ReconcileReason::Route {
             gate.route.fetch_max(ticket, Ordering::SeqCst);
         }
+        if matches!(reason, ReconcileReason::Start | ReconcileReason::Hourly) {
+            gate.sweep.fetch_max(ticket, Ordering::SeqCst);
+        }
     });
     let mut covered = Arc::clone(&gate.runs).lock_owned().await;
     if covered.through >= ticket
@@ -279,19 +310,23 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
         return last.clone();
     }
     // The two numbers under one read lock: a `Route` request that this run covers is in `route` (see the field text).
-    let (through, route) = {
+    let (through, route, sweep_ticket) = {
         let requested = gate.requested.borrow();
-        (*requested, gate.route.load(Ordering::SeqCst))
+        (*requested, gate.route.load(Ordering::SeqCst), gate.sweep.load(Ordering::SeqCst))
     };
     // A run computes the counters when a `Route` request that it covers is not covered yet, whatever reason the caller
     // of this run had: a `Route` request that waits behind a run never loses its counters (security T9).
     let counters = route > covered.counters_through;
+    // In the same way, a run sweeps the orphan drafts when a `Start` or `Hourly` request that it covers is not swept yet.
+    // A run that only the follow, the route or a sign-in asked for does not sweep: a remove and a re-add of a member in a
+    // short time do not cost the drafts of that member (sweep fix (a)).
+    let sweep = sweep_ticket > covered.sweep_through;
     let instance = Arc::clone(inst);
     // The run is a task of its own, which holds the run lock: when the caller stops waiting, the run still ends, and no
     // second run starts before it ends.
     let run = ferrobase_spawn::spawn(async move {
         let blocking = Arc::clone(&instance);
-        let answer = match ferrobase_spawn::spawn_blocking(move || run_blocking(&blocking, counters)).await {
+        let answer = match ferrobase_spawn::spawn_blocking(move || run_blocking(&blocking, counters, sweep)).await {
             Ok(answer) => answer,
             Err(_) => Err(PackageError { code: "mail_reconcile_failed", message: "the run ended with a panic".to_string() }),
         };
@@ -299,15 +334,18 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
         if counters {
             covered.counters_through = route;
         }
+        if sweep {
+            covered.sweep_through = sweep_ticket;
+        }
         covered.last = Some(answer.clone());
         answer
     });
     run.await.unwrap_or_else(|_| Err(PackageError { code: "mail_reconcile_failed", message: "the run ended with a panic".to_string() }))
 }
 
-/// Blocking. One run of the reconciler; `counters` computes the counters of each mailbox again. The stop of the instance
-/// is read before each step: a stopped run ends with `mail_reconcile_stopped`.
-fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileCount, PackageError> {
+/// Blocking. One run of the reconciler; `counters` computes the counters of each mailbox again, and `sweep` deletes the
+/// orphan drafts. The stop of the instance is read before each step: a stopped run ends with `mail_reconcile_stopped`.
+fn run_blocking(inst: &MailInstance, counters_wanted: bool, sweep: bool) -> Result<ReconcileCount, PackageError> {
     #[cfg(feature = "test-support")]
     if let Some(hook) = inst.reconcile.hook() {
         hook()?;
@@ -335,8 +373,10 @@ fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileC
     step()?;
     world.coverage(&data, &ids, &mut count).map_err(failed)?;
     shared_with_no_owner(&data).map_err(failed)?;
-    step()?;
-    count.drafts = sweep_drafts(&data).map_err(failed)?;
+    if sweep {
+        step()?;
+        count.drafts = sweep_drafts(&data, &inst.reconcile).map_err(failed)?;
+    }
     if counters_wanted {
         step()?;
         count.counters = counters(&data).map_err(failed)?;
@@ -722,25 +762,40 @@ fn specials(data: &PackageData, ids: &dyn RowIds) -> Result<(), DataError> {
     Ok(())
 }
 
-/// A draft that the sweep read: its id, its mailbox and its author.
+/// A draft that the sweep read: its id, its mailbox, its author and its `_version`.
 struct Draft {
     id: String,
     mailbox: String,
     author: Option<String>,
+    version: i64,
+}
+
+/// The writers of `mailbox`: each user with the role `owner` or `member`, by a direct row or by a group, who is not a
+/// guest.
+fn writers_of(data: &PackageData, mailbox: &str) -> Result<BTreeSet<String>, DataError> {
+    Ok(mailbox_users(data, mailbox)?
+        .into_iter()
+        .filter(|(_, role)| matches!(role, MemberRole::Owner | MemberRole::Member))
+        .map(|(user, _)| user)
+        .collect())
 }
 
 /// The sweep of orphan drafts (task S5; ruling F3 of the S2 review): it deletes each draft whose author is not a writer
 /// (an `owner` or a `member`, not a guest) of its mailbox, and each draft with no author (`sent_by` null: the user was
 /// deleted). The read rules already hide such a draft from everyone; the sweep frees its quota. It deletes through
-/// [`delete_message`], so the counters go down in the same write. It gives the number of drafts that it deleted.
+/// [`delete_draft`], so the counters go down in the same write. It gives the number of drafts that it deleted. Only a
+/// `Start` or an `Hourly` run sweeps (see [`reconcile`]).
 ///
-/// Security T-S5: only a row whose `direction` is `draft` is deleted. The read filters on it, and each row is checked
-/// again. The drafts are read first and the writers after, so an author who is a writer at the second read keeps the
-/// draft. A draft that fails is logged with its id, and the sweep goes on.
+/// Security T-S5: only a row whose `direction` is `draft` is deleted. The read filters on it, each row is checked again,
+/// and [`delete_draft`] refuses a row that is no longer a draft or that changed after the read. The writers of the
+/// mailbox are read once for each mailbox, and again just before each delete, so an author who became a writer again
+/// meanwhile keeps the draft. A draft that fails is logged with its id, and the sweep goes on.
 ///
 /// `data` is the `system()` handle of the run: the deletes are derived from the member rows, which were already
 /// validated, and no user acts, so no user rule applies.
-fn sweep_drafts(data: &PackageData) -> Result<usize, DataError> {
+fn sweep_drafts(data: &PackageData, gate: &ReconcileGate) -> Result<usize, DataError> {
+    #[cfg(not(feature = "test-support"))]
+    let _ = gate;
     let draft = Direction::Draft.as_str();
     let mut drafts = Vec::new();
     each_page(data, MESSAGES, &eq("direction", draft), MESSAGE_READ, &mut |page| {
@@ -748,9 +803,9 @@ fn sweep_drafts(data: &PackageData) -> Result<usize, DataError> {
             if text(message, "direction") != Some(draft) {
                 continue;
             }
-            if let (Some(id), Some(mailbox)) = (text(message, "id"), text(message, "mailbox")) {
+            if let (Some(id), Some(mailbox), Some(version)) = (text(message, "id"), text(message, "mailbox"), int(message, "_version")) {
                 let author = text(message, "sent_by").map(str::to_string);
-                drafts.push(Draft { id: id.to_string(), mailbox: mailbox.to_string(), author });
+                drafts.push(Draft { id: id.to_string(), mailbox: mailbox.to_string(), author, version });
             }
         }
         Ok(true)
@@ -759,21 +814,27 @@ fn sweep_drafts(data: &PackageData) -> Result<usize, DataError> {
     let mut deleted = 0;
     for draft in drafts {
         if !writers.contains_key(&draft.mailbox) {
-            let of_mailbox = mailbox_users(data, &draft.mailbox)?
-                .into_iter()
-                .filter(|(_, role)| matches!(role, MemberRole::Owner | MemberRole::Member))
-                .map(|(user, _)| user)
-                .collect();
-            writers.insert(draft.mailbox.clone(), of_mailbox);
+            writers.insert(draft.mailbox.clone(), writers_of(data, &draft.mailbox)?);
         }
         let is_writer = |author: &String| writers.get(&draft.mailbox).is_some_and(|users| users.contains(author));
         if draft.author.as_ref().is_some_and(is_writer) {
             continue;
         }
-        match delete_message(data, &draft.id) {
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = gate.sweep_hook() {
+            hook(&draft.id);
+        }
+        // The member rows can change after the first read (a remove and a re-add): the delete needs a writer set that is
+        // read now.
+        let now = writers_of(data, &draft.mailbox)?;
+        if draft.author.as_ref().is_some_and(|author| now.contains(author)) {
+            writers.insert(draft.mailbox.clone(), now);
+            continue;
+        }
+        match delete_draft(data, &draft.id, draft.version) {
             Ok(()) => deleted += 1,
-            // Another writer deleted it first.
-            Err(StoreError::Data(DataError::NotFound)) => {}
+            // Another writer deleted it first, or it changed after the read: the next sweep reads it again.
+            Err(StoreError::Data(DataError::NotFound) | StoreError::DraftChanged) => {}
             Err(error) => {
                 tracing::warn!(event = "mail_draft_sweep_failed", code = %error, id = draft.id.as_str(), "an orphan draft was not deleted");
             }
