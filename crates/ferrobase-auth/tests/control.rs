@@ -231,6 +231,26 @@ async fn a_copied_pointer_is_ignored() {
     served.stop().await;
 }
 
+/// A child that holds a copy of the descriptor of a direct reach's lock does not keep the lock after the drop. A child
+/// that another thread spawns holds such a copy until its exec; here the copy stays until the kill.
+#[test]
+fn a_direct_reach_does_not_stay_locked_by_a_child() {
+    let base = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let data = base.path().join("data");
+    let short = short_base();
+    std::fs::set_permissions(short.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let dirs = vec![short.path().join("s")];
+    let Ok(control::Reach::Direct(lock)) = control::reach_with(&data, &dirs) else {
+        panic!("no server runs, so the reach is direct");
+    };
+    let child = ferrobase_testlog::ChildWithCopy::start(&lock);
+    drop(lock);
+    let again = reached(control::reach_with(&data, &dirs));
+    drop(child);
+    assert_eq!(again, "direct", "the copy of the descriptor in the child kept the lock after the drop");
+}
+
 /// Review 19, item 2 (probe R2): the server and the CLI decide "long" or "short" from the canonical data path. A
 /// server started with a long path that is a link to a short directory binds `<data>/control.sock` of the short
 /// directory, and the CLI reaches it by the short path and by the long path.

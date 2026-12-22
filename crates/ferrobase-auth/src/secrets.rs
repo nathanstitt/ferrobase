@@ -1037,21 +1037,21 @@ pub fn remove_stale_key_files(data: &Path) -> AuthResult<usize> {
 
 /// Takes the lock of the data directory as `lock_data_dir` of the binary does (exclusive, on `<data>/lock`), for an
 /// offline command while it makes the key file: a server that starts then waits for it, and cannot remove the
-/// temporary key file as a stale one. `None` when another process holds the lock (a running server). The OS drops the
-/// lock with the file.
+/// temporary key file as a stale one. `None` when another process holds the lock (a running server). The drop unlocks
+/// it before the close (a child's copy of the descriptor cannot keep it).
 ///
 /// The limits of the lock: it is an advisory `flock` (Linux, macOS). It stops only the processes that take it too (a
 /// `ferrobase` server or command); a program that opens the files and takes no lock (a shell, a copy, `sqlite3`) is
 /// not stopped. On a network file system (NFS, SMB) `flock` can be local to one machine, so two machines can each hold
 /// it. A process that ends while it holds the lock frees it at once, also when it leaves a temporary key file.
-fn hold_directory(data: &Path) -> AuthResult<Option<std::fs::File>> {
+fn hold_directory(data: &Path) -> AuthResult<Option<ferrobase_spawn::FileLock>> {
     let path = data.join(LOCK_FILE);
     let failed = |error: &dyn fmt::Display| AuthError::storage(format!("the lock {} cannot be taken: {error}", path.display()));
     std::fs::create_dir_all(data)
         .map_err(|error| AuthError::storage(format!("the data directory {} cannot be made: {error}", data.display())))?;
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|error| failed(&error))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(ferrobase_spawn::FileLock::held(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(failed(&error)),
     }
@@ -1609,6 +1609,23 @@ mod tests {
     use sha2::Sha256;
 
     use super::{MacLabel, MasterKey, WrapLabel};
+
+    /// A child that holds a copy of the descriptor of the lock does not keep the directory after the drop. A child that
+    /// another thread spawns holds such a copy until its exec; here the copy stays until the kill.
+    #[test]
+    fn a_child_with_a_copy_does_not_keep_the_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let data = dir.path().join("data");
+        let held = super::hold_directory(&data).expect("the lock").expect("no other holder");
+        let child = ferrobase_testlog::ChildWithCopy::start(&held);
+        drop(held);
+        let again = super::hold_directory(&data).expect("the lock").is_some();
+        drop(child);
+        assert!(again, "the copy of the descriptor in the child kept the lock after the drop");
+    }
 
     /// K4: the two route labels (3b, ruling 23) are in the label table, follow the naming of the other MAC labels, and give
     /// a key that no other label gives, from one master key.
