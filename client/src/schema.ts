@@ -1424,7 +1424,10 @@ export function extendUsers<F extends FieldMap, R = {}>(options: UsersExtensionO
     }
     const search = (options as { search?: { fields?: unknown } }).search
     if (search !== undefined) {
-        const first = Array.isArray(search?.fields) ? search.fields[0] : undefined
+        const first: unknown = Array.isArray(search?.fields) ? search.fields[0] : undefined
+        if (first === undefined) {
+            fail('users has no search index; remove the option search')
+        }
         fail(`the field "${String(first)}" cannot be in a search index: users has no search index`)
     }
     for (const key of Object.keys(options)) {

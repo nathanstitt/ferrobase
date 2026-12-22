@@ -1201,5 +1201,11 @@ describe('extendUsers', () => {
             expect(make, field).toThrow(new RegExp(`"${field}"`))
         }
         expect(() => extendUsers({ fields: {}, fieldRules: {} })).toThrow(/no field/)
+        // A search with no fields names no field.
+        for (const search of [{}, { fields: [] }, null]) {
+            const make = () => extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: read }, search } as never)
+            expect(make).toThrow(/users has no search index; remove the option search/)
+            expect(make).not.toThrow(/undefined/)
+        }
     })
 })
