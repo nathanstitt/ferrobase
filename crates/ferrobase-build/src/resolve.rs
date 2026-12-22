@@ -405,7 +405,7 @@ pub(crate) fn relative_base(importer: &Path, specifier: &str) -> Option<PathBuf>
 ///   extension.
 ///
 /// Nothing for a `base` outside each of `roots` (the canonical project roots: the app root, the importer's package
-/// root). The `package.json` is read only by [`read_package_json`]; its path is in the list also when it is not read.
+/// root), and nothing for a `main_fields` entry that names a path outside them. The `package.json` is read only by [`read_package_json`]; its path is in the list also when it is not read.
 pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions) -> Vec<PathBuf> {
     let base = normalize(base);
     if !roots.iter().any(|root| base.starts_with(root)) {
@@ -434,6 +434,9 @@ pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions
         for field in &options.main_fields {
             if let Some(main) = value.get(field).and_then(serde_json::Value::as_str) {
                 let main = normalize(&base.join(main));
+                if !roots.iter().any(|root| main.starts_with(root)) {
+                    continue;
+                }
                 paths.extend(with_each_extension(&main));
                 // A `main` that names a directory: the resolver reads its index file.
                 for main_file in &options.main_files {
@@ -454,6 +457,12 @@ pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions
 /// it has at most [`PACKAGE_JSON_CAP`] bytes (also when it grows after the check). `None` otherwise, or when it
 /// cannot be read as UTF-8.
 fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
+    read_package_json_with(path, roots, |_| {})
+}
+
+/// [`read_package_json`], with `before_open` called with the canonical path after the checks and before the open, so
+/// that a test can change the file in that window.
+fn read_package_json_with(path: &Path, roots: &[PathBuf], before_open: impl FnOnce(&Path)) -> Option<String> {
     use std::io::Read as _;
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.file_type().is_file() || metadata.len() > PACKAGE_JSON_CAP {
@@ -471,9 +480,20 @@ fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    before_open(&canonical);
     let file = options.open(&canonical).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
         return None;
+    }
+    // `O_NOFOLLOW` covers only the last name of the path: a parent directory changed to a link after the checks, or
+    // a file put in place of the checked one, gives another file. Only the checked file is read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+            return None;
+        }
     }
     let mut bytes = Vec::new();
     file.take(PACKAGE_JSON_CAP + 1).read_to_end(&mut bytes).ok()?;
@@ -793,6 +813,32 @@ mod tests {
         assert!(paths.contains(&root.join("app/big/package.json")), "{paths:#?}");
         assert!(!paths.contains(&root.join("app/big/big.ts")), "{paths:#?}");
         assert!(missing_of(&root, "./small").contains(&root.join("app/small/small.ts")));
+    }
+
+    /// Plan nb-g40, final fix wave (security): a `package.json` that another file replaces after the checks and
+    /// before the open (a parent directory changed to a link has the same effect) is not read: the opened file is not
+    /// the file that was checked.
+    #[test]
+    fn a_package_json_replaced_before_the_open_is_not_read() {
+        let (_dir, root) = project();
+        let manifest = root.join("app/dir/package.json");
+        write(&manifest, r#"{ "main": "checked" }"#);
+        write(&root.join("app/other.json"), r#"{ "main": "swapped" }"#);
+        let swap = |canonical: &Path| std::fs::rename(root.join("app/other.json"), canonical).unwrap();
+        assert_eq!(read_package_json_with(&manifest, std::slice::from_ref(&root), swap), None);
+        // Twin: with no change in the window, the file is read.
+        assert_eq!(read_package_json_with(&manifest, std::slice::from_ref(&root), |_| {}).as_deref(), Some(r#"{ "main": "swapped" }"#));
+    }
+
+    /// Plan nb-g40, final fix wave (R4): a `main` that names a path outside the roots adds no path.
+    #[test]
+    fn a_main_outside_the_roots_adds_no_path() {
+        let (_dir, root) = project();
+        write(&root.join("app/dir/package.json"), r#"{ "main": "../../../outside/x" }"#);
+        let paths = missing_of(&root, "./dir");
+        let outside: Vec<&PathBuf> = paths.iter().filter(|path| !path.starts_with(&root)).collect();
+        assert!(outside.is_empty(), "{outside:#?}");
+        assert!(paths.contains(&root.join("app/dir/package.json")), "{paths:#?}");
     }
 
     /// Plan nb-g40, Task 2 (R3): the record of failed imports by (importer, specifier) pair.
