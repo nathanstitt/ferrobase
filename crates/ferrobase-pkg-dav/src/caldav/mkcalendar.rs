@@ -17,10 +17,11 @@ use ferrobase_packages::package_data::{DataOp, PackageData};
 use serde_json::json;
 
 use crate::caldav::entry::CalendarEntryTyped;
-use crate::caldav::home::{checked, data_of, owned_count, stale_segment_keys};
-use crate::caldav::props::{is_calendar_name, zone_of};
+use crate::caldav::home::{data_of, owned_count, stale_segment_keys};
+use crate::caldav::props::{is_calendar_name, timezone_values, zones_of};
 use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
+use crate::files::allowed;
 use crate::files::{new_row_id, refusal, write_refusal};
 use crate::hooks::{HookEvent, HookTarget, KIND_CALENDARS, call_hook_on};
 use crate::mapping::Mapping;
@@ -122,6 +123,7 @@ fn columns_of(
     def: Option<&Collection>,
     user: &str,
     set: &[(PropName, XmlValue)],
+    zones: &[Option<String>],
 ) -> Result<(Row, Vec<PatchOp>), DavError> {
     let parent = &entry.parent;
     let mut row = Row::from([(parent.owner.clone(), Value::Text(user.to_string()))]);
@@ -129,7 +131,7 @@ fn columns_of(
         row.insert(name.clone(), Value::Text(DEFAULT_NAME.to_string()));
     }
     let mut dead = Vec::new();
-    for (name, value) in set {
+    for (index, (name, value)) in set.iter().enumerate() {
         let column = match (name.ns.as_str(), name.local.as_str()) {
             (NS_DAV, "displayname") => parent.name.as_ref(),
             (NS_CALDAV, "calendar-description") => parent.description.as_ref(),
@@ -146,7 +148,7 @@ fn columns_of(
         };
         let text = display_text(&value.xml).ok_or_else(|| refusal(400, "dav_mkcalendar_value"))?;
         let stored = match name.local.as_str() {
-            "calendar-timezone" => Value::Text(zone_of(&text).ok_or(DavError::Status {
+            "calendar-timezone" => Value::Text(zones.get(index).cloned().flatten().ok_or(DavError::Status {
                 status: 403,
                 precondition: Some(Precondition::caldav("valid-calendar-data")),
                 code: "dav_mkcalendar_timezone",
@@ -193,16 +195,18 @@ pub async fn make_calendar(target: &Target<'_>, headers: &HeaderMap, set: Vec<(P
             .collect::<Result<Vec<_>, _>>()
     })
     .await?;
+    // The zone of `calendar-timezone` is parsed once, in `resolve::blocking` (S35).
+    let zones = zones_of(timezone_values(set.iter().map(|(name, value)| (name, Some(value.xml.as_str()))))).await?;
     // The columns of each entry.
     let mut planned: Vec<(Arc<CalendarEntryTyped>, Row, Vec<PatchOp>)> = Vec::new();
     for (entry, def) in mapping.calendars.iter().zip(&defs) {
-        let (row, dead) = columns_of(entry, def.as_ref(), &own, &set)?;
+        let (row, dead) = columns_of(entry, def.as_ref(), &own, &set, &zones)?;
         planned.push((entry.clone(), row, dead));
     }
     let (probe, probe_planned) = (data.clone(), planned.clone());
     let first = blocking(move || {
         for (index, (entry, row, _)) in probe_planned.iter().enumerate() {
-            if checked(probe.can_create(&entry.parent.collection, row))? {
+            if allowed(probe.can_create(&entry.parent.collection, row))? {
                 return Ok(Some(index));
             }
         }

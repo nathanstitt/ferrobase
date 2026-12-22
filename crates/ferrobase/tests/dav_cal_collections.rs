@@ -610,3 +610,48 @@ fn a_refused_delete_runs_no_hook() {
     assert_eq!(answer.status, 500, "the hook runs for an allowed DELETE: {}", shown(&answer));
     assert_eq!(row(&dav, &seeded.ann, "calendar/calendars", &seeded.home).map(|row| row["deleted_at"].clone()), Some(Value::Null));
 }
+
+/// Final review B, I1 (S15, S35): a `calendar-timezone` text goes through the structure check before `calcard` reads it.
+/// A VTIMEZONE of Europe/Berlin in a text with nine levels of components (the check permits eight) is refused: MKCALENDAR
+/// is 403 `valid-calendar-data` and makes no calendar, PROPPATCH gives the property 400 and keeps the zone, and the
+/// `timezone` of a `calendar-query` is 400. The twins with the same zone in a plain text pass.
+#[test]
+fn a_calendar_timezone_text_is_checked_first() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-dav/tests/fixtures/ical/props/deep-timezone.ics");
+    let deep = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    let made = mkcalendar(
+        &client,
+        &format!("/dav/cal/{ann}/calendar/deep-zone/"),
+        &format!("<D:displayname>Deep</D:displayname><C:calendar-timezone>{deep}</C:calendar-timezone>"),
+    );
+    assert_eq!(made.status, 403, "{}", shown(&made));
+    assert!(made.xml().contains("valid-calendar-data"), "{}", shown(&made));
+    assert!(calendars_named(&dav, "Deep").is_empty());
+    let twin = mkcalendar(
+        &client,
+        &format!("/dav/cal/{ann}/calendar/plain-zone/"),
+        &format!("<D:displayname>Plain</D:displayname><C:calendar-timezone>{BERLIN}</C:calendar-timezone>"),
+    );
+    assert_eq!(twin.status, 201, "{}", shown(&twin));
+
+    let work = calendar_path(ann, &seeded.work);
+    let patched = proppatch(&client, &work, &format!("<C:calendar-timezone>{deep}</C:calendar-timezone>"));
+    assert_eq!(status_of(&patched.xml(), "C:calendar-timezone"), Some(400), "{}", shown(&patched));
+    let patched = proppatch(&client, &work, &format!("<C:calendar-timezone>{BERLIN}</C:calendar-timezone>"));
+    assert_eq!(status_of(&patched.xml(), "C:calendar-timezone"), Some(200), "{}", shown(&patched));
+
+    let query = |zone: &str| {
+        let body = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query {NAMESPACES}><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"/></C:filter><C:timezone>{zone}</C:timezone></C:calendar-query>"#
+        );
+        client.send("REPORT", &work, &[("Content-Type", "application/xml"), ("Depth", "1")], body.as_bytes())
+    };
+    let refused = query(&deep);
+    assert_eq!(refused.status, 400, "{}", shown(&refused));
+    let served = query(BERLIN);
+    assert_eq!(served.status, 207, "{}", shown(&served));
+}

@@ -45,6 +45,8 @@ pub fn local_starts(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Ferrobase//DAV walk//EN\r\nBEGIN:VEVENT\r\nUID:walk\r\nDTSTART:{}\r\nRRULE:{rrule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         dtstart.format("%Y%m%dT%H%M%S")
     );
+    // The rule can be a web value: the structure check bounds its numbers (S15).
+    super::scan::scan(&text)?;
     let Entry::ICalendar(mut ical) = Parser::new(&text).entry() else {
         return Err(invalid_data());
     };
@@ -85,6 +87,8 @@ pub fn normalize_rrule(rrule: &str) -> Option<String> {
     let text = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Ferrobase//DAV rule//EN\r\nBEGIN:VEVENT\r\nUID:rule\r\nDTSTART:20000101T000000\r\nRRULE:{rrule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     );
+    // The rule can be a web value: the structure check bounds its numbers (S15).
+    super::scan::scan(&text).ok()?;
     let Entry::ICalendar(ical) = Parser::new(&text).entry() else { return None };
     ical.components.iter().find_map(|component| match component.property(&ICalendarProperty::Rrule)?.values.first()? {
         ICalendarValue::RecurrenceRule(rule) => Some(rule.to_string()),

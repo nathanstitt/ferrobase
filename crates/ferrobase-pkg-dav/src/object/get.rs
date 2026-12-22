@@ -32,15 +32,13 @@ use crate::state::DavState;
 pub struct ObjectText {
     /// The bytes of the text.
     pub bytes: Vec<u8>,
-    /// The ETag: the hash of `bytes` (spec 16.4).
+    /// The ETag: the hash of `bytes` (spec 16.4), or of the stored bytes and the current mark when a merge failed.
     pub etag: String,
-    /// True when `bytes` are the stored raw text.
-    pub stored: bool,
 }
 
 impl ObjectText {
-    fn of(bytes: Vec<u8>, stored: bool) -> ObjectText {
-        ObjectText { etag: etag_of(&bytes), bytes, stored }
+    fn of(bytes: Vec<u8>) -> ObjectText {
+        ObjectText { etag: etag_of(&bytes), bytes }
     }
 }
 
@@ -78,7 +76,7 @@ pub async fn object_text(
     if entry.raw_of(row).is_empty() {
         let values = read_hook(state, user, mapping, entry, row, current).await?;
         let built = blocking(move || Ok(codec.build(&values, &ctx))).await?;
-        return Ok(ObjectText::of(built.into_bytes(), false));
+        return Ok(ObjectText::of(built.into_bytes()));
     }
     let stored = Stored {
         raw: entry.raw_of(row).to_string(),
@@ -119,19 +117,19 @@ pub fn stored_text(codec: &dyn ObjectCodec, stored: Stored, current: &IndexValue
     let id = &ctx.subject.1;
     let mark_now = mark_of(current, &keys);
     if mark_is_current(&mark, &mark_now) {
-        return ObjectText::of(raw.into_bytes(), true);
+        return ObjectText::of(raw.into_bytes());
     }
     let Ok(index) = codec.index(&raw, ctx) else {
         tracing::warn!(event = "dav_text_unreadable", entry = %name, row = %id, "a stored text does not parse: GET gives it as stored");
-        return ObjectText::of(raw.into_bytes(), true);
+        return ObjectText::of(raw.into_bytes());
     };
     match codec.merge(&raw, &index, current, ctx) {
-        Ok(text) if text != raw => ObjectText::of(text.into_bytes(), false),
-        Ok(_) => ObjectText::of(raw.into_bytes(), true),
+        Ok(text) if text != raw => ObjectText::of(text.into_bytes()),
+        Ok(_) => ObjectText::of(raw.into_bytes()),
         Err(_) => {
             tracing::warn!(event = "dav_merge_failed", entry = %name, row = %id, "the web values do not merge into a stored text: GET gives it as stored");
             let etag = etag_of(format!("{raw}\0{mark_now}").as_bytes());
-            ObjectText { bytes: raw.into_bytes(), etag, stored: false }
+            ObjectText { bytes: raw.into_bytes(), etag }
         }
     }
 }

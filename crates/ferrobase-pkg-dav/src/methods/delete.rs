@@ -131,28 +131,26 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
 /// `deletedAt`, else the delete; 403 `need-privileges`), the `beforeDelete` hook, then one transaction as the user with the
 /// row version: the write of the parent row and the delete of its `_dav_props` rows (each user's properties and private
 /// segments). The objects of a deleted row go by the cascade of the schema; the trim removes their properties. A stale
-/// row is read and checked again one time, then 409.
+/// row is resolved again one time, and the conditions, the locks, the rule and the hook run again (final review B,
+/// minor 4); a calendar that is gone then is 409.
 async fn delete_calendar(target: &Target<'_>, headers: &HeaderMap, calendar: &CalendarRef) -> Result<Response, DavError> {
     let Target { state, user, mapping, .. } = *target;
-    let etags: Vec<_> = lock::etag_pair(target, headers, target.path, target.resource).await?.into_iter().collect();
-    // The calendar and each object in it (fix round 2): a lock of an object blocks the DELETE of its calendar.
-    let checked = lock::check(target, headers, vec![lock::written(target.path, target.resource).deep()], &etags).await?;
-    let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
     let entry = &calendar.entry;
     let (collection, id, key) = (entry.parent.collection.clone(), calendar.parent_id.clone(), calendar.props_key());
-    let mut row = calendar.row.clone();
+    let mut resource = target.resource.clone();
     for attempt in 0..2 {
-        let data = user_data(state, user)?;
         if attempt > 0 {
-            let (read, collection, id, live_entry) = (data.clone(), collection.clone(), id.clone(), entry.clone());
-            let again = blocking(move || {
-                let row = read.get(&collection, &id).map_err(|error| read_error(&error))?;
-                Ok(row.filter(|row| live_entry.parent_is_live(row)))
-            })
-            .await?;
-            let Some(again) = again else { return Err(refusal(409, "conflict")) };
-            row = again;
+            resource = crate::resolve::resolve(state, user, mapping, target.path).await?;
         }
+        let row = match &resource {
+            Resource::Calendar(again) if again.parent_id == id => again.row.clone(),
+            _ => return Err(refusal(409, "conflict")),
+        };
+        let etags: Vec<_> = lock::etag_pair(target, headers, target.path, &resource).await?.into_iter().collect();
+        // The calendar and each object in it (fix round 2): a lock of an object blocks the DELETE of its calendar.
+        let checked = lock::check(target, headers, vec![lock::written(target.path, &resource).deep()], &etags).await?;
+        let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
+        let data = user_data(state, user)?;
         let op = match &entry.parent.deleted_at {
             Some(column) => DataOp::Update {
                 collection: collection.clone(),

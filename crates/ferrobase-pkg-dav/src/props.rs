@@ -255,6 +255,8 @@ pub struct Live<'a> {
     sync: Option<(String, String)>,
     /// The color of the members row of the user, for a calendar of another user (S10).
     member_color: Option<String>,
+    /// The VTIMEZONE text of a calendar, when the request names `calendar-timezone`.
+    timezone: Option<String>,
     /// The href of the default calendar of a calendar home (spec 14.1), when the request names it.
     default_calendar: Option<String>,
     /// `maxObjectBytes` and `maxSeriesInstances`: `max-resource-size` and `max-instances` of a calendar.
@@ -404,6 +406,7 @@ impl LiveProps for Live<'_> {
             Resource::Calendar(calendar) => crate::caldav::props::CalendarContext {
                 calendar,
                 member_color: self.member_color.clone(),
+                timezone: self.timezone.clone(),
                 max_object_bytes: self.limits.0,
                 max_instances: self.limits.1,
             }
@@ -553,6 +556,13 @@ pub(crate) async fn prop_values_with(
         }
         _ => None,
     };
+    // The VTIMEZONE is built only when it is asked, in `resolve::blocking` (spec 7.3, S35).
+    let timezone = match resource {
+        Resource::Calendar(calendar) if names_it(NS_CALDAV, "calendar-timezone") => {
+            crate::caldav::props::calendar_timezone(calendar).await?
+        }
+        _ => None,
+    };
     let default_calendar = match resource {
         Resource::CalHome if names_it(NS_CALDAV, "schedule-default-calendar-URL") => {
             let calendars = crate::caldav::home::calendars_in(state, user, mapping).await?;
@@ -585,8 +595,20 @@ pub(crate) async fn prop_values_with(
         _ => None,
     };
     let limits = (state.settings.max_object_bytes, state.settings.max_series_instances);
-    let live =
-        Live { root, resource, user: user.id.as_str(), view, privileges, locks, sync, member_color, default_calendar, limits, object };
+    let live = Live {
+        root,
+        resource,
+        user: user.id.as_str(),
+        view,
+        privileges,
+        locks,
+        sync,
+        member_color,
+        timezone,
+        default_calendar,
+        limits,
+        object,
+    };
     let live_names = live.names();
     let needs_dead = !matches!(request, PropRequest::Prop(names) if names.iter().all(|name| live_names.contains(name)));
     let dead = match resource_key(resource) {

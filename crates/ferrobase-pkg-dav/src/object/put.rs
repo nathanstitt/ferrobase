@@ -82,20 +82,27 @@ fn too_large() -> DavError {
     DavError::Status { status: 413, precondition: Some(Precondition::caldav("max-resource-size")), code: "dav_too_large" }
 }
 
-/// The body, read with a limit of `limit` + 1 bytes (S14): a longer body is not read to its end. A body that the read
-/// cannot end (over the limit, or a broken connection) is 413, as the XML body of a request.
+/// The body, read with a limit of `limit` bytes (S14): the read stops at the first chunk past the limit (413
+/// `max-resource-size`), so a longer body is not read to its end. A body whose read fails (a broken connection) is 400
+/// `dav_body_broken` (final review B, minor 3).
 async fn read_limited(body: Body, limit: u64) -> Result<Bytes, DavError> {
-    let read_limit = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
-    let bytes = axum::body::to_bytes(body, read_limit).await.map_err(|_| too_large())?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-        return Err(too_large());
+    use futures_util::StreamExt;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut stream = body.into_data_stream();
+    let mut bytes = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| DavError::Status { status: 400, precondition: None, code: "dav_body_broken" })?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok(bytes.freeze())
 }
 
-/// The mark of `values` and each mapped index column of `entry` with its value of `values` (spec 16.1 step 8).
-pub(crate) fn index_columns(entry: &ObjectEntry, values: &IndexValues) -> Row {
-    let mut row = Row::from([(entry.map.mark.clone(), Value::Text(mark_of(values, &entry.mapped_keys())))]);
+/// The mark `mark` of `values` and each mapped index column of `entry` with its value of `values` (spec 16.1 step 8).
+pub(crate) fn index_columns(entry: &ObjectEntry, values: &IndexValues, mark: &str) -> Row {
+    let mut row = Row::from([(entry.map.mark.clone(), Value::Text(mark.to_string()))]);
     for (key, column) in &entry.map.index {
         row.insert(column.clone(), Value::from_json(values.0.get(key).cloned().unwrap_or(Json::Null)));
     }
@@ -120,7 +127,10 @@ pub(crate) struct Checked {
     pub(crate) text: String,
     pub(crate) values: IndexValues,
     pub(crate) uid: String,
-    zone: Option<chrono_tz::Tz>,
+    /// The zone of the calendar that the index used.
+    pub(crate) zone: Option<chrono_tz::Tz>,
+    /// The mark of `values` (ruling 6).
+    pub(crate) mark: String,
 }
 
 /// The check of the codec of `entry` on `text` for the calendar `calendar` (spec 16.1 step 2), in `resolve::blocking`. The
@@ -143,10 +153,12 @@ pub(crate) async fn check_text(
         components: entry.components.clone(),
         subject: (entry.name.clone(), row.to_string()),
     };
-    let codec = entry.codec.clone();
+    let (codec, keys) = (entry.codec.clone(), entry.mapped_keys());
     blocking(move || {
         let (_, values, uid) = codec.check(&text, &ctx)?;
-        Ok(Checked { text, values, uid, zone })
+        // The mark reads the RRULE with `calcard` too (`normalize_rrule`), so it is made here (S35).
+        let mark = mark_of(&values, &keys);
+        Ok(Checked { text, values, uid, zone, mark })
     })
     .await
 }
@@ -303,7 +315,7 @@ impl Store<'_> {
             (map.raw.clone(), Value::Text(checked.text.clone())),
             (map.href.clone(), Value::Text(name.to_string())),
         ]);
-        row.extend(index_columns(self.entry, &checked.values));
+        row.extend(index_columns(self.entry, &checked.values, &checked.mark));
         row
     }
 
@@ -517,4 +529,31 @@ pub async fn put_object(target: &Target<'_>, entry: &ObjectEntry, headers: &Head
         }
     }
     Err(refusal(409, "conflict"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_of(result: Result<Bytes, DavError>) -> Option<u16> {
+        match result {
+            Err(DavError::Status { status, .. }) => Some(status),
+            _ => None,
+        }
+    }
+
+    fn chunks(parts: Vec<Result<&'static [u8], std::io::Error>>) -> Body {
+        Body::from_stream(futures_util::stream::iter(parts.into_iter().map(|part| part.map(Bytes::from_static))))
+    }
+
+    /// Final review B, minor 3: a body that ends with a fault of the connection is 400, not 413; a body over the limit is
+    /// 413 `max-resource-size`. The twin: a body of the limit is read whole.
+    #[tokio::test]
+    async fn a_broken_body_is_400() {
+        let broken = chunks(vec![Ok(b"BEGIN:"), Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))]);
+        assert_eq!(status_of(read_limited(broken, 100).await), Some(400));
+        assert_eq!(status_of(read_limited(chunks(vec![Ok(b"0123"), Ok(b"45")]), 5).await), Some(413));
+        let whole = read_limited(chunks(vec![Ok(b"0123"), Ok(b"4")]), 5).await;
+        assert_eq!(whole.ok().as_deref(), Some(&b"01234"[..]));
+    }
 }

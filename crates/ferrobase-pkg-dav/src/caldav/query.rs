@@ -354,8 +354,10 @@ struct QueryBody {
     zone: Option<chrono_tz::Tz>,
 }
 
-fn query_body(raw: &str, target: &Target<'_>) -> Result<QueryBody, DavError> {
-    let root = parse_raw(raw, target.state.settings.xml_limits())?;
+/// The parts of the `calendar-query` body `raw`. The `timezone` element is a client text that `calcard` reads (after the
+/// structure check): the caller runs this in `resolve::blocking` (spec 7.3, S35).
+fn query_body(raw: &str, limits: crate::xml::XmlLimits) -> Result<QueryBody, DavError> {
+    let root = parse_raw(raw, limits)?;
     let filter = filter_of(&root)?;
     let data = data_request_of(&root)?;
     // RFC 4791 9.8: the zone of a floating time, else the zone of the calendar.
@@ -458,7 +460,8 @@ pub async fn calendar_query(target: &Target<'_>, headers: &HeaderMap, raw: &str)
     let (Resource::Calendar(calendar), DavPath::Calendar { user: path_user, .. }) = (target.resource, target.path) else {
         return Err(crate::methods::report::unsupported());
     };
-    let body = query_body(raw, target)?;
+    let (raw, limits) = (raw.to_string(), target.state.settings.xml_limits());
+    let body = blocking(move || query_body(&raw, limits)).await?;
     match headers.get("depth").map(|value| value.to_str().map(str::trim)) {
         None | Some(Ok("0")) => {
             // A client that leaves out Depth sees an empty calendar: this line tells why.

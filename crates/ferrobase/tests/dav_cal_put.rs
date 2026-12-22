@@ -688,6 +688,57 @@ fn a_lock_of_a_calendar_and_the_delete_of_a_calendar() {
     assert_eq!(put(&ann_client, &missing, &fixture("u02-pass.ics"), &[]).status, 201, "no lock binds the name");
 }
 
+/// An edit for [`DavApp::start_edited`]: only the owner of a calendar updates and deletes its events; a `writer`
+/// member still creates them.
+fn owner_writes_events(app: &Path) {
+    for rule in ["update", "delete"] {
+        replace_in(
+            app,
+            "packages/calendar/schema.ts",
+            &format!(
+                "{rule}: (event): RuleExpr =>\n            or(\n                exists(calendars, (calendar) => and(eq(calendar.id, event.calendar), eq(calendar.owner, user.id))),\n                exists(members, (member) => and(eq(member.calendar, event.calendar), eq(member.user, user.id), eq(member.role, 'writer')))\n            ),"
+            ),
+            &format!(
+                "{rule}: (event): RuleExpr => exists(calendars, (calendar) => and(eq(calendar.id, event.calendar), eq(calendar.owner, user.id))),"
+            ),
+        );
+    }
+}
+
+/// Final review B, minor 5 (S1): the LOCK of a calendar object needs a write privilege on the object itself (the update
+/// or delete rule of its row, as PUT and DELETE judge it), not on its calendar. Ann, a `writer` member of Bob's calendar
+/// who may create events there but not change Bob's, gets 403 `need-privileges` for a LOCK of Bob's event, as for its
+/// PUT; the twin, Bob's LOCK of it, is 200. Bob, a reader of Ann's `Home`, gets 403 for a LOCK of that calendar. With
+/// `maxLocksPerUser=1`, Bob's DELETE of his calendar with the token of his object lock ends that lock too: his next lock
+/// passes.
+#[test]
+fn a_lock_of_an_object_needs_its_own_write_privilege() {
+    let dav = DavApp::start_edited(owner_writes_events, &["pkg.dav.maxLocksPerUser=1"]);
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, bob_client) = (dav.client(ANN), dav.client(BOB));
+    let at_ann = object(ann, &seeded.bob_cal, "bob-event.ics");
+    let answer = lock(&ann_client, &at_ann, &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
+    let answer = put(&ann_client, &at_ann, &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 403, "the PUT is refused too: {}", shown(&answer));
+    let answer = put(&ann_client, &object(ann, &seeded.bob_cal, "ann-new.ics"), &fixture("u01-new.ics"), &[]);
+    assert_eq!(answer.status, 201, "Ann still creates: {}", shown(&answer));
+
+    let answer = lock(&bob_client, &calendar(bob, &seeded.home), &[]);
+    assert_eq!(answer.status, 403, "a reader cannot lock a calendar: {}", shown(&answer));
+
+    let bobs = object(bob, &seeded.bob_cal, "bob-event.ics");
+    let answer = lock(&bob_client, &bobs, &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let token = token_of(&answer);
+    let answer = bob_client.send("DELETE", &calendar(bob, &seeded.bob_cal), &[("If", &format!("<{bobs}> (<{token}>)"))], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let answer = lock(&bob_client, &format!("/dav/files/{bob}/drive/Bob%20files/"), &[]);
+    assert_eq!(answer.status, 200, "the lock of the object ended with its calendar: {}", shown(&answer));
+}
+
 /// U15 (spec 13.2; fix round 2): the `Allow` header of a calendar object and of a calendar lists their methods.
 #[test]
 fn the_allow_header_of_an_object() {

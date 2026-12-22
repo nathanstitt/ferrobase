@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ferrobase_auth::basic::VerifiedUser;
 use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar, Value};
-use ferrobase_packages::package_data::{DataError, PackageData};
+use ferrobase_packages::package_data::PackageData;
 
 use crate::auth::server_error;
 use crate::caldav::entry::CalendarEntryTyped;
@@ -75,15 +75,6 @@ fn after(id: &str) -> Expr {
 
 fn by_id() -> [OrderTerm; 1] {
     [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
-}
-
-/// The answer of a check: `NotFound` (no row, or a row that the user cannot read) is `false`.
-pub(crate) fn checked(answer: Result<bool, DataError>) -> Result<bool, DavError> {
-    match answer {
-        Ok(holds) => Ok(holds),
-        Err(DataError::NotFound) => Ok(false),
-        Err(error) => Err(read_error(&error)),
-    }
 }
 
 /// The data handle of `user`; none is a fault of the binary.
@@ -160,7 +151,7 @@ fn in_home(data: &PackageData, entry: &CalendarEntryTyped, user: &str, row: &Row
 
 /// The probe of plan ruling 10: true when the user cannot make an object in the calendar `id`.
 fn read_only(data: &PackageData, entry: &CalendarEntryTyped, id: &str) -> Result<bool, DavError> {
-    Ok(!checked(data.can_create(&entry.objects.collection, &entry.probe_row(id)))?)
+    Ok(!crate::files::allowed(data.can_create(&entry.objects.collection, &entry.probe_row(id)))?)
 }
 
 /// The calendar `id` of `entry` when it is in the home of `user`.
@@ -359,16 +350,6 @@ pub async fn calendars_in(state: &DavState, user: &VerifiedUser, mapping: &Mappi
         Ok(out)
     })
     .await
-}
-
-/// The calendars of `user` in the home, with the mapping of the current generation. A request that holds a mapping
-/// calls [`calendars_in`] with it, so that one request sees one generation.
-///
-/// # Errors
-/// 503 for a stopped read or when no pool runs; 500 for a fault of the storage or a context with no data parts.
-pub async fn calendars_of(state: &DavState, user: &VerifiedUser) -> Result<Vec<CalendarRef>, DavError> {
-    let mapping = state.mapping.current(state).await?;
-    calendars_in(state, user, &mapping).await
 }
 
 /// The default calendar of a home (spec 14.1): the first calendar that the user owns in an entry with

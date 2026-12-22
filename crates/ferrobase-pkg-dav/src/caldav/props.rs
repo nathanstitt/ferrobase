@@ -13,9 +13,10 @@ use ferrobase_auth::basic::VerifiedUser;
 use crate::state::DavState;
 use calcard::icalendar::{ICalendar, ICalendarProperty};
 
-use crate::caldav::home::{CalendarRef, checked, data_of};
+use crate::caldav::home::{CalendarRef, data_of};
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
+use crate::files::allowed;
 use crate::hooks::{HookEvent, HookTarget, KIND_CALENDARS, call_hook_on};
 use crate::methods::proppatch::{Outcome, all_good, answer, dead_outcome, display_text, name_of, need_privileges, protected, refusal_of};
 use crate::methods::{Target, lock};
@@ -93,10 +94,12 @@ pub fn timezone_text(zone: &str) -> Option<String> {
     Some(calendar.to_string())
 }
 
-/// The IANA name of the zone of the first VTIMEZONE of the calendar text `text`; `None` when the text has no VTIMEZONE
-/// or its TZID is not a known zone.
+/// The IANA name of the zone of the first VTIMEZONE of the calendar text `text`; `None` when the text fails the
+/// structure check (S15: it runs before `calcard`), has no VTIMEZONE, or its TZID is not a known zone. A client text:
+/// the caller runs it in `resolve::blocking` (spec 7.3, S35), as [`zones_of`] does.
 #[must_use]
 pub fn zone_of(text: &str) -> Option<String> {
+    super::scan::scan(text).ok()?;
     let calendar = ICalendar::parse(text).ok()?;
     let tzid = calendar
         .timezones()
@@ -108,12 +111,46 @@ pub fn zone_of(text: &str) -> Option<String> {
     }
 }
 
+/// True for `calendar-timezone`.
+fn is_timezone(name: &PropName) -> bool {
+    name.ns == NS_CALDAV && name.local == "calendar-timezone"
+}
+
+/// The zone of each `calendar-timezone` value of `values`: the XML of the value of a set of `calendar-timezone`, `None`
+/// for another property; the zone is `None` for another property and for a value with no known zone ([`zone_of`]). The
+/// parses run once for each request, in `resolve::blocking` (spec 7.3; S35: a panic of `calcard` is a 500 of this
+/// request), before the loops that use them.
+///
+/// # Errors
+/// 500 for a panic of the parse.
+pub(crate) async fn zones_of(values: Vec<Option<String>>) -> Result<Vec<Option<String>>, DavError> {
+    blocking(move || Ok(values.into_iter().map(|xml| zone_of(&display_text(&xml?)?)).collect())).await
+}
+
+/// The XML of each set of `calendar-timezone` in `set`, for [`zones_of`].
+pub(crate) fn timezone_values<'a>(set: impl Iterator<Item = (&'a PropName, Option<&'a str>)>) -> Vec<Option<String>> {
+    set.map(|(name, xml)| xml.filter(|_| is_timezone(name)).map(str::to_string)).collect()
+}
+
+/// The VTIMEZONE text of the zone of `calendar` (the `calendar-timezone` value), built in `resolve::blocking` (spec 7.3):
+/// `None` for a calendar with no zone or a zone that is not known.
+///
+/// # Errors
+/// 500 for a panic of the build.
+pub(crate) async fn calendar_timezone(calendar: &CalendarRef) -> Result<Option<String>, DavError> {
+    let Some(zone) = column_text(calendar, calendar.entry.parent.timezone.as_ref()) else { return Ok(None) };
+    blocking(move || Ok(timezone_text(&zone))).await
+}
+
 /// What the values of the properties of a calendar need, besides the calendar.
 pub(crate) struct CalendarContext<'a> {
     /// The calendar.
     pub(crate) calendar: &'a CalendarRef,
     /// The color of the members row of the user, when the user is a member who is not the owner and the row has one.
     pub(crate) member_color: Option<String>,
+    /// The VTIMEZONE text of the zone of the calendar ([`calendar_timezone`]), when the request names
+    /// `calendar-timezone`.
+    pub(crate) timezone: Option<String>,
     /// `maxObjectBytes`.
     pub(crate) max_object_bytes: u64,
     /// `maxSeriesInstances`.
@@ -146,9 +183,7 @@ impl CalendarContext<'_> {
                 self.member_color.clone().or_else(|| column_text(calendar, parent.color.as_ref())).map(PropValue::Text)
             }
             (NS_APPLE, "calendar-order") => column_text(calendar, parent.order.as_ref()).map(PropValue::Text),
-            (NS_CALDAV, "calendar-timezone") => {
-                column_text(calendar, parent.timezone.as_ref()).and_then(|zone| timezone_text(&zone)).map(PropValue::Text)
-            }
+            (NS_CALDAV, "calendar-timezone") => self.timezone.clone().map(PropValue::Text),
             (NS_CALDAV, "supported-calendar-component-set") => {
                 let comps = calendar.entry.components.iter().map(|name| format!("<C:comp name=\"{name}\"/>")).collect();
                 Some(PropValue::Xml(comps))
@@ -199,10 +234,10 @@ pub(crate) async fn member_color(state: &DavState, user: &VerifiedUser, calendar
 /// 503 for a stopped read; 500 for a fault of the storage (S31: never a privilege).
 pub(crate) fn privileges_of_calendar(data: &PackageData, calendar: &CalendarRef) -> Result<Privileges, DavError> {
     let parent = &calendar.entry.parent;
-    let read = checked(data.can_read(&parent.collection, &calendar.parent_id))?;
+    let read = allowed(data.can_read(&parent.collection, &calendar.parent_id))?;
     let name = parent.name.as_ref().unwrap_or(&parent.owner);
     let same = Row::from([(name.clone(), calendar.row.get(name).cloned().unwrap_or(Value::Null))]);
-    let write_properties = checked(data.can_update(&parent.collection, &calendar.parent_id, &same))?;
+    let write_properties = allowed(data.can_update(&parent.collection, &calendar.parent_id, &same))?;
     let write = !calendar.read_only;
     Ok(Privileges { read, write_content: write, bind: write, unbind: write, write_properties })
 }
@@ -239,12 +274,12 @@ fn column_of(calendar: &CalendarRef, user: &str, name: &PropName) -> Option<Colu
 }
 
 /// The stored value of a set of the mapped property `name` with the XML `xml`, for the column `column` of `def`; `None`
-/// for a value that the column cannot take.
-fn stored_value(name: &PropName, xml: &str, def: Option<&Collection>, column: &str) -> Option<Value> {
-    let text = display_text(xml)?;
-    if name.local == "calendar-timezone" {
-        return zone_of(&text).map(Value::Text);
+/// for a value that the column cannot take. `zone` is the zone of a `calendar-timezone` value, from [`zones_of`].
+fn stored_value(name: &PropName, xml: &str, def: Option<&Collection>, column: &str, zone: Option<&String>) -> Option<Value> {
+    if is_timezone(name) {
+        return zone.cloned().map(Value::Text);
     }
+    let text = display_text(xml)?;
     match def.and_then(|def| def.fields.get(column)).map(|field| &field.field_type) {
         Some(FieldType::Int) => text.parse::<i64>().ok().map(Value::Int),
         _ => Some(Value::Text(text)),
@@ -285,13 +320,19 @@ pub(crate) async fn proppatch_calendar(
     } else {
         None
     };
+    let zones = zones_of(timezone_values(ops.iter().map(|op| match op {
+        PatchOp::Set(name, value) => (name, Some(value.xml.as_str())),
+        PatchOp::Remove(name) => (name, None),
+    })))
+    .await?;
     let mut outcomes: Vec<Option<Outcome>> = vec![None; ops.len()];
     let (mut dead_ops, mut dead_index) = (Vec::new(), Vec::new());
     let mut plan = Plan::default();
     for (index, op) in ops.iter().enumerate() {
         let name = name_of(op);
+        let zone = zones.get(index).and_then(Option::as_ref);
         let value = |column: &str| match op {
-            PatchOp::Set(_, value) => stored_value(name, &value.xml, def.as_ref(), column),
+            PatchOp::Set(_, value) => stored_value(name, &value.xml, def.as_ref(), column, zone),
             PatchOp::Remove(_) => Some(Value::Null),
         };
         match column_of(calendar, &own, name) {
@@ -334,9 +375,9 @@ pub(crate) async fn proppatch_calendar(
         );
         let collection = parent_collection.clone();
         let (parent_ok, member_ok) = blocking(move || {
-            let parent_ok = set.is_empty() || checked(data.can_update(&collection, &id, &set))?;
+            let parent_ok = set.is_empty() || allowed(data.can_update(&collection, &id, &set))?;
             let member_ok = match (member_id, members_collection) {
-                (Some(member_id), Some(members)) if !member_set.is_empty() => checked(data.can_update(&members, &member_id, &member_set))?,
+                (Some(member_id), Some(members)) if !member_set.is_empty() => allowed(data.can_update(&members, &member_id, &member_set))?,
                 _ => true,
             };
             Ok((parent_ok, member_ok))

@@ -112,11 +112,16 @@ async fn copy_object(
     let text = super::get::calendar_text(target, source.calendar(), row).await?.bytes;
     let raw = String::from_utf8(text).map_err(|_| crate::caldav::series::invalid_data())?;
     let new_id = new_row_id(target.state)?;
-    let checked = check_text(target, entry, place.calendar(), raw, &new_id).await?;
-    let store = Store { target, entry, headers, mode: Mode::Copy { overwrite }, new_id };
+    let mut checked = check_text(target, entry, place.calendar(), raw, &new_id).await?;
+    let store = Store { target, entry, headers, mode: Mode::Copy { overwrite }, new_id: new_id.clone() };
     for attempt in 0..2 {
         if attempt > 0 {
             place = place_of(target, destination).await?;
+            // As in `put_object`: the index read the zone of the calendar, and a zone that changed since gives another
+            // index (final review B, minor 2).
+            if place.calendar().zone() != checked.zone {
+                checked = check_text(target, entry, place.calendar(), checked.text.clone(), &new_id).await?;
+            }
         }
         if let Some(outcome) = store.attempt(&place, &checked, Vec::new()).await? {
             return Ok(outcome);
@@ -195,15 +200,15 @@ impl Mover<'_> {
         let mut set =
             Row::from([(entry.map.parent.clone(), Value::Text(parent.clone())), (entry.map.href.clone(), Value::Text(name.to_string()))]);
         let values = self.index_in(source, place, row, &id).await?;
-        if let Some(values) = &values {
-            set.extend(index_columns(entry, values));
+        if let Some((values, mark)) = &values {
+            set.extend(index_columns(entry, values, mark));
         }
         self.check_rule(&id, row, &set).await?;
         let replaced: Option<ObjectRemoval> = match existing {
             Some(existing) => Some(removal(self.target, entry, existing).await?),
             None => None,
         };
-        let values = values.unwrap_or_else(|| values_of(entry, row));
+        let values = values.map_or_else(|| values_of(entry, row), |(values, _)| values);
         let index: Map<String, Json> = values.0.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect();
         let shown: Map<String, Json> =
             set.iter().map(|(column, value)| (column.clone(), serde_json::to_value(value).unwrap_or(Json::Null))).collect();
@@ -280,14 +285,16 @@ impl Mover<'_> {
     /// The stored text gets the index only ([`crate::object::ObjectCodec::index`]), not the preconditions and limits of
     /// a new text (fix round 2): a MOVE does not refuse a text that a PUT accepted. A text that gives no index keeps the
     /// old columns.
-    async fn index_in(&self, source: &Place, place: &Place, row: &Row, id: &str) -> Result<Option<IndexValues>, DavError> {
+    async fn index_in(&self, source: &Place, place: &Place, row: &Row, id: &str) -> Result<Option<(IndexValues, String)>, DavError> {
         let entry = self.entry;
         let raw = entry.raw_of(row);
         let zone = place.calendar().zone();
         if zone == source.calendar().zone() || raw.is_empty() {
             return Ok(None);
         }
-        let current = mark_of(&values_of(entry, row), &entry.mapped_keys());
+        // The mark reads the RRULE with `calcard` (`normalize_rrule`): it runs in `resolve::blocking` (S35).
+        let (values, keys) = (values_of(entry, row), entry.mapped_keys());
+        let current = blocking(move || Ok(mark_of(&values, &keys))).await?;
         if !mark_is_current(text_of(row, &entry.map.mark).unwrap_or_default(), &current) {
             return Ok(None);
         }
@@ -298,10 +305,10 @@ impl Mover<'_> {
             components: entry.components.clone(),
             subject: (entry.name.clone(), id.to_string()),
         };
-        let (codec, text) = (entry.codec.clone(), raw.to_string());
-        let index = blocking(move || Ok(codec.index(&text, &ctx))).await?;
+        let (codec, text, keys) = (entry.codec.clone(), raw.to_string(), entry.mapped_keys());
+        let index = blocking(move || Ok(codec.index(&text, &ctx).map(|values| (mark_of(&values, &keys), values)))).await?;
         match index {
-            Ok(values) => Ok(Some(values)),
+            Ok((mark, values)) => Ok(Some((values, mark))),
             Err(_) => {
                 tracing::warn!(event = "dav_move_index_kept", entry = %entry.name, row = %id, "a stored text gave no index: the MOVE keeps its columns");
                 Ok(None)

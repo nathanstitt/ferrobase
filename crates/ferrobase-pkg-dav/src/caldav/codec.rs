@@ -148,6 +148,8 @@ impl ObjectCodec for ICalCodec {
     }
 
     fn index(&self, text: &str, ctx: &CodecCtx) -> Result<IndexValues, DavError> {
+        // A stored text can come from the web app, which does not check it (S15).
+        scan(text)?;
         let Entry::ICalendar(ical) = Parser::new(text).entry() else { return Err(invalid_data()) };
         let (zones, _) = resolve_zones(&ical);
         Ok(indexed(&ical, &zones, ctx)?.values)

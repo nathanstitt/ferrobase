@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use crate::error::DavError;
 use crate::files::{etag_of, need_privileges, props_key, refusal};
-use crate::if_header::{IfHeader, parse_if};
+use crate::if_header::{IfHeader, Test, parse_if};
 use crate::locks::{Lock, LockDepth, LockRequest, LockScope, LockTarget, WriteCheck, check_write, lock_path};
 use crate::mapping::FileEntry;
 use crate::methods::put_file::put_file;
@@ -348,9 +348,17 @@ pub(crate) async fn etag_pair(
     })
 }
 
-/// True when the `If` header of `headers` holds an entity tag (a `[...]` condition, RFC 4918 section 10.4).
+/// True when the `If` header of `headers` holds an entity-tag condition (RFC 4918 section 10.4), as the parsed header
+/// gives it: a `[` in a resource tag (an IPv6 host) is no condition. A header that does not parse gives true: the lock
+/// check refuses it later with 400, and until then the safe answer is to make the ETag.
 pub(crate) fn if_names_tag(headers: &HeaderMap) -> bool {
-    headers.get("If").and_then(|value| value.to_str().ok()).is_some_and(|value| value.contains('['))
+    match if_header(headers) {
+        Ok(Some(parsed)) => {
+            parsed.lists.iter().flat_map(|(_, conditions)| conditions).any(|condition| matches!(condition.test, Test::Etag(_)))
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 /// The parsed `If` header of `headers`; `None` with no header.
@@ -470,8 +478,10 @@ fn answer(target: &Target<'_>, lock: &Lock, status: StatusCode, new: bool) -> Re
 /// The answer of a `LOCK` of the resource of `target` with the request `headers` and `body`.
 ///
 /// # Errors
-/// 405 outside the file tree, a calendar and a calendar object; 400 for a bad `Depth`, a bad body, an owner over 4 KiB
-/// or a refresh with no token; 409 for a missing parent and a missing calendar object; 403 `need-privileges` for a user with no write privilege; 412 for a refresh of no lock of the user;
+/// 405 for a path that is not a file path, a calendar or a calendar object; 400 for a bad `Depth`, a bad body, an owner
+/// over 4 KiB or a refresh with no token; 409 for a missing parent and a missing calendar object; 403 `need-privileges`
+/// for a user with no write privilege on the resource (a calendar object: the update or delete rule of its own row, as
+/// PUT and DELETE judge it); 412 for a refresh of no lock of the user;
 /// 423 `no-conflicting-lock`; 503 `dav_user_locks_full` and `dav_locks_full`; the refusals of the PUT of a new name.
 pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, mapping, path, resource, .. } = *target;
@@ -672,5 +682,20 @@ mod tests {
         assert_eq!(tag_path("http://other.test/dav/files/u1/drive/a", &host, &roots), None);
         assert_eq!(tag_path("/api/x", &host, &roots), None);
         assert_eq!(tag_path("urn:uuid:x", &host, &roots), None);
+    }
+
+    fn if_of(value: &'static str) -> HeaderMap {
+        HeaderMap::from_iter([(axum::http::HeaderName::from_static("if"), HeaderValue::from_static(value))])
+    }
+
+    /// Final review B, minor 8: only an entity-tag condition names a tag. A tagged list with an IPv6 host and a state
+    /// token names none; the twins with an entity tag (tagged or not, with `Not` too) name one; no header names none.
+    #[test]
+    fn only_an_entity_tag_condition_names_a_tag() {
+        assert!(!if_names_tag(&if_of("<http://[::1]/dav/cal/u/calendar/c/a.ics> (<urn:uuid:token>)")));
+        assert!(if_names_tag(&if_of("<http://[::1]/dav/cal/u/calendar/c/a.ics> ([\"etag\"])")));
+        assert!(if_names_tag(&if_of("(<urn:uuid:token> Not [\"etag\"])")));
+        assert!(!if_names_tag(&if_of("(<urn:uuid:token>)")));
+        assert!(!if_names_tag(&HeaderMap::new()));
     }
 }

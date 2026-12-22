@@ -165,7 +165,9 @@ pub fn build(values: &IndexValues, ctx: &CodecCtx) -> String {
         out.push_str(&block);
     }
     lines.push(format!("BEGIN:{kind}"));
-    lines.push(format!("UID:{}", escape_text(text("uid").unwrap_or_default())));
+    // A row with no UID gets its row id (final review B, minor 1): an empty UID sent back would be stored, and each other
+    // row with an empty UID would then be a UID conflict. The row id keeps the build fixed.
+    lines.push(format!("UID:{}", escape_text(text("uid").unwrap_or(ctx.subject.1.as_str()))));
     lines.extend(time_line("DTSTAMP", ctx.modified.unwrap_or(start), &Form::Utc));
     if !todo || due != Some(start) {
         lines.extend(time_line("DTSTART", start, &form));

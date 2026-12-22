@@ -117,6 +117,25 @@ fn a_built_text_is_fixed() {
     assert!(years.iter().all(|year| (1999..=2002).contains(year)), "{years:?}");
 }
 
+/// Final review B, minor 1: a row with an empty or no `uid` gets the row id as its UID, so a client that sends the text
+/// back stores no empty UID (which would make each later PUT of such a row a UID conflict). The twin: a row with a UID
+/// keeps it.
+#[test]
+fn an_empty_uid_is_the_row_id() {
+    for uid in [Some(json!("")), None] {
+        let mut row = values("b01-timed.json");
+        match &uid {
+            Some(empty) => row.0.insert("uid", empty.clone()),
+            None => row.0.remove("uid"),
+        };
+        let built = lines(&ICalCodec.build(&row, &ctx(Some(JAN_1), None)));
+        assert_eq!(named(&built, "UID"), vec!["UID:01ROWID"], "{uid:?}");
+    }
+    let built = lines(&ICalCodec.build(&values("b01-timed.json"), &ctx(Some(JAN_1), None)));
+    let uid = named(&built, "UID");
+    assert!(uid.len() == 1 && uid[0] != "UID:01ROWID" && uid[0] != "UID:", "{uid:?}");
+}
+
 /// The stored text of W2 with its index in Europe/Berlin, and its content lines.
 fn stored() -> (String, IndexValues, Vec<String>) {
     let raw = text("merge", "m01-series.ics");

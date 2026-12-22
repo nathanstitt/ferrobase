@@ -92,6 +92,8 @@ pub fn merge(raw: &str, stored: &IndexValues, current: &IndexValues, ctx: &Codec
     if !MERGED.iter().any(|key| differs(key)) {
         return Ok(raw.to_string());
     }
+    // A stored text can come from the web app, which does not check it (S15).
+    super::scan::scan(raw)?;
     let Entry::ICalendar(ical) = Parser::new(raw).entry() else { return Err(invalid_data()) };
     let (zones, _) = resolve_zones(&ical);
     let lines = content_lines(raw);
