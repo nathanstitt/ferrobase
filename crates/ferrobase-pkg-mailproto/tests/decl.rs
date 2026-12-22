@@ -326,6 +326,7 @@ fn bad_values_name_the_key() {
         ("relay.spfInclude", json!("_spf example.test")),
         ("relay.host", json!("[::1]")),
         ("relay.host", json!("smtp_relay!.test")),
+        ("arcTrustedSealers", json!("a b.test")),
     ];
     for (key, value) in cases {
         let error = MailSettings::from_map(&map_with(&[(key, value.clone())])).expect_err(&format!("{key} = {value}"));

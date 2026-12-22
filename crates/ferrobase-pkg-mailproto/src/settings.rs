@@ -477,7 +477,7 @@ fn plain_text(text: &str) -> Result<(), &'static str> {
 ///
 /// # Errors
 /// The rule, with no value.
-pub fn dns_name(text: &str) -> Result<(), &'static str> {
+pub(crate) fn dns_name(text: &str) -> Result<(), &'static str> {
     if name_ok(text, false) { Ok(()) } else { Err("is not a DNS name (labels of a-z, 0-9 and -, with a dot between)") }
 }
 
