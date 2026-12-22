@@ -521,7 +521,7 @@ fn roles(world: &World) -> Roles {
 
 /// The thread of `parsed` among the threads of the seed (spec 15.2 step 2): the thread of the message of
 /// `In-Reply-To`, else of the newest known id of `References`, else (for a subject with a prefix) the newest thread with
-/// the same key. The messages of the seed are seconds apart, so the window of `threadSubjectDays` holds each one.
+/// the same key. The fixture dates of the seed are on one day, so the window of `threadSubjectDays` holds each one.
 fn thread_index(threads: &[Row], by_message_id: &BTreeMap<String, usize>, parsed: &ParsedMessage) -> Option<usize> {
     let ids = parsed.in_reply_to.iter().chain(parsed.references.iter().rev());
     for id in ids {
