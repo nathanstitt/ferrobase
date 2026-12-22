@@ -156,7 +156,7 @@ async fn a_raw_sql_delete_revokes_the_secret() {
     let (reached, release) = auth.auth().hold_user_change_end();
     let (database, row) = (auth.database().clone(), id.clone());
     let deleted = ferrobase_spawn::spawn_blocking(move || {
-        let origin = Origin { request_id: "raw-delete".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("raw-delete".to_string(), None);
         database.sql(origin, "DELETE FROM app_passwords WHERE id = ?", &[SqlValue::Text(row)]).map(|rows| rows.len())
     })
     .await

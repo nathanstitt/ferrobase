@@ -10,8 +10,8 @@ use crate::support;
 use std::sync::{Arc, Mutex};
 
 use ferrobase_data::{
-    AuditEntry, AuditSet, Authority, CollectionName, Commit, Database, HookError, HookTable, Op, Options, Origin, PackageName, Row, RowId,
-    Schema, SqlValue, TxReply, TxRequest, User, Value, test_id,
+    ActorKind, AuditEntry, AuditSet, Authority, CollectionName, Commit, Database, HookError, HookTable, Op, Options, Origin, PackageName,
+    Row, RowId, Schema, SqlValue, TxReply, TxRequest, User, UserId, Value, test_id,
 };
 use scripted::{Script, Scripted};
 use serde_json::json;
@@ -79,7 +79,7 @@ fn insert(short: &str, title: &str) -> Op {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "audit".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("audit".into(), None)
 }
 
 /// The `(op, record, _seq)` of each stored audit row, read on the writer.
@@ -149,7 +149,7 @@ fn alice() -> User {
 
 /// An origin with alice as the caller.
 fn alice_origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), Some(alice()))
 }
 
 fn text(value: &str) -> Value {
@@ -441,4 +441,111 @@ fn a_write_of_an_unregistered_collection_writes_no_row() {
 
     assert_eq!(seq, before + 1, "the write commits");
     assert_eq!(audited(&fx.db), []);
+}
+
+/// The `users` table of the actor check, as the core has its two columns that the check reads: each `(short id,
+/// disabled)` of `users` is one row. The fixture has no auth crate, so the test makes this one static table.
+fn with_users(db: &Database, users: &[(&str, bool)]) {
+    let rows: Vec<(String, bool)> = users.iter().map(|(short, disabled)| (test_id(short), *disabled)).collect();
+    db.with_writer(move |conn| {
+        conn.execute_batch("CREATE TABLE users (id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0) STRICT;")?;
+        for (id, disabled) in &rows {
+            conn.execute("INSERT INTO users (id, disabled) VALUES (?1, ?2)", rusqlite::params![id, disabled])?;
+        }
+        Ok::<_, rusqlite::Error>(())
+    })
+    .unwrap()
+    .unwrap();
+}
+
+/// An origin with no caller, of the actor kind `kind`, that names `actor`.
+fn origin_of(kind: ActorKind, caller: Option<User>, actor: Option<&str>) -> Origin {
+    Origin { kind, actor: actor.map(|short| UserId::from(test_id(short))), ..Origin::new("audit-actor".into(), caller) }
+}
+
+/// D15 (Task 3): a write of a job run (the origin of kind `job`, no caller) records `job` and no actor; a raw statement
+/// of a job run too.
+#[test]
+fn a_write_of_a_job_records_the_kind_job() {
+    let fx = open();
+
+    let written =
+        fx.db.write_keyed_with(&Authority::Full, origin_of(ActorKind::Job, None, None), None, vec![insert("j1", "a")], None).unwrap();
+    fx.db
+        .sql(origin_of(ActorKind::Job, None, None), "UPDATE demo_items SET title = 'b' WHERE id = ?", &[SqlValue::Text(test_id("j1"))])
+        .unwrap();
+    let raw = fx.db.seq().unwrap();
+
+    let job = |row: Audited| Audited { actor_kind: "job".into(), ..row };
+    assert_eq!(
+        audited(&fx.db),
+        [
+            job(system_row(written.seq, "create", "j1", None, json!({ "title": [null, "a"] }))),
+            job(system_row(raw, "update", "j1", None, json!({ "title": ["a", "b"] }))),
+        ]
+    );
+}
+
+/// D16 (Task 3): a system write of the control socket (`system_write_as` with `cli`, as each auth op of `Actor::Cli`)
+/// records `cli` and no actor; `system_write_checked_as` too.
+#[test]
+fn a_system_write_of_the_control_socket_records_the_kind_cli() {
+    let fx = open();
+
+    let (made, ()) = fx.db.system_write_as(ActorKind::Cli, vec![insert("c1", "a")], |_| Ok(())).unwrap();
+    let (changed, ()) = fx.db.system_write_checked_as(ActorKind::Cli, |_| Ok(()), vec![set("c1", "title", "b")], |_| Ok(())).unwrap();
+
+    let cli = |row: Audited| Audited { actor_kind: "cli".into(), ..row };
+    assert_eq!(
+        audited(&fx.db),
+        [
+            cli(system_row(made, "create", "c1", None, json!({ "title": [null, "a"] }))),
+            cli(system_row(changed, "update", "c1", None, json!({ "title": ["a", "b"] }))),
+        ]
+    );
+}
+
+/// D17 (Task 3): a write that names an enabled user as its actor (`Origin::actor`) records that user, also when it has
+/// another caller (the named actor wins) and on a raw statement. Its authority stays full.
+#[test]
+fn a_named_actor_is_recorded_in_place_of_the_caller() {
+    let fx = open();
+    with_users(&fx.db, &[("alice", false), ("bob", false)]);
+    let bob = ferrobase_data::test_user(test_id("bob"), "member");
+
+    let written = fx
+        .db
+        .write_keyed_with(&Authority::Full, origin_of(ActorKind::System, Some(bob), Some("alice")), None, vec![insert("n1", "a")], None)
+        .unwrap();
+    let named = origin_of(ActorKind::Job, None, Some("alice"));
+    fx.db.sql(named, "UPDATE demo_items SET title = 'b' WHERE id = ?", &[SqlValue::Text(test_id("n1"))]).unwrap();
+    let raw = fx.db.seq().unwrap();
+
+    let by_alice = |row: Audited| Audited { actor_kind: "user".into(), actor: Some(test_id("alice")), ..row };
+    assert_eq!(
+        audited(&fx.db),
+        [
+            by_alice(system_row(written.seq, "create", "n1", None, json!({ "title": [null, "a"] }))),
+            by_alice(system_row(raw, "update", "n1", None, json!({ "title": ["a", "b"] }))),
+        ]
+    );
+}
+
+/// D18 (Task 3): a write that names an actor with no `users` row, or a disabled one, is refused with `unknown_actor`:
+/// no audit row, no record, no commit.
+#[test]
+fn a_write_that_names_an_unknown_or_disabled_actor_is_refused() {
+    let fx = open();
+    with_users(&fx.db, &[("carol", true)]);
+    let seq = fx.db.seq().unwrap();
+
+    for (actor, short) in [("nobody", "u1"), ("carol", "u2")] {
+        let origin = origin_of(ActorKind::System, None, Some(actor));
+        let error = fx.db.write_keyed_with(&Authority::Full, origin, None, vec![insert(short, "a")], None).unwrap_err();
+
+        assert_eq!(error.code(), "unknown_actor", "{actor}: {error}");
+        assert!(fx.db.get_record(&Authority::Full, &items(), &RowId::from(test_id(short))).unwrap().is_none(), "{actor}: no record");
+    }
+    assert_eq!(fx.db.seq().unwrap(), seq, "no commit");
+    assert_eq!(audited(&fx.db), [], "no audit row");
 }

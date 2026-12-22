@@ -47,16 +47,41 @@ pub struct AuditActor {
     pub kind: ActorKind,
     /// The user id for `User`; `None` otherwise.
     pub user: Option<String>,
+    /// True when server code named the user (`Origin::actor`): the commit checks it against `users`.
+    pub named: bool,
 }
 
 impl AuditActor {
-    /// The actor of a write of `origin`: the caller as a user, or the system when it has no caller.
+    /// The actor of a write of `origin`: the user that server code named (`Origin::actor`), else the caller, else the
+    /// kind of the origin (`Origin::kind`; `user` with no id is `system`). An impersonated write has the target as its
+    /// caller, so it records the target.
     #[must_use]
     pub fn of(origin: &Origin) -> AuditActor {
-        match &origin.caller {
-            Some(caller) => AuditActor { kind: ActorKind::User, user: Some(caller.id.as_str().to_string()) },
-            None => AuditActor { kind: ActorKind::System, user: None },
+        if let Some(actor) = &origin.actor {
+            return AuditActor { kind: ActorKind::User, user: Some(actor.as_str().to_string()), named: true };
         }
+        match (&origin.caller, origin.kind) {
+            (Some(caller), _) => AuditActor { kind: ActorKind::User, user: Some(caller.id.as_str().to_string()), named: false },
+            (None, ActorKind::User) => AuditActor { kind: ActorKind::System, user: None, named: false },
+            (None, kind) => AuditActor { kind, user: None, named: false },
+        }
+    }
+}
+
+/// Refuses a commit whose actor server code named (`Origin::actor`) when `users` has no row with its id, or the row is
+/// disabled: `unknown_actor`. It runs in the write transaction, so a disable that commits first is seen.
+pub(crate) fn check_actor(conn: &Connection, actor: &AuditActor) -> Result<(), WriteError> {
+    let (true, Some(id)) = (actor.named, &actor.user) else {
+        return Ok(());
+    };
+    let disabled: Option<bool> = conn
+        .query_row("SELECT disabled FROM users WHERE id = ?1", [id], |row| row.get(0))
+        .map(Some)
+        .or_else(|error| if error == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(error) })
+        .map_err(write_storage)?;
+    match disabled {
+        Some(false) => Ok(()),
+        _ => Err(WriteError::UnknownActor(id.clone())),
     }
 }
 

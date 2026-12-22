@@ -785,7 +785,7 @@ async fn each_role_change_path_ends_mail_tokens_and_the_otp_code() {
             }
             _ => {
                 let (database, id) = (auth.database().clone(), user.id.clone());
-                let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+                let origin = ferrobase_data::Origin::new(String::new(), None);
                 let params = [ferrobase_data::SqlValue::Text(id)];
                 ferrobase_spawn::spawn_blocking(move || database.sql(origin, "UPDATE users SET role = 'guest' WHERE id = ?", &params))
                     .await

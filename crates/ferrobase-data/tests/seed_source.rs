@@ -205,7 +205,7 @@ fn open(dir: &Path, seed: Option<Arc<SeedSource>>) -> Arc<Database> {
 async fn writer_ids(seed: Option<Arc<SeedSource>>) -> (String, String) {
     let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), seed);
-    let origin = Origin { request_id: "r".into(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("r".into(), None);
     let job = NewJob { package: "app".into(), name: "j".into(), payload: "{}".into(), key: None, delay_ms: 0 };
     let job_id = db.enqueue_job(&origin, job, None).unwrap();
     let limits = FileLimits { max_upload_bytes: 1024, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };

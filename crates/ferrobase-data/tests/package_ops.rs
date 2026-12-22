@@ -41,7 +41,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "ops-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("ops-test".into(), None)
 }
 
 fn begin(db: &Database) -> Result<String, ferrobase_data::WriteError> {

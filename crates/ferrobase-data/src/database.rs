@@ -21,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
-    audit::{AuditActor, AuditCommit, AuditSet},
+    audit::{ActorKind, AuditActor, AuditCommit, AuditSet},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
@@ -955,6 +955,10 @@ pub enum WriteError {
     /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
     #[error("{}", crate::read_only::READ_ONLY_MESSAGE)]
     ReadOnly,
+    /// Server code named an actor (`Origin::actor`) that is not an enabled user: `users` has no row with the id, or the
+    /// row is disabled. The whole write rolls back. Its code is `unknown_actor`; the text is the id.
+    #[error("the actor \"{0}\" of this write is not an enabled user")]
+    UnknownActor(String),
 }
 
 impl WriteError {
@@ -979,6 +983,7 @@ impl WriteError {
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
             WriteError::ReadOnly => "read_only",
+            WriteError::UnknownActor(_) => "unknown_actor",
         }
     }
 
@@ -1006,8 +1011,9 @@ impl WriteError {
     }
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
-    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy` and `read_only` can
-    /// pass on a retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
+    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only` and
+    /// `unknown_actor` (the user can be enabled) can pass on a retry, and `key_reused` and a stored answer are not new
+    /// refusals, so none of them is stored.
     pub(crate) fn is_decided(&self) -> bool {
         !matches!(
             self,
@@ -1016,6 +1022,7 @@ impl WriteError {
                 | WriteError::HookTimeout { .. }
                 | WriteError::Busy
                 | WriteError::ReadOnly
+                | WriteError::UnknownActor(_)
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
         )
@@ -2857,6 +2864,8 @@ pub(crate) fn finish_batch(
     if let Some(gone) = transaction_gone(&tx) {
         return Err(gone);
     }
+    // A named actor is read in this transaction: a disable that committed before it is seen.
+    crate::audit::check_actor(&tx, audit.actor)?;
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
     // Before the stamp, so that each audit row gets the `_seq` of this commit and goes out with it.
@@ -3041,7 +3050,7 @@ fn system_batch(
     feed: &Feed<'_>,
     tools: Tools<'_>,
     (first, ops, also, at): (Option<AlsoJob>, Vec<Op>, AlsoJob, i64),
-    quiet_unchanged: bool,
+    (quiet_unchanged, kind): (bool, ActorKind),
 ) -> Result<(u64, bool), WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -3051,7 +3060,7 @@ fn system_batch(
     if let Some(first) = first {
         first(&tx)?;
     }
-    let origin = plain_origin(None);
+    let origin = Origin { kind, ..plain_origin(None) };
     let place = Place { origin: &origin, outer: None, chain: &[], guards_in_tx: false, records: false };
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     let had_ops = !ops.is_empty();
@@ -3129,7 +3138,7 @@ pub(crate) fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, an
 
 /// The origin of a write with no request id: `Database::write`, `write_as` and `write_keyed`.
 fn plain_origin(caller: Option<&User>) -> Origin {
-    Origin { request_id: String::new(), caller: caller.cloned(), depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(String::new(), caller.cloned())
 }
 
 /// A duration in milliseconds, at most `i64::MAX`.
@@ -3382,6 +3391,8 @@ pub(crate) enum WriterCommand {
         /// True for a seed put (`Database::seed_put`): a write with no net change of a collection row commits with no new
         /// number, as a mark only (the T5 ruling of plan 4d).
         quiet_unchanged: bool,
+        /// The actor kind of the audit rows of the write: `cli` for an op of the control socket, else `system`.
+        kind: ActorKind,
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: AlsoJob,
@@ -4758,7 +4769,7 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, &retention, &watched).map_err(WriterError::Storage));
             }
-            WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
+            WriterCommand::System { in_scope, quiet_unchanged, kind, first, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -4778,7 +4789,7 @@ fn writer_loop(
                 let ran = {
                     let _scope = in_scope.then(|| scope.enter());
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), quiet_unchanged)
+                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), (quiet_unchanged, kind))
                     }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -6401,7 +6412,8 @@ impl Database {
     ///
     /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
     pub fn cron_fire(&self, package: &str, name: &str, due: i64, next: i64, origin: &Origin) -> Result<bool, DbError> {
-        let op = crate::cron::CronOp::Fire { package: package.to_string(), name: name.to_string(), due, next, origin: origin.clone() };
+        let (package, name, origin) = (package.to_string(), name.to_string(), Box::new(origin.clone()));
+        let op = crate::cron::CronOp::Fire { package, name, due, next, origin };
         match self.cron_command(op)? {
             crate::cron::CronAnswer::Fired(fired) => Ok(fired),
             other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),
@@ -6570,7 +6582,7 @@ impl Database {
         let package = scope.package.to_string();
         let scope = Arc::new(scope);
         let served = self.served.clone();
-        let (_, value) = self.system_write_job((false, true), None, Vec::new(), move |tx| {
+        let (_, value) = self.system_write_job((false, true, ActorKind::System), None, Vec::new(), move |tx| {
             // On the writer thread: the schema of the tables that this transaction sees. An operation that ran after the
             // check above has replaced it before this job.
             let schema = served.snapshot().0;
@@ -6973,7 +6985,22 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job((true, false), None, ops, also)
+        self.system_write_as(ActorKind::System, ops, also)
+    }
+
+    /// [`Database::system_write`] whose audit rows record the actor kind `kind`: `cli` for an op of the control socket
+    /// (`ferrobase auth`). A kind of `user` is recorded as `system`: a system write has no user.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::system_write`].
+    pub fn system_write_as<T: Send + 'static>(
+        &self,
+        kind: ActorKind,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        self.system_write_job((true, false, kind), None, ops, also)
     }
 
     /// A system write with no op, as the write of a Rust package (`crate::package_scope`): the same transaction and
@@ -6983,7 +7010,7 @@ impl Database {
         &self,
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job((false, false), None, Vec::new(), work)
+        self.system_write_job((false, false, ActorKind::System), None, Vec::new(), work)
     }
 
     /// [`Database::system_write`] with the check `first`, which runs in the same transaction before each op: it reads
@@ -6999,13 +7026,29 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
-        self.system_write_job((true, false), Some(Box::new(first)), ops, also)
+        self.system_write_checked_as(ActorKind::System, first, ops, also)
     }
 
-    /// `in_scope` runs the batch in the auth scope; `quiet_unchanged` is true for a seed put (`WriterCommand::System`).
+    /// [`Database::system_write_checked`] whose audit rows record the actor kind `kind` ([`Database::system_write_as`]).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::system_write_checked`].
+    pub fn system_write_checked_as<T: Send + 'static>(
+        &self,
+        kind: ActorKind,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send + 'static,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        self.system_write_job((true, false, kind), Some(Box::new(first)), ops, also)
+    }
+
+    /// `in_scope` runs the batch in the auth scope; `quiet_unchanged` is true for a seed put; `kind` is the actor kind of
+    /// its audit rows (`WriterCommand::System`).
     fn system_write_job<T: Send + 'static>(
         &self,
-        (in_scope, quiet_unchanged): (bool, bool),
+        (in_scope, quiet_unchanged, kind): (bool, bool, ActorKind),
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
@@ -7019,7 +7062,7 @@ impl Database {
         });
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span: crate::TraceContext::capture(), reply })
+            .send(WriterCommand::System { in_scope, quiet_unchanged, kind, first, ops, also, span: crate::TraceContext::capture(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;

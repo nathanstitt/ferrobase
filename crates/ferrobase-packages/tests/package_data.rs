@@ -736,6 +736,7 @@ fn the_codes_of_the_refusals() {
         (DataError::Busy, "server_busy"),
         (address("x/y"), "collection_not_addressable"),
         (DataError::Storage("s".into()), "storage"),
+        (DataError::UnknownActor, "unknown_actor"),
     ];
     for (error, code) in cases {
         assert_eq!(error.code(), code, "{error:?}");

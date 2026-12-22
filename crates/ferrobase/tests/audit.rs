@@ -112,3 +112,114 @@ async fn a_client_update_writes_an_audit_row() {
     };
     assert_eq!(seen, vec![row("create", json!({"title": [null, "first"]})), row("update", json!({"title": ["first", "second"]}))]);
 }
+
+/// `POST /api/fbtest/data/write` with `body`: the status and the JSON answer.
+async fn data_write(server: &Server, body: Value) -> (u16, Value) {
+    let url = format!("{}/api/fbtest/data/write", server.url);
+    ferrobase_log::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new().timeout(HANG_GUARD).build();
+        let response = match agent.post(&url).set("Content-Type", "application/json").send_string(&body.to_string()) {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("the request did not get an answer: {error}"),
+        };
+        let status = response.status();
+        let text = response.into_string().expect("the body");
+        (status, serde_json::from_str::<Value>(&text).expect("a JSON body"))
+    })
+    .await
+    .expect("the request task")
+}
+
+/// The delete of the item `item` by the handle of `user` (`None`: `system()`), with `with_actor(actor)` when given.
+fn delete_item(user: Option<&str>, actor: Option<&str>, item: &str) -> Value {
+    let mut body =
+        json!({ "user": user.map(test_id), "role": "member", "op": { "type": "delete", "collection": "fbtest/items", "id": item } });
+    if let Some(actor) = actor {
+        body["actor"] = json!(actor);
+    }
+    body
+}
+
+/// The rows of `audit` of `record` in commit order, each as `(op, actor_kind, actor)`.
+async fn audit_of(server: &Server, data: &Path, record: &str) -> Vec<(Value, Value, Value)> {
+    let (rows, seqs) = (audit_rows(server).await, audit_seqs(data));
+    let mut found: Vec<(u64, (Value, Value, Value))> = rows
+        .iter()
+        .filter(|row| row["record"] == record)
+        .map(|row| (seqs[row["id"].as_str().expect("id")], (row["op"].clone(), row["actor_kind"].clone(), row["actor"].clone())))
+        .collect();
+    found.sort_by_key(|(seq, _)| *seq);
+    found.into_iter().map(|(_, row)| row).collect()
+}
+
+/// A2 (Task 3): `PackageData::system().with_actor(alice)` deletes an item. No client rule lets a user delete an item, so
+/// only system authority passes: the delete is done, and its audit row names alice as the user. An actor with no
+/// `users` row is refused with `unknown_actor`: the item stays and no row is added. A system write with no actor records
+/// `system`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_system_write_with_an_actor_records_the_user_and_keeps_its_authority() {
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
+    let server = start(app.path(), data.path());
+    let mut alice = socket(&server, data.path(), "alice").await;
+    let (kept, gone, plain) = (test_id("item-k"), test_id("item-g"), test_id("item-p"));
+    for (id, item) in [("w1", &kept), ("w2", &gone), ("w3", &plain)] {
+        write(&mut alice, id, json!([{"op": "insert", "collection": "fbtest/items", "row": {"id": item, "title": "t"}}])).await;
+    }
+
+    let (status, body) = data_write(&server, delete_item(None, Some(&test_id("nobody")), &kept)).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (400, Some("unknown_actor")), "{body}");
+    let (status, body) = data_write(&server, delete_item(None, Some(&test_id("alice")), &gone)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = data_write(&server, delete_item(None, None, &plain)).await;
+    assert_eq!(status, 200, "{body}");
+
+    let created = || (json!("create"), json!("user"), json!(test_id("alice")));
+    assert_eq!(audit_of(&server, data.path(), &kept).await, [created()], "no row of the refused write");
+    assert_eq!(audit_of(&server, data.path(), &gone).await, [created(), (json!("delete"), json!("user"), json!(test_id("alice")))]);
+    assert_eq!(audit_of(&server, data.path(), &plain).await, [created(), (json!("delete"), json!("system"), Value::Null)]);
+}
+
+/// A3 (Task 3): `with_actor` on a handle of a user keeps the rules of that user: alice's handle with bob as the actor
+/// cannot delete an item (no client delete rule), and no audit row is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_on_a_user_handle_keeps_the_rules_of_the_user() {
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
+    let server = start(app.path(), data.path());
+    let _bob = token_for(data.path(), "bob");
+    let mut alice = socket(&server, data.path(), "alice").await;
+    let item = test_id("item-r");
+    write(&mut alice, "w1", json!([{"op": "insert", "collection": "fbtest/items", "row": {"id": item, "title": "t"}}])).await;
+
+    let (status, body) = data_write(&server, delete_item(Some("alice"), Some(&test_id("bob")), &item)).await;
+
+    assert_eq!((status, body["error"]["code"].as_str()), (403, Some("rule_denied")), "{body}");
+    assert_eq!(audit_of(&server, data.path(), &item).await, [(json!("create"), json!("user"), json!(test_id("alice")))]);
+}
+
+/// A4 (Task 3): no client frame sets the actor. A sync write with a member `actor` (on the frame or on an op) is refused
+/// as `invalid_message` and commits nothing; the same write with no such member records its caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_frame_cannot_set_the_actor() {
+    let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
+    let server = start(app.path(), data.path());
+    let _bob = token_for(data.path(), "bob");
+    let mut alice = socket(&server, data.path(), "alice").await;
+    let item = test_id("item-f");
+    let op = json!({"op": "insert", "collection": "fbtest/items", "row": {"id": item, "title": "t"}});
+    let mut on_op = op.clone();
+    on_op["actor"] = json!(test_id("bob"));
+    let frames = [
+        json!({"t": "write", "id": "w1", "key": "0123456789abcde1", "ops": [op.clone()], "actor": test_id("bob")}),
+        json!({"t": "write", "id": "w2", "key": "0123456789abcde2", "ops": [on_op]}),
+    ];
+
+    for frame in frames {
+        alice.send(frame).await;
+        let result = alice.next().await;
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_message")), "{result}");
+    }
+    assert!(audit_of(&server, data.path(), &item).await.is_empty(), "the refused frames commit nothing");
+    write(&mut alice, "w3", json!([op])).await;
+
+    assert_eq!(audit_of(&server, data.path(), &item).await, [(json!("create"), json!("user"), json!(test_id("alice")))]);
+}

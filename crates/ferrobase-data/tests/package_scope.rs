@@ -411,7 +411,7 @@ fn a_caller_write_of_an_ended_call_does_not_run() {
     let fx = open();
     let db = fx.demo();
     let user = User::server(UserId::from("u1"), "user".into());
-    let origin = Origin { request_id: "r1".into(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("r1".into(), Some(user.clone()));
     let ops = vec![Op::Insert {
         collection: ferrobase_data::CollectionName::parse("demo/items").expect("collection"),
         row: [("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id("a")))].into(),

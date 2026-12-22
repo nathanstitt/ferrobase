@@ -1041,7 +1041,7 @@ impl Pool {
         let call = TopCall {
             target: crate::TopTarget::Job { package, name: job.to_string() },
             input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
-            origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            origin: ferrobase_data::Origin::new("test".to_string(), None),
             limit: self.call_limit,
             job: id.map(str::to_string),
             route: None,
@@ -1387,7 +1387,7 @@ impl Pool {
         let call = TopCall {
             target: crate::TopTarget::Seed { package: package.clone(), run },
             input,
-            origin: Origin { request_id: "seed".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            origin: Origin::new("seed".to_string(), None),
             limit,
             job: None,
             route: None,
@@ -2036,7 +2036,7 @@ impl Pool {
             (None, call_end) => call_end,
         };
         let mut reader = Reader { database: self.database(), user };
-        let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new(request_id.to_string(), Some(user.clone()));
         for (place, op) in ops.iter().enumerate() {
             let collection = collection_of(op);
             let operation = Operation::of(op);

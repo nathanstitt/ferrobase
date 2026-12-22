@@ -400,7 +400,7 @@ impl Pool {
         let top = TopCall {
             target: TopTarget::Registry { name: call.decl.name.to_string(), index: call.index },
             input: input.to_string(),
-            origin: Origin { request_id: String::new(), caller: call.caller.cloned(), depth: 0, chain: Vec::new(), mark: None },
+            origin: Origin::new(String::new(), call.caller.cloned()),
             limit: call.limit,
             job: None,
             route: None,

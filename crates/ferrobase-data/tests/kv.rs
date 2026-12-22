@@ -50,7 +50,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "kv-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("kv-test".into(), None)
 }
 
 fn set(package: &str, key: &str, value: &str) -> KvOp {

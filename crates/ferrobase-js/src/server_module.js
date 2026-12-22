@@ -1410,6 +1410,12 @@ function idArg(name, target) {
     throw typeError(name, 'the id must be a string, or a record with a string id')
 }
 
+/** The user id of `db.withActor(userId)`: a string that is not empty. Rust checks it against `users` at the commit. */
+function actorArg(name, userId) {
+    if (typeof userId !== 'string' || userId.length === 0) throw typeError(name, 'the user id must be a string that is not empty')
+    return userId
+}
+
 function userArg(name, user) {
     if (user === null || typeof user !== 'object' || typeof user.id !== 'string' || typeof user.role !== 'string') {
         throw typeError(name, 'the user must be an object with a string id and a string role')
@@ -1579,12 +1585,14 @@ function sqlRequest(name, strings, values) {
 
 /**
  * A view of the database: `view` is `global`, `ctx` or `tx`; `as` is the user of `db.as(user)`, or null. `prefix`
- * names the functions in messages (`db` or `tx`).
+ * names the functions in messages (`db` or `tx`). `actor` is the user id of `db.withActor(userId)`, or null: Rust records
+ * it as the actor of the audit rows of each write of the view, and keeps the view's full authority.
  */
-function makeView(P, view, as, prefix) {
-    const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}.${fn}`
+function makeView(P, view, as, prefix, actor = null) {
+    const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}${actor === null ? '' : '.withActor(userId)'}.${fn}`
     const request = (fn, op, fields) => {
         const message = { op, name: name(fn), view, as }
+        if (actor !== null) defineValue(message, 'actor', actor)
         const keys = ReflectOwnKeys(fields)
         for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
         return askIn(P, message)
@@ -1646,13 +1654,17 @@ function makeView(P, view, as, prefix) {
             return (await request('sql', 'sql', sqlRequest(name('sql'), strings, values))).rows
         },
     }
-    if (as === null) {
+    if (as === null && actor === null) {
         defineValue(functions, 'as', (user) => makeView(P, view, userArg(`${prefix}.as`, user), prefix))
+    }
+    // `db.withActor(userId)` (audit design 4.3): only the views of full authority, the global `db` and `ctx.admin.db`.
+    if ((view === 'global' || view === 'admin') && as === null && actor === null) {
+        defineValue(functions, 'withActor', (userId) => makeView(P, view, null, prefix, actorArg(`${prefix}.withActor`, userId)))
     }
     // `ctx.db` of a route (`route`, `as` is the caller) has a transaction that acts for the caller; `ctx.admin.db` (`admin`)
     // has the one of the global `db`.
     if ((view === 'global' || view === 'admin') && as === null) {
-        defineValue(functions, 'transaction', transactionOf(P, view, null, `${prefix}.transaction`))
+        defineValue(functions, 'transaction', transactionOf(P, view, null, name('transaction'), actor))
     }
     if (view === 'route') defineValue(functions, 'transaction', transactionOf(P, view, as, `${prefix}.transaction`))
     const guarded = {}
@@ -1677,7 +1689,7 @@ function inCallOnly(name, run) {
  * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
  * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
  */
-function transactionOf(P, view, caller, fullName) {
+function transactionOf(P, view, caller, fullName, actor = null) {
     // The handle of the callback: for `ctx.db` of a route it acts for the caller, and Rust holds each request of it to that
     // user (the transaction is bound to the caller at its begin). `P.txDb` is the handle of an open transaction of the call
     // (spec 6.4): the API of `db`, with no `transaction`.
@@ -1688,7 +1700,10 @@ function transactionOf(P, view, caller, fullName) {
         const key = writeKeyOption(fullName, view, options)
         // The transaction takes its order number as the first run did, also when its key holds an answer.
         const scope = writeScope(view, key)
-        const begun = await askIn(P, { op: 'begin', name: fullName, view, as: caller, key })
+        // The actor of `db.withActor` goes with the begin: the commit of the transaction records it.
+        const begin = { op: 'begin', name: fullName, view, as: caller, key }
+        if (actor !== null) defineValue(begin, 'actor', actor)
+        const begun = await askIn(P, begin)
         if (begun.replayed !== undefined) return JSONParse(begun.replayed)
         openTransactions++
         txScope = scope
@@ -1792,7 +1807,7 @@ function makeViews(P) {
 
 /** The `db` that a route call gets in place of the module's: each function throws `unavailable_here`. */
 const routeStubDb = (() => {
-    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction']
+    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'withActor', 'transaction']
     const stub = {}
     for (let i = 0; i < names.length; i++) {
         const name = `db.${names[i]}`

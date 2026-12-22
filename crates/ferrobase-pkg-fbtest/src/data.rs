@@ -34,6 +34,7 @@ fn kind(error: &DataError) -> &'static str {
         DataError::Address { .. } => "address",
         DataError::Storage(_) => "storage",
         DataError::ReadOnly => "read_only",
+        DataError::UnknownActor => "unknown_actor",
     }
 }
 
@@ -44,7 +45,7 @@ fn refused(error: &DataError) -> Response {
         DataError::NotFound => StatusCode::NOT_FOUND,
         DataError::Rule | DataError::Hook { .. } | DataError::Address { .. } => StatusCode::FORBIDDEN,
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
-        DataError::Validation { .. } => StatusCode::BAD_REQUEST,
+        DataError::Validation { .. } | DataError::UnknownActor => StatusCode::BAD_REQUEST,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         DataError::HookFailed { .. } | DataError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -127,13 +128,17 @@ async fn answer<T: Send + 'static>(work: impl FnOnce() -> Result<T, DataError> +
     }
 }
 
-/// `POST /api/fbtest/data/write`: `{"user": id | null, "role", "op", "version"?}`. Answers `{"rows": [...]}`, the stored row
-/// of an insert or an update.
+/// `POST /api/fbtest/data/write`: `{"user": id | null, "role", "op", "version"?, "actor"?}`. With `actor`, the handle is
+/// `with_actor(actor)`. Answers `{"rows": [...]}`, the stored row of an insert or an update.
 pub(crate) async fn write(State(cx): State<Arc<PackageContext>>, Json(body): Json<Value>) -> Response {
     let (user, role) = body_user(&body);
     let data = match handle(&cx, user, role) {
         Ok(data) => data,
         Err(refusal) => return refusal.answer(),
+    };
+    let data = match body["actor"].as_str() {
+        Some(actor) => data.with_actor(actor),
+        None => data,
     };
     let op = match data_op(&body) {
         Ok(op) => op,

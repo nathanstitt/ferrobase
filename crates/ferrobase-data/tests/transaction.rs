@@ -157,7 +157,7 @@ fn open() -> Fx {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), None)
 }
 
 /// A session with no hooks.
@@ -793,7 +793,7 @@ fn a_guard_in_a_transaction_cannot_write() {
 fn a_fatal_error_ends_the_transaction_and_it_cannot_commit() {
     let fx = open();
     let before = state(&fx);
-    let deep = Origin { request_id: "deep".into(), caller: None, depth: HookLimits::default().depth + 1, chain: Vec::new(), mark: None };
+    let deep = Origin { depth: HookLimits::default().depth + 1, ..Origin::new("deep".into(), None) };
     let tx = fx.db.transaction(deep, no_hooks()).unwrap();
     let error = failed(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(error.code, "server_error");

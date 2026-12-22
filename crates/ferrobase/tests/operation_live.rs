@@ -1083,7 +1083,7 @@ CREATE INDEX \"ix_notes_results:_seq\" ON \"notes_results\" (\"_seq\");";
     }
 
     fn enqueue(db: &Database, name: &str) {
-        let origin = Origin { request_id: "q8".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("q8".to_string(), None);
         let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
         db.enqueue_job(&origin, job, None).unwrap();
     }

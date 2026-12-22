@@ -196,6 +196,15 @@ declare module 'ferrobase:server' {
          */
         transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
     }
+    /** The `db` of full authority of server code: the module's `db`, `ctx.db` of a job, an `after` hook and a registry function, and `ctx.admin.db`. */
+    export interface AdminDb extends Db {
+        /**
+         * The same full authority, and the rules of full authority; the audit log records each write of it with `userId`
+         * as its actor (`actor_kind` `user`). Use it when server code does a user's action with full authority. A write
+         * fails with `unknown_actor` and rolls back unless `userId` is the id of a user that is not disabled. It has no `as`.
+         */
+        withActor(userId: string): Omit<Db, 'as'>
+    }
 
     // The contexts of the hooks (spec section 9), one for each kind and operation.
 
@@ -253,26 +262,26 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     export interface AfterUpdateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     /** An `after` hook of a `delete`: `record` is the deleted record. */
     export interface AfterDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     export interface JobContext<P> {
         readonly payload: P
         readonly job: { readonly id: string; readonly name: string; readonly attempt: number }
-        readonly db: Db
+        readonly db: AdminDb
     }
 
     /**
@@ -347,7 +356,7 @@ declare module 'ferrobase:server' {
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
         readonly db: UserDb & ReadDb
-        readonly admin: { readonly db: Db }
+        readonly admin: { readonly db: AdminDb }
         readonly params: Readonly<Record<string, string>>
         readonly route: string
     }
@@ -385,7 +394,7 @@ declare module 'ferrobase:server' {
         /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
         readonly db: Db
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
-        readonly admin: { readonly db: Db }
+        readonly admin: { readonly db: AdminDb }
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
     }
@@ -487,7 +496,7 @@ declare module 'ferrobase:server' {
         /** `db.as(user)`. It throws `unavailable_here` while `user` is null. */
         readonly db: UserDb & ReadDb
         /** Full authority. */
-        readonly admin: { readonly db: Db }
+        readonly admin: { readonly db: AdminDb }
         /**
          * Checks a bearer (an API token or an access token of part 1c). On success the connection has this user for each
          * later call, and the promise gives the user. On failure it throws `invalid_token`. A valid token with no `read`
@@ -544,7 +553,7 @@ declare module 'ferrobase:server' {
         /** The user that the server acts for, or null. */
         readonly user: Caller | null
         /** Full authority, as in an `after` hook. */
-        readonly db: Db
+        readonly db: AdminDb
         /** `db.as(user)`: the rules of `user`. Null when `user` is null. */
         readonly as: UserDb | null
     }
@@ -803,7 +812,7 @@ declare module 'ferrobase:server' {
     }
 
     /** The database with full authority. */
-    export const db: Db
+    export const db: AdminDb
 
     /**
      * True when the rules let `user` do `operation` on `record`. For `'update'`, `set` is the changed fields.

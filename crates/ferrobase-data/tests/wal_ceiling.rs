@@ -215,7 +215,7 @@ fn a_stopped_raw_read_of_server_code_is_server_busy_and_not_a_time_out() {
     let (result, ended) = mpsc::channel();
     let db = fx.db.clone();
     let thread = ferrobase_spawn::spawn_thread(move || {
-        let origin = Origin { request_id: "raw".into(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("raw".into(), None);
         result.send(db.sql(origin, FOR_EVER, &[])).unwrap();
     });
     for _ in 0..8 {

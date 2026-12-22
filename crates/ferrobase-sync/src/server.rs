@@ -2412,7 +2412,7 @@ fn write_batch(
             return database.store_refusal_for(user, key, &ops, &refusal);
         }
     }
-    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new(request_id, Some(user.clone()));
     database.write_keyed_marked_stamped(&Authority::User(user.clone()), origin, Some(key), ops, session, mark, decided)
 }
 
