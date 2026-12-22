@@ -98,8 +98,6 @@ pub fn run() -> ExitCode {
         eprintln!("error: {message}");
         return ExitCode::from(EXIT_LIMIT);
     }
-    // Before the read limit, which hides `/proc`.
-    let probe = PeakProbe::open();
     // Before the network filter, because the set-up of Landlock uses system calls of its own.
     if let Err(message) = limit_reads(&args) {
         eprintln!("error: {message}");
@@ -119,7 +117,7 @@ pub fn run() -> ExitCode {
     // A statement of its own: the lock of stdin ends here, so that an operation can read stdin again (`test.gate`).
     let request = read_request(&mut std::io::stdin().lock(), MAX_INPUT_BYTES);
     let reply = match request {
-        Ok((request, data)) => handle(request.op, data, args.sheet_cells, &probe),
+        Ok((request, data)) => handle(request.op, data, args.sheet_cells),
         Err(error) => Err(error),
     };
     match write_answer(&mut std::io::stdout().lock(), reply, collector.take()) {
@@ -385,28 +383,8 @@ fn write_answer(out: &mut impl Write, reply: Result<Vec<u8>, WorkerError>, warni
     Ok(())
 }
 
-/// The source of the peak of `test.peak`: on Linux with test-support, `/proc/self/status`, opened before the read limit
-/// hides `/proc`. Its `VmHWM` is the peak of the worker's own memory. `ru_maxrss` is not: on Linux it keeps the peak of
-/// the parent's memory across the spawn, so a large test process looks like a large worker. Else it holds nothing.
-struct PeakProbe {
-    #[cfg(all(feature = "test-support", target_os = "linux"))]
-    status: Option<std::fs::File>,
-}
-
-impl PeakProbe {
-    fn open() -> Self {
-        Self {
-            #[cfg(all(feature = "test-support", target_os = "linux"))]
-            status: std::fs::File::open("/proc/self/status").ok(),
-        }
-    }
-}
-
 /// Run one operation, with the sheet budget `sheet_cells`. Each failure is an answer; nothing here panics.
-fn handle(op: Op, data: Vec<Vec<u8>>, sheet_cells: usize, probe: &PeakProbe) -> Result<Vec<u8>, WorkerError> {
-    // Only `test.peak` reads the probe; without test-support it holds nothing.
-    #[cfg(not(feature = "test-support"))]
-    let PeakProbe {} = probe;
+fn handle(op: Op, data: Vec<Vec<u8>>, sheet_cells: usize) -> Result<Vec<u8>, WorkerError> {
     // `read_request` read the number of frames that the operation takes.
     let mut frames = data.into_iter();
     let first = frames.next().unwrap_or_default();
@@ -416,7 +394,7 @@ fn handle(op: Op, data: Vec<Vec<u8>>, sheet_cells: usize, probe: &PeakProbe) -> 
         Op::Read { format } => read_model(format, &first, sheet_cells),
         Op::Write { format, has_source } => write_model(format, &first, frames.next().filter(|_| has_source)),
         #[cfg(feature = "test-support")]
-        Op::TestPeak { from, to } => test_ops::peak(&from, &to, &first, sheet_cells, probe),
+        Op::TestPeak { from, to } => test_ops::peak(&from, &to, &first, sheet_cells),
         #[cfg(feature = "test-support")]
         test_op => test_ops::run(test_op),
     }
@@ -617,7 +595,7 @@ impl Write for BoundedOutput {
 /// The operations that pass a limit on purpose. A product build has none of them.
 #[cfg(feature = "test-support")]
 mod test_ops {
-    use super::{PeakProbe, WorkerError, failed};
+    use super::{WorkerError, failed};
     use crate::request::Op;
 
     pub(super) fn run(op: Op) -> Result<Vec<u8>, WorkerError> {
@@ -642,27 +620,23 @@ mod test_ops {
     }
 
     /// The conversion of `file`, then the kind of its error (or null) and the peak resident set size of this process.
-    pub(super) fn peak(from: &str, to: &str, input: &[u8], sheet_cells: usize, probe: &PeakProbe) -> Result<Vec<u8>, WorkerError> {
+    pub(super) fn peak(from: &str, to: &str, input: &[u8], sheet_cells: usize) -> Result<Vec<u8>, WorkerError> {
         let (error, message) = match super::convert_bytes(from, to, input, sheet_cells) {
             Ok(_) => (None, None),
             Err(WorkerError::UnsupportedFormat { message }) => (Some("unsupported_format"), Some(message)),
             Err(WorkerError::TooLarge { message }) => (Some("too_large"), Some(message)),
             Err(WorkerError::Failed { message }) => (Some("failed"), Some(message)),
         };
-        let peak = peak_resident_bytes(probe)?;
-        let report = serde_json::json!({ "error": error, "message": message, "peakBytes": peak });
+        let report = serde_json::json!({ "error": error, "message": message, "peakBytes": peak_resident_bytes()? });
         serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
     }
 
-    /// The highest resident set size of this process since its exec, in bytes: `VmHWM` of `/proc/self/status`.
+    /// The highest resident set size of this process since its exec, in bytes: `VmHWM` of `/proc/self/status` (the
+    /// read limit lets test-support read it). Not `ru_maxrss`: on Linux it keeps the peak of the parent's memory across
+    /// the spawn, so a large test process looks like a large worker.
     #[cfg(target_os = "linux")]
-    fn peak_resident_bytes(probe: &PeakProbe) -> Result<u64, WorkerError> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = probe.status.as_ref().ok_or_else(|| failed("/proc/self/status did not open"))?;
-        // A read from the start makes the kernel write the file again, with the values of now.
-        file.seek(SeekFrom::Start(0)).map_err(|error| failed(&error.to_string()))?;
-        let mut status = String::new();
-        file.read_to_string(&mut status).map_err(|error| failed(&error.to_string()))?;
+    fn peak_resident_bytes() -> Result<u64, WorkerError> {
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|error| failed(&error.to_string()))?;
         high_water_bytes(&status).ok_or_else(|| failed("/proc/self/status has no VmHWM line"))
     }
 
@@ -677,7 +651,7 @@ mod test_ops {
     /// The highest resident set size of this process, in bytes (`ru_maxrss`: bytes on macOS, KiB on the other systems).
     /// No test reads it as a bound here: these systems do not enforce the memory limit.
     #[cfg(all(unix, not(target_os = "linux")))]
-    fn peak_resident_bytes(_probe: &PeakProbe) -> Result<u64, WorkerError> {
+    fn peak_resident_bytes() -> Result<u64, WorkerError> {
         use nix::sys::resource::{UsageWho, getrusage};
         let usage = getrusage(UsageWho::RUSAGE_SELF).map_err(|error| failed(&error.to_string()))?;
         let raw = u64::try_from(usage.max_rss()).map_err(|_| failed("the peak is negative"))?;
@@ -685,7 +659,7 @@ mod test_ops {
     }
 
     #[cfg(not(unix))]
-    fn peak_resident_bytes(_probe: &PeakProbe) -> Result<u64, WorkerError> {
+    fn peak_resident_bytes() -> Result<u64, WorkerError> {
         Err(failed("no peak on this system"))
     }
 
