@@ -1,4 +1,4 @@
-//! The follow of the changes (spec 15.4, 15.5; plan mail-2 rulings 5, 29 and 45): one follower task reads `follow()` and
+//! The follow of the changes (spec 15.4; plan mail-2 rulings 5, 29 and 45): one follower task reads `follow()` and
 //! gives each batch to the tasks that use it, and each of those tasks keeps its durable cursor in `_mailproto_cursors`.
 //!
 //! - The thread task computes again the summary of each (user, thread) of a changed `states` row (spec 15.4).
@@ -636,10 +636,15 @@ async fn start(inst: &Arc<MailInstance>, stop: &mut watch::Receiver<bool>) -> Re
     }
     let ended = blocking(inst, stop, move |inst, stopped| {
         for task in FollowTask::ALL {
-            if task == FollowTask::Reconcile || !full.contains(task.cursor_name()) {
+            if !full.contains(task.cursor_name()) {
                 continue;
             }
-            match threads_pass(inst, stopped)? {
+            // The start reconcile above covers the reconcile task: only the thread task has a full pass here.
+            let pass = match task {
+                FollowTask::Threads => threads_pass(inst, stopped)?,
+                FollowTask::Reconcile => continue,
+            };
+            match pass {
                 PassEnd::Stopped => return Ok(None),
                 PassEnd::Failed => {
                     start.set_failed(task);
