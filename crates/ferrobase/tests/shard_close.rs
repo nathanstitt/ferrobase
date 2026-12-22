@@ -5,7 +5,7 @@
 //! in this process through its lib API, with a `TestClock` as its timer (ruling P1 of the lane); the requests of the
 //! config socket go to `ferrobase::shard::config_router` with `oneshot`, and the HTTP requests of an org go to
 //! `OrgApp::serve` (the HTTP socket is Task 7). The exit code of a failed stop is of the process: C6 runs the shard as a
-//! child process. Each org opens a copy of the example app with the server code of `tests/fixtures/read_only` and one
+//! child process. Each org opens a copy of the example app with no JS listener, with the server code of `tests/fixtures/read_only` and one
 //! build that all tests share (an org never builds, ruling 2b).
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, a frame, a count of the shard or the clock,
@@ -27,9 +27,11 @@ use std::{
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
-    PUBLIC_URL, copy_dir, example_copy, ferrobase,
+    PUBLIC_URL, copy_dir, ferrobase,
     in_process::{convert_worker, prebuilt_of},
-    private_dir, token_for, wait_guarded,
+    private_dir,
+    shard::example_copy_with_no_js_listener,
+    token_for, wait_guarded,
 };
 use ferrobase::shard::{HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, Shard, ShardCode, ShardSeams, config_router};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, TestClock, test_id};
@@ -52,7 +54,7 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/read_only"), app.path());
         let index = app.path().join("packages/notes/server/index.ts");
         let source = std::fs::read_to_string(&index).unwrap();

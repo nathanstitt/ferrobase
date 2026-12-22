@@ -2,7 +2,7 @@
 //!
 //! Each test runs the shard as a child process (ruling P1 of the lane: the ready line, the check of the socket
 //! directories, the stop at SIGTERM and the exit codes are of the process) and talks to it with a small HTTP/1.1 client
-//! over the config socket. Each org opens a copy of the example app with one build that all tests share (an org never
+//! over the config socket. Each org opens a copy of the example app with no JS listener, with one build that all tests share (an org never
 //! builds, ruling 2b; orgs with the same packages share one build).
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on a line of the shard. `HANG_GUARD` is a failure path only.
@@ -17,7 +17,10 @@ use std::{
     sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
 };
 
-use common::{PUBLIC_URL, example_copy, exit_output, ferrobase, in_process::prebuilt_of, private_dir, start_app, wait_guarded};
+use common::{
+    PUBLIC_URL, example_copy, exit_output, ferrobase, in_process::prebuilt_of, private_dir, shard::example_copy_with_no_js_listener,
+    start_app, wait_guarded,
+};
 use ferrobase_log::test_support::SentryServer;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
@@ -32,6 +35,16 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
+        let app = example_copy_with_no_js_listener();
+        let prebuilt = prebuilt_of(app.path());
+        Shared { app, prebuilt }
+    })
+}
+
+/// A copy of the example app with its JS listener `notes.hello`, and its build, made once.
+fn with_listener() -> &'static Shared {
+    static WITH_LISTENER: OnceLock<Shared> = OnceLock::new();
+    WITH_LISTENER.get_or_init(|| {
         let app = example_copy();
         let prebuilt = prebuilt_of(app.path());
         Shared { app, prebuilt }
@@ -268,13 +281,18 @@ impl Org {
         Org { name: name.to_string(), data, supervisor }
     }
 
-    /// The body of its open, with the public URL in the `set` of the supervisor.
+    /// The body of its open of [`shared`], with the public URL in the `set` of the supervisor.
     fn body(&self) -> Value {
+        self.body_of(shared())
+    }
+
+    /// The body of its open of `app`, with the public URL in the `set` of the supervisor.
+    fn body_of(&self, app: &Shared) -> Value {
         json!({
             "org": self.name,
-            "appDir": shared().app.path(),
+            "appDir": app.app.path(),
             "data": self.data.path(),
-            "prebuilt": shared().prebuilt.path(),
+            "prebuilt": app.prebuilt.path(),
             "set": {"http.publicUrl": PUBLIC_URL},
             "envFile": self.supervisor.path().join("supervisor.env"),
         })
@@ -402,6 +420,25 @@ fn the_org_cap_is_shard_full() {
     let (status, answer) = shard.open(&beta);
     assert_eq!((status, code_of(&answer)), (503, "shard_full"), "{answer}");
     assert!(!beta.data.path().join("lock").exists(), "the data directory of beta was not opened");
+    assert_eq!(shard.org_names(), ["acme"]);
+}
+
+/// O6 (ruling 20): an org whose app defines a JS listener cannot open in a shard: its open is `listener_in_shard`, the
+/// message names the listener, the shard holds no slot of it, and the main database of the org was not made. The twin:
+/// the same org opens on the same data directory with the app that has no JS listener, so the refusal released the
+/// lock. Mutation: with no check of the JS listeners, the first open answers 200.
+#[test]
+fn a_js_listener_is_listener_in_shard() {
+    let shard = ShardChild::start(&[]);
+    let acme = Org::new("acme");
+    let (status, answer) = shard.request("POST", "/shard/open", Some(&acme.body_of(with_listener())));
+    assert_eq!((status, code_of(&answer)), (400, "listener_in_shard"), "{answer}\n{}", shard.stderr.text());
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("notes.hello"), "the message names the JS listener: {answer}");
+    assert!(shard.org_names().is_empty(), "the refused org holds no slot");
+    assert!(!acme.data.path().join("db/data.sqlite").exists(), "the refusal made no main database");
+
+    assert_eq!(shard.open(&acme), (200, json!({"opened": true})), "{}", shard.stderr.text());
     assert_eq!(shard.org_names(), ["acme"]);
 }
 

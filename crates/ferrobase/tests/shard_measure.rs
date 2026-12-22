@@ -5,7 +5,7 @@
 //!
 //! Each test starts `ferrobase shard` as a child process, with `shard.memoryMb` and `shard.maxOrgs` set so high that
 //! no ceiling of the shard stops the run (the memory check counts limits, not use: an org of the default sizes counts
-//! 144 MiB, so the default 8192 MiB lets only 56 orgs open). It opens orgs of the example app, each on a new data
+//! 144 MiB, so the default 8192 MiB lets only 56 orgs open). It opens orgs of the example app with no JS listener, each on a new data
 //! directory, up to each count of [`COUNTS`]. After each count it sends one request to each open org on the HTTP socket
 //! (`GET /api/notes/digest/last`, which runs the server code of the org), and then reads the resident size and the
 //! thread count of the shard: from `/proc/<pid>/status` on Linux, from `ps` on macOS. It prints one line for each count.
@@ -24,7 +24,9 @@ use std::{
     process::{Child, Stdio},
 };
 
-use common::{PUBLIC_URL, copy_dir, example_copy, ferrobase, guarded_output, private_dir, start_app, wait_guarded};
+use common::{
+    PUBLIC_URL, copy_dir, ferrobase, guarded_output, private_dir, shard::example_copy_with_no_js_listener, start_app, wait_guarded,
+};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
@@ -48,7 +50,7 @@ const ROUTE: &str = "/api/notes/digest/last";
 #[test]
 #[ignore = "a measurement: run by hand in release mode with --ignored --nocapture"]
 fn own_build_for_each_org() {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     let build = build_of(app.path(), private_dir().path());
     measure("own builds", app.path(), |_| {
         let data = private_dir();
@@ -62,7 +64,7 @@ fn own_build_for_each_org() {
 #[test]
 #[ignore = "a measurement: run by hand in release mode with --ignored --nocapture"]
 fn one_shared_build() {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     let build = build_of(app.path(), private_dir().path());
     let path = build.path().to_path_buf();
     measure("one shared build", app.path(), |_| OrgDirs { data: private_dir(), build: Build::Shared(path.clone()) });
@@ -74,7 +76,7 @@ fn one_shared_build() {
 #[test]
 #[ignore = "a measurement: run by hand in release mode with --ignored --nocapture"]
 fn ten_distinct_builds() {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     let packages = private_dir();
     let sets: Vec<(tempfile::TempDir, tempfile::TempDir)> = (0..SETS)
         .map(|index| {

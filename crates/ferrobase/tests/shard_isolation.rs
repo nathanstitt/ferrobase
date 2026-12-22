@@ -7,7 +7,7 @@
 //! it) and the listener socket (`ferrobase::shard::serve_listen`, with a first line `FERROBASE-ORG …`), both Unix
 //! sockets in a 0700 directory. The binary has the one subscriber of a shard as its global subscriber; each org has its
 //! own data directory (with its log database) and its own env file, whose DSN names its own test Sentry server. Each
-//! org opens one copy of the example app with the server code of the fixtures `two_apps`, `read_only`, `org_logs` and
+//! org opens one copy of the example app with no JS listener, with the server code of the fixtures `two_apps`, `read_only`, `org_logs` and
 //! `shard_isolation` (the package `isolation`, with the grants `sql` and `fetch`), and the Rust package `fbtest`; all
 //! orgs open one build of it (an org never builds, ruling 2b). A test reads a log database or a job table only after
 //! the stop of the shard, when each line is written. Two tests also read state of the shard in this process, which no
@@ -26,10 +26,10 @@ use std::{
 };
 
 use common::{
-    PUBLIC_URL, copy_dir, example_copy,
+    PUBLIC_URL, copy_dir,
     in_process::{convert_worker, prebuilt_of, process_log_routes},
     private_dir,
-    shard::{HttpConn, WebSocket, guarded, next_frame, supervisor_dir, text_of, websocket},
+    shard::{HttpConn, WebSocket, example_copy_with_no_js_listener, guarded, next_frame, supervisor_dir, text_of, websocket},
     token_for,
 };
 use ferrobase::shard::{OpenRequest, OrgApp, OrgName, Shard, protocol::preamble, serve_http, serve_listen};
@@ -65,7 +65,7 @@ fn add_notes_code(app: &Path, fixture: &str, file: &str) {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         add_notes_code(app.path(), "two_apps", "two-apps");
         add_notes_code(app.path(), "read_only", "read-only");
         add_notes_code(app.path(), "org_logs", "org-logs");
