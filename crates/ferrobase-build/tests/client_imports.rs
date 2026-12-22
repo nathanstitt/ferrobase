@@ -945,6 +945,84 @@ async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import
     assert!(failing.is_empty(), "the alias gave another file than the bare import (mode, case): {pairs:?}\n{failing:#?}");
 }
 
+/// A stand-in `@tanstack/db` with the layout of the real one: `main` is `dist/cjs/index.cjs`, `module` and the `import`
+/// condition are `dist/esm/index.js`.
+fn dual_tanstack_db(root: &Path) {
+    let db = root.join("node_modules/@tanstack/db");
+    write(
+        &db,
+        "package.json",
+        "{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \"module\": \"dist/esm/index.js\", \
+         \"exports\": {\".\": {\"import\": \"./dist/esm/index.js\", \"require\": \"./dist/cjs/index.cjs\"}}}",
+    );
+    write(&db, "dist/esm/index.js", "export const marker = 'MARKER_DB_ESM'\n");
+    write(&db, "dist/cjs/index.cjs", "module.exports = { marker: 'MARKER_DB_CJS' }\n");
+}
+
+/// G47, R3: the backstop compares the files of each entry of a one-copy package. Two files of `@tanstack/db` stop the
+/// build with `client_package_two_copies`, which names both files and both importers: (a) a tsconfig alias to the
+/// package's CommonJS file next to a bare import (the `import` file), (b) a `require()` and an `import` of the dual
+/// package (native only: on the web both kinds get the ESM file, so that build has one file and passes). Twin: the
+/// same apps with neither the alias nor the `require()` build.
+#[tokio::test]
+async fn two_files_of_one_copy_package_stop_the_build() {
+    let mut took_two = Vec::new();
+    for mode in WITH_DEV {
+        for shape in ['a', 'b'] {
+            for twin in [false, true] {
+                let alias =
+                    if shape == 'a' && !twin { "\"@tanstack/db\": [\"./node_modules/@tanstack/db/dist/cjs/index.cjs\"]" } else { "" };
+                let user = if shape == 'b' && !twin { "fx-cjs-user" } else { "@tanstack/react-db" };
+                let fixture = alias_app(mode, alias, "@tanstack/db", "@tanstack/react-db");
+                let root = &fixture.root;
+                if matches!(mode, Mode::Web | Mode::DevWeb) {
+                    dual_tanstack_db(root);
+                }
+                bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+                if user == "fx-cjs-user" {
+                    let cjs_user = root.join("node_modules/fx-cjs-user");
+                    write(&cjs_user, "package.json", "{\"name\": \"fx-cjs-user\", \"main\": \"index.cjs\"}");
+                    write(&cjs_user, "index.cjs", "module.exports = require('@tanstack/db')\n");
+                    write(
+                        root,
+                        "app/index.tsx",
+                        "import { marker } from '@tanstack/react-db'\nimport * as cjs from 'fx-cjs-user'\n\
+                         export default function Page() { return JSON.stringify([marker, cjs]) }\n",
+                    );
+                }
+                let result = run(mode, root, Vec::new(), "").await;
+                if twin {
+                    result.unwrap_or_else(|errors| panic!("{mode:?} {shape}: the twin failed: {errors:#?}"));
+                    continue;
+                }
+                let errors = match result {
+                    Ok(text) => {
+                        let markers: Vec<&str> = ["MARKER_DB_ESM", "MARKER_DB_CJS"].into_iter().filter(|m| text.contains(m)).collect();
+                        // On the web the `require()` gets the ESM file too: the web conditions have `import` for each kind
+                        // of import (`resolve::WEB_CONDITIONS`), so the build has one file, and it is right to build it.
+                        let web = matches!(mode, Mode::Web | Mode::DevWeb);
+                        if !(web && shape == 'b' && markers == ["MARKER_DB_ESM"]) {
+                            took_two.push((mode, shape, markers));
+                        }
+                        continue;
+                    }
+                    Err(errors) => errors,
+                };
+                let importer = if shape == 'a' { "app/index.tsx" } else { "node_modules/fx-cjs-user/index.cjs" };
+                assert_first(
+                    mode,
+                    &errors,
+                    "client_package_two_copies",
+                    &["@tanstack/db", "dist/cjs/index.cjs", "dist/esm/index.js", importer, "node_modules/@tanstack/react-db/index.js"],
+                );
+                let message = &errors[0].message;
+                assert!(!message.contains(root.to_str().unwrap()), "{mode:?} {shape}: {message}");
+            }
+        }
+    }
+    assert!(took_two.is_empty(), "the build took two files of one entry (mode, shape): {took_two:?}");
+}
+
 /// G47, in a dev session: the package entry of an alias follows a change of the package. A package of the app
 /// (`lib/ui`, not in `node_modules`) renames its `exports` file between two builds; the next build takes the new file,
 /// with no error (a resolver cache kept from the first build would give the old file, which no longer exists).

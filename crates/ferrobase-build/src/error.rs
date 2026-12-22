@@ -150,18 +150,19 @@ pub enum BuildError {
         npm: String,
     },
     /// A client build resolved two copies of one package of which it has one copy (React and its renderers, the client,
-    /// TanStack DB): an npm package that holds its own copy, for example. Each copy is named by its link path relative
-    /// to the app.
+    /// TanStack DB): two roots (an npm package that holds its own copy, for example; each copy is named by its link path
+    /// relative to the app), or two files of one entry (a `require()` and an `import` of a dual package, or a tsconfig
+    /// alias to one of its files; both files are named, each with its importer, in the order of their names).
     #[error(
         "client_package_two_copies: the build has two copies of {package}: {copies} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
     )]
     ClientPackageTwoCopies {
         /// The npm name.
         package: String,
-        /// The copy that the build resolved first and the other copy: `<first> and <second>` (one field, so that the error
-        /// type stays small).
+        /// The copy that the build resolved first and the other copy: `<first> and <second>`; for two files of one entry,
+        /// `<file A> (imported by <importer A>) and <file B>` (one field, so that the error type stays small).
         copies: String,
-        /// The file whose import resolved to the other copy.
+        /// The file whose import resolved to the other copy (to file B for two files of one entry).
         importer: String,
     },
     /// The lookup of a client build finds a Rust package's companion at another place than the load of the app found it:

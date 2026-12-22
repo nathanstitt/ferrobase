@@ -147,7 +147,8 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
 /// The packages of which a client build has one copy: React and its renderers, the sync client and TanStack DB. Two
 /// copies of React break each hook of the code that imports the second one (its `useContext` has no renderer); two
 /// copies of the client give two `FerrobaseContext`s (a package's `useFerrobase` does not see the shell's provider);
-/// two copies of TanStack DB give collections that the queries of the other copy do not know.
+/// two copies of TanStack DB give collections that the queries of the other copy do not know. One copy is one root and
+/// one file per entry (`OneCopyRoots`): two builds of one package (its CommonJS and its ESM file) are two copies too.
 const ONE_COPY_PACKAGES: [&str; 6] = ["react", "react-dom", "react-native", "@ferrobase/client", "@tanstack/db", "@tanstack/react-db"];
 
 /// The importer from which a build resolves `specifier`, so that it has one copy of each package of
@@ -170,17 +171,32 @@ pub(crate) fn one_copy_origin(app: &Path, importer: &str, specifier: &str, packa
 }
 
 /// The backstop of the one-copy rule: the canonical root of each package of [`ONE_COPY_PACKAGES`] that a build
-/// resolved, with its name in an error. A second root of one name is `client_package_two_copies`: an npm package that
-/// holds its own copy, or any other path that [`one_copy_origin`] does not cover.
+/// resolved, with its name in an error, and the file of each entry of such a package (the bare specifier with no
+/// query: `@tanstack/db`, `react/jsx-runtime`). A second root of one name is `client_package_two_copies`: an npm package
+/// that holds its own copy, or any other path that [`one_copy_origin`] does not cover. A second file of one entry is
+/// too (G47): two builds of one package in one copy, as a `require()` and an `import` of a dual package give, or a
+/// tsconfig alias to one of its files next to a bare import. Both maps are under one lock, so that two racing first
+/// imports cannot both be first.
 #[derive(Debug, Default)]
-pub(crate) struct OneCopyRoots(std::sync::Mutex<std::collections::BTreeMap<String, (PathBuf, String)>>);
+pub(crate) struct OneCopyRoots(std::sync::Mutex<OneCopyState>);
+
+#[derive(Debug, Default)]
+struct OneCopyState {
+    /// Package name -> (canonical root, label of the copy).
+    roots: std::collections::BTreeMap<String, (PathBuf, String)>,
+    /// Entry specifier -> (canonical file, label of the file, label of its importer).
+    files: std::collections::BTreeMap<String, (PathBuf, String, String)>,
+}
 
 impl OneCopyRoots {
     /// Records the root of the package that `specifier` of `importer` resolved to (`resolved`, a module id), when the
-    /// package is one of [`ONE_COPY_PACKAGES`]. `origin` is the importer from which the build resolved it.
+    /// package is one of [`ONE_COPY_PACKAGES`], and the file of the entry `specifier`. `origin` is the importer from
+    /// which the build resolved it.
     ///
     /// # Errors
-    /// `BuildError::ClientPackageTwoCopies` when the build has resolved another root of the same name.
+    /// `BuildError::ClientPackageTwoCopies` when the build has resolved another root of the same name, or another file
+    /// of the same entry. The two files are named in the order of their names, each with its importer, so that the
+    /// text does not depend on the order in which the build resolved them.
     pub(crate) fn check(&self, app: &Path, importer: &str, origin: &str, specifier: &str, resolved: &str) -> Result<(), BuildError> {
         let Some(name) = package_name(specifier).filter(|name| ONE_COPY_PACKAGES.contains(name)) else { return Ok(()) };
         let file = Path::new(resolved.split_once('?').map_or(resolved, |(file, _)| file));
@@ -188,26 +204,52 @@ impl OneCopyRoots {
             return Ok(());
         }
         let Ok(canonical) = file.canonicalize() else { return Ok(()) };
-        let mut roots = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if roots.get(name).is_some_and(|(root, _)| in_package_source(root, &canonical)) {
-            return Ok(());
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.roots.get(name).is_some_and(|(root, _)| in_package_source(root, &canonical)) {
+            // An alias (`react-native` to `react-native-web` on the web) resolves to a package of another name: no root.
+            let Some(root) = canonical.ancestors().skip(1).find(|dir| package_json_name(dir).as_deref() == Some(name)) else {
+                return Ok(());
+            };
+            let label = one_copy_label(app, origin, name);
+            match state.roots.get(name) {
+                None => {
+                    state.roots.insert(name.to_string(), (root.to_path_buf(), label));
+                }
+                Some((known, _)) if known == root => {}
+                Some((_, first)) => {
+                    return Err(BuildError::ClientPackageTwoCopies {
+                        package: name.to_string(),
+                        copies: format!("{first} and {label}"),
+                        importer: import_label(app, importer),
+                    });
+                }
+            }
         }
-        // An alias (`react-native` to `react-native-web` on the web) resolves to a package of another name: no root.
-        let Some(root) = canonical.ancestors().skip(1).find(|dir| package_json_name(dir).as_deref() == Some(name)) else {
-            return Ok(());
-        };
-        let label = one_copy_label(app, origin, name);
-        match roots.get(name) {
+        let entry = specifier.split_once('?').map_or(specifier, |(entry, _)| entry);
+        let file_label = import_label(app, &canonical.to_string_lossy());
+        let importer_label = import_label(app, importer);
+        match state.files.get_mut(entry) {
             None => {
-                roots.insert(name.to_string(), (root.to_path_buf(), label));
+                state.files.insert(entry.to_string(), (canonical, file_label, importer_label));
                 Ok(())
             }
-            Some((known, _)) if known == root => Ok(()),
-            Some((_, first)) => Err(BuildError::ClientPackageTwoCopies {
-                package: name.to_string(),
-                copies: format!("{first} and {label}"),
-                importer: import_label(app, importer),
-            }),
+            Some((known, _, known_importer)) if *known == canonical => {
+                // Of several importers of the file, the error names the first by name, not the first resolved.
+                if importer_label < *known_importer {
+                    *known_importer = importer_label;
+                }
+                Ok(())
+            }
+            Some((_, known_label, known_importer)) => {
+                let mut pairs = [(known_label.clone(), known_importer.clone()), (file_label, importer_label)];
+                pairs.sort();
+                let [(file_a, importer_a), (file_b, importer_b)] = pairs;
+                Err(BuildError::ClientPackageTwoCopies {
+                    package: name.to_string(),
+                    copies: format!("{file_a} (imported by {importer_a}) and {file_b}"),
+                    importer: importer_b,
+                })
+            }
         }
     }
 }
@@ -598,6 +640,39 @@ fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G47, R3: two files of one entry of a one-copy package stop the build, and the message names both files, each with
+    /// its importer, in the order of their names: the order in which the build resolved them does not change it.
+    #[test]
+    fn the_two_files_message_does_not_depend_on_the_order() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap();
+        let package = app.join("node_modules/@tanstack/db");
+        std::fs::create_dir_all(package.join("dist")).unwrap();
+        std::fs::write(app.join("package.json"), "{\"name\": \"tiny\"}").unwrap();
+        std::fs::write(package.join("package.json"), "{\"name\": \"@tanstack/db\"}").unwrap();
+        std::fs::write(package.join("dist/esm.js"), "export {}\n").unwrap();
+        std::fs::write(package.join("dist/cjs.cjs"), "module.exports = {}\n").unwrap();
+        let origin = app.join("package.json").display().to_string();
+        let (esm, cjs) = (package.join("dist/esm.js").display().to_string(), package.join("dist/cjs.cjs").display().to_string());
+        let (one, two) = (app.join("app/one.tsx").display().to_string(), app.join("app/two.tsx").display().to_string());
+        let first = OneCopyRoots::default();
+        first.check(&app, &one, &origin, "@tanstack/db", &esm).unwrap();
+        let forward = first.check(&app, &two, &origin, "@tanstack/db", &cjs).expect_err("two files of one entry were taken").to_string();
+        let second = OneCopyRoots::default();
+        second.check(&app, &two, &origin, "@tanstack/db", &cjs).unwrap();
+        let backward = second.check(&app, &one, &origin, "@tanstack/db", &esm).expect_err("two files of one entry were taken").to_string();
+        assert_eq!(forward, backward);
+        for text in ["@tanstack/db", "dist/cjs.cjs", "dist/esm.js", "app/one.tsx", "app/two.tsx"] {
+            assert!(forward.contains(text), "{text} is not in {forward}");
+        }
+        assert!(!forward.contains(app.to_str().unwrap()), "{forward}");
+        // Another entry of the package (`@tanstack/db/sub`) and the same file again are no second file.
+        let third = OneCopyRoots::default();
+        third.check(&app, &one, &origin, "@tanstack/db", &esm).unwrap();
+        third.check(&app, &two, &origin, "@tanstack/db", &esm).unwrap();
+        third.check(&app, &two, &origin, "@tanstack/db/sub", &cjs).unwrap();
+    }
 
     /// The path of a file that was opened through a link is the target at the open: a new target of the link after
     /// the open does not change it (the race of the review of Task 18, concern 4).
