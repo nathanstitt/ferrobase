@@ -285,6 +285,42 @@ async fn a_new_field_with_no_migration_is_pending() {
     assert_eq!(frame["reason"], "schema version", "{frame}");
 }
 
+/// The extra fields of `users`: a new `<app>/users.ts` (that no bundle read before) makes the backend pending with the
+/// command of the app's migration; the new file `<app>/migrations/0001_nickname.sql` restarts it with the merged schema,
+/// so a client writes its own `nickname` and another client reads it.
+#[tokio::test]
+async fn a_new_users_ts_and_its_app_migration_restart_the_backend() {
+    let mut h = start().await;
+    let users = "import { and, eq, extendUsers, text, user } from '@ferrobase/client/schema'\n\
+                 export default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and(), write: (row) => eq(row.id, user.id) } } })\n";
+    let change = h.write("users.ts", users);
+    types(&h).await;
+    h.send_one(change);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Pending, "{message:?}");
+    assert!(message.as_deref().is_some_and(|m| m.contains("--package app") && m.contains("nickname")), "{message:?}");
+    let outcome = ferrobase::migrate::generate(&generate_args(&h, "app", "nickname")).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    h.send_one(FileChange { path: h.path("migrations/0001_nickname.sql"), kind: ChangeKind::Create });
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+
+    let (mut alice, _) = alice(&h).await;
+    let (mut bob, _) = Client::connect_with_token(h.port, &token(&h, "bob").await).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    while bob.next().await["t"] != "snapshot" {}
+    let alice_id = test_id("alice");
+    let set = json!([{"op": "update", "collection": "users", "id": alice_id, "set": {"nickname": "Al"}}]);
+    let written = alice.write("w1", set).await;
+    assert_eq!(written["ok"], true, "{written}");
+    let change = loop {
+        let message = bob.next().await;
+        if message["t"] == "change" && message["row"]["id"] == alice_id {
+            break message;
+        }
+    };
+    assert_eq!(change["row"]["nickname"], "Al", "{change}");
+}
+
 #[tokio::test]
 async fn an_applied_migration_that_changed_fails_and_the_old_backend_runs() {
     let mut h = start().await;

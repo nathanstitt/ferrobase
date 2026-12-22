@@ -144,7 +144,9 @@ end_holder() {
 # give_up <name>: after a failed check, the holder of a `locked` line and its children end, and the lock is free.
 give_up() {
     if [ "$WORD" = locked ]; then
-        kill -9 $CHILDREN 2> /dev/null
+        local children
+        read -ra children <<< "$CHILDREN"
+        kill -9 "${children[@]}" 2> /dev/null
         echo go >&4
         read_line "$1"
     fi
@@ -157,14 +159,14 @@ MESSAGE="error: another device run holds $FERROBASE_DEVICE_LOCK_DIR/device.lock;
 # 1. Holder A holds the lock; runner B does not run; A ends; runner C runs.
 start_holder
 read_line A
-[ "$WORD" = locked ]
-check "holder A holds the lock" $?
+if [ "$WORD" = locked ]; then status=0; else status=1; fi
+check "holder A holds the lock" "$status"
 run_runner b
 refused
 check "runner B exits 75 with the message and does not run" $?
 end_holder A
-[ "$LINE" = "ended 0" ]
-check "holder A ends with 0" $?
+if [ "$LINE" = "ended 0" ]; then status=0; else status=1; fi
+check "holder A ends with 0" "$status"
 run_runner c
 ran
 check "runner C runs after A ended" $?
@@ -182,7 +184,8 @@ for kind in server logcat maestro; do
     start_holder "$kind"
     read_line "$kind"
     if [ "$WORD" = locked ]; then
-        kill -9 $CHILDREN
+        read -ra children <<< "$CHILDREN"
+        kill -9 "${children[@]}"
         wait_pid "$CHILDREN"
         run_runner "$kind"
         refused
@@ -226,15 +229,15 @@ fi
 NESTED_CODE=0
 NESTED_OUT=$("$WORK/outer.sh" 2>&1) || NESTED_CODE=$?
 echo "nested: exit $NESTED_CODE, '$NESTED_OUT'"
-[ "$NESTED_CODE" = 0 ] && [ "$NESTED_OUT" = nested-ran ]
-check "a script that a locked runner starts takes the lock" $?
+if [ "$NESTED_CODE" = 0 ] && [ "$NESTED_OUT" = nested-ran ]; then status=0; else status=1; fi
+check "a script that a locked runner starts takes the lock" "$status"
 wait_free
 
 # 7. Only a refusal of the lock gives the message: a runner that exits 75 itself gives none.
 start_holder exit75
 read_line G
-[ "$LINE" = "ended 75" ] && [ ! -s "$WORK/holder-exit75.err" ]
-check "a runner's own exit 75 is not reported as a held lock" $?
+if [ "$LINE" = "ended 75" ] && [ ! -s "$WORK/holder-exit75.err" ]; then status=0; else status=1; fi
+check "a runner's own exit 75 is not reported as a held lock" "$status"
 wait_free
 
 # 8. A lock directory that cannot be made is a setup error (not 75).

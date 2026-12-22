@@ -207,6 +207,8 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 - The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search (part 1d), `ready.time` (part 2c), and the token of `hello`, `ready.user`, `ready.auth`, the `token` frame and the close codes 4002 to 4004 (part 1c). No release spoke 6 before these parts, so they share the one number (ruling R-a of part 1c). The compiled schema's `formatVersion` is 5 for the same reason: `search` (1d), and `_in` with a user value first and `{"_session": …}` (1c).
 - Full-text search is built (part 1d): a `sub` can have `search` (a text, and optional `prefix`, `fields` and `snippets`) beside its `where`, `orderBy` and `limit`; the answer has the matching rows that the user may read, live, with no rank and no count.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
+- Owner note (2026-12-01): a client can request related rows, as `expand` does in PocketBase and pbtsdb. The adapter copies each expanded row into its own TanStack DB collection, as pbtsdb does. The server applies the access rules to the expanded rows too. (Part 2b-2 built this: see the related-rows item above.)
+- Owner note (2026-12-01): support counts and aggregates if possible. Find what TanStack DB supports. (Part 2b-1 built the live aggregate query above.)
 
 ### Subscriptions
 
@@ -247,6 +249,7 @@ A rule can read other tables (for example, "the user is a member of this project
 - There is no change log. The client keeps one number for each subscription: the last commit sequence number that it applied. After a reconnect it sends that number (part 2a).
 - Each row has a system column `_seq`: the number of the commit that last changed it. A delete leaves a tombstone (the collection, the id and the number; no field). The trim removes old tombstones and raises the horizon: the number below which a reconnect is not complete.
 - The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot. A subscription with `expand` and a key subscription also resume with a delta (keys spec, section 12).
+- Owner note (2026-12-01): Ferrobase can also send the change events that a client missed during a disconnect. Examine this during planning and propose strategies. (Part 2a sends the missed changes as a delta of the current state. A replay of the events themselves is not built.)
 - The accepted cost: the server cannot know which rows the client held, so the delta has a delete for each row that changed and does not match now, and for each row that was deleted. A client can learn that a row with such an id exists or existed; no field is sent.
 
 ### Yjs
@@ -260,6 +263,7 @@ A rule can read other tables (for example, "the user is a member of this project
 ### Perhaps Later
 
 - An offline write queue in the client adapter is planned as part 2c, through `@tanstack/offline-transactions`, with local persistence. Part 2a already makes writes idempotent (the write key), and the queue sends its own idempotency key as that key.
+- Owner note (2026-12-01): examine the offline write queue during planning. If it is easy to do, build it. (Part 2c built it: PR #21.)
 
 ## 6. JS runtime
 
@@ -275,6 +279,7 @@ A rule can read other tables (for example, "the user is a member of this project
 ### Package server code
 
 - The build pipeline bundles each package's server code into one ES module. A package can use npm modules that are pure JavaScript (sub-project 3 confirmed this).
+- Owner note (2026-12-01): a package should be able to load npm modules. If this is too difficult, a package can have no dependencies. (Sub-project 3 made pure JavaScript npm modules work.)
 - `ferrobase build` writes the server bundle into the build output, under the same build id as the web build, and `serve --prebuilt` loads it from there (part 3a; part 5a wrote and loaded the web output only).
 - Globals: a subset of the WinterTC minimum common API (the owner accepted the subset on 2026-12-12): `fetch`, `Request`, `Response`, `Headers`, `ReadableStream`, `Blob`, `URL`, `URLSearchParams`, `AbortController`, `AbortSignal`, `Event`, `EventTarget`, `DOMException`, `TextEncoder`/`TextDecoder`, timers, `structuredClone`, `atob`, `btoa`, `crypto.getRandomValues` and `crypto.subtle` (digests, HMAC, AES-GCM and Ed25519 only). Not built, and each one an addition later: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator`, `performance`, and the `crypto.subtle` algorithms RSA and ECDSA. No Node APIs. The globals are built in part 3b (the list and its details: `docs/specs/2026-12-06-js-runtime-3-design.md`, section 22, rulings 15 and 16). `fetch` and the timers always throw while a transaction is open.
 - A server dependency that needs Node built-ins or native addons does not work: the build gives a clear error. A dependency that has an install script and no native addon gets a build warning; the build runs no install script. There are no Node polyfills.
@@ -550,6 +555,7 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 ### Web e2e
 
 - `ferrobase test e2e` starts the test server and runs Playwright with the URL in env. Node is a test tool of the app project; the Ferrobase binary does not contain or need it.
+- Owner note (2026-12-01): the e2e tool is Flashwright (https://flashwright.dev), not Playwright, unless Flashwright is too flaky. (Owner decision, 2026-12-22: adopt Flashwright unless a large obstacle comes up.)
 - A `@ferrobase/playwright` fixture starts one server instance for each Playwright worker, each with its own copy of the snapshot. All workers share the built bundle.
 
 ### Native e2e

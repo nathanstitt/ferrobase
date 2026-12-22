@@ -1366,8 +1366,11 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
  */
 export const MANAGER_ROLES_MARKER = '$managerRoles'
 
-/** The read rule of a private field of `users`: the user of the row, or a manager. */
-function userOrManager(row: { readonly id: FieldRef<'ordered', string> }): RuleExpr {
+/**
+ * The read rule of a private field of `users`: the user of the row, or a manager. An extra field of `users`
+ * (`extendUsers`) can use it as its read rule.
+ */
+export function userOrManager(row: { readonly id: FieldRef<'ordered', string> }): RuleExpr {
     return or(eq(row.id, user.id), inList(user.role, [MANAGER_ROLES_MARKER]))
 }
 
@@ -1509,3 +1512,98 @@ export const ferrobaseTables: {
  * ferrobaseSchema.users })` (no `package`: a core collection is addressed by its name).
  */
 export const ferrobaseSchema: Schema<typeof ferrobaseTables> = defineSchema(ferrobaseTables)
+
+// ---- users.ts: the extra fields of users ----
+
+/** The options of `extendUsers`: the extra fields of `users`, and the field rules of each (a read rule is required). */
+export interface UsersExtensionOptions<F extends FieldMap, R = {}> {
+    fields: F
+    fieldRules: FieldRulesMap<F> & R
+}
+
+type BuiltinUsers = (typeof ferrobaseTables)['users']
+
+/**
+ * The result of `extendUsers`, the default export of `<app>/users.ts`. `compiled` holds the one collection `users` with
+ * the extra fields only; the server appends them to the built-in `users`. `users` is the handle of `users` with the
+ * built-in fields and the extra fields, for a subscription of the app.
+ */
+export interface UsersExtension<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey> {
+    readonly compiled: CompiledSchema
+    readonly users: CollectionHandle<FieldsOf<BuiltinUsers> & F, ReadRulesOf<BuiltinUsers> | H, 'users', typeof ferrobaseTables, never>
+}
+
+// The brand of a result of extendUsers: the bundle of `users.ts` checks its default export with isUsersExtension.
+const madeExtensions = new WeakSet<object>()
+
+/** True when `value` is a result of `extendUsers` (not a copy or a look-alike). */
+export function isUsersExtension(value: unknown): boolean {
+    return typeof value === 'object' && value !== null && madeExtensions.has(value)
+}
+
+/**
+ * The extra fields of the built-in collection `users`, as `<app>/users.ts` declares them:
+ * `export default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and() } } })`.
+ */
+export function extendUsers<F extends FieldMap, R = {}>(options: UsersExtensionOptions<F, R>): UsersExtension<F, ReadRuleKeys<R>> {
+    const fail = (problem: string): never => {
+        throw new Error(`users.ts: extendUsers: ${problem}`)
+    }
+    if (typeof options !== 'object' || options === null || typeof options.fields !== 'object' || options.fields === null) {
+        return fail('the argument must be { fields, fieldRules }')
+    }
+    const search = (options as { search?: { fields?: unknown } }).search
+    if (search !== undefined) {
+        const first: unknown = Array.isArray(search?.fields) ? search.fields[0] : undefined
+        if (first === undefined) {
+            fail('users has no search index; remove the option search')
+        }
+        fail(`the field "${String(first)}" cannot be in a search index: users has no search index`)
+    }
+    for (const key of Object.keys(options)) {
+        if (key !== 'fields' && key !== 'fieldRules') {
+            fail(`the option "${key}" is not allowed: an extension of users has fields and fieldRules only`)
+        }
+    }
+    const fields: FieldMap = options.fields
+    const names = Object.keys(fields)
+    if (names.length === 0) {
+        fail('no field is declared; remove users.ts or declare a field')
+    }
+    const builtin = ferrobaseSchema.users.compiled.fields
+    for (const name of names) {
+        const field = fields[name]
+        if (name === 'id' || Object.hasOwn(builtin, name)) {
+            fail(`the field "${name}" is a built-in field of users; give the extra field another name`)
+        }
+        if (field?.compiled.type === 'relation') {
+            fail(`the field "${name}" is a relation; an extra field of users cannot be one`)
+        }
+        if (field?.unique === true) {
+            fail(`the field "${name}" is unique; an extra field of users cannot be unique`)
+        }
+        if (field?.compiled.required === true && field.compiled.default === undefined) {
+            fail(`the field "${name}" is required with no default; Ferrobase makes users with no value for an extra field`)
+        }
+    }
+    const fieldRules: Readonly<Record<string, FieldRules<F> | undefined>> = options.fieldRules ?? {}
+    for (const key of Object.keys(fieldRules)) {
+        if (!Object.hasOwn(fields, key)) {
+            fail(`fieldRules has the key "${key}", which is not an extra field (fields: ${names.join(', ')})`)
+        }
+    }
+    for (const name of names) {
+        if (fieldRules[name]?.read === undefined) {
+            fail(`the field "${name}" has no read rule; each extra field of users needs one: fieldRules: { ${name}: { read } }`)
+        }
+    }
+    // The extra fields compile as the fields of any collection. A field rule cannot use exists, so the resolver of the
+    // built-in schema is enough.
+    const builtinNames = new Map<object, string>(Object.entries(ferrobaseTables).map(([name, definition]) => [definition, name]))
+    const extra = collection({ fields: options.fields, fieldRules: options.fieldRules }).compile('users', (definition) => builtinNames.get(definition))
+    const compiled: CompiledSchema = { formatVersion: 6, collections: { users: extra } }
+    const users = { name: 'users', compiled: { ...ferrobaseSchema.users.compiled, fields: { ...builtin, ...extra.fields } } }
+    const extension = Object.freeze({ compiled, users })
+    madeExtensions.add(extension)
+    return extension as unknown as UsersExtension<F, ReadRuleKeys<R>>
+}

@@ -711,7 +711,8 @@ fn check_shape_passes_after_up_of_generated_migrations_and_lists_the_differences
     conn.execute_batch("ALTER TABLE notes_notes ADD COLUMN extra TEXT; ALTER TABLE users ADD COLUMN nick TEXT;").expect("alter");
     let error = check_shape(&conn, &schema, &[]).expect_err("differs");
     let ShapeCheckError::Mismatch(mismatch) = &error else { panic!("{error:?}") };
-    assert_eq!(mismatch.packages(), [&PackageName::builtin(), &notes_package()]);
+    // A column of `users` that the schema does not declare is no built-in column: the app's migrations own it.
+    assert_eq!(mismatch.packages(), [&PackageName::app(), &notes_package()]);
     let text = error.to_string();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text}");

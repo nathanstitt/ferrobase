@@ -39,7 +39,7 @@ Run these commands in the root of the repository. The `create-user` lines make t
 
 The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`.
 
-The example page signs in with an email and a password (`example/app/sign-in.tsx`, through `@ferrobase/client/auth`). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps the refresh token in the OS key store: on iOS readable only on this device after its first unlock (`AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`), on Android in the secure hardware (`SECURE_HARDWARE`) where the device has it, else at the best level of the device with one warning (`secureStorage({ onWarning })`). `auth.signOut()` resolves when the state is `signedOut`, also when the network or a store fails; its result has `server` (the server's answer) and `storage` (the writes of the stores; a failure is reported there, not thrown).
+The example page signs in with an email and a password (`example/app/sign-in.tsx`, through `@ferrobase/client/auth`). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps the refresh token in the OS key store: on iOS readable only on this device after its first unlock (`AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`), on Android in the secure hardware (`SECURE_HARDWARE`) where the device has it, else at the best level of the device with one warning (the option `onWarning`). The app gives the platform because the package does not import React Native: on iOS the storage never calls `getSecurityLevel` of `react-native-keychain` 11.0.0, which the iOS module lacks (the call ends the app). A platform other than `ios` or `android` throws. `auth.signOut()` resolves when the state is `signedOut`, also when the network or a store fails; its result has `server` (the server's answer) and `storage` (the writes of the stores; a failure is reported there, not thrown).
 
 Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser keeps one session), and sign in as `alice@example.test`, `bob@example.test` and `carol@example.test`. The page keeps the session over a reload; "Sign out" ends it in each tab of that browser. The browser keeps the refresh token in an HttpOnly cookie that Chromium and Firefox accept on `http://localhost` and `http://127.0.0.1`; Safari needs TLS for it.
 
@@ -61,11 +61,12 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **A second factor:** TOTP with 10 recovery codes. With the org setting `requireMfa` (`ferrobase auth settings set --data <data> requireMfa true`), a user with no enrolment must enrol at the next sign-in. A route that changes the account (a password, an email, MFA, API tokens, a link) needs a fresh proof (step-up).
 - **Sessions:** an access token of 10 minutes (EdDSA) and a refresh token that changes at each use. A reuse of an old refresh token ends the session. A disable, a delete, a password reset and a sign-out end sessions at once, and the server closes their sockets with 4003.
 - **Other paths:** invites (by a manager or `create-user --invite`), first-run setup with a one-time token that `serve` writes to stderr when no superuser exists, personal API tokens with scopes, and impersonation of a user by a superuser, with a record of each write.
+- **Links to the native app:** set `auth.app.scheme` (such as `tinycld`) and `auth.app.link` (such as `tinycld://open/{page}?server={server}`) to open the link of a mail in the app. `{server}` is the public origin, form-urlencoded (`:` becomes `%3A`, `/` becomes `%2F`); the app decodes it one time. Each mail link (reset, verify, email change, invite) and the setup line then go to the page `/api/auth/open/<page>` of the server, with the token after `#`. The page shows "Open in the app" and, when `auth.urls.<kind>` is set, "Continue in the browser". Only a press of the user gives the token to the app scheme; a mail never holds a link of the app scheme. Set both keys or neither; the start fails on a web or system scheme (`https`, `javascript`, `intent`, `ms-…` and others).
 - **Settings:** a flag (`--set <key>=<value>`), the process environment (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`), `<data>/.env`, and `"ferrobase": {"auth": {…}}` in the app's `package.json`, in that order (spec section 24). A secret (the master key, a client secret of a provider) never comes from `package.json` or from a command-line argument.
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 
-The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
+The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
 
 **Safari and local web development.** WebKit refuses the `__Host-fb_refresh` cookie from `http://localhost` and from `http://127.0.0.1`, although the page is a secure context (fact B14 of `docs/plans/2026-12-10-auth-1c-facts.md`, with WebKit of Playwright on Linux). Chromium and Firefox keep it. So on Safari a session does not live through a reload on a plain HTTP server: local web development on Safari needs dev TLS. Real Safari was not checked; WebKit's result makes the same refusal likely. The browser tests run on Chromium only.
 
@@ -647,7 +648,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
-| `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, block scoping) cannot read a file. |
+| `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, the Hermes lowering of block scoping and async functions) cannot read a file. |
 | `stale_patch`, `patch_package` | `build-native`: one of One's dependency patches no longer applies to its package, or the version of that package cannot be read. |
 | `native_asset` | `build-native`: an asset that cannot be registered or written (an image whose size cannot be read, an import of one scale such as `logo@2x.png`, two Android resources with one name). |
 | `hermes` | `build-native`: the Hermes compiler did not start, failed, wrote no file, or wrote another bytecode version. |
@@ -728,6 +729,8 @@ cargo build --release -p ferrobase
 
 `build-native` writes the React Native bundle of the app for iOS or Android to `--out`. The bundle is Hermes bytecode (version 99), from the Hermes compiler that the binary embeds. The output directory holds `bundle.hbc` (or `bundle.js` with `--plain-js`), the assets, and `native.json`. No Node runs.
 
+- When the app has `react-native-worklets`, the build runs the Reanimated worklets transform on app code and on each package script whose text has a worklet, the text `react-native-reanimated` or `react-native-worklets`, a Reanimated hook, a `Gesture.<Kind>()` callback or a layout animation's `withCallback`. React, React DOM, React Native, `@react-native/*` and `react-native-web` never get it. A Flow file gets the Flow strip first. A Flow codegen spec gets no worklets pass.
+
 | Flag | Meaning |
 |---|---|
 | `--app <dir>` | The app directory. |
@@ -747,6 +750,8 @@ cargo build --release -p ferrobase
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
 - An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. An `svg` import is not supported on native: React Native needs the size of an image, and the build cannot read the size of an SVG file. Such an import is the error `native_asset`. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
+- Hermes cannot compile an async generator. Thus the build lowers each async function and each async generator to generator code, as the React Native Babel preset of Metro does. The helpers of this code are in the bundle (in development, also in each patch that uses one), so the app does not need `@babel/runtime`. The build does not lower an async function for the web.
+- The Hermes compiler runs with `-w` and `-max-diagnostic-width=80`, as the Android build of React Native does. Thus a failed Hermes step shows its error, not many warnings. The flags do not change the bytecode.
 
 ### The Hermes compiler
 
@@ -794,11 +799,13 @@ The inputs, one line each:
 - each pnpm patch (`patchedDependencies`) of React Native or of a package with native code, from the app and from the pnpm workspace root above it;
 - each file that the app lists in `ferrobase.nativeFiles` of `package.json` (see "The `ferrobase` key of `package.json`").
 
-Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
+Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). One's `react-native-config.cjs` turns off the native code of a package that One absorbs (`react-native-safe-area-context`); when the app does not list that package, it is not an input. When the app lists that package only in `peerDependencies`, the bundle gets One's copy and One turns off the native code of the package, but the fingerprint reads the installed package as an input. On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
 
 ### Styles on native
 
 A bare import is looked up in the `node_modules` directories from the importing file up, and then in the app's own `node_modules`, as Metro's `nodeModulesPaths` of a workspace. The second place changes only an import that the first does not find: that of a package that the app links from a directory out of the app (pnpm's `link:`), for example `react-native` in `@ferrobase/client/updates`.
+
+One absorbs `react-native-safe-area-context`: it has its own copy of the package. When the `dependencies` and the `devDependencies` of the app's `package.json` do not list `react-native-safe-area-context`, the build resolves an import of that name to One's copy, as One does. The native build uses `one/dist/esm/safe-area-context/index.native.js`, and the web build uses `one/dist/esm/safe-area-context/index.mjs`. This applies to every importer, but only to the exact name: an import of a subpath of the package is not changed. `peerDependencies` does not count. An app that lists the package keeps its own copy, and it must autolink the native code of that copy. When `one` does not resolve from the app, or One has no such copy, the build does not change the import.
 
 With uniwind, `build-native` makes the CSS entry into uniwind's native style module. The module is byte-equal to the module of uniwind 1.14.0's Metro transformer, for iOS and for Android (`crates/ferrobase-build/tests/uniwind_native.rs`). `react-native` imports resolve to uniwind's components, as uniwind's Metro resolver does.
 
@@ -846,7 +853,9 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - The header comments of the scripts give the tools, the environment variables and each step.
 - `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component) and `server` (a changed rule starts the backend again; a second client writes a row that the app shows). Its reads wait on the dev server's events and never on a time.
 - `trust-check.sh` proves dev TLS on a device: `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD>] e2e-native/trust-check.sh <ios|android>` (the default AVD of the Android check is `ferrobase_e2e_google_apis`, a `google_apis` image; `Medium_Phone` is a Play Store image). It starts `ferrobase dev --tls` with a CA in a temporary directory, checks the host with `curl` (200 with `--cacert`, a certificate error with no CA), and taps the lab's button `dev-tls` (a fetch of `/status` over TLS) before and after the install of the CA on the device of the run. It installs with the device commands of `dev trust` only (iOS: `simctl keychain add-root-cert`; Android: a user CA through `adb root`, so the AVD must have a `google_apis` image, not a Play Store image), and its clean-up takes the CA out again. It never runs `security` or `ferrobase dev trust`, and it refuses the simulator named "Dev iPhone".
+- The flow `gesture` taps a tap gesture with `runOnJS(true)` (its callbacks run on the JS thread). Then it swipes a pan gesture with no `runOnJS(true)`: its callbacks run on the UI runtime. The swipe fails when a worklet of react-native-gesture-handler is not a worklet in the bundle (G43).
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
+- The flow `safe-area` proves One's `<Stack>` and `<Tabs>` with One's copy of `react-native-safe-area-context` (the fixture does not list the package): the two layouts show their screens, the app logs `[fixture] safe-area same=true` (the insets of the import of the package and of One's `useSafeAreaInsets` are the same object), and no log line names `RNCSafeArea`.
 - The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for the local `ws://` and `http://` servers of `run.sh`. This is for the fixture only: a product app uses `wss://` and must not copy the file.
 
 #### The network config of your debug binary
@@ -858,7 +867,7 @@ A phone on the LAN loads its bundle over plain HTTP from the second listener of 
 - iOS: `NSLocalNetworkUsageDescription` in `Info.plist` ("The development server of this app is on your local network."). iOS asks the user one time. `build-binaries.sh` sets the key in both configurations and checks it. One's prebuild sets `NSAllowsLocalNetworking` in the one `Info.plist` of both configurations: keep it in the debug binary only. `build-binaries.sh ios` removes it before a release build, and checks the built app: a release app with the key is an error (`e2e-native/lib/ios-network-config.sh`).
 - The LAN listener serves phones only, and the device list guards all of it. The session secret stops only a client that never had a bundle of this session: a device that takes the IP address of a listed phone (ARP) is the accepted risk of plain HTTP in development.
 
-Result: a whole run is 28 steps and 246 checks (with the flows `sqlite` and `queue`, and the two runner checks of the updates module: `ota patch --check` and the default server). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). The flow `ota` (18 steps, 144 checks and the line of the whole run) passed three times on each platform on 2026-12-11 (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`): `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed`, three times each. After the merge of parts 2c and 5d and the fixes of review 20 (2026-12-11, binaries built again): `ios: 247 checks ok, 0 failed` and `android: 247 checks ok, 0 failed` (the whole run of 28 steps), and `ios: 156 checks ok, 0 failed` and `android: 156 checks ok, 0 failed` (the flow `ota`: 19 steps and 155 checks). Not proved:
+Result: a whole run is 28 steps and 246 checks (with the flows `sqlite` and `queue`, and the two runner checks of the updates module: `ota patch --check` and the default server). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). The flow `ota` (18 steps, 144 checks and the line of the whole run) passed three times on each platform on 2026-12-11 (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`): `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed`, three times each. After the merge of parts 2c and 5d and the fixes of review 20 (2026-12-11, binaries built again): `ios: 247 checks ok, 0 failed` and `android: 247 checks ok, 0 failed` (the whole run of 28 steps), and `ios: 156 checks ok, 0 failed` and `android: 156 checks ok, 0 failed` (the flow `ota`: 19 steps and 155 checks). With the flows `packages` and `safe-area`, a whole run is 30 steps and 258 checks. Not proved:
 
 - a real phone;
 - react-native-maps (not in the fixture);
@@ -1600,6 +1609,8 @@ The key is the SHA-256 of: the executable, the environment, the start of the clo
 ### Commands
 
 `ferrobase seed --data <dir> --app <dir> [--env <name>] [--production-seed] [--seed-limit-ms <ms>] [--json]` runs the seeds of the app on a data directory. It uses no snapshot.
+
+The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `--public-url` flag: set `FERROBASE_HTTP_PUBLIC_URL`, or `publicUrl` in the `[http]` section of `<data>/ferrobase.toml`. With no public URL the command stops with an error that names the setting.
 
 - A directory with no database (a new directory) gets the seeded rows, a new key (`secret.key`, unless the environment gives the master key) and its files. A run that fails leaves the directory with no database.
 - A directory with a database and no server gets a run in place.
@@ -2409,6 +2420,8 @@ Each collection has four row rules: `read`, `create`, `update` and `delete`. A m
 
 An update or a delete of a row that the user cannot read fails with `not_found`, the same answer as for a row that does not exist. So a user cannot learn that such a row exists. The `update` and `delete` rules therefore apply only to rows that the user can read: give a user who must change a row a `read` rule that lets the user read it. A row that the user can read and may not change fails with `rule_denied`.
 
+An update assigns only the columns that changed. So a trigger `AFTER UPDATE OF <col>` with no `WHEN` clause fires only when `<col>` changes.
+
 A row rule can read the role of the user:
 
 <!-- test: readme-rules -->
@@ -2553,6 +2566,78 @@ const tasks = collection({
 The change to three values never allows more. For each row rule, each field rule and each value that is shown: when a rule is true now, it was also true with two values. A rule can deny more; it cannot allow more. A field is shown only when its read rule is true, so no hidden value is shown. `a_tree_that_is_true_now_was_true_before` (`crates/ferrobase-data/tests/expr_differential.rs`) and `a_rule_with_exists_never_allows_more` (`crates/ferrobase-data/tests/exists.rs`) prove it on random rules.
 
 A filter on a field with a read rule is outside this claim. Such a filter can match more of the rows that the user can already read, and the value stays hidden. Example: the read rule of `secret` is `ne(row.owner, user.id)`, and `owner` is null. With two values the rule was true, and the user saw `secret`. Now the rule is unknown, `secret` is hidden, and on the server the filter `isNull(row.secret)` keeps the row (the live query does not show it: see "Known limits"). The row rule already lets the user read that row. `a_filter_on_a_masked_field_can_match_more_and_shows_no_value` (`crates/ferrobase-data/tests/expr_differential.rs`) pins this.
+
+## Extra fields of users
+
+The built-in collection `users` has the fields of auth (`name`, `role`, `email`, `username`, `email_verified`, `disabled`, `superuser`). An app can add its own fields to `users`, for example a nickname or an avatar. They are real columns of the table `users`.
+
+To declare the extra fields, write `<app>/users.ts`. It default-exports `extendUsers({ fields, fieldRules })` from `@ferrobase/client/schema`:
+
+```ts
+import { and, eq, extendUsers, file, int, text, user, userOrManager } from '@ferrobase/client/schema'
+
+export default extendUsers({
+    fields: { nickname: text(), level: int({ default: 1 }), avatar: file({ types: ['image/png'], maxBytes: 65536 }) },
+    fieldRules: {
+        nickname: { read: () => and(), write: (row) => eq(row.id, user.id) },
+        level: { read: userOrManager }, // no write: no client writes level
+        avatar: { read: () => and(), write: userOrManager },
+    },
+})
+```
+
+`users.ts` can import `@ferrobase/client/schema` and the files of the app directory.
+
+To make the migration, run `ferrobase migrate generate --app <app> --package app --name <what>`. It writes `<app>/migrations/NNNN_<what>.sql`. Commit it with `users.ts`. The directory `<app>/migrations/` is only for these files: the server reads each `.sql` file in it as an app migration. Then run `ferrobase types --app <app>`. `migrate check` and `migrate down` also take `--package app`. `migrate status` lists `app` when it has a file or a ledger row. The server applies the app's migrations at the next start: the built-in files first, then the app files, then the packages. The ledger owner of an app file is `app`. When `users` and `users.ts` disagree, the start stops and prints the `migrate generate --package app` command to run.
+
+An app file may only add and drop its own columns of `users` (`ALTER TABLE "users" ADD COLUMN` and `ALTER TABLE "users" DROP COLUMN`). Do not write other statements in it. An added column cannot have `GENERATED`, `AS`, `REFERENCES` or `COLLATE`. Any other statement, such a column, a data step, or a change of another object is refused with `app_file_refused`, and no file is applied.
+
+To remove an extra field, remove it from `users.ts` and run `migrate generate --package app --allow-drop users.<field>`. Without the flag, the command stops with exit code 3. The values of the field are lost. To change the type, the default or `required` of an extra field, drop the field and add a new one: the generator refuses the change and says so. The generator never rebuilds `users`.
+
+**Rules of the extra fields:**
+
+- **Each extra field needs a read rule.** The client builder, the generator and the start refuse a field with no `read`.
+- **A field with no write rule: no client can write it.** This is the opposite of a field of a normal collection. It applies also to a manager and to a superuser. Server code with full authority can write it.
+- A field whose read rule is `and()` is readable by each signed-in user, guests too. Use `userOrManager` (the user of the row, or a manager) or your own rule for a private field. A user who fails the read rule gets the row without the field, as with each field rule (see "Rules").
+- A client can update a row of `users` only when it is the user of the row, or a manager. Then the write rule of each changed field must pass. A write that changes a field of another user is refused by the row rule first, so a field rule never opens the row of another user.
+- A manager can write an extra field of each user, also of a user with an equal or higher role, when the write rule of the field lets managers write (`userOrManager`). There is no role comparison. When managers must not write the field of another user, give it the write rule `eq(row.id, user.id)`, as `nickname` above.
+- **The manager default.** A manager is a user whose role is in `auth.managerRoles`. That setting is empty by default, so with the default `userOrManager` is true only for the user of the row.
+- A client never writes a built-in field of `users`. A write that changes a built-in field is refused whole with `rule_denied`, and no field of it changes. A client cannot insert or delete a user.
+- `exists` cannot read extra fields: `ferrobaseTables.users` has only the built-in fields.
+
+**Refused declarations.** The allowed types are `text`, `int`, `real`, `bool`, `date`, `enumOf`, `json` and `file`. `extendUsers` and the server refuse:
+
+- a `relation` field and a `unique` field;
+- a `search` option;
+- a field that is `required` with no `default`, because Ferrobase makes users with no value for an extra field (so a required `file` field is refused too);
+- a field with the name `id` or the name of a built-in field of `users`;
+- a `fieldRules` key that is not an extra field;
+- a `users.ts` with no field.
+
+Each error names `users.ts`, and the field when one field is at fault. When a later version of Ferrobase adds a built-in field with the name of one of your extra fields, the start stops with an error that names `users.ts`. Rename the extra field.
+
+**A `file` field on `users`.** It works as a `file` field of any collection (see "Files"). When `migrate generate` drops a file field (`--allow-drop`), its up part frees the files of the field. Its down part adds an empty column back; the files do not come back. The down part of the migration that added a file field frees its files too.
+
+A `file` field with `public: true` on `users` lets anyone who has the file id read the file with no sign-in, whatever the read rule of the field. Do not use `public: true` for a file that only some users may see.
+
+**Read and write in the app.** The default export of `users.ts` has the typed handle `users`: the built-in fields and the extra fields. Subscribe with it, with no `package`:
+
+```ts
+import { connect, ferrobaseCollection } from '@ferrobase/client'
+import { createCollection } from '@tanstack/react-db'
+import appUsers from '../users'
+
+const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: '0616C696365000000000000000' })
+export const users = createCollection(ferrobaseCollection({ connection, collection: appUsers.users }))
+
+users.update('0616C696365000000000000000', (draft) => {
+    draft.nickname = 'Al'
+})
+```
+
+After `ferrobase types`, the `users` of server code (`ferrobase:server`) also has the extra fields.
+
+An app with no `users.ts` keeps the built-in `users`: no migration, no ledger row and the same schema version.
 
 ## Core collections: user groups
 

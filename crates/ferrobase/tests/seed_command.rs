@@ -434,6 +434,22 @@ fn a_failed_new_directory_stays_empty() {
     assert!(!data.path().join("seed-run").exists(), "no scratch directory");
 }
 
+/// With no public URL the run stops with a message that names the setting and the ways that `seed` can get it. `seed` has
+/// no `--public-url` flag, so the message does not tell the operator to give one. The twin is `seed_a_new_data_directory`
+/// (the variable gives it).
+#[test]
+fn no_public_url_names_the_setting() {
+    let app = fixture_app();
+    let data = ferrobase_testlog::private_tempdir();
+    let output = run(seed_cli(app.path(), data.path(), "test", &[]).env_remove("FERROBASE_HTTP_PUBLIC_URL"));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = stderr_of(&output);
+    for part in ["http.publicUrl", "FERROBASE_HTTP_PUBLIC_URL", "[http]"] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert!(!stderr.contains("give --public-url"), "{stderr}");
+}
+
 /// P9: a master key in the environment is the key of the new directory: no key file, and a server with the same key starts.
 /// The twin: with no key in the environment the directory has a key file (0600).
 #[test]

@@ -1,9 +1,10 @@
 // The declarations of `ferrobase:server` (src/server.d.ts) with the generated files of an app
 // (tests/fixtures/server/). tsc checks each fixture file in its own run, with the files that an app has
-// beside it: the declaration file, the field references and the schema.
+// beside it: the declaration file, the field references, the schema and `users.ts`.
 //
-// The fixture is an app: `packages/notes/schema.ts`, and the server code in `packages/notes/server/`. The two generated
-// files in `packages/notes/server/` are the output of `ferrobase types` for that schema: the test `types_of_the_client_fixture_equal_its_files`
+// The fixture is an app: `packages/notes/schema.ts`, the extra fields of `users` in `users.ts`, and the server code in
+// `packages/notes/server/`. The two generated files in `packages/notes/server/` are the output of `ferrobase types` for
+// that schema and `users.ts`: the test `types_of_the_client_fixture_equal_its_files`
 // of `crates/ferrobase/tests/types_command.rs` generates them again and compares them, so the two cannot drift.
 //
 // The fixture runs as an app: a copy of it in a temporary directory, with `node_modules/@ferrobase/client` linked to
@@ -20,8 +21,8 @@ import { afterAll, describe, expect, it } from 'vitest'
 const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
-const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts']
+const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts', 'users.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -98,6 +99,8 @@ describe('the declarations of ferrobase:server', () => {
     const refusals: [string, string, string][] = [
         // A field that the collection does not have.
         ['bad-field.ts', 'TS2339', `Property 'colour' does not exist on type 'Fields<"notes/notes">'`],
+        // A field that `users` does not have; tsc names the extra field of the app's `users.ts` as the near one.
+        ['bad-user-field.ts', 'TS2551', `Property 'nicknam' does not exist on type 'Rec<"users">'. Did you mean 'nickname'?`],
         // `gt` on a bool: the kind of the field is not `ordered`.
         ['bad-order.ts', 'TS2769', `Type '"equality"' is not assignable to type '"ordered"'`],
         // A value whose type has null: only the form of a rule takes it, and its result is no filter of the collection.

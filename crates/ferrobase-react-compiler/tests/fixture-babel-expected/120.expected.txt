@@ -1,77 +1,54 @@
 import { c as _c } from "react/compiler-runtime";
+import { helpTopics, searchHelpTopics, visibleHelpTopics } from '@ferrobase/client/packages';
 import packages from 'ferrobase:packages';
-import type { ClientPackageEntry, PackageSettingsScreen } from 'ferrobase:packages';
+import type { PackageHelpTopic } from 'ferrobase:packages';
 import { Link } from 'one';
-import { StyleSheet, Text, View } from 'react-native';
+import { Suspense, use, useState } from 'react';
+import { StyleSheet, Text, TextInput, View } from 'react-native';
+import { useDb } from '../../lib/db';
+const allTopics = helpTopics(packages);
 
-// The packages that have settings screens, each under its nav label (or its name when it has no nav entry).
-const withSettings = packages.filter(entry => entry.settings.length > 0);
-function ScreenLink(t0) {
-  const $ = _c(6);
+/** The page of a topic: `/help/<package>/<topic>`. */
+function topicHref(topic: PackageHelpTopic): string {
+  const name = topic.id.slice(0, topic.id.indexOf(':'));
+  return `/help/${name}/${topic.topic}`;
+}
+function TopicRow(t0) {
+  const $ = _c(11);
   const {
-    name,
-    screen
+    topic
   } = t0;
-  const t1 = `/settings/${name}/${screen.id}`;
-  const t2 = `settings-link-${name}-${screen.id}`;
-  let t3;
-  if ($[0] !== screen.label) {
-    t3 = <Text>{screen.label}</Text>;
-    $[0] = screen.label;
-    $[1] = t3;
+  let t1;
+  if ($[0] !== topic) {
+    t1 = topicHref(topic);
+    $[0] = topic;
+    $[1] = t1;
   } else {
-    t3 = $[1];
+    t1 = $[1];
+  }
+  const t2 = `help-topic-${topic.id}`;
+  let t3;
+  if ($[2] !== topic.title) {
+    t3 = <Text style={styles.title}>{topic.title}</Text>;
+    $[2] = topic.title;
+    $[3] = t3;
+  } else {
+    t3 = $[3];
   }
   let t4;
-  if ($[2] !== t1 || $[3] !== t2 || $[4] !== t3) {
-    t4 = <Link href={t1} testID={t2} style={styles.link}>{t3}</Link>;
-    $[2] = t1;
-    $[3] = t2;
-    $[4] = t3;
+  if ($[4] !== topic.summary) {
+    t4 = <Text> — {topic.summary}</Text>;
+    $[4] = topic.summary;
     $[5] = t4;
   } else {
     t4 = $[5];
   }
-  return t4;
-}
-function PackageSettings(t0) {
-  const $ = _c(11);
-  const {
-    entry
-  } = t0;
-  let t1;
-  if ($[0] !== entry.name || $[1] !== entry.settings) {
-    let t2;
-    if ($[3] !== entry.name) {
-      t2 = screen => <ScreenLink key={screen.id} name={entry.name} screen={screen} />;
-      $[3] = entry.name;
-      $[4] = t2;
-    } else {
-      t2 = $[4];
-    }
-    t1 = entry.settings.map(t2);
-    $[0] = entry.name;
-    $[1] = entry.settings;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  const links = t1;
-  const t2 = `settings-package-${entry.name}`;
-  const t3 = entry.nav?.label ?? entry.name;
-  let t4;
-  if ($[5] !== t3) {
-    t4 = <Text style={styles.subheading}>{t3}</Text>;
-    $[5] = t3;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
   let t5;
-  if ($[7] !== links || $[8] !== t2 || $[9] !== t4) {
-    t5 = <View style={styles.group} testID={t2}>{t4}{links}</View>;
-    $[7] = links;
-    $[8] = t2;
+  if ($[6] !== t1 || $[7] !== t2 || $[8] !== t3 || $[9] !== t4) {
+    t5 = <Link href={t1} testID={t2} style={styles.row}>{t3}{t4}</Link>;
+    $[6] = t1;
+    $[7] = t2;
+    $[8] = t3;
     $[9] = t4;
     $[10] = t5;
   } else {
@@ -79,27 +56,96 @@ function PackageSettings(t0) {
   }
   return t5;
 }
-export default function SettingsIndex() {
-  const $ = _c(2);
+
+// The topics that the server's conditions do not hide, ranked by the search text. The list waits for the server's
+// help values, so a hidden topic never shows for a moment.
+function TopicList(t0) {
+  const $ = _c(7);
+  const {
+    query
+  } = t0;
+  const t1 = useDb();
+  let t2;
+  if ($[0] !== t1) {
+    t2 = t1.loadHelpValues();
+    $[0] = t1;
+    $[1] = t2;
+  } else {
+    t2 = $[1];
+  }
+  const {
+    conditions
+  } = use(t2);
+  let t3;
+  if ($[2] !== conditions || $[3] !== query) {
+    const results = searchHelpTopics(visibleHelpTopics(allTopics, conditions), query);
+    t3 = results.map(_temp);
+    $[2] = conditions;
+    $[3] = query;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  const rows = t3;
+  let t4;
+  if ($[5] !== rows) {
+    t4 = <View testID="help-topics">{rows}</View>;
+    $[5] = rows;
+    $[6] = t4;
+  } else {
+    t4 = $[6];
+  }
+  return t4;
+}
+function _temp(t0) {
+  const {
+    topic
+  } = t0;
+  return <TopicRow key={topic.id} topic={topic} />;
+}
+export default function HelpHub() {
+  const $ = _c(9);
+  const [query, setQuery] = useState("");
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = withSettings.map(_temp);
+    t0 = <Text style={styles.heading}>Help</Text>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  const groups = t0;
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <View style={styles.screen}><Text style={styles.heading}>Settings</Text>{groups}</View>;
-    $[1] = t1;
+  if ($[1] !== query) {
+    t1 = <TextInput style={styles.input} value={query} onChangeText={setQuery} placeholder="Search help" testID="help-search" />;
+    $[1] = query;
+    $[2] = t1;
   } else {
-    t1 = $[1];
+    t1 = $[2];
   }
-  return t1;
-}
-function _temp(entry) {
-  return <PackageSettings key={entry.name} entry={entry} />;
+  let t2;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text>Loading</Text>;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  let t3;
+  if ($[4] !== query) {
+    t3 = <Suspense fallback={t2}><TopicList query={query} /></Suspense>;
+    $[4] = query;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  let t4;
+  if ($[6] !== t1 || $[7] !== t3) {
+    t4 = <View style={styles.screen}>{t0}{t1}{t3}</View>;
+    $[6] = t1;
+    $[7] = t3;
+    $[8] = t4;
+  } else {
+    t4 = $[8];
+  }
+  return t4;
 }
 const styles = StyleSheet.create({
   screen: {
@@ -111,14 +157,15 @@ const styles = StyleSheet.create({
     fontSize: 24,
     fontWeight: '600'
   },
-  subheading: {
-    fontSize: 18,
-    fontWeight: '600'
+  input: {
+    borderWidth: 1,
+    borderColor: '#999',
+    padding: 8
   },
-  group: {
-    gap: 4
-  },
-  link: {
+  row: {
     paddingVertical: 4
+  },
+  title: {
+    fontWeight: '600'
   }
 });

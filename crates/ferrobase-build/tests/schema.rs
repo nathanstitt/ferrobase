@@ -196,6 +196,45 @@ async fn a_schema_may_import_files_of_its_own_package() {
     assert!(json.contains(r#""name":{"type":"text","required":true}"#), "{json}");
 }
 
+/// `<app>/users.ts` bundles with the app directory as its package: it may import the builder and files of the app, its
+/// default export must come from `extendUsers`, and the bundle names each file that it read.
+#[tokio::test]
+async fn a_users_bundle_evaluates_to_its_extension_and_names_its_files() {
+    const USERS_BUILDER: &str = "import { and, extendUsers } from '@ferrobase/client/schema'\n";
+    let app = app();
+    write(
+        app.path(),
+        "users.ts",
+        &format!(
+            "{USERS_BUILDER}import {{ nick }} from './lib/nick.ts'\nexport default extendUsers({{ fields: {{ nickname: nick }}, fieldRules: {{ nickname: {{ read: () => and() }} }} }})\n"
+        ),
+    );
+    write(app.path(), "lib/nick.ts", "import { text } from '@ferrobase/client/schema'\nexport const nick = text()\n");
+    let (bundle, files) = ferrobase_build::build_users_bundle_with_files(app.path()).await;
+    let json = evaluate_pure(&bundle.unwrap(), LIMIT).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["collections"]["users"]["fields"]["nickname"]["type"], "text", "{value}");
+    assert_files(&files);
+    let root = app.path().canonicalize().unwrap();
+    let own: std::collections::BTreeSet<PathBuf> = files.iter().filter(|file| file.starts_with(&root)).cloned().collect();
+    assert_eq!(own, std::collections::BTreeSet::from([root.join("lib/nick.ts"), root.join(ferrobase_build::USERS_FILE)]));
+
+    write(app.path(), "users.ts", "import { defineSchema } from '@ferrobase/client/schema'\nexport default defineSchema({})\n");
+    let bundle = ferrobase_build::build_users_bundle_with_files(app.path()).await.0.unwrap();
+    let error = format!("{:#}", evaluate_pure(&bundle, LIMIT).unwrap_err());
+    assert!(error.contains("users.ts: the default export must be the result of extendUsers(...)"), "{error}");
+
+    // A file beside the app directory exists, so the import resolves and is refused as one outside the app.
+    let outer = ferrobase_testlog::private_tempdir();
+    let inner = outer.path().join("app");
+    std::fs::create_dir_all(inner.join("node_modules/@ferrobase")).unwrap();
+    std::os::unix::fs::symlink(repo().join("client"), inner.join("node_modules/@ferrobase/client")).unwrap();
+    write(outer.path(), "outside.ts", "export const x = 1\n");
+    write(&inner, "users.ts", &format!("{USERS_BUILDER}import {{ x }} from '../outside.ts'\nconsole.log(x)\nexport default 1\n"));
+    let error = format!("{:#}", ferrobase_build::build_users_bundle_with_files(&inner).await.0.unwrap_err());
+    assert!(error.contains("users.ts") && error.contains("\"../outside.ts\"") && error.contains("a schema may import only"), "{error}");
+}
+
 #[tokio::test]
 async fn any_other_import_is_an_error_that_names_the_file_and_the_import() {
     let cases = [

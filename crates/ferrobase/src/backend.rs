@@ -1606,10 +1606,11 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Dur
     ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }
 
-/// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
-/// this order, so a package runs after each of its peers.
+/// The migrations of core, of the app itself (`<app>/migrations`, also with no file: a ledger row of the app with no file
+/// stops the start) and of each package of the app, in the dependency order of `app.packages`: the runner keeps this
+/// order, so a package runs after each of its peers.
 pub(crate) fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
-    let mut all = vec![core_package::migrations()];
+    let mut all = vec![core_package::migrations(), crate::app_users::app_migrations(&app.dir)?];
     for package in &app.packages {
         all.push(package_migrations(package)?);
     }
