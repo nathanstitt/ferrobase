@@ -1079,12 +1079,12 @@ mod tests {
     /// as `undefined`, and React Native's `VirtualizedList` throws "property is not configurable".
     #[test]
     fn the_flow_strip_removes_a_typed_field_with_no_value() {
-        let code = "// @flow\nclass A { state: State; static s: number; [k]: T; n: number = 1; m = 2; #p: string; #q: number = 3; get g(): number { return 1 } }\nconst B = class { x: T; y: T = 1 };\n";
+        let code = "// @flow\nclass A { state: State; static s: number; [k]: T; n: number = 1; m = 2; #p: string; #q: number = 3; get g(): number { return 1 } m() { class D { z: T } } w = class { v: T }; }\nconst B = class { x: T; y: T = 1 };\n";
         let out = strip_flow("x.js", code).unwrap();
-        for removed in ["state", "static s", "[k]", "x;"] {
+        for removed in ["state", "static s", "[k]", "x;", "z;", "v;"] {
             assert!(!out.contains(removed), "`{removed}` stays: {out}");
         }
-        for kept in ["n = 1", "m = 2", "#p", "#q = 3", "get g()", "y = 1"] {
+        for kept in ["n = 1", "m = 2", "#p", "#q = 3", "get g()", "y = 1", "w ="] {
             assert!(out.contains(kept), "`{kept}` is gone: {out}");
         }
     }
@@ -1094,6 +1094,8 @@ mod tests {
         let error = strip_flow("x.js", "// @flow\nclass A {\n  declare x: number;\n}\n").unwrap_err().to_string();
         assert!(error.contains("declare"), "{error}");
         assert!(error.contains("line 3"), "{error}");
+        assert!(error.starts_with("x.js:"), "{error}");
+        assert!(error.contains("flow-strip"), "{error}");
     }
 
     /// Babel keeps a field with a decorator. The Flow parse refuses decorators today, so the test builds the AST.
