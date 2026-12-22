@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use calcard::icalendar::ICalendar;
 use calcard::{Entry, Parser};
 use chrono::DateTime;
+use ferrobase_pkg_dav::DavError;
+use ferrobase_pkg_dav::caldav::codec::ICalCodec;
 use ferrobase_pkg_dav::caldav::expand::{Caps, Expanded, Instance, Window, expand};
+use ferrobase_pkg_dav::object::{CodecCtx, ObjectCodec};
 use serde_json::Value;
 
 const MAX_SERIES: usize = 100_000;
@@ -193,7 +196,7 @@ fn exdate_and_override_on_rdate() {
 }
 
 /// X16 (G10): an event with no DTEND and no DURATION, or a DURATION of 0, ends at its start and overlaps a window that
-/// holds its start; an event whose DTEND equals its DTSTART follows the DTEND row of RFC 4791 9.9.
+/// holds its start. An event whose DTEND equals its DTSTART is the same point (controller ruling of the Task 7 review).
 #[test]
 fn no_dtend_is_zero_length() {
     check("x16-no-dtend");
@@ -204,4 +207,24 @@ fn no_dtend_is_zero_length() {
 #[test]
 fn the_step_cap() {
     check("x17-step-cap");
+}
+
+/// X18: `expand` reads the kind (VEVENT or VTODO) of a text from its first component, because a PUT refuses a text with
+/// components of two kinds (400 `valid-calendar-object-resource`, spec 14.4). The twin, a text of one kind, passes.
+#[test]
+fn a_text_of_two_kinds_is_refused_at_put() {
+    let ctx = CodecCtx {
+        calendar_tz: None,
+        max_series_instances: MAX_SERIES,
+        modified: None,
+        components: vec!["VEVENT".to_string(), "VTODO".to_string()],
+        subject: ("calendar".to_string(), "01ROWID".to_string()),
+    };
+    let put = |name: &str| text(&format!("../put/{name}"));
+    let refused = ICalCodec.check(&put("u02-two-kinds.ics"), &ctx).map(|(_, values, _)| values);
+    assert!(
+        matches!(&refused, Err(DavError::Status { status: 400, precondition: Some(p), .. }) if p.local == "valid-calendar-object-resource"),
+        "{refused:?}"
+    );
+    assert!(ICalCodec.check(&put("u02-todo.ics"), &ctx).is_ok(), "one kind passes");
 }

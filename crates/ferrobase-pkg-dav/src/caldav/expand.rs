@@ -99,6 +99,7 @@ pub fn expand_in(
             items.push((u32::try_from(at).map_err(|_| invalid_data())?, component));
         }
     }
+    // One kind for the text, as `index_of` reads it: a PUT refuses a text of two kinds (spec 14.4; X18).
     let todo = items.first().ok_or_else(invalid_data)?.1.component_type == ICalendarComponentType::VTodo;
     let master = items.iter().find(|(_, component)| !component.is_recurrence_override());
     let master_base = match master {
@@ -174,9 +175,10 @@ fn walk_end(window: &Window, overrides: &[Override]) -> Result<NaiveDateTime, Da
 /// The overlap rule of a component: the row of the tables of RFC 4791 9.9 that its properties select.
 #[derive(Debug, Clone, Copy)]
 enum Rule {
-    /// A VEVENT. With DTEND, or a span of more than 0: `start < end AND window end > start`; else (no DTEND and no
-    /// DURATION, or a DURATION of 0) the instance is a point (G10): `window start <= start AND window end > start`.
-    Event { dtend: bool },
+    /// A VEVENT. A span of more than 0: `window start < end AND window end > start`. A span of 0 (no DTEND and no
+    /// DURATION (G10), a DURATION of 0, or DTEND equal to DTSTART) is a point: `window start <= start AND window end >
+    /// start` (controller ruling of the Task 7 review: each zero-length form gives the same answer).
+    Event,
     /// A VTODO with DTSTART and DURATION.
     TodoDuration,
     /// A VTODO with DTSTART and DUE.
@@ -194,8 +196,8 @@ impl Rule {
     fn overlaps(self, window: &Window, start: i64, end: i64) -> bool {
         let Window { start: from, end: to } = *window;
         match self {
-            Rule::Event { dtend } if dtend || end > start => from < end && to > start,
-            Rule::Event { .. } | Rule::TodoStart => from <= start && to > start,
+            Rule::Event if end > start => from < end && to > start,
+            Rule::Event | Rule::TodoStart => from <= start && to > start,
             Rule::TodoDuration => from <= end && (to > start || to >= end),
             Rule::TodoDue => (from < end || from <= start) && (to > start || to >= end),
             Rule::TodoDueOnly => from < end && to >= end,
@@ -224,7 +226,7 @@ impl Shape {
         let has = |name: &ICalendarProperty| component.property(name).is_some();
         let has_start = has(&ICalendarProperty::Dtstart);
         let rule = if !todo {
-            Rule::Event { dtend: has(&ICalendarProperty::Dtend) }
+            Rule::Event
         } else {
             match (has_start, has(&ICalendarProperty::Due), has(&ICalendarProperty::Duration)) {
                 (true, true, _) => Rule::TodoDue,

@@ -9,6 +9,8 @@
     { "ics": "x16-zero-duration.ics", "window": ["2026-01-05T08:00:00Z", "2026-01-05T09:00:00Z"], "instances": [] },
     { "ics": "x16-dtend-equal.ics", "window": ["2026-01-05T08:00:00Z", "2026-01-05T10:00:00Z"], "instances": [
       { "comp": 1, "start": "2026-01-05T09:00:00Z", "end": "2026-01-05T09:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
-    { "ics": "x16-dtend-equal.ics", "window": ["2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"], "instances": [] }
+    { "ics": "x16-dtend-equal.ics", "window": ["2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-01-05T09:00:00Z", "end": "2026-01-05T09:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x16-dtend-equal.ics", "window": ["2026-01-05T08:00:00Z", "2026-01-05T09:00:00Z"], "instances": [] }
   ]
 }
