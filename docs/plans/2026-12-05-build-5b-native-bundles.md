@@ -151,6 +151,7 @@ git add -A && git commit -m "build: native target with Metro's resolve rules, th
 - A TypeScript file gets the TypeScript strip (`no_empty_export: true`) before the worklets pass.
 - A file that got the Flow strip gets no worklets pass.
 - Transform order in the hook after this task: Flow strip, or else worklets.
+- Note: reversed by G43 (nb-g43). One strips Flow, then runs the worklets transform (`@vxrn/compiler` `transformWorklets.ts:164-190`), and packages ship raw worklets. A Flow file that is not a codegen spec now gets the Flow strip, then the worklets pass.
 
 - [ ] **Step 1: Failing tests.** `native_swc.rs`: `worklet_function_gets_its_workletized_form` (input `function f(){'worklet';return 1}` → output contains `__workletHash` and `__initData`); `worklets_reads_tsx` (a `.tsx` id with a typed worklet); `needs_worklets_is_false_for_a_dependency_other_than_reanimated`. `native.rs`: `app_without_reanimated_builds_with_no_worklets_pass` (the generated app; the bundle has no `__workletHash`; Review Focus 2).
 - [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-build --test native_swc --test native` → the new tests fail to compile.
@@ -173,6 +174,7 @@ git add -A && git commit -m "build: native target with Metro's resolve rules, th
 **Rules:**
 - Codegen is always on. It runs before the Flow strip, on a file that passes One's file test (`is_codegen_spec`).
 - Transform order after this task: codegen, then Flow strip, or else worklets.
+- Note: reversed by G43 (nb-g43). One strips Flow, then runs the worklets transform (`@vxrn/compiler` `transformWorklets.ts:164-190`), and packages ship raw worklets. A Flow file that is not a codegen spec now gets the Flow strip, then the worklets pass; a codegen spec gets codegen, then the Flow strip, and no worklets pass.
 - The tool (Node, a developer tool): for each spec path in `specs.txt` (paths in `example/node_modules`), run `@babel/core` with `babel-plugin-syntax-hermes-parser` (Flow) or `@babel/plugin-syntax-typescript`, and `@react-native/babel-plugin-codegen`; write `<n>.expected.js`; write the package versions to `versions.json`. `specs.txt` holds every file under `example/node_modules/react-native` and the other installed packages that passes the file test (the tool finds them with `--scan` and writes the list). The Babel packages are `devDependencies` of `example` only if they are not already installed; state in the commit which were added.
 - The test: for each spec, `reprint(codegen(spec))` equals `reprint(expected)` after the two normalisations of spike Q1 (the crate's `.colorAttribute ?? { process: … }` → `.colorAttribute`; `readonly ` removed). Any other difference fails. The test asserts that `specs.txt` has at least 16 lines and that each spec file exists.
 
