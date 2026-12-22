@@ -22,11 +22,30 @@ const base = Number(process.env.FERROBASE_E2E_PORT ?? '4200')
 const fixture = join(import.meta.dirname, 'fixture-worklets')
 const nativeModules = join(root, 'e2e-native/fixture/node_modules')
 
-type Server = { server: ChildProcess; work: string; url: string }
+/** A server of the spec: its process (once spawned) and its temp dirs. */
+type Started = { child?: ChildProcess; dirs: string[] }
 
-/** `ferrobase <command>` (the release binary) on a copy of the fixture at `port`. Resolves at the `ready` line. */
-async function start(command: 'serve' | 'dev', port: number): Promise<Server> {
+/** Each server, recorded before it is ready: `afterAll` stops a server whose start failed or hung, and removes its
+ * dirs (as e2e/dev-server.ts does for the dev harness). */
+const started: Started[] = []
+
+/** `ferrobase <command>` (the release binary) on a copy of the fixture at `port`. Resolves at the `ready` line with
+ * the server's URL. A start that fails stops its process and removes its dirs. */
+async function start(command: 'serve' | 'dev', port: number): Promise<string> {
+    const record: Started = { dirs: [] }
+    started.push(record)
+    try {
+        await startIn(record, command, port)
+    } catch (error) {
+        await stop(record)
+        throw error
+    }
+    return `http://127.0.0.1:${port}`
+}
+
+async function startIn(record: Started, command: 'serve' | 'dev', port: number) {
     const work = mkdtempSync(join(tmpdir(), `ferrobase-worklets-${command}-`))
+    record.dirs.push(work)
     const app = join(work, 'app')
     cpSync(fixture, app, { recursive: true, filter: (path) => path !== join(fixture, 'modules') })
     const modules = join(app, 'node_modules')
@@ -35,12 +54,14 @@ async function start(command: 'serve' | 'dev', port: number): Promise<Server> {
     cpSync(join(fixture, 'modules/drag-style'), join(modules, 'drag-style'), { recursive: true })
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
+    record.dirs.push(emptyPath)
     const args = [command, '--app', app, '--data', join(work, 'data'), '--port', String(port)]
     if (command === 'serve') args.push('--public-url', `http://localhost:${port}`)
     const server = spawn(join(root, 'target/release/ferrobase'), args, {
         env: { ...testHome(), PATH: emptyPath },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
+    record.child = server
     // The log goes to the error message if the server stops before it listens.
     let log = ''
     server.stderr!.on('data', (chunk) => (log += chunk))
@@ -51,21 +72,21 @@ async function start(command: 'serve' | 'dev', port: number): Promise<Server> {
             if (line.includes('"event":"ready"')) resolve()
         })
     })
-    rmSync(emptyPath, { recursive: true, force: true })
-    return { server, work, url: `http://127.0.0.1:${port}` }
 }
 
-async function stop({ server, work }: Server) {
-    if (server.exitCode === null && server.signalCode === null) {
-        const exited = new Promise((resolve) => server.once('exit', resolve))
-        server.kill('SIGTERM')
+/** Stops the process of `record` if it runs, and removes its dirs. */
+async function stop(record: Started) {
+    const child = record.child
+    if (child && child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise((resolve) => child.once('exit', resolve))
+        child.kill('SIGTERM')
         await exited
     }
-    rmSync(work, { recursive: true, force: true })
+    for (const dir of record.dirs) rmSync(dir, { recursive: true, force: true })
 }
 
-let production: Server
-let dev: Server
+let production: string
+let dev: string
 
 test.beforeAll(async () => {
     test.setTimeout(300_000)
@@ -73,9 +94,9 @@ test.beforeAll(async () => {
     dev = await start('dev', base + 13)
 })
 
+// Also after a failed or timed-out beforeAll: each recorded server stops, and its dirs go.
 test.afterAll(async () => {
-    if (production) await stop(production)
-    if (dev) await stop(dev)
+    for (const record of started.splice(0)) await stop(record)
 })
 
 /** Collects console errors and page errors of `page`. */
@@ -111,18 +132,28 @@ async function grow(page: Page) {
     await expect(box).toHaveCSS('width', '100px')
 }
 
-test('production: the row moves while the mouse holds it, and the box grows', async ({ page }) => {
+test('production: the row of the package hook moves while the mouse holds it', async ({ page }) => {
     const problems = watch(page)
-    await page.goto(`${production.url}/drag`)
+    await page.goto(`${production}/drag`)
     await expect(page.getByTestId('drag-ready')).toBeVisible()
     await dragAndHold(page)
+    expect(problems).toEqual([])
+})
+
+test('production: the box of the app code grows', async ({ page }) => {
+    const problems = watch(page)
+    await page.goto(`${production}/drag`)
+    await expect(page.getByTestId('drag-ready')).toBeVisible()
     await grow(page)
     expect(problems).toEqual([])
 })
 
 test('dev: the route renders with no dependency-array error, the row moves while held, and the box grows', async ({ page }) => {
     const problems = watch(page)
-    await page.goto(`${dev.url}/drag`)
+    await page.goto(`${dev}/drag`)
+    // The page or One's error page of the route; a red run then names the cause.
+    await expect(page.getByTestId('drag-ready').or(page.getByText(/^Error on route/)).first()).toBeVisible()
+    await expect(page.getByText(/without a dependency array/)).toHaveCount(0)
     await expect(page.getByTestId('drag-ready')).toBeVisible()
     await dragAndHold(page)
     await grow(page)
