@@ -1,0 +1,152 @@
+//! The contexts file and the order of choice of a context and its credential (spec 2b; Task 6, K1, K2, K5-K7).
+
+use ferrobase_remote::{
+    Env, Exit,
+    contexts::{ContextEntry, ContextsFile, Source, resolve},
+    env::{ENV_CONTEXT, ENV_TOKEN, ENV_URL},
+    store::{Credential, CredentialStore, FileStore, MemoryStore, StoreKind},
+};
+
+use crate::support::private_dir;
+
+/// A context entry for `url`.
+fn entry(url: &str) -> ContextEntry {
+    ContextEntry { url: url.to_owned(), user: Some("ann@example.com".to_owned()), made_by_login: true, token_store: StoreKind::File }
+}
+
+/// Three stored contexts `a`, `b` and `c` (current), each with its own URL and credential.
+fn three_contexts() -> (ContextsFile, MemoryStore) {
+    let mut file = ContextsFile { current: Some("c".to_owned()), ..ContextsFile::default() };
+    let store = MemoryStore::new();
+    for name in ["a", "b", "c"] {
+        let url = format!("https://{name}.example");
+        file.contexts.insert(name.to_owned(), entry(&url));
+        store.put(name, &url, &Credential::new(format!("token-{name}"))).unwrap();
+    }
+    (file, store)
+}
+
+/// One case of K1: the inputs, and the source, origin and credential that win.
+struct Case {
+    flag: Option<&'static str>,
+    pairs: Vec<(&'static str, &'static str)>,
+    source: Source,
+    origin: &'static str,
+    credential: &'static str,
+}
+
+/// K1: each of the four sources wins over the later ones.
+#[test]
+fn the_order_of_choice() {
+    let (file, store) = three_contexts();
+    let (url, token, context) = ((ENV_URL, "https://env.example"), (ENV_TOKEN, "token-env"), (ENV_CONTEXT, "b"));
+    let cases = [
+        Case {
+            flag: Some("a"),
+            pairs: vec![url, token, context],
+            source: Source::Flag,
+            origin: "https://a.example",
+            credential: "token-a",
+        },
+        Case { flag: None, pairs: vec![url, token, context], source: Source::Env, origin: "https://env.example", credential: "token-env" },
+        Case { flag: None, pairs: vec![context], source: Source::EnvContext, origin: "https://b.example", credential: "token-b" },
+        Case { flag: None, pairs: vec![], source: Source::Current, origin: "https://c.example", credential: "token-c" },
+    ];
+    for Case { flag, pairs, source, origin, credential } in cases {
+        let resolved = resolve(&file, &Env::from_pairs(&pairs), flag, &store).unwrap();
+        assert_eq!(resolved.source, source, "flag {flag:?}, env {:?}", pairs.iter().map(|(name, _)| name).collect::<Vec<_>>());
+        assert_eq!(resolved.origin, origin, "source {source:?}");
+        assert!(resolved.credential.expose() == credential, "source {source:?}: not the credential of {origin}");
+    }
+}
+
+/// K2: after `save`, with a credential in the store of the same directory, the file has no part of the credential.
+#[test]
+fn a_context_file_never_holds_a_secret() {
+    let home = private_dir();
+    let config = home.path().join("ferrobase");
+    let secret = "fbt_6Jq2v9Xr0Lw4sTz8YbN1kC3mHd5pGe7a";
+    let mut file = ContextsFile { current: Some("work".to_owned()), ..ContextsFile::default() };
+    file.contexts.insert("work".to_owned(), entry("https://work.example"));
+    FileStore::new(&config).put("work", "https://work.example", &Credential::new(secret)).unwrap();
+    file.save(&config).unwrap();
+
+    let text = std::fs::read_to_string(config.join("contexts.toml")).unwrap();
+    assert!(text.contains("https://work.example"), "the file has the context:\n{text}");
+    let parts: Vec<&str> = (0..=secret.len() - 6).map(|start| &secret[start..start + 6]).collect();
+    let found: Vec<&&str> = parts.iter().filter(|part| text.contains(**part)).collect();
+    assert!(found.is_empty(), "the contexts file holds {} parts of the credential", found.len());
+    assert_eq!(ContextsFile::load(&config).unwrap(), file, "the file reads back the same");
+}
+
+/// K5: `--context work` with `FERROBASE_REMOTE_TOKEN` set gives the stored credential and a note, never the env token.
+#[test]
+fn context_flag_ignores_the_env_token() {
+    let mut file = ContextsFile::default();
+    file.contexts.insert("work".to_owned(), entry("https://work.example"));
+    let store = MemoryStore::new();
+    store.put("work", "https://work.example", &Credential::new("token-stored")).unwrap();
+    let env = Env::from_pairs(&[(ENV_URL, "https://evil.example"), (ENV_TOKEN, "token-env-secret")]);
+
+    let resolved = resolve(&file, &env, Some("work"), &store).unwrap();
+    assert_eq!(resolved.source, Source::Flag);
+    assert_eq!(resolved.origin, "https://work.example");
+    assert!(resolved.credential.expose() == "token-stored", "the credential is the stored one");
+    assert_eq!(resolved.notes.len(), 1, "one note: {:?}", resolved.notes);
+    assert!(resolved.notes[0].contains(ENV_TOKEN), "the note names the variable: {:?}", resolved.notes);
+    assert!(!resolved.notes[0].contains("token-env-secret"), "a note never holds the token");
+
+    // Twin: with no env token, no note.
+    let resolved = resolve(&file, &Env::from_pairs(&[]), Some("work"), &store).unwrap();
+    assert!(resolved.notes.is_empty(), "no note: {:?}", resolved.notes);
+}
+
+/// K6: a context with no stored credential is `not_signed_in` (exit 4), as is no context at all; twin: a stored
+/// credential passes.
+#[test]
+fn a_context_with_no_credential() {
+    let mut file = ContextsFile { current: Some("work".to_owned()), ..ContextsFile::default() };
+    file.contexts.insert("work".to_owned(), entry("https://work.example"));
+    let store = MemoryStore::new();
+    let env = Env::from_pairs(&[]);
+
+    let error = resolve(&file, &env, None, &store).unwrap_err();
+    assert_eq!((error.code.as_str(), error.exit), ("not_signed_in", Exit::SignIn), "{error}");
+    let error = resolve(&ContextsFile::default(), &env, None, &store).unwrap_err();
+    assert_eq!((error.code.as_str(), error.exit), ("not_signed_in", Exit::SignIn), "{error}");
+    let error = resolve(&file, &env, Some("other"), &store).unwrap_err();
+    assert_eq!((error.code.as_str(), error.exit), ("not_signed_in", Exit::SignIn), "{error}");
+
+    // A credential of another origin is not the credential of this context.
+    store.put("work", "https://other.example", &Credential::new("token-other")).unwrap();
+    let error = resolve(&file, &env, None, &store).unwrap_err();
+    assert_eq!(error.code, "not_signed_in", "{error}");
+
+    store.put("work", "https://work.example", &Credential::new("token-work")).unwrap();
+    let resolved = resolve(&file, &env, None, &store).unwrap();
+    assert_eq!((resolved.source, resolved.name.as_deref()), (Source::Current, Some("work")));
+}
+
+/// K7: `FERROBASE_REMOTE_URL` without `FERROBASE_REMOTE_TOKEN`, or the reverse, is `usage` (exit 2), also when a
+/// context is chosen by a variable or the file; twin: both set give `Source::Env`.
+#[test]
+fn url_without_token() {
+    let (file, store) = three_contexts();
+    let halves = [
+        vec![(ENV_URL, "https://env.example")],
+        vec![(ENV_TOKEN, "token-env")],
+        vec![(ENV_URL, "https://env.example"), (ENV_CONTEXT, "b")],
+    ];
+    for pairs in halves {
+        let error = resolve(&file, &Env::from_pairs(&pairs), None, &store).unwrap_err();
+        assert_eq!((error.code.as_str(), error.exit), ("usage", Exit::Usage), "{pairs:?}: {error}");
+        assert!(!error.message.contains("token-env"), "the error never holds the token");
+    }
+
+    let env = Env::from_pairs(&[(ENV_URL, "https://env.example"), (ENV_TOKEN, "token-env")]);
+    let resolved = resolve(&file, &env, None, &store).unwrap();
+    assert_eq!((resolved.source, resolved.name.as_deref()), (Source::Env, None));
+    assert_eq!(resolved.origin, "https://env.example");
+    assert!(resolved.credential.expose() == "token-env", "the env token");
+    assert!(!format!("{resolved:?}").contains("token-env"), "Debug never shows the credential");
+}

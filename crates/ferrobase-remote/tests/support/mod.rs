@@ -7,6 +7,15 @@ use std::{
 
 use ferrobase_remote::{Env, Io};
 
+/// A temp directory with mode 0700, removed at its drop. `tempfile::tempdir()` alone does not give the mode.
+pub fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
 /// A writer whose bytes the test reads after the run.
 #[derive(Clone, Default)]
 pub struct Buffer(Arc<Mutex<Vec<u8>>>);

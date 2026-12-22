@@ -231,6 +231,12 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 # The decode and the thumbnails (part 1e-5, rulings 14 and 15): only the four codecs of the stored types (no `rayon`, no
 # other format). The SIMD code of `zune-jpeg` and `moxcms` is in the build (fact F10).
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+# The keychain of `ferrobase remote` (remote CLI plan step 1, ruling 9, owner decision 10; only `ferrobase-remote`
+# names it). Licence MIT OR Apache-2.0. `apple-native`: the macOS Keychain. `async-secret-service`, `crypto-rust` and
+# `tokio`: Secret Service over `zbus`, pure Rust (no `libdbus`), with an encrypted session. No `linux-native` (the
+# kernel keyring is lost at a reboot), no `windows-native` (no Windows target yet). Fact B9: with no session bus, a
+# call fails at once; with a bus, a call can wait for D-Bus activation or a prompt, so the client bounds each call.
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "async-secret-service", "crypto-rust", "tokio"] }
 
 [workspace.lints.rust]
 # The workspace has no unsafe code; a dependency that needs it keeps it there.

@@ -7,12 +7,15 @@
 //! is one of [`Exit`].
 
 pub mod cli;
+pub mod contexts;
 pub mod env;
 pub mod error;
 pub mod exit;
 pub mod ids;
 pub mod io;
 pub mod output;
+pub mod private_fs;
+pub mod store;
 pub mod usage;
 
 use std::ffi::OsString;

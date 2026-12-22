@@ -3,6 +3,8 @@
 
 mod support;
 
+mod contexts;
 mod deps;
 mod output;
+mod store;
 mod usage;
