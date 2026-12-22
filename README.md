@@ -2475,7 +2475,7 @@ const mail = collection({
             or(
                 exists(access, (a) => and(eq(a.box, row.box), eq(a.user, user.id))),
                 exists(access, (a) => eq(a.box, row.box), {
-                    through: [core.group_members, (g, a) => and(eq(g.group_id, a.group_id), eq(g.user, user.id))],
+                    through: [ferrobaseTables.group_members, (g, a) => and(eq(g.group_id, a.group_id), eq(g.user, user.id))],
                 })
             ),
     },
