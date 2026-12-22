@@ -1,0 +1,408 @@
+//! The spike store of S1-S4 and S6: the four tables of spec section 10.2 (the exact DDL) on the real writer of
+//! `ferrobase-data`, through its public API only.
+//!
+//! - The DDL (and, in S6, the `synchronous` pragma) runs through `Database::with_writer`, which adds a marker
+//!   transaction before and an end transaction after its closure (prep note E7), so no measured write uses it.
+//! - Every write is one `Database::system_write` with no op and the SQL in the `also` closure: one SQLite transaction,
+//!   no commit sequence and no `on_commit`, because only `_` tables change (fact B1).
+//! - The append is the prototype of ruling 13: one call takes the batches of many documents and commits them in one
+//!   transaction; for each it checks `expect_seq` inside the transaction (checklist row 5), inserts one
+//!   `_yjs_updates` row and advances `seq`, `log_bytes`, `log_rows`. A refused batch leaves no row; the others commit.
+//!   It has no rights check of a sender (checklist row 8): nothing here goes into production code.
+//! - Compaction writes the checkpoint, prunes the log at or below its seq, and sets the counters, in one transaction.
+//!
+//! Every statement is constant text with bound values. `Steps` is the step hook of S1: a child process sends SIGKILL
+//! to itself at its k-th counted step, also inside a transaction (on the writer thread).
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ferrobase_data::{Database, WriteError};
+use rusqlite::{OptionalExtension as _, params};
+
+/// The four tables, exactly as spec section 10.2 gives them.
+pub const DDL: &str = r"
+CREATE TABLE IF NOT EXISTS _yjs_documents (
+    id TEXT PRIMARY KEY,                    -- ULID, the value of the field
+    collection TEXT NOT NULL,               -- '<package>/<collection>'
+    record TEXT NOT NULL,
+    field TEXT NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 0,         -- the document sequence
+    checkpoint_seq INTEGER NOT NULL DEFAULT 0,
+    log_bytes INTEGER NOT NULL DEFAULT 0,   -- bytes of _yjs_updates after checkpoint_seq
+    log_rows INTEGER NOT NULL DEFAULT 0,
+    text_seq INTEGER NOT NULL DEFAULT 0,    -- the seq that the derived text holds
+    notified_seq INTEGER NOT NULL DEFAULT 0, -- the seq up to which the after-append trigger ran (section 15.3)
+    created_at INTEGER NOT NULL,
+    UNIQUE (collection, record, field)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS _yjs_updates (
+    document TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    data BLOB NOT NULL,                     -- the updates of one batch, merged with yrs merge_updates_v1
+    PRIMARY KEY (document, seq)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS _yjs_checkpoints (
+    document TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,                   -- the last seq that the state covers
+    state BLOB NOT NULL,                    -- encode_state_as_update_v1 of the document
+    created_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS _yjs_versions (
+    id TEXT PRIMARY KEY,
+    document TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    state BLOB NOT NULL,                    -- a full encoded state, never a yrs Snapshot (record 9.1)
+    kind TEXT NOT NULL CHECK (kind IN ('manual', 'auto', 'before_apply', 'before_restore')),
+    label TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+";
+
+/// The step hook of S1. `kill_at` 0: no kill.
+pub struct Steps {
+    count: AtomicU64,
+    kill_at: u64,
+}
+
+impl Steps {
+    pub fn new(kill_at: u64) -> Arc<Steps> {
+        Arc::new(Steps { count: AtomicU64::new(0), kill_at })
+    }
+
+    /// One counted step: at the k-th, SIGKILL to this process. A kill leaves the files as a crash of the process does.
+    pub fn step(&self) {
+        let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == self.kill_at {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::Signal::SIGKILL);
+            // The signal ends the process; no statement of this thread runs after it.
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+fn step(steps: Option<&Arc<Steps>>) {
+    if let Some(steps) = steps {
+        steps.step();
+    }
+}
+
+fn storage(error: rusqlite::Error) -> WriteError {
+    WriteError::Storage(error.to_string())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn len_i64(bytes: &[u8]) -> i64 {
+    i64::try_from(bytes.len()).unwrap_or(i64::MAX)
+}
+
+/// Makes the four tables (through `with_writer`: DDL only).
+pub fn create_tables(db: &Database) -> Result<(), String> {
+    db.with_writer(|conn| conn.execute_batch(DDL)).map_err(|e| format!("writer: {e}"))?.map_err(|e| format!("DDL: {e}"))
+}
+
+/// One `_yjs_documents` row.
+pub fn create_document(db: &Database, id: &str, record: &str) -> Result<(), String> {
+    let (id, record) = (id.to_string(), record.to_string());
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute(
+            "INSERT INTO _yjs_documents (id, collection, record, field, created_at) VALUES (?1, 'spike/docs', ?2, 'body', ?3)",
+            params![id, record, now_ms()],
+        )
+        .map_err(storage)
+    })
+    .map(|_| ())
+    .map_err(|e| format!("create document: {e}"))
+}
+
+/// One batch of one document for the append transaction.
+#[derive(Debug, Clone)]
+pub struct Batch {
+    pub document: String,
+    pub data: Vec<u8>,
+    /// `Some(s)`: the batch commits only when the document's `seq` is `s` in the transaction (`yjs.apply` with
+    /// `expectSeq`).
+    pub expect_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appended {
+    /// Committed with this document sequence.
+    Committed(i64),
+    /// `expect_seq` was not the document's `seq` (given): no row.
+    Stale(i64),
+    /// No `_yjs_documents` row: no row.
+    Gone,
+}
+
+/// The append transaction of ruling 13: all `batches` in one transaction, in order.
+pub fn append(db: &Database, batches: Vec<Batch>, steps: Option<Arc<Steps>>) -> Result<Vec<Appended>, String> {
+    db.system_write(Vec::new(), move |tx| {
+        let mut results = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let seq: Option<i64> = tx
+                .prepare_cached("SELECT seq FROM _yjs_documents WHERE id = ?1")
+                .and_then(|mut s| s.query_row([&batch.document], |r| r.get(0)).optional())
+                .map_err(storage)?;
+            step(steps.as_ref());
+            let Some(seq) = seq else {
+                results.push(Appended::Gone);
+                continue;
+            };
+            if batch.expect_seq.is_some_and(|expect| expect != seq) {
+                results.push(Appended::Stale(seq));
+                continue;
+            }
+            let next = seq + 1;
+            tx.prepare_cached("INSERT INTO _yjs_updates (document, seq, data) VALUES (?1, ?2, ?3)")
+                .and_then(|mut s| s.execute(params![batch.document, next, batch.data]))
+                .map_err(storage)?;
+            step(steps.as_ref());
+            tx.prepare_cached("UPDATE _yjs_documents SET seq = ?2, log_bytes = log_bytes + ?3, log_rows = log_rows + 1 WHERE id = ?1")
+                .and_then(|mut s| s.execute(params![batch.document, next, len_i64(&batch.data)]))
+                .map_err(storage)?;
+            step(steps.as_ref());
+            results.push(Appended::Committed(next));
+        }
+        Ok(results)
+    })
+    .map(|(_, results)| results)
+    .map_err(|e| format!("append: {e}"))
+}
+
+/// What a compaction did.
+#[derive(Debug, Clone, Copy)]
+pub struct Compacted {
+    pub pruned_rows: usize,
+    pub log_rows_after: i64,
+}
+
+/// Compaction at `seq` (the state covers every batch up to `seq`): the checkpoint, the prune of the rows at or below
+/// `seq` (rows after it stay, checklist row 4), and the counters, in one transaction.
+pub fn compact(db: &Database, document: &str, seq: i64, state: Vec<u8>, steps: Option<Arc<Steps>>) -> Result<Compacted, String> {
+    let document = document.to_string();
+    db.system_write(Vec::new(), move |tx| {
+        let current: Option<i64> =
+            tx.query_row("SELECT seq FROM _yjs_documents WHERE id = ?1", [&document], |r| r.get(0)).optional().map_err(storage)?;
+        match current {
+            Some(current) if current >= seq => {}
+            _ => return Err(WriteError::Storage("compaction past the document sequence, or no document".into())),
+        }
+        tx.execute(
+            "INSERT INTO _yjs_checkpoints (document, seq, state, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (document) DO UPDATE SET seq = excluded.seq, state = excluded.state, created_at = excluded.created_at",
+            params![document, seq, state, now_ms()],
+        )
+        .map_err(storage)?;
+        step(steps.as_ref());
+        let pruned_rows =
+            tx.execute("DELETE FROM _yjs_updates WHERE document = ?1 AND seq <= ?2", params![document, seq]).map_err(storage)?;
+        step(steps.as_ref());
+        tx.execute(
+            "UPDATE _yjs_documents SET checkpoint_seq = ?2,
+                 log_bytes = (SELECT coalesce(sum(length(data)), 0) FROM _yjs_updates WHERE document = ?1),
+                 log_rows = (SELECT count(*) FROM _yjs_updates WHERE document = ?1)
+             WHERE id = ?1",
+            params![document, seq],
+        )
+        .map_err(storage)?;
+        step(steps.as_ref());
+        let log_rows_after: i64 =
+            tx.query_row("SELECT log_rows FROM _yjs_documents WHERE id = ?1", [&document], |r| r.get(0)).map_err(storage)?;
+        Ok(Compacted { pruned_rows, log_rows_after })
+    })
+    .map(|(_, done)| done)
+    .map_err(|e| format!("compact: {e}"))
+}
+
+/// A version row (kind `manual`): a full state at `seq`.
+pub fn write_version(db: &Database, id: &str, document: &str, seq: i64, state: Vec<u8>, steps: Option<Arc<Steps>>) -> Result<(), String> {
+    let (id, document) = (id.to_string(), document.to_string());
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute(
+            "INSERT INTO _yjs_versions (id, document, seq, state, kind, label, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'manual', NULL, NULL, ?5)",
+            params![id, document, seq, state, now_ms()],
+        )
+        .map_err(storage)?;
+        step(steps.as_ref());
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("version: {e}"))
+}
+
+/// The `notified_seq` update: the after-append trigger ran up to `seq` (never past the document's `seq`).
+pub fn set_notified(db: &Database, document: &str, seq: i64, steps: Option<Arc<Steps>>) -> Result<usize, String> {
+    let document = document.to_string();
+    db.system_write(Vec::new(), move |tx| {
+        let changed = tx
+            .execute(
+                "UPDATE _yjs_documents SET notified_seq = ?2 WHERE id = ?1 AND ?2 <= seq AND ?2 > notified_seq",
+                params![document, seq],
+            )
+            .map_err(storage)?;
+        step(steps.as_ref());
+        Ok(changed)
+    })
+    .map(|(_, changed)| changed)
+    .map_err(|e| format!("notified: {e}"))
+}
+
+/// A document as the database holds it.
+#[derive(Debug, Clone, Default)]
+pub struct DocState {
+    pub seq: i64,
+    pub checkpoint_seq: i64,
+    pub log_bytes: i64,
+    pub log_rows: i64,
+    pub notified_seq: i64,
+    pub checkpoint: Option<(i64, Vec<u8>)>,
+    /// The `_yjs_updates` rows in seq order.
+    pub log: Vec<(i64, Vec<u8>)>,
+}
+
+impl DocState {
+    pub fn log_bytes_only(&self) -> Vec<Vec<u8>> {
+        self.log.iter().map(|(_, data)| data.clone()).collect()
+    }
+
+    /// The checks of a document row against its rows: the checkpoint and the prune are both there or both not (the
+    /// checkpoint row has `checkpoint_seq`, no update row is at or below it), the log is `checkpoint_seq + 1 ..= seq`
+    /// with no gap, the counters equal the rows, `notified_seq <= seq`. Each problem is one line (no content).
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match &self.checkpoint {
+            Some((seq, _)) if *seq != self.checkpoint_seq => {
+                out.push(format!("checkpoint row seq {seq} but checkpoint_seq {}", self.checkpoint_seq));
+            }
+            None if self.checkpoint_seq != 0 => out.push(format!("no checkpoint row but checkpoint_seq {}", self.checkpoint_seq)),
+            _ => {}
+        }
+        if self.log.iter().any(|(seq, _)| *seq <= self.checkpoint_seq) {
+            out.push("an update row at or below checkpoint_seq (a prune without its checkpoint, or the reverse)".into());
+        }
+        let want: Vec<i64> = (self.checkpoint_seq + 1..=self.seq).collect();
+        let have: Vec<i64> = self.log.iter().map(|(seq, _)| *seq).collect();
+        if want != have {
+            out.push(format!(
+                "log rows {:?}..{:?} ({}) differ from checkpoint_seq+1..=seq ({})",
+                have.first(),
+                have.last(),
+                have.len(),
+                want.len()
+            ));
+        }
+        let bytes: i64 = self.log.iter().map(|(_, data)| len_i64(data)).sum();
+        if bytes != self.log_bytes || i64::try_from(self.log.len()).unwrap_or(-1) != self.log_rows {
+            out.push(format!(
+                "counters log_bytes {} log_rows {} differ from the rows ({bytes}, {})",
+                self.log_bytes,
+                self.log_rows,
+                self.log.len()
+            ));
+        }
+        if self.notified_seq > self.seq {
+            out.push(format!("notified_seq {} > seq {}", self.notified_seq, self.seq));
+        }
+        out
+    }
+}
+
+/// Reads a document (row, checkpoint, log) in one read transaction on the writer (checks only; never measured).
+pub fn read_document(db: &Database, document: &str) -> Result<Option<DocState>, String> {
+    let document = document.to_string();
+    db.with_writer(move |conn| -> rusqlite::Result<Option<DocState>> {
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT seq, checkpoint_seq, log_bytes, log_rows, notified_seq FROM _yjs_documents WHERE id = ?1",
+                [&document],
+                |r| {
+                    Ok(DocState {
+                        seq: r.get(0)?,
+                        checkpoint_seq: r.get(1)?,
+                        log_bytes: r.get(2)?,
+                        log_rows: r.get(3)?,
+                        notified_seq: r.get(4)?,
+                        ..DocState::default()
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut state) = row else { return Ok(None) };
+        state.checkpoint = tx
+            .query_row("SELECT seq, state FROM _yjs_checkpoints WHERE document = ?1", [&document], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let mut statement = tx.prepare("SELECT seq, data FROM _yjs_updates WHERE document = ?1 ORDER BY seq")?;
+        state.log = statement.query_map([&document], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        drop(statement);
+        tx.commit()?;
+        Ok(Some(state))
+    })
+    .map_err(|e| format!("writer: {e}"))?
+    .map_err(|e| format!("read document: {e}"))
+}
+
+/// The version rows of a document: (id, seq, state).
+pub fn versions(db: &Database, document: &str) -> Result<Vec<(String, i64, Vec<u8>)>, String> {
+    let document = document.to_string();
+    db.with_writer(move |conn| -> rusqlite::Result<Vec<(String, i64, Vec<u8>)>> {
+        let mut statement = conn.prepare("SELECT id, seq, state FROM _yjs_versions WHERE document = ?1 ORDER BY seq, id")?;
+        let rows = statement.query_map([&document], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    })
+    .map_err(|e| format!("writer: {e}"))?
+    .map_err(|e| format!("versions: {e}"))
+}
+
+/// The documents whose trigger must run again: `seq > notified_seq`.
+pub fn pending_triggers(db: &Database) -> Result<Vec<String>, String> {
+    db.with_writer(|conn| -> rusqlite::Result<Vec<String>> {
+        let mut statement = conn.prepare("SELECT id FROM _yjs_documents WHERE seq > notified_seq ORDER BY id")?;
+        let rows = statement.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    })
+    .map_err(|e| format!("writer: {e}"))?
+    .map_err(|e| format!("pending triggers: {e}"))
+}
+
+/// `PRAGMA integrity_check`, all lines joined.
+pub fn integrity_check(db: &Database) -> Result<String, String> {
+    db.with_writer(|conn| -> rusqlite::Result<String> {
+        let mut statement = conn.prepare("PRAGMA integrity_check")?;
+        let lines: Vec<String> = statement.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(lines.join("; "))
+    })
+    .map_err(|e| format!("writer: {e}"))?
+    .map_err(|e| format!("integrity_check: {e}"))
+}
+
+/// `PRAGMA synchronous` of the writer connection (0 OFF, 1 NORMAL, 2 FULL, 3 EXTRA).
+pub fn synchronous(db: &Database) -> Result<i64, String> {
+    db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)))
+        .map_err(|e| format!("writer: {e}"))?
+        .map_err(|e| format!("read synchronous: {e}"))
+}
+
+/// Sets `synchronous = FULL` on the writer connection (S6) and reads it back in the same closure.
+pub fn set_synchronous_full(db: &Database) -> Result<i64, String> {
+    db.with_writer(|conn| -> rusqlite::Result<i64> {
+        conn.execute_batch("PRAGMA synchronous = FULL")?;
+        conn.query_row("PRAGMA synchronous", [], |r| r.get(0))
+    })
+    .map_err(|e| format!("writer: {e}"))?
+    .map_err(|e| format!("set synchronous: {e}"))
+}

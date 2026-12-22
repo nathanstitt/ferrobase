@@ -341,9 +341,6 @@ fn utf16_offsets<E: Engine, P: Peer, Q: Peer>() -> Check {
     same(canonical(&Value::Array(other.delta("t")?)), canonical(&want), "the format after the emoji")
 }
 
-/// Cross-engine: peers of both engines edit the same text offline, exchange diffs, and converge; two servers (one
-/// of each engine) get the updates in different orders and give the same text and state vector; each server's
-/// full state loads in the other engine.
 /// The label of the wide-integer row (also the key of its cause in [`cause_of`]).
 const ANY_INT_2_40: &str = "an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back";
 
@@ -360,6 +357,9 @@ fn any_int_2_40<E: Engine>() -> Check {
     same(eng(doc.map_text_of("m"), "read")?, "{\"k\":1099511627776}".to_string(), "map m")
 }
 
+/// Cross-engine: peers of both engines edit the same text offline, exchange diffs, and converge; two servers (one
+/// of each engine) get the updates in different orders and give the same text and state vector; each server's
+/// full state loads in the other engine.
 fn cross_converge() -> Check {
     let a = YrsPeer::new(1);
     let b = OctoPeer::new(2);

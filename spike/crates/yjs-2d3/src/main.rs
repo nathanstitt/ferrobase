@@ -1,31 +1,50 @@
-//! Spike 2d-3 (Yjs): the engine checks (S7, task 1b) of two Yjs engines, yrs and y-octo, behind one trait.
+//! Spike 2d-3 (Yjs): the engine checks (S7, task 1b) of two Yjs engines, yrs and y-octo, behind one trait; the
+//! tinycld checkpoints (S5, task 3); the storage spikes S1-S4 and S6 (task 2).
 //!
 //!   yjs-2d3 engines [--node-modules <tinycld node_modules>] [--node <node binary>] [--out <result file>]
 //!   yjs-2d3 child <engine> <case>      (a child process of `engines`: one decode, its time and peak memory)
 //!   yjs-2d3 s5 <tinycld pb_data> [--out <result file>]   (S5, task 3: the tinycld checkpoints in both engines)
+//!   yjs-2d3 s1 <append|compact|apply|version|notified>   (S1: crash recovery of one operation)
+//!   yjs-2d3 s1-child <op> <db dir> <k>                   (a child process of `s1`)
+//!   yjs-2d3 s2                                           (S2: backup copy, restore and power loss, both engines)
+//!   yjs-2d3 s3 <yrs|octo>                                (S3: a 5 MB import into a 17 MB document under typing)
+//!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>]                (S4: mixed load on the writer)
+//!   yjs-2d3 s6 <yrs|octo>                                (S6: synchronous=NORMAL against FULL)
+//!   yjs-2d3 report <s1|s2|s3|s4|s6>                      (joins the part files into results/<spike>.md)
 #![forbid(unsafe_code)]
 mod apifit;
+mod backup;
 mod builders;
 mod canon;
 mod checks;
 mod child;
+mod client;
+mod crash;
 mod engine;
+mod load;
 mod peer;
+mod report;
+mod room;
+mod scratch;
+mod store;
 mod tinycld;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: yjs-2d3 engines [--node-modules <dir>] [--node <path>] [--out <file>] | yjs-2d3 child <engine> <case> | yjs-2d3 s5 <pb_data> [--out <file>]"
+        "usage: yjs-2d3 engines [--node-modules <dir>] [--node <path>] [--out <file>] | yjs-2d3 child <engine> <case> | yjs-2d3 s5 <pb_data> [--out <file>]\n\
+         | yjs-2d3 s1 <append|compact|apply|version|notified> | yjs-2d3 s2 | yjs-2d3 s3 <yrs|octo> | yjs-2d3 s4 <yrs|octo> [--run <n>]\n\
+         | yjs-2d3 s6 <yrs|octo> | yjs-2d3 report <s1|s2|s3|s4|s6>"
     );
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    match arg(0) {
         Some("engines") => {
             let mut options = checks::Options {
                 node_modules: None,
@@ -56,6 +75,38 @@ fn main() -> ExitCode {
         }
         Some("child") => match (args.get(1), args.get(2)) {
             (Some(engine), Some(case)) => child::run(engine, case),
+            _ => usage(),
+        },
+        Some("s1") => match arg(1) {
+            Some(op) if args.len() == 2 => crash::run(op),
+            _ => usage(),
+        },
+        Some("s1-child") => match (arg(1), arg(2), arg(3).and_then(|k| k.parse().ok())) {
+            (Some(op), Some(dir), Some(k)) if args.len() == 4 => crash::child(op, Path::new(dir), k),
+            _ => usage(),
+        },
+        Some("s2") if args.len() == 1 => backup::run(),
+        Some("s3") => match arg(1) {
+            Some(engine) if args.len() == 2 => load::run_s3(engine),
+            _ => usage(),
+        },
+        Some("s4") => {
+            let runs: Option<Vec<u32>> = match &args[1..] {
+                [_] => Some(vec![1, 2, 3]),
+                [_, flag, n] if flag == "--run" => n.parse().ok().filter(|n| (1..=3).contains(n)).map(|n| vec![n]),
+                _ => None,
+            };
+            match (arg(1), runs) {
+                (Some(engine), Some(runs)) => load::run_s4(engine, &runs),
+                _ => usage(),
+            }
+        }
+        Some("s6") => match arg(1) {
+            Some(engine) if args.len() == 2 => load::run_s6(engine),
+            _ => usage(),
+        },
+        Some("report") => match arg(1) {
+            Some(spike) if args.len() == 2 => load::report(spike),
             _ => usage(),
         },
         _ => usage(),

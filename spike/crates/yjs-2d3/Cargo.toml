@@ -18,8 +18,9 @@ y-octo = "=0.5.0"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 # The decode thread of a child process starts through the spawn helper (the raw-spawn lint of clippy.toml).
 ferrobase-spawn = { path = "../../../crates/ferrobase-spawn" }
-# The peak memory of a child process (getrusage), with no unsafe in this crate.
-nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
+# The peak memory of a child process (getrusage), and the SIGKILL of an S1 child to itself (`signal` turns on
+# `process`, which has `unistd::Pid`), with no unsafe in this crate.
+nix = { version = "=0.30.1", default-features = false, features = ["resource", "signal"] }
 # S5 (task 3): the copy of the tinycld database opens through `ferrobase_data::connection::open_unchanged` (the one
 # place that may open a connection, clippy.toml); rusqlite of the same version for the queries; the checkpoint state
 # is base64 (Go's `base64.StdEncoding`).
@@ -29,3 +30,7 @@ base64 = "=0.22.1"
 # The error type inside y-octo's `JwstCodecError::UpdateInvalid` (the version y-octo 0.5.0 uses), so that S5 can map the
 # variant of a decode error to our own code.
 nom = { version = "=8.0.0", default-features = false }
+# Task 2 (S1-S4, S6): the online copy of the database (S2), and the canonical DDL of a schema (the tables of the S4 row
+# and search writes, the DDL that the migration runner makes).
+ferrobase-backup = { path = "../../../crates/ferrobase-backup" }
+ferrobase-migrate = { path = "../../../crates/ferrobase-migrate" }
