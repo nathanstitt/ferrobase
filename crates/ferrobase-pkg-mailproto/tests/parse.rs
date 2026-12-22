@@ -419,18 +419,89 @@ fn our_auth_results_are_removed() {
     assert!(matches!(strip(cr_space), Cow::Borrowed(_)), "after CR SP it is the subject, not a field");
     let line_cr_space = b"Subject: s\r\n\r Authentication-Results: mx.example.test; x\r\n\r\nbody\r\n";
     assert_eq!(strip(line_cr_space).as_ref(), b"Subject: s\r\n\r\nbody\r\n", "a line that starts with CR SP has a field");
+    // The id is read as RFC 8601 and RFC 2045 say: a quoted string loses its quoted pairs, and a token ends at a
+    // tspecial, a control or a byte that is not ASCII. One trailing dot and the case do not count.
+    let ids: [&[u8]; 6] = [
+        b"\"mx.example\\.test\"; dkim=pass",
+        b"mx.example.test,x; dkim=pass",
+        b"mx.example.test/x",
+        b"MX.Example.Test.; dkim=pass",
+        b"mx.example.test\xff; dkim=pass",
+        b"(a (nested) \\) comment) mx.example.test; dkim=pass",
+    ];
+    for id in ids {
+        let raw = [b"Authentication-Results: ".as_slice(), id, b"\r\n\r\nb"].concat();
+        assert_eq!(String::from_utf8_lossy(&strip_own_auth_results(&raw, "mx.example.test")), "\r\nb", "{}", String::from_utf8_lossy(id));
+    }
+    // The twins: another id stays.
+    for id in [b"mx.example.testx; dkim=pass".as_slice(), b"\"mx.example.test x\"; dkim=pass", b"mx.example.test..; x"] {
+        let raw = [b"Authentication-Results: ".as_slice(), id, b"\r\n\r\nb"].concat();
+        assert!(matches!(strip_own_auth_results(&raw, "mx.example.test"), Cow::Borrowed(_)), "{}", String::from_utf8_lossy(id));
+    }
+    // A message of only our header gives an empty blob: the parse of it is one empty part, not a panic.
+    let only = strip(b"Authentication-Results: mx.example.test; spf=pass");
+    assert!(only.is_empty());
+    let parsed = parse_message(&only, &LIMITS);
+    assert!(!parsed.parse_ok);
+    assert_eq!(parsed.parts.len(), 1);
+    assert_eq!((parsed.parts[0].header, parsed.parts[0].body), ([0, 0], [0, 0]));
     // Input with none of our headers is not copied.
     let plain = fixture("plain.eml");
     assert!(matches!(strip_own_auth_results(&plain, "mx.example.test"), Cow::Borrowed(_)));
     assert!(matches!(strip_own_auth_results(b"", "mx.example.test"), Cow::Borrowed(_)));
 }
 
-/// The `authserv-id` of a results value as the random cases of P10b write it: a token after white space.
-fn written_id(value: &[u8]) -> &[u8] {
-    let start = value.iter().position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n')).unwrap_or(value.len());
-    let rest = value.get(start..).unwrap_or_default();
-    let end = rest.iter().position(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'(')).unwrap_or(rest.len());
-    rest.get(..end).unwrap_or_default()
+/// Whether a results value names `ours` as its `authserv-id`, read by the test's own reader of RFC 8601 section 2.2 and
+/// RFC 2045 section 5.1: white space and nested comments (with quoted pairs) first, then a quoted string (its quoted
+/// pairs undone, read to the end when it has no closing quote) or a token (ASCII graphic bytes that are not tspecials).
+/// The compare folds ASCII case and drops one trailing dot.
+fn names_ours(value: &[u8], ours: &[u8]) -> bool {
+    const TSPECIALS: &[u8] = b"()<>@,;:\\\"/[]?=";
+    let mut index = 0;
+    let mut comments = 0u32;
+    let mut id = Vec::new();
+    // The states: 0 white space and comments, 1 a quoted string, 2 a token.
+    let mut state = 0;
+    while index < value.len() {
+        let byte = value[index];
+        index += 1;
+        match state {
+            0 if comments > 0 => match byte {
+                b'\\' => index += 1,
+                b'(' => comments += 1,
+                b')' => comments -= 1,
+                _ => {}
+            },
+            0 => match byte {
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                b'(' => comments = 1,
+                b'"' => state = 1,
+                _ if byte.is_ascii_graphic() && !TSPECIALS.contains(&byte) => {
+                    id.push(byte);
+                    state = 2;
+                }
+                _ => return false,
+            },
+            1 => match byte {
+                b'"' => break,
+                b'\\' => {
+                    if let Some(next) = value.get(index) {
+                        id.push(*next);
+                    }
+                    index += 1;
+                }
+                _ => id.push(byte),
+            },
+            _ if byte.is_ascii_graphic() && !TSPECIALS.contains(&byte) => id.push(byte),
+            _ => break,
+        }
+    }
+    if state == 0 {
+        return false;
+    }
+    let id = id.strip_suffix(b".").unwrap_or(&id);
+    let ours = ours.strip_suffix(b".").unwrap_or(ours);
+    id.eq_ignore_ascii_case(ours)
 }
 
 /// One header that mail-parser shows: the name in lower case, and the raw value.
@@ -450,7 +521,21 @@ fn shown(raw: &[u8]) -> Option<(Vec<ShownHeader>, Vec<u8>)> {
 #[test]
 fn our_auth_results_go_for_mail_parser_too() {
     const OURS: &str = "mx.example.test";
-    const PIECES: [&[u8]; 17] = [
+    const PIECES: [&[u8]; 31] = [
+        b"\0",
+        b"\xc3\xa9",
+        b"\xff",
+        b" X-B: b",
+        b"\tAuthentication-Results: mx.example.test; x",
+        b":Authentication-Results: mx.example.test; x",
+        b"Authentication-Results: (c (d) \\) e) mx.example.test; x",
+        b"Authentication-Results: \"mx.example\\.test\"; x",
+        b"Authentication-Results: \"other\\\".test\"; x",
+        b"Authentication-Results: mx.example.test,x; y",
+        b"Authentication-Results: mx.example.test/x",
+        b"Authentication-Results: MX.example.test.; x",
+        b"Authentication-Results: mx.example.test\xff; x",
+        b"Authentication-Results: \"mx.example.test",
         b"no colon here",
         b"\x0c",
         b":",
@@ -476,7 +561,7 @@ fn our_auth_results_go_for_mail_parser_too() {
         let mut raw = Vec::new();
         let pieces = 1 + next(&mut state) % 12;
         for _ in 0..pieces {
-            let pick = usize::try_from(next(&mut state) % 17).unwrap_or(0);
+            let pick = usize::try_from(next(&mut state)).unwrap_or(0) % PIECES.len();
             raw.extend_from_slice(PIECES[pick]);
         }
         raw.extend_from_slice(b"\r\n\r\nbody\r\nAuthentication-Results: mx.example.test; in the body\r\n");
@@ -485,8 +570,7 @@ fn our_auth_results_go_for_mail_parser_too() {
             continue;
         };
         let (after, body_after) = shown(&out).unwrap_or_else(|| panic!("seed {seed} case {case}: no message after the strip"));
-        let ours =
-            |(name, value): &(String, Vec<u8>)| name == "authentication-results" && written_id(value).eq_ignore_ascii_case(OURS.as_bytes());
+        let ours = |(name, value): &(String, Vec<u8>)| name == "authentication-results" && names_ours(value, OURS.as_bytes());
         let context = || format!("seed {seed} case {case}: {:?} -> {:?}", String::from_utf8_lossy(&raw), String::from_utf8_lossy(&out));
         assert!(!after.iter().any(ours), "our header is still shown; {}", context());
         let others: Vec<_> = before.iter().filter(|header| !ours(header)).collect();

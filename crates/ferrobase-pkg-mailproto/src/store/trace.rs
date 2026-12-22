@@ -21,6 +21,10 @@ const AUTHENTICATION_RESULTS: &[u8] = b"Authentication-Results";
 /// `authserv_id` (ASCII case is ignored; a folded header is one header). Each removal is a whole field, from the start
 /// of its line to its final LF, so no CR is left next to the bytes after it. The body and every other header stay as
 /// they are. Input with no such header is given back borrowed, not copied.
+///
+/// The caller stores, hashes and parses the output only, never the input: a removal can bring a header that the header
+/// limits of the parse hid into view, so a parse of the input would not match the stored blob. The output can be empty
+/// (a message of only our header); [`crate::store::parse::parse_message`] gives one empty part for it.
 pub fn strip_own_auth_results<'a>(raw: &'a [u8], authserv_id: &str) -> Cow<'a, [u8]> {
     if authserv_id.is_empty() {
         return Cow::Borrowed(raw);
@@ -135,12 +139,19 @@ fn is_ours(field: &[u8], colon: usize, ours: &[u8]) -> bool {
     let name = name.trim_ascii_start();
     let end = name.iter().rposition(|byte| !matches!(byte, b' ' | b'\t')).map_or(0, |last| last.saturating_add(1));
     name.get(..end).unwrap_or_default().eq_ignore_ascii_case(AUTHENTICATION_RESULTS)
-        && authserv_id(field.get(colon.saturating_add(1)..).unwrap_or_default()).is_some_and(|id| id.eq_ignore_ascii_case(ours))
+        && authserv_id(field.get(colon.saturating_add(1)..).unwrap_or_default()).is_some_and(|id| same_id(&id, ours))
+}
+
+/// Whether two ids are the same host: ASCII case is folded, and one trailing dot does not count.
+fn same_id(id: &[u8], ours: &[u8]) -> bool {
+    let trim = |id: &[u8]| id.strip_suffix(b".").map_or(id.to_vec(), <[u8]>::to_vec);
+    trim(id).eq_ignore_ascii_case(&trim(ours))
 }
 
 /// The `authserv-id` at the start of a results value (RFC 8601, section 2.2): after white space, line ends and comments,
-/// a token up to white space, `;` or `(`, or a quoted string.
-fn authserv_id(value: &[u8]) -> Option<&[u8]> {
+/// a quoted string without its quoted pairs, or a token (RFC 2045). A token ends at a tspecial, a control, a space or a
+/// byte that is not ASCII: an id read too short can only remove more forged headers, never fewer.
+fn authserv_id(value: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut at = 0;
     let mut depth = 0usize;
     // Skip white space and comments; a comment can hold another, and `\` quotes the next byte.
@@ -156,9 +167,23 @@ fn authserv_id(value: &[u8]) -> Option<&[u8]> {
     }
     let rest = value.get(at..)?;
     if let Some(quoted) = rest.strip_prefix(b"\"") {
-        let end = quoted.iter().position(|byte| *byte == b'"')?;
-        return quoted.get(..end);
+        // A quoted string with no end is read to the end of the value.
+        let mut id = Vec::new();
+        let mut bytes = quoted.iter();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'"' => break,
+                b'\\' => id.extend(bytes.next()),
+                _ => id.push(*byte),
+            }
+        }
+        return Some(Cow::Owned(id));
     }
-    let end = rest.iter().position(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'(')).unwrap_or(rest.len());
-    rest.get(..end).filter(|id| !id.is_empty())
+    let end = rest.iter().position(|byte| !is_token_byte(*byte)).unwrap_or(rest.len());
+    rest.get(..end).filter(|id| !id.is_empty()).map(Cow::Borrowed)
+}
+
+/// Whether the byte can be in a token (RFC 2045, section 5.1): ASCII, not a space, a control or a tspecial.
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&byte)
 }
