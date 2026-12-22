@@ -317,6 +317,27 @@ async fn a_recompute_is_exact() {
     assert!(summary().is_empty(), "a thread with no state row has no summary");
 }
 
+/// TS2: a draft has no thread, so a recompute writes no `thread_states` row for it and counts it in no summary, also
+/// when it replies to a message of a thread.
+#[tokio::test]
+async fn a_draft_has_no_summary() {
+    let fx = fixture().await;
+    add_bob(&fx);
+    let outcome = store_in(&fx, PLAN, SpecialFolder::Inbox, &meta("m0", T0)).await;
+    let CopyOutcome::Stored { thread: Some(thread), .. } = outcome else { panic!("a stored copy: {outcome:?}") };
+    let draft = CopyMeta { direction: Direction::Draft, sent_by: Some(fx.bob.clone()), ..meta("d1", T0 + 1) };
+    let stored = store_in(&fx, REPLY, SpecialFolder::Drafts, &draft).await;
+    assert_eq!(stored, CopyOutcome::Stored { message: test_id("d1"), thread: None });
+    for id in fx.summaries(&fx.support).iter().map(|row| text_of(row, "id").to_string()) {
+        fx.system().delete(THREAD_STATES, &id, None).expect("the delete");
+    }
+    assert_eq!(thread_states_of_mailbox(&fx.system(), &fx.ids, &fx.support, &|| false).expect("the recompute"), 1);
+    let summaries = fx.summaries(&fx.support);
+    assert_eq!(summaries.len(), 1, "one summary, of the thread: {summaries:?}");
+    assert_eq!(text_of(&summaries[0], "thread"), thread);
+    assert_eq!((int_of(&summaries[0], "total"), int_of(&summaries[0], "latest_at")), (1, T0), "the draft is in no summary");
+}
+
 /// I7: the full recompute of a mailbox reads its threads in pages (600 threads, more than one page) and gives each
 /// thread its summary; a stopped recompute writes nothing (twin).
 #[tokio::test]
