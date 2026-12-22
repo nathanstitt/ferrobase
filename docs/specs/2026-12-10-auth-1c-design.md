@@ -582,7 +582,7 @@ All counters are in memory, in sliding windows. A restart forgets them. There is
 | T (opaque tokens: R3, R14, R16, R18, R19, R20, R34 to R37) | Failures only, by client address | 30 in 15 minutes | 429 |
 | P (second factor: R24, R25, R26) | Wrong codes of one pending step (`_pending.tries`), or of one enrolment of R26 with a bearer (`_totp.tries`) | 5 | The step or the enrolment ends (`pending_expired`). The user starts again at the first factor, where class A counts |
 | Second factor of a user (R24, R8) | Wrong second-factor codes (TOTP or recovery), by user, in `_totp.tries`; the window starts at the first wrong code | The account limit of class A in its window (10 in 15 minutes) | R2 for that user and each check of a second factor of that user answer 429 with `retryAfter` until the window ends |
-| S (setup: R21) | Wrong tokens, for the server as a whole | 5 | The route answers 429 for 10 minutes |
+| S (setup: R21) | Wrong tokens, by client address | 5 | The route answers 429 to that address for 10 minutes |
 | G (each route) | Each request, by client address | 600 in 5 minutes | 429 |
 
 - A correct sign-in does not clear the address counter. It clears the account counter.
@@ -685,9 +685,9 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - At each start, while no user has `superuser` true, the server makes a new setup token and writes it to stderr directly, not through the logger, so it is not in Sentry and not in the log database. It writes the link of `auth.urls.setup` when the app set that template, else the bare token.
 - R1 has `setupRequired: true` in this state.
 - R21 with the token makes the first user: `superuser` true, the role `auth.firstRole`, the password from the body. The write checks "no superuser exists" inside its transaction, so two requests cannot both pass. The user is signed in.
-- 5 wrong tokens lock R21 for 10 minutes (class S). After the first superuser, R21 answers `not_found` and the server makes no setup token.
+- 5 wrong tokens from one client address lock R21 for that address for 10 minutes (class S; the address of section 4, /32 or /64 for IPv6). The check comes before the compare, so a locked address tests no token. After the first superuser, R21 answers `not_found` and the server makes no setup token.
 - The risk stays: a person who reads the server's stderr before the owner can take the server.
-- **Accepted risk (review of Task 21, item 4; the owner can veto).** Class S counts the wrong tokens of each client together, so any person who can reach R21 can keep it locked: 5 wrong tokens every 10 minutes. This is the design of class S: a lock for each client address would let a person with many addresses try more tokens. The way around the lock is the CLI path (section 16.3): `ferrobase auth create-user --superuser` makes the first superuser with no setup token and no route, also while the server runs.
+- **The lock is per address (owner ruling, 2026-12-22; it replaces the accepted risk of the review of Task 21, item 4).** A lock for the server as a whole let any person who can reach R21 keep it closed with 5 wrong tokens every 10 minutes. The token has 128 random bits, so a global count added no protection. A person with many addresses gets 5 tries for each address in 10 minutes. An operator behind the same address as an attacker (or behind a proxy that is not in `http.trustedProxy`, where each client has the proxy's address) uses the CLI path (section 16.3): `ferrobase auth create-user --superuser` makes the first superuser with no setup token and no route, also while the server runs.
 
 ### 16.3 The CLI path (D20)
 
@@ -917,7 +917,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `key.rotated`, `key.master_rotated`, `secrets.reset` | The CLI | The `kid` |
 | `secret.set`, `secret.removed` | `config secret set`, `config secret remove` (part 1e-1) | The key; never the value |
 | `setup.completed` | R21, `create-user --superuser` for the first superuser | The path |
-| `setup.locked` | 5 wrong setup tokens | |
+| `setup.locked` | 5 wrong setup tokens from one client address | |
 | `token.cli` | `ferrobase auth token` | The session |
 | `mail.failed` | The mailer refused a mail (section 15.1) | The kind of the mail; no address |
 | `mail.dropped` | The mail queue was full (section 15.1) | The kind of the mail; no address |
@@ -1244,7 +1244,7 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 | The last superuser stays | `last_superuser_guard`: with one enabled superuser, R43 `superuser: false`, R43 `disabled: true`, R44, and the same three through the control socket and through the CLI with no server: each is `last_superuser` and changes nothing. A disabled second superuser does not count. Two requests at once that each remove one of two superusers: exactly one passes | The org can lock itself out |
 | Mail tokens work one time and expire | `mail_token_one_use`, `mail_token_expiry`, `mail_token_replaced` for each kind | A link works two times |
 | A reset keeps MFA and ends sessions | `reset_effects` | A reset is a way around MFA |
-| The setup route closes | `setup_once`: two requests at once make one superuser; then `not_found`; 5 wrong tokens lock for 10 minutes; the token is not in the log output | A second person takes the server |
+| The setup route closes | `setup_once`: two requests at once make one superuser; then `not_found`; 5 wrong tokens lock for 10 minutes; the token is not in the log output. `the_setup_lock_is_per_client_address`: the lock holds one address (an IPv6 /64), and another address makes the first superuser | A second person takes the server; a stranger keeps the setup closed |
 | A provider links only by issuer and subject | `oidc_no_email_link`: an ID token with the email of a user and `email_verified: true`, and a new subject, gets `identity_not_linked`, and makes no user | An email claim opens an account |
 | The ID token is checked | `oidc_id_token_checks`: against a test provider in the process, one test for each check of section 20.3 (a wrong `iss`, `aud`, `nonce`, signature, `alg: none`, an HMAC algorithm, an old `exp`) | One check is missing |
 | The flow belongs to its starter | `oauth_flow_binding`: R36 with another browser's cookie, a used `state`, a wrong `clientVerifier` in R37, a code used two times, and a `link` exchange with another user's bearer: each fails | A flow can be moved to a victim |
@@ -1444,7 +1444,7 @@ Each line is one ruling of the build that changed the first text of this spec. T
 | Review of Task 17 | A sign-out never waits for the network or a store; each route call has a timeout | 25 |
 | After Task 18 | A long control-socket path binds in a short private directory, with a pointer file | 26.2 |
 | After Task 20 | The checks of the actor and the target of a manager's act run inside the write transaction | 6 |
-| Review of Task 21 | The lock of setup by class S is an accepted risk; the CLI path is the way around it | 16.2 |
+| Review of Task 21 | The lock of setup by class S is an accepted risk; the CLI path is the way around it (replaced 2026-12-22: the lock is per client address) | 16.2 |
 | Review of Task 22 | Each change of trust ends each open mail token; mails go through a bounded queue | 15.1, 15.3 |
 | Review of Task 23 | R45 keeps `revoke_all`; the CLI's `set-password` activates an invited user | 15.3, 15.4 |
 | Review of Task 25 | The wrong second-factor codes of a user are counted in `_totp`, across a restart, and a right password never clears them; R26 with a bearer counts its tries and needs step-up | 14.2, 18 |
