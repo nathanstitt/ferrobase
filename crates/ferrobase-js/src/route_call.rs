@@ -80,6 +80,29 @@ pub struct RouteScopes {
     pub write: bool,
 }
 
+impl RouteScopes {
+    /// The need of an entry point that answers data and does not write.
+    pub const READ: RouteScopes = RouteScopes { read: true, write: false };
+    /// The need of an entry point that writes and answers no data (a receipt only).
+    pub const WRITE: RouteScopes = RouteScopes { read: false, write: true };
+    /// The need of an entry point that writes and answers data.
+    pub const READ_WRITE: RouteScopes = RouteScopes { read: true, write: true };
+
+    /// The first scope of `needed` that `scopes` does not have, `read` before `write`. `None` scopes are a session,
+    /// which has each scope: the answer is `None`.
+    #[must_use]
+    pub fn lacking(scopes: Option<RouteScopes>, needed: RouteScopes) -> Option<&'static str> {
+        let scopes = scopes?;
+        if needed.read && !scopes.read {
+            Some("read")
+        } else if needed.write && !scopes.write {
+            Some("write")
+        } else {
+            None
+        }
+    }
+}
+
 /// The body of a route request, which the HTTP side fills. The HTTP side ends it with a `BodyEnd` when it did not read
 /// the whole body: a sender that is dropped with no `BodyEnd` is a body that ended clean.
 pub struct RouteBody {

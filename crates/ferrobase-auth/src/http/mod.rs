@@ -52,8 +52,11 @@ pub enum ApiTokenUse {
     No,
     /// An API token with the scope `read` passes.
     Read,
-    /// An API token with the scope `admin` passes.
+    /// An API token with the scope `admin` passes: an admin write whose answer is a receipt only.
     Admin,
+    /// An API token with the scopes `read` and `admin` passes: an admin route whose answer carries data (fix H, the
+    /// coordinator ruling on R7).
+    ReadAdmin,
 }
 
 /// One route of spec 12. The tests read [`ROUTES`] to cover each route.
@@ -89,23 +92,31 @@ impl RouteInfo {
 }
 
 /// The check of an API token with `scopes` on the route `route` (an id of [`ROUTES`]; spec 12.7, 22): `not_allowed`
-/// where the route's `api_token` column is `No` (or for an unknown id), `insufficient_scope` when the token lacks the
-/// scope that the column names.
+/// where the route's `api_token` column is `No` (or for an unknown id), `insufficient_scope` when the token lacks a
+/// scope that the column names (`read` before `admin`).
 ///
 /// # Errors
 ///
 /// `not_allowed`, `insufficient_scope` (403).
 pub(crate) fn api_token_allows(route: &str, scopes: ferrobase_sync::auth::Scopes) -> crate::AuthResult<()> {
     let column = ROUTES.iter().find(|info| info.id == route).map_or(ApiTokenUse::No, |info| info.api_token);
-    let (has, scope) = match column {
+    let missing = match column {
         ApiTokenUse::No => return Err(AuthError::new("not_allowed", 403, "an API token cannot call this route")),
-        ApiTokenUse::Read => (scopes.read, "read"),
-        ApiTokenUse::Admin => (scopes.admin, "admin"),
+        ApiTokenUse::Read => (!scopes.read).then_some("read"),
+        ApiTokenUse::Admin => (!scopes.admin).then_some("admin"),
+        ApiTokenUse::ReadAdmin => scopes.lacks(true, false).or((!scopes.admin).then_some("admin")),
     };
-    if has {
-        Ok(())
-    } else {
-        Err(AuthError::new("insufficient_scope", 403, format!("the route needs an API token with the scope {scope}")))
+    match missing {
+        None => Ok(()),
+        Some(scope) => Err(AuthError::new("insufficient_scope", 403, format!("the route needs an API token with the scope {scope}"))),
+    }
+}
+
+impl ApiTokenUse {
+    /// True when the column needs the scope `admin`, which works only while the user is a superuser (spec 22).
+    #[must_use]
+    pub fn needs_admin(self) -> bool {
+        matches!(self, ApiTokenUse::Admin | ApiTokenUse::ReadAdmin)
     }
 }
 
@@ -314,7 +325,7 @@ pub static ROUTES: &[RouteInfo] = &[
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
         impersonation: false,
-        api_token: ApiTokenUse::Admin,
+        api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
     RouteInfo {
@@ -405,7 +416,8 @@ pub static ROUTES: &[RouteInfo] = &[
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
         impersonation: false,
-        api_token: ApiTokenUse::Admin,
+        // The answer is the whole user row, also its fields that the patch did not name.
+        api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::Field("superuser"),
     },
     // R44 also needs step-up, so an API token never calls it (spec 12.7).
@@ -458,7 +470,7 @@ pub static ROUTES: &[RouteInfo] = &[
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
         impersonation: false,
-        api_token: ApiTokenUse::Admin,
+        api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
     RouteInfo {
@@ -520,7 +532,7 @@ pub static ROUTES: &[RouteInfo] = &[
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
         impersonation: false,
-        api_token: ApiTokenUse::Admin,
+        api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
     // R50 also needs step-up, so an API token never calls it (spec 12.7).
@@ -643,7 +655,7 @@ pub static ROUTES: &[RouteInfo] = &[
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
         impersonation: false,
-        api_token: ApiTokenUse::Admin,
+        api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
     // R52 and R53 need step-up, so an API token never calls them (spec 12.7).
