@@ -1,0 +1,20 @@
+Message-ID: <alternative-1@example.test>
+Date: Tue, 15 Dec 2026 11:00:00 +0000
+From: Ann Example <ann@example.test>
+To: bob@example.test
+Subject: The plan
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt-boundary"
+
+--alt-boundary
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+The plain text of the plan. It has a soft=
+ line break.
+--alt-boundary
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p>The <b>HTML</b> text of the plan.</p></body></html>
+--alt-boundary--

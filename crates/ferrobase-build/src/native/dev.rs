@@ -605,11 +605,18 @@ impl Core {
             pending.output = None;
             pending.hmr_error.is_some()
         };
-        if !hmr_failed && self.engine.trigger_full_build().is_ok() {
+        if !hmr_failed && self.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
             self.settle().await;
         }
         self.take_task().await
+    }
+
+    /// Starts a full build of the engine. Its scan resolves each import again, so the roots of the one-copy backstop
+    /// start empty; a partial scan keeps them (`OneCopyRoots::clear_roots`).
+    fn trigger_full_build(&self) -> rolldown_error::BuildResult<()> {
+        self.findings.one_copy.clear_roots();
+        self.engine.trigger_full_build()
     }
 
     /// The start of a turn: what a call whose future was dropped left behind (a running build, its results, the plugin's
@@ -638,13 +645,13 @@ impl Core {
         } else {
             Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
         };
-        let help_warnings = entry.as_ref().map(|entry| entry.help_warnings.clone()).unwrap_or_default();
+        let help_warnings = entry.as_ref().map_or_default(|entry| entry.help_warnings.clone());
         let _turn = self.turn.lock().await;
         self.begin().await;
         if let Some(entry) = entry {
             *lock(&self.entry) = entry;
         }
-        self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
+        self.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle().await;
         let mut task = self.take_task().await;
@@ -1202,7 +1209,7 @@ mod tests {
         let mut errors = Vec::new();
         record.take(Vec::new(), &mut errors);
         assert!(errors.is_empty(), "{errors:#?}");
-        let files: Vec<&str> = record.kept.get("m").map(|files| files.iter().map(|(path, _)| path.as_str()).collect()).unwrap_or_default();
+        let files: Vec<&str> = record.kept.get("m").map_or_default(|files| files.iter().map(|(path, _)| path.as_str()).collect());
         assert_eq!(files, ["a.png", "a@2x.png"]);
     }
 }

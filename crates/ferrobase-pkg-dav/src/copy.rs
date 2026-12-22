@@ -292,7 +292,7 @@ impl TreeCopy {
     /// The first step: the removal of the target row, the new folder row and the record of the COPY, in one transaction as
     /// the user. Then the walk below a removed folder starts.
     async fn write_root(&self, data: &PackageData) -> Result<(), Ended> {
-        let mut ops = self.removal.as_ref().map(|removal| removal.ops.clone()).unwrap_or_default();
+        let mut ops = self.removal.as_ref().map_or_default(|removal| removal.ops.clone());
         ops.push(DataOp::Insert { collection: self.entry.items.clone(), row: self.root_row.clone() });
         let (data, removal, record, now) = (data.clone(), self.removal.clone(), self.record.clone(), self.state.clock.now_ms());
         let (user, from, to) = (self.record.user.clone(), props_key(&self.entry, &self.source), props_key(&self.entry, &self.record.root));

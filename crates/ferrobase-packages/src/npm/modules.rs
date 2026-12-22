@@ -322,7 +322,7 @@ impl Modules {
             return false;
         };
         let entry = store.entry_dir(&integrity);
-        let stamp = entry.file_name().map(|hex| hex.to_string_lossy().into_owned()).unwrap_or_default();
+        let stamp = entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned());
         self.has_stamped_files(&format!("{}@{}", name.dir_part(), version.as_str()), &owned_parts(&name), &entry, &stamp)
     }
 
@@ -430,7 +430,7 @@ impl Modules {
             version: version.as_str().to_owned(),
             dir: format!("{}@{}", name.dir_part(), version.as_str()),
             parts: owned_parts(&name),
-            stamp: entry.file_name().map(|hex| hex.to_string_lossy().into_owned()).unwrap_or_default(),
+            stamp: entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned()),
             store: entry,
             links,
             npm: name,

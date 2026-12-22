@@ -1016,7 +1016,7 @@ impl TestAuth {
     /// The `users` changes that the writer gave so far (ruling R-f).
     #[must_use]
     pub fn user_changes(&self) -> Vec<UserChange> {
-        self.user_changes.lock().map(|changes| changes.clone()).unwrap_or_default()
+        self.user_changes.lock().map_or_default(|changes| changes.clone())
     }
 
     /// The address of the server.

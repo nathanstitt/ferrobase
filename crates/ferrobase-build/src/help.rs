@@ -362,11 +362,25 @@ fn order_of(value: &str) -> Result<i64, String> {
 /// `pkg.<package>.<key>` or `!pkg.<package>.<key>`, as written (ruling 29).
 fn hidden_when_of(value: &str) -> Result<String, String> {
     let text = scalar(value)?;
-    let form =
-        text.strip_prefix('!').unwrap_or(&text).strip_prefix("pkg.").and_then(|rest| rest.split_once('.')).is_some_and(|(package, key)| {
-            is_package_directory(package) && !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        });
+    let form = text
+        .strip_prefix('!')
+        .unwrap_or(&text)
+        .strip_prefix("pkg.")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(package, key)| is_package_directory(package) && is_setting_key(key));
     if form { Ok(text) } else { Err("the key hiddenWhen must be pkg.<package>.<key> or !pkg.<package>.<key>".to_string()) }
+}
+
+/// The short key of a package setting: 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (ruling 2 of
+/// plan mail-2). The same form is in `is_setting_key` of `ferrobase-packages` and `is_package_key` of `ferrobase-config`:
+/// neither crate is a dependency of this one, so a change of the form changes all three.
+fn is_setting_key(key: &str) -> bool {
+    key.len() <= 48
+        && key.split('.').count() <= 3
+        && key.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 /// `[a, "b c"]`: items split at the commas outside quotes, each trimmed and unquoted.

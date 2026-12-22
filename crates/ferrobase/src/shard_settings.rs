@@ -452,8 +452,7 @@ fn narrow_fetch(sources: &Sources, set: &BTreeMap<String, String>, registry: &Re
         return Ok(false);
     };
     let shard = crate::server_code_settings::ranges_from(&sources.supervisor_layers(set), registry, FETCH_ALLOW_CIDR)?
-        .map(|(ranges, _)| ranges)
-        .unwrap_or_default();
+        .map_or_default(|(ranges, _)| ranges);
     if let Some(wider) = ranges.iter().find(|range| !shard.iter().any(|outer| outer.contains(*range))) {
         let message = format!(
             "the key {FETCH_ALLOW_CIDR} in {} gives {wider}, which is in no range that the supervisor gives: an org may only narrow the ranges of the shard",

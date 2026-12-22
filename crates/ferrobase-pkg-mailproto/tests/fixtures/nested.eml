@@ -1,0 +1,109 @@
+Message-ID: <nested-1@example.test>
+Date: Tue, 15 Dec 2026 13:00:00 +0000
+From: Ann Example <ann@example.test>
+To: bob@example.test
+Subject: Nested 50 times
+MIME-Version: 1.0
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Content-Type: message/rfc822
+
+Subject: The innermost message
+
+The innermost body.

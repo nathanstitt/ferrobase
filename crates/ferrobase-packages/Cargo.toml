@@ -13,6 +13,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-js = { path = "../ferrobase-js" }
 # `PackageAuth` wraps the Basic verify handle of `Auth` (`package_auth.rs`, plan dav-1a, ruling 20).
 ferrobase-auth = { path = "../ferrobase-auth" }
+# `PackageAuth::verify_bearer` reads a token with the `Authenticator` of `ferrobase-auth` (plan mail-2, ruling 48).
+ferrobase-sync = { path = "../ferrobase-sync" }
 # `RustPackage::router` gives an axum `Router` (`rust_package.rs`).
 axum = { workspace = true }
 # `SeedContext::put` gives its work the transaction of the writer.
