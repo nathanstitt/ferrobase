@@ -1035,3 +1035,116 @@ async fn today_a_new_scale_file_of_a_used_asset_rebuilds() {
     assert_ne!(hash_of(&before), hash_of(&after), "the bundle has the old hash of the asset");
     h.stop().await;
 }
+
+/// Plan nb-g40, Task 5 (R12 at the session level): a scale file of a used asset is no module id; its `Delete` still
+/// reaches the engine, and the module of the asset no longer registers the scale.
+#[tokio::test]
+async fn a_deleted_scale_file_of_a_used_asset_rebuilds() {
+    let mut h = ios().await;
+    import_scaled(&mut h).await;
+    h.send_one(h.remove("assets/scaled@3x.png"));
+    let built = engine_event_of(&mut h, ClientPlatform::Ios).await;
+    match &built {
+        Event::Built { changed, .. } => assert_eq!(changed, &["assets/scaled@3x.png"]),
+        other => panic!("{other:?}"),
+    }
+    let after = registered_scaled(&h, &built).await;
+    assert!(after.contains("scales:[1],"), "{after}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 1 (guard of R11), red until Task 5: an import of a missing file under `public/` fails each engine;
+/// the new file repairs the iOS build.
+#[tokio::test]
+async fn a_missing_public_file_of_a_failed_load_rebuilds() {
+    let mut h = ios().await;
+    let home = h.read("app/index.tsx");
+    h.send_one(h.write("app/index.tsx", &format!("import fresh from '../public/fresh.png'\n{home}\nexport const freshAsset = fresh\n")));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:?}");
+    let created = copy_in(&h, "assets/pixel.png", "public/fresh.png");
+    assert_eq!(created.kind, ferrobase::dev::change::ChangeKind::Create);
+    h.send_one(created);
+    let built = engine_event_of(&mut h, ClientPlatform::Ios).await;
+    assert!(matches!(built, Event::Built { .. }), "{built:?}");
+    h.stop().await;
+}
+
+/// The `built` and `failed` events until the iOS `built` or `failed` event for which `last` is true (kept, last).
+async fn engine_events_until(h: &mut Harness, last: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let event = h.event().await;
+        if !matches!(event, Event::Built { .. } | Event::Failed { .. }) {
+            continue;
+        }
+        let ios =
+            matches!(&event, Event::Built { platform: ClientPlatform::Ios, .. } | Event::Failed { platform: ClientPlatform::Ios, .. });
+        let done = ios && last(&event);
+        seen.push(event);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// Plan nb-g40, Task 5 (R1): a file that no module uses gives no failed build of an engine; a later edit builds, and a
+/// failed import is still repaired by the new file that it names.
+#[tokio::test]
+async fn a_file_that_no_module_uses_gives_no_native_build_and_a_new_file_for_a_failed_import_builds() {
+    let mut h = ios().await;
+    h.send_one(h.write("native-lab/notes.md", "# note\n\nplain text\n"));
+    // The web event of the notes batch first, so that the next change is a batch of its own.
+    let mut seen = Vec::new();
+    loop {
+        let event = h.event().await;
+        let web =
+            matches!(&event, Event::Built { platform: ClientPlatform::Web, .. } | Event::Failed { platform: ClientPlatform::Web, .. });
+        if matches!(event, Event::Built { .. } | Event::Failed { .. }) {
+            seen.push(event);
+        }
+        if web {
+            break;
+        }
+    }
+    h.send_one(change_home(&h, "MARKER_AFTER_NOTES"));
+    seen.extend(engine_events_until(&mut h, |event| matches!(event, Event::Built { changed, .. } if changed == &["app/index.tsx"])).await);
+    assert!(!seen.iter().any(|event| matches!(event, Event::Failed { .. })), "{seen:#?}");
+    let (_, bundle) = h.bundle("ios").await;
+    assert!(bundle.contains("MARKER_AFTER_NOTES"), "the iOS bundle has not the edit");
+
+    let home = h.read("app/index.tsx");
+    let importing = format!(
+        "import {{ freshValue }} from '../lib/fresh-value'\n{home}\n(globalThis as Record<string, unknown>).freshValue = freshValue\n"
+    );
+    h.send_one(h.write("app/index.tsx", &importing));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:#?}");
+    h.send_one(h.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n"));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { .. })), "{events:#?}");
+    let (_, bundle) = h.bundle("ios").await;
+    assert!(bundle.contains("MARKER_FRESH_VALUE"), "the iOS bundle has not the repair");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R6): a class in a file that no module uses is an input of the native style module (the class
+/// scan reads the file), so its `Create` and its `Delete` make the style module again; the file does not reach the
+/// engine as an entry. No module change follows, which would make the style module again and hide a miss.
+#[tokio::test]
+async fn a_class_in_a_file_that_no_module_uses_reaches_the_native_style_module() {
+    let mut h = ios().await;
+    let (_, before) = h.bundle("ios").await;
+    assert!(!before.contains("2468ac"), "the fixture has the test's color");
+    h.send_one(h.write("lib/classes.md", "<p class=\"bg-[#2468ac]\"></p>\n"));
+    let seen = engine_events_until(&mut h, |_| true).await;
+    assert!(!seen.iter().any(|event| matches!(event, Event::Failed { .. })), "{seen:#?}");
+    let (_, with_class) = h.bundle("ios").await;
+    assert!(with_class.contains("#2468ac"), "the style module has not the new class");
+    h.send_one(h.remove("lib/classes.md"));
+    let seen = engine_events_until(&mut h, |_| true).await;
+    assert!(!seen.iter().any(|event| matches!(event, Event::Failed { .. })), "{seen:#?}");
+    let (_, without) = h.bundle("ios").await;
+    assert!(!without.contains("2468ac"), "the style module keeps the removed class");
+    h.stop().await;
+}

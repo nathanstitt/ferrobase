@@ -122,12 +122,19 @@ impl LinkMap {
     /// must change), else `path`.
     #[must_use]
     pub fn module_paths(&self, path: &Path, modules: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-        let through_links = self.0.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
-        let mut ids: Vec<PathBuf> = std::iter::once(path.to_path_buf()).chain(through_links).filter(|id| modules.contains(id)).collect();
+        let mut ids: Vec<PathBuf> = self.forms(path).into_iter().filter(|id| modules.contains(id)).collect();
         if ids.is_empty() {
             ids.push(path.to_path_buf());
         }
         ids
+    }
+
+    /// The path `path` and each form of it through a link (plan nb-g40, R5): the real path first, then its path through
+    /// each link whose directory holds it.
+    #[must_use]
+    pub fn forms(&self, path: &Path) -> Vec<PathBuf> {
+        let through_links = self.0.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
+        std::iter::once(path.to_path_buf()).chain(through_links).collect()
     }
 }
 
@@ -741,6 +748,19 @@ mod tests {
         );
         let elsewhere = PathBuf::from("/w/app/lib/a.ts");
         assert_eq!(layout.module_paths(&elsewhere, &by_link), [elsewhere]);
+    }
+
+    /// Plan nb-g40, Task 5 (R5): a file of a linked package or of a companion root has its real form and its form through
+    /// the link; another file has its path only.
+    #[test]
+    fn forms_give_the_real_path_and_each_link_form() {
+        let links = layout().link_map();
+        let real = PathBuf::from("/w/linked/notes/lib/new.ts");
+        assert_eq!(links.forms(&real), [real.clone(), PathBuf::from("/w/app/packages/notes/lib/new.ts")]);
+        let companion = PathBuf::from("/w/companion/notes-client/lib/new.ts");
+        assert_eq!(links.forms(&companion), [companion.clone(), PathBuf::from("/w/app/node_modules/@acme/notes-client/lib/new.ts")]);
+        let elsewhere = PathBuf::from("/w/app/lib/a.ts");
+        assert_eq!(links.forms(&elsewhere), std::slice::from_ref(&elsewhere));
     }
 
     #[test]

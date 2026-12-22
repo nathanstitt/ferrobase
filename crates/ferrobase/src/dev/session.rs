@@ -50,6 +50,7 @@ use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, Na
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
 use super::lan::Lan;
+use super::missing::{self, CaseRule};
 use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
@@ -2978,27 +2979,28 @@ impl DevSession {
                 full = true;
                 Some(web.full_build().await.map_err(|error| error.diagnostics())?)
             } else {
-                // A `Delete` of a path that is no module of the engine (a directory with no known file below it, a
-                // file that no build read) is nothing for the engine: its build would scan the path as an entry and
-                // fail with "Cannot resolve entry module" (the correction after Task 15). So is a file of a native
-                // platform that is no module of the engine: the engine would scan it as an entry, and it would join the
-                // web build, which the production web build never does (`DevWeb::native_only`).
+                // As Metro's dev server, which builds only the files of its graph, the engine gets a path only when it
+                // is a module of the engine, or a path that a failed import of app code would have read (plan nb-g40,
+                // R1, `missing::pick`). The engine scans each other path as an entry: a file that no module uses would
+                // fail the build ("Cannot resolve entry module", a syntax error of a Markdown file) or join the web
+                // build, which production never does. A file of a native platform is never a web module
+                // (`DevWeb::native_only`, R9). A file of a package that comes from outside the app goes under the id
+                // that the engine has (its path through the link or its real path).
                 let modules = web.module_files();
-                // A file of a package that comes from outside the app is a module under its path through the link or
-                // under its real path: the change goes under the id that the engine has.
+                let missing = web.missing();
                 let links = self.layout.link_map();
-                let changes: Vec<FileChange> = classified
-                    .iter()
-                    .flat_map(|(change, c)| {
-                        links.module_paths(&change.path, &modules).into_iter().map(move |path| (FileChange { path, kind: change.kind }, c))
-                    })
-                    .filter(|(change, c)| {
-                        c.web
-                            && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))
-                    })
-                    .map(|(change, _)| change)
-                    .collect();
-                if changes.is_empty() { None } else { Some(web.change(&changes).await) }
+                let candidates: Vec<FileChange> = classified.iter().filter(|(_, c)| c.web).map(|(change, _)| change.clone()).collect();
+                let mut picked = missing::pick(&candidates, &modules, &|_: &Path| false, &missing, &links, CaseRule::default());
+                let (kept, native): (Vec<FileChange>, Vec<FileChange>) =
+                    picked.kept.into_iter().partition(|change| modules.contains(&change.path) || !DevWeb::native_only(&change.path));
+                picked.kept = kept;
+                picked.dropped.extend(native);
+                // A dropped `Create`, `Delete` or `package.json` change can change a resolution: the engine clears its
+                // resolver cache before its next task (R10).
+                if picked.drops_a_resolution() {
+                    web.note_dropped();
+                }
+                if picked.kept.is_empty() { None } else { Some(web.change(&picked.kept).await) }
             }
         };
         let mut css_files_changed = false;
