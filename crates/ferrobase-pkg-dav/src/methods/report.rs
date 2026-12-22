@@ -1,7 +1,7 @@
 //! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12). The file home and the root
 //! folder of an entry are not one scope, so they do not support it (403 `supported-report`), and no other report of a
 //! file resource exists in dav-2. A `Depth` other than `0` is 400 (RFC 6578 section 3.2). A CalDAV `calendar-query`
-//! goes to [`crate::caldav::query`].
+//! goes to [`crate::caldav::query`], a `calendar-multiget` to [`crate::caldav::multiget`].
 
 use axum::body::Body;
 use axum::http::HeaderMap;
@@ -41,9 +41,12 @@ pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Res
     let request = xml_body(state, body).await?;
     if let Some(RequestBody::Other { root: name, raw }) = &request
         && name.ns == NS_CALDAV
-        && name.local == "calendar-query"
     {
-        return crate::caldav::query::calendar_query(target, headers, raw).await;
+        match name.local.as_str() {
+            "calendar-query" => return crate::caldav::query::calendar_query(target, headers, raw).await,
+            "calendar-multiget" => return crate::caldav::multiget::calendar_multiget(target, headers, raw).await,
+            _ => {}
+        }
     }
     let Some(RequestBody::SyncCollection { token, level, limit, props }) = request else {
         return Err(match request {

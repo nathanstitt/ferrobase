@@ -10,9 +10,9 @@ use crate::dav_support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use dav_support::report::{instances, responses};
 use dav_support::{DavAnswer, DavApp, DavClient, hide_titled};
 use ferrobase_pkg_dav::object::etag::etag_of;
-use quick_xml::events::Event;
 use serde_json::{Value, json};
 
 const ANN: &str = "ann@example.test";
@@ -58,62 +58,6 @@ fn in_range(component: &str, start: &str, end: &str) -> String {
     )
 }
 
-/// The responses of a 207: each href with its `getetag` and its `calendar-data`, read by an XML reader (which changes a
-/// CRLF of the text to LF, as each client's reader does).
-fn responses(answer: &DavAnswer) -> BTreeMap<String, (Option<String>, Option<String>)> {
-    assert_eq!(answer.status, 207, "{}", shown(answer));
-    let xml = answer.xml();
-    let mut reader = quick_xml::Reader::from_str(&xml);
-    let mut out = BTreeMap::new();
-    let (mut href, mut etag, mut data) = (String::new(), None::<String>, None::<String>);
-    let mut open: Option<String> = None;
-    loop {
-        let event = reader.read_event().unwrap_or_else(|e| panic!("the answer is not XML: {e}\n{xml}"));
-        match event {
-            Event::Start(start) => {
-                let name = start.local_name().as_ref().to_string();
-                if ["href", "getetag", "calendar-data"].contains(&name.as_str()) {
-                    open = Some(name);
-                }
-            }
-            Event::End(end) => {
-                let name = end.local_name().as_ref().to_string();
-                if name == "response" {
-                    out.insert(std::mem::take(&mut href), (etag.take(), data.take()));
-                }
-                open = None;
-            }
-            Event::Text(text) => push_text(open.as_deref(), &text.xml10_content(), &mut href, &mut etag, &mut data),
-            Event::GeneralRef(reference) => {
-                let text = match reference.resolve_char_ref().unwrap_or_else(|e| panic!("a bad reference: {e}")) {
-                    Some(character) => character.to_string(),
-                    None => match &*reference {
-                        "lt" => "<".to_string(),
-                        "gt" => ">".to_string(),
-                        "amp" => "&".to_string(),
-                        "apos" => "'".to_string(),
-                        "quot" => "\"".to_string(),
-                        other => panic!("an unknown entity {other}"),
-                    },
-                };
-                push_text(open.as_deref(), &text, &mut href, &mut etag, &mut data);
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    out
-}
-
-fn push_text(open: Option<&str>, text: &str, href: &mut String, etag: &mut Option<String>, data: &mut Option<String>) {
-    match open {
-        Some("href") => href.push_str(text),
-        Some("getetag") => etag.get_or_insert_with(String::new).push_str(text),
-        Some("calendar-data") => data.get_or_insert_with(String::new).push_str(text),
-        _ => {}
-    }
-}
-
 /// The hrefs of the responses of a 207, as a set.
 fn hrefs(answer: &DavAnswer) -> BTreeSet<String> {
     responses(answer).into_keys().collect()
@@ -122,38 +66,6 @@ fn hrefs(answer: &DavAnswer) -> BTreeSet<String> {
 /// The set of the paths `names` of `calendar` in the home of `user`.
 fn set(user: &str, calendar: &str, names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| object(user, calendar, name)).collect()
-}
-
-/// The content lines of a text, unfolded.
-fn lines(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).filter(|line| !line.is_empty()) {
-        match (line.strip_prefix(' '), out.last_mut()) {
-            (Some(rest), Some(last)) => last.push_str(rest),
-            _ => out.push(line.to_string()),
-        }
-    }
-    out
-}
-
-/// The lines `DTSTART`, `RECURRENCE-ID` and `STATUS` of each VEVENT of a text, one string for each VEVENT.
-fn instances(text: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut current: Option<Vec<String>> = None;
-    for line in lines(text) {
-        match line.as_str() {
-            "BEGIN:VEVENT" => current = Some(Vec::new()),
-            "END:VEVENT" => out.extend(current.take().map(|parts| parts.join(" "))),
-            _ => {
-                if let Some(parts) = current.as_mut()
-                    && ["DTSTART", "RECURRENCE-ID", "STATUS"].iter().any(|name| line.starts_with(name))
-                {
-                    parts.push(line);
-                }
-            }
-        }
-    }
-    out
 }
 
 /// A web write of `ops` by `user`, which must pass.

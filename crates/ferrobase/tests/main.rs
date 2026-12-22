@@ -60,6 +60,7 @@ mod data_step;
 mod dav_cal_collections;
 mod dav_cal_example;
 mod dav_cal_get;
+mod dav_cal_multiget;
 mod dav_cal_put;
 mod dav_cal_query;
 mod dav_copymove;

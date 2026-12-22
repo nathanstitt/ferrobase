@@ -187,6 +187,16 @@ pub(crate) fn destination_path(headers: &HeaderMap, roots: &[String]) -> Result<
     let Some(value) = headers.get("destination").and_then(|value| value.to_str().ok()).map(str::trim) else {
         return Err(bad_destination());
     };
+    url_path(value, headers, roots)
+}
+
+/// The parsed path of an href of the request (the `Destination` header, a `DAV:href` of a body): an absolute URL of the
+/// host of the request, or an absolute path, below a root of `dav`.
+///
+/// # Errors
+/// 400 `dav_bad_destination` for a value that is no URL or path, or a bad segment; 502 `dav_cross_host` for another host;
+/// 502 `dav_cross_entry` for a path outside each root of `dav`.
+pub(crate) fn url_path(value: &str, headers: &HeaderMap, roots: &[String]) -> Result<DavPath, DavError> {
     let path = match value.strip_prefix('/') {
         Some(_) => value,
         None => {

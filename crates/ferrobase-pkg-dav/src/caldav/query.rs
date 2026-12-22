@@ -25,6 +25,7 @@ use calcard::icalendar::{
 };
 use calcard::{Entry, Parser};
 use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar};
+use ferrobase_packages::package_data::PackageData;
 
 use super::calendar_data::{DataRequest, data_request_of, render};
 use super::expand::{Caps, Expanded, Window, expand_in};
@@ -58,8 +59,20 @@ pub struct Budget {
     pub walk: usize,
 }
 
+impl Budget {
+    /// The full budget of one REPORT from the settings.
+    #[must_use]
+    pub fn of(settings: &crate::settings::DavSettings) -> Budget {
+        Budget {
+            hits: settings.max_expand_instances,
+            steps: settings.max_series_instances.saturating_mul(10),
+            walk: settings.max_series_instances,
+        }
+    }
+}
+
 /// 507 `number-of-matches-within-limits` (rulings 13, P6).
-fn too_many() -> DavError {
+pub(crate) fn too_many() -> DavError {
     DavError::Status { status: 507, precondition: Some(Precondition::dav("number-of-matches-within-limits")), code: "dav_query_too_large" }
 }
 
@@ -383,15 +396,19 @@ fn of_fault(error: DavError) -> Result<Tested, DavError> {
 
 /// The test of one text: the structure check, the parse, the filter and the `calendar-data` (spec 14.3 steps 2-4). The
 /// zones are found for each text (Task 4 `resolve_zones`: its VTIMEZONEs, the TZIDs it names and its sample year), so no
-/// text uses the zones of another. Gives the test, what the caller logs, and the budget left.
+/// text uses the zones of another. No filter (a multiget) matches each text; with no `calendar-data` either, the text is
+/// not parsed. Gives the test, what the caller logs, and the budget left.
 fn test_text(
     text: &[u8],
-    filter: &CompFilter,
+    filter: Option<&CompFilter>,
     data: Option<&DataRequest>,
     zone: Option<chrono_tz::Tz>,
     budget: Budget,
 ) -> Result<(Tested, Notes, Budget), DavError> {
     let none = Notes::default();
+    if filter.is_none() && data.is_none() {
+        return Ok((Tested::Yes(None), none, budget));
+    }
     let Ok(text) = std::str::from_utf8(text) else { return Ok((Tested::Unreadable, none, budget)) };
     if super::scan::scan(text).is_err() {
         return Ok((Tested::Unreadable, none, budget));
@@ -399,7 +416,11 @@ fn test_text(
     let Entry::ICalendar(ical) = Parser::new(text).entry() else { return Ok((Tested::Unreadable, none, budget)) };
     let (zones, _) = resolve_zones(&ical);
     let expander = Expander::new(&ical, &zones, zone, budget);
-    let tested = match evaluate(&ical, filter, &expander) {
+    let found = match filter {
+        Some(filter) => evaluate(&ical, filter, &expander),
+        None => Ok(true),
+    };
+    let tested = match found {
         Ok(false) => Tested::No,
         Ok(true) => match data {
             None => Tested::Yes(None),
@@ -452,93 +473,158 @@ pub async fn calendar_query(target: &Target<'_>, headers: &HeaderMap, raw: &str)
 async fn query_body_xml(target: &Target<'_>, calendar: &CalendarRef, path_user: &str, body: QueryBody) -> Result<String, DavError> {
     let Target { state, user, .. } = *target;
     let objects = ObjectEntry::of_calendar(&calendar.entry);
-    let data_name = PropName::new(NS_CALDAV, "calendar-data");
     let QueryBody { props, filter, data, zone } = body;
-    // `calendar-data` is answered here; the other properties by `prop_values`.
-    let (props, data) = match props {
-        PropRequest::Prop(names) => {
-            let wants_data = names.contains(&data_name);
-            let rest = names.into_iter().filter(|name| *name != data_name).collect();
-            (PropRequest::Prop(rest), if wants_data { Some(data.unwrap_or_default()) } else { None })
-        }
-        other => (other, None),
-    };
+    let (props, data) = split_data(props, data);
     let (filter, data) = (Arc::new(filter), Arc::new(data));
     let zone = zone.or_else(|| calendar.zone());
-    let settings = &state.settings;
-    let mut budget = Budget {
-        hits: settings.max_expand_instances,
-        steps: settings.max_series_instances.saturating_mul(10),
-        walk: settings.max_series_instances,
-    };
+    let mut budget = Budget::of(&state.settings);
     let data_handle = data_of(state, user)?;
-    let max_bytes = NonZeroU64::new(PAGE_BYTES).ok_or_else(crate::auth::server_error)?;
-    let base = candidates(&objects, &calendar.parent_id, &filter);
-    let order = [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }];
     let mut walker = Walker::default();
     let mut parts = multistatus_open();
-    let asked = Asked { target, calendar, path_user, objects: &objects, filter: &filter, data: &data, props: &props, zone };
-    // The first id of the next page: `id >= from` after a byte stop, `id > from` after a full page (P7).
-    let mut from: Option<(String, bool)> = None;
-    loop {
-        let mut terms = vec![base.clone()];
-        match &from {
-            Some((id, true)) => terms.push(Expr::Gte(field("id"), text(id))),
-            Some((id, false)) => terms.push(Expr::Gt(field("id"), text(id))),
-            None => {}
-        }
-        let (read, collection, page_filter, order) = (data_handle.clone(), objects.map.collection.clone(), Expr::And(terms), order.clone());
-        let page = blocking(move || {
-            read.find_within(&collection, Some(&page_filter), &order, PAGE_ROWS, max_bytes).map_err(|error| read_error(&error))
-        })
-        .await?;
-        let (count, stop) = (page.rows.len(), page.stop);
-        let last = page.rows.last().and_then(|row| text_of(row, "id")).map(str::to_string);
-        for row in page.rows {
+    let asked = Asked { target, calendar, path_user, objects: &objects, filter: Some(&filter), data: &data, props: &props, zone };
+    let mut pages = Pages::new(candidates(&objects, &calendar.parent_id, &filter));
+    while let Some(rows) = pages.next(&data_handle, &objects).await? {
+        for row in rows {
             let Some(part) = row_part(&asked, row, &mut budget, &mut walker).await? else { continue };
             if parts.len().saturating_add(part.len()) > ANSWER_BYTES {
                 return Err(too_many());
             }
             parts.push_str(&part);
         }
-        from = match (stop, last) {
-            (Some(stop), _) if count == 0 => {
-                tracing::warn!(event = "dav_row_too_large", entry = %objects.name, row = %stop.next, "a row is larger than a page of a query: it is left out");
-                Some((String::from(stop.next), false))
-            }
-            (Some(stop), _) => Some((String::from(stop.next), true)),
-            (None, Some(last)) if count == PAGE_ROWS => Some((last, false)),
-            _ => break,
-        };
     }
     walker.report("REPORT", &crate::locks::lock_path(target.path));
     Ok(parts)
 }
 
+/// The properties of a REPORT body and its `calendar-data` request: `calendar-data` is answered by the REPORT, the other
+/// properties by `prop_values`. The request is `None` when the body does not ask for `calendar-data`.
+pub(crate) fn split_data(props: PropRequest, data: Option<DataRequest>) -> (PropRequest, Option<DataRequest>) {
+    let data_name = PropName::new(NS_CALDAV, "calendar-data");
+    match props {
+        PropRequest::Prop(names) => {
+            let wants_data = names.contains(&data_name);
+            let rest = names.into_iter().filter(|name| *name != data_name).collect();
+            (PropRequest::Prop(rest), if wants_data { Some(data.unwrap_or_default()) } else { None })
+        }
+        other => (other, None),
+    }
+}
+
+/// The pages of the object rows that match a filter, read as the handle of the caller (P7): at most [`PAGE_ROWS`] rows
+/// and [`PAGE_BYTES`] stored bytes in one page, in id order. A row larger than a page alone is left out with a `warn`
+/// line `dav_row_too_large`.
+pub(crate) struct Pages {
+    base: Expr,
+    /// The first id of the next page: `id >= from` after a byte stop, `id > from` after a full page.
+    from: Option<(String, bool)>,
+    done: bool,
+}
+
+impl Pages {
+    /// The pages of the rows that match `base`.
+    pub(crate) fn new(base: Expr) -> Pages {
+        Pages { base, from: None, done: false }
+    }
+
+    /// The next page (it can be empty); `None` after the last page.
+    ///
+    /// # Errors
+    /// 503 for a stopped read; 500 for a fault of the storage.
+    pub(crate) async fn next(&mut self, data: &PackageData, objects: &ObjectEntry) -> Result<Option<Vec<Row>>, DavError> {
+        if self.done {
+            return Ok(None);
+        }
+        let max_bytes = NonZeroU64::new(PAGE_BYTES).ok_or_else(crate::auth::server_error)?;
+        let order = [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }];
+        let mut terms = vec![self.base.clone()];
+        match &self.from {
+            Some((id, true)) => terms.push(Expr::Gte(field("id"), text(id))),
+            Some((id, false)) => terms.push(Expr::Gt(field("id"), text(id))),
+            None => {}
+        }
+        let (read, collection, page_filter) = (data.clone(), objects.map.collection.clone(), Expr::And(terms));
+        let page = blocking(move || {
+            read.find_within(&collection, Some(&page_filter), &order, PAGE_ROWS, max_bytes).map_err(|error| read_error(&error))
+        })
+        .await?;
+        let (count, stop) = (page.rows.len(), page.stop);
+        let last = page.rows.last().and_then(|row| text_of(row, "id")).map(str::to_string);
+        self.from = match (stop, last) {
+            (Some(stop), _) if count == 0 => {
+                tracing::warn!(event = "dav_row_too_large", entry = %objects.name, row = %stop.next, "a row is larger than a page of a report: it is left out");
+                Some((String::from(stop.next), false))
+            }
+            (Some(stop), _) => Some((String::from(stop.next), true)),
+            (None, Some(last)) if count == PAGE_ROWS => Some((last, false)),
+            _ => {
+                self.done = true;
+                None
+            }
+        };
+        Ok(Some(page.rows))
+    }
+}
+
 /// What the test of each row needs of the request.
-struct Asked<'a> {
+pub(crate) struct Asked<'a> {
     /// The request.
-    target: &'a Target<'a>,
+    pub target: &'a Target<'a>,
     /// The calendar of the request.
-    calendar: &'a CalendarRef,
+    pub calendar: &'a CalendarRef,
     /// The user of the path (the hrefs of the answer).
-    path_user: &'a str,
+    pub path_user: &'a str,
     /// The objects of the calendar's entry.
-    objects: &'a ObjectEntry,
-    /// The filter.
-    filter: &'a Arc<CompFilter>,
+    pub objects: &'a ObjectEntry,
+    /// The filter; none (a multiget) matches each row.
+    pub filter: Option<&'a Arc<CompFilter>>,
     /// The `calendar-data` request, when the body asks for it.
-    data: &'a Arc<Option<DataRequest>>,
+    pub data: &'a Arc<Option<DataRequest>>,
     /// The other properties.
-    props: &'a PropRequest,
+    pub props: &'a PropRequest,
     /// The zone of a floating time.
-    zone: Option<chrono_tz::Tz>,
+    pub zone: Option<chrono_tz::Tz>,
+}
+
+impl Asked<'_> {
+    /// The path of the object `row` in the calendar of the request, at the user of the path.
+    pub(crate) fn path_of(&self, row: &Row) -> DavPath {
+        DavPath::CalObject {
+            user: self.path_user.to_string(),
+            entry: self.calendar.entry.name.clone(),
+            parent: self.calendar.parent_id.clone(),
+            href: self.objects.name_of(row),
+        }
+    }
+}
+
+/// The XML of the response of `href` with `propstats`: no propstat is a 200 status.
+pub(crate) fn response_of(href: String, propstats: Vec<PropStat>) -> String {
+    let response =
+        if propstats.is_empty() { MsResponse::Status { href, status: 200, error: None } } else { MsResponse::Props { href, propstats } };
+    response_xml(&response)
 }
 
 /// The response part of one candidate row, or `None` when it does not match or has no text. The row is dropped when its
 /// part is made.
-async fn row_part(asked: &Asked<'_>, mut row: Row, budget: &mut Budget, walker: &mut Walker) -> Result<Option<String>, DavError> {
-    let Asked { target, calendar, path_user, objects, filter, data, props, zone } = *asked;
+async fn row_part(asked: &Asked<'_>, row: Row, budget: &mut Budget, walker: &mut Walker) -> Result<Option<String>, DavError> {
+    let path = asked.path_of(&row);
+    let href = Href::of(asked.target.root, &path);
+    Ok(row_propstats(asked, &path, row, budget, walker).await?.map(|propstats| response_of(href, propstats)))
+}
+
+/// The propstats of one row at `path`, or `None` when it does not match or has no text (a text that does not parse, or
+/// whose times cannot be read, has its `warn` line). The row is dropped when its propstats are made.
+///
+/// # Errors
+/// 507 past the budget; the faults of the reads.
+pub(crate) async fn row_propstats(
+    asked: &Asked<'_>,
+    path: &DavPath,
+    mut row: Row,
+    budget: &mut Budget,
+    walker: &mut Walker,
+) -> Result<Option<Vec<PropStat>>, DavError> {
+    let Asked { target, calendar, objects, filter, data, props, zone, .. } = *asked;
     let id = text_of(&row, "id").unwrap_or_default().to_string();
     let text = match object_text(target.state, target.user, target.mapping, objects, calendar.zone(), &row).await {
         Ok(text) => text,
@@ -547,10 +633,10 @@ async fn row_part(asked: &Asked<'_>, mut row: Row, budget: &mut Budget, walker: 
         Err(error) => return Err(error),
     };
     row.remove(&objects.map.raw);
-    let (filter, data) = (filter.clone(), data.clone());
+    let (filter, data) = (filter.cloned(), data.clone());
     let (etag, length, bytes) = (text.etag, text.bytes.len(), text.bytes);
     let left = *budget;
-    let (tested, notes, left) = blocking(move || test_text(&bytes, &filter, data.as_ref().as_ref(), zone, left)).await?;
+    let (tested, notes, left) = blocking(move || test_text(&bytes, filter.as_deref(), data.as_ref().as_ref(), zone, left)).await?;
     *budget = left;
     if notes.alarm_capped {
         tracing::warn!(event = "dav_alarm_reach_capped", entry = %objects.name, row = %id, "an alarm reaches more than 366 days from its event: it matches no alarm range");
@@ -561,25 +647,18 @@ async fn row_part(asked: &Asked<'_>, mut row: Row, budget: &mut Budget, walker: 
     let calendar_data = match tested {
         Tested::No => return Ok(None),
         Tested::Unreadable => {
-            tracing::warn!(event = "dav_text_unreadable", entry = %objects.name, row = %id, "a stored text does not parse: the query leaves it out");
+            tracing::warn!(event = "dav_text_unreadable", entry = %objects.name, row = %id, "a stored text does not parse: the report leaves it out");
             return Ok(None);
         }
         Tested::Unexpandable => {
-            tracing::warn!(event = "dav_text_unexpandable", entry = %objects.name, row = %id, "the times of a stored text cannot be read: the query leaves it out");
+            tracing::warn!(event = "dav_text_unexpandable", entry = %objects.name, row = %id, "the times of a stored text cannot be read: the report leaves it out");
             return Ok(None);
         }
         Tested::Yes(calendar_data) => calendar_data,
     };
-    let path = DavPath::CalObject {
-        user: path_user.to_string(),
-        entry: calendar.entry.name.clone(),
-        parent: calendar.parent_id.clone(),
-        href: objects.name_of(&row),
-    };
-    let href = Href::of(target.root, &path);
     let known = Some((etag, length));
     let resource = Resource::CalObject(Box::new(calendar.clone()), row);
-    let mut propstats = prop_values_with(target, &path, &resource, props, walker, known).await?;
+    let mut propstats = prop_values_with(target, path, &resource, props, walker, known).await?;
     if let Some(calendar_data) = calendar_data {
         let value = (PropName::new(NS_CALDAV, "calendar-data"), PropValue::Text(calendar_data));
         match propstats.iter_mut().find(|propstat| propstat.status == 200) {
@@ -587,7 +666,5 @@ async fn row_part(asked: &Asked<'_>, mut row: Row, budget: &mut Budget, walker: 
             None => propstats.insert(0, PropStat { status: 200, props: vec![value], error: None }),
         }
     }
-    let response =
-        if propstats.is_empty() { MsResponse::Status { href, status: 200, error: None } } else { MsResponse::Props { href, propstats } };
-    Ok(Some(response_xml(&response)))
+    Ok(Some(propstats))
 }

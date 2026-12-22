@@ -2,6 +2,8 @@
 //! and a DAV client with Basic. Each `tests/dav_*.rs` file declares `mod common;` and `mod dav_support;`.
 //!
 //! Secrets: no password and no `Authorization` header goes into a panic message, a `Debug` output or the log of a test.
+pub mod report;
+
 use std::{collections::BTreeMap, io::Read as _, path::Path};
 
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
