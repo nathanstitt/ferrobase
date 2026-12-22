@@ -1,0 +1,222 @@
+//! The crate harness of `mailproto` (feature `test-support`, plan mail-2 ruling 34): a database with the core schema and
+//! the schema of the package, the files service, a test clock and a context of the package with its data, follow, seal,
+//! keyed hash and users handles. A test of the crate starts one harness for each test; no state is shared between tests.
+//!
+//! The database is the one of a `TestAuth` server of `ferrobase-auth` (the auth service gives the seal, the keyed hash and
+//! the users handles). The server makes the tables of the collections with the statements of the migration generator;
+//! the test `the_migration_is_what_the_generator_gives` of the binary proves that the collection part of `0001_mail.sql`
+//! is the same text. The harness then runs the private part of `0001_mail.sql`.
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ferrobase_auth::test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth};
+use ferrobase_data::files::{FileLimits, FileUrlKey, Files};
+use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::{
+    Authority, CollectionName, Database, DbError, NoServerCode, Op, PackageAccess, PackageName, Peers, Row, ServerCode, User, UserId, Value,
+};
+use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_packages::package_data::{DataParts, PackageData};
+use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
+use ferrobase_packages::rust_package::PackageContext;
+use zeroize::Zeroizing;
+
+use crate::DECL;
+
+/// The manager roles of a harness that [`MailHarness::start`] makes.
+pub const MANAGER_ROLES: &[&str] = &["owner", "admin"];
+
+/// The roles that the harness's auth settings know.
+const ROLES: &str = "owner,admin,member,guest";
+
+/// The manager marker of the compiled schema, as a JSON text (with its quotes).
+const MARKER: &str = "\"$managerRoles\"";
+
+/// The line that starts the private part of each section of `0001_mail.sql`.
+pub const PRIVATE_MARK: &str = "-- mailproto: the private tables, written by hand (spec 9.3, rulings 5 and 40)\n";
+
+/// The most bytes of one upload in the harness.
+const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The statements of the private tables: the private part of the `up` section of `0001_mail.sql`. Empty when the file
+/// has no such part (the test of the file then fails).
+#[must_use]
+pub fn private_up() -> &'static str {
+    let sql = DECL.migrations.first().map_or("", |file| file.sql);
+    let up = sql.split_once("-- down\n").map_or(sql, |(up, _)| up);
+    up.split_once(PRIVATE_MARK).map_or("", |(_, private)| private)
+}
+
+/// No secret has a value in the harness.
+struct NoSecrets;
+
+impl PackageSecrets for NoSecrets {
+    fn get(&self, _package: &PackageName, _key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        Ok(None)
+    }
+}
+
+/// A fixed MAC key of the signed file URLs.
+struct FixedUrlKey;
+
+impl FileUrlKey for FixedUrlKey {
+    fn file_url_mac(&self, _parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        Ok([7; 32])
+    }
+}
+
+/// The harness of one test: see the module text.
+pub struct MailHarness {
+    /// The auth server: the database, the auth service, the clock and the data directory.
+    auth: TestAuth,
+    /// The directory of the files service (mode 0700).
+    _files_dir: tempfile::TempDir,
+    cx: Arc<PackageContext>,
+    /// The role of each user that [`MailHarness::make_user`] made, by id.
+    roles: Mutex<BTreeMap<String, String>>,
+}
+
+impl std::fmt::Debug for MailHarness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailHarness").finish_non_exhaustive()
+    }
+}
+
+/// The settings of the package: the default of each key of the decl, then `hostname` and `outbound` (the required keys),
+/// then `settings`. A value of `settings` that is JSON is that value; another text is a JSON string.
+fn settings_map(settings: &[(&str, &str)]) -> BTreeMap<String, Option<serde_json::Value>> {
+    let mut map: BTreeMap<String, Option<serde_json::Value>> =
+        DECL.config.iter().map(|key| (key.key.to_string(), key.default.and_then(|text| serde_json::from_str(text).ok()))).collect();
+    map.insert("hostname".into(), Some(serde_json::json!("mx.example.test")));
+    map.insert("outbound".into(), Some(serde_json::json!("direct")));
+    for (key, value) in settings {
+        let value = serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String((*value).to_string()));
+        map.insert((*key).to_string(), Some(value));
+    }
+    map
+}
+
+impl MailHarness {
+    /// A harness with [`MANAGER_ROLES`] as the manager roles and `settings` as the settings of the package.
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn start(settings: &[(&str, &str)]) -> MailHarness {
+        MailHarness::start_with_managers(settings, MANAGER_ROLES).await
+    }
+
+    /// As [`MailHarness::start`], with `managers` as the manager roles (`auth.managerRoles`); an empty list makes no user
+    /// a manager.
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn start_with_managers(settings: &[(&str, &str)], managers: &[&str]) -> MailHarness {
+        let compiled = DECL.schema.expect("the decl has a schema");
+        let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
+        // The server fills the marker at start (plan mail-2, Task 1c); the harness fills it the same way.
+        let schema = compiled.replace(MARKER, &roles.join(","));
+        let mut patch = SettingsPatch::default().set("auth.roles", ROLES).app_package_schema(DECL.name, &schema);
+        if !managers.is_empty() {
+            patch = patch.set("auth.managerRoles", &managers.join(","));
+        }
+        let auth = TestAuth::start(patch).await;
+        let database = auth.database().clone();
+        database.with_writer(|conn| conn.execute_batch(private_up())).expect("the writer").expect("the private tables of 0001_mail.sql");
+        let files_dir = private_dir();
+        let limits =
+            FileLimits { max_upload_bytes: MAX_UPLOAD_BYTES, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
+        let files = Files::open(&files_dir.path().join("files"), database.clone(), Arc::new(FixedUrlKey), limits, TEST_PUBLIC_URL.into())
+            .expect("the files service");
+        let package = PackageName::parse(DECL.name).expect("the package name");
+        let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
+        let scope = PackageScope {
+            package: package.clone(),
+            private_tables: DECL.private_tables.iter().map(|table| table.to_ascii_lowercase()).collect(),
+            access: access.clone(),
+        };
+        let service = auth.auth().clone();
+        let cx = PackageContext::new(
+            package.clone(),
+            PackageDb::new(database.clone(), scope.clone()),
+            Arc::new(|| None),
+            settings_map(settings),
+            Arc::new(NoSecrets),
+            BTreeMap::new(),
+        )
+        .with_seal(PackageSeal::new(package.clone(), service.clone(), database.clone(), scope))
+        .with_mac(PackageMac::new(package.clone(), service.clone()))
+        .with_users(PackageUsers::new(package, service))
+        .with_follow(database.clone())
+        .with_data(DataParts {
+            database,
+            access,
+            code: Arc::new(|| Some(Arc::new(NoServerCode) as Arc<dyn ServerCode>)),
+            entries: Arc::new(|| None),
+            files: Some(Arc::new(files)),
+        });
+        MailHarness { auth, _files_dir: files_dir, cx: Arc::new(cx), roles: Mutex::default() }
+    }
+
+    /// The context of the package.
+    #[must_use]
+    pub fn cx(&self) -> &Arc<PackageContext> {
+        &self.cx
+    }
+
+    /// The database.
+    #[must_use]
+    pub fn database(&self) -> &Arc<Database> {
+        self.auth.database()
+    }
+
+    /// The test clock of the database.
+    #[must_use]
+    pub fn clock(&self) -> &ferrobase_sync::test_support::TestClock {
+        self.auth.clock()
+    }
+
+    /// Makes a `users` row with full authority: its id is `test_id(name)` (`name` has 1 to 12 bytes), with `role`.
+    ///
+    /// # Panics
+    /// When the write fails: this is a test helper.
+    pub fn make_user(&self, name: &str, role: &str) -> String {
+        let id = ferrobase_data::test_id(name);
+        let row: Row = [("id", Value::Text(id.clone())), ("name", Value::Text(name.into())), ("role", Value::Text(role.into()))]
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        let users = CollectionName::parse("users").expect("the users collection");
+        self.database().write_as(&Authority::Full, vec![Op::Insert { collection: users, row }]).expect("the user is written");
+        self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), role.into());
+        id
+    }
+
+    /// A data handle of `user` (an id of [`MailHarness::make_user`]), as server code that acts as the user: the rules,
+    /// the field rules and the guards apply.
+    ///
+    /// # Panics
+    /// When the harness did not make `user`, or the context has no data parts.
+    #[must_use]
+    pub fn as_user(&self, user: &str) -> PackageData {
+        let role = self.roles.lock().unwrap_or_else(PoisonError::into_inner).get(user).cloned().expect("a user of make_user");
+        self.cx.as_user(User::server(UserId::from(user), role)).expect("the data parts")
+    }
+
+    /// A data handle with full authority: no rule runs.
+    ///
+    /// # Panics
+    /// When the context has no data parts.
+    #[must_use]
+    pub fn system(&self) -> PackageData {
+        self.cx.system().expect("the data parts")
+    }
+}
+
+/// A temporary directory with mode 0700.
+fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("the mode of the directory");
+    dir
+}

@@ -6,6 +6,8 @@
 pub mod model;
 pub mod registries;
 pub mod settings;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::Router;
 use ferrobase_listen::{Conn, Handler, ListenLimits, Listener};
 use ferrobase_packages::manifest::ConfigType;
-use ferrobase_packages::rust::{CapabilitiesDecl, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
+use ferrobase_packages::rust::{CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext,
 };
@@ -45,8 +47,8 @@ pub const DECL: PackageDecl = PackageDecl {
     crate_name: env!("CARGO_PKG_NAME"),
     description: "SMTP, submission and IMAP for the mail of an app, with its domains, mailboxes and messages",
     peer_versions: &[],
-    schema: None,
-    migrations: &[],
+    schema: Some(include_str!("../schema.compiled.json")),
+    migrations: &[EmbeddedMigration { name: "0001_mail.sql", sql: include_str!("../migrations/0001_mail.sql") }],
     private_tables: &[
         "_mailproto_dkim_keys",
         "_mailproto_queue",

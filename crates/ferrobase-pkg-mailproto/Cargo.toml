@@ -10,10 +10,27 @@ publish = false
 [features]
 # The test seams of the binary (`ferrobase/test-support`). A release build has none of them. The tests of this crate turn
 # it on through the dev-dependency on the crate itself.
-test-support = []
+test-support = [
+    "dep:ferrobase-auth",
+    "ferrobase-auth/test-support",
+    "dep:ferrobase-data",
+    "ferrobase-data/test-support",
+    "dep:ferrobase-sync",
+    "ferrobase-sync/test-support",
+    "dep:tempfile",
+    "dep:zeroize",
+]
 
 # Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses.
 [dependencies]
+# The harness of the tests (`MailHarness`, feature `test-support`): the database, the files service, the auth service of a
+# `TestAuth` server, and the directory of the files.
+ferrobase-auth = { path = "../ferrobase-auth", optional = true }
+ferrobase-data = { path = "../ferrobase-data", optional = true }
+# The test clock of the `TestAuth` server.
+ferrobase-sync = { path = "../ferrobase-sync", optional = true }
+tempfile = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 ferrobase-packages = { path = "../ferrobase-packages" }
 # `RegistryDecl` and `ValueFault` of the four registries.
 ferrobase-js = { path = "../ferrobase-js" }
@@ -36,6 +53,10 @@ tempfile.workspace = true
 # The log line of a start with another context (tests/decl.rs).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 zeroize.workspace = true
+# `schema.ts` is built to its JSON in tests/schema.rs.
+ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
+# The body of a file that the harness stores (tests/rules.rs).
+bytes.workspace = true
 
 [[test]]
 name = "integration"

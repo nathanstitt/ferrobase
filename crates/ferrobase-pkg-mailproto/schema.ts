@@ -1,0 +1,421 @@
+import {
+    and,
+    bool,
+    collection,
+    core,
+    date,
+    defineSchema,
+    enumOf,
+    eq,
+    exists,
+    file,
+    inList,
+    int,
+    isNull,
+    json,
+    MANAGER_ROLES_MARKER,
+    ne,
+    not,
+    type Operand,
+    or,
+    real,
+    relation,
+    text,
+    user,
+} from '@ferrobase/client/schema'
+
+// The collections of the mail package `mailproto` (spec 9.1, 9.2 and 9.4; plan mail-2, rulings 7-11, 43, 44, 49, 53 and
+// 54). The rules decide who reads each message, so each rule is strict:
+//
+// - A member of a mailbox is a user with a `members` row of the mailbox, direct or through a group (ruling 8): two
+//   `exists`, the second with a join step on the core `group_members`. The join step counts 2, so one member test
+//   counts 3 of the limit of 8.
+// - In each pair of an `exists`, one side cannot be null (a required field, `id` or `user.id`), so that null never
+//   matches null.
+// - A manager is a user whose role is in `auth.managerRoles` (ruling 9). The server fills the marker at start. With an
+//   empty setting, no user is a manager.
+// - A field that only the server writes has the write rule `or()`, which no user passes. A collection with no write
+//   rule refuses each client write (only `system()` writes it).
+// - A user who is not signed in reads nothing. A guest reads no row of the shared lists (domains, addresses).
+
+/** A user whose role is a manager role. */
+const manager = () => inList(user.role, [MANAGER_ROLES_MARKER])
+
+/** A signed-in user who is not a guest. */
+const notAGuest = () => ne(user.role, 'guest')
+
+/** The write rule of a field that only the server writes: no user passes it. */
+const serverOnly = { write: () => or() }
+
+/** A user with a direct `members` row of `mailbox`, or a row of a group of the user; with `role`, only rows of that role. */
+function memberOf(mailbox: Operand, role?: 'owner' | 'member') {
+    return or(
+        exists(members, (m) => and(eq(m.mailbox, mailbox), eq(m.user, user.id), ...roleIs(m.role, role))),
+        exists(members, (m) => and(eq(m.mailbox, mailbox), ...roleIs(m.role, role)), {
+            through: [core.group_members, (g, m) => and(eq(g.group_id, m.group_id), eq(g.user, user.id))],
+        })
+    )
+}
+
+/** The pair of a role test: none with no role. */
+function roleIs(field: Operand, role?: 'owner' | 'member') {
+    return role === undefined ? [] : [eq(field, role)]
+}
+
+/** Exactly one of two fields holds a value. */
+function exactlyOne(a: Operand, b: Operand) {
+    return or(and(not(isNull(a)), isNull(b)), and(isNull(a), not(isNull(b))))
+}
+
+/** A manager, or an owner of `mailbox` when `mailbox` is a shared mailbox (an address of a shared mailbox). */
+function managerOrSharedOwner(mailbox: Operand) {
+    return or(manager(), and(memberOf(mailbox, 'owner'), exists(mailboxes, (b) => and(eq(b.id, mailbox), eq(b.kind, 'shared')))))
+}
+
+const domains = collection({
+    fields: {
+        name: text({ required: true, unique: true }),
+        status: enumOf(['pending', 'active', 'failing'], { required: true, default: 'pending' }),
+        checks: json(),
+        checked_at: date(),
+        coverage: enumOf(['everyone', 'groups', 'manual'], { required: true, default: 'everyone' }),
+        inbound: bool({ required: true, default: true }),
+        outbound: bool({ required: true, default: true }),
+    },
+    rules: {
+        read: notAGuest,
+        create: manager,
+        update: manager,
+        delete: manager,
+    },
+    fieldRules: {
+        // The server checks the DNS of a domain; a client cannot mark a domain as checked.
+        status: serverOnly,
+        checks: serverOnly,
+        checked_at: serverOnly,
+        // A checked domain keeps its name: a new name needs a new check. A new row has the status `pending`.
+        name: { write: (row) => eq(row.status, 'pending') },
+    },
+})
+
+const domain_groups = collection({
+    fields: {
+        domain: relation('domains', { required: true, onDelete: 'cascade' }),
+        group_id: relation('user_groups', { required: true, onDelete: 'cascade' }),
+    },
+    indexes: [{ fields: ['domain', 'group_id'], unique: true }, { fields: ['group_id'] }],
+    rules: {
+        read: notAGuest,
+        create: manager,
+        update: manager,
+        delete: manager,
+    },
+})
+
+const mailboxes = collection({
+    fields: {
+        // A client can only make a shared mailbox: the server makes the personal ones.
+        kind: enumOf(['personal', 'shared'], { required: true, default: 'shared' }),
+        name: text(),
+        display_name: text(),
+        owner: relation('users', { onDelete: 'cascade' }),
+        quota_bytes: int(),
+        used_bytes: int({ required: true, default: 0 }),
+        message_count: int({ required: true, default: 0 }),
+    },
+    indexes: [{ fields: ['owner'] }],
+    rules: {
+        read: (row) => memberOf(row.id),
+        create: (row) => and(manager(), eq(row.kind, 'shared')),
+        update: manager,
+        delete: (row) => and(manager(), eq(row.kind, 'shared')),
+    },
+    fieldRules: {
+        kind: serverOnly,
+        owner: serverOnly,
+        used_bytes: serverOnly,
+        message_count: serverOnly,
+    },
+})
+
+const members = collection({
+    fields: {
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        user: relation('users', { onDelete: 'cascade' }),
+        group_id: relation('user_groups', { onDelete: 'cascade' }),
+        role: enumOf(['owner', 'member', 'reader'], { required: true }),
+    },
+    indexes: [{ fields: ['mailbox', 'user', 'group_id'], unique: true }, { fields: ['group_id'] }, { fields: ['user'] }],
+    rules: {
+        read: (row) => memberOf(row.mailbox),
+        create: (row) => and(or(manager(), memberOf(row.mailbox, 'owner')), exactlyOne(row.user, row.group_id)),
+        // The last-owner guard (ruling 10). An update runs on the stored row and on the new row, and in an update an
+        // `exists` on this collection leaves out the row itself: so another owner row of the mailbox must exist, before
+        // and after. The new-row check also stops a move of the row to a mailbox that the caller does not own.
+        update: (row) =>
+            and(
+                or(manager(), memberOf(row.mailbox, 'owner')),
+                exists(members, (m) => and(eq(m.mailbox, row.mailbox), eq(m.role, 'owner'))),
+                exactlyOne(row.user, row.group_id)
+            ),
+        // An owner row is changed to another role first (which needs another owner), then deleted.
+        delete: (row) => and(or(manager(), memberOf(row.mailbox, 'owner')), ne(row.role, 'owner')),
+    },
+})
+
+const addresses = collection({
+    fields: {
+        // Lower case; `*` is the catch-all.
+        local_part: text({ required: true }),
+        domain: relation('domains', { required: true, onDelete: 'cascade' }),
+        mailbox: relation('mailboxes', { onDelete: 'cascade' }),
+        group_id: relation('user_groups', { onDelete: 'cascade' }),
+        source: enumOf(['manual', 'rule'], { required: true, default: 'manual' }),
+    },
+    indexes: [{ fields: ['local_part', 'domain'], unique: true }, { fields: ['mailbox'] }, { fields: ['group_id'] }],
+    rules: {
+        read: notAGuest,
+        create: (row) => and(managerOrSharedOwner(row.mailbox), exactlyOne(row.mailbox, row.group_id)),
+        // The rows of coverage (`rule`) are the reconciler's (ruling 11): no client changes or deletes one.
+        update: (row) => and(eq(row.source, 'manual'), managerOrSharedOwner(row.mailbox), exactlyOne(row.mailbox, row.group_id)),
+        delete: (row) => and(eq(row.source, 'manual'), managerOrSharedOwner(row.mailbox)),
+    },
+    fieldRules: {
+        // Only the reconciler writes `rule` (ruling 11).
+        source: serverOnly,
+    },
+})
+
+const profiles = collection({
+    fields: {
+        user: relation('users', { required: true, unique: true, onDelete: 'cascade' }),
+        email_name: text({ unique: true }),
+        inbox: relation('mailboxes', { onDelete: 'setNull' }),
+        default_identity: relation('identities', { onDelete: 'setNull' }),
+        notify: enumOf(['all', 'off'], { required: true, default: 'all' }),
+    },
+    rules: {
+        read: (row) => or(eq(row.user, user.id), manager()),
+        // The default identity is one of the user's own identities.
+        update: (row) =>
+            and(
+                or(eq(row.user, user.id), manager()),
+                or(isNull(row.default_identity), exists(identities, (i) => and(eq(i.id, row.default_identity), eq(i.user, row.user))))
+            ),
+    },
+    fieldRules: {
+        user: serverOnly,
+        inbox: serverOnly,
+        email_name: { write: manager },
+        default_identity: { write: (row) => eq(row.user, user.id) },
+        notify: { write: (row) => eq(row.user, user.id) },
+    },
+})
+
+/** The user writes for themself, the address belongs to `mailbox`, and the user is an owner or a member of it. */
+function ownIdentity(row: { user: Operand; address: Operand; mailbox: Operand }) {
+    return and(
+        eq(row.user, user.id),
+        exists(addresses, (a) => and(eq(a.id, row.address), eq(a.mailbox, row.mailbox))),
+        or(memberOf(row.mailbox, 'owner'), memberOf(row.mailbox, 'member'))
+    )
+}
+
+const identities = collection({
+    fields: {
+        user: relation('users', { required: true, onDelete: 'cascade' }),
+        address: relation('addresses', { required: true, onDelete: 'cascade' }),
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        display_name: text(),
+    },
+    indexes: [{ fields: ['user', 'address'], unique: true }],
+    rules: {
+        read: (row) => eq(row.user, user.id),
+        create: ownIdentity,
+        update: ownIdentity,
+        delete: (row) => eq(row.user, user.id),
+    },
+})
+
+const folders = collection({
+    fields: {
+        user: relation('users', { required: true, onDelete: 'cascade' }),
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        name: text({ required: true }),
+        special: enumOf(['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash']),
+        subscribed: bool({ required: true, default: true }),
+    },
+    indexes: [
+        { fields: ['user', 'mailbox', 'name'], unique: true },
+        { fields: ['user', 'mailbox', 'special'], unique: true },
+    ],
+    rules: {
+        read: (row) => eq(row.user, user.id),
+        // The special folders are the server's (ruling 7). A user makes a folder only in a mailbox of which it is a member.
+        create: (row) => and(eq(row.user, user.id), isNull(row.special), memberOf(row.mailbox)),
+        update: (row) => and(eq(row.user, user.id), isNull(row.special), memberOf(row.mailbox)),
+        delete: (row) => and(eq(row.user, user.id), isNull(row.special)),
+    },
+    fieldRules: {
+        special: serverOnly,
+    },
+})
+
+const threads = collection({
+    fields: {
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        subject: text(),
+        snippet: text(),
+        latest_at: date(),
+        message_count: int({ required: true, default: 0 }),
+        has_attachments: bool({ required: true, default: false }),
+        participants: text(),
+    },
+    indexes: [{ fields: ['mailbox', 'latest_at'] }],
+    rules: {
+        read: (row) => memberOf(row.mailbox),
+    },
+})
+
+const messages = collection({
+    fields: {
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        thread: relation('threads', { required: true, onDelete: 'cascade' }),
+        raw: file({ required: true }),
+        size: int({ required: true }),
+        direction: enumOf(['in', 'out', 'draft'], { required: true }),
+        message_id: text(),
+        in_reply_to: text(),
+        // `references` is an SQLite keyword (ruling 43).
+        reference_ids: text(),
+        subject: text(),
+        from_name: text(),
+        from_address: text(),
+        reply_to: text(),
+        to_text: text(),
+        cc_text: text(),
+        date: date(),
+        received_at: date({ required: true }),
+        snippet: text(),
+        has_attachments: bool({ required: true, default: false }),
+        parts: json(),
+        auth: json(),
+        verdict: text(),
+        score: real(),
+        envelope_from: text(),
+        delivered_to: relation('addresses', { onDelete: 'setNull' }),
+        sent_by: relation('users', { onDelete: 'setNull' }),
+        html: file(),
+        html_version: int(),
+        body_text: text(),
+        attachment_text: text(),
+    },
+    indexes: [
+        { fields: ['mailbox', 'message_id'] },
+        { fields: ['thread', 'date'] },
+        { fields: ['mailbox', 'received_at'] },
+        { fields: ['raw'] },
+    ],
+    search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },
+    rules: {
+        read: (row) => memberOf(row.mailbox),
+    },
+})
+
+const states = collection({
+    fields: {
+        message: relation('messages', { required: true, onDelete: 'cascade' }),
+        user: relation('users', { required: true, onDelete: 'cascade' }),
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        thread: relation('threads', { required: true, onDelete: 'cascade' }),
+        folder: relation('folders', { required: true, onDelete: 'cascade' }),
+        // `<user>:<mailbox>`, set by the server: the watched scope of the virtual folders.
+        user_mailbox: text({ required: true }),
+        seen: bool({ required: true, default: false }),
+        flagged: bool({ required: true, default: false }),
+        answered: bool({ required: true, default: false }),
+        draft: bool({ required: true, default: false }),
+        deleted: bool({ required: true, default: false }),
+        // Names with one space between, at most 32.
+        keywords: text({ required: true, default: '' }),
+        received_at: date({ required: true }),
+    },
+    indexes: [
+        { fields: ['message', 'user'], unique: true },
+        { fields: ['folder', 'received_at'] },
+        { fields: ['user', 'thread'] },
+        { fields: ['user_mailbox'] },
+    ],
+    rules: {
+        read: (row) => eq(row.user, user.id),
+        // A field rule cannot use `exists`, so the folder check is here (ruling 54). It runs on the stored row and on the
+        // new row: the folder is one of the user's own, of the same mailbox.
+        update: (row) =>
+            and(eq(row.user, user.id), exists(folders, (f) => and(eq(f.id, row.folder), eq(f.user, user.id), eq(f.mailbox, row.mailbox)))),
+    },
+    fieldRules: {
+        message: serverOnly,
+        user: serverOnly,
+        mailbox: serverOnly,
+        thread: serverOnly,
+        user_mailbox: serverOnly,
+        received_at: serverOnly,
+    },
+})
+
+const thread_states = collection({
+    fields: {
+        thread: relation('threads', { required: true, onDelete: 'cascade' }),
+        user: relation('users', { required: true, onDelete: 'cascade' }),
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        latest_at: date(),
+        unread: int({ required: true, default: 0 }),
+        total: int({ required: true, default: 0 }),
+        flagged: int({ required: true, default: 0 }),
+        // The special names of the folders that hold the user's messages of the thread.
+        folders: text({ required: true, default: '' }),
+    },
+    indexes: [
+        { fields: ['thread', 'user'], unique: true },
+        { fields: ['user', 'mailbox', 'latest_at'] },
+    ],
+    rules: {
+        read: (row) => eq(row.user, user.id),
+    },
+})
+
+const deliveries = collection({
+    fields: {
+        message: relation('messages', { required: true, onDelete: 'cascade' }),
+        mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
+        recipient: text({ required: true }),
+        status: enumOf(['queued', 'sent', 'delivered', 'deferred', 'bounced', 'complaint', 'refused'], { required: true }),
+        // The enhanced status code.
+        code: text(),
+        // At most 500 characters.
+        detail: text(),
+        attempts: int({ required: true, default: 0 }),
+        next_at: date(),
+        updated_at: date(),
+    },
+    indexes: [{ fields: ['message', 'recipient'], unique: true }, { fields: ['mailbox'] }],
+    rules: {
+        read: (row) => memberOf(row.mailbox),
+    },
+})
+
+export default defineSchema({
+    domains,
+    domain_groups,
+    mailboxes,
+    members,
+    addresses,
+    profiles,
+    identities,
+    folders,
+    threads,
+    messages,
+    states,
+    thread_states,
+    deliveries,
+})
