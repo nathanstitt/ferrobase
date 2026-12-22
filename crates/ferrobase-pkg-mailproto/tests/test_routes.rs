@@ -7,7 +7,6 @@
 //! "refused" case has a twin that passes.
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -17,9 +16,8 @@ use ferrobase_data::{Row, Value, test_id};
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::http::routes;
 use ferrobase_pkg_mailproto::test_support::MailHarness;
+use ferrobase_sync::test_support::HANG_GUARD;
 use tower::ServiceExt as _;
-
-const HANG_GUARD: Duration = Duration::from_secs(60);
 
 const MAILBOXES: &str = "mailproto/mailboxes";
 const MEMBERS: &str = "mailproto/members";
@@ -102,6 +100,10 @@ async fn deliver_is_for_loopback_only() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{peer:?}: {body}");
         assert_eq!(body["error"]["code"], "not_found", "{peer:?}");
     }
+    // A bad verdict from a peer that is not loopback gets the same 404: the query is read after the peer check.
+    let bogus = "/api/mailproto/_test/deliver/x?verdict=bogus";
+    let (status, body) = fx.call("POST", bogus, fixture_bytes("plain.eml"), Some("192.0.2.7:4000")).await;
+    assert_eq!((status, &body["error"]["code"]), (StatusCode::NOT_FOUND, &serde_json::json!("not_found")), "{bogus}: {body}");
     assert_eq!(fx.messages(), Vec::<String>::new(), "a refused request stores nothing");
     assert!(jobs.try_recv().is_err(), "a refused request sends no id");
 
