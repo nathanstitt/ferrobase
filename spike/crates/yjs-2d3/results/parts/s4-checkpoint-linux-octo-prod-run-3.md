@@ -1,0 +1,3255 @@
+## S4 checkpoint part `octo-prod-run-3`
+
+- Started: 2026-12-22T13:07:33Z
+- Commit: 899ab882acd4ecc546f7350e9bed038b67425e44
+- Command (the binary and its arguments): `spike/target/release/yjs-2d3 s4-checkpoint octo-prod --run 3`
+- Host: brokkr
+- CPU: Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz (24 cores)
+- Memory: 81 GiB
+- OS: Linux 6.12.121+deb13-amd64
+- File system of the databases: /dev/sda7 ext4 rw,relatime
+- Disks: sda 1 QEMU HARDDISK  400G; sr0 1 QEMU DVD-ROM   755M
+- Load at the start: 07:07:33 up 12 days,  8:28,  3 users,  load average: 1.18, 1.48, 2.73
+
+Engine octo-prod (the production `ReadLimits`). 100 rooms typing (20ms per batch per room), rows each 5ms, search rows each 20ms, 17 MB room 17001915 bytes, 10s warm-up, 120s measured. Latency from the arrival at the queue to the commit return. The controlled arms: a PASSIVE checkpoint on the task's own connection after a commit that leaves at least 1000 frames; `controlled-restart` also runs a RESTART checkpoint at 4000 frames.
+
+Arm order of this run: controlled-restart, control, controlled-passive.
+
+Limits of this measurement:
+- The channel from the WAL hook to the checkpoint task is a static (`CHECKPOINT_SIGNAL`), because the WAL hook of rusqlite 0.37 takes a `fn` pointer with no data; accepted for the spike only, and Task 6 must not copy it (no process-wide state).
+- The proof that the writer runs no checkpoint rests on a rule of SQLite: `sqlite3_wal_hook` replaces the hook of `sqlite3_wal_autocheckpoint` (the auto-checkpoint is itself a WAL hook), and the last call wins. So each arm sets `wal_autocheckpoint` before the spike's hook goes on; with the hook on, only the hook can checkpoint in a commit, and it counts each one: the check is that the writer's commits ran 0. SQLite reads `wal_autocheckpoint` as 0 while the spike's hook is on, so the read-back after the load is 0 in every arm and proves nothing alone.
+- A run with more than 3,000 checkpoints lists one line per second and the 20 longest, not each checkpoint; each RESTART is listed in full.
+- The stop round of the WAL ceiling (fact B1) is read from the WAL file size, not seen: a round can start only after a commit that finds the file above the ceiling.
+- The load ends early when the WAL file passes 1 GiB (the 2 GiB probe rule); such a run has a shorter window, no compaction if the cut came first, and its WAL row fails. Its arm row says "ended early", and its latencies are kept out of the ranges over the runs.
+- At a RESTART from s to e: (a) the blocked BEGIN is the largest `began - called` of a Yjs append transaction called before e that began after s; the BEGIN of a row write is inside `Database::write` and is not timed. (b) is the largest latency, from the arrival, of the appends that arrived in [s, e]; it holds the queue behind the writer too, not only the RESTART. (c) says whether a write ran at s; then the RESTART first waited for it (busy handler), and its time holds that wait. None of these is a wait measured inside SQLite. The S4CPRUN number and the range over the runs are (b), of each RESTART of the run, the warm-up too.
+
+#### controlled-restart (position 1 of the run)
+
+- Appends, from the arrival at the queue: count 600000, p50 0.192 ms, p99 8.407 ms, p99.9 11.350 ms, max 110.635 ms, mean 0.528 ms (sent 650000, mean update 200 bytes)
+- Appends, from the scheduled tick (also the late wake-up of the thread): count 600000, p50 0.266 ms, p99 8.938 ms, p99.9 57.549 ms, max 110.747 ms, mean 0.691 ms
+- Writer append transaction (commit) time: count 591856, p50 0.142 ms, p99 0.650 ms, p99.9 3.651 ms, max 104.382 ms, mean 0.170 ms
+- Machine load (129 samples, 1 a second): load average max 1.5 (limit 12.0 = 24 cores / 2); other build processes max 0 {}; valid. Load average each second: 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.1 1.1 1.1 1.1 1.1 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.3 1.3 1.3 1.3 1.3 1.2 1.2 1.2 1.2 1.2 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.4 1.4 1.4 1.4 1.4 1.3 1.3 1.3 1.3 1.3 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.4 1.3 1.3 1.3 1.3 1.3 1.5 1.5 1.5 1.5 1.5 1.4 1.4 1.4 1.4 1.4 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.4 1.4 1.4 1.4 1.5 1.5 1.5 1.5 1.5 1.4 1.4 1.4 1.4 1.4 1.5 1.5 1.5 1.5 1.5 1.5 1.5 1.5
+- Yjs writer: 591856 transactions, 650020 batches, largest transaction 100 batches, failed transactions 0; longest append transaction 104.4 ms, transactions over 50 ms 3
+- Row writes (`Database::write`, plain collection, row about 301 bytes): sent 26000; count 24000, p50 0.281 ms, p99 6.979 ms, p99.9 9.208 ms, max 100.468 ms, mean 0.503 ms
+- Search writes (collection with a search index, row about 1033 bytes): sent 6500; count 6000, p50 0.555 ms, p99 8.122 ms, p99.9 12.457 ms, max 95.762 ms, mean 0.813 ms
+- Compaction of the 17 MB room: state 17002120 bytes; encode 28.1 ms; commit 78.3 ms; pruned 20 rows; log rows after 0
+- WAL largest 28.77 MiB ; each second (MiB): 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8 28.8
+- Resident memory, database open, 0 rooms: 47.83 MiB
+- Resident memory, 100 rooms, empty documents: 48.23 MiB
+- Resident memory, 100 rooms + the 17 MB room: 86.07 MiB
+- Resident memory, 100 rooms after the load: 276.90 MiB
+- PRAGMA synchronous at the open: 1
+- PRAGMA synchronous after the load: 1
+- Stall analysis (Task 4c):
+  - Append transactions in the window: 545667. Phases (p50 / p99 / max): queue (oldest batch) p50 0.014 ms / p99 0.482 ms / max 106.889 ms; data-writer wait p50 0.042 ms / p99 0.527 ms / max 103.781 ms; Yjs SQL p50 0.044 ms / p99 0.095 ms / max 1.701 ms; commit p50 0.050 ms / p99 0.106 ms / max 1.515 ms; pick-up to return p50 0.142 ms / p99 0.650 ms / max 104.382 ms.
+  - Room lock wait per typing batch (in the window): count 600000, p50 0.000 ms, p99 0.000 ms, p99.9 0.000 ms, max 0.028 ms, mean 0.000 ms.
+  - WAL (the checkpoint task on its own connection, PASSIVE, and RESTART from 4000 frames, asked by the writer's WAL hook; the writer's auto-checkpoint is off, at 1000 frames): 624358 commits seen, largest WAL 7323 frames; 151803 checkpoints in all, 139545 in the window (count 139545, p50 0.471 ms, p99 3.329 ms, p99.9 4.951 ms, max 200.669 ms, mean 0.537 ms), 0 gave an error or busy.
+    - checkpoint at 60.107 s: 200.669 ms (4199 frames; RESTART, by the task; log 7323, checkpointed 7323)
+    - checkpoint at 20.740 s: 88.536 ms (1162 frames; PASSIVE, by the task; log 1162, checkpointed 1162)
+    - checkpoint at 41.945 s: 48.001 ms (4011 frames; RESTART, by the task; log 4011, checkpointed 4011)
+    - checkpoint at 39.275 s: 33.732 ms (4019 frames; RESTART, by the task; log 4019, checkpointed 4019)
+    - checkpoint at 2.088 s: 19.294 ms (1001 frames; PASSIVE, by the task; log 1001, checkpointed 1001)
+  - Compaction job on the Yjs writer task: start 60.001 s, room lock after 0.000 ms, encode 28.130 ms, commit 78.234 ms (end 60.107 s).
+  - The 10 longest append transactions (pick-up to return) and what ran then:
+    - 104.382 ms at 60.211 s: 1 batches; queue 0.013 ms, data-writer wait 103.781 ms, Yjs SQL 0.072 ms, commit 0.528 ms; 1 WAL checkpoint(s) (1 RESTART, by the task), longest 200.669 ms (4199 frames; RESTART, by the task); 2 row writes (1 search), longest 100.468 ms; WAL 7294 frames (file 17.8 MiB); pressure in that second cpu 9 / io 44 / io full 44 / memory 0 ms, load 1.4
+    - 54.611 ms at 41.945 s: 1 batches; queue 0.017 ms, data-writer wait 54.462 ms, Yjs SQL 0.080 ms, commit 0.068 ms; 1 WAL checkpoint(s) (1 RESTART, by the task), longest 48.001 ms (4011 frames; RESTART, by the task); 3 row writes (1 search), longest 54.466 ms; WAL 3970 frames (file 17.8 MiB); pressure in that second cpu 14 / io 75 / io full 75 / memory 0 ms, load 1.3
+    - 54.142 ms at 39.275 s: 1 batches; queue 0.013 ms, data-writer wait 53.539 ms, Yjs SQL 0.068 ms, commit 0.534 ms; 1 WAL checkpoint(s) (1 RESTART, by the task), longest 33.732 ms (4019 frames; RESTART, by the task); 2 row writes (1 search), longest 54.194 ms; WAL 3860 frames (file 17.8 MiB); pressure in that second cpu 14 / io 74 / io full 73 / memory 0 ms, load 1.3
+    - 18.905 ms at 17.538 s: 1 batches; queue 0.013 ms, data-writer wait 18.368 ms, Yjs SQL 0.049 ms, commit 0.486 ms; 1 WAL checkpoint(s) (1 RESTART, by the task), longest 10.288 ms (4007 frames; RESTART, by the task); 2 row writes (1 search), longest 17.290 ms; WAL 3854 frames (file 17.8 MiB); pressure in that second cpu 13 / io 57 / io full 56 / memory 0 ms, load 1.3
+    - 13.350 ms at 112.860 s: 1 batches; queue 0.017 ms, data-writer wait 12.806 ms, Yjs SQL 0.318 ms, commit 0.225 ms; 3 WAL checkpoint(s) (3 PASSIVE, by the task), longest 5.678 ms (3747 frames; PASSIVE, by the task); 3 row writes (1 search), longest 12.456 ms; WAL 3717 frames (file 28.8 MiB); pressure in that second cpu 11 / io 50 / io full 49 / memory 0 ms, load 1.5
+    - 12.947 ms at 73.180 s: 1 batches; queue 0.013 ms, data-writer wait 12.809 ms, Yjs SQL 0.078 ms, commit 0.059 ms; 3 row writes (1 search), longest 12.821 ms; WAL 328 frames (file 28.8 MiB); pressure in that second cpu 15 / io 63 / io full 62 / memory 0 ms, load 1.3
+    - 11.886 ms at 112.877 s: 19 batches; queue 3.614 ms, data-writer wait 10.955 ms, Yjs SQL 0.480 ms, commit 0.447 ms; 1 WAL checkpoint(s) (1 RESTART, by the task), longest 5.997 ms (4170 frames; RESTART, by the task); 3 row writes (1 search), longest 13.583 ms; WAL 3989 frames (file 28.8 MiB); pressure in that second cpu 11 / io 50 / io full 49 / memory 0 ms, load 1.5
+    - 10.791 ms at 113.353 s: 1 batches; queue 0.134 ms, data-writer wait 9.345 ms, Yjs SQL 0.460 ms, commit 0.985 ms; 1 WAL checkpoint(s) (1 RESTART, by the task), longest 3.432 ms (4020 frames; RESTART, by the task); 2 row writes (1 search), longest 9.291 ms; WAL 3922 frames (file 28.8 MiB); pressure in that second cpu 11 / io 50 / io full 49 / memory 0 ms, load 1.5
+    - 10.634 ms at 50.162 s: 1 batches; queue 0.009 ms, data-writer wait 9.111 ms, Yjs SQL 0.344 ms, commit 1.178 ms; 1 WAL checkpoint(s) (1 RESTART, by the task), longest 3.651 ms (4016 frames; RESTART, by the task); 1 row writes (0 search), longest 8.516 ms; WAL 3917 frames (file 17.8 MiB); pressure in that second cpu 13 / io 58 / io full 57 / memory 0 ms, load 1.4
+    - 10.385 ms at 71.900 s: 1 batches; queue 0.014 ms, data-writer wait 10.241 ms, Yjs SQL 0.080 ms, commit 0.058 ms; 3 WAL checkpoint(s) (3 PASSIVE, by the task), longest 4.587 ms (1149 frames; PASSIVE, by the task); 3 row writes (1 search), longest 10.242 ms; WAL 1091 frames (file 28.8 MiB); pressure in that second cpu 15 / io 59 / io full 58 / memory 0 ms, load 1.3
+  - The 10 largest stalls (an append latency from the arrival; the count of kept appends that waited in the same stall) and what ran then:
+    - 110.635 ms at 60.000 s (100 appends): room lock wait 0.000 ms; longest transaction then 3.694 ms (at 60.107 s: 100 batches; queue 106.889 ms, data-writer wait 0.733 ms, Yjs SQL 1.701 ms, commit 1.232 ms); 4 WAL checkpoint(s) (3 PASSIVE, by the task; 1 RESTART, by the task), longest 200.669 ms (4199 frames; RESTART, by the task); 12 row writes (4 search), longest 77.471 ms; compaction room-lock wait; compaction encode; compaction commit; WAL 1038 frames (file 17.8 MiB); pressure in that second cpu 9 / io 44 / io full 44 / memory 0 ms, load 1.4
+    - 107.154 ms at 60.211 s (100 appends): room lock wait 0.000 ms; longest transaction then 104.382 ms (at 60.211 s: 1 batches; queue 0.013 ms, data-writer wait 103.781 ms, Yjs SQL 0.072 ms, commit 0.528 ms); 1 WAL checkpoint(s) (1 RESTART, by the task), longest 200.669 ms (4199 frames; RESTART, by the task); 4 row writes (2 search), longest 100.468 ms; WAL 7294 frames (file 17.8 MiB); pressure in that second cpu 9 / io 44 / io full 44 / memory 0 ms, load 1.4
+    - 56.958 ms at 41.945 s (100 appends): room lock wait 0.000 ms; longest transaction then 54.611 ms (at 41.945 s: 1 batches; queue 0.017 ms, data-writer wait 54.462 ms, Yjs SQL 0.080 ms, commit 0.068 ms); 1 WAL checkpoint(s) (1 RESTART, by the task), longest 48.001 ms (4011 frames; RESTART, by the task); 5 row writes (2 search), longest 54.466 ms; WAL 3970 frames (file 17.8 MiB); pressure in that second cpu 14 / io 75 / io full 75 / memory 0 ms, load 1.3
+    - 56.636 ms at 39.275 s (100 appends): room lock wait 0.000 ms; longest transaction then 54.142 ms (at 39.275 s: 1 batches; queue 0.013 ms, data-writer wait 53.539 ms, Yjs SQL 0.068 ms, commit 0.534 ms); 1 WAL checkpoint(s) (1 RESTART, by the task), longest 33.732 ms (4019 frames; RESTART, by the task); 4 row writes (2 search), longest 54.194 ms; WAL 3860 frames (file 17.8 MiB); pressure in that second cpu 14 / io 74 / io full 73 / memory 0 ms, load 1.3
+    - 21.319 ms at 17.538 s (61 appends): room lock wait 0.000 ms; longest transaction then 18.905 ms (at 17.538 s: 1 batches; queue 0.013 ms, data-writer wait 18.368 ms, Yjs SQL 0.049 ms, commit 0.486 ms); 1 WAL checkpoint(s) (1 RESTART, by the task), longest 10.288 ms (4007 frames; RESTART, by the task); 3 row writes (1 search), longest 17.290 ms; WAL 3854 frames (file 17.8 MiB); pressure in that second cpu 13 / io 57 / io full 56 / memory 0 ms, load 1.3
+    - 17.548 ms at 74.454 s (41 appends): room lock wait 0.000 ms; longest transaction then 8.860 ms (at 74.462 s: 44 batches; queue 8.657 ms, data-writer wait 7.550 ms, Yjs SQL 0.771 ms, commit 0.533 ms); 1 WAL checkpoint(s) (1 RESTART, by the task), longest 4.033 ms (4007 frames; RESTART, by the task); 3 row writes (1 search), longest 9.781 ms; WAL 3960 frames (file 28.8 MiB); pressure in that second cpu 10 / io 39 / io full 38 / memory 0 ms, load 1.5
+    - 16.810 ms at 112.860 s (53 appends): room lock wait 0.000 ms; longest transaction then 13.350 ms (at 112.860 s: 1 batches; queue 0.017 ms, data-writer wait 12.806 ms, Yjs SQL 0.318 ms, commit 0.225 ms); 4 WAL checkpoint(s) (3 PASSIVE, by the task; 1 RESTART, by the task), longest 5.997 ms (4170 frames; RESTART, by the task); 4 row writes (1 search), longest 13.583 ms; WAL 3717 frames (file 28.8 MiB); pressure in that second cpu 11 / io 50 / io full 49 / memory 0 ms, load 1.5
+    - 15.390 ms at 112.877 s (30 appends): room lock wait 0.000 ms; longest transaction then 11.886 ms (at 112.877 s: 19 batches; queue 3.614 ms, data-writer wait 10.955 ms, Yjs SQL 0.480 ms, commit 0.447 ms); 1 WAL checkpoint(s) (1 RESTART, by the task), longest 5.997 ms (4170 frames; RESTART, by the task); 4 row writes (1 search), longest 13.583 ms; WAL 3989 frames (file 28.8 MiB); pressure in that second cpu 11 / io 50 / io full 49 / memory 0 ms, load 1.5
+    - 14.965 ms at 73.180 s (26 appends): room lock wait 0.000 ms; longest transaction then 12.947 ms (at 73.180 s: 1 batches; queue 0.013 ms, data-writer wait 12.809 ms, Yjs SQL 0.078 ms, commit 0.059 ms); 4 row writes (1 search), longest 12.821 ms; WAL 328 frames (file 28.8 MiB); pressure in that second cpu 15 / io 63 / io full 62 / memory 0 ms, load 1.3
+    - 13.005 ms at 113.353 s (15 appends): room lock wait 0.000 ms; longest transaction then 10.791 ms (at 113.353 s: 1 batches; queue 0.134 ms, data-writer wait 9.345 ms, Yjs SQL 0.460 ms, commit 0.985 ms); 1 WAL checkpoint(s) (1 RESTART, by the task), longest 3.432 ms (4020 frames; RESTART, by the task); 3 row writes (1 search), longest 9.291 ms; WAL 3922 frames (file 28.8 MiB); pressure in that second cpu 11 / io 50 / io full 49 / memory 0 ms, load 1.5
+  - Host pressure each second (s from the window start: cpu some / io some / io full / memory some, ms of stall in that second): -10.200: 9/39/38/0 -9.183: 11/54/54/0 -8.166: 12/51/50/0 -7.143: 12/45/44/0 -6.127: 14/56/55/0 -5.109: 13/46/46/0 -4.093: 11/34/33/0 -3.076: 12/42/41/0 -2.060: 10/32/31/0 -1.043: 12/43/42/0 -0.026: 11/35/34/0 0.991: 14/61/60/0 2.007: 13/63/62/0 3.024: 14/64/63/0 4.041: 14/63/62/0 5.059: 14/60/59/0 6.076: 13/55/54/0 7.093: 14/61/60/0 8.110: 14/65/65/0 9.127: 14/62/62/0 10.143: 9/32/32/0 11.163: 16/63/62/0 12.180: 10/41/40/0 13.196: 13/60/59/0 14.213: 13/64/63/0 15.230: 14/66/65/0 16.247: 14/65/64/0 17.264: 13/57/56/0 18.281: 12/53/52/0 19.299: 12/45/44/0 20.316: 10/59/58/0 21.333: 15/66/65/0 22.350: 10/38/37/0 23.366: 15/69/68/0 24.383: 15/68/67/0 25.399: 15/67/67/0 26.416: 13/59/58/0 27.433: 11/38/38/0 28.450: 11/44/43/0 29.468: 15/63/62/0 30.485: 15/63/63/0 31.501: 11/45/45/0 32.517: 14/68/67/0 33.533: 15/62/61/0 34.553: 14/58/58/0 35.568: 15/67/66/0 36.587: 9/36/36/0 37.605: 15/65/64/0 38.621: 14/74/73/0 39.637: 14/63/63/0 40.654: 14/64/63/0 41.669: 14/75/75/0 42.684: 12/45/45/0 43.700: 14/63/62/0 44.716: 15/63/62/0 45.731: 13/51/50/0 46.747: 11/36/35/0 47.762: 14/69/68/0 48.789: 10/39/39/0 49.806: 13/58/57/0 50.823: 10/38/37/0 51.842: 10/36/35/0 52.858: 12/48/47/0 53.874: 14/63/62/0 54.890: 11/43/42/0 55.906: 9/34/33/0 56.923: 15/68/67/0 57.938: 11/40/39/0 58.954: 11/40/39/0 59.970: 9/44/44/0 60.990: 14/61/60/0 62.006: 12/48/48/0 63.022: 14/62/61/0 64.038: 10/43/42/0 65.056: 15/60/59/0 66.072: 14/58/57/0 67.087: 14/61/60/0 68.102: 12/46/45/0 69.118: 10/33/33/0 70.134: 12/47/46/0 71.151: 15/59/58/0 72.168: 15/63/62/0 73.184: 13/50/49/0 74.200: 10/39/38/0 75.216: 12/49/48/0 76.232: 10/40/39/0 77.249: 12/42/42/0 78.266: 13/48/48/0 79.283: 14/63/63/0 80.299: 14/65/65/0 81.316: 14/52/51/0 82.333: 14/59/58/0 83.349: 15/68/67/0 84.365: 14/61/61/0 85.383: 11/37/36/0 86.400: 11/47/47/0 87.422: 12/52/51/0 88.441: 14/59/58/0 89.458: 12/50/49/0 90.477: 17/71/70/0 91.494: 15/63/62/0 92.511: 14/60/59/0 93.528: 12/48/47/0 94.544: 9/39/39/0 95.562: 14/53/52/0 96.579: 9/41/40/0 97.596: 11/44/43/0 98.613: 10/37/37/0 99.629: 11/43/43/0 100.646: 14/66/65/0 101.663: 11/37/36/0 102.679: 14/60/59/0 103.696: 14/58/58/0 104.713: 13/57/56/0 105.730: 15/69/68/0 106.747: 14/59/58/0 107.763: 11/39/39/0 108.780: 14/56/56/0 109.797: 15/63/63/0 110.814: 13/50/49/0 111.831: 9/34/34/0 112.852: 11/50/49/0 113.878: 14/64/63/0 114.897: 13/59/58/0 115.914: 14/64/63/0 116.930: 13/59/58/0 117.946: 13/59/58/0 118.963: 14/68/67/0
+
+- PRAGMA wal_autocheckpoint of the writer, set to 0, read back in the same closure, before the load: 0
+- PRAGMA wal_autocheckpoint of the writer, after the load (SQLite gives 0 while the spike's WAL hook is on the connection): 0
+- Checkpoints: 0 by the writer's commits, 151803 by the checkpoint task (584 RESTART). Largest WAL after a commit: 7323 frames, 28.77 MiB (30170792 bytes; the ceiling is 256.00 MiB). Largest WAL file: 28.77 MiB.
+- Stop round of the WAL ceiling (fact B1): no stop round could start: the WAL file stayed at or below the ceiling (largest 28.77 MiB <= 256.00 MiB), so no commit, Yjs-only or not, started one
+- Each RESTART checkpoint (s from the window start), 584 in all; the largest (b), append latency of an append that arrived during a RESTART, 107.154 ms:
+  - -9.749 s: 1.3 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.226 ms (7 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -9.508 s: 1.5 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.427 ms (8 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -9.258 s: 1.8 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.197 ms (9 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -9.029 s: 2.2 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.193 ms (11 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -8.805 s: 2.1 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.115 ms (11 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -8.580 s: 2.5 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.561 ms (13 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -8.341 s: 3.1 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.540 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -8.120 s: 3.2 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.525 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -7.894 s: 3.3 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.693 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -7.657 s: 3.1 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.204 ms (15 appends); (c) a write ran at its start: no: no write ran at its start
+  - -7.431 s: 2.8 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 3.3 ms; (b) largest append latency of the appends that arrived in it: 4.587 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -7.203 s: 3.3 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.449 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -6.964 s: 3.2 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.403 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -6.739 s: 3.0 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.688 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -6.517 s: 2.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.236 ms (12 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -6.285 s: 3.1 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.094 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -6.063 s: 3.3 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.124 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -5.839 s: 2.9 ms RESTART, by the task, 4018 frames at the ask, 0.0 ms after the commit that asked; log 4018, checkpointed 4018; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.643 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -5.613 s: 3.4 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.968 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -5.387 s: 3.2 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.291 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -5.167 s: 3.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.310 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -4.944 s: 3.3 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.597 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -4.719 s: 13.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4148, checkpointed 4148; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 10.190 ms (66 appends); (c) a write ran at its start: yes: a row write (started 0.6 ms before, took 0.591 ms) (the RESTART waited for it; its time holds that wait)
+  - -4.485 s: 3.6 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 9.4 ms; (b) largest append latency of the appends that arrived in it: 11.017 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -4.264 s: 3.5 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 11.140 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -4.039 s: 3.7 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.256 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -3.818 s: 3.7 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.167 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -3.599 s: 3.7 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.566 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -3.372 s: 3.5 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.212 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -3.145 s: 3.8 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.413 ms (19 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.285 ms) (the RESTART waited for it; its time holds that wait)
+  - -2.922 s: 3.8 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.507 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -2.698 s: 4.0 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.260 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -2.470 s: 3.4 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.957 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -2.248 s: 3.5 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.355 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -2.024 s: 3.8 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.760 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -1.797 s: 3.9 ms RESTART, by the task, 4018 frames at the ask, 0.0 ms after the commit that asked; log 4018, checkpointed 4018; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.592 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -1.571 s: 3.4 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.776 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -1.352 s: 3.8 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.074 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -1.129 s: 4.2 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 10.698 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -0.899 s: 3.3 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.459 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -0.676 s: 3.3 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 10.336 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -0.449 s: 3.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.751 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - -0.220 s: 4.0 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.359 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 0.003 s: 3.7 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.986 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 0.224 s: 2.7 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.580 ms (13 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 0.447 s: 4.2 ms RESTART, by the task, 4019 frames at the ask, 0.0 ms after the commit that asked; log 4019, checkpointed 4019; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.229 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 0.676 s: 3.7 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.884 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 0.899 s: 4.4 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.705 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 1.125 s: 3.8 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.041 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 1.355 s: 4.0 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.434 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 1.579 s: 4.3 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.267 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 1.806 s: 4.3 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 10.242 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 2.035 s: 4.3 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.173 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 2.257 s: 4.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 10.069 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 2.476 s: 4.1 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.265 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 2.697 s: 4.4 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.322 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 2.921 s: 4.4 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.073 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 3.141 s: 4.4 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.106 ms (22 appends); (c) a write ran at its start: yes: a row write (started 0.5 ms before, took 0.565 ms) (the RESTART waited for it; its time holds that wait)
+  - 3.360 s: 4.8 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.252 ms (24 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.276 ms) (the RESTART waited for it; its time holds that wait)
+  - 3.584 s: 4.4 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.899 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 3.803 s: 3.9 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.799 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 4.022 s: 4.6 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.894 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 4.245 s: 2.8 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.061 ms (13 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 4.465 s: 4.6 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.978 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 4.684 s: 4.5 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.837 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 4.908 s: 4.5 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.822 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 5.128 s: 4.6 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.824 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 5.344 s: 4.8 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.956 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 5.565 s: 4.7 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.056 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 5.789 s: 4.5 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.961 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 6.004 s: 3.0 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.221 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 6.224 s: 4.9 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.843 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 6.447 s: 4.6 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.892 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 6.662 s: 5.0 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.944 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 6.885 s: 5.0 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.053 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 7.109 s: 5.2 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.971 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 7.333 s: 4.3 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.396 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 7.559 s: 4.7 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.230 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 7.784 s: 4.6 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.989 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 8.009 s: 4.5 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.036 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 8.235 s: 2.7 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.216 ms (13 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 8.456 s: 4.6 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.237 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 8.679 s: 4.4 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.149 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 8.899 s: 3.5 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.262 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 9.119 s: 4.7 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.275 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 9.343 s: 4.6 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.423 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 9.566 s: 4.4 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.852 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 9.783 s: 3.8 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.961 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 10.003 s: 4.0 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.038 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 10.224 s: 4.4 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.976 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 10.439 s: 4.6 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.380 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 10.649 s: 5.4 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.846 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 10.865 s: 4.3 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.116 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 11.080 s: 4.7 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 9.2 ms; (b) largest append latency of the appends that arrived in it: 10.408 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) and a row write (started 0.0 ms before, took 9.222 ms) (the RESTART waited for it; its time holds that wait)
+  - 11.299 s: 4.5 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.102 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 11.516 s: 4.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.070 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 11.738 s: 5.2 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.797 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 11.960 s: 5.1 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 9.2 ms; (b) largest append latency of the appends that arrived in it: 10.452 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 12.183 s: 5.4 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.845 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 12.406 s: 4.4 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.115 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 12.633 s: 3.8 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.187 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 12.861 s: 4.0 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.086 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 13.090 s: 4.2 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.862 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 13.317 s: 4.3 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.238 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 13.542 s: 4.4 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.742 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 13.768 s: 4.1 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.031 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 13.993 s: 2.6 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.222 ms (13 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 14.214 s: 4.2 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.328 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 14.437 s: 3.5 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.256 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 14.662 s: 4.5 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.997 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 14.884 s: 3.7 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.883 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 15.105 s: 4.0 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.121 ms (20 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.329 ms) (the RESTART waited for it; its time holds that wait)
+  - 15.330 s: 4.1 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 9.954 ms (20 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.280 ms) (the RESTART waited for it; its time holds that wait)
+  - 15.551 s: 4.6 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.103 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 15.767 s: 4.7 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.898 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 15.989 s: 4.5 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.917 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 16.208 s: 4.1 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.773 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 16.426 s: 4.5 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.120 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 16.649 s: 4.1 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.918 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 16.866 s: 4.6 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.979 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 17.090 s: 4.3 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.714 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 17.317 s: 4.7 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.246 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 17.538 s: 10.3 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 18.4 ms; (b) largest append latency of the appends that arrived in it: 21.319 ms (52 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 17.765 s: 4.7 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 9.0 ms; (b) largest append latency of the appends that arrived in it: 10.308 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 17.991 s: 4.7 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.185 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 18.220 s: 4.2 ms RESTART, by the task, 4025 frames at the ask, 0.0 ms after the commit that asked; log 4025, checkpointed 4025; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.227 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 18.446 s: 4.2 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.888 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 18.673 s: 4.2 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.800 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 18.901 s: 4.0 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.133 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 19.123 s: 3.9 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.981 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 19.347 s: 4.7 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.120 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 19.571 s: 4.4 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.144 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 19.794 s: 4.1 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.196 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 20.015 s: 4.4 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.264 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 20.234 s: 4.8 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.281 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 20.456 s: 3.8 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.413 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 20.677 s: 4.1 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.302 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 20.891 s: 5.1 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.020 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 21.115 s: 4.7 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.489 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 21.335 s: 4.5 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.403 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 21.553 s: 4.4 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.330 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 21.775 s: 3.4 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.343 ms (17 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.292 ms) (the RESTART waited for it; its time holds that wait)
+  - 21.995 s: 3.0 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 3.5 ms; (b) largest append latency of the appends that arrived in it: 4.244 ms (15 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.312 ms) (the RESTART waited for it; its time holds that wait)
+  - 22.215 s: 5.7 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 9.0 ms; (b) largest append latency of the appends that arrived in it: 10.347 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 22.441 s: 6.8 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.179 ms (34 appends); (c) a write ran at its start: yes: a row write (started 0.6 ms before, took 0.576 ms) (the RESTART waited for it; its time holds that wait)
+  - 22.661 s: 6.5 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.938 ms (32 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 22.883 s: 5.6 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.888 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 23.108 s: 5.4 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.013 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 23.332 s: 4.4 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.115 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 23.557 s: 5.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.087 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 23.780 s: 4.8 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.224 ms (24 appends); (c) a write ran at its start: yes: a row write (started 0.4 ms before, took 9.356 ms) (the RESTART waited for it; its time holds that wait)
+  - 24.009 s: 5.0 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.857 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 24.228 s: 4.7 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.039 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 24.452 s: 5.5 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.180 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 24.678 s: 4.9 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.110 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 24.900 s: 3.5 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.380 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 25.122 s: 5.0 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.822 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 25.344 s: 3.8 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.013 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 25.565 s: 4.7 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.006 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 25.784 s: 3.9 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.951 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 25.999 s: 4.5 ms RESTART, by the task, 4017 frames at the ask, 0.0 ms after the commit that asked; log 4017, checkpointed 4017; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.131 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 26.220 s: 4.3 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.221 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 26.437 s: 4.4 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.106 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 26.660 s: 5.1 ms RESTART, by the task, 4017 frames at the ask, 0.0 ms after the commit that asked; log 4017, checkpointed 4017; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.272 ms (25 appends); (c) a write ran at its start: yes: a row write (started 0.4 ms before, took 9.291 ms) (the RESTART waited for it; its time holds that wait)
+  - 26.879 s: 4.7 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.190 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 27.099 s: 4.7 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.836 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 27.319 s: 5.0 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.354 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 27.540 s: 4.6 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.570 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 27.760 s: 4.5 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 9.2 ms; (b) largest append latency of the appends that arrived in it: 10.738 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 27.982 s: 4.7 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.039 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 28.206 s: 4.5 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.154 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 28.423 s: 4.2 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.901 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 28.646 s: 4.0 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.012 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 28.870 s: 4.6 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.757 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 29.093 s: 4.4 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.388 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 29.313 s: 4.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.392 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 29.533 s: 4.4 ms RESTART, by the task, 4007 frames at the ask, 0.1 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 10.036 ms (22 appends); (c) a write ran at its start: no: no write ran at its start
+  - 29.759 s: 4.4 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.041 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 29.981 s: 14.3 ms RESTART, by the task, 4020 frames at the ask, 0.1 ms after the commit that asked; log 4161, checkpointed 4161; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.106 ms (71 appends); (c) a write ran at its start: yes: a row write (started 0.8 ms before, took 0.842 ms) (the RESTART waited for it; its time holds that wait)
+  - 30.209 s: 4.7 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.894 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 30.437 s: 4.2 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.498 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 30.653 s: 3.3 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.179 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 30.875 s: 4.7 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.376 ms (23 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.276 ms) (the RESTART waited for it; its time holds that wait)
+  - 31.091 s: 5.3 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.950 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 31.304 s: 5.5 ms RESTART, by the task, 4017 frames at the ask, 0.0 ms after the commit that asked; log 4017, checkpointed 4017; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.062 ms (27 appends); (c) a write ran at its start: no: no write ran at its start
+  - 31.523 s: 4.8 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.110 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 31.745 s: 5.3 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.032 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 31.962 s: 4.2 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.756 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 32.182 s: 5.0 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.019 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 32.408 s: 4.7 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.795 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 32.627 s: 4.5 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.870 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 32.851 s: 5.0 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.905 ms (25 appends); (c) a write ran at its start: no: no write ran at its start
+  - 33.074 s: 4.4 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.196 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 33.293 s: 4.8 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.376 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 33.514 s: 4.9 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.380 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 33.736 s: 5.1 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.193 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 33.961 s: 4.8 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.234 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 34.181 s: 5.1 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.468 ms (26 appends); (c) a write ran at its start: yes: a row write (started 0.6 ms before, took 0.581 ms) (the RESTART waited for it; its time holds that wait)
+  - 34.407 s: 4.4 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.115 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 34.627 s: 5.4 ms RESTART, by the task, 4022 frames at the ask, 0.0 ms after the commit that asked; log 4022, checkpointed 4022; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.051 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 34.848 s: 5.5 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.899 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 35.071 s: 5.0 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.946 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 35.293 s: 5.5 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.343 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 35.515 s: 5.5 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.065 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 35.732 s: 5.1 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.598 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 35.957 s: 5.5 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.315 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 36.177 s: 5.8 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.311 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 36.399 s: 3.4 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.516 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 36.621 s: 5.3 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.164 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 36.845 s: 5.6 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 9.0 ms; (b) largest append latency of the appends that arrived in it: 10.246 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 37.061 s: 5.6 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.088 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 37.282 s: 5.7 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.988 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 37.505 s: 4.7 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.982 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 37.722 s: 4.5 ms RESTART, by the task, 4017 frames at the ask, 0.0 ms after the commit that asked; log 4017, checkpointed 4017; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.959 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 37.945 s: 5.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.6 ms; (b) largest append latency of the appends that arrived in it: 10.119 ms (26 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.313 ms) (the RESTART waited for it; its time holds that wait)
+  - 38.168 s: 5.1 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.096 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 38.388 s: 5.3 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.924 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 38.607 s: 5.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.104 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 38.832 s: 5.3 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.223 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 39.054 s: 4.7 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.265 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 39.275 s: 33.7 ms RESTART, by the task, 4019 frames at the ask, 0.0 ms after the commit that asked; log 4019, checkpointed 4019; (a) blocked BEGIN: 53.5 ms; (b) largest append latency of the appends that arrived in it: 56.636 ms (100 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 39.513 s: 4.7 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.409 ms (24 appends); (c) a write ran at its start: no: no write ran at its start
+  - 39.733 s: 4.7 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 10.578 ms (23 appends); (c) a write ran at its start: no: no write ran at its start
+  - 39.952 s: 4.1 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.302 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 40.175 s: 5.1 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 9.2 ms; (b) largest append latency of the appends that arrived in it: 10.495 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 40.398 s: 5.5 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.223 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 40.613 s: 5.7 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.326 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 40.837 s: 4.8 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.190 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 41.062 s: 4.9 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.774 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 41.275 s: 6.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 9.1 ms; (b) largest append latency of the appends that arrived in it: 10.400 ms (30 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 41.499 s: 4.3 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.607 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 41.721 s: 4.2 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.155 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 41.945 s: 48.0 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 54.5 ms; (b) largest append latency of the appends that arrived in it: 56.958 ms (100 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 42.181 s: 4.3 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.156 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 42.406 s: 4.3 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.786 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 42.632 s: 4.4 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.285 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 42.852 s: 3.9 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.179 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 43.075 s: 4.2 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.285 ms (21 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.280 ms) (the RESTART waited for it; its time holds that wait)
+  - 43.297 s: 4.5 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.315 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 43.516 s: 4.5 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.203 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 43.736 s: 4.4 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.935 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 43.958 s: 4.2 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.150 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 44.181 s: 5.0 ms RESTART, by the task, 4017 frames at the ask, 0.0 ms after the commit that asked; log 4017, checkpointed 4017; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.173 ms (25 appends); (c) a write ran at its start: yes: a row write (started 0.6 ms before, took 0.587 ms) (the RESTART waited for it; its time holds that wait)
+  - 44.401 s: 2.9 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 3.3 ms; (b) largest append latency of the appends that arrived in it: 4.454 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 44.623 s: 4.1 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.145 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 44.845 s: 5.1 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.6 ms; (b) largest append latency of the appends that arrived in it: 10.192 ms (25 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.278 ms) (the RESTART waited for it; its time holds that wait)
+  - 45.067 s: 3.3 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.276 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 45.291 s: 5.5 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.397 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 45.511 s: 5.3 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.913 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 45.733 s: 3.8 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.036 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 45.954 s: 5.3 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.240 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 46.176 s: 5.0 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 10.523 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 46.393 s: 4.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.269 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 46.614 s: 5.0 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.379 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 46.839 s: 4.6 ms RESTART, by the task, 4006 frames at the ask, 0.1 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.226 ms (23 appends); (c) a write ran at its start: no: no write ran at its start
+  - 47.056 s: 4.3 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.273 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 47.274 s: 2.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.273 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 47.497 s: 4.3 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.129 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 47.720 s: 4.6 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.182 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 47.945 s: 3.4 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.164 ms (17 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.275 ms) (the RESTART waited for it; its time holds that wait)
+  - 48.166 s: 4.5 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.988 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 48.390 s: 4.9 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.868 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 48.612 s: 4.6 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.137 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 48.834 s: 4.1 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.249 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 49.052 s: 4.5 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.087 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 49.276 s: 4.0 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.312 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 49.497 s: 4.4 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.485 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 49.718 s: 5.2 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.253 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 49.935 s: 5.0 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.240 ms (25 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.281 ms) (the RESTART waited for it; its time holds that wait)
+  - 50.162 s: 3.7 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 9.1 ms; (b) largest append latency of the appends that arrived in it: 12.873 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 50.409 s: 2.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 3.4 ms; (b) largest append latency of the appends that arrived in it: 6.289 ms (10 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.1 ms after) (the RESTART waited for it; its time holds that wait)
+  - 50.649 s: 3.5 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 9.0 ms; (b) largest append latency of the appends that arrived in it: 12.329 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 50.867 s: 4.0 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.944 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 51.089 s: 4.2 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.789 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 51.312 s: 4.0 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.233 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 51.521 s: 4.0 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.908 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 51.736 s: 5.3 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.613 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 51.954 s: 4.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.251 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 52.176 s: 4.1 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.255 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 52.396 s: 4.3 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.307 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 52.620 s: 4.3 ms RESTART, by the task, 4023 frames at the ask, 0.0 ms after the commit that asked; log 4023, checkpointed 4023; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.473 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 52.844 s: 4.4 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.163 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 53.062 s: 5.2 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.999 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 53.286 s: 4.3 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.654 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 53.508 s: 3.9 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.009 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 53.728 s: 3.5 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.083 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 53.952 s: 4.3 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.323 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 54.177 s: 4.1 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.225 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 54.400 s: 4.2 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.166 ms (21 appends); (c) a write ran at its start: yes: a row write (started 0.4 ms before, took 9.314 ms) (the RESTART waited for it; its time holds that wait)
+  - 54.619 s: 4.2 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.543 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 54.842 s: 4.7 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.910 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 55.061 s: 4.0 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.924 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 55.280 s: 4.2 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.321 ms (21 appends); (c) a write ran at its start: yes: a row write (started 0.4 ms before, took 9.263 ms) (the RESTART waited for it; its time holds that wait)
+  - 55.503 s: 4.5 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.988 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 55.728 s: 4.0 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.154 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 55.945 s: 5.2 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.122 ms (26 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.301 ms) (the RESTART waited for it; its time holds that wait)
+  - 56.170 s: 5.0 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 9.925 ms (25 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.293 ms) (the RESTART waited for it; its time holds that wait)
+  - 56.391 s: 4.3 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.932 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 56.605 s: 4.3 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.056 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 56.830 s: 4.3 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.879 ms (22 appends); (c) a write ran at its start: no: no write ran at its start
+  - 57.049 s: 4.3 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 9.929 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 57.268 s: 5.2 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.052 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 57.488 s: 4.9 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.854 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 57.711 s: 4.7 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.905 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 57.933 s: 4.7 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.185 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 58.158 s: 2.7 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.789 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 58.376 s: 4.5 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.174 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 58.600 s: 4.0 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 9.2 ms; (b) largest append latency of the appends that arrived in it: 10.368 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 58.818 s: 4.6 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.238 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 59.038 s: 4.4 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.440 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 59.261 s: 4.0 ms RESTART, by the task, 4018 frames at the ask, 0.0 ms after the commit that asked; log 4018, checkpointed 4018; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.088 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 59.489 s: 4.2 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 9.889 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 59.709 s: 4.0 ms RESTART, by the task, 4018 frames at the ask, 0.0 ms after the commit that asked; log 4018, checkpointed 4018; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.028 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 59.931 s: 4.4 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.896 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 60.107 s: 200.7 ms RESTART, by the task, 4199 frames at the ask, 0.1 ms after the commit that asked; log 7323, checkpointed 7323; (a) blocked BEGIN: 103.8 ms; (b) largest append latency of the appends that arrived in it: 107.154 ms (1053 appends); (c) a write ran at its start: yes: a row write (started 77.1 ms before, took 77.471 ms) (the RESTART waited for it; its time holds that wait)
+  - 60.459 s: 6.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.064 ms (30 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 60.678 s: 4.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.297 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 60.896 s: 4.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.161 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 61.116 s: 5.7 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.258 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 61.332 s: 4.0 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.607 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 61.555 s: 4.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.202 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 61.771 s: 3.5 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.882 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 61.988 s: 3.3 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.032 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 62.211 s: 4.2 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.227 ms (21 appends); (c) a write ran at its start: no: no write ran at its start
+  - 62.425 s: 4.3 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.885 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 62.641 s: 4.3 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.264 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 62.863 s: 4.2 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.916 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 63.081 s: 4.5 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.835 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 63.301 s: 4.7 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.156 ms (24 appends); (c) a write ran at its start: yes: a row write (started 0.5 ms before, took 0.558 ms) (the RESTART waited for it; its time holds that wait)
+  - 63.521 s: 4.3 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.390 ms (21 appends); (c) a write ran at its start: yes: a row write (started 0.6 ms before, took 0.648 ms) (the RESTART waited for it; its time holds that wait)
+  - 63.739 s: 5.0 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.218 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 63.956 s: 5.2 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.081 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 64.177 s: 4.8 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.231 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 64.394 s: 4.1 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.253 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 64.615 s: 4.7 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 9.1 ms; (b) largest append latency of the appends that arrived in it: 10.643 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 64.832 s: 5.2 ms RESTART, by the task, 4018 frames at the ask, 0.1 ms after the commit that asked; log 4018, checkpointed 4018; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.400 ms (26 appends); (c) a write ran at its start: no: no write ran at its start
+  - 65.051 s: 4.6 ms RESTART, by the task, 4026 frames at the ask, 0.0 ms after the commit that asked; log 4026, checkpointed 4026; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.834 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 65.270 s: 4.3 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.776 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 65.483 s: 5.3 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.773 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 65.704 s: 5.2 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.866 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 65.927 s: 4.8 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.843 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 66.142 s: 5.6 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.960 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 66.365 s: 5.4 ms RESTART, by the task, 4025 frames at the ask, 0.0 ms after the commit that asked; log 4025, checkpointed 4025; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.145 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 66.585 s: 4.4 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 9.769 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 66.798 s: 5.7 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.150 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 67.021 s: 5.3 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.940 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 67.241 s: 4.8 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.001 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 67.454 s: 3.6 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.141 ms (18 appends); (c) a write ran at its start: no: no write ran at its start
+  - 67.678 s: 5.1 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.167 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 67.896 s: 6.0 ms RESTART, by the task, 4007 frames at the ask, 0.1 ms after the commit that asked; log 4028, checkpointed 4028; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.077 ms (30 appends); (c) a write ran at its start: no: no write ran at its start
+  - 68.115 s: 4.1 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.087 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 68.338 s: 5.3 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.120 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 68.556 s: 5.3 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.289 ms (27 appends); (c) a write ran at its start: no: no write ran at its start
+  - 68.771 s: 4.7 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.220 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 68.994 s: 4.7 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.353 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 69.211 s: 5.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.900 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 69.427 s: 4.6 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.971 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 69.645 s: 4.3 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.406 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 69.866 s: 5.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.821 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 70.083 s: 4.4 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.930 ms (22 appends); (c) a write ran at its start: no: no write ran at its start
+  - 70.305 s: 2.2 ms RESTART, by the task, 4086 frames at the ask, 0.0 ms after the commit that asked; log 4086, checkpointed 4086; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.330 ms (11 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 70.520 s: 5.2 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.043 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 70.734 s: 5.0 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.142 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 70.950 s: 6.7 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4034, checkpointed 4034; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.620 ms (33 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) and a row write (started 0.1 ms before, took 0.296 ms) (the RESTART waited for it; its time holds that wait)
+  - 71.175 s: 5.6 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.061 ms (28 appends); (c) a write ran at its start: no: no write ran at its start
+  - 71.389 s: 5.3 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.797 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 71.609 s: 3.6 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.907 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 71.837 s: 5.7 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.336 ms (28 appends); (c) a write ran at its start: no: no write ran at its start
+  - 72.048 s: 5.6 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.050 ms (29 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 72.268 s: 5.2 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.078 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 72.487 s: 5.4 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.841 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 72.708 s: 5.4 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.043 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 72.930 s: 7.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4063, checkpointed 4063; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.244 ms (39 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) and a row write (started 0.0 ms before, took 0.283 ms) (the RESTART waited for it; its time holds that wait)
+  - 73.158 s: 4.1 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.201 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 73.362 s: 3.9 ms RESTART, by the task, 4018 frames at the ask, 0.0 ms after the commit that asked; log 4018, checkpointed 4018; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.890 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 73.577 s: 4.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.246 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 73.795 s: 4.5 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.160 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 74.015 s: 4.6 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.587 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 74.230 s: 4.2 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.000 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 74.453 s: 4.0 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 17.548 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 74.667 s: 5.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.811 ms (26 appends); (c) a write ran at its start: no: no write ran at its start
+  - 74.880 s: 4.8 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 9.6 ms; (b) largest append latency of the appends that arrived in it: 10.851 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 75.100 s: 5.2 ms RESTART, by the task, 4015 frames at the ask, 0.0 ms after the commit that asked; log 4015, checkpointed 4015; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.418 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 75.322 s: 4.7 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.898 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 75.541 s: 5.4 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.078 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 75.763 s: 2.8 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.234 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 75.985 s: 4.8 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.6 ms; (b) largest append latency of the appends that arrived in it: 10.124 ms (24 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.305 ms) (the RESTART waited for it; its time holds that wait)
+  - 76.203 s: 3.7 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.102 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 76.421 s: 5.2 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.196 ms (26 appends); (c) a write ran at its start: yes: a row write (started 0.5 ms before, took 0.578 ms) (the RESTART waited for it; its time holds that wait)
+  - 76.642 s: 4.1 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.381 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 76.863 s: 5.6 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.982 ms (28 appends); (c) a write ran at its start: no: no write ran at its start
+  - 77.082 s: 5.2 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.809 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 77.304 s: 4.0 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.156 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 77.529 s: 4.1 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.793 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 77.753 s: 4.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.388 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 77.976 s: 5.2 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.821 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 78.202 s: 4.8 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.835 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 78.425 s: 4.4 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.914 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 78.649 s: 3.4 ms RESTART, by the task, 4017 frames at the ask, 0.0 ms after the commit that asked; log 4017, checkpointed 4017; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.830 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 78.874 s: 4.8 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.148 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 79.095 s: 4.8 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.436 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 79.312 s: 5.0 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.019 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 79.537 s: 4.5 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 10.215 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 79.761 s: 4.5 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.186 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 79.981 s: 4.0 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.113 ms (20 appends); (c) a write ran at its start: yes: a row write (started 0.5 ms before, took 0.583 ms) (the RESTART waited for it; its time holds that wait)
+  - 80.201 s: 4.3 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.125 ms (22 appends); (c) a write ran at its start: yes: a row write (started 0.5 ms before, took 0.551 ms) (the RESTART waited for it; its time holds that wait)
+  - 80.420 s: 4.7 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 9.4 ms; (b) largest append latency of the appends that arrived in it: 10.411 ms (23 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.274 ms) (the RESTART waited for it; its time holds that wait)
+  - 80.641 s: 4.3 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 10.357 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 80.860 s: 4.3 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.696 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 81.083 s: 4.4 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.821 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 81.305 s: 5.4 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4026, checkpointed 4026; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.066 ms (27 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.275 ms) (the RESTART waited for it; its time holds that wait)
+  - 81.525 s: 2.7 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 3.4 ms; (b) largest append latency of the appends that arrived in it: 4.042 ms (13 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.282 ms) (the RESTART waited for it; its time holds that wait)
+  - 81.743 s: 4.9 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.903 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 81.964 s: 5.2 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.884 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 82.181 s: 3.0 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 3.7 ms; (b) largest append latency of the appends that arrived in it: 4.359 ms (15 appends); (c) a write ran at its start: yes: a row write (started 0.5 ms before, took 0.570 ms) (the RESTART waited for it; its time holds that wait)
+  - 82.400 s: 5.5 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.532 ms (28 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 82.622 s: 5.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.085 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 82.846 s: 4.1 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.745 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 83.066 s: 4.5 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.924 ms (22 appends); (c) a write ran at its start: no: no write ran at its start
+  - 83.293 s: 4.9 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.213 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 83.516 s: 5.1 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.290 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 83.741 s: 4.9 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.149 ms (25 appends); (c) a write ran at its start: yes: a row write (started 1.0 ms before, took 1.009 ms) (the RESTART waited for it; its time holds that wait)
+  - 83.966 s: 4.1 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.801 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 84.188 s: 4.1 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.878 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 84.403 s: 4.9 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.758 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 84.625 s: 4.0 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.887 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 84.851 s: 4.0 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.236 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 85.071 s: 3.2 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.073 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 85.293 s: 4.1 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.386 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 85.516 s: 4.1 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.170 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 85.733 s: 4.6 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 10.001 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 85.951 s: 4.4 ms RESTART, by the task, 4022 frames at the ask, 0.0 ms after the commit that asked; log 4022, checkpointed 4022; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.096 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 86.173 s: 4.0 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.359 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 86.393 s: 4.0 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.188 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 86.610 s: 4.4 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.864 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 86.830 s: 5.0 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.182 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 87.049 s: 4.1 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.905 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 87.265 s: 4.6 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.2 ms; (b) largest append latency of the appends that arrived in it: 10.153 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 87.487 s: 4.5 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.900 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 87.711 s: 5.1 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.999 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 87.934 s: 5.1 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.085 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 88.155 s: 5.1 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.226 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 88.380 s: 3.9 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 9.0 ms; (b) largest append latency of the appends that arrived in it: 10.747 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 88.599 s: 4.8 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.158 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 88.821 s: 4.3 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.278 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 89.048 s: 4.2 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.775 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 89.271 s: 4.4 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.214 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 89.486 s: 5.3 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.009 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 89.712 s: 4.2 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.382 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 89.937 s: 4.1 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.214 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 90.158 s: 2.8 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.344 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 90.380 s: 4.1 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 9.4 ms; (b) largest append latency of the appends that arrived in it: 10.574 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 90.602 s: 5.0 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.883 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 90.822 s: 3.3 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.950 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 91.042 s: 4.8 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.885 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 91.263 s: 4.3 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.004 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 91.482 s: 3.4 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.895 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 91.704 s: 4.1 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.000 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 91.925 s: 4.7 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.9 ms; (b) largest append latency of the appends that arrived in it: 10.181 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 92.142 s: 4.0 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.884 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 92.360 s: 3.9 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.433 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 92.567 s: 5.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.842 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 92.784 s: 3.9 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.897 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 93.004 s: 4.9 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.995 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 93.229 s: 4.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.852 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 93.452 s: 3.9 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.174 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 93.672 s: 2.5 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.166 ms (13 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 93.895 s: 4.3 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.5 ms; (b) largest append latency of the appends that arrived in it: 10.132 ms (21 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.299 ms) (the RESTART waited for it; its time holds that wait)
+  - 94.120 s: 3.9 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.438 ms (20 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.290 ms) (the RESTART waited for it; its time holds that wait)
+  - 94.340 s: 3.8 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.363 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 94.560 s: 4.1 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 10.606 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 94.781 s: 4.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.240 ms (21 appends); (c) a write ran at its start: yes: a row write (started 0.6 ms before, took 0.574 ms) (the RESTART waited for it; its time holds that wait)
+  - 95.003 s: 3.9 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.734 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 95.229 s: 3.8 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.681 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 95.453 s: 4.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.4 ms; (b) largest append latency of the appends that arrived in it: 10.528 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 95.677 s: 3.9 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.698 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 95.904 s: 1.9 ms RESTART, by the task, 4050 frames at the ask, 0.0 ms after the commit that asked; log 4050, checkpointed 4050; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.446 ms (10 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 96.123 s: 4.0 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.875 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 96.347 s: 4.0 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.184 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 96.567 s: 3.1 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.266 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 96.787 s: 4.0 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.222 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 97.011 s: 4.7 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.272 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 97.229 s: 2.6 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.232 ms (13 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 97.449 s: 4.1 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.793 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 97.665 s: 4.8 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 9.0 ms; (b) largest append latency of the appends that arrived in it: 10.228 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) and a row write (started 0.0 ms before, took 8.964 ms) (the RESTART waited for it; its time holds that wait)
+  - 97.885 s: 4.9 ms RESTART, by the task, 4016 frames at the ask, 0.0 ms after the commit that asked; log 4016, checkpointed 4016; (a) blocked BEGIN: 9.1 ms; (b) largest append latency of the appends that arrived in it: 10.483 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 98.105 s: 4.9 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.119 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 98.328 s: 4.6 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.835 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 98.550 s: 3.9 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.793 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 98.773 s: 4.7 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.802 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 98.999 s: 4.4 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.056 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 99.225 s: 4.2 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 9.0 ms; (b) largest append latency of the appends that arrived in it: 10.181 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 99.443 s: 2.9 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.190 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 99.665 s: 4.8 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.000 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 99.886 s: 4.3 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.023 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 100.106 s: 4.2 ms RESTART, by the task, 4014 frames at the ask, 0.0 ms after the commit that asked; log 4014, checkpointed 4014; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.996 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 100.332 s: 4.9 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.485 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 100.556 s: 4.2 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.558 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 100.779 s: 4.4 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.458 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 101.004 s: 3.9 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.000 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 101.224 s: 3.9 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.949 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 101.450 s: 4.2 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.029 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 101.676 s: 2.6 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.224 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 101.896 s: 4.2 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.440 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 102.121 s: 3.9 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.244 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 102.341 s: 3.0 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.231 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 102.562 s: 4.6 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.982 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 102.778 s: 4.3 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.571 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 103.003 s: 3.9 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.879 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 103.223 s: 6.0 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.120 ms (30 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 103.443 s: 5.0 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.069 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 103.665 s: 4.0 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.6 ms; (b) largest append latency of the appends that arrived in it: 10.199 ms (20 appends); (c) a write ran at its start: yes: a row write (started 0.3 ms before, took 0.357 ms) (the RESTART waited for it; its time holds that wait)
+  - 103.891 s: 5.0 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.109 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 104.113 s: 4.1 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.473 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 104.340 s: 3.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 9.2 ms; (b) largest append latency of the appends that arrived in it: 10.338 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 104.561 s: 4.2 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.842 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 104.787 s: 4.3 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.238 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 105.007 s: 4.1 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.965 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 105.228 s: 4.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.820 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 105.458 s: 4.3 ms RESTART, by the task, 4021 frames at the ask, 0.0 ms after the commit that asked; log 4021, checkpointed 4021; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.129 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 105.679 s: 4.5 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.276 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 105.899 s: 4.0 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.350 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 106.121 s: 3.6 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.197 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 106.338 s: 3.9 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.338 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 106.562 s: 4.1 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.859 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 106.785 s: 1.9 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.261 ms (10 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 107.004 s: 4.1 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.809 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 107.230 s: 3.7 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.905 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 107.449 s: 3.9 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.902 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 107.673 s: 3.8 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.433 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 107.891 s: 4.1 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.283 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 108.112 s: 3.9 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.410 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 108.333 s: 3.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.189 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 108.552 s: 3.5 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.226 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 108.775 s: 4.0 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.511 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 108.998 s: 5.6 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.788 ms (27 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 109.219 s: 4.3 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.090 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 109.443 s: 4.0 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.884 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 109.666 s: 4.3 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.315 ms (22 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 109.888 s: 4.9 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.074 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 110.110 s: 3.9 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.861 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 110.333 s: 3.2 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.167 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 110.556 s: 4.7 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.129 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 110.780 s: 4.1 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.229 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 111.001 s: 3.5 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.177 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 111.227 s: 4.0 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.932 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 111.444 s: 4.0 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.249 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 111.679 s: 2.8 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 3.5 ms; (b) largest append latency of the appends that arrived in it: 7.494 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 111.914 s: 1.6 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 3.4 ms; (b) largest append latency of the appends that arrived in it: 6.697 ms (8 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 112.154 s: 1.5 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 3.4 ms; (b) largest append latency of the appends that arrived in it: 6.566 ms (7 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 112.394 s: 2.4 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 3.4 ms; (b) largest append latency of the appends that arrived in it: 6.588 ms (12 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.3 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 112.628 s: 2.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 3.4 ms; (b) largest append latency of the appends that arrived in it: 7.219 ms (10 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 112.877 s: 6.0 ms RESTART, by the task, 4170 frames at the ask, 0.0 ms after the commit that asked; log 4170, checkpointed 4170; (a) blocked BEGIN: 11.0 ms; (b) largest append latency of the appends that arrived in it: 15.390 ms (30 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 2.5 ms before, returned 0.0 ms after) and a row write (started 2.5 ms before, took 13.583 ms) (the RESTART waited for it; its time holds that wait)
+  - 113.117 s: 3.2 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 3.6 ms; (b) largest append latency of the appends that arrived in it: 7.398 ms (16 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 113.353 s: 3.4 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 9.3 ms; (b) largest append latency of the appends that arrived in it: 13.005 ms (17 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 113.577 s: 3.8 ms RESTART, by the task, 4019 frames at the ask, 0.0 ms after the commit that asked; log 4019, checkpointed 4019; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.254 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 113.797 s: 4.8 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.336 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 114.021 s: 5.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.428 ms (26 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 114.241 s: 4.1 ms RESTART, by the task, 4000 frames at the ask, 0.0 ms after the commit that asked; log 4000, checkpointed 4000; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.043 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 114.462 s: 4.7 ms RESTART, by the task, 4010 frames at the ask, 0.0 ms after the commit that asked; log 4010, checkpointed 4010; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.146 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 114.690 s: 4.6 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.849 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 114.913 s: 4.1 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.141 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 115.132 s: 2.9 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.262 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 115.354 s: 4.9 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.392 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 115.580 s: 4.2 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.538 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 115.803 s: 3.9 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.035 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 116.027 s: 3.6 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.133 ms (18 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 116.251 s: 3.9 ms RESTART, by the task, 4013 frames at the ask, 0.0 ms after the commit that asked; log 4013, checkpointed 4013; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.025 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 116.469 s: 4.7 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.865 ms (24 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 116.689 s: 4.0 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.136 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 116.917 s: 4.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.230 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 117.138 s: 4.1 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.343 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 117.355 s: 2.6 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4002, checkpointed 4002; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.038 ms (14 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 117.579 s: 4.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.322 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 117.797 s: 3.9 ms RESTART, by the task, 4012 frames at the ask, 0.0 ms after the commit that asked; log 4012, checkpointed 4012; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.231 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 118.012 s: 3.0 ms RESTART, by the task, 4006 frames at the ask, 0.0 ms after the commit that asked; log 4006, checkpointed 4006; (a) blocked BEGIN: 3.2 ms; (b) largest append latency of the appends that arrived in it: 4.338 ms (15 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 118.232 s: 4.6 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.402 ms (23 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 118.453 s: 4.9 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.265 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 118.671 s: 4.0 ms RESTART, by the task, 4020 frames at the ask, 0.0 ms after the commit that asked; log 4020, checkpointed 4020; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.790 ms (20 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 118.899 s: 3.9 ms RESTART, by the task, 4001 frames at the ask, 0.0 ms after the commit that asked; log 4001, checkpointed 4001; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.271 ms (19 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 119.121 s: 4.8 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004; (a) blocked BEGIN: 8.8 ms; (b) largest append latency of the appends that arrived in it: 10.018 ms (25 appends); (c) a write ran at its start: yes: a row write (started 0.6 ms before, took 0.601 ms) (the RESTART waited for it; its time holds that wait)
+  - 119.341 s: 4.4 ms RESTART, by the task, 4024 frames at the ask, 0.0 ms after the commit that asked; log 4024, checkpointed 4024; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 9.820 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.2 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 119.566 s: 5.0 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.424 ms (25 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+  - 119.791 s: 4.1 ms RESTART, by the task, 4005 frames at the ask, 0.0 ms after the commit that asked; log 4005, checkpointed 4005; (a) blocked BEGIN: 8.3 ms; (b) largest append latency of the appends that arrived in it: 10.330 ms (21 appends); (c) a write ran at its start: yes: a Yjs append transaction (began 0.1 ms before, returned 0.0 ms after) (the RESTART waited for it; its time holds that wait)
+- The checkpoints (s from the window start), 151803 in all:
+  - 151803 checkpoints, more than 3000: one line per second, then the 20 longest
+  - second -10: 1353 checkpoints, frames at the ask 1001 to 4013, total 574.876 ms, longest 3.832 ms, 0 busy, failed or not complete
+  - second -9: 1303 checkpoints, frames at the ask 1000 to 4014, total 609.268 ms, longest 3.491 ms, 3 busy, failed or not complete
+  - second -8: 1210 checkpoints, frames at the ask 1000 to 4008, total 633.381 ms, longest 3.980 ms, 1 busy, failed or not complete
+  - second -7: 1162 checkpoints, frames at the ask 1000 to 4011, total 589.395 ms, longest 4.465 ms, 1 busy, failed or not complete
+  - second -6: 1295 checkpoints, frames at the ask 1000 to 4018, total 628.681 ms, longest 3.771 ms, 2 busy, failed or not complete
+  - second -5: 1119 checkpoints, frames at the ask 1000 to 4009, total 620.394 ms, longest 13.076 ms, 1 busy, failed or not complete
+  - second -4: 1209 checkpoints, frames at the ask 1001 to 4009, total 617.420 ms, longest 4.141 ms, 1 busy, failed or not complete
+  - second -3: 1179 checkpoints, frames at the ask 1001 to 4013, total 620.830 ms, longest 3.977 ms, 0 busy, failed or not complete
+  - second -2: 1182 checkpoints, frames at the ask 1001 to 4018, total 607.094 ms, longest 4.167 ms, 1 busy, failed or not complete
+  - second -1: 1246 checkpoints, frames at the ask 1000 to 4005, total 639.465 ms, longest 4.159 ms, 1 busy, failed or not complete
+  - second 0: 1148 checkpoints, frames at the ask 1000 to 4019, total 593.124 ms, longest 4.417 ms, 0 busy, failed or not complete
+  - second 1: 1165 checkpoints, frames at the ask 1001 to 4011, total 637.012 ms, longest 4.332 ms, 1 busy, failed or not complete
+  - second 2: 1121 checkpoints, frames at the ask 1000 to 4010, total 607.167 ms, longest 19.294 ms, 1 busy, failed or not complete
+  - second 3: 1259 checkpoints, frames at the ask 1000 to 4010, total 638.409 ms, longest 4.823 ms, 0 busy, failed or not complete
+  - second 4: 1229 checkpoints, frames at the ask 1000 to 4020, total 603.498 ms, longest 4.623 ms, 0 busy, failed or not complete
+  - second 5: 1278 checkpoints, frames at the ask 1000 to 4011, total 641.531 ms, longest 4.827 ms, 1 busy, failed or not complete
+  - second 6: 1230 checkpoints, frames at the ask 1000 to 4010, total 602.627 ms, longest 5.012 ms, 0 busy, failed or not complete
+  - second 7: 1276 checkpoints, frames at the ask 1000 to 4011, total 635.878 ms, longest 5.165 ms, 0 busy, failed or not complete
+  - second 8: 1175 checkpoints, frames at the ask 1000 to 4012, total 599.936 ms, longest 4.651 ms, 1 busy, failed or not complete
+  - second 9: 1240 checkpoints, frames at the ask 1000 to 4011, total 639.672 ms, longest 4.675 ms, 0 busy, failed or not complete
+  - second 10: 1195 checkpoints, frames at the ask 1000 to 4010, total 609.497 ms, longest 5.381 ms, 0 busy, failed or not complete
+  - second 11: 1132 checkpoints, frames at the ask 1001 to 4015, total 632.228 ms, longest 5.193 ms, 0 busy, failed or not complete
+  - second 12: 1156 checkpoints, frames at the ask 1000 to 4020, total 624.899 ms, longest 5.437 ms, 1 busy, failed or not complete
+  - second 13: 1200 checkpoints, frames at the ask 1000 to 4007, total 633.539 ms, longest 4.361 ms, 4 busy, failed or not complete
+  - second 14: 1139 checkpoints, frames at the ask 1000 to 4005, total 595.283 ms, longest 4.518 ms, 0 busy, failed or not complete
+  - second 15: 1216 checkpoints, frames at the ask 1000 to 4010, total 644.410 ms, longest 4.657 ms, 0 busy, failed or not complete
+  - second 16: 1170 checkpoints, frames at the ask 1000 to 4011, total 618.655 ms, longest 4.616 ms, 0 busy, failed or not complete
+  - second 17: 1232 checkpoints, frames at the ask 1001 to 4010, total 641.864 ms, longest 10.288 ms, 2 busy, failed or not complete
+  - second 18: 1136 checkpoints, frames at the ask 1000 to 4025, total 597.076 ms, longest 4.306 ms, 1 busy, failed or not complete
+  - second 19: 1215 checkpoints, frames at the ask 1000 to 4009, total 648.805 ms, longest 4.687 ms, 0 busy, failed or not complete
+  - second 20: 990 checkpoints, frames at the ask 1000 to 4015, total 628.541 ms, longest 88.536 ms, 0 busy, failed or not complete
+  - second 21: 1209 checkpoints, frames at the ask 1001 to 4011, total 647.665 ms, longest 5.827 ms, 1 busy, failed or not complete
+  - second 22: 1112 checkpoints, frames at the ask 1000 to 4009, total 616.319 ms, longest 6.820 ms, 0 busy, failed or not complete
+  - second 23: 1167 checkpoints, frames at the ask 1000 to 4015, total 651.032 ms, longest 5.448 ms, 1 busy, failed or not complete
+  - second 24: 1073 checkpoints, frames at the ask 1000 to 4008, total 618.528 ms, longest 5.504 ms, 0 busy, failed or not complete
+  - second 25: 1198 checkpoints, frames at the ask 1000 to 4017, total 657.345 ms, longest 4.956 ms, 2 busy, failed or not complete
+  - second 26: 1171 checkpoints, frames at the ask 1000 to 4017, total 587.866 ms, longest 5.102 ms, 0 busy, failed or not complete
+  - second 27: 1222 checkpoints, frames at the ask 1000 to 4010, total 638.753 ms, longest 5.158 ms, 2 busy, failed or not complete
+  - second 28: 1147 checkpoints, frames at the ask 1000 to 4015, total 614.696 ms, longest 4.563 ms, 1 busy, failed or not complete
+  - second 29: 1133 checkpoints, frames at the ask 1000 to 4020, total 646.983 ms, longest 14.309 ms, 0 busy, failed or not complete
+  - second 30: 1131 checkpoints, frames at the ask 1000 to 4008, total 600.825 ms, longest 4.791 ms, 2 busy, failed or not complete
+  - second 31: 1128 checkpoints, frames at the ask 1000 to 4017, total 622.496 ms, longest 7.376 ms, 2 busy, failed or not complete
+  - second 32: 1126 checkpoints, frames at the ask 1000 to 4012, total 640.598 ms, longest 7.064 ms, 0 busy, failed or not complete
+  - second 33: 1127 checkpoints, frames at the ask 1001 to 4015, total 623.272 ms, longest 5.120 ms, 1 busy, failed or not complete
+  - second 34: 1167 checkpoints, frames at the ask 1000 to 4022, total 630.748 ms, longest 5.530 ms, 4 busy, failed or not complete
+  - second 35: 1146 checkpoints, frames at the ask 1000 to 4013, total 615.545 ms, longest 5.475 ms, 1 busy, failed or not complete
+  - second 36: 1207 checkpoints, frames at the ask 1000 to 4010, total 634.020 ms, longest 5.758 ms, 1 busy, failed or not complete
+  - second 37: 1120 checkpoints, frames at the ask 1000 to 4017, total 608.015 ms, longest 5.681 ms, 0 busy, failed or not complete
+  - second 38: 1231 checkpoints, frames at the ask 1000 to 4011, total 648.029 ms, longest 5.379 ms, 1 busy, failed or not complete
+  - second 39: 1091 checkpoints, frames at the ask 1001 to 4019, total 633.595 ms, longest 33.732 ms, 0 busy, failed or not complete
+  - second 40: 1245 checkpoints, frames at the ask 1000 to 4005, total 639.259 ms, longest 5.669 ms, 2 busy, failed or not complete
+  - second 41: 1144 checkpoints, frames at the ask 1000 to 4013, total 652.979 ms, longest 48.001 ms, 3 busy, failed or not complete
+  - second 42: 1216 checkpoints, frames at the ask 1001 to 4014, total 623.784 ms, longest 4.406 ms, 2 busy, failed or not complete
+  - second 43: 1180 checkpoints, frames at the ask 1001 to 4012, total 618.705 ms, longest 4.536 ms, 0 busy, failed or not complete
+  - second 44: 1209 checkpoints, frames at the ask 1000 to 4017, total 629.118 ms, longest 5.116 ms, 4 busy, failed or not complete
+  - second 45: 1150 checkpoints, frames at the ask 1000 to 4015, total 608.947 ms, longest 5.508 ms, 8 busy, failed or not complete
+  - second 46: 1229 checkpoints, frames at the ask 1001 to 4016, total 641.383 ms, longest 5.034 ms, 3 busy, failed or not complete
+  - second 47: 1119 checkpoints, frames at the ask 1000 to 4016, total 606.934 ms, longest 5.191 ms, 2 busy, failed or not complete
+  - second 48: 1235 checkpoints, frames at the ask 1000 to 4014, total 647.000 ms, longest 4.911 ms, 0 busy, failed or not complete
+  - second 49: 1140 checkpoints, frames at the ask 1001 to 4012, total 603.092 ms, longest 5.177 ms, 2 busy, failed or not complete
+  - second 50: 939 checkpoints, frames at the ask 1000 to 4020, total 623.747 ms, longest 4.647 ms, 5 busy, failed or not complete
+  - second 51: 1091 checkpoints, frames at the ask 1000 to 4013, total 620.521 ms, longest 5.349 ms, 0 busy, failed or not complete
+  - second 52: 1163 checkpoints, frames at the ask 1000 to 4023, total 638.879 ms, longest 4.553 ms, 1 busy, failed or not complete
+  - second 53: 1070 checkpoints, frames at the ask 1000 to 4008, total 607.569 ms, longest 5.199 ms, 1 busy, failed or not complete
+  - second 54: 1162 checkpoints, frames at the ask 1001 to 4009, total 645.543 ms, longest 4.748 ms, 2 busy, failed or not complete
+  - second 55: 1099 checkpoints, frames at the ask 1001 to 4020, total 616.376 ms, longest 5.230 ms, 0 busy, failed or not complete
+  - second 56: 1170 checkpoints, frames at the ask 1000 to 4011, total 645.898 ms, longest 4.984 ms, 2 busy, failed or not complete
+  - second 57: 1064 checkpoints, frames at the ask 1000 to 4012, total 609.312 ms, longest 5.227 ms, 1 busy, failed or not complete
+  - second 58: 1165 checkpoints, frames at the ask 1001 to 4014, total 650.876 ms, longest 4.600 ms, 0 busy, failed or not complete
+  - second 59: 1067 checkpoints, frames at the ask 1000 to 4018, total 609.304 ms, longest 4.459 ms, 1 busy, failed or not complete
+  - second 60: 760 checkpoints, frames at the ask 1000 to 4199, total 626.569 ms, longest 200.669 ms, 2 busy, failed or not complete
+  - second 61: 1098 checkpoints, frames at the ask 1000 to 4014, total 647.743 ms, longest 5.684 ms, 0 busy, failed or not complete
+  - second 62: 1104 checkpoints, frames at the ask 1000 to 4012, total 610.900 ms, longest 4.349 ms, 1 busy, failed or not complete
+  - second 63: 1087 checkpoints, frames at the ask 1001 to 4013, total 622.449 ms, longest 5.170 ms, 0 busy, failed or not complete
+  - second 64: 1156 checkpoints, frames at the ask 1001 to 4020, total 639.599 ms, longest 5.202 ms, 0 busy, failed or not complete
+  - second 65: 1060 checkpoints, frames at the ask 1000 to 4026, total 608.098 ms, longest 5.282 ms, 0 busy, failed or not complete
+  - second 66: 1187 checkpoints, frames at the ask 1000 to 4025, total 644.899 ms, longest 5.676 ms, 0 busy, failed or not complete
+  - second 67: 1115 checkpoints, frames at the ask 1000 to 4011, total 615.892 ms, longest 5.965 ms, 2 busy, failed or not complete
+  - second 68: 1199 checkpoints, frames at the ask 1000 to 4015, total 651.450 ms, longest 5.326 ms, 0 busy, failed or not complete
+  - second 69: 1131 checkpoints, frames at the ask 1000 to 4011, total 613.382 ms, longest 5.912 ms, 3 busy, failed or not complete
+  - second 70: 1112 checkpoints, frames at the ask 1000 to 4086, total 612.280 ms, longest 6.690 ms, 3 busy, failed or not complete
+  - second 71: 1154 checkpoints, frames at the ask 1000 to 4015, total 640.317 ms, longest 5.679 ms, 3 busy, failed or not complete
+  - second 72: 1103 checkpoints, frames at the ask 1000 to 4010, total 606.202 ms, longest 7.933 ms, 2 busy, failed or not complete
+  - second 73: 1212 checkpoints, frames at the ask 1001 to 4018, total 662.637 ms, longest 6.651 ms, 2 busy, failed or not complete
+  - second 74: 1123 checkpoints, frames at the ask 1000 to 4016, total 614.321 ms, longest 5.068 ms, 3 busy, failed or not complete
+  - second 75: 1175 checkpoints, frames at the ask 1001 to 4015, total 641.708 ms, longest 5.351 ms, 5 busy, failed or not complete
+  - second 76: 1174 checkpoints, frames at the ask 1000 to 4016, total 616.339 ms, longest 5.595 ms, 0 busy, failed or not complete
+  - second 77: 1122 checkpoints, frames at the ask 1001 to 4011, total 625.152 ms, longest 5.227 ms, 0 busy, failed or not complete
+  - second 78: 1132 checkpoints, frames at the ask 1001 to 4017, total 609.714 ms, longest 4.793 ms, 1 busy, failed or not complete
+  - second 79: 1189 checkpoints, frames at the ask 1000 to 4011, total 640.338 ms, longest 5.041 ms, 1 busy, failed or not complete
+  - second 80: 1166 checkpoints, frames at the ask 1000 to 4008, total 618.361 ms, longest 4.747 ms, 3 busy, failed or not complete
+  - second 81: 1143 checkpoints, frames at the ask 1000 to 4010, total 623.960 ms, longest 5.395 ms, 6 busy, failed or not complete
+  - second 82: 1131 checkpoints, frames at the ask 1000 to 4011, total 630.004 ms, longest 5.468 ms, 3 busy, failed or not complete
+  - second 83: 1162 checkpoints, frames at the ask 1000 to 4016, total 624.524 ms, longest 5.117 ms, 2 busy, failed or not complete
+  - second 84: 1229 checkpoints, frames at the ask 1000 to 4009, total 632.378 ms, longest 4.889 ms, 1 busy, failed or not complete
+  - second 85: 1187 checkpoints, frames at the ask 1000 to 4022, total 607.762 ms, longest 4.604 ms, 1 busy, failed or not complete
+  - second 86: 1276 checkpoints, frames at the ask 1000 to 4009, total 637.807 ms, longest 4.982 ms, 1 busy, failed or not complete
+  - second 87: 1161 checkpoints, frames at the ask 1000 to 4010, total 605.595 ms, longest 5.112 ms, 1 busy, failed or not complete
+  - second 88: 1247 checkpoints, frames at the ask 1000 to 4008, total 647.634 ms, longest 5.087 ms, 2 busy, failed or not complete
+  - second 89: 1163 checkpoints, frames at the ask 1000 to 4008, total 603.683 ms, longest 5.298 ms, 2 busy, failed or not complete
+  - second 90: 1193 checkpoints, frames at the ask 1000 to 4014, total 648.408 ms, longest 4.956 ms, 1 busy, failed or not complete
+  - second 91: 1157 checkpoints, frames at the ask 1000 to 4011, total 607.754 ms, longest 4.818 ms, 4 busy, failed or not complete
+  - second 92: 1269 checkpoints, frames at the ask 1000 to 4010, total 655.838 ms, longest 5.290 ms, 7 busy, failed or not complete
+  - second 93: 1148 checkpoints, frames at the ask 1000 to 4012, total 593.765 ms, longest 4.859 ms, 6 busy, failed or not complete
+  - second 94: 1337 checkpoints, frames at the ask 1001 to 4013, total 641.640 ms, longest 4.224 ms, 2 busy, failed or not complete
+  - second 95: 1133 checkpoints, frames at the ask 1001 to 4050, total 591.281 ms, longest 4.086 ms, 0 busy, failed or not complete
+  - second 96: 1215 checkpoints, frames at the ask 1000 to 4012, total 642.751 ms, longest 4.636 ms, 3 busy, failed or not complete
+  - second 97: 1192 checkpoints, frames at the ask 1000 to 4016, total 605.882 ms, longest 4.867 ms, 0 busy, failed or not complete
+  - second 98: 1260 checkpoints, frames at the ask 1000 to 4014, total 646.344 ms, longest 4.926 ms, 0 busy, failed or not complete
+  - second 99: 1182 checkpoints, frames at the ask 1000 to 4010, total 594.263 ms, longest 4.788 ms, 0 busy, failed or not complete
+  - second 100: 1223 checkpoints, frames at the ask 1000 to 4014, total 639.543 ms, longest 4.850 ms, 0 busy, failed or not complete
+  - second 101: 1123 checkpoints, frames at the ask 1000 to 4010, total 593.173 ms, longest 4.214 ms, 2 busy, failed or not complete
+  - second 102: 1289 checkpoints, frames at the ask 1000 to 4008, total 641.497 ms, longest 4.553 ms, 0 busy, failed or not complete
+  - second 103: 1183 checkpoints, frames at the ask 1000 to 4013, total 599.319 ms, longest 5.961 ms, 1 busy, failed or not complete
+  - second 104: 1291 checkpoints, frames at the ask 1000 to 4006, total 641.723 ms, longest 4.261 ms, 0 busy, failed or not complete
+  - second 105: 1203 checkpoints, frames at the ask 1000 to 4021, total 599.364 ms, longest 4.463 ms, 0 busy, failed or not complete
+  - second 106: 1237 checkpoints, frames at the ask 1000 to 4013, total 637.745 ms, longest 4.136 ms, 0 busy, failed or not complete
+  - second 107: 1184 checkpoints, frames at the ask 1002 to 4005, total 595.194 ms, longest 4.128 ms, 0 busy, failed or not complete
+  - second 108: 1171 checkpoints, frames at the ask 1001 to 4013, total 652.163 ms, longest 5.587 ms, 2 busy, failed or not complete
+  - second 109: 1183 checkpoints, frames at the ask 1001 to 4009, total 598.375 ms, longest 4.892 ms, 1 busy, failed or not complete
+  - second 110: 1256 checkpoints, frames at the ask 1000 to 4008, total 646.172 ms, longest 4.698 ms, 0 busy, failed or not complete
+  - second 111: 961 checkpoints, frames at the ask 1001 to 4009, total 583.528 ms, longest 4.648 ms, 1 busy, failed or not complete
+  - second 112: 749 checkpoints, frames at the ask 1000 to 4170, total 615.802 ms, longest 5.997 ms, 3 busy, failed or not complete
+  - second 113: 1087 checkpoints, frames at the ask 1000 to 4020, total 632.586 ms, longest 4.833 ms, 1 busy, failed or not complete
+  - second 114: 1171 checkpoints, frames at the ask 1000 to 4010, total 597.675 ms, longest 5.050 ms, 0 busy, failed or not complete
+  - second 115: 1257 checkpoints, frames at the ask 1000 to 4008, total 642.535 ms, longest 4.917 ms, 0 busy, failed or not complete
+  - second 116: 1202 checkpoints, frames at the ask 1000 to 4013, total 603.014 ms, longest 4.685 ms, 0 busy, failed or not complete
+  - second 117: 1304 checkpoints, frames at the ask 1000 to 4012, total 643.506 ms, longest 4.668 ms, 0 busy, failed or not complete
+  - second 118: 1223 checkpoints, frames at the ask 1001 to 4020, total 604.815 ms, longest 4.922 ms, 0 busy, failed or not complete
+  - second 119: 1239 checkpoints, frames at the ask 1000 to 4024, total 642.138 ms, longest 4.964 ms, 1 busy, failed or not complete
+  - longest: 60.107 s: 200.7 ms RESTART, by the task, 4199 frames at the ask, 0.1 ms after the commit that asked; log 7323, checkpointed 7323
+  - longest: 20.740 s: 88.5 ms PASSIVE, by the task, 1162 frames at the ask, 0.0 ms after the commit that asked; log 1162, checkpointed 1162
+  - longest: 41.945 s: 48.0 ms RESTART, by the task, 4011 frames at the ask, 0.0 ms after the commit that asked; log 4011, checkpointed 4011
+  - longest: 39.275 s: 33.7 ms RESTART, by the task, 4019 frames at the ask, 0.0 ms after the commit that asked; log 4019, checkpointed 4019
+  - longest: 2.088 s: 19.3 ms PASSIVE, by the task, 1001 frames at the ask, 0.0 ms after the commit that asked; log 1001, checkpointed 1001
+  - longest: 29.981 s: 14.3 ms RESTART, by the task, 4020 frames at the ask, 0.1 ms after the commit that asked; log 4161, checkpointed 4161
+  - longest: -4.719 s: 13.1 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4148, checkpointed 4148
+  - longest: 17.538 s: 10.3 ms RESTART, by the task, 4007 frames at the ask, 0.0 ms after the commit that asked; log 4007, checkpointed 4007
+  - longest: 72.930 s: 7.9 ms RESTART, by the task, 4002 frames at the ask, 0.0 ms after the commit that asked; log 4063, checkpointed 4063
+  - longest: 31.900 s: 7.4 ms PASSIVE, by the task, 2880 frames at the ask, 0.0 ms after the commit that asked; log 2880, checkpointed 2880
+  - longest: 32.540 s: 7.1 ms PASSIVE, by the task, 2375 frames at the ask, 0.0 ms after the commit that asked; log 2375, checkpointed 2375
+  - longest: 22.441 s: 6.8 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4004, checkpointed 4004
+  - longest: 70.950 s: 6.7 ms RESTART, by the task, 4004 frames at the ask, 0.0 ms after the commit that asked; log 4034, checkpointed 4034
+  - longest: 73.196 s: 6.7 ms PASSIVE, by the task, 1003 frames at the ask, 0.0 ms after the commit that asked; log 1003, checkpointed 1003
+  - longest: 22.661 s: 6.5 ms RESTART, by the task, 4009 frames at the ask, 0.0 ms after the commit that asked; log 4009, checkpointed 4009
+  - longest: 60.459 s: 6.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008
+  - longest: 41.275 s: 6.0 ms RESTART, by the task, 4008 frames at the ask, 0.0 ms after the commit that asked; log 4008, checkpointed 4008
+  - longest: 112.877 s: 6.0 ms RESTART, by the task, 4170 frames at the ask, 0.0 ms after the commit that asked; log 4170, checkpointed 4170
+  - longest: 67.896 s: 6.0 ms RESTART, by the task, 4007 frames at the ask, 0.1 ms after the commit that asked; log 4028, checkpointed 4028
+  - longest: 103.223 s: 6.0 ms RESTART, by the task, 4003 frames at the ask, 0.0 ms after the commit that asked; log 4003, checkpointed 4003
+
+#### control (position 2 of the run)
+
+- Appends, from the arrival at the queue: count 600000, p50 0.196 ms, p99 8.185 ms, p99.9 9.829 ms, max 130.632 ms, mean 0.937 ms (sent 650000, mean update 200 bytes)
+- Appends, from the scheduled tick (also the late wake-up of the thread): count 600000, p50 0.272 ms, p99 8.321 ms, p99.9 35.129 ms, max 130.698 ms, mean 1.075 ms
+- Writer append transaction (commit) time: count 531504, p50 0.137 ms, p99 0.729 ms, p99.9 7.371 ms, max 22.998 ms, mean 0.189 ms
+- Machine load (129 samples, 1 a second): load average max 1.5 (limit 12.0 = 24 cores / 2); other build processes max 0 {}; valid. Load average each second: 1.4 1.4 1.4 1.4 1.4 1.5 1.5 1.5 1.5 1.5 1.4 1.4 1.4 1.4 1.4 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.2 1.2 1.2 1.2 1.2 1.3 1.3 1.3 1.3 1.4 1.4 1.4 1.4 1.4 1.2 1.2 1.2 1.2 1.2 1.1 1.1 1.1 1.1 1.1 1.2 1.2 1.2 1.2 1.2 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.3 1.2 1.2 1.2 1.2 1.2 1.1 1.1 1.1 1.1 1.1 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.2 1.1 1.1 1.1 1.1 1.1 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1
+- Yjs writer: 531504 transactions, 650020 batches, largest transaction 100 batches, failed transactions 0; longest append transaction 23.0 ms, transactions over 50 ms 0
+- Row writes (`Database::write`, plain collection, row about 301 bytes): sent 26000; count 24000, p50 0.292 ms, p99 7.257 ms, p99.9 8.265 ms, max 117.552 ms, mean 0.817 ms
+- Search writes (collection with a search index, row about 1033 bytes): sent 6500; count 6000, p50 0.551 ms, p99 7.831 ms, p99.9 9.201 ms, max 107.967 ms, mean 1.176 ms
+- Compaction of the 17 MB room: state 17002120 bytes; encode 6.4 ms; commit 119.6 ms; pruned 20 rows; log rows after 0
+- WAL largest 18.29 MiB ; each second (MiB): 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 17.8 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3 18.3
+- Resident memory, database open, 0 rooms: 221.38 MiB
+- Resident memory, 100 rooms, empty documents: 221.38 MiB
+- Resident memory, 100 rooms + the 17 MB room: 222.71 MiB
+- Resident memory, 100 rooms after the load: 264.01 MiB
+- PRAGMA synchronous at the open: 1
+- PRAGMA synchronous after the load: 1
+- Stall analysis (Task 4c):
+  - Append transactions in the window: 489016. Phases (p50 / p99 / max): queue (oldest batch) p50 0.015 ms / p99 0.582 ms / max 126.533 ms; data-writer wait p50 0.042 ms / p99 0.540 ms / max 22.818 ms; Yjs SQL p50 0.045 ms / p99 0.109 ms / max 1.755 ms; commit p50 0.047 ms / p99 0.146 ms / max 9.385 ms; pick-up to return p50 0.138 ms / p99 0.734 ms / max 22.998 ms.
+  - Room lock wait per typing batch (in the window): count 600000, p50 0.000 ms, p99 0.000 ms, p99.9 0.000 ms, max 0.017 ms, mean 0.000 ms.
+  - WAL (hook on the writer connection, the same work as SQLite's auto-checkpoint, at 1000 frames): 564006 commits seen, largest WAL 4656 frames; 2279 checkpoints in all, 2107 in the window (count 2107, p50 6.854 ms, p99 8.090 ms, p99.9 9.221 ms, max 41.282 ms, mean 6.905 ms), 0 gave an error or busy.
+    - checkpoint at 60.085 s: 41.282 ms (4656 frames; PASSIVE, by the commit; log 4656, checkpointed 4656)
+    - checkpoint at 73.193 s: 9.650 ms (1010 frames; PASSIVE, by the commit; log 1010, checkpointed 1010)
+    - checkpoint at 61.226 s: 9.221 ms (1003 frames; PASSIVE, by the commit; log 1003, checkpointed 1003)
+    - checkpoint at 92.387 s: 8.757 ms (1219 frames; PASSIVE, by the commit; log 1219, checkpointed 1219)
+    - checkpoint at 74.469 s: 8.718 ms (1050 frames; PASSIVE, by the commit; log 1050, checkpointed 1050)
+  - Compaction job on the Yjs writer task: start 60.001 s, room lock after 0.000 ms, encode 6.413 ms, commit 119.539 ms (end 60.127 s).
+  - The 10 longest append transactions (pick-up to return) and what ran then:
+    - 22.998 ms at 73.180 s: 1 batches; queue 0.013 ms, data-writer wait 22.818 ms, Yjs SQL 0.084 ms, commit 0.095 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 9.650 ms (1010 frames; PASSIVE, by the commit); 4 row writes (2 search), longest 22.819 ms; WAL 528 frames (file 18.3 MiB); pressure in that second cpu 7 / io 28 / io full 28 / memory 0 ms, load 1.1
+    - 16.765 ms at 92.380 s: 1 batches; queue 0.012 ms, data-writer wait 16.163 ms, Yjs SQL 0.114 ms, commit 0.487 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.757 ms (1219 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 16.155 ms; WAL 896 frames (file 18.3 MiB); pressure in that second cpu 11 / io 37 / io full 36 / memory 0 ms, load 1.2
+    - 11.326 ms at 71.906 s: 35 batches; queue 6.990 ms, data-writer wait 10.403 ms, Yjs SQL 0.559 ms, commit 0.358 ms; 3 row writes (1 search), longest 16.580 ms; WAL 912 frames (file 18.3 MiB); pressure in that second cpu 12 / io 45 / io full 44 / memory 0 ms, load 1.1
+    - 11.195 ms at 77.020 s: 1 batches; queue 0.015 ms, data-writer wait 10.445 ms, Yjs SQL 0.096 ms, commit 0.652 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 7.836 ms (1002 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 10.435 ms; WAL 893 frames (file 18.3 MiB); pressure in that second cpu 11 / io 42 / io full 41 / memory 0 ms, load 1.2
+    - 10.116 ms at 74.468 s: 38 batches; queue 7.463 ms, data-writer wait 0.260 ms, Yjs SQL 0.639 ms, commit 9.208 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.718 ms (1050 frames; PASSIVE, by the commit); 2 row writes (0 search), longest 8.562 ms; WAL 677 frames (file 18.3 MiB); pressure in that second cpu 11 / io 42 / io full 41 / memory 0 ms, load 1.1
+    - 9.724 ms at 60.138 s: 96 batches; queue 3.113 ms, data-writer wait 0.233 ms, Yjs SQL 0.921 ms, commit 8.561 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 7.317 ms (1040 frames; PASSIVE, by the commit); 4 row writes (2 search), longest 10.573 ms; WAL 7 frames (file 17.8 MiB); pressure in that second cpu 10 / io 44 / io full 43 / memory 0 ms, load 1.3
+    - 9.565 ms at 61.226 s: 3 batches; queue 0.430 ms, data-writer wait 0.064 ms, Yjs SQL 0.114 ms, commit 9.385 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 9.221 ms (1003 frames; PASSIVE, by the commit); 1 row writes (0 search), longest 6.004 ms; WAL 870 frames (file 18.3 MiB); pressure in that second cpu 12 / io 43 / io full 42 / memory 0 ms, load 1.3
+    - 9.398 ms at 101.340 s: 1 batches; queue 0.017 ms, data-writer wait 9.223 ms, Yjs SQL 0.096 ms, commit 0.077 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 7.435 ms (1018 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 9.219 ms; WAL 862 frames (file 18.3 MiB); pressure in that second cpu 11 / io 41 / io full 40 / memory 0 ms, load 1.0
+    - 9.206 ms at 31.580 s: 1 batches; queue 0.019 ms, data-writer wait 8.635 ms, Yjs SQL 0.095 ms, commit 0.475 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 7.711 ms (1010 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 8.640 ms; WAL 896 frames (file 17.8 MiB); pressure in that second cpu 9 / io 33 / io full 32 / memory 0 ms, load 1.3
+    - 9.177 ms at 30.960 s: 1 batches; queue 0.017 ms, data-writer wait 8.641 ms, Yjs SQL 0.072 ms, commit 0.464 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.181 ms (1002 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 8.843 ms; WAL 935 frames (file 17.8 MiB); pressure in that second cpu 11 / io 41 / io full 40 / memory 0 ms, load 1.3
+  - The 10 largest stalls (an append latency from the arrival; the count of kept appends that waited in the same stall) and what ran then:
+    - 130.632 ms at 60.000 s (100 appends): room lock wait 0.000 ms; longest transaction then 4.055 ms (at 60.127 s: 100 batches; queue 126.533 ms, data-writer wait 1.212 ms, Yjs SQL 1.755 ms, commit 1.069 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 41.282 ms (4656 frames; PASSIVE, by the commit); 7 row writes (3 search), longest 117.552 ms; compaction room-lock wait; compaction encode; compaction commit; WAL 278 frames (file 17.8 MiB); pressure in that second cpu 10 / io 44 / io full 43 / memory 0 ms, load 1.3
+    - 25.752 ms at 73.180 s (86 appends): room lock wait 0.000 ms; longest transaction then 22.998 ms (at 73.180 s: 1 batches; queue 0.013 ms, data-writer wait 22.818 ms, Yjs SQL 0.084 ms, commit 0.095 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 9.650 ms (1010 frames; PASSIVE, by the commit); 5 row writes (2 search), longest 22.819 ms; WAL 528 frames (file 18.3 MiB); pressure in that second cpu 7 / io 28 / io full 28 / memory 0 ms, load 1.1
+    - 18.909 ms at 92.380 s (51 appends): room lock wait 0.000 ms; longest transaction then 16.765 ms (at 92.380 s: 1 batches; queue 0.012 ms, data-writer wait 16.163 ms, Yjs SQL 0.114 ms, commit 0.487 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.757 ms (1219 frames; PASSIVE, by the commit); 4 row writes (1 search), longest 16.155 ms; WAL 896 frames (file 18.3 MiB); pressure in that second cpu 11 / io 37 / io full 36 / memory 0 ms, load 1.2
+    - 18.344 ms at 71.899 s (55 appends): room lock wait 0.000 ms; longest transaction then 11.326 ms (at 71.906 s: 35 batches; queue 6.990 ms, data-writer wait 10.403 ms, Yjs SQL 0.559 ms, commit 0.358 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 6.990 ms (1004 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 16.580 ms; WAL 912 frames (file 18.3 MiB); pressure in that second cpu 12 / io 45 / io full 44 / memory 0 ms, load 1.1
+    - 17.609 ms at 74.460 s (53 appends): room lock wait 0.000 ms; longest transaction then 10.116 ms (at 74.468 s: 38 batches; queue 7.463 ms, data-writer wait 0.260 ms, Yjs SQL 0.639 ms, commit 9.208 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.718 ms (1050 frames; PASSIVE, by the commit); 4 row writes (1 search), longest 8.562 ms; WAL 677 frames (file 18.3 MiB); pressure in that second cpu 11 / io 42 / io full 41 / memory 0 ms, load 1.1
+    - 12.876 ms at 60.135 s (99 appends): room lock wait 0.000 ms; longest transaction then 9.724 ms (at 60.138 s: 96 batches; queue 3.113 ms, data-writer wait 0.233 ms, Yjs SQL 0.921 ms, commit 8.561 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 7.317 ms (1040 frames; PASSIVE, by the commit); 6 row writes (3 search), longest 10.573 ms; WAL 7 frames (file 17.8 MiB); pressure in that second cpu 10 / io 44 / io full 43 / memory 0 ms, load 1.3
+    - 12.821 ms at 77.020 s (19 appends): room lock wait 0.000 ms; longest transaction then 11.195 ms (at 77.020 s: 1 batches; queue 0.015 ms, data-writer wait 10.445 ms, Yjs SQL 0.096 ms, commit 0.652 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 7.836 ms (1002 frames; PASSIVE, by the commit); 4 row writes (1 search), longest 10.435 ms; WAL 893 frames (file 18.3 MiB); pressure in that second cpu 11 / io 42 / io full 41 / memory 0 ms, load 1.2
+    - 11.752 ms at 100.248 s (15 appends): room lock wait 0.000 ms; longest transaction then 8.492 ms (at 100.248 s: 1 batches; queue 0.031 ms, data-writer wait 0.042 ms, Yjs SQL 0.042 ms, commit 8.406 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.124 ms (1000 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 8.940 ms; WAL 822 frames (file 18.3 MiB); pressure in that second cpu 10 / io 38 / io full 37 / memory 0 ms, load 1.0
+    - 11.697 ms at 38.864 s (13 appends): room lock wait 0.000 ms; longest transaction then 8.676 ms (at 38.864 s: 1 batches; queue 0.035 ms, data-writer wait 0.048 ms, Yjs SQL 0.048 ms, commit 8.579 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.327 ms (1000 frames; PASSIVE, by the commit); 2 row writes (0 search), longest 9.409 ms; WAL 959 frames (file 17.8 MiB); pressure in that second cpu 10 / io 37 / io full 36 / memory 0 ms, load 1.4
+    - 11.511 ms at 63.953 s (14 appends): room lock wait 0.000 ms; longest transaction then 8.987 ms (at 63.953 s: 2 batches; queue 0.227 ms, data-writer wait 0.060 ms, Yjs SQL 0.121 ms, commit 8.804 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the commit), longest 8.645 ms (1007 frames; PASSIVE, by the commit); 3 row writes (1 search), longest 7.440 ms; WAL 874 frames (file 18.3 MiB); pressure in that second cpu 11 / io 40 / io full 39 / memory 0 ms, load 1.3
+  - Host pressure each second (s from the window start: cpu some / io some / io full / memory some, ms of stall in that second): -10.200: 7/9/9/0 -9.182: 11/25/24/0 -8.166: 11/28/27/0 -7.149: 9/26/26/0 -6.134: 11/32/31/0 -5.117: 13/33/33/0 -4.102: 7/19/19/0 -3.087: 12/28/28/0 -2.070: 7/18/17/0 -1.053: 13/35/35/0 -0.038: 11/34/33/0 0.979: 10/38/37/0 1.997: 6/19/19/0 3.013: 9/29/28/0 4.031: 8/26/25/0 5.046: 10/38/37/0 6.063: 10/39/38/0 7.079: 9/32/31/0 8.095: 6/19/19/0 9.111: 11/41/40/0 10.129: 9/35/35/0 11.146: 11/44/43/0 12.162: 6/22/21/0 13.177: 7/23/22/0 14.194: 11/39/38/0 15.210: 10/45/44/0 16.227: 6/24/24/0 17.243: 12/44/43/0 18.259: 8/28/27/0 19.274: 10/48/47/0 20.292: 7/25/25/0 21.307: 12/44/43/0 22.324: 12/40/39/0 23.341: 12/38/37/0 24.357: 11/36/35/0 25.373: 11/40/39/0 26.389: 10/39/38/0 27.404: 10/37/36/0 28.420: 10/38/37/0 29.434: 11/39/37/0 30.449: 11/41/40/0 31.466: 9/33/32/0 32.486: 8/27/27/0 33.502: 9/35/34/0 34.518: 10/40/39/0 35.534: 11/43/42/0 36.552: 10/41/40/0 37.571: 10/39/38/0 38.587: 10/37/36/0 39.603: 11/42/41/0 40.622: 7/27/26/0 41.638: 11/43/42/0 42.655: 10/41/40/0 43.673: 10/42/41/0 44.690: 11/40/39/0 45.707: 12/41/40/0 46.724: 12/38/38/0 47.745: 12/41/40/0 48.762: 11/39/38/0 49.779: 8/25/25/0 50.796: 9/37/36/0 51.813: 10/37/36/0 52.829: 10/40/39/0 53.845: 6/22/21/0 54.872: 10/38/37/0 55.887: 10/43/42/0 56.914: 8/31/30/0 57.940: 10/39/38/0 58.956: 10/35/34/0 59.971: 10/44/43/0 60.988: 12/43/42/0 62.004: 13/45/44/0 63.021: 11/40/39/0 64.038: 11/41/40/0 65.056: 8/29/28/0 66.071: 8/29/28/0 67.087: 11/45/44/0 68.103: 11/44/43/0 69.119: 11/43/42/0 70.134: 7/24/24/0 71.149: 12/45/44/0 72.165: 7/28/28/0 73.181: 12/46/45/0 74.197: 11/42/41/0 75.213: 10/38/37/0 76.231: 11/42/41/0 77.248: 13/46/45/0 78.265: 11/40/39/0 79.282: 11/41/40/0 80.297: 8/30/29/0 81.315: 11/35/34/0 82.333: 10/38/38/0 83.351: 8/33/32/0 84.365: 10/35/34/0 85.382: 9/35/34/0 86.399: 10/42/41/0 87.414: 9/35/35/0 88.431: 7/25/24/0 89.446: 10/41/40/0 90.463: 6/21/20/0 91.481: 11/37/36/0 92.498: 11/43/42/0 93.519: 11/42/41/0 94.535: 10/39/38/0 95.550: 10/40/40/0 96.567: 10/39/39/0 97.583: 11/44/43/0 98.599: 10/38/38/0 99.615: 10/38/37/0 100.631: 11/41/40/0 101.648: 12/39/38/0 102.665: 13/41/41/0 103.682: 11/39/38/0 104.698: 7/30/29/0 105.715: 10/40/39/0 106.732: 10/40/39/0 107.749: 11/45/44/0 108.767: 10/40/40/0 109.784: 7/27/27/0 110.801: 11/40/39/0 111.818: 7/25/24/0 112.835: 10/41/41/0 113.851: 7/29/28/0 114.867: 12/43/42/0 115.891: 7/27/26/0 116.907: 11/41/40/0 117.923: 6/22/21/0 118.938: 10/41/40/0
+
+- PRAGMA wal_autocheckpoint of the writer, before the load: 1000
+- PRAGMA wal_autocheckpoint of the writer, after the load (SQLite gives 0 while the spike's WAL hook is on the connection): 0
+- Checkpoints: 2279 by the writer's commits, 0 by the checkpoint task (0 RESTART). Largest WAL after a commit: 4656 frames, 18.29 MiB (19182752 bytes; the ceiling is 256.00 MiB). Largest WAL file: 18.29 MiB.
+- Stop round of the WAL ceiling (fact B1): no stop round could start: the WAL file stayed at or below the ceiling (largest 18.29 MiB <= 256.00 MiB), so no commit, Yjs-only or not, started one
+- The checkpoints (s from the window start), 2279 in all:
+  - -9.935 s: 3.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -9.869 s: 3.3 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - -9.803 s: 3.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -9.739 s: 3.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -9.676 s: 3.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -9.613 s: 3.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -9.552 s: 3.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -9.491 s: 3.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -9.425 s: 4.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -9.361 s: 4.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -9.298 s: 4.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -9.239 s: 4.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -9.179 s: 4.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -9.121 s: 4.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -9.060 s: 4.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -9.003 s: 4.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -8.944 s: 4.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -8.890 s: 5.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -8.833 s: 5.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -8.772 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -8.709 s: 5.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -8.652 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -8.597 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -8.541 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -8.480 s: 5.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -8.414 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -8.351 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -8.295 s: 6.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -8.243 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -8.185 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -8.122 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -8.061 s: 5.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.999 s: 5.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - -7.942 s: 5.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.887 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.828 s: 6.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -7.768 s: 5.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - -7.703 s: 5.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -7.645 s: 5.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -7.588 s: 5.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.534 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.472 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.411 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.348 s: 5.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -7.291 s: 5.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -7.236 s: 5.7 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - -7.178 s: 5.7 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - -7.119 s: 5.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -7.057 s: 5.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -6.994 s: 5.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -6.937 s: 5.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -6.882 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - -6.824 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -6.763 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -6.703 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -6.645 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -6.589 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -6.534 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -6.477 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -6.413 s: 7.1 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - -6.352 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -6.295 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -6.241 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -6.184 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -6.128 s: 7.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -6.065 s: 6.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -6.006 s: 5.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -5.949 s: 5.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -5.895 s: 5.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -5.838 s: 5.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -5.778 s: 5.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -5.718 s: 5.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -5.660 s: 5.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -5.607 s: 5.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -5.550 s: 5.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -5.495 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -5.436 s: 5.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -5.377 s: 5.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -5.320 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -5.266 s: 6.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -5.209 s: 5.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -5.149 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -5.092 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -5.035 s: 5.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -4.979 s: 6.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -4.922 s: 5.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -4.867 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -4.809 s: 5.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -4.748 s: 6.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -4.692 s: 6.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -4.636 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -4.578 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -4.521 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -4.461 s: 5.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -4.404 s: 5.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -4.350 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -4.296 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -4.240 s: 5.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -4.183 s: 6.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -4.123 s: 6.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -4.065 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -4.010 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -3.953 s: 6.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -3.899 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -3.840 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -3.782 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -3.726 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -3.673 s: 5.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -3.617 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -3.561 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -3.500 s: 5.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -3.441 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -3.387 s: 6.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -3.330 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -3.275 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -3.215 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -3.154 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -3.098 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -3.042 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -2.983 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -2.928 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -2.868 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -2.810 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -2.754 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -2.699 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -2.641 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -2.583 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -2.524 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -2.468 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -2.412 s: 6.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -2.356 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -2.299 s: 6.4 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - -2.239 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -2.180 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -2.124 s: 5.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -2.070 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -2.011 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -1.954 s: 5.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -1.895 s: 5.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - -1.838 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -1.784 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -1.728 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -1.672 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -1.612 s: 6.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -1.552 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -1.495 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -1.442 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -1.384 s: 5.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -1.329 s: 6.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -1.268 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -1.211 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - -1.156 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -1.100 s: 6.5 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - -1.044 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -0.985 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -0.923 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -0.865 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -0.811 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -0.754 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -0.698 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -0.636 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -0.576 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -0.519 s: 6.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - -0.462 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - -0.406 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -0.347 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -0.285 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -0.229 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -0.174 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -0.117 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - -0.060 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - -0.000 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 0.059 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 0.116 s: 5.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 0.170 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 0.225 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 0.279 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 0.337 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 0.396 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 0.453 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 0.511 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 0.570 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 0.629 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 0.687 s: 6.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 0.745 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 0.801 s: 6.7 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 0.861 s: 6.7 ms PASSIVE, by the commit, 1020 frames at the ask; log 1020, checkpointed 1020
+  - 0.917 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 0.977 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.034 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.092 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.149 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.204 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.265 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 1.325 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.381 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 1.437 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.496 s: 6.4 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 1.552 s: 6.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 1.613 s: 6.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 1.673 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 1.728 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 1.786 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 1.843 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 1.903 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 1.961 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 2.020 s: 6.6 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 2.074 s: 6.8 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 2.132 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 2.189 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 2.249 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 2.306 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 2.362 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 2.417 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 2.474 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 2.532 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 2.590 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 2.645 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 2.701 s: 6.1 ms PASSIVE, by the commit, 1013 frames at the ask; log 1013, checkpointed 1013
+  - 2.758 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 2.812 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 2.873 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 2.931 s: 6.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 2.986 s: 6.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 3.041 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 3.101 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 3.158 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 3.217 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 3.273 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 3.328 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 3.383 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 3.440 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 3.497 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 3.557 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 3.612 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 3.667 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 3.723 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 3.781 s: 6.0 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 3.839 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 3.896 s: 6.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 3.952 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 4.005 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 4.062 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 4.120 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 4.180 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 4.237 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 4.292 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 4.348 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 4.404 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 4.463 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 4.521 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 4.577 s: 6.6 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 4.631 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 4.687 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 4.744 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 4.801 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 4.861 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 4.916 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 4.970 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 5.027 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 5.085 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 5.144 s: 6.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 5.200 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 5.255 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 5.311 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 5.366 s: 6.6 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 5.421 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 5.481 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 5.537 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 5.593 s: 6.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 5.648 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 5.708 s: 6.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 5.766 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 5.823 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 5.878 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 5.935 s: 7.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 5.988 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 6.046 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 6.104 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 6.159 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 6.216 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 6.273 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 6.329 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 6.387 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 6.446 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 6.501 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 6.557 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 6.612 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 6.667 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 6.726 s: 7.1 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 6.782 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 6.840 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 6.898 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 6.954 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 7.011 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.072 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 7.129 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.186 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.243 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.300 s: 6.9 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 7.362 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 7.419 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 7.476 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 7.533 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 7.591 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.650 s: 6.9 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 7.711 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 7.765 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 7.822 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.881 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.936 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 7.995 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 8.055 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 8.111 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 8.170 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 8.229 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 8.284 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 8.343 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 8.400 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 8.457 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 8.515 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 8.572 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 8.629 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 8.688 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 8.743 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 8.798 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 8.856 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 8.913 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 8.973 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 9.027 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 9.084 s: 6.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 9.141 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 9.199 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 9.257 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 9.315 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 9.369 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 9.427 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 9.485 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 9.542 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 9.603 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 9.657 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 9.709 s: 6.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 9.765 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 9.822 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 9.879 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 9.939 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 9.992 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 10.047 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 10.102 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 10.159 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 10.219 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 10.277 s: 6.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 10.331 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 10.385 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 10.440 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 10.486 s: 8.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 10.546 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 10.603 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 10.656 s: 6.7 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 10.711 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 10.765 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 10.820 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 10.880 s: 6.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 10.935 s: 6.7 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 10.989 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 11.045 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 11.101 s: 7.4 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 11.153 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 11.214 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 11.269 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 11.325 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 11.382 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 11.438 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 11.494 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 11.552 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 11.609 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 11.666 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 11.722 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 11.778 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 11.836 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 11.892 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 11.952 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 12.009 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 12.067 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 12.127 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 12.182 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 12.240 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 12.298 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 12.356 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 12.412 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 12.475 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 12.530 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 12.587 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 12.645 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 12.705 s: 6.6 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 12.764 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 12.824 s: 6.8 ms PASSIVE, by the commit, 1011 frames at the ask; log 1011, checkpointed 1011
+  - 12.879 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 12.938 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 12.996 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 13.052 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 13.113 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 13.168 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 13.227 s: 8.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 13.286 s: 7.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 13.344 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 13.402 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 13.461 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 13.517 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 13.575 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 13.633 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 13.689 s: 6.6 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 13.749 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 13.806 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 13.864 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 13.921 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 13.981 s: 6.4 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 14.037 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 14.094 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 14.149 s: 8.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 14.209 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.265 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 14.322 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.381 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.437 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.494 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.553 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.610 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.665 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 14.723 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.777 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 14.835 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 14.892 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 14.951 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 15.007 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 15.064 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 15.118 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 15.177 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 15.234 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 15.291 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 15.352 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 15.407 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 15.463 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 15.519 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 15.577 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 15.629 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 15.687 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 15.742 s: 8.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 15.798 s: 7.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 15.856 s: 7.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 15.914 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 15.971 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 16.029 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 16.083 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 16.141 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 16.196 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 16.253 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 16.313 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 16.367 s: 8.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 16.421 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 16.478 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 16.536 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 16.592 s: 7.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 16.651 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 16.706 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 16.764 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 16.821 s: 7.4 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 16.876 s: 8.3 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 16.934 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 16.993 s: 7.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 17.050 s: 7.3 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 17.109 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 17.167 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 17.224 s: 7.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 17.285 s: 8.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 17.342 s: 7.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 17.400 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 17.458 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 17.512 s: 7.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 17.573 s: 7.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 17.634 s: 7.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 17.690 s: 7.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 17.748 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 17.803 s: 7.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 17.861 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 17.921 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 17.980 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 18.038 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 18.098 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 18.154 s: 7.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 18.212 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 18.272 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 18.327 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 18.386 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 18.445 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 18.503 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 18.564 s: 7.1 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 18.620 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 18.676 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 18.735 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 18.791 s: 7.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 18.852 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 18.912 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 18.968 s: 7.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 19.026 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 19.082 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 19.138 s: 8.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 19.198 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 19.256 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 19.314 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 19.371 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 19.426 s: 7.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 19.485 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 19.541 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 19.599 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 19.658 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 19.715 s: 7.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 19.770 s: 8.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 19.828 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 19.886 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 19.941 s: 8.1 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 19.998 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 20.055 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 20.109 s: 7.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 20.167 s: 6.9 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 20.225 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 20.283 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 20.341 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 20.396 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 20.453 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 20.509 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 20.565 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 20.624 s: 7.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 20.679 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 20.733 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 20.787 s: 7.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 20.846 s: 7.5 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 20.903 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 20.961 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 21.020 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 21.076 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 21.131 s: 8.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 21.189 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 21.246 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 21.304 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 21.360 s: 8.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 21.418 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 21.474 s: 7.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 21.530 s: 7.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 21.588 s: 8.2 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 21.645 s: 7.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 21.704 s: 7.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 21.763 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 21.819 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 21.874 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 21.933 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 21.989 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.045 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 22.101 s: 7.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.158 s: 6.9 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 22.218 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.274 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 22.332 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.390 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 22.450 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 22.505 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 22.565 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 22.621 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.680 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.740 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 22.795 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.851 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 22.910 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 22.967 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 23.027 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 23.085 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 23.138 s: 8.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 23.197 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 23.256 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 23.313 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 23.372 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 23.432 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 23.488 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 23.548 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 23.607 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 23.664 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 23.723 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 23.778 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 23.837 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 23.894 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 23.953 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.013 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 24.070 s: 7.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 24.126 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 24.184 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 24.241 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 24.301 s: 6.8 ms PASSIVE, by the commit, 1011 frames at the ask; log 1011, checkpointed 1011
+  - 24.361 s: 6.4 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 24.413 s: 7.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 24.473 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.528 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.587 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 24.648 s: 7.0 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 24.703 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.760 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.819 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.876 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.934 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 24.995 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 25.050 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 25.107 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 25.163 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 25.221 s: 6.5 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 25.278 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 25.336 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 25.392 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 25.448 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 25.504 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 25.562 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 25.621 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 25.676 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 25.734 s: 6.3 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 25.788 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 25.841 s: 7.3 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 25.897 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 25.955 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 26.009 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 26.067 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 26.122 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 26.180 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 26.237 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 26.296 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 26.350 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 26.405 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 26.463 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 26.521 s: 7.6 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 26.579 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 26.634 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 26.690 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 26.745 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 26.801 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 26.859 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 26.918 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 26.972 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 27.030 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 27.085 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 27.140 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 27.197 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 27.255 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 27.312 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 27.368 s: 7.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 27.424 s: 7.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 27.479 s: 7.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 27.541 s: 7.3 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 27.597 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 27.656 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 27.712 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 27.766 s: 7.3 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 27.824 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 27.883 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 27.939 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 27.998 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 28.054 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 28.109 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 28.168 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 28.223 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 28.282 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 28.341 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 28.396 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 28.451 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 28.511 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 28.565 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 28.623 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 28.682 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 28.741 s: 6.7 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 28.798 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 28.856 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 28.913 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 28.969 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 29.026 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 29.085 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 29.141 s: 7.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 29.196 s: 7.2 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 29.254 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 29.312 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 29.369 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 29.426 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 29.484 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 29.539 s: 7.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 29.598 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 29.657 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 29.715 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 29.771 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 29.828 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 29.884 s: 7.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 29.941 s: 7.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 30.000 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 30.058 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 30.118 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 30.171 s: 7.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 30.228 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 30.285 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 30.342 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 30.403 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 30.459 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.515 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 30.571 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.627 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.686 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.748 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.802 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.856 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.912 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 30.961 s: 8.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 31.019 s: 7.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 31.080 s: 6.4 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 31.134 s: 7.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 31.188 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 31.242 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 31.300 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 31.360 s: 7.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 31.416 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 31.470 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 31.526 s: 7.5 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 31.581 s: 7.7 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 31.639 s: 7.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 31.699 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 31.756 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 31.811 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 31.868 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 31.922 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 31.979 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 32.040 s: 7.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 32.095 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 32.151 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.208 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.262 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.321 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 32.381 s: 6.8 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 32.440 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.495 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 32.551 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.607 s: 7.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 32.666 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.725 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 32.783 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.837 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 32.893 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 32.950 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 33.009 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 33.065 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 33.121 s: 6.8 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 33.178 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 33.230 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 33.290 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 33.346 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 33.403 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 33.461 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 33.518 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 33.573 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 33.632 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 33.689 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 33.746 s: 6.8 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 33.803 s: 6.6 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 33.860 s: 6.4 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 33.919 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 33.976 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 34.032 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 34.089 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 34.146 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 34.203 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 34.264 s: 6.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 34.319 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 34.377 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 34.433 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 34.486 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 34.546 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 34.604 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 34.658 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 34.715 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 34.769 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 34.826 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 34.886 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 34.942 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 35.000 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 35.056 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 35.111 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 35.169 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 35.229 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 35.284 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 35.341 s: 7.0 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 35.395 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 35.451 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 35.511 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 35.570 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 35.625 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 35.681 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 35.735 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 35.791 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 35.852 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 35.908 s: 7.0 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 35.964 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 36.023 s: 6.4 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 36.077 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.131 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 36.191 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.246 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 36.303 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 36.359 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 36.417 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.475 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.534 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 36.588 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 36.646 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.702 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.759 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 36.817 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 36.874 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.930 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 36.986 s: 6.8 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 37.042 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 37.100 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 37.161 s: 6.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 37.216 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 37.270 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 37.325 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 37.380 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 37.440 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 37.499 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 37.554 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 37.611 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 37.665 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 37.721 s: 7.1 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 37.781 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 37.839 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 37.895 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 37.951 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 38.006 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 38.063 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 38.122 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 38.181 s: 6.5 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 38.236 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 38.290 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 38.346 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 38.406 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 38.461 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 38.519 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 38.575 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 38.630 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 38.687 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 38.746 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 38.801 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 38.864 s: 8.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 38.922 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 38.977 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 39.036 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 39.093 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 39.148 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 39.205 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 39.262 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 39.319 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 39.378 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 39.433 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 39.490 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 39.547 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 39.601 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 39.659 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 39.717 s: 6.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 39.772 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 39.828 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 39.885 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 39.940 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 39.999 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 40.057 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 40.115 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 40.169 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 40.223 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 40.281 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 40.341 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 40.398 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 40.456 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 40.511 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 40.564 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 40.621 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 40.680 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 40.738 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 40.795 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 40.850 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 40.905 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 40.965 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 41.022 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 41.082 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 41.135 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 41.186 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 41.242 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 41.301 s: 7.2 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 41.359 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 41.419 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 41.475 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 41.528 s: 7.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 41.589 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 41.648 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 41.703 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 41.760 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 41.816 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 41.872 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 41.931 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 41.987 s: 8.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 42.045 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 42.103 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 42.160 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 42.218 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 42.276 s: 6.9 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 42.333 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 42.392 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 42.449 s: 6.7 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 42.506 s: 6.5 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 42.566 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 42.624 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 42.680 s: 7.0 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 42.736 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 42.790 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 42.850 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 42.909 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 42.965 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 43.022 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 43.078 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 43.132 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 43.192 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 43.250 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 43.307 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 43.363 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 43.418 s: 7.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 43.472 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 43.533 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 43.588 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 43.644 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 43.701 s: 6.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 43.757 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 43.812 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 43.873 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 43.930 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 43.985 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 44.041 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 44.099 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 44.156 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 44.214 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 44.270 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 44.325 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 44.384 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 44.440 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 44.499 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 44.557 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 44.612 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 44.669 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 44.723 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 44.781 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 44.841 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 44.898 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 44.957 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 45.012 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 45.067 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 45.125 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 45.182 s: 6.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 45.244 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 45.298 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 45.355 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 45.410 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 45.468 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 45.526 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 45.582 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 45.638 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 45.694 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 45.752 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 45.809 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 45.866 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 45.924 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 45.979 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 46.036 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 46.095 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 46.149 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 46.205 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 46.262 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 46.317 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 46.375 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 46.432 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 46.489 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 46.544 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 46.601 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 46.660 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 46.716 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 46.776 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 46.834 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 46.888 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 46.943 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 46.999 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 47.057 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 47.115 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 47.170 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 47.227 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 47.281 s: 7.0 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 47.341 s: 6.6 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 47.400 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 47.458 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 47.515 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 47.571 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 47.626 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 47.683 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 47.742 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 47.800 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 47.857 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 47.915 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 47.972 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 48.029 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 48.089 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.145 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.201 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 48.259 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.316 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.373 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.431 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 48.489 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 48.544 s: 7.0 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 48.601 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 48.661 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 48.716 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.774 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 48.831 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.885 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 48.943 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 49.002 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 49.055 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 49.112 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 49.169 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 49.227 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 49.286 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 49.342 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 49.399 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 49.456 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 49.511 s: 6.9 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 49.571 s: 6.6 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 49.627 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 49.685 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 49.741 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 49.796 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 49.850 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 49.909 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 49.968 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 50.024 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 50.081 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 50.137 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 50.194 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 50.253 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 50.312 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 50.369 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 50.428 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 50.482 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 50.542 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 50.602 s: 7.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 50.657 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 50.715 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 50.771 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 50.826 s: 7.7 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 50.883 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 50.941 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 50.998 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.056 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 51.112 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.169 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.224 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.283 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.338 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.394 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.441 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.497 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.554 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.609 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 51.664 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 51.718 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 51.776 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.831 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.889 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 51.944 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 52.000 s: 7.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 52.057 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 52.113 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 52.172 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 52.229 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 52.284 s: 6.7 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 52.343 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 52.399 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 52.456 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 52.515 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 52.570 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 52.627 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 52.684 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 52.741 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 52.801 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 52.857 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 52.913 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 52.970 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 53.026 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 53.082 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 53.141 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 53.197 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 53.252 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 53.312 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 53.366 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 53.425 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 53.485 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 53.537 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 53.594 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 53.652 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 53.707 s: 6.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 53.770 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 53.823 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 53.881 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 53.939 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 53.996 s: 6.2 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 54.054 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 54.116 s: 7.4 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 54.173 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 54.229 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 54.285 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 54.343 s: 6.4 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 54.402 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 54.459 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 54.516 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 54.571 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 54.626 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 54.683 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 54.744 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 54.799 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 54.855 s: 6.6 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 54.911 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 54.966 s: 7.2 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 55.023 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 55.083 s: 6.4 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 55.138 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 55.196 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 55.250 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 55.306 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 55.366 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 55.421 s: 7.1 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 55.480 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 55.537 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 55.592 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 55.648 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 55.710 s: 6.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 55.764 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 55.821 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 55.878 s: 6.8 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 55.935 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 55.993 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 56.052 s: 7.1 ms PASSIVE, by the commit, 1011 frames at the ask; log 1011, checkpointed 1011
+  - 56.107 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 56.166 s: 6.8 ms PASSIVE, by the commit, 1012 frames at the ask; log 1012, checkpointed 1012
+  - 56.224 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 56.278 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 56.337 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 56.393 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 56.448 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 56.506 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 56.560 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 56.614 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 56.673 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 56.729 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 56.788 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 56.845 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 56.902 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 56.961 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 57.016 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.071 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 57.128 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.184 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 57.241 s: 6.8 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 57.298 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.353 s: 6.8 ms PASSIVE, by the commit, 1013 frames at the ask; log 1013, checkpointed 1013
+  - 57.410 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 57.467 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 57.522 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.580 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.639 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 57.695 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.755 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.810 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 57.865 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 57.923 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 57.979 s: 6.6 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 58.037 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 58.097 s: 6.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 58.152 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 58.211 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 58.266 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 58.322 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 58.379 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 58.437 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 58.492 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 58.550 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 58.609 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 58.662 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 58.720 s: 6.4 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 58.777 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 58.832 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 58.891 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 58.944 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 59.001 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 59.057 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 59.115 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 59.172 s: 6.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 59.231 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 59.288 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 59.344 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 59.400 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 59.459 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 59.521 s: 6.5 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 59.576 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 59.631 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 59.687 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 59.743 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 59.801 s: 6.5 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 59.861 s: 6.6 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 59.916 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 59.973 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 60.085 s: 41.3 ms PASSIVE, by the commit, 4656 frames at the ask; log 4656, checkpointed 4656
+  - 60.140 s: 7.3 ms PASSIVE, by the commit, 1040 frames at the ask; log 1040, checkpointed 1040
+  - 60.160 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 60.215 s: 6.5 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 60.268 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 60.324 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 60.382 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 60.436 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 60.496 s: 6.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 60.551 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 60.607 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 60.663 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 60.718 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 60.776 s: 6.7 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 60.830 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 60.887 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 60.942 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 60.997 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.053 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 61.114 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.171 s: 7.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.226 s: 9.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 61.282 s: 7.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 61.339 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 61.396 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 61.457 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 61.512 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.567 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.624 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 61.676 s: 8.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.736 s: 7.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.795 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 61.852 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.907 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 61.963 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 62.020 s: 7.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 62.080 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 62.136 s: 7.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 62.193 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 62.248 s: 7.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 62.302 s: 8.0 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 62.361 s: 7.6 ms PASSIVE, by the commit, 1012 frames at the ask; log 1012, checkpointed 1012
+  - 62.418 s: 7.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 62.476 s: 7.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 62.531 s: 7.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 62.589 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 62.641 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 62.699 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 62.759 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 62.815 s: 7.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 62.872 s: 7.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 62.930 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 62.983 s: 8.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 63.043 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 63.100 s: 7.5 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 63.159 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 63.216 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 63.271 s: 7.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 63.327 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 63.384 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 63.441 s: 8.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 63.499 s: 7.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 63.556 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 63.612 s: 8.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 63.671 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 63.728 s: 8.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 63.785 s: 7.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 63.842 s: 7.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 63.897 s: 7.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 63.953 s: 8.6 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 64.012 s: 7.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 64.066 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 64.125 s: 7.5 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 64.183 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 64.237 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 64.295 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 64.352 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 64.406 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 64.463 s: 7.5 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 64.520 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 64.578 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 64.636 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 64.690 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 64.746 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 64.801 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 64.857 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 64.913 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 64.970 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 65.026 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 65.083 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 65.139 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 65.192 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 65.250 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 65.305 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 65.362 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 65.418 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 65.473 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 65.528 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 65.589 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 65.646 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 65.701 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 65.758 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 65.814 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 65.869 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 65.930 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 65.988 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 66.041 s: 7.2 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 66.099 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 66.155 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 66.211 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 66.271 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 66.327 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 66.381 s: 7.1 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 66.437 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 66.494 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 66.553 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 66.610 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 66.669 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 66.722 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 66.776 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 66.830 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 66.888 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 66.944 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 67.001 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 67.058 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 67.109 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 67.169 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 67.226 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 67.282 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 67.339 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 67.394 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 67.448 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 67.506 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 67.567 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 67.623 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 67.678 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 67.731 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 67.786 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 67.843 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 67.902 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 67.961 s: 6.8 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 68.016 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.070 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 68.128 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.181 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 68.240 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.299 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 68.355 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 68.410 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 68.468 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.525 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.581 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 68.638 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 68.691 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.745 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.804 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.862 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 68.918 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 68.975 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.028 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 69.086 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.141 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 69.199 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 69.255 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 69.311 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.364 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.421 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 69.479 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 69.537 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 69.593 s: 7.2 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 69.646 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 69.701 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.759 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 69.816 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.874 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.931 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 69.983 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 70.040 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 70.097 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 70.153 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 70.211 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 70.268 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 70.320 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 70.375 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 70.430 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 70.487 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 70.543 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 70.599 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 70.654 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 70.710 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 70.767 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 70.822 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 70.879 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 70.931 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 70.990 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 71.046 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 71.102 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 71.159 s: 7.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 71.213 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 71.266 s: 8.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 71.325 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 71.381 s: 7.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 71.439 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 71.499 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 71.555 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 71.609 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 71.669 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 71.728 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 71.785 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 71.844 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 71.899 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 71.944 s: 8.6 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 72.003 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 72.061 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 72.120 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 72.177 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 72.231 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 72.287 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 72.344 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 72.401 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 72.459 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 72.515 s: 7.1 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 72.571 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 72.628 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 72.688 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 72.744 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 72.801 s: 7.1 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 72.858 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 72.914 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 72.974 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 73.031 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 73.088 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 73.147 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 73.193 s: 9.7 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 73.240 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 73.300 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 73.359 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 73.413 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 73.469 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 73.524 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 73.579 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 73.638 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 73.693 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 73.747 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 73.802 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 73.859 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 73.913 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 73.972 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 74.027 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 74.081 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 74.133 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 74.192 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 74.248 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 74.308 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 74.368 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 74.422 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 74.469 s: 8.7 ms PASSIVE, by the commit, 1050 frames at the ask; log 1050, checkpointed 1050
+  - 74.527 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 74.584 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 74.642 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 74.702 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 74.755 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 74.810 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 74.862 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 74.921 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 74.977 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 75.035 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 75.089 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 75.146 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 75.201 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 75.261 s: 7.3 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 75.317 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 75.375 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 75.430 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 75.488 s: 7.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 75.544 s: 7.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 75.602 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 75.660 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 75.716 s: 7.0 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 75.774 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 75.830 s: 7.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 75.890 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 75.949 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 76.005 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 76.057 s: 7.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 76.114 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 76.171 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 76.228 s: 7.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 76.286 s: 7.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 76.342 s: 7.6 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 76.398 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 76.453 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 76.513 s: 7.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 76.570 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 76.627 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 76.681 s: 7.7 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 76.739 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 76.796 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 76.855 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 76.913 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 76.971 s: 6.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 77.023 s: 7.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 77.083 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 77.139 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 77.197 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 77.257 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 77.313 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 77.373 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 77.431 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 77.489 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 77.547 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 77.607 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 77.661 s: 7.3 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 77.721 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 77.780 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 77.836 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 77.895 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 77.953 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 78.009 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.070 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.128 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.184 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.241 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 78.299 s: 6.8 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 78.356 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.415 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.473 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 78.531 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.588 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 78.643 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.701 s: 6.8 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 78.760 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.817 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 78.874 s: 7.0 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 78.929 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 78.986 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 79.044 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 79.101 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 79.158 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 79.215 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 79.269 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 79.326 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 79.384 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 79.442 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 79.499 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 79.556 s: 6.6 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 79.612 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 79.671 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 79.730 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 79.788 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 79.845 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 79.901 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 79.959 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 80.015 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 80.071 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 80.129 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 80.186 s: 6.1 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 80.241 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 80.299 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 80.356 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 80.410 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 80.467 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 80.523 s: 6.5 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 80.581 s: 6.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 80.638 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 80.696 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 80.752 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 80.809 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 80.862 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 80.919 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 80.977 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 81.034 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 81.091 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 81.149 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 81.204 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 81.262 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 81.320 s: 8.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 81.376 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 81.432 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 81.488 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 81.546 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 81.603 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 81.661 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 81.716 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 81.773 s: 7.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 81.828 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 81.886 s: 7.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 81.942 s: 7.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 82.001 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 82.058 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 82.114 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 82.167 s: 6.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 82.223 s: 7.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 82.281 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 82.337 s: 8.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 82.396 s: 7.6 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 82.451 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 82.511 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 82.570 s: 7.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 82.626 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 82.683 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 82.741 s: 7.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 82.798 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 82.858 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 82.917 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 82.973 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 83.029 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 83.083 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 83.142 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 83.202 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 83.261 s: 7.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 83.321 s: 7.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 83.377 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 83.432 s: 7.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 83.493 s: 7.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 83.552 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 83.610 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 83.669 s: 7.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 83.726 s: 7.4 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 83.783 s: 7.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 83.842 s: 7.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 83.902 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 83.958 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 84.016 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.068 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.126 s: 6.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 84.187 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 84.243 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.299 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 84.353 s: 7.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.409 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 84.468 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 84.527 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.584 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 84.639 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.694 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.751 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 84.811 s: 6.7 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 84.869 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 84.926 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 84.984 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 85.041 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 85.101 s: 6.9 ms PASSIVE, by the commit, 1011 frames at the ask; log 1011, checkpointed 1011
+  - 85.160 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 85.214 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 85.272 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 85.328 s: 7.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 85.388 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 85.446 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 85.502 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 85.557 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 85.614 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 85.669 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 85.726 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 85.783 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 85.841 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 85.896 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 85.951 s: 7.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.007 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 86.065 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.124 s: 6.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 86.180 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.237 s: 6.5 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 86.291 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.349 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.407 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 86.464 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.518 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.576 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.630 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 86.685 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 86.742 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 86.798 s: 7.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 86.855 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 86.912 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 86.967 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 87.024 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 87.082 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 87.139 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 87.195 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 87.249 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 87.302 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 87.361 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 87.418 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 87.476 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 87.533 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 87.590 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 87.650 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 87.704 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 87.761 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 87.819 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 87.876 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 87.937 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 87.995 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.050 s: 7.2 ms PASSIVE, by the commit, 1011 frames at the ask; log 1011, checkpointed 1011
+  - 88.106 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.165 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.220 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 88.279 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 88.339 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.394 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.452 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.508 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.564 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 88.624 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 88.682 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 88.739 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 88.794 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 88.850 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 88.911 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 88.968 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.027 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 89.084 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 89.139 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.197 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 89.257 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.313 s: 7.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.370 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.426 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 89.480 s: 7.1 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 89.540 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 89.601 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.658 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.713 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 89.769 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 89.825 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 89.883 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 89.944 s: 5.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 90.001 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 90.057 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 90.114 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 90.172 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 90.229 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 90.288 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 90.344 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 90.400 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 90.454 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 90.513 s: 6.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 90.571 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 90.627 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 90.683 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 90.739 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 90.793 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 90.854 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 90.911 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 90.967 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 91.023 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 91.078 s: 7.2 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 91.135 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 91.193 s: 7.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 91.253 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 91.309 s: 6.5 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 91.366 s: 6.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 91.421 s: 6.6 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 91.478 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 91.537 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 91.593 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 91.649 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 91.706 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 91.760 s: 7.1 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 91.821 s: 6.4 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 91.877 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 91.934 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 91.989 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 92.042 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 92.100 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 92.158 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 92.215 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 92.272 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 92.327 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 92.387 s: 8.8 ms PASSIVE, by the commit, 1219 frames at the ask; log 1219, checkpointed 1219
+  - 92.440 s: 6.9 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 92.498 s: 7.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 92.552 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 92.609 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 92.665 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 92.720 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 92.776 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 92.833 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 92.889 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 92.944 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.002 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.061 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.117 s: 7.3 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 93.176 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.233 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 93.292 s: 6.8 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 93.348 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.406 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 93.463 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 93.521 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.579 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 93.637 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.694 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 93.750 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.808 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 93.866 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 93.923 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 93.981 s: 6.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 94.040 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 94.095 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 94.151 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 94.206 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 94.267 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 94.321 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 94.380 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 94.437 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 94.492 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 94.549 s: 6.8 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 94.605 s: 6.7 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 94.663 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 94.721 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 94.777 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 94.833 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 94.891 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 94.949 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 95.007 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.065 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 95.123 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.177 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.236 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 95.294 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 95.352 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.412 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.465 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.521 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 95.578 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.637 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 95.693 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 95.752 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 95.809 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 95.868 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 95.923 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 95.981 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 96.039 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 96.094 s: 6.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 96.150 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 96.205 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 96.262 s: 6.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 96.321 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 96.379 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 96.436 s: 6.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 96.492 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 96.547 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 96.604 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 96.662 s: 6.4 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 96.720 s: 6.5 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 96.776 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 96.832 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 96.888 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 96.946 s: 6.6 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 97.004 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 97.059 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 97.118 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 97.171 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 97.228 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 97.286 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 97.341 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 97.396 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 97.455 s: 6.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 97.508 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 97.562 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 97.620 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 97.677 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 97.732 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 97.792 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 97.846 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 97.902 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 97.960 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 98.016 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 98.073 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 98.129 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 98.189 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 98.245 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 98.301 s: 7.1 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 98.359 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 98.416 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 98.472 s: 7.3 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 98.531 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 98.588 s: 7.1 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 98.646 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 98.704 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 98.760 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 98.819 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 98.878 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 98.935 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 98.992 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 99.053 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 99.106 s: 7.1 ms PASSIVE, by the commit, 1010 frames at the ask; log 1010, checkpointed 1010
+  - 99.166 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 99.225 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 99.281 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 99.336 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 99.394 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 99.449 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 99.508 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 99.565 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 99.620 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 99.679 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 99.734 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 99.791 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 99.848 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 99.906 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 99.963 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 100.023 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.076 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.134 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 100.191 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 100.248 s: 8.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.310 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.367 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 100.425 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.482 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 100.538 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 100.594 s: 6.8 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 100.654 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.708 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.765 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 100.822 s: 7.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 100.880 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 100.938 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 100.997 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 101.053 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 101.110 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 101.168 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 101.223 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 101.283 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 101.341 s: 7.4 ms PASSIVE, by the commit, 1018 frames at the ask; log 1018, checkpointed 1018
+  - 101.400 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 101.455 s: 7.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 101.513 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 101.571 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 101.630 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 101.687 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 101.745 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 101.803 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 101.855 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 101.917 s: 6.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 101.972 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 102.029 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 102.085 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 102.141 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 102.198 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 102.258 s: 6.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 102.311 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 102.369 s: 6.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 102.425 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 102.481 s: 6.5 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 102.539 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 102.596 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 102.649 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 102.704 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 102.764 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 102.817 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 102.877 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 102.934 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 102.990 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 103.046 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 103.103 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 103.158 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 103.217 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 103.274 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 103.331 s: 6.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 103.386 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 103.441 s: 6.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 103.498 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 103.556 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 103.615 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 103.669 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 103.728 s: 6.8 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 103.783 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 103.842 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 103.900 s: 7.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 103.956 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 104.012 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 104.071 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 104.128 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 104.185 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 104.243 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.301 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.361 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.415 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 104.475 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.530 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.588 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.646 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.704 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 104.760 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.818 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.871 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 104.932 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 104.988 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 105.045 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.106 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.160 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 105.215 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 105.274 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 105.333 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.393 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.449 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.504 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 105.561 s: 6.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 105.618 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.676 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.734 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 105.791 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 105.845 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 105.902 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 105.960 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 106.014 s: 6.9 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 106.075 s: 6.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 106.130 s: 6.5 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 106.186 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 106.242 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 106.296 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 106.355 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 106.413 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 106.468 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 106.524 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 106.581 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 106.637 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 106.696 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 106.754 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 106.810 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 106.867 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 106.924 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 106.978 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 107.039 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 107.095 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 107.153 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 107.212 s: 6.6 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 107.266 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 107.324 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 107.384 s: 6.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 107.436 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 107.495 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 107.551 s: 6.7 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 107.606 s: 6.8 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 107.665 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 107.721 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 107.775 s: 7.2 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 107.831 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 107.888 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 107.944 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 108.003 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 108.059 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 108.115 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 108.175 s: 6.5 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 108.227 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 108.282 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 108.341 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 108.396 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 108.454 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 108.511 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 108.566 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 108.624 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 108.681 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 108.737 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 108.794 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 108.851 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 108.907 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 108.965 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 109.021 s: 6.9 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 109.076 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 109.135 s: 6.4 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 109.192 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 109.249 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 109.308 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 109.363 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 109.420 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 109.480 s: 6.2 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 109.536 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 109.594 s: 6.6 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 109.648 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 109.706 s: 6.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 109.764 s: 7.1 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 109.818 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 109.878 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 109.935 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 109.990 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 110.048 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 110.103 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 110.161 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 110.220 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 110.277 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 110.333 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 110.391 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 110.449 s: 6.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 110.506 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 110.564 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 110.621 s: 7.1 ms PASSIVE, by the commit, 1015 frames at the ask; log 1015, checkpointed 1015
+  - 110.680 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 110.738 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 110.795 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 110.851 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 110.909 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 110.965 s: 7.6 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 111.024 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 111.082 s: 6.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 111.139 s: 6.8 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 111.196 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 111.252 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 111.307 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 111.365 s: 6.2 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 111.421 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 111.477 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 111.536 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 111.588 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 111.644 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 111.702 s: 6.4 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 111.760 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 111.816 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 111.872 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 111.928 s: 7.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 111.985 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 112.043 s: 6.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 112.097 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 112.155 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 112.211 s: 6.4 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 112.267 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 112.324 s: 6.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 112.382 s: 6.0 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 112.439 s: 6.3 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 112.497 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 112.550 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 112.608 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 112.662 s: 6.8 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 112.720 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 112.779 s: 6.5 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 112.834 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 112.881 s: 8.4 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 112.940 s: 6.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 112.997 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 113.052 s: 6.6 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 113.111 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 113.163 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 113.221 s: 6.7 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 113.278 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 113.336 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 113.393 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 113.451 s: 6.6 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 113.504 s: 7.0 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 113.565 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 113.621 s: 7.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 113.678 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 113.736 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 113.791 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 113.847 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 113.905 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 113.962 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 114.020 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.078 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.132 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.188 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.245 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 114.302 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.360 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 114.418 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 114.470 s: 7.1 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 114.532 s: 6.5 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.592 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.647 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 114.705 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 114.760 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 114.817 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 114.878 s: 8.0 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 114.936 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 114.993 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 115.051 s: 7.3 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 115.106 s: 7.5 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 115.167 s: 6.6 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 115.222 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 115.281 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 115.339 s: 6.8 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 115.395 s: 6.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 115.452 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 115.511 s: 7.3 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 115.570 s: 7.4 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 115.629 s: 7.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 115.685 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 115.742 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 115.802 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 115.860 s: 7.2 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 115.919 s: 7.0 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 115.977 s: 7.1 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 116.033 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 116.089 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 116.149 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 116.208 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 116.264 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 116.321 s: 7.1 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 116.375 s: 7.3 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 116.431 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 116.491 s: 6.4 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 116.548 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 116.605 s: 6.5 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 116.661 s: 6.7 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 116.716 s: 7.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 116.775 s: 6.9 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 116.835 s: 7.2 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 116.895 s: 7.0 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 116.952 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 117.005 s: 7.5 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 117.063 s: 6.9 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 117.122 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 117.181 s: 7.3 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 117.239 s: 7.3 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 117.296 s: 7.2 ms PASSIVE, by the commit, 1009 frames at the ask; log 1009, checkpointed 1009
+  - 117.350 s: 7.3 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 117.410 s: 7.1 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 117.466 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 117.525 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 117.582 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 117.637 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 117.693 s: 7.1 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 117.750 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 117.809 s: 6.9 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 117.865 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 117.921 s: 7.0 ms PASSIVE, by the commit, 1005 frames at the ask; log 1005, checkpointed 1005
+  - 117.976 s: 6.6 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 118.031 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 118.087 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 118.145 s: 7.3 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 118.203 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 118.261 s: 6.7 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 118.315 s: 7.2 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 118.372 s: 7.2 ms PASSIVE, by the commit, 1011 frames at the ask; log 1011, checkpointed 1011
+  - 118.431 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 118.489 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 118.546 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 118.601 s: 7.1 ms PASSIVE, by the commit, 1008 frames at the ask; log 1008, checkpointed 1008
+  - 118.658 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 118.716 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 118.774 s: 6.7 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 118.832 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 118.891 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 118.946 s: 8.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 119.004 s: 6.9 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 119.062 s: 6.7 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 119.121 s: 6.7 ms PASSIVE, by the commit, 1007 frames at the ask; log 1007, checkpointed 1007
+  - 119.179 s: 6.7 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 119.236 s: 6.8 ms PASSIVE, by the commit, 1006 frames at the ask; log 1006, checkpointed 1006
+  - 119.291 s: 6.9 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 119.348 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 119.407 s: 6.7 ms PASSIVE, by the commit, 1004 frames at the ask; log 1004, checkpointed 1004
+  - 119.465 s: 7.2 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 119.522 s: 6.9 ms PASSIVE, by the commit, 1002 frames at the ask; log 1002, checkpointed 1002
+  - 119.578 s: 6.8 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 119.633 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 119.693 s: 6.8 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 119.753 s: 6.7 ms PASSIVE, by the commit, 1001 frames at the ask; log 1001, checkpointed 1001
+  - 119.808 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 119.863 s: 6.9 ms PASSIVE, by the commit, 1003 frames at the ask; log 1003, checkpointed 1003
+  - 119.921 s: 7.1 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+  - 119.978 s: 7.0 ms PASSIVE, by the commit, 1000 frames at the ask; log 1000, checkpointed 1000
+
+#### controlled-passive (position 3 of the run)
+
+- Appends, from the arrival at the queue: count 24120, p50 0.217 ms, p99 0.881 ms, p99.9 1.396 ms, max 3.158 ms, mean 0.265 ms (sent 74120, mean update 200 bytes)
+- Appends, from the scheduled tick (also the late wake-up of the thread): count 24120, p50 0.291 ms, p99 0.949 ms, p99.9 1.463 ms, max 3.227 ms, mean 0.339 ms
+- Writer append transaction (commit) time: count 70224, p50 0.154 ms, p99 0.656 ms, p99.9 0.901 ms, max 2.725 ms, mean 0.173 ms
+- Machine load (16 samples, 1 a second): load average max 1.6 (limit 12.0 = 24 cores / 2); other build processes max 0 {}; valid. Load average each second: 1.1 1.1 1.2 1.2 1.2 1.2 1.2 1.4 1.4 1.4 1.4 1.4 1.6 1.6 1.6 1.6
+- Yjs writer: 70224 transactions, 74140 batches, largest transaction 13 batches, failed transactions 0; longest append transaction 2.7 ms, transactions over 50 ms 0
+- Row writes (`Database::write`, plain collection, row about 302 bytes): sent 2962; count 962, p50 0.300 ms, p99 0.790 ms, p99.9 1.309 ms, max 1.309 ms, mean 0.346 ms
+- Search writes (collection with a search index, row about 1032 bytes): sent 742; count 242, p50 0.595 ms, p99 1.372 ms, p99.9 2.537 ms, max 2.537 ms, mean 0.603 ms
+- Compaction of the 17 MB room: not run: the load ended early (WAL cut) before the compaction time
+- WAL largest 1040.35 MiB ; each second (MiB): 17.8 51.8 121.3 189.8 259.3 329.9 401.2 472.3 543.1 614.2 684.8 755.8 826.3 897.7 968.9 1040.3
+- LOAD ENDED EARLY: the WAL file passed 1024.00 MiB at 4.8 s from the window start (1040.35 MiB): the typing and row writes ended there, so the measured window is shorter; a compaction not yet run did not run
+- Resident memory, database open, 0 rooms: 245.18 MiB
+- Resident memory, 100 rooms, empty documents: 245.18 MiB
+- Resident memory, 100 rooms + the 17 MB room: 245.21 MiB
+- Resident memory, 100 rooms after the load: 247.36 MiB
+- PRAGMA synchronous at the open: 1
+- PRAGMA synchronous after the load: 1
+- Stall analysis (Task 4c):
+  - Append transactions in the window: 22683. Phases (p50 / p99 / max): queue (oldest batch) p50 0.014 ms / p99 0.514 ms / max 2.555 ms; data-writer wait p50 0.042 ms / p99 0.553 ms / max 2.528 ms; Yjs SQL p50 0.048 ms / p99 0.099 ms / max 0.264 ms; commit p50 0.061 ms / p99 0.161 ms / max 0.961 ms; pick-up to return p50 0.159 ms / p99 0.683 ms / max 2.723 ms.
+  - Room lock wait per typing batch (in the window): count 24120, p50 0.000 ms, p99 0.000 ms, p99.9 0.000 ms, max 0.016 ms, mean 0.000 ms.
+  - WAL (the checkpoint task on its own connection, PASSIVE, asked by the writer's WAL hook; the writer's auto-checkpoint is off, at 1000 frames): 73929 commits seen, largest WAL 265093 frames; 17581 checkpoints in all, 5576 in the window (count 5576, p50 0.746 ms, p99 1.052 ms, p99.9 1.686 ms, max 6.881 ms, mean 0.753 ms), 0 gave an error or busy.
+    - checkpoint at -1.380 s: 7.493 ms (153025 frames; PASSIVE, by the task; log 153025, checkpointed 153025)
+    - checkpoint at 2.613 s: 6.881 ms (224885 frames; PASSIVE, by the task; log 224885, checkpointed 224885)
+    - checkpoint at 0.220 s: 5.368 ms (181810 frames; PASSIVE, by the task; log 181810, checkpointed 181810)
+    - checkpoint at -6.180 s: 4.813 ms (66263 frames; PASSIVE, by the task; log 66263, checkpointed 66263)
+    - checkpoint at 0.860 s: 4.629 ms (193347 frames; PASSIVE, by the task; log 193347, checkpointed 193347)
+  - The 10 longest append transactions (pick-up to return) and what ran then:
+    - 2.723 ms at 0.220 s: 1 batches; queue 0.014 ms, data-writer wait 2.528 ms, Yjs SQL 0.074 ms, commit 0.119 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 5.368 ms (181810 frames; PASSIVE, by the task); 2 row writes (1 search), longest 2.537 ms; WAL 181774 frames (file 684.8 MiB); pressure in that second cpu 8 / io 70 / io full 66 / memory 0 ms, load 1.4
+    - 1.603 ms at 2.780 s: 1 batches; queue 0.167 ms, data-writer wait 1.439 ms, Yjs SQL 0.075 ms, commit 0.088 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 4.580 ms (227984 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.594 ms; WAL 227921 frames (file 826.3 MiB); pressure in that second cpu 7 / io 67 / io full 61 / memory 0 ms, load 1.6
+    - 1.529 ms at 4.060 s: 1 batches; queue 0.021 ms, data-writer wait 1.364 ms, Yjs SQL 0.074 ms, commit 0.089 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.946 ms (251293 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.371 ms; WAL 251124 frames (file 968.9 MiB); pressure in that second cpu 8 / io 69 / io full 63 / memory 0 ms, load 1.6
+    - 1.462 ms at 1.500 s: 1 batches; queue 0.013 ms, data-writer wait 1.306 ms, Yjs SQL 0.072 ms, commit 0.083 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.682 ms (204864 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.309 ms; WAL 204701 frames (file 755.8 MiB); pressure in that second cpu 10 / io 91 / io full 87 / memory 0 ms, load 1.4
+    - 1.249 ms at 3.420 s: 1 batches; queue 0.013 ms, data-writer wait 1.097 ms, Yjs SQL 0.073 ms, commit 0.077 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.935 ms (239614 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.107 ms; WAL 239473 frames (file 897.7 MiB); pressure in that second cpu 11 / io 92 / io full 83 / memory 0 ms, load 1.6
+    - 1.212 ms at 4.700 s: 1 batches; queue 0.006 ms, data-writer wait 1.023 ms, Yjs SQL 0.091 ms, commit 0.096 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.724 ms (262900 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.015 ms; WAL 262858 frames (file 968.9 MiB); pressure in that second cpu 8 / io 69 / io full 63 / memory 0 ms, load 1.6
+    - 1.154 ms at 3.740 s: 1 batches; queue 0.034 ms, data-writer wait 1.004 ms, Yjs SQL 0.075 ms, commit 0.075 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 1.034 ms (245403 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.021 ms; WAL 245343 frames (file 897.7 MiB); pressure in that second cpu 11 / io 92 / io full 83 / memory 0 ms, load 1.6
+    - 1.142 ms at 4.380 s: 1 batches; queue 0.013 ms, data-writer wait 0.985 ms, Yjs SQL 0.074 ms, commit 0.081 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.922 ms (257070 frames; PASSIVE, by the task); 2 row writes (1 search), longest 0.983 ms; WAL 256975 frames (file 968.9 MiB); pressure in that second cpu 8 / io 69 / io full 63 / memory 0 ms, load 1.6
+    - 1.135 ms at 0.540 s: 1 batches; queue 0.023 ms, data-writer wait 0.985 ms, Yjs SQL 0.063 ms, commit 0.086 ms; 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.867 ms (187620 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.004 ms; WAL 187475 frames (file 684.8 MiB); pressure in that second cpu 8 / io 70 / io full 66 / memory 0 ms, load 1.4
+    - 1.124 ms at 0.860 s: 1 batches; queue 0.013 ms, data-writer wait 0.976 ms, Yjs SQL 0.071 ms, commit 0.076 ms; 1 WAL checkpoint(s) (1 PASSIVE, by the task), longest 4.629 ms (193347 frames; PASSIVE, by the task); 2 row writes (1 search), longest 0.999 ms; WAL 193285 frames (file 755.8 MiB); pressure in that second cpu 8 / io 70 / io full 66 / memory 0 ms, load 1.4
+  - The 10 largest stalls (an append latency from the arrival; the count of kept appends that waited in the same stall) and what ran then:
+    - 3.158 ms at 0.220 s (17 appends): room lock wait 0.000 ms; longest transaction then 2.723 ms (at 0.220 s: 1 batches; queue 0.014 ms, data-writer wait 2.528 ms, Yjs SQL 0.074 ms, commit 0.119 ms); 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 5.368 ms (181810 frames; PASSIVE, by the task); 2 row writes (1 search), longest 2.537 ms; WAL 181774 frames (file 684.8 MiB); pressure in that second cpu 8 / io 70 / io full 66 / memory 0 ms, load 1.4
+    - 2.024 ms at 2.780 s (12 appends): room lock wait 0.000 ms; longest transaction then 1.603 ms (at 2.780 s: 1 batches; queue 0.167 ms, data-writer wait 1.439 ms, Yjs SQL 0.075 ms, commit 0.088 ms); 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 4.580 ms (227984 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.594 ms; WAL 227921 frames (file 826.3 MiB); pressure in that second cpu 7 / io 67 / io full 61 / memory 0 ms, load 1.6
+    - 1.937 ms at 4.060 s (11 appends): room lock wait 0.000 ms; longest transaction then 1.529 ms (at 4.060 s: 1 batches; queue 0.021 ms, data-writer wait 1.364 ms, Yjs SQL 0.074 ms, commit 0.089 ms); 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.946 ms (251293 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.371 ms; WAL 251124 frames (file 968.9 MiB); pressure in that second cpu 8 / io 69 / io full 63 / memory 0 ms, load 1.6
+    - 1.669 ms at 1.500 s (9 appends): room lock wait 0.000 ms; longest transaction then 1.462 ms (at 1.500 s: 1 batches; queue 0.013 ms, data-writer wait 1.306 ms, Yjs SQL 0.072 ms, commit 0.083 ms); 3 WAL checkpoint(s) (3 PASSIVE, by the task), longest 0.682 ms (204864 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.309 ms; WAL 204701 frames (file 755.8 MiB); pressure in that second cpu 10 / io 91 / io full 87 / memory 0 ms, load 1.4
+    - 1.470 ms at 3.420 s (8 appends): room lock wait 0.000 ms; longest transaction then 1.249 ms (at 3.420 s: 1 batches; queue 0.013 ms, data-writer wait 1.097 ms, Yjs SQL 0.073 ms, commit 0.077 ms); 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.935 ms (239614 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.107 ms; WAL 239473 frames (file 897.7 MiB); pressure in that second cpu 11 / io 92 / io full 83 / memory 0 ms, load 1.6
+    - 1.397 ms at 4.700 s (7 appends): room lock wait 0.000 ms; longest transaction then 1.212 ms (at 4.700 s: 1 batches; queue 0.006 ms, data-writer wait 1.023 ms, Yjs SQL 0.091 ms, commit 0.096 ms); 3 WAL checkpoint(s) (3 PASSIVE, by the task), longest 0.724 ms (262900 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.015 ms; WAL 262858 frames (file 968.9 MiB); pressure in that second cpu 8 / io 69 / io full 63 / memory 0 ms, load 1.6
+    - 1.320 ms at 3.740 s (8 appends): room lock wait 0.000 ms; longest transaction then 1.154 ms (at 3.740 s: 1 batches; queue 0.034 ms, data-writer wait 1.004 ms, Yjs SQL 0.075 ms, commit 0.075 ms); 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 1.034 ms (245403 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.021 ms; WAL 245343 frames (file 897.7 MiB); pressure in that second cpu 11 / io 92 / io full 83 / memory 0 ms, load 1.6
+    - 1.319 ms at 2.482 s (8 appends): room lock wait 0.000 ms; longest transaction then 1.081 ms (at 2.482 s: 1 batches; queue 0.001 ms, data-writer wait 0.061 ms, Yjs SQL 0.058 ms, commit 0.961 ms); 1 WAL checkpoint(s) (1 PASSIVE, by the task), longest 0.864 ms (222570 frames; PASSIVE, by the task); WAL 222390 frames (file 826.3 MiB); pressure in that second cpu 7 / io 67 / io full 61 / memory 0 ms, load 1.6
+    - 1.307 ms at 3.100 s (7 appends): room lock wait 0.000 ms; longest transaction then 1.110 ms (at 3.100 s: 1 batches; queue 0.023 ms, data-writer wait 0.963 ms, Yjs SQL 0.065 ms, commit 0.081 ms); 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.683 ms (233766 frames; PASSIVE, by the task); 2 row writes (1 search), longest 0.977 ms; WAL 233737 frames (file 897.7 MiB); pressure in that second cpu 11 / io 92 / io full 83 / memory 0 ms, load 1.6
+    - 1.288 ms at 0.540 s (5 appends): room lock wait 0.000 ms; longest transaction then 1.135 ms (at 0.540 s: 1 batches; queue 0.023 ms, data-writer wait 0.985 ms, Yjs SQL 0.063 ms, commit 0.086 ms); 2 WAL checkpoint(s) (2 PASSIVE, by the task), longest 0.867 ms (187620 frames; PASSIVE, by the task); 2 row writes (1 search), longest 1.004 ms; WAL 187475 frames (file 684.8 MiB); pressure in that second cpu 8 / io 70 / io full 66 / memory 0 ms, load 1.4
+  - Host pressure each second (s from the window start: cpu some / io some / io full / memory some, ms of stall in that second): -10.200: 8/55/53/0 -9.183: 9/74/70/0 -8.167: 9/74/70/0 -7.150: 8/65/60/0 -6.134: 9/79/73/0 -5.116: 11/87/81/0 -4.098: 10/87/81/0 -3.081: 10/81/77/0 -2.064: 9/75/70/0 -1.045: 10/92/87/0 -0.026: 8/70/66/0 0.992: 10/91/87/0 2.009: 7/67/61/0 3.026: 11/92/83/0 4.043: 8/69/63/0
+
+- PRAGMA wal_autocheckpoint of the writer, set to 0, read back in the same closure, before the load: 0
+- PRAGMA wal_autocheckpoint of the writer, after the load (SQLite gives 0 while the spike's WAL hook is on the connection): 0
+- Checkpoints: 0 by the writer's commits, 17581 by the checkpoint task (0 RESTART). Largest WAL after a commit: 265093 frames, 1041.59 MiB (1092183192 bytes; the ceiling is 256.00 MiB). Largest WAL file: 1040.35 MiB.
+- Stop round of the WAL ceiling (fact B1): the WAL file went above the ceiling (largest 1040.35 MiB > 256.00 MiB): a commit with a sequence (a row write) can have started a round; a Yjs-only commit does not call `after_commit` (B1, read in the code), which the spike does not observe
+- The checkpoints (s from the window start), 17581 in all:
+  - 17581 checkpoints, more than 3000: one line per second, then the 20 longest
+  - second -10: 1395 checkpoints, frames at the ask 1002 to 16595, total 772.250 ms, longest 3.881 ms, 0 busy, failed or not complete
+  - second -9: 1240 checkpoints, frames at the ask 16606 to 34124, total 853.215 ms, longest 2.359 ms, 0 busy, failed or not complete
+  - second -8: 1213 checkpoints, frames at the ask 34132 to 51615, total 851.902 ms, longest 1.549 ms, 0 busy, failed or not complete
+  - second -7: 1134 checkpoints, frames at the ask 51634 to 69408, total 867.823 ms, longest 4.813 ms, 4 busy, failed or not complete
+  - second -6: 1192 checkpoints, frames at the ask 69426 to 87483, total 860.375 ms, longest 1.256 ms, 0 busy, failed or not complete
+  - second -5: 1144 checkpoints, frames at the ask 87501 to 105640, total 866.006 ms, longest 1.398 ms, 0 busy, failed or not complete
+  - second -4: 1132 checkpoints, frames at the ask 105662 to 123706, total 867.383 ms, longest 1.227 ms, 0 busy, failed or not complete
+  - second -3: 1138 checkpoints, frames at the ask 123725 to 141800, total 864.557 ms, longest 1.202 ms, 0 busy, failed or not complete
+  - second -2: 1177 checkpoints, frames at the ask 141819 to 159960, total 867.455 ms, longest 7.493 ms, 0 busy, failed or not complete
+  - second -1: 1240 checkpoints, frames at the ask 159978 to 177830, total 856.643 ms, longest 1.105 ms, 0 busy, failed or not complete
+  - second 0: 1201 checkpoints, frames at the ask 177849 to 195862, total 863.631 ms, longest 5.368 ms, 0 busy, failed or not complete
+  - second 1: 1216 checkpoints, frames at the ask 195881 to 213751, total 853.745 ms, longest 1.053 ms, 0 busy, failed or not complete
+  - second 2: 1115 checkpoints, frames at the ask 213770 to 231940, total 872.051 ms, longest 6.881 ms, 1 busy, failed or not complete
+  - second 3: 1106 checkpoints, frames at the ask 231960 to 250200, total 885.667 ms, longest 1.191 ms, 1 busy, failed or not complete
+  - second 4: 938 checkpoints, frames at the ask 250214 to 265081, total 723.749 ms, longest 1.196 ms, 0 busy, failed or not complete
+  - longest: -1.380 s: 7.5 ms PASSIVE, by the task, 153025 frames at the ask, 0.0 ms after the commit that asked; log 153025, checkpointed 153025
+  - longest: 2.613 s: 6.9 ms PASSIVE, by the task, 224885 frames at the ask, 0.0 ms after the commit that asked; log 224885, checkpointed 224885
+  - longest: 0.220 s: 5.4 ms PASSIVE, by the task, 181810 frames at the ask, 0.0 ms after the commit that asked; log 181810, checkpointed 181810
+  - longest: -6.180 s: 4.8 ms PASSIVE, by the task, 66263 frames at the ask, 0.0 ms after the commit that asked; log 66263, checkpointed 66263
+  - longest: 0.860 s: 4.6 ms PASSIVE, by the task, 193347 frames at the ask, 0.0 ms after the commit that asked; log 193347, checkpointed 193347
+  - longest: 2.781 s: 4.6 ms PASSIVE, by the task, 227984 frames at the ask, 0.0 ms after the commit that asked; log 227984, checkpointed 227984
+  - longest: -9.936 s: 3.9 ms PASSIVE, by the task, 1002 frames at the ask, 0.0 ms after the commit that asked; log 1016, checkpointed 1016
+  - longest: -8.740 s: 2.4 ms PASSIVE, by the task, 21181 frames at the ask, 0.0 ms after the commit that asked; log 21181, checkpointed 21181
+  - longest: 2.620 s: 1.8 ms PASSIVE, by the task, 225007 frames at the ask, 0.0 ms after the commit that asked; log 225007, checkpointed 225007
+  - longest: 0.226 s: 1.7 ms PASSIVE, by the task, 181989 frames at the ask, 0.0 ms after the commit that asked; log 181989, checkpointed 181989
+  - longest: 2.785 s: 1.6 ms PASSIVE, by the task, 228100 frames at the ask, 0.0 ms after the commit that asked; log 228100, checkpointed 228100
+  - longest: -1.372 s: 1.6 ms PASSIVE, by the task, 153183 frames at the ask, 0.0 ms after the commit that asked; log 153183, checkpointed 153183
+  - longest: -7.755 s: 1.5 ms PASSIVE, by the task, 38525 frames at the ask, 0.0 ms after the commit that asked; log 38525, checkpointed 38525
+  - longest: -4.898 s: 1.4 ms PASSIVE, by the task, 89384 frames at the ask, 0.0 ms after the commit that asked; log 89384, checkpointed 89384
+  - longest: -7.883 s: 1.3 ms PASSIVE, by the task, 36327 frames at the ask, 0.0 ms after the commit that asked; log 36327, checkpointed 36327
+  - longest: -7.705 s: 1.3 ms PASSIVE, by the task, 39322 frames at the ask, 0.0 ms after the commit that asked; log 39322, checkpointed 39322
+  - longest: -7.794 s: 1.3 ms PASSIVE, by the task, 37866 frames at the ask, 0.0 ms after the commit that asked; log 37866, checkpointed 37866
+  - longest: -6.470 s: 1.3 ms PASSIVE, by the task, 61090 frames at the ask, 0.0 ms after the commit that asked; log 61090, checkpointed 61090
+  - longest: 0.865 s: 1.3 ms PASSIVE, by the task, 193465 frames at the ask, 0.0 ms after the commit that asked; log 193465, checkpointed 193465
+  - longest: -6.248 s: 1.3 ms PASSIVE, by the task, 65003 frames at the ask, 0.0 ms after the commit that asked; log 65003, checkpointed 65003
+
+S4CPRUN	linux	octo-prod	controlled-restart	3	1	192	8407	110635	650	30170792	30170792	151803	584	107154	1	0	0
+VERDICT	S4 checkpoint, arm controlled-restart: p50 / p99 / max append latency per run (linux)	octo-prod	run 3: p50 0.192 ms / p99 8.407 ms / max 110.635 ms (commit p99 0.650 ms); WAL file max 28.77 MiB, by frames 28.77 MiB; RESTART 584 (largest append latency of an append that arrived during a RESTART 107.154 ms)
+S4CPRUN	linux	octo-prod	control	3	2	196	8185	130632	729	19182752	19182752	2279	0	0	1	0	0
+VERDICT	S4 checkpoint, arm control: p50 / p99 / max append latency per run (linux)	octo-prod	run 3: p50 0.196 ms / p99 8.185 ms / max 130.632 ms (commit p99 0.729 ms); WAL file max 18.29 MiB, by frames 18.29 MiB; RESTART 0 (largest append latency of an append that arrived during a RESTART 0.000 ms)
+S4CPRUN	linux	octo-prod	controlled-passive	3	3	217	881	3158	656	1090881272	1092183192	17581	0	0	1	1	0
+VERDICT	S4 checkpoint, arm controlled-passive: p50 / p99 / max append latency per run (linux)	octo-prod	FAIL (ended early: the WAL file passed the cut); run 3: p50 0.217 ms / p99 0.881 ms / max 3.158 ms (commit p99 0.656 ms); WAL file max 1040.35 MiB, by frames 1041.59 MiB; RESTART 0 (largest append latency of an append that arrived during a RESTART 0.000 ms); LOAD ENDED EARLY: the WAL file passed 1024.00 MiB at 4.8 s from the window start (1040.35 MiB): the typing and row writes ended there, so the measured window is shorter; a compaction not yet run did not run
+
+- Load at the end: 07:12:22 up 12 days,  8:32,  3 users,  load average: 1.51, 1.41, 2.36
