@@ -269,7 +269,7 @@ mod tests {
         }
         // The positive control of the prefixes: a scheme that only has the text in it is taken.
         assert!(parse_scheme("app.x-apple-like").is_ok() && parse_scheme("forms-app").is_ok());
-        let message = parse_scheme("https").err().map(|error| error.message).unwrap_or_default();
+        let message = parse_scheme("https").err().map_or_default(|error| error.message);
         assert!(message.contains("https"), "{message}");
     }
 

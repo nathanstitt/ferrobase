@@ -466,7 +466,7 @@ impl fmt::Display for Difference {
             }
             Difference::CheckMissing { table, check } => write!(f, "the table {table} has no check {check}, which the schema declares"),
             Difference::CheckExtra { table, check } => {
-                let name = check.name.as_ref().map(|name| format!(" {name}")).unwrap_or_default();
+                let name = check.name.as_ref().map_or_default(|name| format!(" {name}"));
                 write!(f, "the table {table} has the check{name} {check}, which the schema does not declare")
             }
             Difference::IndexMissing { table, index } => write!(f, "the table {table} has no {index}"),

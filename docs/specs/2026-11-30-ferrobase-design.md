@@ -23,7 +23,7 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 | Topic | Decision |
 |---|---|
 | License | MIT |
-| Language | Rust only, 1.97 or later (the floor comes from Rolldown). No Node, Deno, or Bun at build time or at run time. JavaScript that a build needs runs in QuickJS. Node is permitted only as a test tool of the app project (Playwright) |
+| Language | Rust only, 1.98 or later (the floor comes from `mail-parser`; Rolldown needs 1.97). No Node, Deno, or Bun at build time or at run time. JavaScript that a build needs runs in QuickJS. Node is permitted only as a test tool of the app project (Playwright) |
 | Deployment | One binary, self-hosted, SQLite, one instance for each org |
 | Targets | Linux x64 and arm64, macOS arm64. No Windows |
 | Client framework | One (onestack.dev), SPA only. No server-side rendering |

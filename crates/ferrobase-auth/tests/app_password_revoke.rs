@@ -99,7 +99,7 @@ async fn sync_delete(client: &mut Client, write: &str, id: &str) -> Value {
 
 /// The text of the trigger of ruling 11 in `TRIGGERS`.
 fn trigger_text() -> &'static str {
-    TRIGGERS.iter().find(|(name, _)| *name == TRIGGER).map(|(_, text)| *text).unwrap_or_default()
+    TRIGGERS.iter().find(|(name, _)| *name == TRIGGER).map_or_default(|(_, text)| *text)
 }
 
 /// The text that SQLite keeps for the trigger of ruling 11, `None` when it is missing.
@@ -515,7 +515,7 @@ async fn the_ops_list_and_revoke() {
     assert_eq!(ids.len(), 3, "each row of alice: {listed}");
     assert_eq!(ids[0], first.as_str(), "oldest first");
     for row in &rows {
-        let mut keys: Vec<&str> = row.as_object().map(|row| row.keys().map(String::as_str).collect()).unwrap_or_default();
+        let mut keys: Vec<&str> = row.as_object().map_or_default(|row| row.keys().map(String::as_str).collect());
         keys.sort_unstable();
         assert_eq!(keys, ["created", "id", "lastUsed", "name", "scopes"], "no secret in a view");
         assert_eq!(row["name"], "a phone");

@@ -127,7 +127,7 @@ pub enum BackupError {
 }
 
 fn status_text(status: Option<u16>) -> String {
-    status.map(|status| format!(" (status {status})")).unwrap_or_default()
+    status.map_or_default(|status| format!(" (status {status})"))
 }
 
 impl BackupError {

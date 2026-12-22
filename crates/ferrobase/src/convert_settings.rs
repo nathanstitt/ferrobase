@@ -1,6 +1,7 @@
 //! The settings of the convert service (spec 2d section 19): the number of workers, the wait for a place, and the
-//! memory, CPU time and wall time of one worker, and whether a worker needs Landlock (its read limit on Linux). Each
-//! key has a flag, and the flag wins over the other sources.
+//! memory, CPU time and wall time of one worker, and whether a worker needs Landlock (its read limit on Linux); and the
+//! number of workers of the background pool (ruling 24 of plan mail-2). Each key has a flag, and the flag wins over the
+//! other sources.
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -10,8 +11,8 @@ use ferrobase_convert::service::{Convert, ConvertSettings, WorkerCommand};
 use crate::serve_settings::{boolean, whole};
 
 /// `convert.workers`, `convert.waitMs`, `convert.memoryMb`, `convert.cpuMs`, `convert.timeoutMs`,
-/// `convert.requireLandlock`. Each is a key of the shard: the process has one convert service, and its places, limits
-/// and sandbox are the same for each org.
+/// `convert.requireLandlock`, `convert.backgroundWorkers`. Each is a key of the shard: the process has one convert
+/// service, and its places, limits and sandbox are the same for each org.
 pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec { key: "convert.workers", place: Place::Deployment, repeat: false, level: Level::Shard },
     KeySpec { key: "convert.waitMs", place: Place::Deployment, repeat: false, level: Level::Shard },
@@ -19,6 +20,7 @@ pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec { key: "convert.cpuMs", place: Place::Deployment, repeat: false, level: Level::Shard },
     KeySpec { key: "convert.timeoutMs", place: Place::Deployment, repeat: false, level: Level::Shard },
     KeySpec { key: "convert.requireLandlock", place: Place::Deployment, repeat: false, level: Level::Shard },
+    KeySpec { key: "convert.backgroundWorkers", place: Place::Deployment, repeat: false, level: Level::Shard },
 ];
 
 /// True for a key of [`KEYS`].
@@ -34,11 +36,14 @@ pub(crate) const FLAGS: &[(&str, &str)] = &[
     ("convert.cpuMs", "--convert-cpu-ms"),
     ("convert.timeoutMs", "--convert-timeout-ms"),
     ("convert.requireLandlock", "--convert-require-landlock"),
+    ("convert.backgroundWorkers", "--convert-background-workers"),
 ];
 
 /// The range of `convert.workers`: each one is a process with its own memory limit. The `value_parser` of each flag
 /// below holds the same numbers.
 const WORKERS: (u64, u64) = (1, 64);
+/// The range of `convert.backgroundWorkers` (ruling 24 of plan mail-2): the same as `convert.workers`.
+const BACKGROUND_WORKERS: (u64, u64) = (1, 64);
 /// The range of `convert.waitMs`: up to ten minutes.
 const WAIT_MS: (u64, u64) = (0, 600_000);
 /// The range of `convert.memoryMb`.
@@ -72,6 +77,11 @@ pub struct ConvertGiven {
     /// worker has no read limit.
     #[arg(long = "convert-require-landlock", value_name = "BOOL", value_parser = clap::value_parser!(bool))]
     pub require_landlock: Option<bool>,
+    /// The most background conversions (the attachment text of mail) that run at the same time, apart from
+    /// `--convert-workers` (1 to 64, default 1). A background conversion never waits for a worker, and one org runs one
+    /// of them at a time.
+    #[arg(long = "convert-background-workers", value_name = "N", value_parser = clap::value_parser!(u64).range(1..=64))]
+    pub background_workers: Option<u64>,
 }
 
 impl ConvertGiven {
@@ -84,6 +94,7 @@ impl ConvertGiven {
             (self.cpu_ms.is_some(), "convert.cpuMs"),
             (self.timeout_ms.is_some(), "convert.timeoutMs"),
             (self.require_landlock.is_some(), "convert.requireLandlock"),
+            (self.background_workers.is_some(), "convert.backgroundWorkers"),
         ];
         given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key)).collect()
     }
@@ -108,8 +119,8 @@ pub fn worker_command() -> anyhow::Result<WorkerCommand> {
 /// The test route `GET /_test/convert` (feature `test-support`): the settings that the one service of the app was made
 /// with. The routes of [`place_test_router`] come with it.
 #[cfg(feature = "test-support")]
-pub(crate) fn test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
-    let places = place_test_router(convert.clone());
+pub(crate) fn test_router(convert: std::sync::Weak<Convert>, gate: ferrobase_convert::service::BackgroundGate) -> axum::Router {
+    let places = place_test_router(convert.clone(), gate);
     axum::Router::new()
         .route(
             "/_test/convert",
@@ -124,6 +135,7 @@ pub(crate) fn test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
                             "cpuMs": settings.cpu_ms,
                             "timeoutMs": u64::try_from(settings.timeout.as_millis()).unwrap_or(u64::MAX),
                             "requireLandlock": settings.require_landlock,
+                            "backgroundWorkers": settings.background_workers,
                         })
                     }
                     None => serde_json::json!({ "error": "the server stops" }),
@@ -143,10 +155,14 @@ pub(crate) fn test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
 ///   the count. A test reads the count (`running`) before a call, then waits for the call to start its worker.
 /// - `GET /_test/convert/running`: the count of workers that run now.
 /// - `POST /_test/convert/open-gate`: opens the gate of the service.
+/// - `POST /_test/convert/background-gate`: one `test.gate` call in the background pool with the org gate of the
+///   backend (ruling 24 of plan mail-2); the answer comes when the gate of the service opens: `{"ok":true}`, or the
+///   code of the failure (`server_busy` at once when no background place is free or the org gate is held).
 #[cfg(feature = "test-support")]
-fn place_test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
+fn place_test_router(convert: std::sync::Weak<Convert>, org_gate: ferrobase_convert::service::BackgroundGate) -> axum::Router {
     use std::sync::Arc;
     let stopped = || serde_json::json!({ "error": "the server stops" });
+    let background = convert.clone();
     let gate = convert.clone();
     let now = convert.clone();
     let above = convert.clone();
@@ -166,6 +182,23 @@ fn place_test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
                 async move {
                     let Some(convert) = convert else { return axum::Json(stopped()) };
                     let body = match convert.run_test_op(ferrobase_convert::request::Op::TestGate).await {
+                        Ok(_) => serde_json::json!({ "ok": true }),
+                        Err(cause) => serde_json::json!({ "code": ferrobase_convert::service::ConvertError::from(cause).code() }),
+                    };
+                    axum::Json(body)
+                }
+            }),
+        )
+        .route(
+            "/_test/convert/background-gate",
+            axum::routing::post(move || {
+                let convert = background.upgrade();
+                let org_gate = org_gate.clone();
+                async move {
+                    let Some(convert) = convert else { return axum::Json(stopped()) };
+                    // The wall time of the service (`convert.timeoutMs`): the smaller of the two is the one of the call.
+                    let call = convert.run_test_op_background(&org_gate, ferrobase_convert::request::Op::TestGate, Duration::MAX);
+                    let body = match call.await {
                         Ok(_) => serde_json::json!({ "ok": true }),
                         Err(cause) => serde_json::json!({ "code": ferrobase_convert::service::ConvertError::from(cause).code() }),
                     };
@@ -205,9 +238,13 @@ fn place_test_router(convert: std::sync::Weak<Convert>) -> axum::Router {
 /// The value of each key of [`KEYS`]: the flag if given, else the layers, else the default.
 ///
 /// # Errors
-/// A value out of its range or not a whole number, or a `convert.requireLandlock` that is not true or false (the message
-/// names the key and its source).
+/// `invalid_config`: a value out of its range or not a whole number, or a `convert.requireLandlock` that is not true or
+/// false (the message names the key and its source).
 pub(crate) fn resolve(given: &ConvertGiven, layers: &Layers, registry: &Registry) -> anyhow::Result<ConvertSettings> {
+    resolve_values(given, layers, registry).map_err(|error| crate::invalid_config(format!("{error:#}")))
+}
+
+fn resolve_values(given: &ConvertGiven, layers: &Layers, registry: &Registry) -> anyhow::Result<ConvertSettings> {
     let defaults = ConvertSettings::default();
     let from = |key: &str, (min, max): (u64, u64), flag: Option<u64>, default: u64| -> anyhow::Result<u64> {
         match flag {
@@ -217,6 +254,12 @@ pub(crate) fn resolve(given: &ConvertGiven, layers: &Layers, registry: &Registry
     };
     let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
     let workers = from("convert.workers", WORKERS, given.workers, u64::try_from(defaults.workers).unwrap_or(u64::MAX))?;
+    let background_workers = from(
+        "convert.backgroundWorkers",
+        BACKGROUND_WORKERS,
+        given.background_workers,
+        u64::try_from(defaults.background_workers).unwrap_or(u64::MAX),
+    )?;
     Ok(ConvertSettings {
         workers: usize::try_from(workers).context("the setting convert.workers does not fit this machine")?,
         wait: Duration::from_millis(from("convert.waitMs", WAIT_MS, given.wait_ms, millis(defaults.wait))?),
@@ -227,6 +270,8 @@ pub(crate) fn resolve(given: &ConvertGiven, layers: &Layers, registry: &Registry
             Some(value) => value,
             None => boolean(layers, registry, "convert.requireLandlock")?.map_or(defaults.require_landlock, |(value, _)| value),
         },
+        background_workers: usize::try_from(background_workers)
+            .context("the setting convert.backgroundWorkers does not fit this machine")?,
     })
 }
 
@@ -251,6 +296,7 @@ mod tests {
             ("--convert-memory-mb", MEMORY_MB),
             ("--convert-cpu-ms", CPU_MS),
             ("--convert-timeout-ms", TIMEOUT_MS),
+            ("--convert-background-workers", BACKGROUND_WORKERS),
         ];
         // Each flag but `--convert-require-landlock`, which takes a boolean (LL4 below).
         assert_eq!(ranges.len() + 1, FLAGS.len());

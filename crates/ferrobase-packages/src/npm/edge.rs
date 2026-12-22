@@ -46,7 +46,7 @@ pub fn edges_json(edges: &BTreeMap<String, Edge>) -> String {
     let items: Vec<String> = edges
         .iter()
         .map(|(key, edge)| {
-            let name = edge.name.as_deref().map(|name| format!(",\"name\":{}", quoted(name))).unwrap_or_default();
+            let name = edge.name.as_deref().map_or_default(|name| format!(",\"name\":{}", quoted(name)));
             let to = match &edge.to {
                 EdgeTarget::Version(version) => quoted(version),
                 EdgeTarget::App => quoted(APP),

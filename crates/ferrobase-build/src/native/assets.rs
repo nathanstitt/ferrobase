@@ -417,7 +417,7 @@ pub(crate) fn asset_module(app: &Path, file: &Path, platform: Platform) -> Resul
     let mut contents = Vec::new();
     let mut hasher = Sha256::new();
     for (_, path) in &kept {
-        let relative = format!("./{}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+        let relative = format!("./{}", path.file_name().map_or_default(|n| n.to_string_lossy()));
         let real = check_read(app, &canonical, &relative, path).map_err(|refusal| fail(&shown, refusal.to_string()))?;
         let bytes = std::fs::read(&real).map_err(io("read", &real))?;
         hasher.update(&bytes);

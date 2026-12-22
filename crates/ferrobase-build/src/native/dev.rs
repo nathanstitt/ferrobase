@@ -645,7 +645,7 @@ impl Core {
         } else {
             Some(NativeEntry::of(&self.app, &scan, NativeMode::Dev { fast_refresh: self.refresh_code }, &client)?)
         };
-        let help_warnings = entry.as_ref().map(|entry| entry.help_warnings.clone()).unwrap_or_default();
+        let help_warnings = entry.as_ref().map_or_default(|entry| entry.help_warnings.clone());
         let _turn = self.turn.lock().await;
         self.begin().await;
         if let Some(entry) = entry {
@@ -1209,7 +1209,7 @@ mod tests {
         let mut errors = Vec::new();
         record.take(Vec::new(), &mut errors);
         assert!(errors.is_empty(), "{errors:#?}");
-        let files: Vec<&str> = record.kept.get("m").map(|files| files.iter().map(|(path, _)| path.as_str()).collect()).unwrap_or_default();
+        let files: Vec<&str> = record.kept.get("m").map_or_default(|files| files.iter().map(|(path, _)| path.as_str()).collect());
         assert_eq!(files, ["a.png", "a@2x.png"]);
     }
 }

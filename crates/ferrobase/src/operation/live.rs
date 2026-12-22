@@ -38,6 +38,7 @@ use crate::{
     live::{CommitCell, Generation, Live},
     mail_service::MailService,
     push_service::PushService,
+    rust_runtime::DeclaredPath,
     rust_runtime::{Activity, PackageState, RustRunning},
     server_ops::{HOLDER_OPERATION, OneRun, OneRunGuard},
     static_files::Site,
@@ -1704,12 +1705,12 @@ fn next_generation(
     let inputs = backend::BackendInputs::of_build(app, server, templates, package_config).map_err(|error| format!("{error:#}"))?;
     // A Rust package installed on the running server is inactive until the next start (ruling 7).
     let removed: Vec<String> = uninstalled.iter().map(ToString::to_string).collect();
-    let installed: Vec<(String, Vec<String>)> = new_rows
+    let installed: Vec<(String, Vec<DeclaredPath>)> = new_rows
         .iter()
         .filter(|row| row.kind == "rust" && old.rust_routes.package(&row.name).is_none())
         .map(|row| {
-            let paths = rust_packages.find(&row.name).map(|package| package.decl().top_level_paths).unwrap_or_default();
-            (row.name.clone(), paths.iter().map(|path| (*path).to_string()).collect())
+            let paths = rust_packages.find(&row.name).map_or_default(|package| DeclaredPath::of(&row.name, package.decl()));
+            (row.name.clone(), paths)
         })
         .collect();
     let mut states: Vec<PackageState> = old.states.iter().filter(|state| !removed.contains(&state.package)).cloned().collect();
