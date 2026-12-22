@@ -224,7 +224,14 @@ describe('API tokens', () => {
         expect(listed.map((row) => row.id)).toEqual([made.id])
         expect(JSON.stringify(listed)).not.toContain(made.token)
 
-        const connection = connect({ url: server.wsUrl, auth: async () => made.token })
+        // The revoke ends the session of the connection: it reports the code here, not with a stack to `reportError`.
+        const reported: string[] = []
+        const reports = new Set<() => void>()
+        const onProtocolError = (error: FerrobaseError) => {
+            reported.push(error.code)
+            for (const listener of [...reports]) listener()
+        }
+        const connection = connect({ url: server.wsUrl, auth: async () => made.token, onProtocolError })
         connections.push(connection)
         await untilEvent(
             (listener) => connection.onReady?.(listener) ?? (() => {}),
@@ -236,6 +243,14 @@ describe('API tokens', () => {
         await auth.revokeApiToken(made.id)
         expect(await auth.listApiTokens()).toEqual([])
         expect(await codeOf(auth.revokeApiToken(made.id))).toBe('not_found')
+        await untilEvent(
+            (listener) => {
+                reports.add(listener)
+                return () => reports.delete(listener)
+            },
+            () => reported.length > 0
+        )
+        expect(new Set(reported)).toEqual(new Set(['session_ended']))
 
         const never = await auth.createApiToken({ name: 'never', scopes: ['read', 'write'], expiresInDays: null })
         expect(never.expiresAt).toBeNull()
