@@ -864,6 +864,32 @@ fn test_server_binds_each_js_listener() {
     assert_eq!(log.lines().filter(|line| line.contains("listener_bound")).count(), 3, "one bind for each name: {log}");
 }
 
+/// Ruling 1d of plan test-e2e: after `/_test/reset` the JS listeners of `test-server` are bound on the ports of the first
+/// ready line, so a client that holds a listener address reaches the new instance.
+#[test]
+fn a_reset_of_the_test_server_keeps_the_ports_of_its_listeners() {
+    let app = app();
+    let server = Logged::start(test_server_command(app.path(), &[], "ferrobase=info"));
+    let (hello, second) = (server.port(HELLO), server.port("notes.second"));
+    let answer = ureq::post(&format!("{}/_test/reset", server.server.url))
+        .set("Content-Type", "application/json")
+        .send_string("{}")
+        .unwrap_or_else(|error| panic!("/_test/reset: {error}"));
+    assert_eq!(answer.status(), 200);
+    assert_eq!(serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap(), json!({}));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        for (name, port) in [(HELLO, hello), ("notes.second", second)] {
+            let open = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+            assert!(open.is_ok(), "{name} listens on its first port {port} after the reset: {open:?}");
+        }
+        let mut client = Client::connect(hello).await;
+        assert_eq!(client.line().await.as_deref(), Some("HELLO 127.0.0.1"), "notes.hello on its first port");
+        let mut client = Client::connect(second).await;
+        assert_eq!(client.line().await.as_deref(), Some("SECOND"), "notes.second on its first port");
+    });
+    server.stop();
+}
+
 /// Ruling 4 for `test-server`: a bad value of a flag of the listeners stops the start with its code and its key (a name
 /// that the bundle does not define, a limit out of range). The twin is the second server of T12.
 #[test]

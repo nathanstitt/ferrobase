@@ -692,7 +692,9 @@ async fn reset(State(slot): State<Arc<Slot>>, Json(_): Json<ResetBody>) -> Respo
             (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
         }
         Err(error) => {
-            // The task of the reset panicked: the slot may hold no instance, so the test server stops.
+            // The task of the reset panicked: the slot may hold no instance, and its router may be the one of the closed
+            // instance. The router goes, so that a request gets 503 `server_stopped`, and the test server stops.
+            *slot.router.write().await = None;
             let message = format!("the reset task failed: {error}");
             tracing::error!(event = "reset_failed", error = %message, "reset_failed: the reset failed; the server stops");
             slot.fail(message.clone());

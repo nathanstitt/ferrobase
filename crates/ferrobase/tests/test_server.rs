@@ -1055,6 +1055,37 @@ fn two_resets_at_once_both_answer_and_a_request_during_a_reset_waits_for_the_new
     data_of(tmp.path());
 }
 
+/// A reset during the stop (security checklist, threads and races): the stop comes once the reset has begun (the open
+/// socket got 1012). The stop waits for the reset, closes the instance that is current then, and the test server ends
+/// with success and leaves no data directory. The reset answers `{}`, or its connection ends with the server; never a
+/// failure.
+#[test]
+fn a_reset_during_the_stop_ends_in_order_and_leaves_no_data_directory() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut server = start_test_server(tmp.path());
+    let port = port_of(&server);
+    let (status, member) = post_user(&server, "{\"role\":\"member\"}");
+    assert_eq!(status, 200, "{member}");
+    let token = member["token"].as_str().unwrap().to_string();
+    let rt = runtime();
+    let (mut socket, _) = rt.block_on(ferrobase_sync::test_support::Client::connect_with_token(port, &token));
+    let url = format!("{}/_test/reset", server.url);
+    // The status and the body of the answer; no status when the connection ended with the server.
+    let reset = ferrobase_log::spawn_thread(move || match ureq::post(&url).set("Content-Type", "application/json").send_string("{}") {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => (Some(response.status()), response.into_string().unwrap_or_default()),
+        Err(error) => (None, error.to_string()),
+    });
+    let closed = rt.block_on(socket.read_close());
+    assert_eq!(closed.map(|(code, _)| code), Some(1012), "the reset has begun");
+    let status = server.end_stdin();
+    assert!(status.success(), "a stop during a reset ends in order: {status}");
+    assert!(entries_of(tmp.path()).is_empty(), "no data directory is left: {:?}", entries_of(tmp.path()));
+    let (status, body) = reset.join().unwrap();
+    if status.is_some() {
+        assert_eq!((status, body.as_str()), (Some(200), "{}"), "the reset ended before the close, never with a failure");
+    }
+}
+
 /// A reset whose new instance cannot open stops the test server with an error (security checklist, durability): the
 /// answer is 500 `reset_failed`, the process ends with a failure, and no data directory is left. The open fails because
 /// the prebuilt directory is gone.
