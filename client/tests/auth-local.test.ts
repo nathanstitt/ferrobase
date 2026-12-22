@@ -97,9 +97,15 @@ afterEach(() => {
     for (const connection of connections.splice(0)) connection.close()
 })
 
+// The codes that the connections of `opened` reported (the stop of a connection of the user before is `other_user`).
+const reported: string[] = []
+afterEach(() => {
+    reported.length = 0
+})
+
 function opened(auth: Auth, extra: { queue?: ReturnType<typeof memoryQueue> } = {}) {
     const fake = sockets()
-    const connection = connect({ url: WS_URL, auth, webSocketFactory: fake.factory, ...extra })
+    const connection = connect({ url: WS_URL, auth, webSocketFactory: fake.factory, onProtocolError: (error) => reported.push(error.code), ...extra })
     connections.push(connection)
     return { connection, fake }
 }
@@ -151,6 +157,7 @@ describe('a change of the user under an open connection', () => {
         expect(queued.connection.status()).toBe('closed')
         queued.connection.write(insert('n1', 'B')).catch(() => {})
         expect(writeFrames(socket)).toEqual([])
+        expect(new Set(reported)).toEqual(new Set(['other_user']))
     })
 
     it('a sign-in of the same user keeps the connection open (positive control)', async () => {
@@ -354,6 +361,7 @@ describe('a change of the user and the calls of the user before (review of Task 
         if (holder.write === null) throw new Error('the listener made no write')
         await expect(holder.write).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'closed')
         expect(connection.queue?.status().entries).toBe(0)
+        expect(new Set(reported)).toEqual(new Set(['other_user']))
     })
 
     it('a call that started as A gets no token of B: the token frame answer after signIn(B) gives null', async () => {
@@ -376,6 +384,7 @@ describe('a change of the user and the calls of the user before (review of Task 
         await auth.signIn('b', 'pw')
         socket.receive({ t: 'token', id: frame.id, token: jwt('A', 'sA'), expiresAt: Date.now() + HOUR })
         expect(await asked).toBeNull()
+        expect(new Set(reported)).toEqual(new Set(['other_user']))
     })
 })
 

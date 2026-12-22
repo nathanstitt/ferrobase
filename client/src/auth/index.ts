@@ -521,7 +521,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         } catch (error) {
             if (!(error instanceof FerrobaseError) || error.code !== 'token_expired') throw error
             const next = await renew(began)
-            if (next === null) throw userChangedAt > began ? noToken(began) : error
+            if (next === null) throw noToken(began)
             return route({ ...request, bearer: next })
         }
     }
