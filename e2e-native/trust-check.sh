@@ -74,6 +74,10 @@ echo "== tools"
 MAESTRO=$(command -v maestro || true)
 [ -n "$MAESTRO" ] || MAESTRO="$HOME/.maestro/bin/maestro"
 [ -x "$MAESTRO" ] || fail_setup "Maestro not found (on PATH or in ~/.maestro/bin)"
+# Maestro talks only to $DEVICE (lib/maestro.sh): on iOS in a sandbox that refuses the adb and emulator ports.
+# shellcheck source=lib/maestro.sh
+source "$HERE/lib/maestro.sh"
+[ "$PLATFORM" != ios ] || [ -x /usr/bin/sandbox-exec ] || fail_setup "no /usr/bin/sandbox-exec (Maestro runs in a sandbox on iOS)"
 [ -n "${JAVA_HOME:-}" ] || fail_setup "set JAVA_HOME to a JDK 17 (Maestro)"
 export JAVA_HOME
 for tool in jq curl openssl lsof; do
@@ -247,7 +251,7 @@ log_reader_start
 marker() { runner_log "trust-$1 $$" > /dev/null || { record FAIL "the marker $1 could not be written"; return 1; }; }
 MARKER_TEXT() { printf 'e2e-runner trust-%s %s' "$1" "$$"; }
 maestro() { # maestro <step>: the flow dev-tls.yaml; a failure is a FAIL (the log checks count the passes)
-    if ! (cd "$RUN" && env MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 "$MAESTRO" --device "$DEVICE" test \
+    if ! (cd "$RUN" && MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 maestro_on_device test \
         --test-output-dir "$RUN/maestro-$1" -e APP_ID="$APP_ID" -e MARK=1 -e STEP="$1" "$HERE/maestro/dev-tls.yaml") \
         > "$RUN/maestro-$1.log" 2>&1; then
         record FAIL "the flow dev-tls $1: $(grep -E 'FAILED|Assertion is false|not found' "$RUN/maestro-$1.log" | head -2 | tr '\n' ' ')"

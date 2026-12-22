@@ -261,7 +261,7 @@ ota_maestro() {
     local flow="$1" envs=()
     shift
     for value in "$@"; do envs+=(-e "$value"); done
-    (cd "$RUN" && "$MAESTRO" --device "$DEVICE" test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} \
+    (cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} \
         "$HERE/maestro/$flow.yaml") > "$RUN/maestro-$STEP-$flow.log" 2>&1
 }
 

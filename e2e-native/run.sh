@@ -201,6 +201,10 @@ echo "== tools"
 MAESTRO=$(command -v maestro || true)
 [ -n "$MAESTRO" ] || MAESTRO="$HOME/.maestro/bin/maestro"
 [ -x "$MAESTRO" ] || fail_setup "Maestro not found (on PATH or in ~/.maestro/bin)"
+# Maestro talks only to $DEVICE (lib/maestro.sh): on iOS in a sandbox that refuses the adb and emulator ports.
+# shellcheck source=lib/maestro.sh
+source "$HERE/lib/maestro.sh"
+[ "$PLATFORM" != ios ] || [ -x /usr/bin/sandbox-exec ] || fail_setup "no /usr/bin/sandbox-exec (Maestro runs in a sandbox on iOS)"
 [ -n "${JAVA_HOME:-}" ] || fail_setup "set JAVA_HOME to a JDK 17 (Maestro)"
 JAVA_RELEASE=$(sed -n 's/^JAVA_VERSION="\(.*\)"$/\1/p' "$JAVA_HOME/release" 2> /dev/null || true)
 case "$JAVA_RELEASE" in
@@ -581,7 +585,7 @@ step() {
     [ -z "$scheme" ] || appearance "$scheme"
     local began
     began=$(date +%s)
-    if (cd "$RUN" && "$MAESTRO" --device "$DEVICE" test -e APP_ID="$APP_ID" -e MARK="$MARK" -e QUERY="$query" ${envs[@]+"${envs[@]}"} "$file") \
+    if (cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" -e QUERY="$query" ${envs[@]+"${envs[@]}"} "$file") \
         > "$RUN/maestro-$name.log" 2>&1; then
         record ok "$name: Maestro flow $flow ($(($(date +%s) - began)) s)"
     else
