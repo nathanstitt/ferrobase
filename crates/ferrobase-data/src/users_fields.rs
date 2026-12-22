@@ -56,7 +56,7 @@ pub fn merge_user_fields(core: &str, extension: &str) -> Result<MergedUsers, Sch
     // The update rule opens the row to its user and to a manager; each field that has no write rule of its own is then
     // closed to every client: each built-in field (also one that a later version adds) and each extra field with no
     // `write` (owner answer 9). An explicit null is no write rule too: the parser reads it as "each user who may write
-    // the row".
+    // the row". Each field is an object here: `Schema::from_compiled` in `extra_fields` refuses a field that is not.
     for field in fields.values_mut().filter_map(Value::as_object_mut) {
         if field.get("write").is_none_or(Value::is_null) {
             field.insert("write".into(), json!({ "_or": [] }));

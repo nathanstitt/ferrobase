@@ -53,7 +53,14 @@ pub fn compiled_schema_with_users(manager_roles: &[String], extension: Option<&s
         return Ok((compiled_schema(manager_roles)?, BTreeSet::new()));
     };
     let merged = ferrobase_data::merge_user_fields(COMPILED_SCHEMA, extension)?;
-    Ok((fill_manager_roles(&merged.compiled, manager_roles)?, merged.fields))
+    // The built-in text has each marker in a correct place, so a wrong place is in `users.ts`.
+    let filled = fill_manager_roles(&merged.compiled, manager_roles).map_err(|error| match error {
+        SchemaError::Invalid { collection, field, message } => {
+            SchemaError::Invalid { collection, field, message: format!("{}: {message}", ferrobase_build::USERS_FILE) }
+        }
+        other => other,
+    })?;
+    Ok((filled, merged.fields))
 }
 
 /// `text` (a compiled core schema) with each list `{"_user": {"role": {"_in": ["$managerRoles"]}}}` replaced by

@@ -345,6 +345,14 @@ fn an_app_with_no_extension_has_the_builtin_text() {
     assert!(schema.collections[&users()].rules.update.is_some());
 }
 
+#[test]
+fn a_marker_in_a_wrong_place_of_users_ts_is_refused_with_the_file_name() {
+    let extension = EXTENSION.replace(r#""phone": {"#, r#""phone": {"default": "$managerRoles","#);
+    let error = ferrobase::core_package::compiled_schema_with_users(&roles(&["owner"]), Some(&extension)).expect_err("refused");
+    let message = error.to_string();
+    assert!(message.contains("users.ts: the marker \"$managerRoles\" is at collections.users.fields.phone.default"), "{message}");
+}
+
 // ---- the paths that make users, with the real binary ----
 
 const PASSWORD: &str = "a long password of a cli user";

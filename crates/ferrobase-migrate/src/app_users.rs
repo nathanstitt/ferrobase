@@ -1,5 +1,6 @@
 //! The statements that an app file (`<app>/migrations/`) may hold: `ALTER TABLE "users" ADD [COLUMN] "<c>" …;` and
-//! `ALTER TABLE "users" DROP [COLUMN] "<c>";`, where `<c>` is no built-in column of `users`. Names may be quoted or bare,
+//! `ALTER TABLE "users" DROP [COLUMN] "<c>";`, where `<c>` is no built-in column of `users`. An add has no `GENERATED`,
+//! `AS`, `REFERENCES` or `COLLATE`. Names may be quoted or bare,
 //! in any ASCII case. The runner checks each section before the migration transaction opens; the snapshot check after
 //! the statements is the second layer (see `first_violation` in `run.rs`).
 use std::collections::BTreeSet;
@@ -54,6 +55,11 @@ fn own_column(tokens: &[Token<'_>]) -> Result<String, &'static str> {
     if semicolons != 1 || (drop && rest.len() != 1) {
         return Err(NOT_ALLOWED);
     }
+    // These would pass the snapshot check only as a shape mismatch at the next start: `pragma_table_info` hides a
+    // generated column, and a foreign key or a collation is a shape that the app cannot declare.
+    if ["GENERATED", "AS", "REFERENCES", "COLLATE"].iter().any(|keyword| rest.iter().any(|token| token.is_word(keyword))) {
+        return Err("an added column may have no GENERATED, AS, REFERENCES or COLLATE");
+    }
     Ok(column)
 }
 
@@ -83,7 +89,24 @@ mod tests {
             check_app_section("0001_x.sql", &[r#"alter table Users add "nickname" TEXT;"#.to_string()], &BTreeSet::new()).ok(),
             Some(())
         );
+        assert_eq!(
+            check_app_section("0001_x.sql", &[r#"alter table users drop column "nickname";"#.to_string()], &BTreeSet::new()).ok(),
+            Some(())
+        );
         let message = reason(r#"ALTER TABLE "users" DROP COLUMN "nickname"; DROP TABLE "users";"#);
         assert!(message.starts_with("the statement is no ALTER TABLE"), "{message}");
+    }
+
+    #[test]
+    fn an_add_with_a_generated_column_a_foreign_key_or_a_collation_is_refused() {
+        for statement in [
+            r#"ALTER TABLE "users" ADD COLUMN "upper" TEXT GENERATED ALWAYS AS (upper("name")) VIRTUAL;"#,
+            r#"ALTER TABLE "users" ADD COLUMN "upper" TEXT AS (upper("name"));"#,
+            r#"ALTER TABLE "users" ADD COLUMN "team" TEXT REFERENCES "teams"("id");"#,
+            r#"alter table users add "nickname" TEXT collate nocase;"#,
+        ] {
+            let message = reason(statement);
+            assert!(message.starts_with("an added column may have no GENERATED, AS, REFERENCES or COLLATE"), "{statement}: {message}");
+        }
     }
 }
