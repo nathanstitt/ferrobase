@@ -47,6 +47,11 @@ fn logout_revokes_the_token_that_login_made() {
     let listed = document(&run(&mut app.remote(home.path(), &["context", "list", "--json"])));
     let names: Vec<&str> = listed["contexts"].as_array().unwrap().iter().filter_map(|context| context["name"].as_str()).collect();
     assert_eq!(names, ["a"], "b is removed: {listed}");
+
+    // `context use` answers with the key `context` (spec 2c).
+    let output = run(&mut app.remote(home.path(), &["context", "use", "a", "--json"]));
+    assert_eq!(output.status.code(), Some(0), "context use: {}", stderr(&output));
+    assert_eq!(document(&output)["context"], "a", "{}", document(&output));
 }
 
 /// L2: a pasted token stays valid after `logout`, and the note names its end date; `logout --revoke` revokes it.

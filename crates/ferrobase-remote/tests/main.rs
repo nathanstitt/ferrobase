@@ -9,6 +9,7 @@ mod support;
 mod contexts;
 mod deps;
 mod http;
+mod login;
 mod output;
 mod store;
 mod usage;

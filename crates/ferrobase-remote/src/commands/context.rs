@@ -68,6 +68,6 @@ async fn use_context(run: &Run<'_>, name: &str) -> Result<Done, RemoteError> {
     file.current = Some(name.to_owned());
     save_contexts(config, file).await?;
     let mut doc = Map::new();
-    doc.insert("current".to_owned(), name.into());
+    doc.insert("context".to_owned(), name.into());
     Ok((doc, Form::Lines))
 }

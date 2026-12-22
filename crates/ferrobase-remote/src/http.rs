@@ -289,6 +289,9 @@ pub struct Answer {
 pub enum RequestBody {
     /// These bytes, with this `Content-Type`.
     Bytes(Vec<u8>, &'static str),
+    /// These bytes that hold a secret (a password, a code or a token), with this `Content-Type`; they are erased on
+    /// drop.
+    Secret(Zeroizing<Vec<u8>>, &'static str),
     /// The bytes of this file, streamed with its length, with this `Content-Type`; the file is opened again for each
     /// try.
     File(PathBuf, &'static str),
@@ -298,6 +301,7 @@ impl fmt::Debug for RequestBody {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RequestBody::Bytes(bytes, content_type) => write!(formatter, "Bytes({} bytes, {content_type})", bytes.len()),
+            RequestBody::Secret(bytes, content_type) => write!(formatter, "Secret({} bytes, {content_type})", bytes.len()),
             RequestBody::File(path, content_type) => write!(formatter, "File({}, {content_type})", path.display()),
         }
     }
@@ -486,6 +490,8 @@ fn bearer(credential: &Credential) -> Result<HeaderValue, RemoteError> {
 async fn with_body(request: reqwest::RequestBuilder, body: &RequestBody) -> Result<reqwest::RequestBuilder, RemoteError> {
     Ok(match body {
         RequestBody::Bytes(bytes, content_type) => request.header(header::CONTENT_TYPE, *content_type).body(bytes.clone()),
+        // The copy that `reqwest` sends is not erased: it is out of reach of the client.
+        RequestBody::Secret(bytes, content_type) => request.header(header::CONTENT_TYPE, *content_type).body(bytes.to_vec()),
         RequestBody::File(path, content_type) => {
             let opened = |_| RemoteError::usage(format!("the file {} cannot be read", terminal_safe(&path.display().to_string())));
             let file = tokio::fs::File::open(path).await.map_err(opened)?;
