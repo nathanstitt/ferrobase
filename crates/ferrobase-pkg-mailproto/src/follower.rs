@@ -132,6 +132,9 @@ pub struct TaskCounts {
     pub failures: u64,
     /// The times that the task fell behind more than [`EVENTS`] events (`Lagged`): each gives a full pass.
     pub lags: u64,
+    /// The events that the task took from its receiver, also those that a full pass covers with no step of their own
+    /// (a lag counts as one).
+    pub events: u64,
 }
 
 /// How a full pass of the backfill or of the summaries ended.
@@ -591,6 +594,9 @@ pub(crate) async fn run_task(
             _ = stop.wait_for(|stopped| *stopped) => return,
             event = events.recv() => event,
         };
+        if !matches!(event, Err(broadcast::error::RecvError::Closed)) {
+            inst.count_follow(|counts| counts.of_mut(task).events += 1);
+        }
         let work = match event {
             Ok(FollowEvent::Begin(start)) => {
                 if cursor.is_none() {
@@ -614,7 +620,15 @@ pub(crate) async fn run_task(
         };
         let step = match work {
             Work::Batch(batch, at) => batch_step(&inst, task, batch, at, &mut stop).await,
-            Work::Full => full_pass(&inst, task, &mut stop).await,
+            Work::Full => {
+                // One pass covers each event that waits now: its mark is read after the drain. A mailbox that fails at
+                // each pass then costs one pass per wait, not one per event (a sender outside the org sets the rate of
+                // the events).
+                if !drain(&inst, task, &mut events, &mut cursor, &mut dirty) {
+                    return;
+                }
+                full_pass(&inst, task, &mut stop).await
+            }
         };
         match step {
             Ok(Step::Done { cursor: through, full }) => {
@@ -641,6 +655,38 @@ pub(crate) async fn run_task(
                 dirty = true;
                 inst.count_follow(|counts| counts.of_mut(task).failures += 1);
             }
+        }
+    }
+}
+
+/// Takes each event that waits on `events` with no wait, before a full pass of `task`: the pass covers each of them. A
+/// `Begin` sets the start state when the task has none yet; a lag is counted. It gives `false` when the sender is gone.
+fn drain(
+    inst: &MailInstance,
+    task: FollowTask,
+    events: &mut broadcast::Receiver<FollowEvent>,
+    cursor: &mut Option<u64>,
+    dirty: &mut bool,
+) -> bool {
+    loop {
+        let event = events.try_recv();
+        if matches!(event, Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_))) {
+            inst.count_follow(|counts| counts.of_mut(task).events += 1);
+        }
+        match event {
+            Ok(FollowEvent::Begin(start)) => {
+                if cursor.is_none() {
+                    *cursor = Some(start.of(task));
+                    *dirty = start.failed(task);
+                }
+            }
+            Ok(FollowEvent::Batch(_) | FollowEvent::Resync) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                tracing::info!(event = "mail_follow_lagged", code = task.cursor_name(), "a task of the follow fell behind: a full pass");
+                inst.count_follow(|counts| counts.of_mut(task).lags += 1);
+            }
+            Err(broadcast::error::TryRecvError::Empty) => return true,
+            Err(broadcast::error::TryRecvError::Closed) => return false,
         }
     }
 }

@@ -637,6 +637,74 @@ async fn a_failed_pass_writes_no_cursor() {
     started.stop().await;
 }
 
+/// F8b (fix round 3): the backfill of `support` fails at each pass. Dan's direct member row is deleted, and the backfill
+/// task is held at that batch while more events wait. After the release, one full pass covers each waiting event: the
+/// failed passes are 2 (the batch of the delete, then one for the rest), not one for each event. With the fault gone,
+/// the next event gives a full pass, and dan's rows are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_events_share_one_full_pass() {
+    const WAITING: usize = 10;
+    let fx = fixture().await;
+    fx.fill(3).await;
+    let one = fx.deliver("m1", "plan", T0).await;
+    let dan_member = test_id("dan-support");
+    fx.insert(MEMBERS, &[("id", text(&dan_member)), ("mailbox", text(&fx.support)), ("user", text(&fx.dan)), ("role", text("member"))]);
+    let started = fx.start().await;
+    let dan_rows = fx.state_count(&fx.dan);
+    assert!(dan_rows > 0, "the start pass gave dan his rows");
+    // A state write is an event of each task that writes no row of a collection that the follow sends.
+    let toggle = |seen: bool| {
+        fx.system().update(STATES, &one.bob_state, row(&[("seen", Value::Bool(seen))]), None).expect("the change");
+        fx.seq_of(Table::States, &one.bob_state)
+    };
+    started.wait_cursor(FollowTask::Backfill, toggle(true)).await;
+
+    let faulty = Arc::new(AtomicBool::new(true));
+    let (flag, support) = (Arc::clone(&faulty), fx.support.clone());
+    started.inst.set_backfill_fault(Arc::new(move |mailbox| mailbox == support && flag.load(Ordering::SeqCst)));
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let member = dan_member.clone();
+    started.inst.set_batch_hook(Arc::new(move |task, batch| {
+        if task == FollowTask::Backfill && batch.changes.iter().any(|change| change.id == member) {
+            let _ = held_tx.send(());
+            // A failure path only: the test sends the release.
+            let released = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+            assert!(released.is_ok(), "the release of the backfill task");
+        }
+    }));
+    let before = *started.inst.follow_counts().borrow();
+    let mut receiver = started.inst.changes();
+    fx.system().delete(MEMBERS, &dan_member, None).expect("the delete");
+    tokio::time::timeout(HANG_GUARD, held.recv()).await.expect("the backfill task is held").expect("the hook");
+    for number in 0..WAITING {
+        // The value changes at each write (an equal value writes nothing): false first, true last.
+        let last = toggle(!number.is_multiple_of(2));
+        loop {
+            let batch = tokio::time::timeout(HANG_GUARD, receiver.recv()).await.expect("a batch").expect("the receiver");
+            if batch.through >= last {
+                break;
+            }
+        }
+    }
+    release.send(()).expect("the release");
+    let taken = u64::try_from(WAITING).expect("a small count") + 1;
+    started.wait(|counts| counts.backfill.events >= before.backfill.events + taken).await;
+    let counts = started.wait(|counts| counts.backfill.failures >= before.backfill.failures + 2).await;
+    assert_eq!(counts.backfill.failures, before.backfill.failures + 2, "one full pass covers the waiting events: {counts:?}");
+    assert_eq!(counts.backfill.full_passes, before.backfill.full_passes, "{counts:?}");
+    assert_eq!(fx.state_count(&fx.dan), dan_rows, "the failed passes left dan's rows");
+
+    faulty.store(false, Ordering::SeqCst);
+    let seq = toggle(false);
+    let counts = started.wait_cursor(FollowTask::Backfill, seq).await;
+    assert_eq!(fx.state_count(&fx.dan), 0, "the pass after the fault removed dan's rows");
+    assert_eq!(counts.backfill.full_passes, before.backfill.full_passes + 1, "{counts:?}");
+    assert_eq!(counts.backfill.failures, before.backfill.failures + 2, "{counts:?}");
+    started.stop().await;
+}
+
 /// F9 (fix round 2, item 3): the start reconcile fails (the test seam of the reconciler writes nothing). The start writes
 /// no reconcile cursor, and the task starts dirty: the next event gives a full pass, which writes the cursor. The twin:
 /// the other tasks of the start write their cursors.
