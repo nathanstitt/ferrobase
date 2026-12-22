@@ -6,9 +6,20 @@
 //! `ferrobase-shard-protocol`.
 
 pub mod admin;
+pub mod build_key;
+pub mod cgroup;
+pub mod child;
+mod engine;
+pub mod forms;
+pub mod fsat;
+pub mod helper;
 pub mod keys;
+pub mod lines;
 pub mod private_temp;
+pub mod privileged;
+mod reap;
 pub mod root;
 pub mod serve;
 pub mod settings;
 pub mod store;
+pub mod uids;

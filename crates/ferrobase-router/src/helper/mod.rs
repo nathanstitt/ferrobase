@@ -1,0 +1,705 @@
+//! The root helper (plan 9-2, owner answer N1 = B, rulings 35-41): `ferrobase-router helper …`, the only process that
+//! runs as root. It serves a closed list of requests ([`wire::Request`]) of the router's uid over
+//! `<root>/helper/helper.sock`: a change of owner of a directory below the root, the start of a child with a uid of the
+//! range, a signal to a child of the session, and the steps of the builds. Its settings come only from its command line
+//! ([`HelperArgs`]); it never reads `router.toml`. It logs to stderr only, and never a value of `set`, of the env, a
+//! Sentry DSN, a line of a child or `build.json` (checklist 67).
+//!
+//! This code path does not reach the front, the proxy, the store or the admin socket (checklist 56).
+pub mod checks;
+pub mod wire;
+
+use std::{
+    ffi::OsStr,
+    io,
+    os::fd::OwnedFd,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use ferrobase_sync::time::Timer;
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast},
+};
+
+use crate::{
+    cgroup::CgroupRoot,
+    child::{RunEvent, Started},
+    engine::Engine,
+    forms::{Layout, SpawnForm},
+    fsat::{self, Kind},
+    lines::ChildLine,
+    privileged::{Code, PrivError, open_root, sha256_file},
+    uids::{UidMap, UidRange},
+};
+use checks::{HelperFlags, HostHelperSystem, helper_peer_ok, start_checks};
+use wire::{Answer, MAX_HELPER_FRAME, MAX_ROUTER_FRAME, ReadError, Request};
+
+/// The socket of the helper below the root (ruling 35): no flag names it.
+pub const HELPER_SOCKET: &str = "helper/helper.sock";
+
+/// The most requests a second of one session (ruling 37).
+pub const REQUESTS_PER_SECOND: u32 = 200;
+
+/// The most spawns a minute of one session (ruling 37).
+pub const SPAWNS_PER_MINUTE: u32 = 60;
+
+/// The time that the accept loop waits after an accept error before it tries again.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The flags of `ferrobase-router helper` (ruling 35). The root is the global `--root` of the binary. There is no flag
+/// for the test mode (ruling 41): only [`HelperConfig::for_test`] makes one, with the feature `test-support`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct HelperArgs {
+    /// The router's uid: the only peer that the helper serves.
+    #[arg(long)]
+    pub router_uid: u32,
+    /// The router's gid: the group of the socket directories of the shards (0710).
+    #[arg(long)]
+    pub router_gid: u32,
+    /// The first uid of the range of the shards and the jobs.
+    #[arg(long)]
+    pub uid_base: u32,
+    /// The count of uids of the range.
+    #[arg(long)]
+    pub uid_range: u32,
+    /// The `ferrobase` binary: the program of each child (a file of root).
+    #[arg(long)]
+    pub ferrobase_bin: PathBuf,
+    /// The delegated cgroup v2 directory of the children. Required: the helper does not start without it (ruling
+    /// R-3b-1); its `cgroup.subtree_control` must hold `memory pids cpu`.
+    #[arg(long)]
+    pub cgroup_root: Option<PathBuf>,
+}
+
+/// The settings of a helper.
+pub struct HelperConfig {
+    flags: HelperFlags,
+    /// The test's own uid and gid (ruling 41): the helper then skips the system checks, takes these ids as root and
+    /// as the router's, changes each owner to them (a no-op) and sets no uid on a child.
+    own: Option<(u32, u32)>,
+    events: broadcast::Sender<RunEvent>,
+    /// The test seams of the engine.
+    #[cfg(feature = "test-support")]
+    seams: (Option<crate::child::StartFault>, Option<Arc<tokio::sync::Semaphore>>),
+}
+
+impl std::fmt::Debug for HelperConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperConfig").field("flags", &self.flags).field("test", &self.own.is_some()).finish_non_exhaustive()
+    }
+}
+
+impl HelperConfig {
+    /// The settings of the flags `args` with the root `root`.
+    #[must_use]
+    pub fn from_args(root: PathBuf, args: HelperArgs) -> HelperConfig {
+        let flags = HelperFlags {
+            root,
+            router_uid: args.router_uid,
+            router_gid: args.router_gid,
+            uid_base: args.uid_base,
+            uid_range: args.uid_range,
+            ferrobase_bin: args.ferrobase_bin,
+            cgroup_root: args.cgroup_root,
+        };
+        HelperConfig {
+            flags,
+            own: None,
+            events: broadcast::channel(256).0,
+            #[cfg(feature = "test-support")]
+            seams: (None, None),
+        }
+    }
+
+    /// The helper of a test (ruling 41): in the test's process, with the test's uid as root and as the router's uid, a
+    /// range of 8 uids above the largest uid that a test meets, the binary `ferrobase_bin`, and no cgroup root.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn for_test(root: &Path, ferrobase_bin: &Path) -> HelperConfig {
+        let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
+        let flags = HelperFlags {
+            root: root.to_path_buf(),
+            router_uid: uid,
+            router_gid: gid,
+            uid_base: 3_999_100,
+            uid_range: 8,
+            ferrobase_bin: ferrobase_bin.to_path_buf(),
+            cgroup_root: None,
+        };
+        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None) }
+    }
+
+    /// This config with the cgroup root `cgroup_root` (a test gives a plain directory).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_cgroup_root(mut self, cgroup_root: &Path) -> HelperConfig {
+        self.flags.cgroup_root = Some(cgroup_root.to_path_buf());
+        self
+    }
+
+    /// This config with a fault for the start of each child (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_start_fault(mut self, fault: crate::child::StartFault) -> HelperConfig {
+        self.seams.0 = Some(fault);
+        self
+    }
+
+    /// This config with a gate that each seal waits on after it marked its slot busy; the event
+    /// [`RunEvent::SealWaits`] says that a seal waits (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_seal_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> HelperConfig {
+        self.seams.1 = Some(gate);
+        self
+    }
+
+    /// This config with a range of `count` uids.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_uid_range(mut self, count: u32) -> HelperConfig {
+        self.flags.uid_range = count;
+        self
+    }
+
+    /// The events of the children of the helper, for a test that waits on an exit.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn events(&self) -> broadcast::Receiver<RunEvent> {
+        self.events.subscribe()
+    }
+
+    /// The flags.
+    #[must_use]
+    pub fn flags(&self) -> &HelperFlags {
+        &self.flags
+    }
+}
+
+/// A start error of the helper.
+#[derive(Debug, thiserror::Error)]
+pub enum HelperError {
+    /// A start check (ruling 35).
+    #[error(transparent)]
+    Start(#[from] checks::StartError),
+    /// An error of the system at the start.
+    #[error("{what}: {source}")]
+    Io {
+        /// The step.
+        what: String,
+        /// The error of the system.
+        source: io::Error,
+    },
+}
+
+/// An [`HelperError::Io`] of the step `what`.
+fn step(what: impl Into<String>) -> impl FnOnce(io::Error) -> HelperError {
+    let what = what.into();
+    move |source| HelperError::Io { what, source }
+}
+
+/// The state of the sessions.
+#[derive(Default)]
+struct Sessions {
+    /// The live session, if any.
+    live: Option<u64>,
+    /// True while a `Hello` waits for the children of an ended session.
+    pending: bool,
+    /// The last session id.
+    last: u64,
+    /// The pids that the reaps killed since the last `Hello` answer.
+    reaped: Vec<u32>,
+    /// The request and spawn windows of the live session.
+    requests: Window,
+    spawns: Window,
+}
+
+/// A count in a window of the timer's clock.
+#[derive(Default)]
+struct Window {
+    start: i64,
+    count: u32,
+}
+
+impl Window {
+    /// True when one more passes in the window of `length_ms` that holds `now_ms`, with at most `most` in it.
+    fn admit(&mut self, now_ms: i64, length_ms: i64, most: u32) -> bool {
+        let start = now_ms.div_euclid(length_ms);
+        if start != self.start {
+            self.start = start;
+            self.count = 0;
+        }
+        if self.count >= most {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+/// A running helper.
+struct Helper {
+    engine: Engine,
+    flags: HelperFlags,
+    binary_sha256: String,
+    sessions: Mutex<Sessions>,
+}
+
+/// The lock of the sessions.
+fn sessions(helper: &Helper) -> MutexGuard<'_, Sessions> {
+    helper.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The most bytes of a name in a log line of the helper.
+pub const MAX_LOGGED_NAME: usize = 96;
+
+/// The text of a name of a request for a log line (security review, item 9): the name when it is short and of
+/// `[a-z0-9 ._-]` only (a slug, a shard name, a build name, a child id), else `<unchecked>`. A refused request can hold
+/// a name that failed its check: its text is never logged.
+#[must_use]
+pub fn logged_name(name: &str) -> &str {
+    let plain = name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b" ._-".contains(&byte));
+    if name.len() <= MAX_LOGGED_NAME && plain { name } else { "<unchecked>" }
+}
+
+/// One `warn` line of a refused request: the op name, the code and the name ([`logged_name`]); never a value
+/// (checklist 67).
+fn refused(op: &'static str, code: Code, name: &str) {
+    tracing::warn!(op, code = code.as_str(), name = logged_name(name), "the helper refused a request");
+}
+
+/// The code of an error of the engine.
+fn code_of(error: &PrivError) -> Code {
+    match error {
+        PrivError::Code(code) => *code,
+        _ => Code::Io,
+    }
+}
+
+/// Runs the helper of `config` until the process ends: the start checks (with no test mode), the umask 077, the
+/// directories of ruling 3, the reap, the bind of `helper.sock` (0600 of root, then given to the router's uid), and the
+/// accept loop.
+///
+/// # Errors
+///
+/// A [`HelperError`] of the start.
+pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), HelperError> {
+    #[cfg(feature = "test-support")]
+    let seams = config.seams.clone();
+    let HelperConfig { flags, own, events, .. } = config;
+    if own.is_none() {
+        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+        start_checks(&flags, &HostHelperSystem)?;
+    }
+    let (root_uid, router_uid, router_gid) = match own {
+        Some((uid, gid)) => (uid, uid, gid),
+        None => (0, flags.router_uid, flags.router_gid),
+    };
+    let ids = UidMap { root_uid, router_uid, router_gid, range: Some(UidRange { base: flags.uid_base, count: flags.uid_range }), own };
+    let root = prepare_root(&flags.root, &ids)?;
+    let cgroup = flags.cgroup_root.as_deref().map(CgroupRoot::open).transpose().map_err(step("the cgroup root"))?;
+    let bin = flags.ferrobase_bin.clone();
+    let binary_sha256 = ferrobase_spawn::spawn_blocking(move || sha256_file(&bin))
+        .await
+        .map_err(|error| HelperError::Io { what: "the hash of the binary".into(), source: io::Error::other(error) })?
+        .map_err(step("the hash of the binary"))?;
+    let layout = Layout { root: flags.root.clone(), ferrobase_bin: flags.ferrobase_bin.clone(), has_cgroup: cgroup.is_some() };
+    let engine = Engine::new(flags.root.clone(), root, ids, layout, cgroup, timer, events);
+    #[cfg(feature = "test-support")]
+    let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1);
+    let reaped = engine.reap().await;
+    let helper = Arc::new(Helper { engine, flags, binary_sha256, sessions: Mutex::new(Sessions { reaped, ..Sessions::default() }) });
+    let listener = bind(&helper)?;
+    tracing::info!(root = %helper.flags.root.display(), "the root helper serves helper.sock");
+    let _ = helper.engine.events.send(RunEvent::Serving);
+    accept_loop(listener, helper).await;
+    Ok(())
+}
+
+/// Makes or checks each directory of the top of the root (rulings 3 and 35), and opens the root.
+fn prepare_root(root: &Path, ids: &UidMap) -> Result<OwnedFd, HelperError> {
+    let made = |what: &str| step(format!("the directory {what}"));
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir(root).map_err(made("<root>"))?;
+        }
+        Err(error) => return Err(made("<root>")(error)),
+    }
+    let root_fd = open_root(root).map_err(made("<root>"))?;
+    // In the helper of a test the root is a directory of the test, which can hold its own entries.
+    if ids.own.is_none() {
+        fsat::chown_fd(&root_fd, ids.root_uid, 0).map_err(made("<root>"))?;
+    }
+    fsat::chmod_fd(&root_fd, 0o711).map_err(made("<root>"))?;
+    let root_gid = ids.effective((ids.root_uid, 0)).1;
+    let dirs: [(&str, (u32, u32), u32); 6] = [
+        ("helper", (ids.root_uid, root_gid), 0o711),
+        ("builds", (ids.root_uid, root_gid), 0o711),
+        ("control", (ids.router_uid, ids.router_gid), 0o700),
+        ("orgs", (ids.router_uid, ids.router_gid), 0o711),
+        ("run", (ids.router_uid, ids.router_gid), 0o711),
+        ("shards", (ids.router_uid, ids.router_gid), 0o711),
+    ];
+    for (name, (uid, gid), mode) in dirs {
+        let found = fsat::facts_at(&root_fd, OsStr::new(name)).map_err(made(name))?;
+        match found {
+            None => {
+                fsat::mkdir_at(&root_fd, OsStr::new(name), mode).map_err(made(name))?;
+                let dir = fsat::open_dir(&root_fd, OsStr::new(name)).map_err(made(name))?;
+                fsat::chown_fd(&dir, uid, gid).map_err(made(name))?;
+                fsat::chmod_fd(&dir, mode).map_err(made(name))?;
+            }
+            Some(found) if found.kind == Kind::Dir && found.uid == uid && found.mode == mode => {}
+            Some(found) => {
+                return Err(checks::StartError(format!(
+                    "{}/{name} is not a directory of the uid {uid} with the mode {mode:04o} (found the uid {} and the mode {:04o})",
+                    root.display(),
+                    found.uid,
+                    found.mode
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(root_fd)
+}
+
+/// Binds `<root>/helper/helper.sock`: the file is made 0600 of root under the umask, then given to the router's uid in
+/// the directory `helper/` that only root can write (ruling 35).
+fn bind(helper: &Helper) -> Result<UnixListener, HelperError> {
+    let ids = helper.engine.ids;
+    let dir = fsat::open_dir(&*helper.engine.root, OsStr::new("helper")).map_err(step("helper/"))?;
+    let name = OsStr::new("helper.sock");
+    if let Some(found) = fsat::facts_at(&dir, name).map_err(step("helper.sock"))? {
+        if found.kind != Kind::Socket {
+            return Err(checks::StartError("helper/helper.sock is not a socket".to_string()).into());
+        }
+        fsat::remove_tree(&dir, name).map_err(step("the old helper.sock"))?;
+    }
+    let path = helper.flags.root.join(HELPER_SOCKET);
+    let listener = UnixListener::bind(&path).map_err(step("the bind of helper.sock"))?;
+    // The mode goes through the descriptor of `helper/` (a directory that only root can write), and only to the socket
+    // that the bind made there: no part of the path of the root is followed again.
+    let made = fsat::facts_at(&dir, name).map_err(step("helper.sock"))?;
+    if !made.is_some_and(|found| found.kind == Kind::Socket) {
+        return Err(checks::StartError("helper/helper.sock is not the socket of the bind".to_string()).into());
+    }
+    nix::sys::stat::fchmodat(&dir, name, nix::sys::stat::Mode::from_bits_truncate(0o600), nix::sys::stat::FchmodatFlags::FollowSymlink)
+        .map_err(|errno| HelperError::Io { what: "the mode of helper.sock".into(), source: fsat::io_error(errno) })?;
+    let (uid, gid) = ids.effective((ids.router_uid, ids.router_gid));
+    fsat::chown_at(&dir, name, uid, gid).map_err(step("the owner of helper.sock"))?;
+    Ok(listener)
+}
+
+/// The accept loop: at most `uidRange + 2` connections at a time (more are closed at accept with one `warn`), and only
+/// the router's uid (another peer is closed at once with one `warn`).
+async fn accept_loop(listener: UnixListener, helper: Arc<Helper>) {
+    let most = usize::try_from(helper.flags.uid_range).unwrap_or(usize::MAX).saturating_add(2);
+    let places = Arc::new(Semaphore::new(most));
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                tracing::warn!(error = %error, "helper.sock cannot accept a connection; it tries again");
+                helper.engine.timer.sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+            tracing::warn!(most, "helper.sock has its most connections; it closes a new one");
+            continue;
+        };
+        let peer = match stream.peer_cred() {
+            Ok(cred) => cred.uid(),
+            Err(error) => {
+                tracing::warn!(error = %error, "helper.sock cannot read the uid of a peer; it closes the connection");
+                continue;
+            }
+        };
+        if !helper_peer_ok(peer, helper.engine.ids.router_uid) {
+            tracing::warn!(peer_uid = peer, "helper.sock refuses a peer that is not the router's uid");
+            continue;
+        }
+        ferrobase_spawn::spawn(serve_connection(stream, Arc::clone(&helper), place));
+    }
+}
+
+/// Writes `answer` as a frame; an error ends the connection.
+async fn answer(stream: &mut UnixStream, answer: &Answer) -> bool {
+    wire::write_frame(stream, answer, MAX_HELPER_FRAME).await.is_ok()
+}
+
+/// The next request of a connection: `None` closes the connection (an end, a frame over its limit or late, or a frame
+/// that does not parse; the last two get an answer first).
+async fn next_request(stream: &mut UnixStream, helper: &Helper) -> Option<Request> {
+    let frame = wire::read_frame(stream, MAX_ROUTER_FRAME, Some(&*helper.engine.timer)).await;
+    let body = match frame {
+        Ok(body) => body,
+        Err(ReadError::TooLong(length)) => {
+            tracing::warn!(op = "frame", code = "limit", length, "the helper closes a connection whose frame is over its limit");
+            let _ = answer(stream, &Answer::Error { code: Code::Limit }).await;
+            return None;
+        }
+        Err(ReadError::Timeout) => {
+            tracing::warn!(op = "frame", code = "limit", "the helper closes a connection whose frame did not come whole in 30 s");
+            return None;
+        }
+        Err(ReadError::Closed | ReadError::Io(_)) => return None,
+    };
+    match serde_json::from_slice::<Request>(&body) {
+        Ok(request) => Some(request),
+        Err(_) => {
+            // The text of the error of serde can quote a value of the frame: it is not logged.
+            tracing::warn!(op = "frame", code = "refused", "the helper refuses a frame that is not a request and closes the connection");
+            let _ = answer(stream, &Answer::Error { code: Code::Refused }).await;
+            None
+        }
+    }
+}
+
+/// Serves one connection: its first request decides its kind (a `Hello` makes the control connection, a `Spawn` a child
+/// connection); another first request is refused and closes it.
+async fn serve_connection(mut stream: UnixStream, helper: Arc<Helper>, _place: OwnedSemaphorePermit) {
+    loop {
+        let Some(request) = next_request(&mut stream, &helper).await else { return };
+        match request {
+            Request::Hello {} => match hello(&helper).await {
+                Ok((session, reply)) => {
+                    tracing::info!(op = "hello", session, "the helper starts a session");
+                    if answer(&mut stream, &reply).await {
+                        control(&mut stream, &helper, session).await;
+                    }
+                    end_session(&helper, session);
+                    return;
+                }
+                Err(code) => {
+                    refused("hello", code, "");
+                    if !answer(&mut stream, &Answer::Error { code }).await {
+                        return;
+                    }
+                }
+            },
+            Request::Spawn { session, form } => match spawn(&helper, session, &form) {
+                Ok((child, started)) => {
+                    run_child(stream, &helper, child, started).await;
+                    return;
+                }
+                Err(code) => {
+                    refused("spawn", code, form.name());
+                    if !answer(&mut stream, &Answer::Error { code }).await {
+                        return;
+                    }
+                }
+            },
+            other => {
+                refused(other.name(), Code::Refused, "");
+                let _ = answer(&mut stream, &Answer::Error { code: Code::Refused }).await;
+                return;
+            }
+        }
+    }
+}
+
+/// Resets the `pending` mark of a `Hello` that did not end (its connection went away).
+struct PendingHello<'a>(&'a Helper);
+
+impl Drop for PendingHello<'_> {
+    fn drop(&mut self) {
+        sessions(self.0).pending = false;
+    }
+}
+
+/// A `Hello`: `busy` while a session lives (or another `Hello` waits); else it waits until each child of an ended
+/// session exited, runs the reap, starts the session and gives its answer (ruling 40).
+async fn hello(helper: &Helper) -> Result<(u64, Answer), Code> {
+    {
+        let mut state = sessions(helper);
+        if state.live.is_some() || state.pending {
+            return Err(Code::Busy);
+        }
+        state.pending = true;
+    }
+    let pending = PendingHello(helper);
+    helper.engine.wait_no_children().await;
+    let killed = helper.engine.reap().await;
+    let mut state = sessions(helper);
+    state.reaped.extend(killed);
+    state.last += 1;
+    let session = state.last;
+    state.live = Some(session);
+    state.requests = Window::default();
+    state.spawns = Window::default();
+    let reaped = std::mem::take(&mut state.reaped);
+    drop(state);
+    drop(pending);
+    let flags = &helper.flags;
+    let reply = Answer::Hello {
+        session,
+        uid_base: flags.uid_base,
+        uid_range: flags.uid_range,
+        router_uid: flags.router_uid,
+        router_gid: flags.router_gid,
+        binary_sha256: helper.binary_sha256.clone(),
+        cgroup_root: flags.cgroup_root.as_ref().map(|path| path.to_string_lossy().into_owned()),
+        reaped,
+    };
+    Ok((session, reply))
+}
+
+/// The end of a session: each of its children gets SIGTERM, then SIGKILL after 15 s (ruling 40).
+fn end_session(helper: &Helper, session: u64) {
+    {
+        let mut state = sessions(helper);
+        if state.live == Some(session) {
+            state.live = None;
+        }
+    }
+    tracing::info!(op = "hello", session, "the session ends; its children stop");
+    helper.engine.stop_session(session);
+    let _ = helper.engine.events.send(RunEvent::SessionEnded { session });
+}
+
+/// True when the session `session` lives and one more request passes its limit; for a spawn, one more spawn too.
+fn admit(helper: &Helper, session: u64, spawn: bool) -> Result<(), Code> {
+    let now = helper.engine.timer.now_ms();
+    let mut state = sessions(helper);
+    if state.live != Some(session) {
+        return Err(Code::NotOwned);
+    }
+    if !state.requests.admit(now, 1000, REQUESTS_PER_SECOND) {
+        return Err(Code::Limit);
+    }
+    if spawn && !state.spawns.admit(now, 60_000, SPAWNS_PER_MINUTE) {
+        return Err(Code::Limit);
+    }
+    Ok(())
+}
+
+/// The control connection of the session `session`: one request at a time, until the connection ends or a frame is
+/// refused.
+async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
+    loop {
+        let Some(request) = next_request(stream, helper).await else { return };
+        let op = request.name();
+        if let Err(code) = admit(helper, session, false) {
+            refused(op, code, "");
+            if !answer(stream, &Answer::Error { code }).await {
+                return;
+            }
+            continue;
+        }
+        let (name, result) = match request {
+            Request::Give { target, to } => {
+                let name = target.name().to_string();
+                (name, helper.engine.give(target, to).await.map(|plan| Answer::Given { plan }))
+            }
+            Request::Signal { child, sig } => {
+                (child.to_string(), helper.engine.signal(session, child, sig).await.map(|()| Answer::Done {}))
+            }
+            Request::MakeBuildDir { n, slot } => {
+                (format!("tmp-{n} slot {slot}"), helper.engine.make_build_dir(n, slot).await.map(|()| Answer::Done {}))
+            }
+            Request::SealBuild { n } => (
+                format!("tmp-{n}"),
+                helper.engine.seal_build(n).await.map(|sealed| Answer::Sealed {
+                    key: sealed.key,
+                    build_id: sealed.build_id,
+                    inputs: sealed.inputs,
+                }),
+            ),
+            Request::DeleteBuild { name } => (name.dir_name(), helper.engine.delete_build(name).await.map(|()| Answer::Done {})),
+            Request::ListBuilds {} => (String::new(), helper.engine.list_builds().await.map(|names| Answer::Builds { names })),
+            Request::Hello {} => (String::new(), Err(PrivError::Code(Code::Busy))),
+            Request::Spawn { .. } => {
+                // A spawn goes on a connection of its own: on the control connection it is a protocol error.
+                refused(op, Code::Refused, "");
+                let _ = answer(stream, &Answer::Error { code: Code::Refused }).await;
+                return;
+            }
+        };
+        let reply = match result {
+            Ok(reply) => {
+                tracing::info!(op, name = logged_name(&name), "the helper served a request");
+                reply
+            }
+            Err(error) => {
+                let code = code_of(&error);
+                refused(op, code, &name);
+                Answer::Error { code }
+            }
+        };
+        if !answer(stream, &reply).await {
+            return;
+        }
+    }
+}
+
+/// A `Spawn`: the session, its limits, then the start.
+fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), Code> {
+    admit(helper, session, true)?;
+    let (child, started) = helper.engine.spawn(session, form).map_err(|error| code_of(&error))?;
+    tracing::info!(op = "spawn", kind = form.kind(), name = %form.name(), slot = ?form.slot(), child, pid = started.pid, "the helper started a child");
+    Ok((child, started))
+}
+
+/// A child connection after its `Spawned`: relays the lines and the end of the child. A frame of the router or the end
+/// of the connection stops the child (ruling 37); the relay goes on until its exit.
+async fn run_child(mut stream: UnixStream, helper: &Helper, child: u64, started: Started) {
+    let Started { pid, mut lines, mut exit, .. } = started;
+    let mut open = answer(&mut stream, &Answer::Spawned { child, pid }).await;
+    if !open {
+        helper.engine.stop(child);
+    }
+    let mut reading = open;
+    let mut relaying = true;
+    let mut probe = [0u8; 1];
+    loop {
+        tokio::select! {
+            line = lines.recv(), if relaying => {
+                let Some(line) = line else {
+                    relaying = false;
+                    continue;
+                };
+                let frame = match line {
+                    ChildLine::Line { stream: from, text } => Answer::Line { stream: from, text },
+                    ChildLine::Dropped { count } => Answer::Dropped { count },
+                };
+                if open && !answer(&mut stream, &frame).await {
+                    open = false;
+                    helper.engine.stop(child);
+                }
+            }
+            end = &mut exit => {
+                // The lines come before the exit on the child's task: take the ones that are left.
+                while let Ok(line) = lines.try_recv() {
+                    let frame = match line {
+                        ChildLine::Line { stream: from, text } => Answer::Line { stream: from, text },
+                        ChildLine::Dropped { count } => Answer::Dropped { count },
+                    };
+                    if open && !answer(&mut stream, &frame).await {
+                        open = false;
+                    }
+                }
+                let end = end.unwrap_or(crate::child::ChildExit { code: None, signal: None });
+                tracing::info!(op = "spawn", child, pid, code = ?end.code, signal = ?end.signal, "a child of the helper exited");
+                if open {
+                    let _ = answer(&mut stream, &Answer::Exited { code: end.code, signal: end.signal }).await;
+                }
+                return;
+            }
+            read = tokio::io::AsyncReadExt::read(&mut stream, &mut probe), if reading => {
+                // The router sends no frame after `Spawn`: a byte or the end of the connection stops the child.
+                reading = false;
+                if matches!(read, Ok(1..)) {
+                    tracing::warn!(op = "spawn", code = "refused", child, "a frame on a child connection; the child stops");
+                }
+                helper.engine.stop(child);
+            }
+        }
+    }
+}

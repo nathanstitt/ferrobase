@@ -1,0 +1,459 @@
+//! The privileged steps themselves (plan 9-2, rulings 27, 28, 38 and 41): one code for both modes. The root helper runs
+//! an engine with the uids of its flags (as root); `Direct` mode runs an engine in the router with the router's own uid
+//! as each owner, so a change of owner changes nothing and only checks. The engine keeps the table of its live children:
+//! their session, their slot and the channel to the task of each.
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    io,
+    os::fd::OwnedFd,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use ferrobase_sync::time::Timer;
+use serde_json::Value;
+use tokio::sync::{Notify, broadcast, oneshot};
+
+use crate::{
+    build_key::{BuildKey, BuildName, SealedBuild},
+    cgroup::CgroupRoot,
+    child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
+    forms::{Layout, SpawnForm, child_spec},
+    fsat::{self, Facts, Kind, MAX_DEPTH},
+    privileged::{Code, PrivError},
+    reap,
+    uids::{self, GivePlan, GiveTarget, Holder, Owner, UidMap},
+};
+
+/// The name of the manifest of a build.
+pub const BUILD_JSON: &str = "build.json";
+
+/// The largest `build.json` that a seal reads (ruling 10).
+pub const MAX_BUILD_JSON: u64 = 1 << 20;
+
+/// The most names that `ListBuilds` gives (ruling 38).
+pub const MAX_LIST: usize = 10_000;
+
+/// A child of the table.
+struct Entry {
+    session: u64,
+    control: Option<tokio::sync::mpsc::UnboundedSender<ChildCmd>>,
+}
+
+/// The table of the live children.
+#[derive(Default)]
+struct Table {
+    children: HashMap<u64, Entry>,
+    slots: HashSet<u32>,
+    /// The slot of each `builds/tmp-<n>/` that `MakeBuildDir` made: its seal waits until no child of that slot lives.
+    build_slots: HashMap<u32, u32>,
+    next: u64,
+}
+
+/// The engine of the privileged steps.
+pub(crate) struct Engine {
+    pub root_path: PathBuf,
+    pub root: Arc<OwnedFd>,
+    pub ids: UidMap,
+    pub layout: Layout,
+    pub cgroup: Option<CgroupRoot>,
+    pub timer: Arc<dyn Timer>,
+    pub events: broadcast::Sender<RunEvent>,
+    table: Arc<Mutex<Table>>,
+    exited: Arc<Notify>,
+    /// A fault for the start of each child (a test seam).
+    #[cfg(feature = "test-support")]
+    start_fault: Option<StartFault>,
+    /// A gate that each seal waits on after it marked its slot busy (a test seam).
+    #[cfg(feature = "test-support")]
+    seal_gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+/// The lock of a table: a panic of another holder does not stop the engine.
+fn lock(table: &Mutex<Table>) -> MutexGuard<'_, Table> {
+    table.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An error of a blocking step that did not end.
+fn joined<T>(result: Result<Result<T, PrivError>, tokio::task::JoinError>) -> Result<T, PrivError> {
+    result.unwrap_or(Err(PrivError::Code(Code::Io)))
+}
+
+impl Engine {
+    /// An engine over the open root `root` (whose path is `root_path`).
+    pub fn new(
+        root_path: PathBuf,
+        root: OwnedFd,
+        ids: UidMap,
+        layout: Layout,
+        cgroup: Option<CgroupRoot>,
+        timer: Arc<dyn Timer>,
+        events: broadcast::Sender<RunEvent>,
+    ) -> Engine {
+        Engine {
+            root_path,
+            root: Arc::new(root),
+            ids,
+            layout,
+            cgroup,
+            timer,
+            events,
+            table: Arc::new(Mutex::new(Table::default())),
+            exited: Arc::new(Notify::new()),
+            #[cfg(feature = "test-support")]
+            start_fault: None,
+            #[cfg(feature = "test-support")]
+            seal_gate: None,
+        }
+    }
+
+    /// This engine with a fault for the start of each child (a test seam of the feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_start_fault(mut self, fault: Option<StartFault>) -> Engine {
+        self.start_fault = fault;
+        self
+    }
+
+    /// This engine with a gate that each seal waits on after it marked its slot busy (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_seal_gate(mut self, gate: Option<Arc<tokio::sync::Semaphore>>) -> Engine {
+        self.seal_gate = gate;
+        self
+    }
+
+    /// The fault for the start of a child: none in production.
+    fn start_fault(&self) -> Option<StartFault> {
+        #[cfg(feature = "test-support")]
+        {
+            self.start_fault
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            None
+        }
+    }
+
+    /// The wait of a seal at its gate (a test seam): none in production.
+    async fn seal_gate(&self, n: u32) {
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = &self.seal_gate {
+            let _ = self.events.send(RunEvent::SealWaits { n });
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = n;
+    }
+
+    /// Gives `target` to `to` (ruling 27), on a blocking thread.
+    pub async fn give(&self, target: GiveTarget, to: Owner) -> Result<GivePlan, PrivError> {
+        let (root, ids) = (Arc::clone(&self.root), self.ids);
+        joined(ferrobase_spawn::spawn_blocking(move || uids::give(&root, &target, to, &ids)).await)
+    }
+
+    /// Starts the child of `form` for the session `session` (ruling 38): the form's checks, the `busy` check of its
+    /// slot, its cgroup with its limits, the start, and `cgroup.procs`. Gives its id and the started child.
+    pub fn spawn(&self, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+        let spec = child_spec(form, &self.layout, &self.ids)?;
+        let slot = if self.ids.range.is_some() { form.slot() } else { None };
+        let id = {
+            let mut table = lock(&self.table);
+            if let Some(slot) = slot {
+                if table.slots.contains(&slot) {
+                    return Err(PrivError::Code(Code::Busy));
+                }
+                table.slots.insert(slot);
+            }
+            table.next += 1;
+            let id = table.next;
+            table.children.insert(id, Entry { session, control: None });
+            id
+        };
+        let free_table = Arc::clone(&self.table);
+        let on_free = move || {
+            if let Some(slot) = slot {
+                lock(&free_table).slots.remove(&slot);
+            }
+        };
+        let (table, exited) = (Arc::clone(&self.table), Arc::clone(&self.exited));
+        let on_exit = move || {
+            lock(&table).children.remove(&id);
+            exited.notify_waiters();
+        };
+        // `child_spec` refuses a form with no limits when the helper has a cgroup root (ruling R-3b-2): with a root,
+        // each child has limits and a cgroup.
+        let cgroup = match (&self.cgroup, form.limits()) {
+            (Some(root), Some(limits)) => match root.make(&format!("child-{}-{id}", std::process::id()), &limits) {
+                Ok(cgroup) => Some(cgroup),
+                Err(error) => {
+                    // No process started: the slot and the entry go at once.
+                    tracing::warn!(error = %error, "the cgroup of a child cannot be made");
+                    on_free();
+                    on_exit();
+                    return Err(PrivError::Code(Code::Io));
+                }
+            },
+            _ => None,
+        };
+        // `start` releases the slot and the entry itself, on each path (fix round 2, N4).
+        let started = child::start(&spec, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), on_exit, on_free)?;
+        if let Some(entry) = lock(&self.table).children.get_mut(&id) {
+            entry.control = Some(started.control.clone());
+        }
+        Ok((id, started))
+    }
+
+    /// Sends `sig` to the child `id` of the session `session`.
+    ///
+    /// # Errors
+    ///
+    /// `not_owned` for an id that the engine did not give in this session or that it already reaped.
+    pub async fn signal(&self, session: u64, id: u64, sig: Sig) -> Result<(), PrivError> {
+        let control = {
+            let table = lock(&self.table);
+            table.children.get(&id).filter(|entry| entry.session == session).and_then(|entry| entry.control.clone())
+        };
+        let Some(control) = control else { return Err(PrivError::Code(Code::NotOwned)) };
+        let (done, sent) = oneshot::channel();
+        if control.send(ChildCmd::Signal(sig, done)).is_err() {
+            return Err(PrivError::Code(Code::NotOwned));
+        }
+        match sent.await {
+            Ok(true) => Ok(()),
+            _ => Err(PrivError::Code(Code::NotOwned)),
+        }
+    }
+
+    /// Stops the child `id`: SIGTERM, then SIGKILL after 15 s on the timer.
+    pub fn stop(&self, id: u64) {
+        if let Some(control) = lock(&self.table).children.get(&id).and_then(|entry| entry.control.clone()) {
+            let _ = control.send(ChildCmd::Stop);
+        }
+    }
+
+    /// Stops each child of the session `session`.
+    pub fn stop_session(&self, session: u64) {
+        let controls: Vec<_> = lock(&self.table)
+            .children
+            .values()
+            .filter(|entry| entry.session == session)
+            .filter_map(|entry| entry.control.clone())
+            .collect();
+        for control in controls {
+            let _ = control.send(ChildCmd::Stop);
+        }
+    }
+
+    /// Ends when the table has no child.
+    pub async fn wait_no_children(&self) {
+        let mut told = false;
+        loop {
+            let notified = self.exited.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let children = lock(&self.table).children.len();
+            if children == 0 {
+                return;
+            }
+            if !told {
+                told = true;
+                let _ = self.events.send(RunEvent::WaitingForChildren { children });
+            }
+            notified.await;
+        }
+    }
+
+    /// The reap of leftover shards (ruling 19).
+    pub async fn reap(&self) -> Vec<u32> {
+        reap::reap(&self.root, &self.root_path, self.ids).await
+    }
+
+    /// The uid and the gid of the owner of a sealed build: root in the helper.
+    fn root_ids(&self) -> (u32, u32) {
+        self.ids.effective((self.ids.root_uid, 0))
+    }
+
+    /// Makes `builds/tmp-<n>/`, mode 0700, of the slot `slot` (ruling 28).
+    pub async fn make_build_dir(&self, n: u32, slot: u32) -> Result<(), PrivError> {
+        let (root, ids) = (Arc::clone(&self.root), self.ids);
+        // An `n` that a `MakeBuildDir` already made keeps its slot: a second one would change the slot that the seal
+        // checks (fix round 2, N1).
+        if lock(&self.table).build_slots.contains_key(&n) {
+            return Err(PrivError::Code(Code::Busy));
+        }
+        let made = joined(
+            ferrobase_spawn::spawn_blocking(move || {
+                let (uid, gid) = if ids.range.is_some() { ids.effective(ids.ids_of(Owner::Slot(slot))?) } else { ids.effective((0, 0)) };
+                let builds = builds_dir(&root, &ids)?;
+                let name = format!("tmp-{n}");
+                fsat::mkdir_at(&builds, OsStr::new(&name), 0o700).map_err(|error| io_code("makeBuildDir", &error))?;
+                let dir = fsat::open_dir(&builds, OsStr::new(&name)).map_err(|error| io_code("makeBuildDir", &error))?;
+                fsat::chown_fd(&dir, uid, gid).map_err(|error| io_code("makeBuildDir", &error))?;
+                fsat::chmod_fd(&dir, 0o700).map_err(|error| io_code("makeBuildDir", &error))
+            })
+            .await,
+        );
+        if made.is_ok() {
+            lock(&self.table).build_slots.insert(n, slot);
+        }
+        made
+    }
+
+    /// Seals `builds/tmp-<n>/` (rulings 10 and 28): makes the tree read-only of root, each directory before its entries
+    /// are listed, and refuses a tree with a link, a hard-linked file or a special file; reads `buildId` and `inputs`
+    /// of `build.json` (at most 1 MiB); renames it to
+    /// `builds/<key>/`, or removes it when that name exists. While a child of the slot of `MakeBuildDir { n, slot }`
+    /// lives, the seal is `busy` (security review, fix 4): no process of the job may still write in the tree.
+    pub async fn seal_build(&self, n: u32) -> Result<SealedBuild, PrivError> {
+        // The slot of the build is busy for the whole seal: no job starts on it and opens a file of a part that is not
+        // locked yet (fix round 2, N2).
+        let slot = {
+            let mut table = lock(&self.table);
+            let slot = table.build_slots.get(&n).copied();
+            if let Some(slot) = slot {
+                if table.slots.contains(&slot) {
+                    return Err(PrivError::Code(Code::Busy));
+                }
+                table.slots.insert(slot);
+            }
+            slot
+        };
+        self.seal_gate(n).await;
+        let (root, ids, owner) = (Arc::clone(&self.root), self.ids, self.root_ids());
+        let sealed = joined(ferrobase_spawn::spawn_blocking(move || seal(&root, &ids, owner, n)).await);
+        let mut table = lock(&self.table);
+        if let Some(slot) = slot {
+            table.slots.remove(&slot);
+        }
+        if sealed.is_ok() {
+            table.build_slots.remove(&n);
+        }
+        sealed
+    }
+
+    /// Deletes `builds/<name>/` (ruling 28).
+    pub async fn delete_build(&self, name: BuildName) -> Result<(), PrivError> {
+        let (root, ids) = (Arc::clone(&self.root), self.ids);
+        if let BuildName::Tmp(n) = &name {
+            lock(&self.table).build_slots.remove(n);
+        }
+        joined(
+            ferrobase_spawn::spawn_blocking(move || {
+                let builds = builds_dir(&root, &ids)?;
+                fsat::remove_tree(&builds, OsStr::new(&name.dir_name())).map_err(|error| io_code("deleteBuild", &error))
+            })
+            .await,
+        )
+    }
+
+    /// The names of `builds/`, at most 10 000; another entry is not listed.
+    pub async fn list_builds(&self) -> Result<Vec<BuildName>, PrivError> {
+        let (root, ids) = (Arc::clone(&self.root), self.ids);
+        joined(
+            ferrobase_spawn::spawn_blocking(move || {
+                let builds = builds_dir(&root, &ids)?;
+                let names = fsat::names(&builds).map_err(|error| io_code("listBuilds", &error))?;
+                let mut out: Vec<BuildName> = names.iter().filter_map(|name| BuildName::parse(&fsat::text_of(name))).collect();
+                out.sort();
+                out.truncate(MAX_LIST);
+                Ok(out)
+            })
+            .await,
+        )
+    }
+}
+
+/// `io`, with one `warn` line that names the op and the error of the system.
+fn io_code(op: &'static str, error: &io::Error) -> PrivError {
+    tracing::warn!(op, error = %error, "a step of the helper failed");
+    PrivError::Code(Code::Io)
+}
+
+/// The descriptor of `builds/`: a directory of `root_uid` (root in the helper), reached with no follow of a link.
+fn builds_dir(root: &OwnedFd, ids: &UidMap) -> Result<OwnedFd, PrivError> {
+    uids::reach(root, &[("builds".to_string(), Holder::Root)], ids)
+}
+
+/// The seal of `builds/tmp-<n>/` with the owner `owner`.
+fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32) -> Result<SealedBuild, PrivError> {
+    let builds = builds_dir(root, ids)?;
+    let name = format!("tmp-{n}");
+    let dir = fsat::open_dir(&builds, OsStr::new(&name)).map_err(|_| PrivError::Code(Code::BadPath))?;
+    let top = fsat::facts_of(&dir).map_err(|error| io_code("sealBuild", &error))?;
+    if top.uid != ids.root_uid && !ids.may_hold(top.uid) {
+        return Err(PrivError::Code(Code::BadPath));
+    }
+    // Each directory is locked (of root, 0555) before its entries are listed: a process of the job can then add no
+    // entry to a part that is sealed (security review, fix 4). A refused tree stays locked; `DeleteBuild` removes it.
+    seal_tree(&dir, owner, 0)?;
+    let bytes = match fsat::read_at(&dir, OsStr::new(BUILD_JSON), MAX_BUILD_JSON) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(PrivError::Code(Code::BadName)),
+        Err(_) => return Err(PrivError::Code(Code::BadPath)),
+    };
+    let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| PrivError::Code(Code::BadName))?;
+    let build_id = manifest.get("buildId").and_then(Value::as_str).unwrap_or_default().to_string();
+    let inputs = manifest.get("inputs").cloned().unwrap_or(Value::Null);
+    let key = BuildKey::of(&build_id, &inputs).ok_or(PrivError::Code(Code::BadName))?;
+    drop(dir);
+    let exists = fsat::facts_at(&builds, OsStr::new(key.as_str())).map_err(|error| io_code("sealBuild", &error))?.is_some();
+    if exists {
+        fsat::remove_tree(&builds, OsStr::new(&name)).map_err(|error| io_code("sealBuild", &error))?;
+    } else {
+        nix::fcntl::renameat(&builds, name.as_str(), &builds, key.as_str())
+            .map_err(|errno| io_code("sealBuild", &fsat::io_error(errno)))?;
+    }
+    Ok(SealedBuild { key, build_id, inputs })
+}
+
+/// Opens the directory `name` of `dir` and checks that it is the one of `found`.
+fn opened_dir(dir: &OwnedFd, name: &OsStr, found: &Facts) -> Result<OwnedFd, PrivError> {
+    let child = fsat::open_dir(dir, name).map_err(|_| PrivError::Code(Code::BadPath))?;
+    let opened = fsat::facts_of(&child).map_err(|error| io_code("sealBuild", &error))?;
+    if opened.id != found.id {
+        return Err(PrivError::Code(Code::BadPath));
+    }
+    Ok(child)
+}
+
+/// Makes `dir` and the tree below it read-only of `owner`: `dir` first (0555, before its entries are listed), then each
+/// file 0444 and each directory the same way. A link, a hard-linked file or a special file is `bad_path`. Each file is
+/// changed through its own descriptor, opened with `O_NOFOLLOW | O_NONBLOCK` and checked again.
+fn seal_tree(dir: &OwnedFd, owner: (u32, u32), depth: usize) -> Result<(), PrivError> {
+    if depth >= MAX_DEPTH {
+        return Err(PrivError::Code(Code::BadPath));
+    }
+    fsat::chown_fd(dir, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
+    fsat::chmod_fd(dir, 0o555).map_err(|error| io_code("sealBuild", &error))?;
+    for name in fsat::names(dir).map_err(|error| io_code("sealBuild", &error))? {
+        let name = fsat::os(&name);
+        let Some(found) = fsat::facts_at(dir, name).map_err(|error| io_code("sealBuild", &error))? else { continue };
+        let (fd, mode) = match found.kind {
+            Kind::Dir => {
+                let child = opened_dir(dir, name, &found)?;
+                seal_tree(&child, owner, depth + 1)?;
+                continue;
+            }
+            Kind::File if found.nlink == 1 => {
+                let flags = nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC;
+                let fd = nix::fcntl::openat(dir, name, flags, nix::sys::stat::Mode::empty()).map_err(|_| PrivError::Code(Code::BadPath))?;
+                let opened = fsat::facts_of(&fd).map_err(|error| io_code("sealBuild", &error))?;
+                if opened.id != found.id || opened.kind != Kind::File || opened.nlink != 1 {
+                    return Err(PrivError::Code(Code::BadPath));
+                }
+                (fd, 0o444)
+            }
+            Kind::File | Kind::Link | Kind::Socket | Kind::Special => return Err(PrivError::Code(Code::BadPath)),
+        };
+        fsat::chown_fd(&fd, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
+        fsat::chmod_fd(&fd, mode).map_err(|error| io_code("sealBuild", &error))?;
+    }
+    Ok(())
+}

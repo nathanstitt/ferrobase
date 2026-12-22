@@ -9,6 +9,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{
     admin::{self, ADMIN_SOCKET, Admin, NoHooks},
+    privileged::{PrivError, Privileged},
     root::{Root, RootError},
     settings::{HostSystem, RouterSettings, SettingsError},
     store::{Store, StoreError},
@@ -26,6 +27,9 @@ pub enum ServeError {
     /// The control store.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The privileged steps: the root helper (ruling 37) or the root of `Direct` mode.
+    #[error(transparent)]
+    Privileged(#[from] PrivError),
     /// The admin socket or a signal handler.
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -41,6 +45,9 @@ pub async fn run(root: &Path) -> Result<(), ServeError> {
     let settings = RouterSettings::load(root)?;
     let mode = settings.check_uids(&HostSystem)?;
     let root = Root::check(root, mode)?;
+    // The privileged steps (ruling 41): in `Helper` mode the start stops when the helper does not answer as root or its
+    // `Hello` names another value (ruling 37). Task 4 gives it to the shards.
+    let _privileged = Privileged::start(mode, &settings, Arc::new(SystemTimer)).await?;
     let store = Store::open(&root)?;
     let admin = Admin::start(store, &settings, Arc::new(NoHooks), Arc::new(SystemTimer)).await?;
     for slug in admin.resume_purges() {

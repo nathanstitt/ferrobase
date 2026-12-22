@@ -7,7 +7,11 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use ferrobase_router::admin::{self, AdminOp, PackageCommand};
+use ferrobase_router::{
+    admin::{self, AdminOp, PackageCommand},
+    helper::{self, HelperArgs, HelperConfig},
+};
+use ferrobase_sync::time::SystemTimer;
 
 /// The router of many orgs.
 #[derive(Parser)]
@@ -34,6 +38,11 @@ enum Command {
         #[command(subcommand)]
         op: ShardCommand,
     },
+    /// The root helper: run it as root (systemd starts it before the router). It serves the router's uid only, on
+    /// <root>/helper/helper.sock, and does the steps that need root: the change of owner of a directory, the start of a
+    /// child with a uid of the range, a signal to a child, the cgroup files and the seal of a build. It needs Linux and
+    /// --cgroup-root (a delegated cgroup v2 directory).
+    Helper(HelperArgs),
 }
 
 #[derive(Subcommand)]
@@ -192,7 +201,26 @@ async fn run(root: &Path, command: Command) -> ExitCode {
         },
         Command::Org { op } => send(root, org_op(op)).await,
         Command::Shard { op: ShardCommand::List } => send(root, AdminOp::ShardList).await,
+        Command::Helper(args) => {
+            init_helper_log();
+            match helper::serve(HelperConfig::from_args(root.to_path_buf(), args), std::sync::Arc::new(SystemTimer)).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!(error = %error, "the root helper stops");
+                    eprintln!("ferrobase-router helper: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
+}
+
+/// The log of the root helper: stderr only (journald), with no database (it writes no file in a directory of the
+/// router's uid). `RUST_LOG` sets the filter; the default is `info`.
+fn init_helper_log() {
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).finish().init();
 }
 
 fn main() -> ExitCode {

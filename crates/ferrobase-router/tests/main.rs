@@ -4,7 +4,9 @@
 mod admin;
 // The helpers that the test files share.
 mod common;
+mod helper;
 mod outside_core;
+mod root_harness;
 mod root_uid;
 mod settings;
 mod store;
