@@ -125,9 +125,10 @@ fn o1_the_files_are_written_through_a_temp_file_and_a_rename() {
     assert_eq!(set_file(&root, "acme")["files.maxUploadMb"], "7");
 }
 
-/// O2 (rulings 7 and 11, prep R-4, D4, D5): `set` holds the plan's keys, `http.publicUrl` of the slug, the two S3
-/// prefixes that end with the org id, each process ceiling (the plan's value, else the default with the shard sizes),
-/// and no `shard.*` key (the shard gives its size keys itself).
+/// O2 (rulings 7 and 11, prep R-4, D4, D5, R-11-3): `set` holds the plan's keys, `http.publicUrl` of the slug, the S3
+/// prefix that ends with the org id of the group that the plan names (here the backups; the files are not named, so no
+/// files prefix), each process ceiling (the plan's value, else the default with the shard sizes), and no `shard.*` key
+/// (the shard gives its size keys itself).
 #[test]
 fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     let plans = "[plans.basic]\nset = { \"files.maxUploadMb\" = \"5\", \"backup.s3.prefix\" = \"base/x/\", \"backup.s3.bucket\" = \"store-a\", \"mail.from\" = \"a@example.test\" }\n";
@@ -137,11 +138,11 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     let plan = settings.plans["basic"].clone();
     OrgFiles::write(&acme, &plan, &settings).unwrap();
     let set = set_file(&root, "acme");
-    assert_eq!(set, OrgFiles::set_of(&acme, &plan, &settings), "set.json holds the set");
+    assert_eq!(set, OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new()), "set.json holds the set");
     assert_eq!(set.get("http.publicUrl").map(String::as_str), Some("http://acme.example.test:8443"));
     assert_eq!(set[BACKUP_PREFIX_KEY], format!("base/x/{ORG_ID}"));
     assert!(set[BACKUP_PREFIX_KEY].ends_with(&format!("/{ORG_ID}")));
-    assert_eq!(set[FILES_PREFIX_KEY], ORG_ID, "no base: the prefix is the org id");
+    assert_eq!(set.get(FILES_PREFIX_KEY), None, "no files key in the plan or the env: no files prefix");
     assert_eq!(set["files.maxUploadMb"], "5", "the plan's value of a ceiling wins");
     assert_eq!(set["mail.from"], "a@example.test");
     assert_eq!(set["sync.maxConnections"], "10000");
@@ -154,7 +155,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     let ceilings: BTreeSet<String> = CEILINGS.iter().map(|(key, _)| (*key).to_string()).collect();
     let mut want: BTreeSet<String> = plan.set.keys().cloned().collect();
     want.extend(ceilings.iter().cloned());
-    want.extend(["http.publicUrl".to_string(), BACKUP_PREFIX_KEY.to_string(), FILES_PREFIX_KEY.to_string()]);
+    want.extend(["http.publicUrl".to_string(), BACKUP_PREFIX_KEY.to_string()]);
     assert_eq!(set.keys().cloned().collect::<BTreeSet<_>>(), want);
 
     // The list of ceilings (prep R-4, made from keys.txt and the README): keys of the org that a plan can set.
@@ -178,12 +179,42 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
-    let set = OrgFiles::set_of(&acme, &plan, &settings);
+    let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
     assert_eq!(set.get("http.publicUrl").map(String::as_str), Some("https://acme.example.test"));
-    assert_eq!(set[BACKUP_PREFIX_KEY], ORG_ID);
+    assert_eq!(set.get(BACKUP_PREFIX_KEY), None, "a local store: no prefix");
+    assert_eq!(set.get(FILES_PREFIX_KEY), None, "a local store: no prefix");
     assert_eq!(set["routes.calls"], "4", "half of the 8 places of two shared threads");
     assert_eq!(set["serverCode.jobConcurrency"], "8");
     assert_eq!(set["serverCode.afterHookConcurrency"], "4");
+}
+
+/// O2b (R-11-3): each S3 group gets its prefix when the plan or the env sources select S3 for it or give a key of it,
+/// and only then: the store value `s3`, a key of the group in the plan, a name of the group in the env. A store value
+/// `local` gives no prefix. The env case goes through the written files too.
+#[test]
+fn o2b_an_s3_prefix_comes_only_with_a_key_of_its_group() {
+    let plans = "[plans.local]\nset = { \"files.store\" = \"local\" }\n\n[plans.store]\nset = { \"files.store\" = \"s3\" }\n\n\
+                 [plans.keyed]\nset = { \"backup.s3.bucket\" = \"store-a\" }\n";
+    let (_parent, root, settings) = world("", plans);
+    let acme = row("acme", "local");
+    let prefixes = |plan: &str, env: &[(&str, &str)]| {
+        let env: BTreeMap<String, String> = env.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
+        let set = OrgFiles::set_of(&acme, &settings.plans[plan], &settings, &env);
+        [BACKUP_PREFIX_KEY, FILES_PREFIX_KEY].into_iter().filter(|key| set.contains_key(*key)).collect::<BTreeSet<_>>()
+    };
+    assert_eq!(prefixes("local", &[]), BTreeSet::new(), "a local store: no prefix");
+    assert_eq!(prefixes("local", &[("FERROBASE_FILES_STORE", "local"), ("FERROBASE_TEST_VALUE", "1")]), BTreeSet::new());
+    assert_eq!(prefixes("store", &[]), [FILES_PREFIX_KEY].into_iter().collect(), "files.store = s3 in the plan");
+    assert_eq!(prefixes("keyed", &[]), [BACKUP_PREFIX_KEY].into_iter().collect(), "a backup.s3 key in the plan");
+    assert_eq!(prefixes("local", &[("FERROBASE_BACKUP_TARGET", "s3")]), [BACKUP_PREFIX_KEY].into_iter().collect());
+    assert_eq!(prefixes("local", &[("FERROBASE_FILES_S3_SECRET_ACCESS_KEY", "x")]), [FILES_PREFIX_KEY].into_iter().collect());
+
+    // Through the files: an env source with the operator's files key gives the files prefix in set.json.
+    private_file(&root.join("operator.env"), "FERROBASE_FILES_S3_ACCESS_KEY_ID=operator\n");
+    OrgFiles::write(&acme, &settings.plans["local"], &settings).unwrap();
+    let set = set_file(&root, "acme");
+    assert_eq!(set.get(FILES_PREFIX_KEY).map(String::as_str), Some(ORG_ID));
+    assert_eq!(set.get(BACKUP_PREFIX_KEY), None);
 }
 
 /// O2 (prep R-4): the default of each ceiling is the value that the core gives with the default sizes of an org of a

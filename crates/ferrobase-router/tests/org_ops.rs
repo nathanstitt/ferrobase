@@ -201,6 +201,7 @@ impl World {
             "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n\
              [apps]\none = {one}\n\n[plans.basic]\nshared = true\nidleMinutes = 5\n\n\
              [plans.backed]\nshared = true\nidleMinutes = 5\n[plans.backed.set]\n\"backup.schedule\" = \"0 3 * * *\"\n\n\
+             [plans.bucketed]\nshared = true\nidleMinutes = 5\n[plans.bucketed.set]\n\"backup.s3.bucket\" = \"store-a\"\n\n\
              [plans.solo]\nshared = false\nidleMinutes = 5\n\n\
              [shards]\n{shards}\n[builds]\nseconds = {SECONDS}\n{builds}\n",
             bin.display(),
@@ -1651,4 +1652,36 @@ fn g12_a_purge_deletes_the_directory_and_a_cut_purge_ends_at_the_start() {
         assert!(!world.root.join("orgs/beta").exists(), "the start ended the cut purge");
         assert!(!world.root.join("control/orgs/beta.env").exists(), "the cut purge deleted the env file");
     });
+}
+
+/// The lines of the shard output in `capture` that hold `text`.
+fn shard_lines_with(capture: &ferrobase_testlog::Capturing, text: &str) -> usize {
+    capture.named("shard output").iter().filter(|event| event.field("text").is_some_and(|line| line.contains(text))).count()
+}
+
+/// G18 (spec gaps, item 3; R-11-3): an org whose store and backup target are local gets no S3 prefix, so its open logs
+/// no `files_s3_keys_unused` and no `backup_s3_keys_unused`. The twin: an org of a plan with a backup bucket gets the
+/// backup prefix, and its open logs `backup_s3_keys_unused` (the target stays local): the test reads the lines of the
+/// shard. The output of a shard is in the log when its stop ends.
+#[tokio::test]
+async fn g18_a_local_store_gets_no_s3_prefix_and_no_unused_key_warning() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    world.create("beta", "bucketed").await;
+    let acme = set_json(&world.root, "acme");
+    assert_eq!(acme.get("backup.s3.prefix"), None, "{acme:?}");
+    assert_eq!(acme.get("files.s3.prefix"), None, "{acme:?}");
+    let beta = set_json(&world.root, "beta");
+    let beta_id = world.store.org_by_slug("beta").await.unwrap().unwrap().id;
+    assert_eq!(beta.get("backup.s3.prefix"), Some(&Value::String(beta_id)), "{beta:?}");
+    assert_eq!(beta.get("files.s3.prefix"), None, "{beta:?}");
+    tokio::time::timeout(HANG_GUARD, world.shards.stop_all(Duration::from_secs(30))).await.expect("the shards stopped");
+    assert_eq!(shard_lines_with(&capture, "files_s3_keys_unused"), 0);
+    assert_eq!(shard_lines_with(&capture, "backup_s3_keys_unused"), 1, "only the org of the bucket warns");
+}
+
+/// The `set.json` of the org `slug`.
+fn set_json(root: &Path, slug: &str) -> serde_json::Map<String, Value> {
+    serde_json::from_str(&std::fs::read_to_string(root.join("orgs").join(slug).join("runtime/set.json")).unwrap()).unwrap()
 }

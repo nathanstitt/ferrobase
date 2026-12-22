@@ -50,6 +50,48 @@ pub const BACKUP_PREFIX_KEY: &str = "backup.s3.prefix";
 /// The key of the S3 prefix of the files of an org.
 pub const FILES_PREFIX_KEY: &str = "files.s3.prefix";
 
+/// The two S3 groups of an org (ruling 7, R-11-3): the key of the org's prefix, the key of the store with the value that
+/// selects S3, and the start of the keys of the group, as a key of `set` and as an env name of `operator.env`.
+const S3_GROUPS: [S3Group; 2] = [
+    S3Group {
+        prefix_key: BACKUP_PREFIX_KEY,
+        store_key: "backup.target",
+        store_env: "FERROBASE_BACKUP_TARGET",
+        keys: "backup.s3.",
+        env: "FERROBASE_BACKUP_S3_",
+    },
+    S3Group {
+        prefix_key: FILES_PREFIX_KEY,
+        store_key: "files.store",
+        store_env: "FERROBASE_FILES_STORE",
+        keys: "files.s3.",
+        env: "FERROBASE_FILES_S3_",
+    },
+];
+
+/// The value of a store key that selects S3.
+const S3_STORE: &str = "s3";
+
+/// One S3 group of [`S3_GROUPS`].
+struct S3Group {
+    prefix_key: &'static str,
+    store_key: &'static str,
+    store_env: &'static str,
+    keys: &'static str,
+    env: &'static str,
+}
+
+impl S3Group {
+    /// True when the plan's `set` or the env sources of the router select S3 for the group or give a key of it. Only
+    /// these sources can hold the operator's S3 keys, so an org that none of them names uses no key of the operator.
+    fn used(&self, plan: &BTreeMap<String, String>, env: &BTreeMap<String, String>) -> bool {
+        plan.get(self.store_key).is_some_and(|value| value == S3_STORE)
+            || env.get(self.store_env).is_some_and(|value| value == S3_STORE)
+            || plan.keys().any(|key| key.starts_with(self.keys))
+            || env.keys().any(|name| name.starts_with(self.env))
+    }
+}
+
 /// The default of a process ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ceiling {
@@ -229,18 +271,27 @@ impl OrgFiles {
         format!("{scheme}://{slug}.{}{port}", settings.base_domain)
     }
 
-    /// The `set` of the org `row` of the plan `plan`.
+    /// The `set` of the org `row` of the plan `plan`, with the values `env` of its env sources (by env name).
     #[must_use]
-    pub fn set_of(row: &OrgRow, plan: &PlanSettings, settings: &RouterSettings) -> BTreeMap<String, String> {
+    pub fn set_of(
+        row: &OrgRow,
+        plan: &PlanSettings,
+        settings: &RouterSettings,
+        env: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
         let mut set: BTreeMap<String, String> =
             ceiling_defaults(&settings.shards).into_iter().map(|(key, value)| (key.to_string(), value)).collect();
         set.extend(plan.set.iter().map(|(key, value)| (key.clone(), value.clone())));
-        // Ruling 7 (prep D5): a plan's prefix is a base only, and each org always gets its own prefix, so that the
-        // credentials of the operator never reach the objects of another org, also when a file of the org names a bucket.
-        for key in [BACKUP_PREFIX_KEY, FILES_PREFIX_KEY] {
-            let base = plan.set.get(key).map(|base| base.trim_matches('/')).unwrap_or_default();
+        // Ruling 7 (prep D5): a plan's prefix is a base only, and each org that can use the operator's S3 keys gets its
+        // own prefix, so that those keys never reach the objects of another org. R-11-3: a group that the plan and the
+        // env sources do not name gets no prefix, so that the core does not warn that its S3 keys are unused.
+        for group in &S3_GROUPS {
+            if !group.used(&plan.set, env) {
+                continue;
+            }
+            let base = plan.set.get(group.prefix_key).map(|base| base.trim_matches('/')).unwrap_or_default();
             let prefix = if base.is_empty() { row.id.clone() } else { format!("{base}/{}", row.id) };
-            set.insert(key.to_string(), prefix);
+            set.insert(group.prefix_key.to_string(), prefix);
         }
         set.insert("http.publicUrl".to_string(), OrgFiles::public_url(&row.slug, settings));
         set
@@ -273,7 +324,7 @@ impl OrgFiles {
             env.push_str(&format!("{RESET_URL_ENV}={}{path}\n", OrgFiles::public_url(&row.slug, settings)));
         }
         env.extend(values.iter().map(|(name, value)| format!("{name}={value}\n")));
-        Ok(OrgFilesContents { set: OrgFiles::set_of(row, plan, settings), env })
+        Ok(OrgFilesContents { set: OrgFiles::set_of(row, plan, settings, &values), env })
     }
 
     /// The hash of the org files of `row`, with no write: the start compares it with the hash of the build of the org.
