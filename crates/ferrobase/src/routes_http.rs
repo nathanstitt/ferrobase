@@ -30,7 +30,7 @@ use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
-use ferrobase_data::{Clock, DbError, PackageName};
+use ferrobase_data::{Clock, DbError, PackageName, SessionKindValue};
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
@@ -237,14 +237,21 @@ impl RouteCaller for AuthRouteCaller {
 
 /// The identity of `token` from `authenticator`, read on a blocking thread (fact F34); a refusal through [`refusal_of`].
 async fn authenticated(authenticator: Arc<dyn Authenticator>, token: Zeroizing<String>) -> Result<Identity, CallerRefusal> {
-    match ferrobase_log::spawn_blocking(move || authenticator.authenticate(&token)).await {
-        Ok(Ok(identity)) => Ok(identity),
-        Ok(Err(refusal)) => Err(refusal_of(&refusal)),
+    let identity = match ferrobase_log::spawn_blocking(move || authenticator.authenticate(&token)).await {
+        Ok(Ok(identity)) => identity,
+        Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
         Err(error) => {
             tracing::error!(%error, "the read of a session of a route request did not end");
-            Err(storage_refusal())
+            return Err(storage_refusal());
         }
+    };
+    // No token has the session kind of server code; a caller with it would act as server code. The same refusal as
+    // `ferrobase_packages::package_auth` gives.
+    if identity.user.session.kind == SessionKindValue::Server {
+        tracing::error!("the authenticator gave a caller with the session kind of server code");
+        return Err(storage_refusal());
     }
+    Ok(identity)
 }
 
 /// The recheck of the caller of `token`, as a route runs it before each write (and a listener connection before each
@@ -995,7 +1002,9 @@ mod tests {
     //! The time limits of the body, on the paused clock of tokio: the in-memory bodies make no real IO, so the clock moves
     //! only when every task waits for it, and no test waits for real time. The sockets are in `tests/routes_http.rs`,
     //! except for the cut of a streamed answer, whose chunk and cut must be in the channel before the server reads.
+    use ferrobase_auth::settings::AuthSettings;
     use ferrobase_sync::auth::{SessionKind, session_user};
+    use ferrobase_sync::test_support::TestClock;
     use tokio::time::Instant;
 
     use super::*;
@@ -1020,11 +1029,17 @@ mod tests {
     }
 
     /// An authenticator of the tests of [`api_caller`]: the token names the scopes of its caller (`session` is a session);
-    /// `revoked` and each other token are `invalid_token`.
+    /// `server` is a caller with the session kind of server code (a fault of an authenticator); `revoked` and each other
+    /// token are `invalid_token`.
     struct ScopeTable;
 
     impl Authenticator for ScopeTable {
         fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+            if token == "server" {
+                let user = ferrobase_data::User::server(ferrobase_data::test_id("ann").into(), "member".to_owned());
+                let binding = Binding::Session("s-server".to_owned());
+                return Ok(Identity { user, kind: SessionKind::User, mfa: false, scopes: None, binding, expires_at: None, mark: None });
+            }
             let scopes = |read, write, admin| Some(ferrobase_sync::auth::Scopes { read, write, admin });
             let scopes = match token {
                 "session" => None,
@@ -1051,17 +1066,17 @@ mod tests {
         }
     }
 
-    /// A caller source of the tests of [`api_caller`]: [`ScopeTable`] through the read of [`AuthRouteCaller`].
-    struct TableCallers;
-
-    impl RouteCaller for TableCallers {
-        fn caller<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
-            Box::pin(async { Err(invalid_token()) })
-        }
-
-        fn identity<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
-            Box::pin(authenticated(Arc::new(ScopeTable), Zeroizing::new(token.to_owned())))
-        }
+    /// The production caller source of the tests of [`api_caller`] and [`caller_with`], with the [`ScopeTable`]
+    /// authenticator: the tests reach `AuthRouteCaller::identity` and `AuthRouteCaller::caller` themselves.
+    fn table_callers() -> AuthRouteCaller {
+        let layers = ferrobase_config::Layers {
+            flags: vec![("http.publicUrl".into(), "https://app.example.test".into())],
+            flag_names: AuthSettings::flag_names(),
+            ..Default::default()
+        };
+        let settings = AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap();
+        let throttle = Throttle::new(&settings, Arc::new(TestClock::at(1_700_000_000_000)));
+        AuthRouteCaller { authenticator: Arc::new(ScopeTable), throttle: Arc::new(throttle), trusted_proxies: Vec::new() }
     }
 
     fn with_bearers(values: &[&str]) -> HeaderMap {
@@ -1077,15 +1092,18 @@ mod tests {
 
     /// The answer of [`api_caller`] for `headers` and `needed`.
     async fn api_answer(headers: &HeaderMap, needed: ScopeNeed) -> ApiAnswer {
-        match api_caller(&TableCallers, headers, needed).await {
+        match api_caller(&table_callers(), headers, needed).await {
             Ok(identity) => Ok(identity.binding),
-            Err(response) => {
-                let status = response.status().as_u16();
-                let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                Err((status, body["error"]["code"].as_str().unwrap_or_default().to_owned()))
-            }
+            Err(response) => Err(status_and_code(*response).await),
         }
+    }
+
+    /// The status and the error code of a refusal.
+    async fn status_and_code(response: Response) -> (u16, String) {
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
     }
 
     /// G1: the scope of each need for each caller kind (ruling 30: the need comes from the entry point, never from the
@@ -1128,16 +1146,46 @@ mod tests {
         }
     }
 
+    /// A caller with the session kind of server code is refused as `ferrobase_packages::package_auth` refuses it (500
+    /// `server_error`), by `api_caller` and by `caller_with`: no token acts as server code. The twin: a session passes.
+    #[tokio::test]
+    async fn a_server_code_caller_is_refused() {
+        let storage = BearerRefusal::Storage;
+        let expected = (storage.status(), storage.code().to_owned());
+        assert_eq!(api_answer(&with_bearers(&["Bearer server"]), ScopeNeed::Read).await, Err(expected.clone()));
+        let refusal = caller_with(&table_callers(), "server", ScopeNeed::Read).await.map(|caller| caller.user).unwrap_err();
+        assert_eq!(status_and_code(*refusal).await, expected);
+
+        assert_eq!(api_answer(&with_bearers(&["Bearer session"]), ScopeNeed::Read).await, Ok(Binding::Session("s-session".to_owned())));
+        assert!(caller_with(&table_callers(), "session", ScopeNeed::Read).await.is_ok());
+    }
+
+    /// The code lines of this file (before this test module) that name the `Authorization` header, in any case. Each
+    /// is a line that does not read the value of the header; the one read is `parse_bearer` in [`bearer`]. A new line
+    /// fails the test, so a person must look at it. Comment lines are not code.
+    const HEADER_LINES: [&str; 3] = [
+        "ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, RETRY_AFTER, SET_COOKIE,",
+        ".filter(|(name, _)| *name != AUTHORIZATION && *name != COOKIE)",
+        "if headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {",
+    ];
+
     /// The server parses the `Authorization` header in one place ([`bearer`] through `parse_bearer`): no other code of
-    /// this file reads the value of the header.
+    /// this file names the header, except the lines of [`HEADER_LINES`].
     #[test]
     fn the_bearer_is_parsed_in_one_place() {
         let source = include_str!("routes_http.rs");
         let (code, _tests) = source.split_once("#[cfg(test)]\nmod tests {").unwrap();
-        assert_eq!(code.matches("parse_bearer(").count(), 1);
-        for read in ["get(AUTHORIZATION", "get_all(AUTHORIZATION", "get(&AUTHORIZATION", "get_all(&AUTHORIZATION", "\"authorization\""] {
-            assert!(!code.contains(read), "a second read of the header: {read}");
-        }
+        let named: Vec<&str> = code
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//") && line.to_ascii_lowercase().contains("authorization"))
+            .collect();
+        assert_eq!(named, HEADER_LINES.to_vec());
+
+        let parses: Vec<&str> = code.lines().map(str::trim).filter(|line| line.contains("parse_bearer(")).collect();
+        assert_eq!(parses, ["match parse_bearer(headers) {"]);
+        let (_, after) = code.split_once("pub(crate) fn bearer(headers: &HeaderMap)").unwrap();
+        assert!(after.split_once("\n}\n").unwrap().0.contains("match parse_bearer(headers) {"), "the parse is not in `bearer`");
     }
 
     fn service() -> Arc<RouteService> {
