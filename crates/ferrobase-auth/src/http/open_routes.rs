@@ -153,14 +153,118 @@ mod tests {
         let html = page_html("x\"><script>", "fb_reset_", "");
         assert!(html.contains("data-app=\"x&quot;&gt;&lt;script&gt;\""), "{html}");
         assert_eq!(html.matches("<script").count(), 1, "{html}");
-    }
-
-    #[test]
-    fn the_script_and_the_style_have_no_data() {
-        // The hash of the policy is of the fixed text: data in the script would change it at each answer.
+        // An end tag in the inline text would end the element early.
         for text in [SCRIPT, STYLE] {
             assert!(!text.contains("</"), "no end tag in the inline text");
         }
-        assert!(!SCRIPT.contains("setTimeout") && !SCRIPT.contains("location.href") && !SCRIPT.contains("location.assign"));
+    }
+
+    /// What the page shows after its script ran.
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Shown {
+        app: String,
+        web: String,
+        ok: bool,
+        web_part: bool,
+        no_web: bool,
+        bad: bool,
+        replaced: Vec<String>,
+        moved: Vec<String>,
+    }
+
+    const APP: &str = "tinycld://a/reset?server=https%3A%2F%2Fapp.example.test";
+    const WEB: &str = "https://app.example.test/reset#token={token}";
+
+    fn js(text: &str) -> String {
+        serde_json::Value::from(text).to_string()
+    }
+
+    /// Runs [`SCRIPT`] in QuickJS with a stub DOM: the elements of the page, `location` with `hash`, and `history`.
+    /// Each move of the page (`location.href`, `assign`, `replace`) is kept; the context has no timer and no `window`,
+    /// so a script that used one would fail here.
+    fn run(hash: &str, web: &str) -> Shown {
+        let stub = format!(
+            r"var replaced = [], moved = [], els = {{}};
+['ok', 'app', 'web-part', 'web', 'no-web', 'bad'].forEach(function (id) {{ els[id] = {{ hidden: true, href: '#' }}; }});
+els.open = {{ dataset: {{ app: {app}, prefix: 'fb_reset_', web: {web} }} }};
+var document = {{ getElementById: function (id) {{ return els[id]; }} }};
+var location = {{ hash: {hash}, pathname: '/api/auth/open/reset',
+  assign: function (u) {{ moved.push(u); }}, replace: function (u) {{ moved.push(u); }} }};
+Object.defineProperty(location, 'href', {{ set: function (u) {{ moved.push(u); }} }});
+var history = {{ replaceState: function (state, title, url) {{ replaced.push(url); }} }};",
+            app = js(APP),
+            web = js(web),
+            hash = js(hash)
+        );
+        let code = format!(
+            "{stub}\n{SCRIPT}\nJSON.stringify({{ app: els.app.href, web: els.web.href, ok: !els.ok.hidden, \
+             webPart: !els['web-part'].hidden, noWeb: !els['no-web'].hidden, bad: !els.bad.hidden, replaced: replaced, \
+             moved: moved }})"
+        );
+        let runtime = rquickjs::Runtime::new().expect("a runtime");
+        let context = rquickjs::Context::full(&runtime).expect("a context");
+        let text: String = context.with(|ctx| ctx.eval::<String, _>(code)).expect("the script runs");
+        serde_json::from_str(&text).expect("the outcome is JSON")
+    }
+
+    /// The page with a good token: "Open in the app" has the token, the browser link too when there is a template, and
+    /// the token left the address bar.
+    fn good(token: &str, web: bool) -> Shown {
+        Shown {
+            app: format!("{APP}#token={token}"),
+            web: if web { format!("https://app.example.test/reset#token={token}") } else { "#".to_string() },
+            ok: true,
+            web_part: web,
+            no_web: !web,
+            bad: false,
+            replaced: vec!["/api/auth/open/reset".to_string()],
+            moved: Vec::new(),
+        }
+    }
+
+    /// The page with a bad fragment: the invalid text, no button, and no link that holds the token.
+    fn bad() -> Shown {
+        Shown {
+            app: "#".to_string(),
+            web: "#".to_string(),
+            ok: false,
+            web_part: false,
+            no_web: false,
+            bad: true,
+            replaced: Vec::new(),
+            moved: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_script_takes_only_a_good_token() {
+        let rest = "abcDEF0123456789_-abcDEF0123456789_-abcDEF0";
+        assert_eq!(rest.len(), 43);
+        let token = format!("fb_reset_{rest}");
+        let long = format!("fb_reset_{}", "a".repeat(128));
+        let cases = [
+            (format!("#token={token}"), WEB, good(&token, true)),
+            (format!("#token={long}"), WEB, good(&long, true)),
+            (format!("#token={token}"), "", good(&token, false)),
+            (format!("#token=fb_verify_{rest}"), WEB, bad()),
+            (format!("#token={rest}"), WEB, bad()),
+            ("#token=fb_reset_".to_string(), WEB, bad()),
+            (format!("#token=fb_reset_{}", "a".repeat(129)), WEB, bad()),
+            (format!("#token={token}&x=y"), WEB, bad()),
+            (format!("#token={token}%41"), WEB, bad()),
+            (format!("#token={token}\"><b>"), WEB, bad()),
+            (format!("#x=1&token={token}"), WEB, bad()),
+            (String::new(), WEB, bad()),
+            (String::new(), "", bad()),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(hash, web, want)| {
+                let shown = run(hash, web);
+                (shown != *want).then(|| format!("{hash:?} (web {web:?}): shown {shown:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
