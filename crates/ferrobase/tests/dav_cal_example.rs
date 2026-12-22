@@ -64,6 +64,39 @@ fn index_of(row: &Value) -> Value {
     keys.iter().map(|key| (key.to_string(), row[*key].clone())).collect::<serde_json::Map<_, _>>().into()
 }
 
+/// The column of each index key of the entry `calendar` (`example/packages/calendar/server/index.ts`).
+const INDEX_COLUMNS: [(&str, &str); 15] = [
+    ("uid", "ical_uid"),
+    ("component", "kind"),
+    ("summary", "title"),
+    ("description", "description"),
+    ("location", "location"),
+    ("start", "start"),
+    ("end", "ends"),
+    ("allDay", "all_day"),
+    ("tz", "timezone"),
+    ("rrule", "recurrence"),
+    ("recurrenceEnd", "recurrence_end"),
+    ("status", "status"),
+    ("due", "due"),
+    ("transp", "busy_status"),
+    ("organizer", "organizer_email"),
+];
+
+/// Task 4: the stored index columns of `row` are the values of `index_of` of its `.ics` text, with the zone of its
+/// calendar (`calendar_tz`) for a floating time.
+fn assert_index_is_index_of(row: &Value, calendar_tz: chrono_tz::Tz) {
+    use ferrobase_pkg_dav::caldav::index::{IndexCtx, index_of};
+    let text = row["ics"].as_str().unwrap_or_else(|| panic!("no ics: {row}"));
+    let calcard::Entry::ICalendar(ical) = calcard::Parser::new(text).entry() else { panic!("not an iCalendar text: {text:?}") };
+    let index = index_of(&ical, &IndexCtx { calendar_tz: Some(calendar_tz), max_series_instances: 100_000 })
+        .unwrap_or_else(|e| panic!("index_of {}: {e:?}", row["id"]));
+    assert_eq!(index.values.0.len(), INDEX_COLUMNS.len(), "{:?}", index.values);
+    for (key, column) in INDEX_COLUMNS {
+        assert_eq!(index.values.0.get(key), Some(&row[column]), "{key} ({column}) of {}", row["id"]);
+    }
+}
+
 /// Milliseconds since the epoch of the UTC time `day` (`YYYY-MM-DD`) at `hour`:00.
 fn ms(day: &str, hour: u8) -> i64 {
     let parts: Vec<u16> = day.split('-').map(|part| part.parse().unwrap()).collect();
@@ -110,7 +143,7 @@ fn the_seed_makes_calendars_events_and_shares() {
             "ical_uid": "work-series@example.test", "kind": "VEVENT", "title": "Team meeting",
             "description": null, "location": "Room 4", "organizer_email": null,
             "start": ms("2026-01-06", 8), "ends": ms("2026-01-06", 9), "all_day": false,
-            "timezone": "Europe/Berlin", "recurrence": "FREQ=WEEKLY;BYDAY=TU;UNTIL=20261229T080000Z",
+            "timezone": "Europe/Berlin", "recurrence": "FREQ=WEEKLY;UNTIL=20261229T080000Z;BYDAY=TU",
             "recurrence_end": ms("2026-12-29", 9), "status": null, "due": null, "busy_status": null,
             "dav_name": "work-series.ics", "ics_mark": "",
         })
@@ -152,13 +185,23 @@ fn the_seed_makes_calendars_events_and_shares() {
             "ical_uid": "home-dst-series@example.test", "kind": "VEVENT", "title": "Call with New York",
             "description": null, "location": null, "organizer_email": null,
             "start": ms("2026-03-02", 15), "ends": ms("2026-03-02", 16), "all_day": false,
-            "timezone": "America/New_York", "recurrence": "FREQ=WEEKLY;BYDAY=MO;COUNT=4",
+            "timezone": "America/New_York", "recurrence": "FREQ=WEEKLY;COUNT=4;BYDAY=MO",
             "recurrence_end": ms("2026-03-23", 15), "status": null, "due": null, "busy_status": null,
             "dav_name": "home-dst-series.ics", "ics_mark": "",
         })
     );
     let bob_rows: Vec<&Value> = ann_events.iter().filter(|row| row["calendar"] == seeded.bob_cal.as_str()).collect();
     assert_eq!(bob_rows.len(), 1, "Ann reads the event of Bob's calendar: {ann_events:?}");
+
+    // Task 4: each seeded index is the index that `dav` computes from the text, in the zone of its calendar.
+    let zone_of = |calendar: &Value| -> chrono_tz::Tz {
+        let row = ann_calendars.iter().find(|row| row["id"] == *calendar).unwrap_or_else(|| panic!("no calendar {calendar}"));
+        row["timezone"].as_str().unwrap_or("UTC").parse().unwrap_or_else(|e| panic!("{e}"))
+    };
+    assert!(ann_events.len() >= 5, "{ann_events:?}");
+    for row in &ann_events {
+        assert_index_is_index_of(row, zone_of(&row["calendar"]));
+    }
 }
 
 /// A new event of `calendar` with the test id of `key`.

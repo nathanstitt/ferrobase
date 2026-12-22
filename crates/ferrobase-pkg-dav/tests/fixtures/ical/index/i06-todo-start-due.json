@@ -1,0 +1,17 @@
+{
+  "uid": "i6-start-due@example.test",
+  "component": "VTODO",
+  "summary": "Write the plan",
+  "description": null,
+  "location": null,
+  "start": 1775030400000,
+  "end": 1775235600000,
+  "allDay": false,
+  "tz": null,
+  "rrule": null,
+  "recurrenceEnd": null,
+  "status": "IN-PROCESS",
+  "due": 1775235600000,
+  "transp": null,
+  "organizer": null
+}

@@ -211,6 +211,9 @@ rustls-webpki.workspace = true
 # in `src/routes_http.rs` (no wait on real time).
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+# `tests/dav_cal_example.rs` (E5): the parse of each seeded `.ics` text, whose index `dav` computes with `index_of`.
+calcard.workspace = true
+chrono-tz.workspace = true
 
 # `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
 [target.'cfg(unix)'.dev-dependencies]

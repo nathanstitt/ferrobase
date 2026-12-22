@@ -10,7 +10,8 @@ import { defineSeed } from '@ferrobase/client/seed'
 // - `Bob` holds one event.
 // The texts are the files of `seed-assets/`. The seed does not run the code of `dav`: each event below states the values
 // of its index columns, which are the values that `dav` reads from its text. `ics_mark` is empty, so a first GET finds no
-// changed value and gives the stored bytes.
+// changed value and gives the stored bytes. `recurrence` is the RRULE as `dav` writes it again (FREQ, UNTIL, COUNT,
+// INTERVAL, then the BY parts), and an absent value is null, as `dav` stores it.
 export default defineSeed(async (ctx) => {
     const ann = await ctx.users.create({ email: 'ann@example.test', name: 'Ann', role: 'member', password: 'seed-password' })
     const bob = await ctx.users.create({ email: 'bob@example.test', name: 'Bob', role: 'member', password: 'seed-password' })
@@ -44,7 +45,7 @@ export default defineSeed(async (ctx) => {
         start: Date.UTC(2026, 0, 6, 8),
         ends: Date.UTC(2026, 0, 6, 9),
         timezone: 'Europe/Berlin',
-        recurrence: 'FREQ=WEEKLY;BYDAY=TU;UNTIL=20261229T080000Z',
+        recurrence: 'FREQ=WEEKLY;UNTIL=20261229T080000Z;BYDAY=TU',
         recurrence_end: Date.UTC(2026, 11, 29, 9),
     })
     await ctx.put('calendar/events', {
@@ -87,7 +88,7 @@ export default defineSeed(async (ctx) => {
         start: Date.UTC(2026, 2, 2, 15),
         ends: Date.UTC(2026, 2, 2, 16),
         timezone: 'America/New_York',
-        recurrence: 'FREQ=WEEKLY;BYDAY=MO;COUNT=4',
+        recurrence: 'FREQ=WEEKLY;COUNT=4;BYDAY=MO',
         recurrence_end: Date.UTC(2026, 2, 23, 15),
     })
     await ctx.put('calendar/events', {

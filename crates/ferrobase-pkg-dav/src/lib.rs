@@ -17,6 +17,7 @@ pub mod if_header;
 pub mod locks;
 pub mod mapping;
 pub mod methods;
+pub mod object;
 pub mod path;
 pub mod privileges;
 pub mod props;
