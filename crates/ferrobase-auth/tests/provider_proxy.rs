@@ -9,7 +9,8 @@ use ferrobase_sync::test_support::TestClock;
 
 const CHILD: &str = "FERROBASE_T1_PROVIDER_CHILD";
 
-/// A loopback server that answers each request with `{}` and counts the connections.
+/// A loopback server that answers each request with `{}` and counts the connections. It counts a connection before it
+/// answers, so a client that has the answer always finds the count.
 fn json_server() -> (u16, std::sync::mpsc::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
     let port = listener.local_addr().expect("an address").port();
@@ -21,9 +22,9 @@ fn json_server() -> (u16, std::sync::mpsc::Receiver<()>) {
             while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
                 head.push(byte[0]);
             }
+            let _ = seen.send(());
             let _ =
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-            let _ = seen.send(());
         }
     });
     (port, connections)
