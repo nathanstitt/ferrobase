@@ -435,7 +435,7 @@ async fn step_up_on_delete() {
     assert_eq!(reply.status, 204, "{reply:?}");
 }
 
-/// What a deleted user leaves (Review Focus 5): after R44, and after a `DELETE FROM users` of raw SQL on the writer, the
+/// What a deleted user leaves (Review Focus 5): after R44, and after a `DELETE FROM users` of SQL in the auth scope, the
 /// refresh token is `invalid_refresh`, the access token is `session_ended` on HTTP, and the socket closed with 4003.
 /// The positive control: another user's tokens work.
 #[tokio::test]
@@ -461,14 +461,17 @@ async fn deleted_user_leftovers() {
             let reply = delete(&auth, &token, &user.id).await;
             assert_eq!(reply.status, 204, "{reply:?}");
         } else {
+            // Raw SQL outside the auth scope cannot delete a user (spec 6a): SQL in the scope, with no op.
             let id = user.id.clone();
             auth.database()
-                .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
-                .expect("the writer")
-                .expect("a raw delete");
+                .system_write(Vec::new(), move |tx| {
+                    tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
+                    Ok::<(), WriteError>(())
+                })
+                .expect("a delete in the scope");
         }
         auth.user_changes_settled().await;
-        let what = if by_route { "R44" } else { "raw SQL" };
+        let what = if by_route { "R44" } else { "SQL in the scope" };
         assert_eq!(held.client.close_before_pong().await, Some(4003), "{what}");
         assert_eq!(token_client.close_before_pong().await, Some(4003), "{what}: the API token's socket");
         let by_token = auth.http().with_bearer(&api_token).get("/api/auth/me").await;

@@ -141,7 +141,8 @@ pub(crate) fn last_owner() -> AuthError {
 }
 
 /// The error of a system write of `users` (spec 6): the abort `last_superuser` of the trigger becomes the code
-/// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`.
+/// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`. The aborts of spec
+/// 6a become `user_deleted` (409) and `user_delete_refused` (403).
 pub(crate) fn map_guard(error: WriteError) -> AuthError {
     match &error {
         WriteError::NotFound { .. } => not_found(),
@@ -151,6 +152,13 @@ pub(crate) fn map_guard(error: WriteError) -> AuthError {
         }
         // The abort of the triggers `users_last_owner_*` (plan mail-1b, ruling R19).
         _ if error.to_string().contains("last_owner") => last_owner(),
+        // The aborts of the triggers `users_deleted_final` and `users_no_raw_delete` (spec 6a).
+        _ if error.to_string().contains("user_deleted") => {
+            AuthError::new("user_deleted", 409, "the user is deleted: only the name of the row can change")
+        }
+        _ if error.to_string().contains("user_delete_refused") => {
+            AuthError::new("user_delete_refused", 403, "a user is deleted only by the delete of auth")
+        }
         _ if error.to_string().contains("UNIQUE constraint failed") => conflict("the email or the username is in use"),
         _ => storage(error),
     }
@@ -1452,4 +1460,27 @@ pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> Auth
         })
         .map_err(storage)?;
     Ok(json!({"key": key, "value": value}))
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrobase_data::WriteError;
+
+    use super::map_guard;
+
+    /// Spec 6a: the aborts of the triggers `users_deleted_final` and `users_no_raw_delete` become codes of the same
+    /// names; the codes of spec 6 stay.
+    #[test]
+    fn map_guard_names_each_abort_of_the_user_triggers() {
+        for (abort, code, status) in [
+            ("user_deleted", "user_deleted", 409),
+            ("user_delete_refused", "user_delete_refused", 403),
+            ("last_superuser", "last_superuser", 409),
+            ("last_owner", "last_owner", 409),
+            ("disk I/O error", "storage", 500),
+        ] {
+            let error = map_guard(WriteError::Storage(abort.to_string()));
+            assert_eq!((error.code, error.status), (code, status), "{abort}");
+        }
+    }
 }

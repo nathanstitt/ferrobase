@@ -193,7 +193,7 @@ async fn trim_ends_sessions_at_the_limits() {
     assert_eq!(expired[0].detail["reason"], "absolute");
 }
 
-/// Review 10, item 1 (probe F1): a user deleted by raw SQL of server code: no refresh token of the user works at once
+/// Review 10, item 1 (probe F1): a user deleted by SQL in the auth scope, with no op: no refresh token of the user works at once
 /// (the trigger erases the family key, the hashes and the grace pair), and the trim ends each live session whose user is gone, so that
 /// its access tokens are refused through the ended-session set. (Task 15 ends them at the commit.)
 ///
@@ -209,11 +209,15 @@ async fn the_trim_ends_the_sessions_of_a_deleted_user() {
     let rotated = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(rotated.status, 200, "{rotated:?}");
     let (reached, release) = auth.auth().hold_user_change_end();
+    // Raw SQL outside the auth scope cannot delete a user (spec 6a): the delete is SQL in the scope, with no op, so no
+    // session ends in its transaction.
     let id = user.id.clone();
     auth.database()
-        .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
-        .expect("the writer")
-        .expect("a raw delete");
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a delete in the scope");
     ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
     let replay = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(code(&replay), "invalid_refresh", "the grace replay of a deleted user");

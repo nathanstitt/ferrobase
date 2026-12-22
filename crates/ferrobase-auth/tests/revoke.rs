@@ -470,8 +470,9 @@ fn ended_rows(auth: &TestAuth, user: &str) -> i64 {
 }
 
 /// Rulings R-c and R-f: raw SQL of server code (`with_writer`, which makes no commit) reaches auth through the triggers.
-/// A change of `role` closes the user's sockets with 4004 and keeps the sessions; a delete ends the sessions (the rows
-/// and the ended-session set), and the old access token is `session_ended`.
+/// A change of `role` closes the user's sockets with 4004 and keeps the sessions. A raw delete is refused (spec 6a); a
+/// delete by SQL in the auth scope ends the sessions (the rows and the ended-session set), and the old access token is
+/// `session_ended`.
 #[tokio::test]
 async fn raw_sql_reaches_auth() {
     let mut scene = Scene::start(SettingsPatch::default()).await;
@@ -490,13 +491,28 @@ async fn raw_sql_reaches_auth() {
     let (a1_signed, a2_signed) = (scene.a1.signed.clone(), scene.a2.signed.clone());
     scene.a1 = hold(&scene.auth, a1_signed).await;
     scene.a2 = hold(&scene.auth, a2_signed).await;
+    // Raw SQL cannot delete a user (spec 6a, Q3): the refusal changes nothing, and the session stays live.
+    let id = scene.a.id.clone();
+    let refused = scene
+        .auth
+        .database()
+        .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]).map_err(|error| error.to_string()))
+        .expect("the writer")
+        .expect_err("a raw delete");
+    assert!(refused.contains("user_delete_refused"), "{refused}");
+    assert_eq!(ended_rows(&scene.auth, &scene.a.id), 0, "a refused delete keeps the sessions");
+    let me = scene.auth.http().with_bearer(&scene.a1.signed.access_token).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "the session is live: {me:?}");
+    // SQL in the auth scope with no op deletes the user, and reaches auth through the trigger.
     let id = scene.a.id.clone();
     scene
         .auth
         .database()
-        .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
-        .expect("the writer")
-        .expect("a raw delete");
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("a delete in the scope");
     assert_revoked(&mut scene, a1, 4003, true).await;
     assert_revoked(&mut scene, a2, 4003, true).await;
     assert_eq!(ended_rows(&scene.auth, &scene.a.id), 2, "the session rows ended");

@@ -231,10 +231,9 @@ fn code_of(reply: &Reply) -> String {
 }
 
 /// The paths of R19 that can take the owner role away from a user: R43 `role`, R44, the socket `user.set_role` and
-/// `user.delete`, raw SQL of server code (`UPDATE users SET role`, `DELETE FROM users`), the seed reset of a user and
-/// the delete of the system (a seed clean).
-const PATHS: [&str; 8] =
-    ["R43 role", "R44 delete", "socket set_role", "socket delete", "raw role", "raw delete", "seed reset", "system delete"];
+/// `user.delete`, raw SQL of server code (`UPDATE users SET role`), the seed reset of a user and the delete of the
+/// system (a seed clean). Raw SQL cannot delete a user at all (spec 6a): `raw_sql_cannot_delete_an_owner`.
+const PATHS: [&str; 7] = ["R43 role", "R44 delete", "socket set_role", "socket delete", "raw role", "seed reset", "system delete"];
 
 /// The path `what` on the user `id` (`token`: a superuser's): `None` when it passed, else the error.
 async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<String> {
@@ -258,7 +257,6 @@ async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<
             answer["error"]["code"].as_str().map(str::to_string)
         }
         "raw role" => raw(auth, "UPDATE users SET role = 'member' WHERE id = ?", id).await,
-        "raw delete" => raw(auth, "DELETE FROM users WHERE id = ?", id).await,
         "seed reset" => {
             let email = auth.auth().user_view(id).expect("the user").email.expect("an email");
             let values = SeedUserValues {
@@ -311,6 +309,19 @@ async fn no_path_removes_the_last_owner() {
         assert!(refused.contains("last_owner"), "{what}: {refused}");
         assert_eq!(state(&auth, &second.id), Some(("owner".to_string(), false)), "{what}: the last owner is as it was");
         assert_eq!(auth.events().len(), events, "{what}: a refusal writes no event");
+    }
+}
+
+/// Spec 6a (plan 2026-12-22, Q3): raw SQL of server code cannot delete a user, so it cannot delete an owner either,
+/// also when another accepted owner stays: `user_delete_refused`, and the owner keeps the role and the row.
+#[tokio::test]
+async fn raw_sql_cannot_delete_an_owner() {
+    let auth = TestAuth::start(settings()).await;
+    let (first, second) = (auth.make_user("owner").await, auth.make_user("owner").await);
+    for owner in [&first, &second] {
+        let refused = raw(&auth, "DELETE FROM users WHERE id = ?", &owner.id).await.expect("a raw delete is refused");
+        assert!(refused.contains("user_delete_refused"), "{refused}");
+        assert_eq!(state(&auth, &owner.id), Some(("owner".to_string(), false)));
     }
 }
 
