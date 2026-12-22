@@ -3,10 +3,17 @@
 //! Each call opens one `yrs` transaction and closes it before it returns: a transaction never stays open after a
 //! call, so no transaction is open over an `.await` and no second transaction opens on the same thread.
 //!
-//! A panic inside `yrs` (an `unwrap`, the `debug_assert!` of `ClientID::new`, a clock overflow) is caught here and
-//! becomes [`DocError::InvalidUpdate`]. The document can then be in a wrong state: it is poisoned and refuses each
-//! later call with [`DocError::Poisoned`]. Its owner drops it and loads the document again. A stack overflow is not a
-//! panic and is not caught: the depth limit of the vendored `yrs` (vendor/yrs/VENDORED.md) keeps a decode from it.
+//! A panic inside `yrs` (an `unwrap`, the `debug_assert!` of `ClientID::new`, a clock overflow) is caught here. A
+//! panic on input bytes (`apply`, `encode_diff`) becomes [`DocError::InvalidUpdate`]; a panic of a call with no input
+//! (`encode_state`, `state_vector`, `has_pending`) becomes [`DocError::Poisoned`]. The document can then be in a wrong
+//! state: it is poisoned and refuses each later call with [`DocError::Poisoned`]. Its owner drops it and loads the
+//! document again.
+//!
+//! The catch covers a panic that unwinds cleanly. Two failures are not caught and abort the process:
+//! - a second panic while the first unwinds, for example in `TransactionMut::drop`, which commits the transaction
+//!   during the unwind (the room of Task 10 must take this into account);
+//! - a stack overflow, which is not a panic: the depth limit of the vendored `yrs` (vendor/yrs/VENDORED.md) keeps a
+//!   decode from it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +38,8 @@ pub enum DocError {
     /// The bytes are larger than the limit ([`MAX_STATE_BYTES`]).
     #[error("document_too_large")]
     TooLarge,
-    /// A call on this document panicked before. The document can be wrong: drop it and load it again.
+    /// A call on this document panicked before, or a call with no input bytes (an encode) panicked now. The document
+    /// can be wrong: drop it and load it again.
     #[error("document_poisoned")]
     Poisoned,
 }
@@ -79,8 +87,9 @@ impl YDoc {
         Ok(doc)
     }
 
-    /// Runs `call` on the document, unless a call panicked before. A panic poisons the document.
-    fn run<T>(&self, call: impl FnOnce(&Doc) -> Result<T, DocError>) -> Result<T, DocError> {
+    /// Runs `call` on the document, unless a call panicked before. A panic poisons the document and gives
+    /// `on_panic`.
+    fn run<T>(&self, on_panic: DocError, call: impl FnOnce(&Doc) -> Result<T, DocError>) -> Result<T, DocError> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(DocError::Poisoned);
         }
@@ -88,7 +97,7 @@ impl YDoc {
             Ok(result) => result,
             Err(_) => {
                 self.poisoned.store(true, Ordering::Release);
-                Err(DocError::InvalidUpdate)
+                Err(on_panic)
             }
         }
     }
@@ -99,7 +108,7 @@ impl YDoc {
     /// [`DocError::InvalidUpdate`] when the bytes are not a valid update, or `yrs` refuses or panics on it (the
     /// document is then poisoned); [`DocError::Poisoned`] after a panic.
     pub fn apply(&self, update: &[u8]) -> Result<(), DocError> {
-        self.run(|doc| {
+        self.run(DocError::InvalidUpdate, |doc| {
             let update = Update::decode_v1(update).map_err(|_| DocError::InvalidUpdate)?;
             doc.transact_mut().apply_update(update).map_err(|_| DocError::InvalidUpdate)
         })
@@ -108,18 +117,19 @@ impl YDoc {
     /// `encode_state_as_update_v1` of the whole document, with the pending updates.
     ///
     /// # Errors
-    /// [`DocError::Poisoned`] after a panic; [`DocError::InvalidUpdate`] when the encode panics.
+    /// [`DocError::Poisoned`] after a panic, also when this encode panics (the document is then poisoned).
     pub fn encode_state(&self) -> Result<Vec<u8>, DocError> {
-        self.run(|doc| Ok(doc.transact().encode_state_as_update_v1(&StateVector::default())))
+        self.run(DocError::Poisoned, |doc| Ok(doc.transact().encode_state_as_update_v1(&StateVector::default())))
     }
 
     /// The diff against a state vector: `encode_state_as_update_v1(&sv)`. Not `encode_diff_v1`, which leaves out the
     /// pending updates.
     ///
     /// # Errors
-    /// [`DocError::InvalidUpdate`] when the bytes are not a valid state vector; [`DocError::Poisoned`] after a panic.
+    /// [`DocError::InvalidUpdate`] when the bytes are not a valid state vector, or `yrs` panics on them (the document
+    /// is then poisoned); [`DocError::Poisoned`] after a panic.
     pub fn encode_diff(&self, state_vector: &[u8]) -> Result<Vec<u8>, DocError> {
-        self.run(|doc| {
+        self.run(DocError::InvalidUpdate, |doc| {
             let state_vector = StateVector::decode_v1(state_vector).map_err(|_| DocError::InvalidUpdate)?;
             Ok(doc.transact().encode_state_as_update_v1(&state_vector))
         })
@@ -128,18 +138,18 @@ impl YDoc {
     /// The state vector of the document (lib0 v1 encoding).
     ///
     /// # Errors
-    /// [`DocError::Poisoned`] after a panic; [`DocError::InvalidUpdate`] when the encode panics.
+    /// [`DocError::Poisoned`] after a panic, also when this encode panics (the document is then poisoned).
     pub fn state_vector(&self) -> Result<Vec<u8>, DocError> {
-        self.run(|doc| Ok(doc.transact().state_vector().encode_v1()))
+        self.run(DocError::Poisoned, |doc| Ok(doc.transact().state_vector().encode_v1()))
     }
 
     /// True when an update waits for a dependency (`ReadTxn::has_missing_updates`). The pending updates stay in the
     /// full state; the caller bounds them with the size of the full state.
     ///
     /// # Errors
-    /// [`DocError::Poisoned`] after a panic.
+    /// [`DocError::Poisoned`] after a panic, also when this call panics (the document is then poisoned).
     pub fn has_pending(&self) -> Result<bool, DocError> {
-        self.run(|doc| Ok(doc.transact().has_missing_updates()))
+        self.run(DocError::Poisoned, |doc| Ok(doc.transact().has_missing_updates()))
     }
 }
 

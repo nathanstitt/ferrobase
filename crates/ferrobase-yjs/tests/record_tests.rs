@@ -305,45 +305,34 @@ fn depth_of(state: &[u8]) -> usize {
     depth
 }
 
-/// The full name of a test of this file in the test binary.
-fn this_file(test: &str) -> String {
-    format!("record_tests::{test}")
-}
+/// The variable that makes this test binary, started again by a test, run the body of that test in the child. Only
+/// the command of the child sets it; no test sets it in its own process.
+const CHILD: &str = "FERROBASE_YJS_RECORD_CHILD";
 
-/// Runs the ignored test `test` of this binary in a child process with `env`, and gives its exit status and output.
-/// The output must show that the test ran (an exact filter that matches nothing also exits with success).
-fn run_child(test: &str, env: &[(&str, &str)]) -> (std::process::ExitStatus, String) {
+/// Runs the test `name` of this file again in a child process, with `CHILD` set, and asserts that the child ran it
+/// and passed. A body that overflows its stack aborts the child, not this run: the test then fails. The output must
+/// show one passed test, because an exact filter that matches nothing also exits with success.
+fn in_child(name: &str) {
     let binary = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe: {e}"));
     let output = Command::new(binary)
-        .args(["--exact", &this_file(test), "--ignored", "--nocapture", "--test-threads=1"])
-        .envs(env.iter().copied())
+        .args(["--exact", &format!("record_tests::{name}"), "--test-threads=1"])
+        .env(CHILD, "1")
         .output()
         .unwrap_or_else(|e| panic!("the child process: {e}"));
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    (output.status, text)
-}
-
-/// The value of an env variable that the parent test gives to its child process. A missing value fails: a child
-/// that runs with no input must not pass.
-pub(crate) fn child_input(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: this test runs only as a child process"))
+    assert!(output.status.success(), "the child run of {name} did not pass ({}):\n{text}", output.status);
+    assert!(text.contains("test result: ok. 1 passed"), "the child run of {name} did not run the test:\n{text}");
 }
 
 /// K8: 100,000 nested arrays in one map value. Without a depth limit the recursive decode overflows the stack, and
 /// that aborts the process (catch_unwind does not catch it), so the decode runs in a child process.
 #[test]
 fn a_deep_value_is_invalid_update() {
-    let (status, output) = run_child("a_deep_value_child", &[("FERROBASE_TEST_YJS_DEPTH", "100000")]);
-    assert!(status.success(), "the child process failed ({status:?}):\n{output}");
-    assert!(output.contains("test result: ok. 1 passed"), "the child test did not run:\n{output}");
-}
-
-/// The child process of [`a_deep_value_is_invalid_update`].
-#[test]
-#[ignore = "the child process of a_deep_value_is_invalid_update"]
-fn a_deep_value_child() {
-    let depth: usize = child_input("FERROBASE_TEST_YJS_DEPTH").parse().unwrap_or_else(|e| panic!("{e}"));
-    let update = item_update(5, 8, 1, &nested_arrays(depth));
+    if std::env::var_os(CHILD).is_none() {
+        in_child("a_deep_value_is_invalid_update");
+        return;
+    }
+    let update = item_update(5, 8, 1, &nested_arrays(100_000));
     let doc = YDoc::new();
     assert!(matches!(doc.apply(&update), Err(DocError::InvalidUpdate)));
     assert!(matches!(decode_update(&update), Err(DocError::InvalidUpdate)));

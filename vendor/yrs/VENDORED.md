@@ -52,7 +52,9 @@ other change needs a new approval.
 
 - What: `visit_map` of the `Deserialize` of `Any` reads the first key. When it is `$serde_json::private::Number`, it
   reads the number's text and gives `Any::Number` through `visit_i64`, then `visit_u64`, then `visit_f64` (the same
-  calls as with the feature off). Else the first entry goes into the map, as before.
+  calls as with the feature off). Else the first entry goes into the map, as before. A JSON object from a client
+  whose first key is the text `$serde_json::private::Number` is read in the same way: as a number when its value is
+  the text of a number, else it is refused (a decode error, `invalid_update`).
 - Why: the root `Cargo.toml` turns on `serde_json/arbitrary_precision` for the whole build. `yrs` reads a format
   value and an embed of a text as JSON text (`read_json` -> `Any::from_json` -> `serde_json::from_str`). With the
   feature on, `serde_json` gives each number to `visit_map` as a map of one entry, and `yrs` made
