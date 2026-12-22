@@ -15,6 +15,7 @@ use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, te
 use ferrobase_packages::package_data::{DataOp, PackageData};
 use ferrobase_pkg_mailproto::backfill::{BackfillCount, ROWS_PER_BATCH, backfill_mailbox, backfill_mailbox_with_hook, read_plans};
 use ferrobase_pkg_mailproto::folders::ensure_special;
+use ferrobase_pkg_mailproto::follower::PassEnd;
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
@@ -506,7 +507,7 @@ async fn a_failed_mailbox_does_not_stop_the_pass() {
     assert!(backfill_mailbox(&fx.system(), &fx.ids, &broken).is_err(), "the backfill of broken fails");
 
     let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
-    assert!(instance.pass_with_hook(&mut |_| {}).expect("the pass"), "the pass ends");
+    assert_eq!(instance.pass_with_hook(&mut |_| {}).expect("the pass"), PassEnd::Failed, "the pass ends and tells of the failure");
     let all = i64::try_from(ids.len()).expect("a small count");
     assert_eq!((fx.state_count(&fx.ann), fx.state_count(&fx.dan)), (all, all), "the mailbox after broken gets its rows");
     assert_eq!(fx.summaries(&fx.dan).len(), MESSAGE_COUNT / PER_THREAD);
@@ -528,13 +529,13 @@ async fn a_stop_ends_the_pass_between_batches() {
             }
         })
         .expect("the pass");
-    assert!(!ended, "the stop ended the pass");
+    assert_eq!(ended, PassEnd::Stopped, "the stop ended the pass");
     assert_eq!(calls, [0, 1], "the hook ran before the first and the second batch");
     let rows = fx.state_count(&fx.ann) + fx.state_count(&fx.dan);
     assert_eq!(rows, i64::try_from(ROWS_PER_BATCH).expect("a small count"), "one batch only");
     // The twin: with no stop, the pass ends and writes each row.
     let instance = MailInstance::of_context(fx.h.cx()).expect("an instance");
-    assert!(instance.pass_with_hook(&mut |_| {}).expect("the pass"));
+    assert_eq!(instance.pass_with_hook(&mut |_| {}).expect("the pass"), PassEnd::Clean);
     let all = i64::try_from(MESSAGE_COUNT).expect("a small count");
     assert_eq!((fx.state_count(&fx.ann), fx.state_count(&fx.dan)), (all, all));
 }

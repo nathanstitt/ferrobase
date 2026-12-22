@@ -18,6 +18,8 @@ use tokio::task::JoinHandle;
 
 use crate::dns::{Dns, dns_of};
 use crate::extract::job::ExtractCounts;
+#[cfg(feature = "test-support")]
+use crate::follower::PassEnd;
 use crate::follower::{EVENTS, FollowCounts, FollowEvent, FollowTask, run_follower, run_task};
 use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
 use crate::settings::MailSettings;
@@ -45,13 +47,16 @@ pub struct MailInstance {
     passes: watch::Sender<u64>,
     /// The events of the follower for the tasks of the follow, in order.
     events: broadcast::Sender<FollowEvent>,
-    /// Each batch of the follower ([`MailInstance::changes`]).
+    /// Each slim batch of the follower ([`MailInstance::changes`]).
     changes: broadcast::Sender<Arc<ChangeBatch>>,
     /// What the follow did.
     follow_counts: watch::Sender<FollowCounts>,
     /// A test seam (feature `test-support`): it runs before each batch of a task of the follow.
     #[cfg(feature = "test-support")]
     batch_hook: Mutex<Option<BatchHook>>,
+    /// A test seam (feature `test-support`): the backfill of a full pass fails for each mailbox for which it gives `true`.
+    #[cfg(feature = "test-support")]
+    backfill_fault: Mutex<Option<BackfillFault>>,
     /// What the extraction task did (Task 12).
     extract_counts: watch::Sender<ExtractCounts>,
     /// The number of runs of the hourly task that ended: the extraction task tries again after a busy part at each.
@@ -71,6 +76,11 @@ pub struct MailInstance {
 /// The test seam of the batches of the follow: it gets the task and the batch.
 #[cfg(feature = "test-support")]
 pub type BatchHook = Arc<dyn Fn(FollowTask, &ChangeBatch) + Send + Sync>;
+
+/// The test seam of the full backfill pass: it gets the id of a mailbox, and `true` makes the backfill of that mailbox
+/// fail. It writes nothing, so it does not change the horizon of the database.
+#[cfg(feature = "test-support")]
+pub type BackfillFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The gate of the HTML cache build of one message ([`MailInstance::html_gate`]). Its drop removes the entry of the map
 /// when no other read holds the gate.
@@ -125,6 +135,8 @@ impl MailInstance {
             follow_counts: watch::Sender::new(FollowCounts::default()),
             #[cfg(feature = "test-support")]
             batch_hook: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            backfill_fault: Mutex::default(),
             extract_counts: watch::Sender::new(ExtractCounts::default()),
             hourly_runs: watch::Sender::new(0),
             reconcile: ReconcileGate::default(),
@@ -221,10 +233,14 @@ impl MailInstance {
         tasks
     }
 
-    /// Each batch of the follow task, from the time of the call. A receiver that falls behind more than
-    /// [`crate::follower::EVENTS`] batches gets `Lagged`, and does a full pass (it reads its state again from the rows).
-    /// After a resync of the follower (`FollowCounts::resyncs` of [`MailInstance::follow_counts`]) a batch can be
-    /// missing: a receiver that keeps a state reads it again.
+    /// The slim batches of the follow, from the time of the call. A batch holds only the changes of the collections that
+    /// a task of the follow reads (`states`, `members`, `domains`, `domain_groups`, `addresses`, `user_groups` and
+    /// `group_members`). Each change has its collection, id and sequence number, and its row (`None` for a delete) holds
+    /// only the fields `user`, `thread`, `mailbox`, `group_id`, `role` and `_version` that it has: never a body or other
+    /// text. A batch with no such change is not sent, so `through` can skip numbers. A receiver that falls behind more
+    /// than [`crate::follower::EVENTS`] batches gets `Lagged`, and reads its state again from the rows. After a resync of
+    /// the follower (`FollowCounts::resyncs` of [`MailInstance::follow_counts`]) a batch can be missing: a receiver that
+    /// keeps a state reads it again.
     pub fn changes(&self) -> broadcast::Receiver<Arc<ChangeBatch>> {
         self.changes.subscribe()
     }
@@ -272,6 +288,26 @@ impl MailInstance {
         }
         #[cfg(not(feature = "test-support"))]
         let _ = (task, batch);
+    }
+
+    /// Sets the test seam of the full backfill pass (feature `test-support`): see [`BackfillFault`].
+    #[cfg(feature = "test-support")]
+    pub fn set_backfill_fault(&self, fault: BackfillFault) {
+        *self.backfill_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
+    }
+
+    /// Whether the test seam makes the backfill of `mailbox` in a full pass fail (feature `test-support`; else `false`).
+    pub(crate) fn backfill_fault(&self, mailbox: &str) -> bool {
+        #[cfg(feature = "test-support")]
+        {
+            let fault = self.backfill_fault.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            fault.is_some_and(|fault| fault(mailbox))
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = mailbox;
+            false
+        }
     }
 
     /// The run state of the reconciler (feature `test-support`): a test sets its hook and waits on its requests.
@@ -361,18 +397,21 @@ impl MailInstance {
 
     /// Blocking. One start pass in the caller's thread (feature `test-support`): `hook` gets the number of batches that
     /// the backfill of a mailbox wrote so far before each batch, before the stop is read, so a test can stop the pass
-    /// between two batches. It gives `false` when the stop ended the pass.
+    /// between two batches. It gives [`PassEnd::Stopped`] when the stop ended the pass, and [`PassEnd::Failed`] when a
+    /// mailbox or a user failed.
     ///
     /// # Errors
     /// The read errors of the mailbox and user lists and of the system handle. A failure of one mailbox or one user is
     /// logged and the pass goes on.
     #[cfg(feature = "test-support")]
-    pub fn pass_with_hook(&self, hook: &mut dyn FnMut(usize)) -> Result<bool, DataError> {
+    pub fn pass_with_hook(&self, hook: &mut dyn FnMut(usize)) -> Result<PassEnd, DataError> {
         let stop = self.stop.subscribe();
         let stopped = || *stop.borrow();
-        if !crate::follower::backfill_pass(self, &stopped, hook)? {
-            return Ok(false);
+        let backfill = crate::follower::backfill_pass(self, &stopped, hook)?;
+        if backfill == PassEnd::Stopped {
+            return Ok(PassEnd::Stopped);
         }
-        crate::follower::threads_pass(self, &stopped)
+        let threads = crate::follower::threads_pass(self, &stopped)?;
+        Ok(if backfill == PassEnd::Failed && threads == PassEnd::Clean { PassEnd::Failed } else { threads })
     }
 }

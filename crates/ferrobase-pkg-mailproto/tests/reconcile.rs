@@ -421,6 +421,7 @@ async fn one_run_at_a_time() {
             let held = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
             assert!(held.is_ok(), "the release of the first run");
         }
+        Ok(())
     }));
     let mut requests = fx.inst.reconcile_gate().requests();
     let first = ferrobase_spawn::spawn({
@@ -469,6 +470,7 @@ impl Held {
                 let held = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
                 assert!(held.is_ok(), "the release of the first run");
             }
+            Ok(())
         }));
         Held { runs, started, release }
     }
@@ -634,10 +636,10 @@ async fn a_stop_ends_a_run() {
     assert!(fx.rows(PROFILES, every_row()).is_empty(), "the stopped run made no profile");
 }
 
-/// Fix 5: the start task runs the reconciler: users made before the start get their profiles; and the hourly task runs
-/// it again when the database clock passes one hour (the test wakes the task, which reads the clock). The twin: before
-/// the clock moves, the hourly task made no run. (From Task 8b the follow also runs the reconciler after the changes of
-/// the start run, so the count of all requests is not a count of the hourly runs.)
+/// Fix 5 (fix round 2, item 4): the start task runs the reconciler: users made before the start get their profiles. A
+/// user made after the start (`users` is not followed) gets no profile until the hourly task runs the reconciler, when
+/// the database clock passes one hour (the test wakes the task, which reads the clock). The twin: before the hour, the
+/// new user has no profile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_start_and_the_hour_run_the_reconciler() {
     let fx = fixture().await;
@@ -645,12 +647,29 @@ async fn the_start_and_the_hour_run_the_reconciler() {
     let tasks = fx.inst.start_tasks();
     tokio::time::timeout(HANG_GUARD, passes.wait_for(|count| *count >= 1)).await.expect("the pass ends").expect("the watch");
     assert_eq!(fx.email_names().len(), 3, "the start run made the profiles");
-    assert!(*fx.inst.reconcile_gate().requests().borrow() >= 1, "the start run");
+    // The follow runs the reconciler for the address rows of the start run. A domain row after them is a change that
+    // the reconcile task gets after them: at its cursor, no run of the follow is due.
+    let marker = test_id("dom-marker");
+    fx.insert(DOMAINS, &[("id", text(&marker)), ("name", text("marker.test")), ("status", text("active")), ("coverage", text("manual"))]);
+    let id = marker.clone();
+    let seq =
+        fx.h.database()
+            .with_writer(move |conn| conn.query_row("SELECT _seq FROM mailproto_domains WHERE id = ?1", [id], |row| row.get::<_, i64>(0)));
+    let seq = u64::try_from(seq.expect("the writer").expect("the row")).expect("a sequence number");
+    let mut follow = fx.inst.follow_counts();
+    tokio::time::timeout(HANG_GUARD, follow.wait_for(|counts| counts.reconcile.cursor >= seq))
+        .await
+        .expect("the follow")
+        .expect("the watch");
+
+    let fay = fx.h.make_user_with("fay", "member", Some("fay@corp.test"), None);
     let mut hourly = fx.inst.hourly_runs();
-    assert_eq!(*hourly.borrow(), 0, "the twin: no hourly run before the hour");
+    assert_eq!(*hourly.borrow(), 0, "no hourly run before the hour");
+    assert!(fx.rows(PROFILES, eq("user", &fay)).is_empty(), "the twin: before the hour, fay has no profile");
     fx.h.clock().set(T0 + 3_600_000);
     fx.inst.wake_hourly();
     tokio::time::timeout(HANG_GUARD, hourly.wait_for(|runs| *runs >= 1)).await.expect("the hourly run").expect("the watch");
+    assert_eq!(fx.rows(PROFILES, eq("user", &fay)).len(), 1, "the hourly run made the profile of fay");
     fx.inst.stop();
     for task in tasks {
         tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");

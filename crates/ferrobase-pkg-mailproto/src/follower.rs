@@ -36,8 +36,11 @@ use crate::reconcile::{ReconcileReason, reconcile};
 use crate::rows::{DOMAIN_GROUPS, DOMAINS, GROUP_MEMBERS, MAILBOXES, MEMBERS, STATES, USERS, eq, every_row, find_all, text};
 use crate::threads::{thread_states_for, thread_states_of_user};
 
-/// The most events that wait for the slowest task of the follow. A task that falls behind more than this does a full pass.
-pub const EVENTS: usize = 256;
+/// The most events that wait for the slowest task of the follow, and the most batches that wait for a receiver of
+/// [`MailInstance::changes`]. A task that falls behind more than this does a full pass, so a small ring loses no change.
+/// The ring is small because a sender outside the org can fill it during a pass: each batch holds up to 1000 slim
+/// changes (a few ids each, no body), so 64 batches hold a few MiB at most.
+pub const EVENTS: usize = 64;
 
 /// The time between two tries of a read of the follower that failed (a storage fault). Not a limit of the work.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
@@ -50,6 +53,35 @@ const USER_GROUPS: &str = "user_groups";
 
 /// The collections whose change runs the reconciler (ruling 29).
 const RECONCILE_INPUTS: [&str; 5] = [DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS, GROUP_MEMBERS];
+
+/// The collections whose changes a task reads: the batches of the tasks and of [`MailInstance::changes`] hold only
+/// these.
+const SLIM_COLLECTIONS: [&str; 7] = [STATES, MEMBERS, GROUP_MEMBERS, DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS];
+
+/// The fields of a row that a task reads: the rows of a batch hold only these (no body, no address text).
+const SLIM_FIELDS: [&str; 6] = ["user", "thread", "mailbox", "group_id", "role", "_version"];
+
+/// The batch of the tasks from a batch of the follow: only the changes of [`SLIM_COLLECTIONS`], each row with only
+/// [`SLIM_FIELDS`]. `None` when no change is left: no task acts on the batch.
+fn slim(batch: &ChangeBatch) -> Option<ChangeBatch> {
+    let changes: Vec<FollowChange> = batch
+        .changes
+        .iter()
+        .filter(|change| SLIM_COLLECTIONS.contains(&change.collection.to_string().as_str()))
+        .map(|change| FollowChange {
+            collection: change.collection.clone(),
+            id: change.id.clone(),
+            seq: change.seq,
+            row: change.row.as_ref().map(|row| {
+                row.iter()
+                    .filter(|(field, _)| SLIM_FIELDS.contains(&field.as_str()))
+                    .map(|(field, value)| (field.clone(), value.clone()))
+                    .collect()
+            }),
+        })
+        .collect();
+    (!changes.is_empty()).then(|| ChangeBatch { through: batch.through, changes })
+}
 
 /// A task of the follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +107,15 @@ impl FollowTask {
             FollowTask::Reconcile => "reconcile",
         }
     }
+
+    /// The place of the task in [`FollowTask::ALL`].
+    fn index(self) -> usize {
+        match self {
+            FollowTask::Reconcile => 0,
+            FollowTask::Backfill => 1,
+            FollowTask::Threads => 2,
+        }
+    }
 }
 
 /// What one task of the follow did.
@@ -86,6 +127,22 @@ pub struct TaskCounts {
     pub full_passes: u64,
     /// The cursor that the task wrote last (0: none yet).
     pub cursor: u64,
+    /// The steps of the task that failed (a full pass with a failed mailbox or user, a failed batch). A failed step
+    /// writes no cursor, and the next event of the task does a full pass.
+    pub failures: u64,
+    /// The times that the task fell behind more than [`EVENTS`] events (`Lagged`): each gives a full pass.
+    pub lags: u64,
+}
+
+/// How a full pass of the backfill or of the summaries ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassEnd {
+    /// Each mailbox or user is done.
+    Clean,
+    /// The pass visited each mailbox or user, and one or more failed (each failure is logged with its id).
+    Failed,
+    /// The stop ended the pass.
+    Stopped,
 }
 
 /// What the follow did: a test waits on it, and a later part that keeps a state from [`MailInstance::changes`] reads
@@ -122,15 +179,25 @@ impl FollowCounts {
     }
 }
 
-/// The start cursor of each task.
+/// The start cursor of each task, and the tasks whose start pass failed: each of them starts dirty (its next event does a
+/// full pass).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StartCursors {
     threads: u64,
     backfill: u64,
     reconcile: u64,
+    failed: [bool; 3],
 }
 
 impl StartCursors {
+    fn failed(self, task: FollowTask) -> bool {
+        self.failed[task.index()]
+    }
+
+    fn set_failed(&mut self, task: FollowTask) {
+        self.failed[task.index()] = true;
+    }
+
     fn of(self, task: FollowTask) -> u64 {
         match task {
             FollowTask::Threads => self.threads,
@@ -215,6 +282,16 @@ pub fn cursor_set(db: &PackageDb, name: &str, seq: u64) -> Result<(), PackageErr
     .map_err(cursor_error)
 }
 
+/// Blocking. Removes the cursor `name`: the next start does the full pass of its task.
+fn cursor_clear(db: &PackageDb, name: &str) -> Result<(), PackageError> {
+    let name = name.to_string();
+    db.write(move |tx| {
+        tx.execute("DELETE FROM _mailproto_cursors WHERE name = ?1", [name])?;
+        Ok(())
+    })
+    .map_err(cursor_error)
+}
+
 /// Blocking. The database id that the cursors are of (its 64 bits as an integer); `None` before the first start.
 fn stored_database(db: &PackageDb) -> Result<Option<u64>, PackageError> {
     let name = DATABASE_ROW.to_string();
@@ -258,23 +335,38 @@ fn ids_of(data: &PackageData, collection: &str) -> Result<Vec<String>, DataError
     Ok(find_all(data, collection, every_row())?.iter().filter_map(|row| text(row, "id")).map(str::to_string).collect())
 }
 
+/// How a pass ended, from the stop and from whether a mailbox or a user failed.
+fn pass_end(stopped: bool, failed: bool) -> PassEnd {
+    match (stopped, failed) {
+        (true, _) => PassEnd::Stopped,
+        (false, true) => PassEnd::Failed,
+        (false, false) => PassEnd::Clean,
+    }
+}
+
 /// Blocking. The backfill of each mailbox (spec 15.5); `stopped` is read between batches, after `hook` (a test seam; a
-/// no-op in production). A failure of one mailbox is logged with its id, and the pass goes on with the next. It gives
-/// `false` when the stop ended it.
-pub(crate) fn backfill_pass(inst: &MailInstance, stopped: &dyn Fn() -> bool, hook: &mut dyn FnMut(usize)) -> Result<bool, DataError> {
+/// no-op in production). A failure of one mailbox is logged with its id, and the pass goes on with the next: the end is
+/// then [`PassEnd::Failed`].
+pub(crate) fn backfill_pass(inst: &MailInstance, stopped: &dyn Fn() -> bool, hook: &mut dyn FnMut(usize)) -> Result<PassEnd, DataError> {
     // A system() handle: the pass writes only derived rows. The state rows follow the membership that the backfill reads
     // before each batch. The caller is the package itself, not a user or a request, so no user rule can apply.
     let Some(data) = inst.cx.system() else {
         tracing::debug!(event = "mail_pass_skipped", code = "no_data", "the context has no data handle");
-        return Ok(true);
+        return Ok(PassEnd::Clean);
     };
     let ids = ClockIds::new(inst.cx.clock());
+    let mut failed = false;
     for mailbox in ids_of(&data, MAILBOXES)? {
-        let run = backfill_until(&data, &ids, &mailbox, &mut |batches| {
-            hook(batches);
-            !stopped()
-        });
+        let run = if inst.backfill_fault(&mailbox) {
+            Err(DataError::Stale)
+        } else {
+            backfill_until(&data, &ids, &mailbox, &mut |batches| {
+                hook(batches);
+                !stopped()
+            })
+        };
         if let Err(error) = run {
+            failed = true;
             tracing::warn!(
                 event = "mail_pass_mailbox_failed",
                 code = error.code(),
@@ -283,31 +375,33 @@ pub(crate) fn backfill_pass(inst: &MailInstance, stopped: &dyn Fn() -> bool, hoo
             );
         }
         if stopped() {
-            return Ok(false);
+            return Ok(PassEnd::Stopped);
         }
     }
-    Ok(!stopped())
+    Ok(pass_end(stopped(), failed))
 }
 
 /// Blocking. The summaries of each user, computed again (spec 15.4). A failure of one user is logged with its id, and the
-/// pass goes on with the next. It gives `false` when the stop ended it.
-pub(crate) fn threads_pass(inst: &MailInstance, stopped: &dyn Fn() -> bool) -> Result<bool, DataError> {
+/// pass goes on with the next: the end is then [`PassEnd::Failed`].
+pub(crate) fn threads_pass(inst: &MailInstance, stopped: &dyn Fn() -> bool) -> Result<PassEnd, DataError> {
     // A system() handle: the summaries are derived from the state rows, which the rules of `states` already let in. The
     // caller is the package itself, so no user rule can apply.
     let Some(data) = inst.cx.system() else {
         tracing::debug!(event = "mail_pass_skipped", code = "no_data", "the context has no data handle");
-        return Ok(true);
+        return Ok(PassEnd::Clean);
     };
     let ids = ClockIds::new(inst.cx.clock());
+    let mut failed = false;
     for user in ids_of(&data, USERS)? {
         if stopped() {
-            return Ok(false);
+            return Ok(PassEnd::Stopped);
         }
         if let Err(error) = thread_states_of_user(&data, &ids, &user, stopped) {
+            failed = true;
             tracing::warn!(event = "mail_threads_failed", code = error.code(), id = user.as_str(), "the summaries of a user failed");
         }
     }
-    Ok(!stopped())
+    Ok(pass_end(stopped(), failed))
 }
 
 /// The changes of `batch` with a number above `after` in one of `collections`.
@@ -323,16 +417,20 @@ enum Step {
     Stopped,
 }
 
-/// Blocking. The full pass of `task` (not the reconciler): the newest number first, then the pass, then the cursor.
+/// Blocking. The full pass of `task` (not the reconciler): the newest number first, then the pass, then the cursor. A
+/// pass in which a mailbox or a user failed writes no cursor: the caller then sets the task dirty, and the next event
+/// does the full pass again (security T8b).
 fn full_pass_blocking(inst: &MailInstance, task: FollowTask, stopped: &dyn Fn() -> bool) -> Result<Step, Failed> {
     let mark = newest(inst)?;
-    let ended = match task {
+    let end = match task {
         FollowTask::Threads => threads_pass(inst, stopped)?,
         FollowTask::Backfill => backfill_pass(inst, stopped, &mut |_| {})?,
-        FollowTask::Reconcile => true,
+        FollowTask::Reconcile => PassEnd::Clean,
     };
-    if !ended {
-        return Ok(Step::Stopped);
+    match end {
+        PassEnd::Stopped => return Ok(Step::Stopped),
+        PassEnd::Failed => return Err(Failed("mail_pass_failed".to_string())),
+        PassEnd::Clean => {}
     }
     cursor_set(inst.cx.db(), task.cursor_name(), mark)?;
     Ok(Step::Done { cursor: mark, full: true })
@@ -497,6 +595,7 @@ pub(crate) async fn run_task(
             Ok(FollowEvent::Begin(start)) => {
                 if cursor.is_none() {
                     cursor = Some(start.of(task));
+                    dirty = start.failed(task);
                 }
                 continue;
             }
@@ -508,6 +607,7 @@ pub(crate) async fn run_task(
             Ok(FollowEvent::Resync) => Work::Full,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 tracing::info!(event = "mail_follow_lagged", code = task.cursor_name(), "a task of the follow fell behind: a full pass");
+                inst.count_follow(|counts| counts.of_mut(task).lags += 1);
                 Work::Full
             }
             Err(broadcast::error::RecvError::Closed) => return,
@@ -539,6 +639,7 @@ pub(crate) async fn run_task(
                     "a step of the follow failed"
                 );
                 dirty = true;
+                inst.count_follow(|counts| counts.of_mut(task).failures += 1);
             }
         }
     }
@@ -566,14 +667,17 @@ async fn start(inst: &Arc<MailInstance>, stop: &mut watch::Receiver<bool>) -> Re
     })
     .await?;
     let (stored_id, cursors) = stored;
+    let mut start = StartCursors::default();
     // Ruling 29: the reconciler runs at each start; it covers each change up to `newest`. A failed run does not stop the
-    // start: the hourly run and the next change of its inputs run it again.
+    // start, but it writes no cursor, and the task starts dirty: its next event runs the reconciler again.
     match reconcile_now(inst, stop, ReconcileReason::Start).await {
         Ok(true) => {}
         Ok(false) => return Ok(None),
-        Err(Failed(code)) => tracing::warn!(event = "mail_reconcile_failed", code = code.as_str(), "the start reconcile failed"),
+        Err(Failed(code)) => {
+            tracing::warn!(event = "mail_reconcile_failed", code = code.as_str(), "the start reconcile failed");
+            start.set_failed(FollowTask::Reconcile);
+        }
     }
-    let mut start = StartCursors::default();
     let mut full = BTreeSet::new();
     for (task, cursor) in cursors {
         match cursor {
@@ -589,27 +693,38 @@ async fn start(inst: &Arc<MailInstance>, stop: &mut watch::Receiver<bool>) -> Re
             if task == FollowTask::Reconcile || !full.contains(task.cursor_name()) {
                 continue;
             }
-            let ended = match task {
+            let end = match task {
                 FollowTask::Threads => threads_pass(inst, stopped)?,
                 _ => backfill_pass(inst, stopped, &mut |_| {})?,
             };
-            if !ended {
-                return Ok(None);
+            match end {
+                PassEnd::Stopped => return Ok(None),
+                PassEnd::Failed => {
+                    start.set_failed(task);
+                    inst.count_follow(|counts| counts.of_mut(task).failures += 1);
+                }
+                PassEnd::Clean => inst.count_follow(|counts| counts.of_mut(task).full_passes += 1),
             }
-            inst.count_follow(|counts| counts.of_mut(task).full_passes += 1);
         }
         let db = inst.cx.db();
         for task in FollowTask::ALL {
-            if full.contains(task.cursor_name()) {
+            if !full.contains(task.cursor_name()) {
+                continue;
+            }
+            if start.failed(task) {
+                // A start pass runs only when the stored cursor is absent, of another database or too new: none can
+                // stay (security T8b). The next start does the pass again, and the task starts dirty.
+                cursor_clear(db, task.cursor_name())?;
+            } else {
                 cursor_set(db, task.cursor_name(), newest)?;
                 inst.count_follow(|counts| counts.of_mut(task).cursor = newest);
             }
         }
         store_database(db, database)?;
-        Ok(Some(()))
+        Ok(Some(start))
     })
     .await?;
-    Ok(ended.map(|()| start))
+    Ok(ended)
 }
 
 /// The follower: the start, then each batch of `follow()` to the tasks and to [`MailInstance::changes`], until the stop.
@@ -647,7 +762,10 @@ pub(crate) async fn run_follower(inst: Arc<MailInstance>, mut stop: watch::Recei
         };
         match next {
             Ok(batch) => {
-                inst.send_event(FollowEvent::Batch(Arc::new(batch)));
+                // Only the slim batch is kept: a full row (a message body can be 2 MiB) never waits in the ring.
+                if let Some(batch) = slim(&batch) {
+                    inst.send_event(FollowEvent::Batch(Arc::new(batch)));
+                }
             }
             Err(error @ (FollowError::BelowHorizon { .. } | FollowError::CollectionsChanged)) => {
                 tracing::info!(event = "mail_follow_resync", code = %error, "the follow starts again from the newest number");
@@ -664,7 +782,10 @@ pub(crate) async fn run_follower(inst: Arc<MailInstance>, mut stop: watch::Recei
                     }
                 };
                 inst.send_event(FollowEvent::Resync);
-                let Some(again) = inst.cx.follow(newest) else { return };
+                let Some(again) = inst.cx.follow(newest) else {
+                    tracing::warn!(event = "mail_follow_missing", code = "no_follow", "the context has no follow handle");
+                    return;
+                };
                 follow = again;
                 inst.count_follow(|counts| counts.resyncs += 1);
             }

@@ -193,9 +193,9 @@ pub struct ReconcileGate {
     hook: std::sync::Mutex<Option<Hook>>,
 }
 
-/// The test seam of a run.
+/// The test seam of a run: an error ends the run with that error (a fault that writes nothing).
 #[cfg(feature = "test-support")]
-type Hook = Arc<dyn Fn() + Send + Sync>;
+type Hook = Arc<dyn Fn() -> Result<(), PackageError> + Send + Sync>;
 
 /// The last run that ended: the last request number that it covers, the last `Route` request number whose counters a run
 /// computed, and its answer.
@@ -226,7 +226,8 @@ impl std::fmt::Debug for ReconcileGate {
 }
 
 impl ReconcileGate {
-    /// Sets the test seam (feature `test-support`): `hook` runs at the start of each later run.
+    /// Sets the test seam (feature `test-support`): `hook` runs at the start of each later run, and an error that it
+    /// gives ends the run with that error.
     #[cfg(feature = "test-support")]
     pub fn set_hook(&self, hook: Hook) {
         *self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
@@ -303,7 +304,7 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
 fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileCount, PackageError> {
     #[cfg(feature = "test-support")]
     if let Some(hook) = inst.reconcile.hook() {
-        hook();
+        hook()?;
     }
     let step = || {
         if inst.stopped() {

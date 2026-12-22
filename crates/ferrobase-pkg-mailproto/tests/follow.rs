@@ -7,16 +7,17 @@
 //!
 //! Test rules: no sleep, no poll, no random input. A test waits on a count that the follow publishes; the one time bound
 //! is `HANG_GUARD`, on a failure path only. Each statement is static with bound values.
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, NextGeneration, Op, PackageName, Row, Scalar, Schema, Value, test_id};
 use ferrobase_packages::package_data::{DataOp, PackageData};
+use ferrobase_packages::rust_package::PackageError;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
-use ferrobase_pkg_mailproto::follower::{FollowCounts, FollowTask, cursor_get};
+use ferrobase_pkg_mailproto::follower::{EVENTS, FollowCounts, FollowTask, cursor_get};
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
@@ -73,7 +74,7 @@ fn text_of<'a>(row: &'a Row, name: &str) -> &'a str {
 #[derive(Clone, Copy)]
 enum Table {
     States,
-    Threads,
+    Domains,
     GroupMembers,
 }
 
@@ -147,7 +148,7 @@ impl Fx {
         let seq = self.h.database().with_writer(move |conn| {
             let sql = match table {
                 Table::States => "SELECT _seq FROM mailproto_states WHERE id = ?1",
-                Table::Threads => "SELECT _seq FROM mailproto_threads WHERE id = ?1",
+                Table::Domains => "SELECT _seq FROM mailproto_domains WHERE id = ?1",
                 Table::GroupMembers => "SELECT _seq FROM group_members WHERE id = ?1",
             };
             conn.query_row(sql, [id], |row| row.get::<_, i64>(0))
@@ -181,6 +182,11 @@ impl Fx {
 
     /// Delivers one unread inbound copy `name` with `subject` to `support` for bob.
     async fn deliver(&self, name: &str, subject: &str, at: i64) -> Delivered {
+        self.deliver_body(name, subject, "body", at).await
+    }
+
+    /// As [`Fx::deliver`], with the text body `body`.
+    async fn deliver_body(&self, name: &str, subject: &str, body: &str, at: i64) -> Delivered {
         let settings = MailSettings::from_context(self.h.cx()).expect("the settings");
         let files = self.h.cx().files().expect("the files service");
         let system = self.system();
@@ -190,7 +196,7 @@ impl Fx {
             delivered_to: None,
             users: vec![StateTarget { user: self.bob.clone(), folder: SpecialFolder::Inbox, seen: false, flagged: false }],
         };
-        let raw = format!("Message-ID: <{name}@x.test>\r\nSubject: {subject}\r\n\r\nbody\r\n");
+        let raw = format!("Message-ID: <{name}@x.test>\r\nSubject: {subject}\r\n\r\n{body}\r\n");
         let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from(raw.clone().into_bytes())), LIMIT).await.expect("the blob");
         let meta = CopyMeta {
             id: test_id(name),
@@ -247,16 +253,22 @@ impl Fx {
         self.seq_of(Table::States, state)
     }
 
-    /// A new thread row of `support`: a followed change that no task acts on. It gives its `_seq`.
+    /// A new domain `<name>.test` with the coverage `manual`: a change that each task gets, and that gives the reconciler
+    /// no work. It gives its `_seq`.
     fn marker(&self, name: &str) -> u64 {
         let id = test_id(name);
-        self.insert(THREADS, &[("id", text(&id)), ("mailbox", text(&self.support))]);
-        self.seq_of(Table::Threads, &id)
+        let fields = [("id", text(&id)), ("name", text(&format!("{name}.test"))), ("status", text("active")), ("coverage", text("manual"))];
+        self.insert(DOMAINS, &fields);
+        self.seq_of(Table::Domains, &id)
     }
 
     /// Starts the tasks of a new instance and waits for the end of its start.
     async fn start(&self) -> Started {
-        let inst = MailInstance::of_context(self.h.cx()).expect("an instance");
+        self.start_inst(MailInstance::of_context(self.h.cx()).expect("an instance")).await
+    }
+
+    /// Starts the tasks of `inst` and waits for the end of its start.
+    async fn start_inst(&self, inst: Arc<MailInstance>) -> Started {
         let mut passes = inst.passes();
         let tasks = inst.start_tasks();
         tokio::time::timeout(HANG_GUARD, passes.wait_for(|count| *count >= 1)).await.expect("the start ends").expect("the watch");
@@ -583,5 +595,153 @@ async fn an_unstamped_write_is_not_missed() {
     let counts = started.wait_cursor(FollowTask::Threads, seq).await;
     assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "unread"), 0, "the unstamped write is in the summary");
     assert!(counts.threads.full_passes >= 1, "{counts:?}");
+    started.stop().await;
+}
+
+/// F8 (fix round 2, item 1; security T8b): a manager removes dan from `team`. The full backfill pass of the deleted row
+/// fails for `support` one time (the test seam writes nothing, so the horizon stays). The pass writes no cursor: the
+/// stored cursor is not past the delete, and dan keeps his rows. The next event gives a full pass again, and his rows
+/// are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_pass_writes_no_cursor() {
+    let fx = fixture().await;
+    fx.fill(3).await;
+    let manager = fx.h.as_user(&fx.ann);
+    let member = [("id", text(&fx.team_dan)), ("group_id", text(&fx.team)), ("user", text(&fx.dan))];
+    manager.insert("group_members", row(&member)).expect("the manager adds dan");
+    let started = fx.start().await;
+    assert_eq!(fx.state_count(&fx.dan), 3, "the start pass gave dan his rows");
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let (flag, support) = (Arc::clone(&armed), fx.support.clone());
+    started.inst.set_backfill_fault(Arc::new(move |mailbox| mailbox == support && flag.swap(false, Ordering::SeqCst)));
+    let before = *started.inst.follow_counts().borrow();
+    let horizon = fx.h.database().horizon().expect("the horizon");
+    let below = fx.h.database().seq().expect("the sequence number");
+    manager.delete("group_members", &fx.team_dan, None).expect("the manager removes dan");
+    let counts = started
+        .wait(|counts| counts.backfill.failures > before.backfill.failures || counts.backfill.full_passes > before.backfill.full_passes)
+        .await;
+    assert!(!armed.load(Ordering::SeqCst), "the pass met the fault");
+    let stored = fx.stored_cursor(FollowTask::Backfill).expect("a cursor");
+    assert!(stored <= below, "the failed pass wrote no cursor past the delete: {stored} {below}");
+    assert_eq!(fx.state_count(&fx.dan), 3, "the failed pass left dan's rows");
+    assert_eq!(counts.backfill.failures, before.backfill.failures + 1, "{counts:?}");
+    assert_eq!(fx.h.database().horizon().expect("the horizon"), horizon, "the fault did not raise the horizon");
+
+    let seq = fx.marker("d-marker");
+    let counts = started.wait_cursor(FollowTask::Backfill, seq).await;
+    assert_eq!(fx.state_count(&fx.dan), 0, "the next pass removed dan's rows");
+    assert_eq!(fx.state_count(&fx.bob), 3, "bob keeps his rows");
+    assert!(counts.backfill.full_passes > before.backfill.full_passes, "the next event gave a full pass: {counts:?}");
+    started.stop().await;
+}
+
+/// F9 (fix round 2, item 3): the start reconcile fails (the test seam of the reconciler writes nothing). The start writes
+/// no reconcile cursor, and the task starts dirty: the next event gives a full pass, which writes the cursor. The twin:
+/// the other tasks of the start write their cursors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_start_reconcile_writes_no_cursor() {
+    let fx = fixture().await;
+    let inst = MailInstance::of_context(fx.h.cx()).expect("an instance");
+    let armed = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&armed);
+    inst.reconcile_gate().set_hook(Arc::new(move || {
+        if flag.swap(false, Ordering::SeqCst) {
+            return Err(PackageError { code: "test_fault", message: "the test fault".to_string() });
+        }
+        Ok(())
+    }));
+    let started = fx.start_inst(inst).await;
+    assert!(!armed.load(Ordering::SeqCst), "the start reconcile met the fault");
+    assert_eq!(fx.stored_cursor(FollowTask::Reconcile), None, "no reconcile cursor after a failed start reconcile");
+    assert!(fx.stored_cursor(FollowTask::Backfill).is_some() && fx.stored_cursor(FollowTask::Threads).is_some(), "the twin");
+
+    let before = *started.inst.follow_counts().borrow();
+    let seq = fx.marker("d-marker");
+    let counts = started.wait_cursor(FollowTask::Reconcile, seq).await;
+    assert!(counts.reconcile.full_passes > before.reconcile.full_passes, "the dirty task did a full pass: {counts:?}");
+    let stored = fx.stored_cursor(FollowTask::Reconcile).expect("a cursor");
+    assert!(stored >= seq, "the full pass wrote the cursor: {stored} {seq}");
+    started.stop().await;
+}
+
+/// The names of the collections whose changes a task reads, and the fields of a row that a batch holds.
+const SLIM_COLLECTIONS: [&str; 7] = [STATES, MEMBERS, "group_members", DOMAINS, DOMAIN_GROUPS, ADDRESSES, "user_groups"];
+const SLIM_FIELDS: [&str; 6] = ["user", "thread", "mailbox", "group_id", "role", "_version"];
+
+/// F10 (fix round 2, item 2; security): a message with a large text body is delivered. The batches of `changes()` hold
+/// only the collections that a task reads, with only the fields that the tasks read: no body, no `messages` row. The
+/// twin: bob's new state row is in a batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_holds_no_body() {
+    let fx = fixture().await;
+    let started = fx.start().await;
+    let mut receiver = started.inst.changes();
+    let body = "large body text ".repeat(16_384);
+    let one = fx.deliver_body("m-big", "big", &body, T0).await;
+    let seq = fx.seq_of(Table::States, &one.bob_state);
+    started.wait_cursor(FollowTask::Threads, seq).await;
+    let mut changes = Vec::new();
+    while let Ok(batch) = receiver.try_recv() {
+        changes.extend(batch.changes.iter().cloned());
+    }
+    assert!(!changes.is_empty(), "the receiver got changes");
+    assert!(changes.iter().any(|change| change.id == one.bob_state), "the twin: bob's state row is in a batch");
+    for change in &changes {
+        let collection = change.collection.to_string();
+        assert!(SLIM_COLLECTIONS.contains(&collection.as_str()), "a change of {collection} is not in a batch");
+        let fields: Vec<&String> = change.row.iter().flat_map(|row| row.keys()).collect();
+        assert!(fields.iter().all(|field| SLIM_FIELDS.contains(&field.as_str())), "the fields of {collection}: {fields:?}");
+    }
+    started.stop().await;
+}
+
+/// F11 (fix round 2, item 5): the thread task is held at a batch while more than `EVENTS` batches come. It falls behind
+/// (`Lagged`), and after the release it does a full pass: the summary is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lagged_task_recomputes() {
+    let fx = fixture().await;
+    let one = fx.deliver("m1", "plan", T0).await;
+    let started = fx.start().await;
+    let before = *started.inst.follow_counts().borrow();
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let hooked = Arc::new(AtomicBool::new(false));
+    started.inst.set_batch_hook(Arc::new(move |task, _| {
+        if task == FollowTask::Threads && !hooked.swap(true, Ordering::SeqCst) {
+            let _ = held_tx.send(());
+            // A failure path only: the test sends the release.
+            let released = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+            assert!(released.is_ok(), "the release of the thread task");
+        }
+    }));
+    let mut receiver = started.inst.changes();
+    let writes = EVENTS + 2;
+    let mut batches = 0;
+    let mut last = 0;
+    for number in 0..writes {
+        // The last write sets `seen`: the summary then has no unread message.
+        let seen = (writes - 1 - number).is_multiple_of(2);
+        fx.system().update(STATES, &one.bob_state, row(&[("seen", Value::Bool(seen))]), None).expect("the change");
+        last = fx.seq_of(Table::States, &one.bob_state);
+        loop {
+            let batch = tokio::time::timeout(HANG_GUARD, receiver.recv()).await.expect("a batch").expect("the receiver");
+            batches += 1;
+            if batch.through >= last {
+                break;
+            }
+        }
+        if number == 0 {
+            tokio::time::timeout(HANG_GUARD, held.recv()).await.expect("the thread task is held").expect("the hook");
+        }
+    }
+    assert!(batches > EVENTS, "more batches than the events: {batches}");
+    release.send(()).expect("the release");
+    let counts = started.wait_cursor(FollowTask::Threads, last).await;
+    assert!(counts.threads.lags > before.threads.lags, "the thread task fell behind: {counts:?}");
+    assert!(counts.threads.full_passes > before.threads.full_passes, "the lag gave a full pass: {counts:?}");
+    assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "unread"), 0, "the summary is right");
     started.stop().await;
 }
