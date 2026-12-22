@@ -8,6 +8,10 @@ pub(crate) const MAILBOXES: &str = "mailproto/mailboxes";
 pub(crate) const MEMBERS: &str = "mailproto/members";
 pub(crate) const ADDRESSES: &str = "mailproto/addresses";
 pub(crate) const FOLDERS: &str = "mailproto/folders";
+pub(crate) const THREADS: &str = "mailproto/threads";
+pub(crate) const MESSAGES: &str = "mailproto/messages";
+pub(crate) const STATES: &str = "mailproto/states";
+pub(crate) const THREAD_STATES: &str = "mailproto/thread_states";
 /// The core collection of the group members (core-groups).
 pub(crate) const GROUP_MEMBERS: &str = "group_members";
 /// The core collection of the users.

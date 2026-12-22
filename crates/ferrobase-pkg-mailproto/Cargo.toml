@@ -44,6 +44,12 @@ ferrobase-mail = { path = "../ferrobase-mail" }
 # The placeholder listeners (`BoundListener::serve`, `ListenLimits`, `Handler`).
 ferrobase-listen = { path = "../ferrobase-listen" }
 axum.workspace = true
+# The chunks of a raw blob that go to the files service (spec 10.1).
+bytes.workspace = true
+# The parse of a received message on a blocking thread (spec 10.4).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
+# The transaction of the private statements of a copy (`PackageData::batch_also`, ruling 39).
+rusqlite.workspace = true
 # The resolver of `HickoryDns` (spec 12.6).
 hickory-resolver.workspace = true
 # The parse of a message into its index and part list (spec 10.2).
