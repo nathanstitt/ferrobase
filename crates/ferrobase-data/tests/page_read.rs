@@ -4,8 +4,8 @@
 use std::{cmp::Ordering, collections::BTreeSet, os::unix::fs::PermissionsExt, path::Path};
 
 use ferrobase_data::{
-    CollectionName, Database, Direction, Expr, Nulls, Op, Options, OrderTerm, PackageName, Page, PageAfter, Row, RowId, Scalar, Schema,
-    User, Value, page_after_range, test_id,
+    CollectionName, Database, Direction, Expr, Nulls, Op, Options, OrderError, OrderTerm, PackageName, Page, PageAfter, QueryError, Row,
+    RowId, Scalar, Schema, User, Value, page_after_range, test_id,
 };
 use serde_json::json;
 
@@ -361,10 +361,22 @@ fn a_start_that_does_not_fit_the_order_is_refused() {
     db.write(&alice(), vec![item("f1", &alice(), false, &[("rank", Value::Int(1))]), item("f2", &alice(), false, &[])]).unwrap();
     let order = [term("rank", Direction::Asc, Nulls::Last)];
     let start = |values: Vec<Scalar>| PageAfter { values, id: RowId::from(test_id("f1")) };
-    for values in [vec![], vec![Scalar::Text("1".into())], vec![Scalar::Int(1), Scalar::Int(2)], vec![Scalar::Real(1.5)]] {
-        let result = db.query_page(&alice(), &items(), None, &order, Some(&start(values.clone())), 10);
+    let two = [term("rank", Direction::Asc, Nulls::Last), term("label", Direction::Asc, Nulls::Last)];
+    let rank_kind = || OrderError::AfterKind { field: "rank".into() };
+    let cases = [
+        (&order[..], vec![], OrderError::AfterCount { terms: 1, values: 0 }),
+        (&order[..], vec![Scalar::Text("1".into())], rank_kind()),
+        (&order[..], vec![Scalar::Int(1), Scalar::Int(2)], OrderError::AfterCount { terms: 1, values: 2 }),
+        (&order[..], vec![Scalar::Real(1.5)], rank_kind()),
+        (&two[..], vec![Scalar::Int(1), Scalar::Int(2)], OrderError::AfterKind { field: "label".into() }),
+    ];
+    for (order, values, expected) in cases {
+        let result = db.query_page(&alice(), &items(), None, order, Some(&start(values.clone())), 10);
+        assert!(matches!(&result, Err(QueryError::InvalidOrder(error)) if *error == expected), "{values:?}: {result:?}");
         assert!(matches!(&result, Err(error) if error.code() == "invalid_order"), "{values:?}: {result:?}");
     }
+    let page = db.query_page(&alice(), &items(), None, &two, Some(&start(vec![Scalar::Int(1), Scalar::Null])), 10).unwrap();
+    assert_eq!(ids_of(&page.rows), [test_id("f2")]);
     let page = db.query_page(&alice(), &items(), None, &order, Some(&start(vec![Scalar::Int(1)])), 10).unwrap();
     assert_eq!(ids_of(&page.rows), [test_id("f2")]);
     let page = db.query_page(&alice(), &items(), None, &order, Some(&start(vec![Scalar::Null])), 10).unwrap();
@@ -448,11 +460,22 @@ fn scalars_keep_their_kind() {
         ],
     )
     .unwrap();
+    let rows = db.query(&alice(), &items(), None).unwrap().rows;
+    let every: BTreeSet<String> = ["k1", "k2", "k3", "k4"].into_iter().map(test_id).collect();
     let mut kinds = BTreeSet::new();
-    for field in ["rank", "score", "label", "done", "due", "kind", "parent"] {
-        let order = [term(field, Direction::Asc, Nulls::Last)];
+    let fields = ["rank", "score", "label", "done", "due", "kind", "parent"];
+    let orders = fields.into_iter().flat_map(|field| {
+        [term(field, Direction::Asc, Nulls::Last), term(field, Direction::Desc, Nulls::First)].map(|term| (field, [term]))
+    });
+    for (field, order) in orders {
         let pages = pages(&db, &alice(), None, &order, 1);
-        assert_eq!(ids_of(&all_rows(&pages)).len(), 4, "{field}");
+        let ids = ids_of(&all_rows(&pages));
+        let set: BTreeSet<String> = ids.iter().cloned().collect();
+        assert_eq!(set, every, "{order:?}");
+        assert_eq!(set.len(), ids.len(), "no id twice: {order:?}");
+        let mut expected = rows.clone();
+        expected.sort_by(|a, b| model_order(&order, a, b));
+        assert_eq!(ids, ids_of(&expected), "the order of the test's sort: {order:?}");
         for page in &pages[..pages.len() - 1] {
             let after = after_of(&order, &page.rows[0]);
             kinds.extend(after.values.iter().map(kind_of));
