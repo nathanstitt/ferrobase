@@ -833,8 +833,12 @@ fn sweep_drafts(data: &PackageData, gate: &ReconcileGate) -> Result<usize, DataE
         }
         match delete_draft(data, &draft.id, draft.version) {
             Ok(()) => deleted += 1,
-            // Another writer deleted it first, or it changed after the read: the next sweep reads it again.
-            Err(StoreError::Data(DataError::NotFound) | StoreError::DraftChanged) => {}
+            // Another writer deleted it first: nothing is left to do.
+            Err(StoreError::Data(DataError::NotFound)) => {}
+            // It changed after the read: the next sweep reads it again. The line shows a draft that changes at each sweep.
+            Err(StoreError::DraftChanged) => {
+                tracing::info!(event = "mail_draft_sweep_changed", id = draft.id.as_str(), "an orphan draft changed before its delete");
+            }
             Err(error) => {
                 tracing::warn!(event = "mail_draft_sweep_failed", code = %error, id = draft.id.as_str(), "an orphan draft was not deleted");
             }

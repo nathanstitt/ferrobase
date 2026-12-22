@@ -7,9 +7,11 @@
 //! `support` with a direct `members` row of each: `ann` an `owner`, the others `member`. The start reconcile makes the
 //! special folders of `support`. The messages are stored with `store_copy`, as the delivery and the drafts routes do.
 //!
-//! Test rules: no sleep, no poll, no time bound, no random input. Each "deleted" case has a twin that keeps the row.
+//! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD`, on a failure path only. Each "deleted" case has a twin that keeps the row.
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, test_id};
@@ -33,6 +35,8 @@ const STATES: &str = "mailproto/states";
 const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
 const LIMIT: u64 = 26_214_400;
 const T0: i64 = 1_800_000_000_000;
+/// The one time bound of a test, on a failure path only.
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 fn text(value: &str) -> Value {
     Value::Text(value.to_string())
@@ -369,4 +373,85 @@ async fn the_sweep_delete_refuses_a_changed_row() {
 
     delete_draft(&fx.system(), &test_id("d-bob"), version("d-bob")).expect("the twin: the current _version");
     assert!(!fx.kept("d-bob"));
+}
+
+/// A draft that changes between the read of the sweep and its delete stays (`DraftChanged`), and the sweep writes one
+/// `info` line `mail_draft_sweep_changed` with the id of the draft. The twin: the next run deletes the draft and writes
+/// no such line.
+#[tokio::test]
+async fn a_draft_that_changes_before_the_delete_is_logged_and_kept() {
+    let fx = fixture().await;
+    fx.draft("d-bob", &fx.bob).await;
+    fx.remove_member("bob");
+    let (system, draft) = (fx.system(), test_id("d-bob"));
+    let changed = Arc::new(AtomicUsize::new(0));
+    let hook_changed = Arc::clone(&changed);
+    fx.inst.reconcile_gate().set_sweep_hook(Arc::new(move |id: &str| {
+        if id == draft && hook_changed.fetch_add(1, Ordering::SeqCst) == 0 {
+            let found = system.get(MESSAGES, &draft).expect("the read").expect("the draft");
+            let fields = row(&[("snippet", text("a new snippet"))]);
+            system.update(MESSAGES, &draft, fields, Some(int_of(&found, "_version"))).expect("the draft changes");
+        }
+    }));
+
+    let (log, count) = ferrobase_testlog::capture_async(reconcile(&fx.inst, ReconcileReason::Hourly)).await;
+    let count = count.expect("the hourly run");
+    assert_eq!(count.drafts, 0, "the changed draft is not deleted: {count:?}");
+    assert!(fx.kept("d-bob"), "the changed draft stays");
+    assert!(!log.events.is_empty(), "the capture holds the events of the run");
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_draft_sweep_changed")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", log.events);
+    assert_eq!(lines[0].level, tracing::Level::INFO);
+    assert_eq!(lines[0].field("id"), Some(test_id("d-bob").as_str()));
+
+    let (log, count) = ferrobase_testlog::capture_async(reconcile(&fx.inst, ReconcileReason::Hourly)).await;
+    assert_eq!(count.expect("the hourly run").drafts, 1, "the twin: the next run deletes the draft");
+    assert!(!fx.kept("d-bob"));
+    assert!(log.events.iter().all(|event| event.field("event") != Some("mail_draft_sweep_changed")), "the twin: no line");
+}
+
+/// An `Hourly` request that waits behind a run is swept by the run of the `Changes` caller before it in the queue: that
+/// run covers both requests, so it sweeps although its own caller asked for no sweep. The first run (a `Changes` run,
+/// held by the test hook) does not sweep. The runs are 2: the `Hourly` caller gets the answer of the second run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_hourly_request_behind_a_run_is_swept() {
+    let fx = fixture().await;
+    fx.draft("d-bob", &fx.bob).await;
+    fx.remove_member("bob");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let hook_runs = Arc::clone(&runs);
+    fx.inst.reconcile_gate().set_hook(Arc::new(move || {
+        if hook_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = started.send(());
+            // A failure path only: the test sends the release.
+            let held = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+            assert!(held.is_ok(), "the release of the first run");
+        }
+        Ok(())
+    }));
+    let mut requests = fx.inst.reconcile_gate().requests();
+    let before = *requests.borrow();
+    let spawn = |reason: ReconcileReason| {
+        let inst = Arc::clone(&fx.inst);
+        ferrobase_spawn::spawn(async move { reconcile(&inst, reason).await })
+    };
+    let first = spawn(ReconcileReason::Changes);
+    tokio::time::timeout(HANG_GUARD, started_rx.recv()).await.expect("the first run starts").expect("the hook");
+    let changes = spawn(ReconcileReason::Changes);
+    tokio::time::timeout(HANG_GUARD, requests.wait_for(|made| *made >= before + 2)).await.expect("the request").expect("the watch");
+    let hourly = spawn(ReconcileReason::Hourly);
+    tokio::time::timeout(HANG_GUARD, requests.wait_for(|made| *made >= before + 3)).await.expect("the request").expect("the watch");
+    release.send(()).expect("the release");
+
+    let first = tokio::time::timeout(HANG_GUARD, first).await.expect("the first call ends").expect("no panic").expect("the run");
+    assert_eq!(first.drafts, 0, "the twin: the first run had no sweep request");
+    let changes = tokio::time::timeout(HANG_GUARD, changes).await.expect("the call ends").expect("no panic").expect("the run");
+    let hourly = tokio::time::timeout(HANG_GUARD, hourly).await.expect("the call ends").expect("no panic").expect("the run");
+    assert_eq!(changes.drafts, 1, "the run of the Changes caller sweeps for the Hourly request: {changes:?}");
+    assert_eq!(hourly.drafts, 1, "the Hourly caller gets the answer of that run: {hourly:?}");
+    assert!(!fx.kept("d-bob"), "the orphan draft is deleted");
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the two waiting calls share one run");
 }
