@@ -115,6 +115,7 @@ fn count_body(count: ReconcileCount) -> serde_json::Value {
         "removed": count.removed,
         "moved": count.moved,
         "counters": count.counters,
+        "drafts": count.drafts,
     })
 }
 

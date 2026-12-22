@@ -172,7 +172,7 @@ fn the_route_is_for_managers() {
     let manager_session = server.sign_in(&manager);
     let answer = server.call("POST", RECONCILE, &[("Authorization", &manager_session.bearer())], "");
     assert_eq!(answer.status, 200, "{}", answer.body);
-    let expected = json!({"profiles": 2, "mailboxes": 2, "added": 0, "removed": 0, "moved": 0, "counters": 0});
+    let expected = json!({"profiles": 2, "mailboxes": 2, "added": 0, "removed": 0, "moved": 0, "counters": 0, "drafts": 0});
     assert_eq!(answer.json(), expected);
 
     let member_session = server.sign_in(&member);
