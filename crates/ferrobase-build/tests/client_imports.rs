@@ -121,6 +121,9 @@ fn package(root: &Path, name: &str, schema: bool, peers: &[&str]) -> ClientPacka
         native_modules: Vec::new(),
         schema: schema.then(|| "schema.ts".into()),
         required_peers: peers.iter().map(|p| (*p).to_string()).collect(),
+        optional_peers: Vec::new(),
+        slot_types: BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: BTreeMap::new(),
         config_bools: Vec::new(),
     }

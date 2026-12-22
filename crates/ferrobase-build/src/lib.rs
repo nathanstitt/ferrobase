@@ -40,7 +40,7 @@ mod text;
 mod uniwind;
 mod web;
 
-pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, companion_link};
+pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::{BuildError, CrossPackageImport, FailedBuild, NativeModuleReason};

@@ -784,6 +784,23 @@ fn client_package_of(app: &Path, package: &Package) -> Option<ferrobase_build::C
         native_modules: manifest.native_modules.clone(),
         schema: manifest.schema.clone(),
         required_peers: manifest.required_peers().into_iter().map(str::to_string).collect(),
+        optional_peers: {
+            let mut peers = manifest.optional_peers.clone();
+            peers.sort();
+            peers
+        },
+        slot_types: client.slot_types.clone(),
+        slots: client
+            .slots
+            .iter()
+            .flat_map(|(slot, entries)| {
+                entries.iter().map(|entry| ferrobase_build::ClientSlotEntry {
+                    slot: slot.clone(),
+                    module: entry.module.clone(),
+                    order: entry.order,
+                })
+            })
+            .collect(),
         help_tokens: client.help_tokens.iter().map(|(token, source)| (token.clone(), full_key(&source.setting))).collect(),
         config_bools: manifest.config.iter().filter(|(_, key)| key.key_type == ConfigType::Bool).map(|(key, _)| full_key(key)).collect(),
     })

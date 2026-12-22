@@ -68,6 +68,9 @@ fn package(app: &Path, name: &str, modules: &[&str]) -> ClientPackage {
         native_modules: modules.iter().map(ToString::to_string).collect(),
         schema: None,
         required_peers: Vec::new(),
+        optional_peers: Vec::new(),
+        slot_types: BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: BTreeMap::new(),
         config_bools: Vec::new(),
     }
