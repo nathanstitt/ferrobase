@@ -96,9 +96,8 @@ impl CallerCheck for Switch {
 }
 
 /// The fake bearer check: it knows the tokens `alice-token`, `alice-read` (read only), `alice-write` (write only),
-/// `alice-marked` (an
-/// impersonation session with a mark) and `bob-token`. It counts the tokens that it checked and the failures that Rust
-/// refused before the check.
+/// `alice-marked` (an impersonation session with a mark) and `bob-token`. It counts the tokens that it checked and the
+/// failures that Rust refused before the check.
 struct Tokens {
     known: BTreeMap<&'static str, (Arc<Switch>, Option<CommitMark>)>,
     asked: AtomicUsize,

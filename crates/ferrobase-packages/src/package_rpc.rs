@@ -314,7 +314,7 @@ impl CallerDb {
     fn may_read(&self) -> Result<(), RustRpcError> {
         match RouteScopes::lacking(self.call.identity.scopes, ScopeNeed::Read) {
             None => Ok(()),
-            Some(_) => Err(RustRpcError::new("insufficient_scope", "the token of this call may not read")),
+            Some(_) => Err(RustRpcError::new("insufficient_scope", "the token of this call has no scope read")),
         }
     }
 

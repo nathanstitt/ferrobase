@@ -302,6 +302,9 @@ async fn an_admin_only_token_reads_no_admin_data() {
     assert_eq!(users.status, 200, "the twin: {users:?}");
     let created = auth.http().with_bearer(&both.token).post("/api/auth/admin/users", &invite).await;
     assert_eq!(created.status, 200, "the twin of R40: {created:?}");
+    let invited = created.json()["user"]["id"].as_str().expect("the id of the invited user").to_string();
+    let again = auth.http().with_bearer(&both.token).post(&format!("/api/auth/admin/users/{invited}/invite"), &json!({})).await;
+    assert_eq!(again.status, 200, "the twin of R41: {again:?}");
 }
 
 /// The request of the route `info` with the bearer `client`, on the target `target` (a user id) or the session
