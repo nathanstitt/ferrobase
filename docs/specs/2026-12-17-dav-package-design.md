@@ -941,6 +941,22 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - Optional keys where section 9 is silent: `parent.name`, `parent.description`, `parent.color`, `parent.timezone`, `parent.order` and `parent.members` of a calendar or an address book, and `items.members` of a file entry. An entry has at most 4 aliases.
   - The private tables are six (section 6.1). `_dav_walks`, `_dav_walk_folders`, `_dav_copies` and `_dav_sync_names` are new. The JS job runner fails a job of a Rust package (`job_unknown`), so `dav` keeps its durable work in its own tables, and `start` resumes it.
   - The `drive` package has no `ferrobase.packages` line in `example/package.json`: that key is for Rust and npm packages. A JS package in `example/packages` is found by its directory.
+- dav-3: in progress (plan `docs/plans/2026-12-18-dav-3.md`). The decisions of the plan and of its build, where they differ from the text above or add to it:
+  - `calcard` 0.3.14 is vendored in `vendor/calcard` under its MIT option, without `resources/` (owner answer 1 of 2026-12-21), with no local change (owner answer 2). The feature `jmap` is on: with it off, the crate gives two `dead_code` warnings, and CI denies warnings (controller ruling of Task 1).
+  - The gaps of `calcard` (plan ruling 3), each pinned by a test on the unchanged copy (`crates/ferrobase-pkg-dav/tests/calcard_gaps.rs`); `dav` does the correct work in its own code:
+    - G1: `expand_dates` has no time window, and each walked instance counts toward `limit`. `caldav/series.rs` cuts UNTIL to the window end.
+    - G2: a VTIMEZONE resolves only by its TZID, `X-LIC-LOCATION` or a Microsoft id; its rules are not read. `dav` matches a custom zone by fingerprint (plan ruling 5).
+    - G3: an RRULE that does not parse is text (one instance, no error); one that does not validate gives an error and no instance. `dav` refuses both at PUT.
+    - G4: an override that matches no instance is appended. `dav` keeps an override only when it overlaps the window.
+    - G5: the ranges of BYSETPOS and of the BYDAY number for DAILY and YEARLY are `TODO`s of the crate. Pinned: `BYSETPOS=366` and `BYDAY=53MO` (YEARLY) validate; `BYSETPOS=367`, `BYDAY=54MO` and `FREQ=DAILY;BYYEARDAY=366` do not.
+    - G6: VJOURNAL parses. `dav` refuses it at PUT.
+    - G7: UNTIL in UTC is compared with the local time of DTSTART as if it were UTC. `caldav/series.rs` puts UNTIL in the zone of DTSTART first.
+    - G8: an override is matched by (SEQUENCE, RECURRENCE-ID). `caldav/series.rs` matches by RECURRENCE-ID only.
+    - G9: a local DTSTART in a DST gap or overlap is an error; RDATE and EXDATE there are dropped. `caldav/series.rs` applies plan ruling P5.
+    - G10: a DATE-TIME event with no DTEND and no DURATION ends at 23:59:59. `dav` uses `end = start`.
+    - G11: EXDATE and overrides do not apply to an RDATE; RDATEs do not count toward `limit`. Done in `caldav/series.rs`.
+    - G12: after a THISANDFUTURE override, later EXDATE and RECURRENCE-ID values do not match. Done in `caldav/series.rs`.
+    - G13: a VTODO with DUE only ends at 23:59:59. `caldav/expand.rs` uses the VTODO table of RFC 4791 9.9.
   - A claim is made for the aliases of each value that passes the shape check. The alias of an entry that the schema check leaves out answers 404 after sign-in. A browser `GET` with no `Authorization` still gets the web shell.
   - `dav_mapping_invalid` is one line for each left-out entry in a generation (two lines for two entries of one name). `members.user` must be the first field of an index.
   - A `set` key of a hook must be a column of the object collection that the entry does not map, read from `collection_def`. Else the call is `dav_hook_failed`. A hook refusal with a status other than 403, 409 or 507 is a 500 that keeps the code `dav_hook_refused` and the reason.

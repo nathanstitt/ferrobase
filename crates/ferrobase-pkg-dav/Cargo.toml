@@ -47,6 +47,8 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# The gaps of the vendored iCalendar crate (tests/calcard_gaps.rs). Task 4 of dav-3 makes it a dependency.
+calcard.workspace = true
 # The hash of the vendored copy (tests/vendored.rs).
 sha2.workspace = true
 # A context of the package on a real database (tests/decl.rs).
