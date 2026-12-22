@@ -15,7 +15,10 @@ use std::{
 use ipnet::IpNet;
 use serde::Deserialize;
 
-use crate::keys::{KEYS, refused};
+use crate::{
+    build_key::MAX_SEAL_MB,
+    keys::{KEYS, refused},
+};
 
 /// The name of the settings file in the root directory.
 pub const SETTINGS_FILE: &str = "router.toml";
@@ -204,7 +207,8 @@ pub struct BuildsSettings {
     pub keep_days: u64,
     /// `builds.concurrency`: the most builds and package jobs at one time.
     pub concurrency: usize,
-    /// `builds.maxMb`: the largest sum of the file sizes of a build, in MiB; the seal refuses a larger tree.
+    /// `builds.maxMb`: the largest sum of the file sizes of a build, in MiB, at most `MAX_SEAL_MB`; the seal refuses a
+    /// larger tree.
     pub max_mb: u64,
     /// `builds.pids`: `pids.max` of the cgroup of a job; `shards.pids` when absent.
     pub pids: Option<u64>,
@@ -691,10 +695,19 @@ fn builds_settings(file: FileBuilds, shards: &ShardsSettings) -> Result<BuildsSe
         seconds: positive("builds.seconds", file.seconds.unwrap_or(DEFAULT_BUILD_SECONDS))?,
         keep_days: positive("builds.keepDays", file.keep_days.unwrap_or(DEFAULT_BUILD_KEEP_DAYS))?,
         concurrency: positive("builds.concurrency", file.concurrency.unwrap_or(DEFAULT_BUILD_CONCURRENCY))?,
-        max_mb: positive("builds.maxMb", file.max_mb.unwrap_or(DEFAULT_BUILD_MAX_MB))?,
+        max_mb: at_most("builds.maxMb", positive("builds.maxMb", file.max_mb.unwrap_or(DEFAULT_BUILD_MAX_MB))?, MAX_SEAL_MB)?,
         pids: file.pids.map(|value| positive("builds.pids", value)).transpose()?.or(shards.pids),
         cpu: file.cpu.map(|value| positive("builds.cpu", value)).transpose()?.or(shards.cpu),
     })
+}
+
+/// `value` when it is not above `most` (the root helper refuses more).
+fn at_most(key: &str, value: u64, most: u64) -> Result<u64, SettingsError> {
+    if value <= most {
+        Ok(value)
+    } else {
+        Err(SettingsError::BadValue { key: key.to_string(), reason: format!("it must be at most {most}") })
+    }
 }
 
 /// `value` when it is above 0.

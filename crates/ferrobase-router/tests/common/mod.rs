@@ -17,9 +17,34 @@ pub fn ferrobase_bin() -> PathBuf {
 /// arguments of a form; the script does not read them.
 pub fn fake_bin(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    by_child("umask 077 && cat > \"$1\" && chmod 700 \"$1\"", &[path.as_os_str()], format!("#!/bin/sh\n{body}\n").as_bytes());
     path
+}
+
+/// Copies the binary `from` to `to` with the mode `mode` (octal text, for example `"755"`), as [`fake_bin`] does.
+pub fn copy_bin(from: &Path, to: &Path, mode: &str) {
+    by_child("cat \"$1\" > \"$2\" && chmod \"$3\" \"$2\"", &[from.as_os_str(), to.as_os_str(), std::ffi::OsStr::new(mode)], b"");
+}
+
+/// Runs `/bin/sh -c script` with the arguments `args` and the input `input`, and checks that it passed.
+///
+/// A test writes each file that it runs in a child process, not in its own process. The other threads of the test
+/// process start children all the time. A child started while this process holds the file open for a write keeps that
+/// descriptor until its `exec`, and an `exec` of the file in that time fails with `ETXTBSY`. A probe saw 95 of 2000
+/// such starts fail (fix round 2). The descriptor of a child writer is in no other process.
+fn by_child(script: &str, args: &[&std::ffi::OsStr], input: &[u8]) {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "/bin/sh -c {script}: {status}");
 }
 
 /// Makes each directory below `dir` writable again (0700), with no follow of a link: a seal locks a build (0555), and a

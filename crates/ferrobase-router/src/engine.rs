@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
-    build_key::{BuildKey, BuildName, FIRST_DELETE_NUMBER, MAX_SEAL_ENTRIES, SealedBuild, is_build_id},
+    build_key::{BuildKey, BuildName, FIRST_DELETE_NUMBER, MAX_SEAL_ENTRIES, MAX_SEAL_MB, SealedBuild, is_build_id},
     cgroup::CgroupRoot,
     child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
     forms::{Layout, SpawnForm, child_spec},
@@ -69,6 +69,9 @@ pub(crate) struct Engine {
     /// A gate that each seal waits on after it marked its slot busy (a test seam).
     #[cfg(feature = "test-support")]
     seal_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// A lower bound of the entries of a sealed tree than [`MAX_SEAL_ENTRIES`] (a test seam).
+    #[cfg(feature = "test-support")]
+    seal_entries: Option<usize>,
 }
 
 /// The lock of a table: a panic of another holder does not stop the engine.
@@ -106,6 +109,28 @@ impl Engine {
             start_fault: None,
             #[cfg(feature = "test-support")]
             seal_gate: None,
+            #[cfg(feature = "test-support")]
+            seal_entries: None,
+        }
+    }
+
+    /// This engine with a lower bound of the entries of a sealed tree (a test seam of the feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_seal_entries(mut self, most: usize) -> Engine {
+        self.seal_entries = Some(most.min(MAX_SEAL_ENTRIES));
+        self
+    }
+
+    /// The most entries of a sealed tree: [`MAX_SEAL_ENTRIES`] in production.
+    fn seal_entries(&self) -> usize {
+        #[cfg(feature = "test-support")]
+        {
+            self.seal_entries.unwrap_or(MAX_SEAL_ENTRIES)
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            MAX_SEAL_ENTRIES
         }
     }
 
@@ -311,8 +336,14 @@ impl Engine {
     /// that name exists (an equal tree). While a child of the slot of `MakeBuildDir { n, slot }`
     /// lives, the seal is `busy` (security review, fix 4): no process of the job may still write in the tree. A tree whose
     /// file sizes (at the lock) add up to more than `max_mb` MiB, or with more than [`MAX_SEAL_ENTRIES`] entries, is
-    /// `limit`; a file that gives more or fewer bytes than its size at the lock is `bad_path` (fix round 1, I1).
+    /// `limit`; a file that gives more or fewer bytes than its size at the lock is `bad_path` (fix round 1, I1). A
+    /// `max_mb` above [`MAX_SEAL_MB`] is `limit` before any step.
     pub async fn seal_build(&self, n: u32, max_mb: u64) -> Result<SealedBuild, PrivError> {
+        // The router gives `max_mb`; the helper (root) takes no more than its own cap (fix round 2).
+        if max_mb > MAX_SEAL_MB {
+            return Err(PrivError::Code(Code::Limit));
+        }
+        let bounds = SealBounds::of(max_mb, self.seal_entries());
         // The slot of the build is busy for the whole seal: no job starts on it and opens a file of a part that is not
         // locked yet (fix round 2, N2).
         let slot = {
@@ -328,7 +359,7 @@ impl Engine {
         };
         self.seal_gate(n).await;
         let (root, ids, owner) = (Arc::clone(&self.root), self.ids, self.root_ids());
-        let sealed = joined(ferrobase_spawn::spawn_blocking(move || seal(&root, &ids, owner, n, max_mb)).await);
+        let sealed = joined(ferrobase_spawn::spawn_blocking(move || seal(&root, &ids, owner, n, bounds)).await);
         let mut table = lock(&self.table);
         if let Some(slot) = slot {
             table.slots.remove(&slot);
@@ -407,7 +438,7 @@ fn builds_dir(root: &OwnedFd, ids: &UidMap) -> Result<OwnedFd, PrivError> {
 }
 
 /// The seal of `builds/tmp-<n>/` with the owner `owner` and the bound `max_mb` of the file sizes.
-fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, max_mb: u64) -> Result<SealedBuild, PrivError> {
+fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: SealBounds) -> Result<SealedBuild, PrivError> {
     let builds = builds_dir(root, ids)?;
     let name = format!("tmp-{n}");
     let dir = fsat::open_dir(&builds, OsStr::new(&name)).map_err(|_| PrivError::Code(Code::BadPath))?;
@@ -418,7 +449,7 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, max_mb: u64) ->
     // Each directory is locked (of root, 0555) before its entries are listed: a process of the job can then add no
     // entry to a part that is sealed (security review, fix 4). A refused tree stays locked; `DeleteBuild` removes it.
     let mut entries = Vec::new();
-    seal_tree(&dir, owner, 0, b"", &mut entries, &mut SealBounds::of(max_mb))?;
+    seal_tree(&dir, owner, 0, b"", &mut entries, &mut bounds)?;
     let bytes = match fsat::read_at(&dir, OsStr::new(BUILD_JSON), MAX_BUILD_JSON) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(PrivError::Code(Code::BadName)),
@@ -487,12 +518,13 @@ fn tree_id(entries: &mut [TreeEntry]) -> String {
 struct SealBounds {
     max_bytes: u64,
     bytes: u64,
+    max_entries: usize,
 }
 
 impl SealBounds {
-    /// The bounds of a seal with `builds.maxMb` = `max_mb`.
-    fn of(max_mb: u64) -> SealBounds {
-        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0 }
+    /// The bounds of a seal with `builds.maxMb` = `max_mb` and at most `max_entries` entries.
+    fn of(max_mb: u64, max_entries: usize) -> SealBounds {
+        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0, max_entries }
     }
 
     /// Adds a file of `size` bytes; `limit` when the sum passes the bound.
@@ -539,7 +571,7 @@ fn joined_path(prefix: &[u8], name: &OsStr) -> Vec<u8> {
 /// file 0444 and each directory the same way. A link, a hard-linked file or a special file is `bad_path`. Each file is
 /// changed through its own descriptor, opened with `O_NOFOLLOW | O_NONBLOCK` and checked again; after the lock its
 /// bytes are hashed through that descriptor into `entries` (with the path below `prefix`), each directory too. A tree
-/// over `bounds` or with more than [`MAX_SEAL_ENTRIES`] entries is `limit`.
+/// over `bounds` (its bytes or its entries) is `limit`.
 fn seal_tree(
     dir: &OwnedFd,
     owner: (u32, u32),
@@ -553,10 +585,11 @@ fn seal_tree(
     }
     fsat::chown_fd(dir, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
     fsat::chmod_fd(dir, 0o555).map_err(|error| io_code("sealBuild", &error))?;
-    let names = fsat::names(dir).map_err(|error| io_code("sealBuild", &error))?;
-    if entries.len().saturating_add(names.len()) > MAX_SEAL_ENTRIES {
+    // The read of the names stops at the bound: a directory with very many names is refused before it fills memory.
+    let room = bounds.max_entries.saturating_sub(entries.len());
+    let Some(names) = fsat::names_at_most(dir, room).map_err(|error| io_code("sealBuild", &error))? else {
         return Err(PrivError::Code(Code::Limit));
-    }
+    };
     for name in names {
         let name = fsat::os(&name);
         let Some(found) = fsat::facts_at(dir, name).map_err(|error| io_code("sealBuild", &error))? else { continue };

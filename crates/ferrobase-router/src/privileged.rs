@@ -340,6 +340,13 @@ impl Direct {
         Ok(Direct { engine: Engine::new(root.to_path_buf(), root_fd, ids, layout, cgroup, timer, events) })
     }
 
+    /// This `Direct` mode with a lower bound of the entries of a sealed tree (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_seal_entries(self, most: usize) -> Direct {
+        Direct { engine: self.engine.with_seal_entries(most) }
+    }
+
     /// The events of the children, for a test of the order of the steps.
     #[cfg(feature = "test-support")]
     #[must_use]

@@ -44,7 +44,7 @@ use tokio::{
 };
 
 use crate::{
-    common::{MINIMAL, ferrobase_bin, private_dir, private_dir_in},
+    common::{MINIMAL, copy_bin, ferrobase_bin, private_dir, private_dir_in},
     helper::{Conn, code},
     root_harness::{PROXY_ENV, PROXY_READY, PROXY_TEST, SHARDS_ENV, SHARDS_TEST},
 };
@@ -171,8 +171,7 @@ impl RootHelper {
         std::fs::create_dir(&bin_dir).unwrap();
         std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = bin_dir.join("ferrobase");
-        std::fs::copy(ferrobase_bin(), &bin).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        copy_bin(&ferrobase_bin(), &bin, "755");
         let root = parent.path().join("root");
         let cgroup = test_cgroup(parent.path());
         let args = HelperArgs {

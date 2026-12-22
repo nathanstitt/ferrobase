@@ -17,7 +17,7 @@ use std::{
 
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
-    build_key::{BuildKey, BuildName, MAX_SEAL_ENTRIES},
+    build_key::{BuildKey, BuildName, MAX_SEAL_ENTRIES, MAX_SEAL_MB},
     builds::{BUILD_FAILED, BuildError, BuildEvent, Builds, KILL_GRACE},
     cgroup::Limits,
     forms::SpawnForm,
@@ -780,6 +780,54 @@ async fn b10_the_seal_bounds_the_entries_of_a_tree() {
     }
     let over = world.privileged.seal_build(1, world.settings.builds.max_mb).await;
     assert!(matches!(over, Err(PrivError::Code(Code::Limit))), "{over:?}");
+}
+
+/// B14 (fix round 2): the helper does not take a `maxMb` above `MAX_SEAL_MB` from the router: `limit`, and the tree is
+/// not read (it stays `tmp-<n>`). The twin: `MAX_SEAL_MB` itself seals. `builds.maxMb` above it does not parse.
+#[tokio::test]
+async fn b14_the_helper_caps_the_max_mb_of_a_seal() {
+    let world = World::start(Setup::new(Mode::Helper)).await;
+    world.privileged.make_build_dir(1, 0).await.unwrap();
+    let dir = world.root.join("builds/tmp-1");
+    std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {}}).to_string()).unwrap();
+    let over = world.privileged.seal_build(1, MAX_SEAL_MB + 1).await;
+    assert!(matches!(over, Err(PrivError::Code(Code::Limit))), "{over:?}");
+    assert_eq!(world.build_dirs(), ["tmp-1".to_string()].into_iter().collect());
+    assert_eq!(mode_of(&dir), 0o700, "a refused request locks nothing");
+    let key = world.privileged.seal_build(1, MAX_SEAL_MB).await.unwrap().key;
+    assert_eq!(world.build_dirs(), [key.to_string()].into_iter().collect());
+
+    let text = |max: u64| {
+        format!(
+            "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"/usr/local/bin/ferrobase\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[builds]\nmaxMb = {max}\n"
+        )
+    };
+    assert!(RouterSettings::parse(world.root.clone(), &text(MAX_SEAL_MB + 1)).is_err());
+    assert_eq!(RouterSettings::parse(world.root.clone(), &text(MAX_SEAL_MB)).unwrap().builds.max_mb, MAX_SEAL_MB);
+}
+
+/// B15 (fix round 2): the seal stops the read of a directory at the entry bound (lowered to 10 through the test seam,
+/// so that no test makes millions of files): 11 entries are `limit`. The twin: 10 entries seal.
+#[tokio::test]
+async fn b15_the_seal_stops_at_the_entry_bound() {
+    let world = World::start(Setup::new(Mode::Direct)).await;
+    let direct = Direct::with(&world.root, &world.settings.ferrobase_bin, None, Arc::clone(&world.timer)).unwrap().with_seal_entries(10);
+    let direct = Privileged::Direct(direct);
+    for (n, files, sealed) in [(1, 10, false), (2, 9, true)] {
+        direct.make_build_dir(n, 0).await.unwrap();
+        let dir = world.root.join("builds").join(format!("tmp-{n}"));
+        std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {"n": n}}).to_string()).unwrap();
+        for i in 0..files {
+            std::fs::write(dir.join(format!("f{i}")), format!("{i}")).unwrap();
+        }
+        let result = direct.seal_build(n, world.settings.builds.max_mb).await;
+        if sealed {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(PrivError::Code(Code::Limit))), "{} entries: {result:?}", files + 1);
+            direct.delete_build(BuildName::Tmp(n)).await.unwrap();
+        }
+    }
 }
 
 /// B11 (fix round 1, I1): the hash of a file of a seal reads exactly the size of the lock: a file that gives more bytes

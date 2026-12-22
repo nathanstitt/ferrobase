@@ -155,16 +155,29 @@ pub fn facts_at(dir: impl AsFd, name: &OsStr) -> io::Result<Option<Facts>> {
 ///
 /// The error of the system.
 pub fn names(fd: &OwnedFd) -> io::Result<Vec<CString>> {
+    Ok(names_at_most(fd, usize::MAX)?.unwrap_or_default())
+}
+
+/// The names of the entries of the directory `fd` (not `.` and `..`), or `None` when it has more than `most`: the read
+/// stops at the first name over `most`, so a directory with very many entries takes no more memory than `most` names.
+///
+/// # Errors
+///
+/// The error of the system.
+pub fn names_at_most(fd: &OwnedFd, most: usize) -> io::Result<Option<Vec<CString>>> {
     let mut dir = Dir::from_fd(fd.try_clone()?).map_err(io_error)?;
     let mut out = Vec::new();
     for entry in dir.iter() {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
         if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            if out.len() >= most {
+                return Ok(None);
+            }
             out.push(name.to_owned());
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The text of a C string name, for a plan or a log line.

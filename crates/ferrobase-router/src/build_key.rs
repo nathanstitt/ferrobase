@@ -28,6 +28,10 @@ pub const FIRST_DELETE_NUMBER: u32 = 1 << 31;
 /// app has some thousands; the bound keeps the walk and the list of hashes of the seal small.
 pub const MAX_SEAL_ENTRIES: usize = 200_000;
 
+/// The largest `maxMb` of a `SealBuild` that the helper takes (64 GiB); a larger one is `limit`. The router sends
+/// `builds.maxMb`, but the helper runs as root and does not let the less trusted router make it hash for ever.
+pub const MAX_SEAL_MB: u64 = 65_536;
+
 /// True when `text` has `len` characters of lower hex.
 fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
