@@ -578,7 +578,7 @@ The web app writes the index columns (a title, a start), not the raw text. Then 
 
 ### 17.3 The ctag
 
-`getctag` of a calendar or an address book is the largest of: the newest `_seq` of the rows of the scope, the newest `seq` of the departures of the scope, and the `_seq` of the parent row. Two reads of an index. The value is opaque: `"<database id>-<seq>"`. A file folder has a `getctag` of the same form (dav-2).
+`getctag` of a calendar or an address book is the largest of: the newest `_seq` of the rows of the scope, the newest `seq` of the departures of the scope, the `_seq` of the parent row, and the horizon of the scope. Two reads of an index and one read of `_horizons`. The horizon is in the ctag because after a change with no sequence number (a migration, an uninstall), the rows keep their old `_seq`; only the number of the database and the horizon move. A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT for each client. The value is opaque: `"<database id>-<seq>"`. A file folder has a `getctag` of the same form (dav-2).
 
 The reads of the ctag and of the `sync-token` property have full authority, so a change of a row that the user cannot read also changes the user's ctag. It shows only that something changed, never a name or an id.
 

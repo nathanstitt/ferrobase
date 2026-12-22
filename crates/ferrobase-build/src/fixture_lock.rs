@@ -6,7 +6,8 @@
 //! shared on its own open file (`File::try_lock_shared`, which is flock(2) on macOS and Linux). The tests only read the
 //! tree, so the tests of many processes (cargo-nextest runs each test in its own process) hold the shared lock at one
 //! time, and the exclusive lock of the shell excludes them all. A holder that ends, also by kill -9, frees its lock at
-//! once: no stale lock is ever taken over. A held lock is refused (no wait). The file holds a line `<pid> <what>` of each
+//! once: no stale lock is ever taken over. A holder that lives unlocks with `ferrobase_spawn::FileLock`, so a child that
+//! holds a copy of the descriptor does not keep the lock. A held lock is refused (no wait). The file holds a line `<pid> <what>` of each
 //! holder, for the message only: the shell writes its line over the file, each reader adds its line. The tests of one
 //! process share one open file of the lock: the first holder takes it, the last one frees it.
 use std::{
@@ -18,8 +19,10 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+use ferrobase_spawn::FileLock;
+
 /// The open lock file of each lock that this process holds, with its count of holders.
-static HOLDERS: Mutex<Option<HashMap<PathBuf, (usize, File)>>> = Mutex::new(None);
+static HOLDERS: Mutex<Option<HashMap<PathBuf, (usize, FileLock)>>> = Mutex::new(None);
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -63,7 +66,7 @@ fn refusal(path: &Path, file: &mut File, what: &str) -> String {
 }
 
 /// Takes the lock `path` with no wait and writes the owner into it.
-fn take(path: &Path, what: &str) -> Result<File, String> {
+fn take(path: &Path, what: &str) -> Result<FileLock, String> {
     let io = |action: &str, error: std::io::Error| format!("error: cannot {action} the lock file {}: {error}", path.display());
     if path.is_dir() {
         return Err(format!("error: the lock file {} is a directory (a lock of an older protocol): delete it", path.display()));
@@ -77,11 +80,13 @@ fn take(path: &Path, what: &str) -> Result<File, String> {
         Err(TryLockError::WouldBlock) => return Err(refusal(path, &mut file, what)),
         Err(TryLockError::Error(error)) => return Err(io("lock", error)),
     }
+    // An error of the write below drops the guard, which unlocks.
+    let lock = FileLock::held(file);
     // Other readers can hold the lock now: each one adds its own line and none removes a line. The shell, which takes
     // the lock only when no reader holds it, writes the file new.
-    file.seek(SeekFrom::End(0)).map_err(|e| io("write", e))?;
-    file.write_all(format!("{} {what}\n", std::process::id()).as_bytes()).map_err(|e| io("write", e))?;
-    Ok(file)
+    (&*lock).seek(SeekFrom::End(0)).map_err(|e| io("write", e))?;
+    (&*lock).write_all(format!("{} {what}\n", std::process::id()).as_bytes()).map_err(|e| io("write", e))?;
+    Ok(lock)
 }
 
 /// Holds the lock `path` for this process (`what` names the holder in the file).
@@ -107,7 +112,7 @@ impl Drop for Held {
         let Some((count, _)) = holders.get_mut(&self.file) else { return };
         *count -= 1;
         if *count == 0 {
-            // The close of the file frees the lock.
+            // The drop of the guard unlocks before the close, so a child's copy of the descriptor cannot keep the lock.
             holders.remove(&self.file);
         }
     }

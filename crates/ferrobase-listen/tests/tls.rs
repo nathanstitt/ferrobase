@@ -496,8 +496,8 @@ async fn implicit_tls_reaches_the_handler() {
     assert_eq!(listener.counts().closed_handshake, 1);
 }
 
-/// The directive of the binary for the target `rustls` (`capped` in crates/ferrobase/src/main.rs, and the delivery
-/// filter of ferrobase-log): rustls writes `warn` lines with bytes of the client.
+/// A copy of the level of the target `rustls` in the binary (`error`, from the hold table `ferrobase_log::held`), as
+/// an `EnvFilter` directive; it is not the binary's hold layer itself. rustls writes `warn` lines with bytes of the client.
 const BINARY_FILTER: &str = "trace,rustls=error";
 
 /// A shared buffer that the log subscriber of a test writes to.

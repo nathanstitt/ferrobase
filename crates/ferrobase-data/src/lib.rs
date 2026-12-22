@@ -60,7 +60,7 @@ pub use database::{
     MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OldRow, Op, OpenError, OperationError, Options, QueryError, Readers,
     RequestFault, Resume, ResumeRefusal, RowLimits, RowLimitsInvalid, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport,
     UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file,
-    ensure_backup_owner_id, replace_backup_owner_id, replace_database_id, replace_database_id_in, timer_is_held,
+    ensure_backup_owner_id, raise_unstamped, replace_backup_owner_id, replace_database_id, replace_database_id_in, timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};

@@ -181,7 +181,8 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
 # The capture of the log events of `tests/stack_traces.rs`, with their fields.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
-# The unit tests of the binary send a record of the `log` bridge (the form in which `rustls` logs) through its subscriber.
+# The unit tests of the binary send records of the `log` bridge (the form in which `rustls` and `tungstenite` log)
+# through its subscriber.
 tracing-log = "0.2"
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }

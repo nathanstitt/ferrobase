@@ -264,7 +264,7 @@ fn a_query_of_a_dependent_collection_gives_the_rows_of_the_model_for_each_user_w
         let user = user(&format!("u{u}"));
         let snapshot = db.query(&user, &notes(), None).unwrap();
         assert_eq!(snapshot.rows, model_notes(&data, &user, None), "{}", user.id);
-        assert_eq!(snapshot.seq, 0);
+        assert_eq!(snapshot.seq, 1, "the load by raw SQL moved the number up by 1, with no commit");
         if u == 4 {
             assert!(snapshot.rows.is_empty(), "a user who is a member of no project sees no note");
         } else {
@@ -419,13 +419,13 @@ fn note_id(n: u64) -> String {
     test_id(&format!("n{n:06}"))
 }
 
-/// The state at seq `s`: commit k (1..=s) added note k to `project_after(k)` and moved alice's member
+/// The state at seq `s`: commit k (base + 1..=s) added note k to `project_after(k)` and moved alice's member
 /// row to that project. So alice sees exactly the notes k <= s of the parity of s, and note s is one
 /// of them. `snapshot` must be exactly that state, restricted to `among` when given.
-fn assert_state_at_seq(snapshot: &Snapshot, among: Option<&BTreeSet<u64>>) {
+fn assert_state_at_seq(snapshot: &Snapshot, base: u64, among: Option<&BTreeSet<u64>>) {
     let s = snapshot.seq;
     let expected: Vec<String> =
-        (1..=s).filter(|k| k % 2 == s % 2).filter(|k| among.is_none_or(|ids| ids.contains(k))).map(note_id).collect();
+        (base + 1..=s).filter(|k| k % 2 == s % 2).filter(|k| among.is_none_or(|ids| ids.contains(k))).map(note_id).collect();
     assert_eq!(row_ids(snapshot), expected, "seq {s}");
     for row in &snapshot.rows {
         let n: u64 = name_of(id_of(row))[1..].parse().unwrap();
@@ -439,7 +439,7 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let alice = user("alice");
-    // set-up outside the change feed: seq stays 0
+    // set-up outside the change feed: no commit, and the number moves up by 1 (the base); commit n has the number n
     load(
         &db,
         &Data {
@@ -448,12 +448,13 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
             notes: vec![],
         },
     );
+    let base = db.seq().unwrap();
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let writer = ferrobase_spawn::spawn_scoped(scope, || {
-            let mut n = 0;
+            let mut n = base;
             // at most 5 000 commits: alice then sees at most 2 500 notes, far below the row limit
-            while !stop.load(Ordering::Relaxed) && n < 5_000 {
+            while !stop.load(Ordering::Relaxed) && n < base + 5_000 {
                 n += 1;
                 let note: Row = [
                     ("id", text(&note_id(n))),
@@ -483,7 +484,7 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
         while full < 300 || by_id < 300 || seen.len() < 50 {
             assert!(started.elapsed() < Duration::from_secs(120), "the reader saw {} seqs in {full} queries", seen.len());
             let snapshot = db.query(&alice, &notes(), None).unwrap();
-            assert_state_at_seq(&snapshot, None);
+            assert_state_at_seq(&snapshot, base, None);
             assert!(snapshot.seq >= last, "seq went back from {last} to {}", snapshot.seq);
             last = snapshot.seq;
             seen.insert(snapshot.seq);
@@ -493,14 +494,14 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
             let mut ids: Vec<RowId> = among.iter().rev().map(|k| RowId::from(note_id(*k).as_str())).collect();
             ids.extend(among.iter().take(20).map(|k| RowId::from(note_id(*k).as_str())));
             let snapshot = db.query_ids(&alice, &notes(), None, &ids).unwrap();
-            assert_state_at_seq(&snapshot, Some(&among));
+            assert_state_at_seq(&snapshot, base, Some(&among));
             assert!(snapshot.seq >= last);
             last = snapshot.seq;
             seen.insert(snapshot.seq);
             by_id += 1;
         }
         stop.store(true, Ordering::Relaxed);
-        let commits = writer.join().unwrap();
+        let commits = writer.join().unwrap() - base;
         println!("consistency: {full} queries and {by_id} id queries saw {} seqs during {commits} commits", seen.len());
     });
 }

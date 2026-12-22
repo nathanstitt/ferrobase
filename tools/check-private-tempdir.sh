@@ -21,13 +21,16 @@ found=$(
         sort |
         while IFS= read -r file; do
             awk -v file="${file#"$root"/}" '
-                # The item after a test attribute is skipped: one line when it ends with ";" or closes each brace that
-                # it opens; a module at the top runs to the end of the file (clippy::items_after_test_module, and a
-                # string of its tests can hold a line "}"); else up to the line "}" at the indent of the attribute.
+                # The item after a test attribute is skipped: one line when it ends with ";", when it ends with "," and
+                # closes each brace that it opens (a struct field, a field of a struct literal, an argument), or when
+                # it closes each brace that it opens; a module at the top runs to the end of the file
+                # (clippy::items_after_test_module, and a string of its tests can hold a line "}"); else up to the line
+                # "}" at the indent of the attribute.
                 function starts_item(line,    opened, closed) {
                     opened = gsub(/\{/, "{", line)
                     closed = gsub(/\}/, "}", line)
                     if (line ~ /;[[:space:]]*$/ || (opened > 0 && opened == closed)) { skip = 0; return }
+                    if (line ~ /,[[:space:]]*$/ && opened == closed) { skip = 0; return }
                     if (indent == "" && line ~ /^(pub(\([^)]*\))? )?mod /) { skip = 3; return }
                     skip = 2
                 }
