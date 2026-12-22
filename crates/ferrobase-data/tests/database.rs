@@ -6,8 +6,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Authority, Collection, CollectionName, Commit, Database, Expr, Field, FieldType, HookError, Op, Options, PackageName, QueryError, Row,
-    Rules, Scalar, Schema, Snapshot, User, Value, WriteError, test_id,
+    AggregateFn, AggregateQuery, Authority, Collection, CollectionName, Commit, Database, Expr, Field, FieldType, HookError, Measure, Op,
+    Options, PackageName, QueryError, Row, Rules, Scalar, Schema, Snapshot, User, Value, WriteError, test_id,
 };
 
 use crate::before;
@@ -673,11 +673,10 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
     }
 }
 
-/// A NOCASE text column groups by bytes, as it compares: "A" and "a" are two groups of `count_groups`, and the pages of
-/// one group each give each group one time (a group by the column's collation would join them under either key, and a
-/// next page after its key would count the rows again).
+/// An aggregate groups a NOCASE text column by bytes, as a filter compares it: "A" and "a" are two groups, in byte
+/// order (a group by the column's collation would join them into one group of 3 under either key).
 #[test]
-fn count_groups_on_a_nocase_column_groups_by_bytes() {
+fn an_aggregate_on_a_nocase_column_groups_by_bytes() {
     let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open_notes_table(dir.path(), NOCASE_MIGRATION);
     let owner = test_id("alice");
@@ -687,19 +686,18 @@ fn count_groups_on_a_nocase_column_groups_by_bytes() {
         insert(&test_id("n3"), "a", false, &owner),
     ];
     db.write(&alice(), ops).unwrap();
+    let count = Measure { function: AggregateFn::Count, field: None, name: "count".into() };
+    let query = AggregateQuery { group_by: vec!["title".into()], measures: vec![count] };
+    let groups: Vec<(Vec<Scalar>, Option<Scalar>)> = db
+        .aggregate_records(&Authority::Full, &notes(), None, &query)
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(|group| (group.key, group.values.get("count").cloned()))
+        .collect();
     let text = |value: &str| Scalar::Text(value.into());
     // By bytes "A" < "a".
-    let all = db.count_groups(&Authority::Full, &notes(), None, "title", None, 10).unwrap();
-    assert_eq!(all, [(text("A"), 1), (text("a"), 2)]);
-    let mut paged = Vec::new();
-    let mut after: Option<Scalar> = None;
-    for _ in 0..4 {
-        let page = db.count_groups(&Authority::Full, &notes(), None, "title", after.as_ref(), 1).unwrap();
-        let Some(last) = page.last().map(|(key, _)| key.clone()) else { break };
-        paged.extend(page);
-        after = Some(last);
-    }
-    assert_eq!(paged, all, "each group once");
+    assert_eq!(groups, [(vec![text("A")], Some(Scalar::Int(1))), (vec![text("a")], Some(Scalar::Int(2)))]);
 }
 
 #[test]

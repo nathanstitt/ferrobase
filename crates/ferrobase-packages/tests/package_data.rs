@@ -14,7 +14,7 @@ use ferrobase_data::departures::WatchError;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
     Authority, Busy, CollectionName, Database, Durability, HookSession, NoServerCode, Op, Options, PackageAccess, PackageName, Peers,
-    QueryError, Row, Scalar, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
+    QueryError, Row, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
 use ferrobase_packages::package_data::{
@@ -205,22 +205,6 @@ fn p1_reads_follow_the_read_rule() {
     let system = cx.system().unwrap();
     assert!(system.get("crm/deals", &test_id("d-bob")).unwrap().is_some(), "the system reads each row");
     assert_eq!(titles(&system.find("crm/deals", None, &[], None).unwrap()).len(), 2);
-}
-
-/// `count_by` counts as the handle reads: alice counts only her own deal, the system counts each deal (twin); a collection
-/// that the package may not address is refused.
-#[test]
-fn p1b_a_count_follows_the_read_rule_and_the_address_check() {
-    let fx = open();
-    let cx = crm_context(&fx);
-    let owner = |user: &User| Scalar::Text(user.id.as_str().to_string());
-    let alice_counts = cx.as_user(alice()).unwrap().count_by("crm/deals", None, "owner", None, 10).unwrap();
-    assert_eq!(alice_counts, [(owner(&alice()), 1)], "bob's deal is hidden from alice");
-    let system = cx.system().unwrap();
-    // A test id keeps the order of its name.
-    assert_eq!(system.count_by("crm/deals", None, "owner", None, 10).unwrap(), [(owner(&alice()), 1), (owner(&bob()), 1)]);
-    assert_eq!(system.count_by("crm/deals", None, "owner", Some(&owner(&alice())), 10).unwrap(), [(owner(&bob()), 1)], "after alice");
-    assert_eq!(system.count_by("other/things", None, "owner", None, 10).err(), Some(address("other/things")));
 }
 
 #[test]

@@ -17,7 +17,7 @@ use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
     Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
-    QueryError, Row, RowId, Scalar, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
+    QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -494,26 +494,6 @@ impl PackageData {
     pub fn find(&self, collection: &str, filter: Option<&Expr>, order: &[OrderTerm], limit: Option<usize>) -> Result<Vec<Row>, DataError> {
         let collection = self.reach.address(collection)?;
         self.database().find_records(&self.authority, &collection, filter, order, limit).map_err(query_error)
-    }
-
-    /// The number of rows of `collection` that match `filter`, for each value of `field`, as the handle may read them: the
-    /// first `limit` groups (1 to `ferrobase_data::MAX_GROUPS`, clamped) in key order (null first). Give the last key of a
-    /// page as `after` to read the next groups (also after the null group). No row is decoded: the count is one statement.
-    /// A field with a read rule is refused. A text value groups by bytes: "Foo" and "foo" are two groups.
-    ///
-    /// # Errors
-    /// `Address`, `Validation` (also a bad filter, an unknown field or a field with a read rule), `Busy` (a stopped read),
-    /// `Storage`.
-    pub fn count_by(
-        &self,
-        collection: &str,
-        filter: Option<&Expr>,
-        field: &str,
-        after: Option<&Scalar>,
-        limit: usize,
-    ) -> Result<Vec<(Scalar, u64)>, DataError> {
-        let collection = self.reach.address(collection)?;
-        self.database().count_groups(&self.authority, &collection, filter, field, after, limit).map_err(query_error)
     }
 
     /// Inserts `row`, which holds its `id`; gives the stored row.

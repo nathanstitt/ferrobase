@@ -7,24 +7,19 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::Connection;
 
 use crate::{
-    aggregate::{AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Measure},
+    aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
-    database::{
-        Condition, Database, QueryError, aggregate_groups_on, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows,
-    },
+    database::{Condition, Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows},
     expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
     expr::Expr,
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm},
-    scalar::{Row, Scalar, User, Value},
+    scalar::{Row, User, Value},
     schema::{Collection, Schema},
 };
 
 /// The key of a record of `db.find` that holds its related records.
 const EXPAND_KEY: &str = "expand";
-
-/// The name of the one measure of `Database::count_groups`.
-const COUNT_MEASURE: &str = "rows";
 
 /// Refuses a plan whose root or node collections have a field that the key `expand` would hide.
 fn check_reserved(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
@@ -331,62 +326,6 @@ impl Database {
     ) -> Result<AggregateSnapshot, QueryError> {
         let schema = self.schema();
         self.with_reader(|conn| aggregate_on(conn, &schema, authority, collection, filter, query))
-    }
-
-    /// The number of rows of `collection` that `authority` may read and that match `filter`, for each value of `field`: the
-    /// first `limit` groups (1 to [`MAX_GROUPS`](crate::aggregate::MAX_GROUPS), clamped) in key order (null first, text
-    /// by bytes), each with its count. A text value groups by bytes too: "Foo" and "foo" are two groups. With `after` (the
-    /// last key of the page before), the groups after that key: after the null group they start at the first value that is
-    /// not null.
-    ///
-    /// The checks are those of `aggregate_records` with `field` as its one group field and one `count` of rows: with a
-    /// user, the read rule is in the one statement, so a row that the rule hides is never counted; a field with a read
-    /// rule is refused for each authority. The name in the SQL text is the schema's own name of the field, never `field`.
-    ///
-    /// # Errors
-    ///
-    /// As `query_aggregate`, but never `TooManyGroups`; an `after` value that the field cannot compare is
-    /// `invalid_expression`. The `after` bound adds nodes to `filter`, so a filter near the node limit can be
-    /// `TooLarge` on a later page only.
-    pub fn count_groups(
-        &self,
-        authority: &Authority,
-        collection: &CollectionName,
-        filter: Option<&Expr>,
-        field: &str,
-        after: Option<&Scalar>,
-        limit: usize,
-    ) -> Result<Vec<(Scalar, u64)>, QueryError> {
-        let schema = self.schema();
-        let Some((name, _)) = definition(&schema, collection)?.fields.get_key_value(field) else {
-            return Err(QueryError::InvalidAggregate(AggregateError::UnknownField { field: field.to_string() }));
-        };
-        let column = || Box::new(Expr::Field(name.clone()));
-        // The null group comes first, and `> null` matches no row: the page after it starts at the first value.
-        let bound = match after {
-            None => None,
-            Some(Scalar::Null) => Some(Expr::Not(Box::new(Expr::IsNull(column())))),
-            Some(last) => Some(Expr::Gt(column(), Box::new(Expr::Value(last.clone())))),
-        };
-        let paged = bound.map(|bound| Expr::And(filter.cloned().into_iter().chain([bound]).collect()));
-        let filter = paged.as_ref().or(filter);
-        let measure = Measure { function: AggregateFn::Count, field: None, name: COUNT_MEASURE.to_string() };
-        let query = AggregateQuery { group_by: vec![name.clone()], measures: vec![measure] };
-        let snapshot = self.with_reader(|conn| aggregate_groups_on(conn, &schema, authority, collection, filter, &query, Some(limit)))?;
-        snapshot
-            .groups
-            .into_iter()
-            .map(|group| {
-                let count = match group.values.get(COUNT_MEASURE) {
-                    Some(Scalar::Int(count)) => u64::try_from(*count).ok(),
-                    _ => None,
-                };
-                match (group.key.into_iter().next(), count) {
-                    (Some(key), Some(count)) => Ok((key, count)),
-                    _ => Err(QueryError::Storage("a count group has no key or no count".to_string())),
-                }
-            })
-            .collect()
     }
 
     /// The related rows of `rows` along `plan`, for `authority`, with `ExpandLimits::default()` and no `only` filter.

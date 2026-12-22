@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use ferrobase_data::{
-    AggregateError, Authority, CollectionName, Database, Direction, Expr, ExprError, MAX_FIND_ROWS, Nulls, Op, Options, OrderError,
-    OrderTerm, PackageName, QueryError, Row, RowId, Scalar, Schema, User, Value, test_id,
+    Authority, CollectionName, Database, Direction, Expr, ExprError, MAX_FIND_ROWS, Nulls, Op, Options, OrderError, OrderTerm, PackageName,
+    QueryError, Row, RowId, Scalar, Schema, User, Value, test_id,
 };
 use serde_json::json;
 
@@ -488,96 +488,4 @@ fn stored_rows_gives_none_for_a_row_that_the_user_cannot_read() {
     write(&db, vec![Op::Insert { collection: hidden(), row: title }]);
     let rows = db.stored_rows(&alice(), &[(hidden(), RowId::from(test_id("h1").as_str()))]).unwrap();
     assert_eq!(rows, vec![None]);
-}
-
-/// The count groups of `owner`, as (the owner's user id, the count).
-fn owner_counts(db: &Database, authority: &Authority, filter: Option<&Expr>, limit: usize) -> Result<Vec<(Scalar, u64)>, QueryError> {
-    db.count_groups(authority, &notes(), filter, "owner", None, limit)
-}
-
-/// Each group of `field`, read one group at a time with `after`.
-fn paged_counts(db: &Database, authority: &Authority, field: &str) -> Vec<(Scalar, u64)> {
-    let mut groups = Vec::new();
-    let mut after: Option<Scalar> = None;
-    for _ in 0..10 {
-        let page = db.count_groups(authority, &notes(), None, field, after.as_ref(), 1).unwrap();
-        let Some((last, _)) = page.last().cloned() else { break };
-        groups.extend(page);
-        after = Some(last);
-    }
-    groups
-}
-
-fn key(user: &User) -> Scalar {
-    Scalar::Text(user.id.as_str().to_string())
-}
-
-/// `count_groups` with full authority counts each row that the filter keeps, in key order, at most `limit` groups; a
-/// filter after the last key gives the next groups, and a limit of 0 is 1.
-#[test]
-fn count_groups_counts_the_rows_of_each_value_in_key_order() {
-    let dir = ferrobase_testlog::private_tempdir();
-    let db = open(dir.path());
-    sample(&db);
-    // A test id keeps the order of its name.
-    let all = vec![(key(&alice()), 1), (key(&bob()), 2)];
-    assert_eq!(owner_counts(&db, &Authority::Full, None, 10).unwrap(), all);
-    let first = owner_counts(&db, &Authority::Full, None, 1).unwrap();
-    assert_eq!(first, all[..1]);
-    assert_eq!(owner_counts(&db, &Authority::Full, None, 0).unwrap(), all[..1], "a limit of 0 is 1");
-    let next = db.count_groups(&Authority::Full, &notes(), None, "owner", Some(&first[0].0), 1).unwrap();
-    assert_eq!(next, all[1..], "the next group");
-    assert_eq!(paged_counts(&db, &Authority::Full, "owner"), all);
-    let public = expr(json!({ "private": { "_eq": false } }));
-    assert_eq!(owner_counts(&db, &Authority::Full, Some(&public), 10).unwrap(), vec![(key(&bob()), 1)]);
-    let none = expr(json!({ "title": { "_eq": "none" } }));
-    assert_eq!(owner_counts(&db, &Authority::Full, Some(&none), 10).unwrap(), Vec::new(), "no row, no group");
-}
-
-/// The pages of a field with nulls give each group one time: the null group comes first, and the page after it starts at
-/// the first value (`> null` would match no row and end the read).
-#[test]
-fn count_groups_pages_past_the_null_group() {
-    let dir = ferrobase_testlog::private_tempdir();
-    let db = open(dir.path());
-    sample(&db);
-    write(&db, vec![note("x1", &alice(), &[("label", text("x"))]), note("y1", &bob(), &[("label", text("y"))])]);
-    let expected = vec![(Scalar::Null, 3), (Scalar::Text("x".into()), 1), (Scalar::Text("y".into()), 1)];
-    assert_eq!(db.count_groups(&Authority::Full, &notes(), None, "label", None, 10).unwrap(), expected);
-    assert_eq!(paged_counts(&db, &Authority::Full, "label"), expected);
-}
-
-/// Security: `count_groups` as a user counts only the rows that the read rule lets the user read: bob's private note is
-/// not counted for alice (twin: full authority counts it, and bob counts it).
-#[test]
-fn count_groups_as_a_user_obeys_the_read_rule() {
-    let dir = ferrobase_testlog::private_tempdir();
-    let db = open(dir.path());
-    sample(&db);
-    let bob_count = |authority: &Authority| {
-        owner_counts(&db, authority, None, 10).unwrap().into_iter().find(|(owner, _)| *owner == key(&bob())).map(|(_, count)| count)
-    };
-    assert_eq!(bob_count(&as_alice()), Some(1), "alice reads b1, not b2");
-    assert_eq!(bob_count(&Authority::User(bob())), Some(2));
-    assert_eq!(bob_count(&Authority::Full), Some(2));
-    // A filter cannot reach a hidden row either.
-    let private = expr(json!({ "private": { "_eq": true }, "owner": { "_eq": bob().id.as_str() } }));
-    assert_eq!(owner_counts(&db, &as_alice(), Some(&private), 10).unwrap(), Vec::new());
-}
-
-/// A field with a read rule cannot group rows, for each authority (its values would show through the keys); an unknown
-/// field and a collection with no such name are refused.
-#[test]
-fn count_groups_refuses_a_hidden_or_unknown_field() {
-    let dir = ferrobase_testlog::private_tempdir();
-    let db = open(dir.path());
-    sample(&db);
-    for authority in [Authority::Full, as_alice()] {
-        let error = db.count_groups(&authority, &notes(), None, "secret", None, 10).unwrap_err();
-        assert_eq!(error, QueryError::InvalidAggregate(AggregateError::HiddenField { field: "secret".into() }), "{authority:?}");
-        let error = db.count_groups(&authority, &notes(), None, "colour", None, 10).unwrap_err();
-        assert_eq!(error, QueryError::InvalidAggregate(AggregateError::UnknownField { field: "colour".into() }));
-        let other = CollectionName::parse("demo/other").unwrap();
-        assert_eq!(db.count_groups(&authority, &other, None, "owner", None, 10).unwrap_err(), QueryError::UnknownCollection(other));
-    }
 }
