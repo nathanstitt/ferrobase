@@ -153,6 +153,8 @@ pub(crate) struct OneEntryPlugin {
     refused: Arc<Mutex<Vec<(String, String)>>>,
     /// The app's tsconfig, for the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
+    alias_entries: Option<crate::resolve::AliasEntries>,
     /// One line for each import of app code that did not resolve.
     unresolved: Arc<Mutex<Vec<Diagnostic>>>,
     /// The names that the define list gives a value.
@@ -273,6 +275,39 @@ impl OneEntryPlugin {
         let message = error.to_string();
         self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("{importer}\0{specifier}"), error));
         anyhow::anyhow!(message)
+    }
+
+    /// G47: the bare specifier and the resolution of the `exports` file of a tsconfig alias to a package directory
+    /// (`resolve::AliasEntries`), resolved from `origin`, when it is not the file `resolved` that the alias gave. `None`
+    /// keeps `resolved`.
+    async fn alias_entry(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        origin: &str,
+        args: &HookResolveIdArgs<'_>,
+        resolved: &ResolvedId,
+    ) -> Result<Option<(String, ResolvedId)>, anyhow::Error> {
+        let (Some(entries), Some(tsconfig)) = (&self.alias_entries, &self.tsconfig) else { return Ok(None) };
+        if importer.starts_with('\0') || resolved.id.starts_with('\0') {
+            return Ok(None);
+        }
+        let key = || format!("{}\0{}", display_name(&self.app, Path::new(importer)), args.specifier);
+        let (bare, file) = match entries.package_entry(tsconfig, Path::new(origin), args.specifier, args.kind) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(self.record_error(key(), error)),
+        };
+        if Path::new(resolved.id.as_str()).canonicalize().is_ok_and(|current| current == file) {
+            return Ok(None);
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve(&file.to_string_lossy(), Some(origin), Some(options)).await? {
+            Ok(entry) => Ok(Some((bare, entry))),
+            Err(_) => {
+                Err(self.unsupported(importer, args.specifier, &format!("the package entry {bare} of the tsconfig alias does not resolve")))
+            }
+        }
     }
 
     /// The imports of style and asset files that this version refuses, from the specifier alone.
@@ -614,12 +649,30 @@ impl Plugin for OneEntryPlugin {
             let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
             resolution = ctx.resolve(specifier, Some(&origin), Some(options)).await?;
         }
-        // The plugin gives each result that it resolved from the app itself.
-        let from_app = (retry || one_copy.is_some()) && resolution.is_ok();
+        // G47: a tsconfig alias to a package directory takes the package's `exports` file (`resolve::AliasEntries`), which
+        // the checks below judge with the alias as written and the one-copy backstop by the package's bare specifier.
+        let mut entry_specifier = None;
+        if let Ok(resolved) = &resolution
+            && !url_form
+        {
+            let origin = if retry {
+                self.app.join("package.json").display().to_string()
+            } else {
+                one_copy.clone().unwrap_or_else(|| importer.to_string())
+            };
+            if let Some((bare, entry)) = self.alias_entry(ctx, importer, &origin, args, resolved).await? {
+                resolution = Ok(entry);
+                entry_specifier = Some(bare);
+            }
+        }
+        // The plugin gives each result that it resolved from the app itself, and each package entry of an alias.
+        let resolved_from_app = (retry || one_copy.is_some()) && resolution.is_ok();
+        let from_app = resolved_from_app || (entry_specifier.is_some() && resolution.is_ok());
         if let Ok(resolved) = &resolution {
             self.record(importer, args.specifier, resolved.id.as_str());
-            let origin = if from_app { self.app.join("package.json").display().to_string() } else { importer.to_string() };
-            if let Err(error) = self.one_copy.check(&self.app, importer, &origin, specifier, resolved.id.as_str()) {
+            let origin = if resolved_from_app { self.app.join("package.json").display().to_string() } else { importer.to_string() };
+            let copy_specifier = entry_specifier.as_deref().unwrap_or(specifier);
+            if let Err(error) = self.one_copy.check(&self.app, importer, &origin, copy_specifier, resolved.id.as_str()) {
                 let message = error.to_string();
                 let key = format!("{}\0{specifier}", display_name(&self.app, Path::new(importer)));
                 self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
@@ -1372,6 +1425,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         unsupported: state.unsupported.clone(),
         refused: state.refused.clone(),
         tsconfig: tsconfig.cloned(),
+        alias_entries: tsconfig.map(|_| crate::resolve::AliasEntries::new(app, rolldown_common::Platform::Browser, web_resolve_options())),
         unresolved: state.unresolved.clone(),
         defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode())),
         env_report: state.env_report.clone(),

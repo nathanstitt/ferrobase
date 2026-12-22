@@ -712,6 +712,27 @@ async fn the_example_queue_is_on_sqlite_on_native() {
     }
 }
 
+/// G47: the example's native bundle has one copy of TanStack DB. The example's client imports `@tanstack/db` from the app
+/// and `@tanstack/react-db` imports it from its own files: both get the file of the `import` condition, also when a
+/// tsconfig alias maps `@tanstack/db` to its directory (the main fields would give its CommonJS build). The call of
+/// `InvalidSourceError` ("Invalid source for live query") to its coded message is in each build of TanStack DB once;
+/// its text is not, because a production build drops it.
+const TANSTACK_DB_MARK: &str = "codedMessage(44,";
+
+#[tokio::test]
+async fn the_example_native_bundle_has_one_copy_of_tanstack_db() {
+    let app = repo_root().join("example");
+    assert!(
+        app.join("node_modules/@tanstack/db/package.json").is_file(),
+        "the example has no @tanstack/db in node_modules; run `pnpm install --frozen-lockfile` in example/"
+    );
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        let copies = code.matches(TANSTACK_DB_MARK).count();
+        assert_eq!(copies, 1, "{}: the bundle has {copies} copies of TanStack DB", platform.as_str());
+    }
+}
+
 /// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install, under the lock of that
 /// tree while it lives.
 fn fixture() -> ferrobase_build::fixture_lock::NativeFixture {

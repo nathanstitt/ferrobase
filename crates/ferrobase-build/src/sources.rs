@@ -225,7 +225,7 @@ fn one_copy_label(app: &Path, origin: &str, name: &str) -> String {
 
 /// The name of the importer `importer` in an error: relative to the app inside it, or by its package name and path
 /// (`node_modules/<package>/<path>`) outside it.
-fn import_label(app: &Path, importer: &str) -> String {
+pub(crate) fn import_label(app: &Path, importer: &str) -> String {
     let file = Path::new(importer.split_once('?').map_or(importer, |(file, _)| file));
     if file.starts_with(app) {
         return display(app, file);

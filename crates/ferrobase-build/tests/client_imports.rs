@@ -781,3 +781,166 @@ async fn two_copies_of_a_one_copy_package_stop_the_build() {
         }
     }
 }
+
+/// A dual package `name` at `dir`: `main` is CommonJS, `module` and the `import` condition are ESM, for `.` and
+/// `./sub` (which also has an `index.js`). Each file exports its own marker: `MARKER_<tag>_ESM`, `MARKER_<tag>_CJS`,
+/// `MARKER_SUB_ESM`, `MARKER_SUB_CJS` and `MARKER_SUB_INDEX`.
+fn dual_package(dir: &Path, name: &str, tag: &str) {
+    write(
+        dir,
+        "package.json",
+        &format!(
+            "{{\"name\": \"{name}\", \"main\": \"cjs.cjs\", \"module\": \"esm.js\", \"exports\": {{\".\": {{\"import\": \"./esm.js\", \"require\": \"./cjs.cjs\"}}, \
+             \"./sub\": {{\"import\": \"./sub/esm.js\", \"require\": \"./sub/cjs.cjs\"}}}}}}"
+        ),
+    );
+    write(dir, "esm.js", &format!("export const marker = 'MARKER_{tag}_ESM'\n"));
+    write(dir, "cjs.cjs", &format!("module.exports = {{ marker: 'MARKER_{tag}_CJS' }}\n"));
+    write(dir, "sub/esm.js", "export const marker = 'MARKER_SUB_ESM'\n");
+    write(dir, "sub/cjs.cjs", "module.exports = { marker: 'MARKER_SUB_CJS' }\n");
+    write(dir, "sub/index.js", "export const marker = 'MARKER_SUB_INDEX'\n");
+}
+
+/// A stand-in npm package `name` of the app whose module imports `import` bare and exports `marker` with it.
+fn bare_user(root: &Path, name: &str, import: &str, marker: &str) {
+    fake_package(root, name, marker);
+    write(
+        &root.join("node_modules").join(name),
+        "index.js",
+        &format!("import * as dep from '{import}'\nexport const marker = ['{marker}', dep]\n"),
+    );
+}
+
+/// An app for `mode` whose tsconfig has the alias `~/*` and the `paths` entry `alias` (none when empty), and whose
+/// `app/index.tsx` imports `import` and the stand-in package `user`. On native the fixture's `@tanstack` becomes a
+/// directory of links, so that no stand-in goes into the fixture.
+fn alias_app(mode: Mode, alias: &str, import: &str, user: &str) -> Fixture {
+    let fixture = app(mode);
+    let root = &fixture.root;
+    if matches!(mode, Mode::Web | Mode::DevWeb) {
+        fake_react(root, "APP");
+    } else {
+        let tanstack = root.join("node_modules/@tanstack");
+        let real = std::fs::canonicalize(&tanstack).unwrap();
+        std::fs::remove_file(&tanstack).unwrap();
+        std::fs::create_dir(&tanstack).unwrap();
+        for entry in std::fs::read_dir(&real).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "react-db" {
+                std::os::unix::fs::symlink(entry.path(), tanstack.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    let alias = if alias.is_empty() { String::new() } else { format!(", {alias}") };
+    write(root, "tsconfig.json", &format!("{{\"compilerOptions\": {{\"paths\": {{\"~/*\": [\"./*\"]{alias}}}}}}}"));
+    write(
+        root,
+        "app/index.tsx",
+        &format!(
+            "import * as dep from '{import}'\nimport {{ marker }} from '{user}'\nexport default function Page() {{ return JSON.stringify([dep, marker]) }}\n"
+        ),
+    );
+    fixture
+}
+
+/// The text of a build of `root` for `mode`, or why it failed.
+async fn alias_build(mode: Mode, root: &Path) -> Result<String, String> {
+    run(mode, root, Vec::new(), "").await.map_err(|errors| format!("the build failed: {errors:#?}"))
+}
+
+/// Exactly one of `markers` is in `text`.
+fn one_of(text: &str, markers: &[&str]) -> Result<(), String> {
+    let found: Vec<&&str> = markers.iter().filter(|marker| text.contains(**marker)).collect();
+    if found.len() == 1 { Ok(()) } else { Err(format!("want one of {markers:?}, found {found:?}")) }
+}
+
+/// Case (a) of the G47 test: `@tanstack/db` by the example's alias and from `@tanstack/react-db`.
+async fn tanstack_case(mode: Mode) -> Result<(), String> {
+    let alias = "\"@tanstack/db\": [\"./node_modules/@tanstack/db\"]";
+    let mut texts = Vec::new();
+    for with_alias in [true, false] {
+        let fixture = alias_app(mode, if with_alias { alias } else { "" }, "@tanstack/db", "@tanstack/react-db");
+        let root = &fixture.root;
+        if matches!(mode, Mode::Web | Mode::DevWeb) {
+            dual_package(&root.join("node_modules/@tanstack/db"), "@tanstack/db", "DB");
+        }
+        bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+        texts.push(alias_build(mode, root).await?);
+    }
+    if matches!(mode, Mode::Web | Mode::DevWeb) {
+        return if texts[0].contains("MARKER_DB_ESM") && !texts[0].contains("MARKER_DB_CJS") {
+            Ok(())
+        } else {
+            Err("want MARKER_DB_ESM and no MARKER_DB_CJS".to_string())
+        };
+    }
+    // The call of `InvalidSourceError` ("Invalid source for live query") to its coded message, once in each build of
+    // TanStack DB: a production build drops the message's text.
+    let [with_alias, without] = [&texts[0], &texts[1]].map(|text| text.matches("codedMessage(44,").count());
+    if with_alias == without && without > 0 {
+        Ok(())
+    } else {
+        Err(format!("TanStack DB's InvalidSourceError is {with_alias} times with the alias, {without} times without"))
+    }
+}
+
+/// Case (b): a subpath alias, `fx-dual/sub`, and a bare import of it from a package.
+async fn subpath_case(mode: Mode) -> Result<(), String> {
+    let fixture = alias_app(mode, "\"fx-dual/sub\": [\"./node_modules/fx-dual/sub\"]", "fx-dual/sub", "fx-user");
+    let root = &fixture.root;
+    dual_package(&root.join("node_modules/fx-dual"), "fx-dual", "FX");
+    bare_user(root, "fx-user", "fx-dual/sub", "MARKER_FX_USER");
+    let text = alias_build(mode, root).await?;
+    one_of(&text, &["MARKER_SUB_ESM", "MARKER_SUB_INDEX", "MARKER_SUB_CJS"])?;
+    if text.contains("MARKER_SUB_ESM") { Ok(()) } else { Err("want MARKER_SUB_ESM".to_string()) }
+}
+
+/// Case (c), a guard: a package with no `exports`; the alias and the bare import read the same main fields.
+async fn plain_case(mode: Mode) -> Result<(), String> {
+    let fixture = alias_app(mode, "\"fx-plain\": [\"./node_modules/fx-plain\"]", "fx-plain", "fx-plain-user");
+    let root = &fixture.root;
+    let plain = root.join("node_modules/fx-plain");
+    write(&plain, "package.json", "{\"name\": \"fx-plain\", \"main\": \"main.js\", \"module\": \"module.js\"}");
+    write(&plain, "main.js", "export const marker = 'MARKER_PLAIN_MAIN'\n");
+    write(&plain, "module.js", "export const marker = 'MARKER_PLAIN_MODULE'\n");
+    bare_user(root, "fx-plain-user", "fx-plain", "MARKER_PLAIN_USER");
+    one_of(&alias_build(mode, root).await?, &["MARKER_PLAIN_MAIN", "MARKER_PLAIN_MODULE"])
+}
+
+/// Case (d): a workspace member outside the app, linked as `node_modules/@acme/ui`.
+async fn member_case(mode: Mode) -> Result<(), String> {
+    let fixture = alias_app(mode, "\"@acme/ui\": [\"./node_modules/@acme/ui\"]", "@acme/ui", "ui-user");
+    let root = &fixture.root;
+    let outside = ferrobase_testlog::private_tempdir();
+    let member = outside.path().canonicalize().unwrap().join("ui");
+    dual_package(&member, "@acme/ui", "UI");
+    std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
+    std::os::unix::fs::symlink(&member, root.join("node_modules/@acme/ui")).unwrap();
+    bare_user(root, "ui-user", "@acme/ui", "MARKER_UI_USER");
+    one_of(&alias_build(mode, root).await?, &["MARKER_UI_ESM", "MARKER_UI_CJS"])
+}
+
+/// G47: a tsconfig alias to a package DIRECTORY (`"@tanstack/db": ["./node_modules/@tanstack/db"]`, as the example had)
+/// gives the file that a bare import of the package gives: the `exports` entry, not the main fields, so a dual package
+/// has one copy in the bundle. Cases: (a) TanStack DB (web: a dual stand-in; native: the fixture's real package, whose
+/// `InvalidSourceError` must be in the bundle as many times as in the same app with no alias), (b) a subpath alias, (c) a package
+/// with no `exports` (a guard), (d) a linked workspace member.
+#[tokio::test]
+async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import() {
+    let mut failing = Vec::new();
+    for mode in WITH_DEV {
+        for case in ['a', 'b', 'c', 'd'] {
+            let result = match case {
+                'a' => tanstack_case(mode).await,
+                'b' => subpath_case(mode).await,
+                'c' => plain_case(mode).await,
+                _ => member_case(mode).await,
+            };
+            if let Err(why) = result {
+                failing.push((mode, case, why));
+            }
+        }
+    }
+    let pairs: Vec<(Mode, char)> = failing.iter().map(|(mode, case, _)| (*mode, *case)).collect();
+    assert!(failing.is_empty(), "the alias gave another file than the bare import (mode, case): {pairs:?}\n{failing:#?}");
+}

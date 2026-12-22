@@ -327,6 +327,8 @@ struct NativePlugin {
     entry_code: Arc<Mutex<NativeEntry>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
+    alias_entries: Option<crate::resolve::AliasEntries>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
     errors: Arc<Mutex<Vec<(String, BuildError)>>>,
     /// The imports of server code that were refused: `(importer as the app shows it, import as written)`.
@@ -552,6 +554,53 @@ impl NativePlugin {
         checked.map(|_| ()).map_err(|refusal| self.refused_file(importer, specifier, refusal))
     }
 
+    /// G47: the `exports` file of a tsconfig alias to a package directory (`resolve::AliasEntries`), when it is not the
+    /// file `resolved` that the alias gave, resolved from `origin` and judged as any import: the server guard and the
+    /// read rule with the alias as written, and the one-copy backstop (from `copy_origin`) by the package's bare
+    /// specifier. `None` keeps `resolved`. The plugin gives the result itself, because Rolldown would resolve the
+    /// alias from the importer again.
+    async fn alias_entry(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        (origin, copy_origin): (&str, &str),
+        args: &HookResolveIdArgs<'_>,
+        resolved: &ResolvedId,
+    ) -> Result<Option<HookResolveIdOutput>, anyhow::Error> {
+        let (Some(entries), Some(tsconfig)) = (&self.alias_entries, &self.tsconfig) else { return Ok(None) };
+        if importer.starts_with('\0') || resolved.id.starts_with('\0') {
+            return Ok(None);
+        }
+        let key = || format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier);
+        let (bare, file) = match entries.package_entry(tsconfig, Path::new(copy_origin), args.specifier, args.kind) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(self.fail(key(), error)),
+        };
+        if Path::new(resolved.id.as_str()).canonicalize().is_ok_and(|current| current == file) {
+            return Ok(None);
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        let Ok(entry) = ctx.resolve(&file.to_string_lossy(), Some(copy_origin), Some(options)).await? else {
+            let reason = format!("the package entry {bare} of the tsconfig alias does not resolve");
+            let error = BuildError::UnsupportedImport {
+                importer: display(&self.app, Path::new(importer)),
+                import: args.specifier.to_string(),
+                reason,
+            };
+            return Err(self.fail(key(), error));
+        };
+        if self.is_server_file(entry.id.as_str()) {
+            return Err(self.refuse(importer, args.specifier));
+        }
+        self.check_target(origin, args.specifier, entry.id.as_str())?;
+        if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, &bare, entry.id.as_str()) {
+            return Err(self.fail(key(), error));
+        }
+        self.record(importer, args.specifier, entry.id.as_str());
+        Ok(Some(HookResolveIdOutput::from_resolved_id(entry)))
+    }
+
     /// uniwind's resolver rules (`uniwind::native_resolve`) for the request of `args`, which resolved to `resolved`:
     /// the resolution of uniwind's component module when the rules redirect the request, else `None`. With no uniwind,
     /// nothing changes. Each redirected and each kept request is recorded.
@@ -706,11 +755,14 @@ impl Plugin for NativePlugin {
             Ok(resolved) => {
                 // An import that One's member rewrite wrote is the build's, not the app's.
                 let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
+                let app_origin = self.app.join("package.json").display().to_string();
+                let copy_origin = if from_app { app_origin.as_str() } else { origin };
+                if !rewrite && let Some(entry) = self.alias_entry(ctx, importer, (origin, copy_origin), args, &resolved).await? {
+                    return Ok(Some(entry));
+                }
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !rewrite {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
-                let app_origin = self.app.join("package.json").display().to_string();
-                let copy_origin = if from_app { app_origin.as_str() } else { origin };
                 if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, args.specifier, resolved.id.as_str()) {
                     return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
                 }
@@ -1021,6 +1073,13 @@ fn plugin(
         server_code: crate::server_module::ServerCode::load(app, &inputs.options.watch.server_entries())?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
+        alias_entries: inputs.tsconfig.map(|_| {
+            crate::resolve::AliasEntries::new(
+                app,
+                rolldown_common::Platform::Neutral,
+                resolve::native_resolve_options(inputs.options.platform, app),
+            )
+        }),
         errors: findings.errors.clone(),
         refused: findings.refused.clone(),
         unresolved: findings.unresolved.clone(),

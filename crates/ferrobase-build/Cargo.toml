@@ -8,7 +8,7 @@ autotests = false
 
 [features]
 # `module_order`: a forced order in which a build finishes chosen modules, for the determinism tests.
-test-support = ["dep:rolldown_resolver", "dep:rolldown_fs"]
+test-support = []
 
 [dependencies]
 anyhow.workspace = true
@@ -28,10 +28,10 @@ rolldown_utils.workspace = true
 rolldown_sourcemap.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
-# The resolver that Rolldown makes from the web build's options, for `web_resolve_for_tests` (`test-support` only; the
-# versions of Cargo.lock, which `rolldown` already uses).
-rolldown_resolver = { version = "=1.3.2", optional = true }
-rolldown_fs = { version = "=1.3.2", features = ["os"], optional = true }
+# The resolver that Rolldown makes from a build's options: the package entry of a tsconfig alias to a package directory
+# (`resolve::AliasEntries`), and `web_resolve_for_tests` (the versions of Cargo.lock, which `rolldown` already uses).
+rolldown_resolver = "=1.3.2"
+rolldown_fs = { version = "=1.3.2", features = ["os"] }
 # The key type of the engine's record of a client (`ClientSession::shipped`), to write the record of a page that runs
 # a shared lazy chunk (the version of Cargo.lock).
 arcstr = "=1.2.0"
