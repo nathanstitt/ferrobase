@@ -36,6 +36,10 @@ fn open_fds() -> io::Result<BTreeSet<i32>> {
 /// in use. The descriptor of the listing itself is closed when the listing ends, so its close here fails with `EBADF`,
 /// which is no error.
 ///
+/// The caller (`main`) must have no descriptor of its own above 2 open before the call, and no static constructor of a
+/// linked crate may hold one: the close cannot tell such a descriptor from an inherited one, and closes it too
+/// (fix round 2, M-4).
+///
 /// # Errors
 ///
 /// The error of the read of the list (`/proc/self/fd` on Linux, `/dev/fd` on macOS), or of a close other than `EBADF`.

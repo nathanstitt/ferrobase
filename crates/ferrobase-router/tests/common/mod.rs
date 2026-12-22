@@ -1,5 +1,6 @@
 //! The helpers that the test files of the router share.
 use std::{
+    collections::BTreeSet,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
@@ -161,8 +162,14 @@ pub const FD_CHILD_ENV: &str = "FERROBASE_ROUTER_FD_CHILD";
 /// so its child process first closes the descriptors that the test process inherited ([`fd_child_runtime`]), as a
 /// clean launcher would not pass them (ruling R-6-D1b). That close in this process would close the descriptors of the
 /// runtimes of the other tests.
+///
+/// A shell starts the child with fd 9 open on `/dev/null` with no close-on-exec, on every host: the close of the child
+/// must take it, so the test fails when the close does not run.
 pub async fn run_fd_child(name: &str) {
-    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+    let output = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"exec 9</dev/null; exec "$0" "$@""#)
+        .arg(std::env::current_exe().unwrap())
         .args(["--exact", name, "--ignored", "--nocapture", "--test-threads", "1"])
         .env(FD_CHILD_ENV, "1")
         .stdin(std::process::Stdio::null())
@@ -180,6 +187,12 @@ pub async fn run_fd_child(name: &str) {
 pub fn fd_child_runtime() -> tokio::runtime::Runtime {
     assert!(std::env::var_os(FD_CHILD_ENV).is_some(), "an fd child runs only as a child of run_fd_child");
     ferrobase_spawn::close_inherited_fds().unwrap();
+    // Only 0, 1, 2 and the descriptor of this listing are open now (fd 9 of `run_fd_child` is gone).
+    let dir = if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" };
+    let names: BTreeSet<String> =
+        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let above: Vec<&String> = names.iter().filter(|name| !["0", "1", "2"].contains(&name.as_str())).collect();
+    assert!(above.len() <= 1, "the descriptors after the close: {names:?}");
     tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
 }
 
