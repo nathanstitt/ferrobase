@@ -258,35 +258,6 @@ impl Database {
         self.with_reader(|conn| find_on(conn, &schema, authority, collection, filter, order, limit))
     }
 
-    /// The detail lines of `EXPLAIN QUERY PLAN` of the statement that `find_records` runs with these arguments (feature
-    /// `test-support`): a test asserts that a read of a package searches an index.
-    ///
-    /// # Errors
-    ///
-    /// The checks of `find_on`, or a SQLite failure.
-    #[cfg(feature = "test-support")]
-    pub fn find_plan(
-        &self,
-        authority: &Authority,
-        collection: &CollectionName,
-        filter: Option<&Expr>,
-        order: &[OrderTerm],
-        limit: Option<usize>,
-    ) -> Result<Vec<String>, QueryError> {
-        use crate::database::{select_statement, storage};
-        let schema = self.schema();
-        let definition = definition(&schema, collection)?;
-        let condition = find_condition(&schema, definition, authority, collection, filter, order, limit)?;
-        let (text, params) = select_statement(&condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
-        self.with_reader(|conn| {
-            // Allowed text built from a variable: the statement is the one that `find_on` runs, built by the query builder
-            // with every value bound.
-            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
-            let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| row.get::<_, String>(3)).map_err(storage)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(storage)
-        })
-    }
-
     /// `find_records` with the related records of `plan`: each record has the key `expand`, with the related records by
     /// the last segment of their path (a forward relation gives the record, and no key when its link is null or its target is
     /// hidden; a back relation gives the list). The rows and the related rows come from one read transaction.

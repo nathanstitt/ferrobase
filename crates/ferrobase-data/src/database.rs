@@ -4856,7 +4856,7 @@ pub(super) fn sql_limit(limit: usize) -> Scalar {
 /// [`ROW_ALIAS`]) for which its SQL holds, in its order, at most `limit` of them (a bound value).
 /// The statement of `select_rows` and its bound values: the columns of the collection and `_version`,
 /// the condition, its order, and `LIMIT ?` (a bound value) when there is a limit.
-pub(crate) fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError> {
+fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError> {
     let Condition { definition: collection, source, sql, params, order_by, .. } = condition;
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
     let mut params = params.clone();
