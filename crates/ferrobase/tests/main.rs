@@ -67,6 +67,7 @@ mod dav_copymove;
 mod dav_example;
 mod dav_files;
 mod dav_locks;
+mod dav_principal_reports;
 mod dav_props;
 mod dav_signin;
 mod dav_sync_files;

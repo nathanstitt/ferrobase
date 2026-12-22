@@ -1,0 +1,229 @@
+//! The principal REPORTs `expand-property`, `principal-property-search` and `principal-search-property-set` (plan dav-3,
+//! Task 9b, XP1-XP6; DAV spec 13.2; RFC 3253 3.8; RFC 3744 9.4, 9.5; plan rulings P2, P14; S1, S9, S17).
+//!
+//! The core read rule of `users` lets each signed-in user read each row's `id` and `name`, and an app cannot change it
+//! (`client/src/schema.ts`, `ferrobaseTables`). So no fixture can hide a whole `users` row from Ann. The read through
+//! `as_user` (S1, S9) is held by the field read rule of `email` instead: with the default settings Ann does not read
+//! Bob's email, and the search gives his `calendar-user-address-set` as 404; with `auth.managerRoles=member` she reads it.
+//!
+//! Test rules: no sleep, no poll, no time bound. No password and no `Authorization` header goes into a failure message:
+//! each assert names a status, a header of the answer or a body of the answer.
+#![cfg(unix)]
+use crate::dav_support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use dav_support::report::response_blocks;
+use dav_support::{DavAnswer, DavApp, DavClient};
+
+const ANN: &str = "ann@example.test";
+const OK: &str = "HTTP/1.1 200 OK";
+const INSUFFICIENT: &str = "HTTP/1.1 507 Insufficient Storage";
+
+/// The setting that makes `member` a manager role: then Ann reads the `email` of each user.
+const MEMBERS_MANAGE: &str = "auth.managerRoles=member";
+
+fn shown(answer: &DavAnswer) -> String {
+    format!("{} {}", answer.status, answer.xml())
+}
+
+/// A REPORT of `path` with `body` and `Depth: 0`.
+fn report(client: &DavClient, path: &str, body: &str) -> DavAnswer {
+    client.send("REPORT", path, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes())
+}
+
+fn principal(user: &str) -> String {
+    format!("/dav/principals/{user}/")
+}
+
+/// A `principal-property-search` with one `property-search` of `prop` (inner XML of `D:prop`) for `text`, and the
+/// requested properties `displayname`, `calendar-user-address-set` and `calendar-home-set`.
+fn search_body(prop: &str, text: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:principal-property-search xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" test="anyof"><D:apply-to-principal-collection-set/><D:property-search><D:prop>{prop}</D:prop><D:match>{text}</D:match></D:property-search><D:prop><D:displayname/><C:calendar-user-address-set/><C:calendar-home-set/></D:prop></D:principal-property-search>"#
+    )
+}
+
+/// The `principal-search-property-set` REPORT body.
+const SET_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:principal-search-property-set xmlns:D="DAV:"/>"#;
+
+/// The href of each response of a search answer (its first `href`: a property value is an `href` too), with its status
+/// (the status of the response, or of its first propstat).
+fn found(answer: &DavAnswer) -> BTreeMap<String, String> {
+    assert_eq!(answer.status, 207, "{}", shown(answer));
+    let between = |text: &str, open: &str, close: &str| {
+        let start = text.find(open).map(|at| at + open.len())?;
+        text[start..].find(close).map(|end| text[start..start + end].to_string())
+    };
+    response_blocks(answer)
+        .into_iter()
+        .map(|block| {
+            let href = between(&block, "<D:href>", "</D:href>").unwrap_or_else(|| panic!("a response with no href: {block}"));
+            (href, between(&block, "<D:status>", "</D:status>").unwrap_or_default())
+        })
+        .collect()
+}
+
+/// The `response` block of `href` in `answer`.
+fn block_of(answer: &DavAnswer, href: &str) -> String {
+    let tag = format!("<D:href>{href}</D:href>");
+    response_blocks(answer)
+        .into_iter()
+        .find(|block| block.starts_with(&format!("<D:response>{tag}")))
+        .unwrap_or_else(|| panic!("no response of {href}: {}", shown(answer)))
+}
+
+/// The properties that a `principal-search-property-set` answer lists, as `prefix:local`.
+fn listed(answer: &DavAnswer) -> BTreeSet<String> {
+    assert_eq!(answer.status, 200, "{}", shown(answer));
+    let xml = answer.xml();
+    let names: BTreeSet<String> = xml
+        .split("<D:principal-search-property><D:prop><")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("/>").map(|(name, _)| name.to_string()))
+        .collect();
+    assert!(!names.is_empty(), "the set lists no property: {xml}");
+    names
+}
+
+/// XP1 (RFC 3253 3.8): `current-user-principal` → `calendar-home-set` → `displayname` gives Ann's home href and its name.
+#[test]
+fn expand_property_gives_the_home_set() {
+    let dav = DavApp::start();
+    let ann = &dav.seeded.ann;
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:expand-property xmlns:D="DAV:"><D:property name="current-user-principal"><D:property name="calendar-home-set" namespace="urn:ietf:params:xml:ns:caldav"><D:property name="displayname"/></D:property></D:property></D:expand-property>"#;
+    let answer = report(&dav.client(ANN), &principal(ann), body);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let xml = answer.xml();
+    let home = format!("<D:response><D:href>/dav/cal/{ann}/</D:href><D:propstat><D:prop><D:displayname>Calendars</D:displayname>");
+    let inner = format!("<D:current-user-principal><D:response><D:href>{}</D:href>", principal(ann));
+    assert!(xml.contains(&inner), "the principal is expanded: {xml}");
+    assert!(xml.contains(&format!("<C:calendar-home-set>{home}")), "the home is expanded with its name: {xml}");
+}
+
+/// XP2 (N4): an `expand-property` on another user's principal is 404; on Ann's own it is 207 (XP1).
+#[test]
+fn expand_property_on_another_principal_is_404() {
+    let dav = DavApp::start();
+    let body =
+        r#"<?xml version="1.0" encoding="utf-8"?><D:expand-property xmlns:D="DAV:"><D:property name="displayname"/></D:expand-property>"#;
+    let client = dav.client(ANN);
+    let answer = report(&client, &principal(&dav.seeded.bob), body);
+    assert_eq!(answer.status, 404, "{}", shown(&answer));
+    let own = report(&client, &principal(&dav.seeded.ann), body);
+    assert_eq!(own.status, 207, "{}", shown(&own));
+    assert!(own.xml().contains("<D:displayname>Ann</D:displayname>"), "{}", shown(&own));
+}
+
+/// XP3 (S1, S9): `displayname` contains `bo` (and `BO`: `i;unicode-casemap`) finds Bob only, with the values that Ann
+/// reads through `as_user`: his `email` is hidden from her, so his `calendar-user-address-set` is 404. The found href
+/// stays 404 for PROPFIND. Twin: when the rules let Ann read the `email`, his address is in the answer.
+#[test]
+fn search_finds_readable_users_only() {
+    let dav = DavApp::start();
+    let (ann, bob) = (&dav.seeded.ann, &dav.seeded.bob);
+    let client = dav.client(ANN);
+    for text in ["bo", "BO"] {
+        let answer = report(&client, &principal(ann), &search_body("<D:displayname/>", text));
+        let expected: BTreeMap<String, String> = [(principal(bob), OK.to_string())].into();
+        assert_eq!(found(&answer), expected, "{text}: {}", shown(&answer));
+        let block = block_of(&answer, &principal(bob));
+        assert!(block.contains("<D:displayname>Bob</D:displayname>"), "{block}");
+        assert!(block.contains(&format!("<C:calendar-home-set><D:href>/dav/cal/{bob}/</D:href></C:calendar-home-set>")), "{block}");
+        assert!(!block.contains("mailto:"), "Ann does not read Bob's email: {block}");
+        assert!(block.contains("<C:calendar-user-address-set/></D:prop><D:status>HTTP/1.1 404 Not Found"), "{block}");
+    }
+    let propfind = client.send("PROPFIND", &principal(bob), &[("Depth", "0")], b"");
+    assert_eq!(propfind.status, 404, "a found principal stays 404 for PROPFIND: {}", shown(&propfind));
+
+    let twin = DavApp::start_with(&[MEMBERS_MANAGE]);
+    let answer = report(&twin.client(ANN), &principal(ann), &search_body("<D:displayname/>", "bo"));
+    let block = block_of(&answer, &principal(&twin.seeded.bob));
+    assert!(block.contains("<C:calendar-user-address-set><D:href>mailto:bob@example.test</D:href>"), "{block}");
+}
+
+/// XP4 (P14, S9): the field read rule of `email` hides it from Ann: `calendar-user-address-set` is not in the set and a
+/// search on it is 403. Twin: when the rule lets Ann read it, it is listed and a search on it finds Bob.
+#[test]
+fn search_on_a_hidden_column_is_refused() {
+    let dav = DavApp::start();
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let set = report(&client, &principal(ann), SET_BODY);
+    assert_eq!(listed(&set), BTreeSet::from(["D:displayname".to_string()]), "{}", shown(&set));
+    let address = "<C:calendar-user-address-set/>";
+    let refused = report(&client, &principal(ann), &search_body(address, "bob@"));
+    assert_eq!(refused.status, 403, "{}", shown(&refused));
+    assert!(!refused.xml().contains("bob@"), "{}", shown(&refused));
+
+    let twin = DavApp::start_with(&[MEMBERS_MANAGE]);
+    let client = twin.client(ANN);
+    let set = report(&client, &principal(&twin.seeded.ann), SET_BODY);
+    assert!(listed(&set).contains("C:calendar-user-address-set"), "{}", shown(&set));
+    let answer = report(&client, &principal(&twin.seeded.ann), &search_body(address, "BOB@example"));
+    let expected: BTreeMap<String, String> = [(principal(&twin.seeded.bob), OK.to_string())].into();
+    assert_eq!(found(&answer), expected, "{}", shown(&answer));
+}
+
+/// An edit for [`DavApp::start_edited`]: the seed of `drive` also makes 101 users named `Member 001` to `Member 101`.
+fn many_members(app: &Path) {
+    let file = app.join("packages/drive/seed.ts");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let from = "    const documents = ctx.id('documents')";
+    assert!(text.contains(from), "the drive seed changed");
+    let members = "    for (let n = 1; n <= 101; n++) {\n        const name = `Member ${String(n).padStart(3, '0')}`\n        await ctx.users.create({ email: `member${n}@example.test`, name, role: 'member', password: 'seed-password' })\n    }\n";
+    std::fs::write(&file, text.replace(from, &format!("{members}{from}"))).unwrap();
+}
+
+/// XP5 (RFC 3744 9.4, S9): 101 users match: the answer has 100 of them and one 507 for the request URI.
+#[test]
+fn search_has_a_result_limit() {
+    let dav = DavApp::start_edited(many_members, &[]);
+    let ann = &dav.seeded.ann;
+    let answer = report(&dav.client(ANN), &principal(ann), &search_body("<D:displayname/>", "member"));
+    let all = found(&answer);
+    assert_eq!(all.get(&principal(ann)).map(String::as_str), Some(INSUFFICIENT), "{}", shown(&answer));
+    assert!(block_of(&answer, &principal(ann)).contains("<D:number-of-matches-within-limits/>"), "{}", shown(&answer));
+    let users = all.iter().filter(|(href, status)| **href != principal(ann) && status.as_str() == OK).count();
+    assert_eq!(users, 100, "{}", shown(&answer));
+    assert_eq!(all.len(), 101, "{}", shown(&answer));
+}
+
+/// XP7 (S17): a `match` of 1025 bytes is 403, of 1024 bytes it is served; an `expand-property` of three levels is 507,
+/// of two levels it is served (XP1).
+#[test]
+fn the_reports_have_size_limits() {
+    let dav = DavApp::start();
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let large = report(&client, &principal(ann), &search_body("<D:displayname/>", &"b".repeat(1025)));
+    assert_eq!(large.status, 403, "{}", shown(&large));
+    let most = report(&client, &principal(ann), &search_body("<D:displayname/>", &"b".repeat(1024)));
+    assert_eq!(most.status, 207, "{}", shown(&most));
+    let level = |inner: &str| format!(r#"<D:property name="current-user-principal">{inner}</D:property>"#);
+    let deep = level(&level(&level(r#"<D:property name="displayname"/>"#)));
+    let body = format!(r#"<?xml version="1.0" encoding="utf-8"?><D:expand-property xmlns:D="DAV:">{deep}</D:expand-property>"#);
+    let answer = report(&client, &principal(ann), &body);
+    assert_eq!(answer.status, 507, "{}", shown(&answer));
+}
+
+/// XP6 (RFC 3744 9.5): `principal-search-property-set` lists `displayname` and `calendar-user-address-set`, and the
+/// principal's `supported-report-set` names the three reports.
+#[test]
+fn search_set_lists_the_properties() {
+    let dav = DavApp::start_with(&[MEMBERS_MANAGE]);
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let set = report(&client, &principal(ann), SET_BODY);
+    let expected = BTreeSet::from(["D:displayname".to_string(), "C:calendar-user-address-set".to_string()]);
+    assert_eq!(listed(&set), expected, "{}", shown(&set));
+    let body =
+        r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:supported-report-set/></D:prop></D:propfind>"#;
+    let answer = client.send("PROPFIND", &principal(ann), &[("Depth", "0")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let xml = answer.xml();
+    for report in ["expand-property", "principal-property-search", "principal-search-property-set"] {
+        assert!(xml.contains(&format!("<D:report><D:{report}/></D:report>")), "{report}: {xml}");
+    }
+}

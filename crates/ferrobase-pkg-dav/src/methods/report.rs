@@ -1,7 +1,8 @@
 //! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12). The file home and the root
 //! folder of an entry are not one scope, so they do not support it (403 `supported-report`), and no other report of a
 //! file resource exists in dav-2. A `Depth` other than `0` is 400 (RFC 6578 section 3.2). A CalDAV `calendar-query`
-//! goes to [`crate::caldav::query`], a `calendar-multiget` to [`crate::caldav::multiget`].
+//! goes to [`crate::caldav::query`], a `calendar-multiget` to [`crate::caldav::multiget`], and `expand-property`,
+//! `principal-property-search` and `principal-search-property-set` to [`crate::principal_reports`].
 
 use axum::body::Body;
 use axum::http::HeaderMap;
@@ -14,7 +15,7 @@ use crate::path::{DavPath, Href};
 use crate::props::prop_values;
 use crate::resolve::{Resource, text_of};
 use crate::sync::{SyncMember, SyncScope, sync_collection};
-use crate::xml::names::NS_CALDAV;
+use crate::xml::names::{NS_CALDAV, NS_DAV};
 use crate::xml::read::{PropRequest, RequestBody};
 use crate::xml::write::{MsResponse, Multistatus};
 
@@ -39,12 +40,13 @@ fn check_depth(headers: &HeaderMap) -> Result<(), DavError> {
 pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, root, path, resource, .. } = *target;
     let request = xml_body(state, body).await?;
-    if let Some(RequestBody::Other { root: name, raw }) = &request
-        && name.ns == NS_CALDAV
-    {
-        match name.local.as_str() {
-            "calendar-query" => return crate::caldav::query::calendar_query(target, headers, raw).await,
-            "calendar-multiget" => return crate::caldav::multiget::calendar_multiget(target, headers, raw).await,
+    if let Some(RequestBody::Other { root: name, raw }) = &request {
+        match (name.ns.as_str(), name.local.as_str()) {
+            (NS_CALDAV, "calendar-query") => return crate::caldav::query::calendar_query(target, headers, raw).await,
+            (NS_CALDAV, "calendar-multiget") => return crate::caldav::multiget::calendar_multiget(target, headers, raw).await,
+            (NS_DAV, "expand-property") => return crate::principal_reports::expand_property(target, raw).await,
+            (NS_DAV, "principal-property-search") => return crate::principal_reports::principal_property_search(target, raw).await,
+            (NS_DAV, "principal-search-property-set") => return crate::principal_reports::principal_search_property_set(target).await,
             _ => {}
         }
     }

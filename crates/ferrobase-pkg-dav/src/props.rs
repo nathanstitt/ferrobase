@@ -106,6 +106,14 @@ const PRINCIPAL_NAMES: [(&str, &str); 10] = [
     (NS_CALDAV, "calendar-user-address-set"),
 ];
 
+/// The `DAV:` names that only the principal has: its reports (spec 13.2) and its groups (RFC 3744 4.4: none).
+const PRINCIPAL_ONLY_NAMES: [&str; 2] = ["supported-report-set", "group-membership"];
+
+/// The value of `supported-report-set` of the principal (spec 13.2; plan ruling P2).
+const PRINCIPAL_REPORTS: &str = "<D:supported-report><D:report><D:expand-property/></D:report></D:supported-report>\
+<D:supported-report><D:report><D:principal-property-search/></D:report></D:supported-report>\
+<D:supported-report><D:report><D:principal-search-property-set/></D:report></D:supported-report>";
+
 /// The `DAV:` names of a home and of the root folder of an entry.
 const HOME_NAMES: [&str; 5] =
     ["resourcetype", "displayname", "current-user-principal", "current-user-privilege-set", "supported-report-set"];
@@ -115,7 +123,8 @@ const HOME_NAMES: [&str; 5] =
 #[must_use]
 pub fn is_live_name(name: &PropName) -> bool {
     let dav = name.ns == crate::xml::names::NS_DAV;
-    (dav && (ROW_NAMES.contains(&name.local.as_str()) || FILE_NAMES.contains(&name.local.as_str())))
+    let local = name.local.as_str();
+    (dav && (ROW_NAMES.contains(&local) || FILE_NAMES.contains(&local) || PRINCIPAL_ONLY_NAMES.contains(&local)))
         || PRINCIPAL_NAMES.iter().any(|(ns, local)| *ns == name.ns && *local == name.local)
         || FOLDER_NAMES.iter().any(|(ns, local)| *ns == name.ns && *local == name.local)
 }
@@ -300,6 +309,7 @@ impl Live<'_> {
             }
             (crate::xml::names::NS_DAV, "displayname") => Some(PropValue::Text(view.name.clone())),
             (crate::xml::names::NS_DAV, "principal-URL") => Some(href(DavPath::Principal { user })),
+            (crate::xml::names::NS_DAV, "group-membership") => Some(PropValue::Hrefs(Vec::new())),
             (NS_CALDAV, "calendar-home-set") => Some(href(DavPath::CalHome { user })),
             (NS_CARDDAV, "addressbook-home-set") => Some(href(DavPath::CardHome { user })),
             (NS_CALDAV, "schedule-inbox-URL") => Some(href(DavPath::Inbox { user })),
@@ -317,7 +327,12 @@ impl LiveProps for Live<'_> {
     fn names(&self) -> Vec<PropName> {
         let dav = |names: &[&str]| names.iter().map(|local| PropName::dav(local)).collect::<Vec<_>>();
         match self.resource {
-            Resource::Context | Resource::Principal(_) => PRINCIPAL_NAMES.iter().map(|(ns, local)| PropName::new(ns, local)).collect(),
+            Resource::Context => PRINCIPAL_NAMES.iter().map(|(ns, local)| PropName::new(ns, local)).collect(),
+            Resource::Principal(_) => {
+                let mut names: Vec<PropName> = PRINCIPAL_NAMES.iter().map(|(ns, local)| PropName::new(ns, local)).collect();
+                names.extend(dav(&PRINCIPAL_ONLY_NAMES));
+                names
+            }
             Resource::Folder(..) => {
                 let mut names = dav(&ROW_NAMES);
                 names.extend(FOLDER_NAMES.iter().map(|(ns, local)| PropName::new(ns, local)));
@@ -361,6 +376,9 @@ impl LiveProps for Live<'_> {
             "lockdiscovery" => return Some(PropValue::Xml(self.locks.clone())),
             "supported-report-set" if matches!(self.resource, Resource::Folder(..)) => {
                 return Some(PropValue::Xml(FOLDER_REPORTS.to_string()));
+            }
+            "supported-report-set" if matches!(self.resource, Resource::Principal(_)) => {
+                return Some(PropValue::Xml(PRINCIPAL_REPORTS.to_string()));
             }
             "supported-report-set" if matches!(self.resource, Resource::Calendar(_)) => {}
             "supported-report-set" => return Some(PropValue::Empty),

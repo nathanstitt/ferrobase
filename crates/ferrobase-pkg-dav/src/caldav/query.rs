@@ -511,11 +511,12 @@ pub(crate) fn split_data(props: PropRequest, data: Option<DataRequest>) -> (Prop
     }
 }
 
-/// The pages of the object rows that match a filter, read as the handle of the caller (P7): at most [`PAGE_ROWS`] rows
-/// and [`PAGE_BYTES`] stored bytes in one page, in id order. A row larger than a page alone is left out with a `warn`
-/// line `dav_row_too_large`.
+/// The pages of the rows of a collection that match a filter, read as the handle of the caller (P7): at most
+/// [`PAGE_ROWS`] rows and [`PAGE_BYTES`] stored bytes in one page, in id order. A row larger than a page alone is left
+/// out with a `warn` line `dav_row_too_large`.
 pub(crate) struct Pages {
-    base: Expr,
+    /// The filter; `None` is each row that the handle reads.
+    base: Option<Expr>,
     /// The first id of the next page: `id >= from` after a byte stop, `id > from` after a full page.
     from: Option<(String, bool)>,
     done: bool,
@@ -524,35 +525,50 @@ pub(crate) struct Pages {
 impl Pages {
     /// The pages of the rows that match `base`.
     pub(crate) fn new(base: Expr) -> Pages {
-        Pages { base, from: None, done: false }
+        Pages { base: Some(base), from: None, done: false }
     }
 
-    /// The next page (it can be empty); `None` after the last page.
+    /// The pages of each row that the handle reads.
+    pub(crate) fn all() -> Pages {
+        Pages { base: None, from: None, done: false }
+    }
+
+    /// The next page of the object rows of `objects` (it can be empty); `None` after the last page.
     ///
     /// # Errors
     /// 503 for a stopped read; 500 for a fault of the storage.
     pub(crate) async fn next(&mut self, data: &PackageData, objects: &ObjectEntry) -> Result<Option<Vec<Row>>, DavError> {
+        self.next_in(data, &objects.map.collection, &objects.name).await
+    }
+
+    /// The next page of the rows of `collection` (it can be empty); `None` after the last page. `label` names the rows
+    /// in the `warn` line of a row that is too large.
+    ///
+    /// # Errors
+    /// 503 for a stopped read; 500 for a fault of the storage.
+    pub(crate) async fn next_in(&mut self, data: &PackageData, collection: &str, label: &str) -> Result<Option<Vec<Row>>, DavError> {
         if self.done {
             return Ok(None);
         }
         let max_bytes = NonZeroU64::new(PAGE_BYTES).ok_or_else(crate::auth::server_error)?;
         let order = [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }];
-        let mut terms = vec![self.base.clone()];
+        let mut terms: Vec<Expr> = self.base.iter().cloned().collect();
         match &self.from {
             Some((id, true)) => terms.push(Expr::Gte(field("id"), text(id))),
             Some((id, false)) => terms.push(Expr::Gt(field("id"), text(id))),
             None => {}
         }
-        let (read, collection, page_filter) = (data.clone(), objects.map.collection.clone(), Expr::And(terms));
+        let page_filter = (!terms.is_empty()).then_some(Expr::And(terms));
+        let (read, collection) = (data.clone(), collection.to_string());
         let page = blocking(move || {
-            read.find_within(&collection, Some(&page_filter), &order, PAGE_ROWS, max_bytes).map_err(|error| read_error(&error))
+            read.find_within(&collection, page_filter.as_ref(), &order, PAGE_ROWS, max_bytes).map_err(|error| read_error(&error))
         })
         .await?;
         let (count, stop) = (page.rows.len(), page.stop);
         let last = page.rows.last().and_then(|row| text_of(row, "id")).map(str::to_string);
         self.from = match (stop, last) {
             (Some(stop), _) if count == 0 => {
-                tracing::warn!(event = "dav_row_too_large", entry = %objects.name, row = %stop.next, "a row is larger than a page of a report: it is left out");
+                tracing::warn!(event = "dav_row_too_large", entry = %label, row = %stop.next, "a row is larger than a page of a report: it is left out");
                 Some((String::from(stop.next), false))
             }
             (Some(stop), _) => Some((String::from(stop.next), true)),
