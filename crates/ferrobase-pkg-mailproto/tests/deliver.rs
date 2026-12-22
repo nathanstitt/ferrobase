@@ -930,11 +930,11 @@ async fn a_draft_needs_its_author_and_drafts() {
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (0, 0), "nothing was counted");
 }
 
-/// DS5: a delete by one member removes the message for each member and frees the quota at once; the summary of the
-/// thread is computed again from the rows that stay (with bob's flag, an ordinary write of bob). A draft delete frees its
-/// bytes and touches no thread.
+/// DS5: the effect of a delete (not who may delete: the caller checks that before it calls `delete_message`). The
+/// message goes for each member and the quota is free at once; the summary of the thread is computed again from the
+/// rows that stay (with bob's flag, an ordinary write of bob). A draft delete frees its bytes and touches no thread.
 #[tokio::test]
-async fn a_delete_by_one_member_frees_the_quota() {
+async fn a_delete_removes_the_message_for_each_member_and_frees_the_quota() {
     let fx = fixture().await;
     add_bob_to_ann(&fx);
     let first_raw = message("q1@x", "Shared", None, &[], "first");
