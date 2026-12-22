@@ -381,6 +381,7 @@ A user is a member of a mailbox when a `members` row has the user, or has a grou
 | `parts` | json | The part list (section 10.2) |
 | `auth` | json | The auth results (section 12.4); empty for `out` and `draft` |
 | `verdict`, `score` | text, number | The filter result (section 14) |
+| `reasons` | text | The reason codes of the filters: at most 16 codes of `[a-z0-9_]` (1 to 64 characters each), one space between |
 | `envelope_from` | text | The MAIL FROM of an inbound message |
 | `delivered_to` | relation `addresses` | The address through which this copy came (nullable) |
 | `sent_by` | relation `users` | The user who sent an `out` message, or wrote a `draft` |

@@ -113,6 +113,10 @@ pub enum StoreError {
     /// A state row would hold more than [`crate::store::states::MAX_KEYWORDS`] keywords, or a keyword that is not a name.
     #[error("keywords")]
     Keywords,
+    /// `CopyMeta::reasons` has more than [`MAX_REASONS`] codes, or a code that is not 1 to [`MAX_REASON_CHARS`] characters
+    /// of `[a-z0-9_]`. Nothing is written.
+    #[error("reasons")]
+    Reasons,
 }
 
 impl From<DataError> for StoreError {
@@ -145,6 +149,28 @@ pub const MAX_RETRIES: usize = 32;
 
 /// The most rows of one `message_id` whose blob hash the duplicate check reads, the newest first (ruling 14).
 pub const MAX_DUPLICATE_CANDIDATES: usize = 64;
+
+/// The most reason codes of one message (spec 14).
+pub const MAX_REASONS: usize = 16;
+
+/// The most characters of one reason code.
+pub const MAX_REASON_CHARS: usize = 64;
+
+/// The `reasons` text of `reasons`: the codes with one space between.
+///
+/// # Errors
+/// `Reasons` for more than [`MAX_REASONS`] codes, and for a code that is not 1 to [`MAX_REASON_CHARS`] characters of
+/// `[a-z0-9_]`.
+fn reasons_text(reasons: &[String]) -> Result<String, StoreError> {
+    let good = |code: &String| {
+        (1..=MAX_REASON_CHARS).contains(&code.len())
+            && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    };
+    if reasons.len() > MAX_REASONS || !reasons.iter().all(good) {
+        return Err(StoreError::Reasons);
+    }
+    Ok(reasons.join(" "))
+}
 
 /// The most addresses of `threads.participants`.
 const MAX_PARTICIPANTS: usize = 10;
@@ -391,6 +417,8 @@ fn message_row(blob: &FileRecord, parsed: &ParsedMessage, target: &CopyTarget, m
         ("auth", meta.auth.clone().map_or(Value::Null, Value::Json)),
         ("verdict", Value::Text(meta.verdict.as_str().to_string())),
         ("score", score),
+        // `store_copy` checked the codes before the first try.
+        ("reasons", Value::Text(meta.reasons.join(" "))),
         ("envelope_from", opt_text(meta.envelope_from.as_deref())),
         ("delivered_to", opt_text(target.delivered_to.as_deref())),
         ("sent_by", opt_text(meta.sent_by.as_deref())),
@@ -460,6 +488,7 @@ fn try_copy(
     meta: &CopyMeta,
     extra: &[PrivateWrite],
     folders: &BTreeMap<String, SpecialIds>,
+    stale: bool,
 ) -> Tried<CopyOutcome> {
     let mailbox = store.data.get(MAILBOXES, &target.mailbox)?.ok_or(DataError::NotFound)?;
     if let Some(message) = duplicate_of(store, &target.mailbox, parsed.message_id.as_deref(), blob)? {
@@ -481,7 +510,8 @@ fn try_copy(
             ("used_bytes", Value::Int(used.saturating_add(size))),
             ("message_count", Value::Int(int(&mailbox, "message_count").unwrap_or(0).saturating_add(1))),
         ]),
-        version: version_of(&mailbox),
+        // `stale` is the test seam of the retry bound: a version that no row has. It is false outside the tests.
+        version: version_of(&mailbox).map(|version| if stale { version.saturating_add(1_000_000) } else { version }),
     }];
     let (thread_id, thread_op) = thread_ops(store, thread.as_ref(), parsed, target, meta)?;
     ops.push(thread_op);
@@ -528,7 +558,8 @@ fn try_copy(
 ///
 /// # Errors
 /// `OverQuota` for a `Strict` copy above the quota (nothing is written); `Data(Stale)` after the last retry; `Data` for
-/// each other read or write error (`NotFound` for no mailbox); `Files` when the files service fails.
+/// each other read or write error (`NotFound` for no mailbox); `Files` when the files service fails; `Reasons` for bad
+/// reason codes (nothing is written).
 pub fn store_copy(
     store: Store<'_>,
     blob: &FileRecord,
@@ -537,17 +568,49 @@ pub fn store_copy(
     meta: &CopyMeta,
     extra: &[PrivateWrite],
 ) -> Result<CopyOutcome, StoreError> {
+    copy_with_tries(store, (blob, parsed), target, meta, extra, &mut |_| Ok(false))
+}
+
+/// The retry loop of [`store_copy`]; `hook` is the test seam of [`store_copy_with_hook`].
+fn copy_with_tries(
+    store: Store<'_>,
+    (blob, parsed): (&FileRecord, &ParsedMessage),
+    target: &CopyTarget,
+    meta: &CopyMeta,
+    extra: &[PrivateWrite],
+    hook: &mut dyn FnMut(usize) -> Result<bool, StoreError>,
+) -> Result<CopyOutcome, StoreError> {
+    reasons_text(&meta.reasons)?;
     let mut folders = BTreeMap::new();
     for state in &target.users {
         folders.insert(state.user.clone(), ensure_special(store.data, store.ids, &state.user, &target.mailbox)?);
     }
-    for _ in 0..=MAX_RETRIES {
-        if let Some(outcome) = try_copy(store, (blob, parsed), target, meta, extra, &folders)? {
+    for number in 0..=MAX_RETRIES {
+        let stale = hook(number)?;
+        if let Some(outcome) = try_copy(store, (blob, parsed), target, meta, extra, &folders, stale)? {
             return Ok(outcome);
         }
     }
     tracing::warn!(event = "mail_store_stale", id = meta.id.as_str(), "a copy lost each retry to other writers of its mailbox");
     Err(StoreError::Data(DataError::Stale))
+}
+
+/// [`store_copy`] with a test seam on each try (feature `test-support`): `hook` gets the number of the try (0 for the
+/// first) before its write. `Ok(true)` makes the `_version` of the mailbox in that write wrong, so the database answers
+/// `Stale`; `Ok(false)` changes nothing; an error ends the copy with that error.
+///
+/// # Errors
+/// As [`store_copy`], and each error of `hook`.
+#[cfg(feature = "test-support")]
+pub fn store_copy_with_hook(
+    store: Store<'_>,
+    (blob, parsed): (&FileRecord, &ParsedMessage),
+    target: &CopyTarget,
+    meta: &CopyMeta,
+    extra: &[PrivateWrite],
+    hook: &mut dyn FnMut(usize) -> Result<bool, StoreError>,
+) -> Result<CopyOutcome, StoreError> {
+    copy_with_tries(store, (blob, parsed), target, meta, extra, hook)
 }
 
 /// One try of a delete: the reads, then the one write.
@@ -572,6 +635,9 @@ fn try_delete(data: &PackageData, message: &str) -> Tried<()> {
             version: version_of(&mailbox),
         },
     ];
+    // A delete can remove the newest message, so `latest_at`, `snippet`, `has_attachments` and `participants` cannot go
+    // down step by step as the counts do: they are computed again from the messages that stay. This reads the whole
+    // thread (with `body_text`); a very large thread costs more, which is accepted (Task 7 fix round 1).
     let mut rest = find_all(data, MESSAGES, eq("thread", &thread_id))?;
     rest.retain(|other| text(other, "id") != Some(message));
     // The last message of a thread deletes the thread; its `thread_states` rows go with it (cascade).

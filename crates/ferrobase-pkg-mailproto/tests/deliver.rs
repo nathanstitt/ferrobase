@@ -20,7 +20,8 @@ use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawError, RawSource, put_message, put_raw};
 use ferrobase_pkg_mailproto::store::deliver::{
-    CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, StoreError, delete_message, store_copy,
+    CopyMeta, CopyOutcome, CopyTarget, MAX_REASON_CHARS, MAX_REASONS, MAX_RETRIES, QuotaMode, StateTarget, Store, StoreError,
+    delete_message, store_copy, store_copy_with_hook,
 };
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, ParsedMessage, PartEntry, parse_message};
 use ferrobase_pkg_mailproto::store::pending::{KIND_DELIVERED, PrivateWrite, row as pending_row};
@@ -246,7 +247,7 @@ async fn a_copy_has_its_rows() {
     let raw = fixture_bytes("alternative.eml");
     let parsed: ParsedMessage = parse_message(&raw, &LIMITS);
     let blob = fx.put(&raw).await;
-    let meta = meta("m1", T0);
+    let meta = CopyMeta { reasons: vec!["spf_pass".into(), "bayes_ham".into()], ..meta("m1", T0) };
     let outcome = fx.copy_blob(&blob, &raw, &inbox(&fx.ann_box, &[&fx.ann]), &meta, &[]).expect("the copy");
     let thread = fx.thread_of(&outcome);
     assert_eq!(outcome, CopyOutcome::Stored { message: meta.id.clone(), thread: thread.clone() });
@@ -269,6 +270,7 @@ async fn a_copy_has_its_rows() {
     assert_eq!(text_of(&message, "snippet"), parsed.snippet);
     assert_eq!(text_of(&message, "body_text"), parsed.body_text);
     assert_eq!(text_of(&message, "verdict"), "accept");
+    assert_eq!(text_of(&message, "reasons"), "spf_pass bayes_ham");
     assert_eq!(message.get("score"), Some(&Value::Real(0.5)));
     assert_eq!(message.get("auth"), Some(&Value::Json(serde_json::json!({"spf": "pass"}))));
     assert_eq!(text_of(&message, "envelope_from"), "ann@example.test");
@@ -690,4 +692,65 @@ async fn keywords_are_at_most_32() {
     let stored = fx.get(STATES, &state).expect("the state");
     assert_eq!(text_of(&stored, "keywords").split(' ').count(), MAX_KEYWORDS);
     assert_eq!(text_of(&stored, "keywords"), names(MAX_KEYWORDS).join(" "));
+}
+
+/// The reason codes of a copy (spec 14): at most 16 codes of `[a-z0-9_]`, 1 to 64 characters each. A copy with 17 codes,
+/// a bad character, an empty code or a code of 65 characters is refused and writes nothing; 16 codes of 64 characters are
+/// stored.
+#[tokio::test]
+async fn reasons_are_checked() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let long = "a".repeat(MAX_REASON_CHARS);
+    let cases: [(&str, Vec<String>); 5] = [
+        ("17 codes", (0..=MAX_REASONS).map(|number| format!("code_{number}")).collect()),
+        ("a bad character", vec!["Bad-Code".into()]),
+        ("a good code and a bad code", vec!["spf_pass".into(), "dkim fail".into()]),
+        ("an empty code", vec![String::new()]),
+        ("65 characters", vec![format!("{long}a")]),
+    ];
+    for (number, (case, reasons)) in cases.into_iter().enumerate() {
+        let id = format!("r{number}");
+        let refused_meta = CopyMeta { reasons, ..meta(&id, T0) };
+        let raw = message(&format!("{id}@x"), "Reasons", None, &[], case);
+        let refused = fx.copy(&raw, &target, &refused_meta).await;
+        assert!(matches!(refused, Err(StoreError::Reasons)), "{case}: {refused:?}");
+        assert!(fx.get(MESSAGES, &refused_meta.id).is_none(), "{case}: no row");
+    }
+    assert_eq!(int_of(&fx.mailbox(&fx.ann_box), "message_count"), 0, "nothing was counted");
+    let most: Vec<String> = (0..MAX_REASONS).map(|number| format!("{}{number:02}", &long[2..])).collect();
+    let stored_meta = CopyMeta { reasons: most.clone(), ..meta("r-ok", T0) };
+    let stored = fx.copy(&message("ok@x", "Reasons", None, &[], "ok"), &target, &stored_meta).await;
+    assert!(matches!(stored, Ok(CopyOutcome::Stored { .. })), "the twin: 16 codes of 64 characters: {stored:?}");
+    let row = fx.get(MESSAGES, &stored_meta.id).expect("the row");
+    assert_eq!(text_of(&row, "reasons"), most.join(" "));
+}
+
+/// The retry bound (ruling 13): when each write is `Stale`, the copy tries 1 + 32 times and then gives `Data(Stale)`. The
+/// hook ends a 34th try with its own error, so a loop with no bound fails on the count, not by a hang.
+#[tokio::test]
+async fn the_retry_bound_holds() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let raw = message("bound@x", "Bound", None, &[], "body");
+    let blob = fx.put(&raw).await;
+    let parsed = parse_message(&raw, &LIMITS);
+    let system = fx.system();
+    let store = Store { data: &system, files: &fx.files, settings: &fx.settings, ids: &fx.ids };
+    let mut tries = 0_usize;
+    let mut always_stale = |number: usize| {
+        assert_eq!(number, tries, "the tries are counted in order");
+        tries += 1;
+        if tries > MAX_RETRIES + 1 { Err(StoreError::Files("a try past the bound".into())) } else { Ok(true) }
+    };
+    let meta_stale = meta("bound", T0);
+    let answer = store_copy_with_hook(store, (&blob, &parsed), &target, &meta_stale, &[], &mut always_stale);
+    assert!(matches!(answer, Err(StoreError::Data(DataError::Stale))), "{answer:?}");
+    assert_eq!(tries, MAX_RETRIES + 1, "one try and 32 retries");
+    assert!(fx.get(MESSAGES, &meta_stale.id).is_none(), "a stale copy writes nothing");
+
+    let mut stale_twice = |number: usize| Ok(number < 2);
+    let twin = store_copy_with_hook(store, (&blob, &parsed), &target, &meta_stale, &[], &mut stale_twice);
+    assert!(matches!(twin, Ok(CopyOutcome::Stored { .. })), "the twin: two stale tries, then the write: {twin:?}");
+    assert_eq!(int_of(&fx.mailbox(&fx.ann_box), "message_count"), 1);
 }

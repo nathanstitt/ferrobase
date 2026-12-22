@@ -126,6 +126,7 @@ CREATE TABLE "mailproto_messages" (
     "message_id" TEXT,
     "parts" TEXT CONSTRAINT "ck_mailproto_messages_parts" CHECK (json_valid("parts")),
     "raw" TEXT NOT NULL CONSTRAINT "ck_mailproto_messages_raw" CHECK (length("raw") = 26),
+    "reasons" TEXT,
     "received_at" INTEGER NOT NULL CONSTRAINT "ck_mailproto_messages_received_at" CHECK ("received_at" BETWEEN -8640000000000000 AND 8640000000000000),
     "reference_ids" TEXT,
     "reply_to" TEXT,

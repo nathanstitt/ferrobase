@@ -1897,6 +1897,10 @@
           "type": "real",
           "required": false
         },
+        "reasons": {
+          "type": "text",
+          "required": false
+        },
         "envelope_from": {
           "type": "text",
           "required": false

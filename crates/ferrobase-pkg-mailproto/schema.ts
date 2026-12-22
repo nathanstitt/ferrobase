@@ -331,6 +331,8 @@ const messages = collection({
         auth: json(),
         verdict: text(),
         score: real(),
+        // The reason codes of the filters (spec 14): at most 16 codes of [a-z0-9_] (1 to 64 characters), one space between.
+        reasons: text(),
         envelope_from: text(),
         delivered_to: relation('addresses', { onDelete: 'setNull' }),
         sent_by: relation('users', { onDelete: 'setNull' }),
@@ -365,7 +367,8 @@ const states = collection({
         answered: bool({ required: true, default: false }),
         draft: bool({ required: true, default: false }),
         deleted: bool({ required: true, default: false }),
-        // Names with one space between, at most 32.
+        // Names with one space between, at most 32. The package (IMAP STORE) holds the cap; a client sync write is not held to
+        // it (only by the frame size), so a reader must not assume it: IMAP shows what is stored.
         keywords: text({ required: true, default: '' }),
         received_at: date({ required: true }),
     },
