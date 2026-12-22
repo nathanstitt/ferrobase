@@ -19,6 +19,11 @@
 # node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), the example app's node_modules (the default
 # update server and the server of the flow queue are `ferrobase serve` of example/), and the release binary of
 # e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
+# Other devices of the machine (lib/maestro.sh): on iOS Maestro cannot reach any adb or emulator port. On Android,
+# Maestro 2.6.1 asks each device of the adb server on port 5037 for its properties before it takes the run's device,
+# so an Android run talks to the emulators of other sessions too. There is no clean way to stop this: Maestro's adb
+# library has the server port 5037 fixed (ANDROID_ADB_SERVER_PORT is not read), and a private adb server would
+# connect to each emulator of the machine as well.
 #
 # What it does:
 #  1. Builds target/release/ferrobase when a source of crates/ or the Hermes compiler is newer than it.

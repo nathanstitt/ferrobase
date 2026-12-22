@@ -136,10 +136,14 @@ install_clean() {
 # host for the whole run keeps them: it starts before the runner's begin marker and replays the buffers from their
 # start, so it cannot miss a line by a late connect. console.error is the logcat tag ReactNativeJS; React Native's
 # own errors are ReactNative, a crash is AndroidRuntime, and the end of the app's process is an ActivityManager line.
+# The lines of Maestro's driver (its instrumentation: AndroidJUnitRunner, TestRunner; the driver: Maestro) are kept
+# too: in the first diagnosis run of G39 the instrumentation ended at once after `start instr` and Maestro waited for
+# the driver until its timeout, and the log had nothing that said why.
 LOG_READER_PID=
 log_reader_start() {
     LOG_FILE="$RUN/logcat.txt"
-    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
+    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I AndroidJUnitRunner:V \
+        TestRunner:V Maestro:V '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
     LOG_READER_PID=$!
 }
 # The wait takes the end of the reader here, so that bash does not print its job notice ("Terminated") later into
