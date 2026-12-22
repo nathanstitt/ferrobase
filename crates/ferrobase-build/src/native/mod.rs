@@ -889,7 +889,8 @@ impl Plugin for NativePlugin {
         Ok(())
     }
 
-    /// Lowers block scoping in the one chunk of a production build: Hermes gives a loop one binding for all its turns.
+    /// Lowers async functions and generators (Hermes has no async generators) and block scoping (Hermes gives a loop
+    /// one binding for all its turns) in the one chunk of a production build (`swc::lower_block_scoping`).
     /// A dev build does not lower here: the dev engine lowers the chunk at a bundle request and each patch when it is
     /// made (`dev::lower`).
     async fn render_chunk(&self, _ctx: &PluginContext, args: &HookRenderChunkArgs<'_>) -> HookRenderChunkReturn {

@@ -647,7 +647,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
-| `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, block scoping) cannot read a file. |
+| `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, the Hermes lowering of block scoping and async functions) cannot read a file. |
 | `stale_patch`, `patch_package` | `build-native`: one of One's dependency patches no longer applies to its package, or the version of that package cannot be read. |
 | `native_asset` | `build-native`: an asset that cannot be registered or written (an image whose size cannot be read, an import of one scale such as `logo@2x.png`, two Android resources with one name). |
 | `hermes` | `build-native`: the Hermes compiler did not start, failed, wrote no file, or wrote another bytecode version. |
@@ -747,6 +747,8 @@ cargo build --release -p ferrobase
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
 - An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. An `svg` import is not supported on native: React Native needs the size of an image, and the build cannot read the size of an SVG file. Such an import is the error `native_asset`. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
+- Hermes cannot compile an async generator. Thus the build lowers each async function and each async generator to generator code, as the React Native Babel preset of Metro does. The helpers of this code are in the bundle (in development, also in each patch that uses one), so the app does not need `@babel/runtime`. The build does not lower an async function for the web.
+- The Hermes compiler runs with `-w` and `-max-diagnostic-width=80`, as the Android build of React Native does. Thus a failed Hermes step shows its error, not many warnings. The flags do not change the bytecode.
 
 ### The Hermes compiler
 
