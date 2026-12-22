@@ -39,7 +39,7 @@ fn tree_scalar(json: &serde_json::Value) -> Scalar {
 fn tree_of(json: &serde_json::Value) -> Expr {
     let (key, body) = json.as_object().and_then(|map| map.iter().next()).unwrap_or_else(|| panic!("not a tree: {json}"));
     let pair = || {
-        let [left, right] = body.as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("not a pair: {body}") };
+        let [left, right] = body.as_array().map_or_default(Vec::as_slice) else { panic!("not a pair: {body}") };
         (Box::new(tree_of(left)), Box::new(tree_of(right)))
     };
     let list = || body.as_array().unwrap().iter().map(tree_of).collect();
@@ -72,7 +72,7 @@ fn tree_of(json: &serde_json::Value) -> Expr {
             Expr::Gte(a, b)
         }
         "in" => {
-            let [field, literals] = body.as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("not an in: {body}") };
+            let [field, literals] = body.as_array().map_or_default(Vec::as_slice) else { panic!("not an in: {body}") };
             let literals = literals.as_array().unwrap().iter().map(|literal| tree_scalar(&literal["value"])).collect();
             Expr::In(Box::new(tree_of(field)), literals)
         }

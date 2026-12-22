@@ -1,0 +1,24 @@
+Message-ID: <charsets-1@example.test>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+From: =?Shift_JIS?B?k/qWe4zq?= <sjis@example.test>
+To: bob@example.test
+Subject: =?ISO-8859-1?Q?Caf=E9_cr=E8me?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="cs-boundary"
+
+--cs-boundary
+Content-Type: text/plain; charset=x-no-such-charset
+Content-Transfer-Encoding: base64
+
+QmFkIGNoYXJzZXQgdGV4dDog//4gb2sK
+--cs-boundary
+Content-Type: text/plain; charset=iso-8859-1
+Content-Transfer-Encoding: base64
+
+Q2Fm6SBjcuhtZQ==
+--cs-boundary
+Content-Type: text/plain; charset=shift_jis
+Content-Transfer-Encoding: base64
+
+k/qWe4zq
+--cs-boundary--

@@ -1,0 +1,104 @@
+[package]
+name = "ferrobase-pkg-mailproto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autotests = false
+publish = false
+
+[features]
+# The test seams of the binary (`ferrobase/test-support`). A release build has none of them. The tests of this crate turn
+# it on through the dev-dependency on the crate itself.
+test-support = [
+    "dep:ferrobase-auth",
+    "ferrobase-auth/test-support",
+    "ferrobase-data/test-support",
+    # `__test.wait` and `Pool::open_for_tests`: a test holds the place of a registry call (tests/extract.rs).
+    "ferrobase-js/test-support",
+    "dep:ferrobase-sync",
+    "ferrobase-sync/test-support",
+    "dep:tempfile",
+    "dep:ferrobase-testlog",
+    "dep:zeroize",
+]
+
+# Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses.
+[dependencies]
+# The harness of the tests (`MailHarness`, feature `test-support`): the database, the files service, the auth service of a
+# `TestAuth` server, and the directory of the files.
+ferrobase-auth = { path = "../ferrobase-auth", optional = true }
+# The filters, rows and values of the reads of the routing, the members, the quota and the folders; the database of the
+# harness.
+ferrobase-data = { path = "../ferrobase-data" }
+# The random part of the id of a new folder row.
+getrandom.workspace = true
+# The punycode form of a recipient's domain (spec 11.1).
+idna.workspace = true
+# The test clock of the `TestAuth` server.
+ferrobase-sync = { path = "../ferrobase-sync", optional = true }
+tempfile = { workspace = true, optional = true }
+# The directory of the files of the harness, mode 0700 (`private_tempdir`).
+ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
+zeroize = { workspace = true, optional = true }
+ferrobase-packages = { path = "../ferrobase-packages" }
+# `ConvertError` of a background call of the convert service: the adapter maps it to a reason kind (ruling 21).
+ferrobase-convert.workspace = true
+# `RegistryDecl` and `ValueFault` of the four registries.
+ferrobase-js = { path = "../ferrobase-js" }
+# The rules of the relay host, as `mail.smtp.*` of the core (`host_fault`, `is_loopback_host`).
+ferrobase-mail = { path = "../ferrobase-mail" }
+# The placeholder listeners (`BoundListener::serve`, `ListenLimits`, `Handler`).
+ferrobase-listen = { path = "../ferrobase-listen" }
+axum.workspace = true
+# The chunks of a raw blob that go to the files service (spec 10.1).
+bytes.workspace = true
+# The parse of a received message on a blocking thread (spec 10.4).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
+# The transaction of the private statements of a copy (`PackageData::batch_also`, ruling 39).
+rusqlite.workspace = true
+# The base64 bytes of a part in the input of `mailproto.extract` (ruling 25). In Cargo.lock already.
+data-encoding.workspace = true
+# The resolver of `HickoryDns` (spec 12.6).
+hickory-resolver.workspace = true
+# The parse of a message into its index and part list (spec 10.2).
+mail-parser.workspace = true
+# The sanitizer of the HTML body (spec 10.5, ruling 18) and the text of an HTML body (ruling 20).
+ammonia.workspace = true
+# The answer body of a part, of a raw blob and of the HTML cache: the decoded chunks, one frame at a time, with the blob
+# stream dropped with the body (spec 10.3; security T10). In Cargo.lock already, through axum.
+http-body.workspace = true
+# The JSON form of a part list entry (spec 10.2).
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The tests turn on the feature `test-support` of this crate (plan ruling 51).
+ferrobase-pkg-mailproto = { path = ".", features = ["test-support"] }
+# A context of the package on a real database (tests/decl.rs).
+ferrobase-data = { path = "../ferrobase-data" }
+tempfile.workspace = true
+# The log line of a start with another context (tests/decl.rs).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+zeroize.workspace = true
+# `schema.ts` is built to its JSON in tests/schema.rs.
+ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
+# The body of a file that the harness stores (tests/rules.rs).
+bytes.workspace = true
+# The thread with the default 2 MiB stack of the deep nesting test (tests/parse.rs).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `ServiceExt::oneshot`: the tests of the part, raw and HTML routes send a request to the router with no listener
+# (tests/http.rs).
+tower.workspace = true
+# The frames of an answer body, one at a time (tests/http.rs).
+http-body.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true

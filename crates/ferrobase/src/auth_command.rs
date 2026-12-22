@@ -862,8 +862,7 @@ fn reset_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Value> {
 
 /// The text of a reset: the keys of the stored secrets that it deleted (never a value), and how to set them again.
 fn reset_text(result: &Value) -> String {
-    let keys: Vec<&str> =
-        result["secretsDeleted"].as_array().map(|keys| keys.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let keys: Vec<&str> = result["secretsDeleted"].as_array().map_or_default(|keys| keys.iter().filter_map(Value::as_str).collect());
     if keys.is_empty() {
         return "reset the secrets: a new master key; no stored configuration secret was deleted\n".to_string();
     }

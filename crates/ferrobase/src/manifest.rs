@@ -117,7 +117,7 @@ pub async fn load_manifest_dir(app: &Path, dir: &Path, package: &str, label: &st
 async fn load_labeled(app: &Path, package_dir: &Path, file: &str, package: Option<&str>) -> anyhow::Result<CompiledManifest> {
     let (label, limit) = match package {
         Some(package) => (package.to_string(), MAX_PACKAGE_CHARS),
-        None => (package_dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), 40),
+        None => (package_dir.file_name().map_or_default(|name| name.to_string_lossy().into_owned()), 40),
     };
     let label: String = label.chars().take(limit).flat_map(char::escape_debug).collect();
     let file = file.to_string();
@@ -158,7 +158,7 @@ async fn load_labeled(app: &Path, package_dir: &Path, file: &str, package: Optio
 /// A build error that has no code of its own (the app directory, a file operation, the bundler options): the manifest did
 /// not build.
 fn other_build_error(directory: &str, file: &str, error: &BuildError) -> ManifestError {
-    let cause = std::error::Error::source(error).map(|source| format!(": {source}")).unwrap_or_default();
+    let cause = std::error::Error::source(error).map_or_default(|source| format!(": {source}"));
     ManifestError {
         code: "manifest_bundle_failed",
         package: directory.to_string(),

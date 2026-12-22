@@ -562,7 +562,7 @@ where
     K: std::hash::Hash + Eq + std::borrow::Borrow<Q>,
     Q: std::hash::Hash + Eq + ?Sized,
 {
-    map.get(key).map(|set| set.iter().copied().collect()).unwrap_or_default()
+    map.get(key).map_or_default(|set| set.iter().copied().collect())
 }
 
 /// The connections of one server and the database they use. Each commit goes to every connection
@@ -4289,7 +4289,7 @@ impl Connection {
                 let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
                 span.record("node_rows", node_rows(expanded.as_deref()));
                 // The user's own terms only (1d spec 8.2, decision 30): the member leaks nothing.
-                let ignored = search.as_ref().map(|search| search.ignored().to_vec()).unwrap_or_default();
+                let ignored = search.as_ref().map_or_default(|search| search.ignored().to_vec());
                 (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded, ignored }, window)
             }
             Answer::Delta { since, delta, window } => {

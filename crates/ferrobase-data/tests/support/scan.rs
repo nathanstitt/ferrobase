@@ -181,7 +181,7 @@ fn impl_self_type(header: &str) -> (String, bool) {
     let header = header.split(" where ").next().unwrap_or(header);
     let list = words(header);
     if let Some(at) = list.iter().position(|word| *word == "for") {
-        return (list.get(at + 1).map(ToString::to_string).unwrap_or_default(), true);
+        return (list.get(at + 1).map_or_default(ToString::to_string), true);
     }
     let after = header.split_once("impl").map_or("", |(_, rest)| rest).trim_start();
     // Skip `<…>` after `impl`.
@@ -202,7 +202,7 @@ fn impl_self_type(header: &str) -> (String, bool) {
     } else {
         after
     };
-    (words(after).first().map(ToString::to_string).unwrap_or_default(), false)
+    (words(after).first().map_or_default(ToString::to_string), false)
 }
 
 /// The entries of one file whose module path is `module` (empty for the crate root), and the inline modules

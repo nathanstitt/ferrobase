@@ -364,7 +364,7 @@ impl Registrations {
         // The grants come after the definitions, so that a refused definition names its own fault first.
         let mut in_order: Vec<&ListenerEntry> = table.listeners.values().collect();
         in_order.sort_by_key(|entry| entry.index);
-        let position = |index: usize| table.all.get(index).map(|registration| registration.position.clone()).unwrap_or_default();
+        let position = |index: usize| table.all.get(index).map_or_default(|registration| registration.position.clone());
         check_grants(in_order.into_iter(), grants, position)?;
         Ok(table)
     }
