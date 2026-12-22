@@ -614,7 +614,10 @@ async fn u5_a_start_in_flight_after_the_grace_gets_sigkill() {
     let shards = world.shards.clone();
     let stop = ferrobase_spawn::spawn(async move { shards.stop_all(STOP_GRACE).await });
     tokio::time::timeout(HANG_GUARD, world.clock.sleeping(before + 1)).await.expect("the stop waits for its grace");
+    let mut killing = world.shards.killing_set();
     world.clock.advance(STOP_GRACE);
+    // The stop listed the shards to kill (none had a child) before the start goes on: only the start can kill it.
+    tokio::time::timeout(HANG_GUARD, killing.wait_for(|set| *set)).await.expect("the stop passed its grace").unwrap();
     open.send(()).unwrap();
     let error = tokio::time::timeout(HANG_GUARD, start).await.expect("the start ended").unwrap().unwrap_err();
     assert!(matches!(error, SuperviseError::Stopping), "{error}");

@@ -298,6 +298,9 @@ struct Inner {
     /// The gate of the next start (a test seam).
     #[cfg(feature = "test-support")]
     gate: Mutex<Option<Gate>>,
+    /// True after `stop_all` set `killing` (a test seam).
+    #[cfg(feature = "test-support")]
+    killing_set: watch::Sender<bool>,
 }
 
 /// The shard processes of one router.
@@ -413,6 +416,8 @@ impl Shards {
             sent: Mutex::new(Vec::new()),
             #[cfg(feature = "test-support")]
             gate: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            killing_set: watch::channel(false).0,
         };
         Ok(Shards { inner: Arc::new(inner) })
     }
@@ -434,6 +439,13 @@ impl Shards {
     #[must_use]
     pub fn sent_forms(&self) -> Vec<crate::forms::SpawnForm> {
         self.inner.sent.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// True after [`Shards::stop_all`] passed its grace and listed the shards to kill (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn killing_set(&self) -> watch::Receiver<bool> {
+        self.inner.killing_set.subscribe()
     }
 
     /// Holds the next start before its gives (a test seam): the first receiver ends when the start waits there, and a
@@ -487,6 +499,8 @@ impl Shards {
         let left: Vec<(String, ChildId)> = {
             let mut state = lock(&self.inner.state);
             state.killing = true;
+            #[cfg(feature = "test-support")]
+            self.inner.killing_set.send_replace(true);
             state.live.iter().filter_map(|(name, live)| live.child.map(|child| (name.clone(), child))).collect()
         };
         for (name, child) in &left {
