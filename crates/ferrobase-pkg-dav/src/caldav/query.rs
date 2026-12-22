@@ -8,7 +8,7 @@
 //!    `resolve::blocking` (S35). A text that does not parse is left out with one `warn` line that names the row id only
 //!    (S32).
 //! 3. All expansions of one REPORT keep at most `maxExpandInstances` instances and walk at most 10 x
-//!    `maxSeriesInstances` steps (rulings 13, P6); the answer body is at most [`ANSWER_BYTES`]. Past one of them the
+//!    `maxSeriesInstances` steps (rulings 13, P6); the answer body is at most `maxAnswerBytes`. Past one of them the
 //!    REPORT is 507 `number-of-matches-within-limits`.
 //! 4. The request keeps no row after its response part is made: each page is consumed row by row.
 
@@ -45,7 +45,7 @@ use crate::xml::names::{NS_CALDAV, PropName};
 use crate::xml::read::{PropRequest, parse_raw, prop_request_of};
 use crate::xml::write::{MsResponse, PropStat, PropValue, multistatus_close, multistatus_open, response_xml};
 
-/// The most bytes of the answer body of one REPORT (P6): 64 MiB.
+/// The default of `maxAnswerBytes`, the most bytes of the answer body of one REPORT (P6): 64 MiB.
 pub const ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
 /// What is left of the limits of one REPORT (rulings 13, P6).
@@ -470,7 +470,7 @@ pub async fn calendar_query(target: &Target<'_>, headers: &HeaderMap, raw: &str)
     Ok(multistatus_close(body))
 }
 
-/// The multistatus body (with no end tag) of the objects of `calendar` that match `body`, at most [`ANSWER_BYTES`].
+/// The multistatus body (with no end tag) of the objects of `calendar` that match `body`, at most `maxAnswerBytes`.
 async fn query_body_xml(target: &Target<'_>, calendar: &CalendarRef, path_user: &str, body: QueryBody) -> Result<String, DavError> {
     let Target { state, user, .. } = *target;
     let objects = ObjectEntry::of_calendar(&calendar.entry);
@@ -487,7 +487,7 @@ async fn query_body_xml(target: &Target<'_>, calendar: &CalendarRef, path_user: 
     while let Some(rows) = pages.next(&data_handle, &objects).await? {
         for row in rows {
             let Some(part) = row_part(&asked, row, &mut budget, &mut walker).await? else { continue };
-            if parts.len().saturating_add(part.len()) > ANSWER_BYTES {
+            if parts.len().saturating_add(part.len()) > state.settings.max_answer_bytes {
                 return Err(too_many());
             }
             parts.push_str(&part);

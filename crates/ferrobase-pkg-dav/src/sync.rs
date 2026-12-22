@@ -15,7 +15,7 @@
 //! member.
 //!
 //! A calendar's changed rows are read as the user with `find_within` in pages ([`calendar_sync`]; S1, S16): a page of
-//! object texts has a byte bound, and the answer body is one buffer of at most `ANSWER_BYTES`.
+//! object texts has a byte bound, and the answer body is one buffer within `maxAnswerBytes`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use rusqlite::OptionalExtension as _;
 
 use crate::auth::server_error;
 use crate::caldav::home::{CalendarRef, data_of};
-use crate::caldav::query::{ANSWER_BYTES, Asked, Budget, Pages, live_in, response_of, row_propstats, split_data, too_many};
+use crate::caldav::query::{Asked, Budget, Pages, live_in, response_of, row_propstats, split_data};
 use crate::error::{DavError, Precondition};
 use crate::mapping::FileEntry;
 use crate::methods::Target;
@@ -37,9 +37,9 @@ use crate::object::{ObjectEntry, PAGE_ROWS};
 use crate::path::{DavPath, Href};
 use crate::resolve::{Reread, Resource, blocking, read_error, reread, text_of};
 use crate::state::DavState;
-use crate::xml::names::PropName;
+use crate::xml::names::{NS_CALDAV, PropName};
 use crate::xml::read::PropRequest;
-use crate::xml::write::{MsResponse, response_xml};
+use crate::xml::write::{MsResponse, PropStat, PropValue, response_xml};
 
 /// The text before the parts of a token.
 const PREFIX: &str = "urn:ferrobase:dav:sync:";
@@ -399,7 +399,7 @@ pub async fn sync_collection(
 ) -> Result<(Vec<SyncMember>, SyncToken, bool), DavError> {
     let first = token.is_none();
     let read = read_page(state, scope, token, limit).await?;
-    let new_token = SyncToken { database: read.database, entry: scope.entry.clone(), scope: scope.scope.clone(), seq: read.page_seq() };
+    let new_token = token_of(&read, scope, read.page_seq());
 
     let in_scope: BTreeSet<String> = read.events.iter().filter(|event| event.2).map(|event| event.0.clone()).collect();
     let mut ids: Vec<String> = Vec::new();
@@ -421,7 +421,7 @@ pub async fn sync_collection(
             Reread::Member { id, name, resource } if in_scope.contains(&id) => {
                 let folder = matches!(*resource, Resource::Folder(..));
                 if let Some(old) = known.get(&id).filter(|old| **old != (name.clone(), folder)) {
-                    gone.push((id.clone(), old.clone()));
+                    gone.push((old.clone(), id.clone()));
                 }
                 keep.push((id.clone(), (name.clone(), folder)));
                 members.push(SyncMember::Changed { id, name, resource });
@@ -429,17 +429,11 @@ pub async fn sync_collection(
             // A departure whose row came back to the folder after the end of this page is gone now and changed in a later
             // page. A gone row has the name that `dav` gave this user; with no such name the user never got the member
             // from a sync, and it is left out.
-            Reread::Member { id, .. } | Reread::Gone { id } => gone.extend(known.get(&id).cloned().map(|known| (id, known))),
+            Reread::Member { id, .. } | Reread::Gone { id } => gone.extend(known.get(&id).cloned().map(|known| (known, id))),
         }
     }
-    if !first {
-        let changed_names: BTreeSet<Known> = keep.iter().map(|(_, known)| known.clone()).collect();
-        let mut seen = BTreeSet::new();
-        for (id, (name, folder)) in gone {
-            if !changed_names.contains(&(name.clone(), folder)) && seen.insert((name.clone(), folder)) {
-                members.push(SyncMember::Gone { id, name, folder });
-            }
-        }
+    for ((name, folder), id) in gone_to_send(first, &keep, gone) {
+        members.push(SyncMember::Gone { id, name, folder });
     }
     let db = state.cx.db().clone();
     let (user_id, names_scope, now) = (user.id.as_str().to_string(), scope.clone(), state.clock.now_ms());
@@ -506,37 +500,42 @@ async fn scope_values(state: &DavState, scope: &SyncScope, parents: &str) -> Res
 
 /// The bytes kept free in the answer body for its end: the 507 `response` of a cut answer, the `sync-token` and the end
 /// tag.
-const TAIL_BYTES: usize = 4096;
+const TAIL_BYTES: usize = 1024;
 
-/// The most bytes of the responses of a calendar sync answer: `ANSWER_BYTES` less [`TAIL_BYTES`].
-const MEMBER_BYTES: usize = ANSWER_BYTES - TAIL_BYTES;
+/// Where a response of a calendar sync goes ([`Answer::place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// It fits in the bound.
+    Fits,
+    /// It does not fit, and the answer is cut at the end of its last cut point.
+    Cut,
+    /// It does not fit, and the answer has no cut point: it is added in its short form (ruling T9c-A).
+    Over,
+}
 
-/// The answer body of a calendar sync as it grows (S16): the responses of the members in commit order, with the gone
-/// members kept apart until the end (a name that a changed member has is not gone). A commit is never split: past the
-/// byte bound, the body goes back to the end of the last whole commit.
+/// The answer body of a calendar sync as it grows (S16, ruling T9c-A): the responses of the members in commit order,
+/// with the gone members kept apart until the end (a name that a changed member has is not gone). A commit is never
+/// split. Past the byte bound the answer goes back to its last cut point (the end of a whole commit at or above the
+/// horizon, so its token is valid); with no cut point the commit is answered whole, and each member past the bound has
+/// its short form (`getetag` and a 404 `calendar-data`).
 struct Answer {
     body: String,
-    /// The length of the body before the first response.
-    start: usize,
-    /// The most bytes of the body with the gone members ([`MEMBER_BYTES`]).
+    /// The most bytes of the responses: `maxAnswerBytes` less [`TAIL_BYTES`].
     limit: usize,
     /// The 404 `response` of each gone member: its name and its XML.
-    gone: Vec<(String, String)>,
+    gone: Vec<(Known, String)>,
     gone_bytes: usize,
     /// The name of each member in the body, to keep in `_dav_sync_names`.
     keep: Vec<(String, Known)>,
-    /// The number of the commit that the last item is of.
-    commit: Option<u64>,
-    /// The number of the last whole commit, and the sizes of `body`, `gone` and `keep` at its end.
-    whole: Option<(u64, usize, usize, usize)>,
-    /// True when an item did not fit: the body ends at the last whole commit.
+    /// The last cut point: the number of its commit, and the sizes of `body`, `gone` and `keep` at its end.
+    cut_point: Option<(u64, usize, usize, usize)>,
+    /// True when the answer went back to its cut point.
     cut: bool,
 }
 
 impl Answer {
     fn new(body: String, limit: usize) -> Answer {
-        let start = body.len();
-        Answer { body, start, limit, gone: Vec::new(), gone_bytes: 0, keep: Vec::new(), commit: None, whole: None, cut: false }
+        Answer { body, limit, gone: Vec::new(), gone_bytes: 0, keep: Vec::new(), cut_point: None, cut: false }
     }
 
     /// The bytes that the body holds with the gone members.
@@ -544,52 +543,70 @@ impl Answer {
         self.body.len().saturating_add(self.gone_bytes)
     }
 
-    /// Starts the item of the commit `seq`: the commit before it is whole. False when the answer was cut.
-    fn at(&mut self, seq: u64) -> bool {
-        if self.cut {
-            return false;
+    /// The end of the commit `seq`: a cut point when `valid` (its token would be valid).
+    fn commit_end(&mut self, seq: u64, valid: bool) {
+        if valid {
+            self.cut_point = Some((seq, self.body.len(), self.gone.len(), self.keep.len()));
         }
-        if let Some(commit) = self.commit.filter(|commit| *commit != seq) {
-            self.whole = Some((commit, self.body.len(), self.gone.len(), self.keep.len()));
-        }
-        self.commit = Some(seq);
-        true
     }
 
-    /// True when `bytes` more fit; else the answer is cut at the last whole commit.
-    fn fits(&mut self, bytes: usize) -> bool {
+    /// Where `bytes` more go. On [`Place::Cut`] the answer is back at its cut point.
+    fn place(&mut self, bytes: usize) -> Place {
         if self.size().saturating_add(bytes) <= self.limit {
-            return true;
+            return Place::Fits;
         }
-        self.stop();
-        false
-    }
-
-    /// Cuts the answer at the end of the last whole commit.
-    fn stop(&mut self) {
-        let (body, gone, keep) = self.whole.map_or((self.start, 0, 0), |(_, body, gone, keep)| (body, gone, keep));
+        let Some((_, body, gone, keep)) = self.cut_point else { return Place::Over };
         self.body.truncate(body);
         self.gone.truncate(gone);
         self.gone_bytes = self.gone.iter().map(|(_, part)| part.len()).sum();
         self.keep.truncate(keep);
         self.cut = true;
+        Place::Cut
     }
 
-    /// Adds the response `part` of the member `id` with the name `known`, in the commit of the last [`Answer::at`].
+    /// Adds the response `part` of the member `id` with the name `known`.
     fn member(&mut self, id: String, known: Known, part: &str) {
-        if !self.cut && self.fits(part.len()) {
-            self.body.push_str(part);
-            self.keep.push((id, known));
-        }
+        self.body.push_str(part);
+        self.keep.push((id, known));
     }
 
-    /// Adds the 404 `response` `part` of the gone name `name`, in the commit of the last [`Answer::at`].
-    fn gone(&mut self, name: String, part: String) {
-        if !self.cut && self.fits(part.len()) {
-            self.gone_bytes = self.gone_bytes.saturating_add(part.len());
-            self.gone.push((name, part));
+    /// Adds the 404 `response` `part` of the gone name `name`. False when the answer was cut.
+    fn gone(&mut self, name: String, part: String) -> bool {
+        if self.place(part.len()) == Place::Cut {
+            return false;
         }
+        self.gone_bytes = self.gone_bytes.saturating_add(part.len());
+        self.gone.push(((name, false), part));
+        true
     }
+}
+
+/// The propstats of a member past the bound with no cut point (ruling T9c-A): its `calendar-data` moves to a 404
+/// propstat, and the other properties keep their status. The client gets the text with `calendar-multiget`.
+fn short_form(mut propstats: Vec<PropStat>) -> Vec<PropStat> {
+    let data_name = PropName::new(NS_CALDAV, "calendar-data");
+    for propstat in &mut propstats {
+        propstat.props.retain(|(name, _)| *name != data_name);
+    }
+    propstats.retain(|propstat| !propstat.props.is_empty());
+    propstats.push(PropStat { status: 404, props: vec![(data_name, PropValue::Empty)], error: None });
+    propstats
+}
+
+/// The gone members that an answer sends (spec 17.2): none in a first sync (the client knows no member); else each gone
+/// name once, and no name that a changed member of the answer (`kept`) has.
+fn gone_to_send<T>(first: bool, kept: &[(String, Known)], gone: Vec<(Known, T)>) -> Vec<(Known, T)> {
+    if first {
+        return Vec::new();
+    }
+    let changed: BTreeSet<&Known> = kept.iter().map(|(_, known)| known).collect();
+    let mut seen = BTreeSet::new();
+    gone.into_iter().filter(|(known, _)| !changed.contains(known) && seen.insert(known.clone())).collect()
+}
+
+/// The token of `scope` at `seq`, of the database that `read` read.
+fn token_of(read: &Read, scope: &SyncScope, seq: u64) -> SyncToken {
+    SyncToken { database: read.database, entry: scope.entry.clone(), scope: scope.scope.clone(), seq }
 }
 
 /// `sync-collection` of the calendar `calendar` (spec 17.2; plan dav-3 ruling 14; S1, S16, S18, S24): the multistatus
@@ -602,13 +619,21 @@ impl Answer {
 ///    soft-deleted row and a row of another calendar is gone (404 with the name that the user got before).
 /// 3. A member's `getetag` and `calendar-data` are those of its GET (`object_text`; ruling T9-A: no expansion applies in
 ///    a sync, so a readable row is never 404 because its text does not parse).
-/// 4. The body is one buffer of at most `ANSWER_BYTES`. Past it, the answer ends at the end of the last whole commit, with
-///    the 507 of RFC 6578 3.6 for the request URI and the token of that commit; with no whole commit at or above the
-///    horizon, the REPORT is 507 `number-of-matches-within-limits` with no token.
+/// 4. The commits are read one at a time in commit order, so a cut is always at the end of a commit that was read whole.
+///    The body is one buffer within `maxAnswerBytes`. Past it, the answer goes back to the end of the last whole commit
+///    at or above the horizon, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. With no
+///    such commit (the first commit of a token sync, or the rows of a first sync up to the first commit at or above the
+///    horizon), the commits are answered whole and each member past the bound has `getetag` and a 404 `calendar-data`
+///    (ruling T9c-A): the token covers them, and the client gets their texts by `calendar-multiget`. So each answer
+///    makes progress; its short forms are bounded by the 1000 changes of a page or by `maxTreeItems`.
+/// 5. A row that left the calendar at or below the token of a cut answer and came back above it is not gone in that
+///    answer: the next sync gives it as changed.
+/// 6. `row_propstats` takes nothing from the expansion budget here: a sync has no filter, and its `calendar-data` is the
+///    plain text (no `expand`, no `limit-recurrence-set`: `split_data` gives the default request), so no 507 of the
+///    budget can come.
 ///
 /// # Errors
-/// The refusals of [`sync_collection`]; 507 when no whole commit fits; 503 for a stopped read; 500 for a fault of the
-/// storage.
+/// The refusals of [`sync_collection`]; 503 for a stopped read; 500 for a fault of the storage.
 pub(crate) async fn calendar_sync(
     target: &Target<'_>,
     calendar: &CalendarRef,
@@ -629,6 +654,7 @@ pub(crate) async fn calendar_sync(
 
     let objects = ObjectEntry::of_calendar(&calendar.entry);
     let (props, data) = split_data(PropRequest::Prop(props), None);
+    let wants_data = data.is_some();
     let data = Arc::new(data);
     let asked = Asked { target, calendar, path_user, objects: &objects, filter: None, data: &data, props: &props, zone: calendar.zone() };
     let gone_href = |name: &str| {
@@ -643,85 +669,75 @@ pub(crate) async fn calendar_sync(
     let handle = data_of(state, user)?;
     let mut budget = Budget::of(&state.settings);
     let mut walker = Walker::default();
-    let mut answer = Answer::new(crate::xml::write::multistatus_open(), MEMBER_BYTES);
-    for group in items.chunks(PAGE_ROWS) {
-        let wanted: BTreeSet<String> = group.iter().filter(|(_, _, row)| *row).map(|(_, id, _)| id.clone()).collect();
-        let mut parts: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let mut held = 0usize;
-        let mut full = false;
-        if !wanted.is_empty() {
+    let limit = state.settings.max_answer_bytes.saturating_sub(TAIL_BYTES);
+    let mut answer = Answer::new(crate::xml::write::multistatus_open(), limit);
+    'commits: for commit in items.chunk_by(|a, b| a.0 == b.0) {
+        let seq = commit[0].0;
+        let rows: Vec<&String> = commit.iter().filter(|(_, _, row)| *row).map(|(_, id, _)| id).collect();
+        let mut members: BTreeSet<String> = BTreeSet::new();
+        for group in rows.chunks(PAGE_ROWS) {
             let mut terms = live_in(&objects, &calendar.parent_id);
-            terms.push(Expr::In(Box::new(Expr::Field("id".to_string())), wanted.iter().map(|id| Scalar::Text(id.clone())).collect()));
+            terms.push(Expr::In(Box::new(Expr::Field("id".to_string())), group.iter().map(|id| Scalar::Text((*id).clone())).collect()));
             let mut pages = Pages::new(Expr::And(terms));
-            'read: while let Some(rows) = pages.next(&handle, &objects).await? {
-                for row in rows {
+            while let Some(page) = pages.next(&handle, &objects).await? {
+                for row in page {
                     let Some(id) = text_of(&row, "id").map(str::to_string) else { continue };
                     let name = objects.name_of(&row);
                     let path = asked.path_of(&row);
                     // A row whose text this one object cannot give (S33) has no response: it is gone for the user.
                     let Some(propstats) = row_propstats(&asked, &path, row, &mut budget, &mut walker).await? else { continue };
-                    let part = response_of(Href::of(root, &path), propstats);
-                    held = held.saturating_add(part.len());
-                    if answer.size().saturating_add(held) > answer.limit {
-                        full = true;
-                        break 'read;
-                    }
-                    parts.insert(id, (name, part));
-                }
-            }
-        }
-        for (seq, id, row) in group {
-            if !answer.at(*seq) {
-                break;
-            }
-            match parts.remove(id) {
-                Some((name, part)) => {
                     // A member whose name changed is gone at its old name too.
-                    if let Some(old) = known.get(id).filter(|old| **old != (name.clone(), false)) {
-                        answer.gone(old.0.clone(), gone_href(&old.0));
+                    if let Some(old) = known.get(&id).filter(|old| **old != (name.clone(), false))
+                        && !answer.gone(old.0.clone(), gone_href(&old.0))
+                    {
+                        break 'commits;
+                    }
+                    let href = Href::of(root, &path);
+                    let response = if propstats.is_empty() {
+                        MsResponse::Status { href, status: 200, error: None }
+                    } else {
+                        MsResponse::Props { href, propstats }
+                    };
+                    let mut part = response_xml(&response);
+                    match (answer.place(part.len()), response) {
+                        (Place::Fits, _) => {}
+                        (Place::Cut, _) => break 'commits,
+                        (Place::Over, MsResponse::Props { href, propstats }) if wants_data => {
+                            part = response_of(href, short_form(propstats));
+                        }
+                        (Place::Over, _) => {}
                     }
                     answer.member(id.clone(), (name, false), &part);
-                }
-                // The read stopped before this row: the answer ends at the last whole commit.
-                None if full && *row => answer.stop(),
-                None => {
-                    if let Some((name, _)) = known.get(id) {
-                        answer.gone(name.clone(), gone_href(name));
-                    }
+                    members.insert(id);
                 }
             }
         }
-        if answer.cut {
-            break;
+        // A row of the commit that is not a member now (hidden, soft-deleted, of another calendar, no text) and each
+        // departure is gone at the name that the user got before; with no such name it is left out.
+        for (_, id, _) in commit.iter().filter(|(_, id, _)| !members.contains(id)) {
+            if let Some((name, _)) = known.get(id)
+                && !answer.gone(name.clone(), gone_href(name))
+            {
+                break 'commits;
+            }
         }
+        answer.commit_end(seq, read.horizon.is_some_and(|horizon| seq >= horizon));
     }
-    let (seq, truncated) = if answer.cut {
-        // A cut answer's token is the number of its last whole commit; it must be at or above the horizon, else it is
-        // refused at once (a first sync whose rows below the horizon do not fit).
-        let commit = answer.whole.map(|(commit, ..)| commit);
-        match commit.filter(|commit| read.horizon.is_some_and(|horizon| *commit >= horizon)) {
-            Some(commit) => (commit, true),
-            None => return Err(too_many()),
-        }
-    } else {
-        (read.page_seq(), read.more)
+    let (seq, truncated) = match answer.cut_point.filter(|_| answer.cut) {
+        // A cut answer's token is the number of its last cut point.
+        Some((commit, ..)) => (commit, true),
+        None => (read.page_seq(), read.more),
     };
     let Answer { mut body, gone, keep, .. } = answer;
-    if !first {
-        let changed_names: BTreeSet<&String> = keep.iter().map(|(_, (name, _))| name).collect();
-        let mut seen = BTreeSet::new();
-        for (name, part) in &gone {
-            if !changed_names.contains(name) && seen.insert(name.clone()) {
-                body.push_str(part);
-            }
-        }
+    for (_, part) in gone_to_send(first, &keep, gone) {
+        body.push_str(&part);
     }
     if truncated {
         // RFC 6578 section 3.6: a cut answer names the request URI with 507 and `number-of-matches-within-limits`.
         let error = Some(Precondition::dav("number-of-matches-within-limits"));
         body.push_str(&response_xml(&MsResponse::Status { href: Href::collection(root, path), status: 507, error }));
     }
-    let new_token = SyncToken { database: read.database, entry: scope.entry.clone(), scope: scope.scope.clone(), seq };
+    let new_token = token_of(&read, &scope, seq);
     body.push_str(&format!("<D:sync-token>{}</D:sync-token>", crate::xml::text::esc(&new_token.to_uri())));
     walker.report("REPORT", &crate::locks::lock_path(path));
     let db = state.cx.db().clone();
@@ -816,30 +832,65 @@ mod tests {
         assert_eq!(got, [(3, "a", false), (6, "c", false), (7, "b", true)]);
     }
 
-    /// Past the byte bound, a calendar sync answer goes back to the end of the last whole commit: the members and the gone
-    /// names of the cut commit leave the answer, and the number of the last whole commit is the one of its token.
+    /// Past the byte bound, a calendar sync answer goes back to its last cut point: the members and the gone names of the
+    /// cut commit leave the answer, and the number of the cut point is the one of its token. A commit that is no cut point
+    /// (below the horizon) is passed over.
     #[test]
     fn a_full_answer_ends_on_a_whole_commit() {
         let known = |name: &str| (name.to_string(), false);
         let mut answer = Answer::new("<ms>".to_string(), 4 + 9);
-        assert!(answer.at(5));
+        assert_eq!(answer.place(3), Place::Fits);
         answer.member("a".to_string(), known("a.ics"), "AAA");
-        answer.gone("x.ics".to_string(), "XXX".to_string());
-        assert!(answer.at(6));
+        assert!(answer.gone("x.ics".to_string(), "XXX".to_string()));
+        answer.commit_end(4, false);
+        answer.commit_end(5, true);
+        assert_eq!(answer.place(3), Place::Fits);
         answer.member("b".to_string(), known("b.ics"), "BBB");
         assert!(!answer.cut);
-        answer.member("c".to_string(), known("c.ics"), "CCC");
-        assert!(answer.cut, "the fourth part is past the bound");
-        assert!(!answer.at(7), "a cut answer takes no more");
+        assert_eq!(answer.place(3), Place::Cut, "the fourth part is past the bound");
+        assert!(answer.cut);
         assert_eq!(answer.body, "<ms>AAA");
-        assert_eq!(answer.gone, [("x.ics".to_string(), "XXX".to_string())]);
+        assert_eq!(answer.gone, [(known("x.ics"), "XXX".to_string())]);
         assert_eq!(answer.keep, [("a".to_string(), known("a.ics"))]);
-        assert_eq!(answer.whole.map(|(commit, ..)| commit), Some(5));
+        assert_eq!(answer.cut_point.map(|(commit, ..)| commit), Some(5));
+    }
 
-        let mut first = Answer::new("<ms>".to_string(), 4 + 2);
-        assert!(first.at(5));
-        first.member("a".to_string(), known("a.ics"), "AAA");
-        assert!(first.cut);
-        assert_eq!((first.body.as_str(), first.whole), ("<ms>", None), "no whole commit: the REPORT is 507");
+    /// With no cut point (the first commit of an answer), a part past the bound goes in its short form and nothing is
+    /// cut (ruling T9c-A).
+    #[test]
+    fn a_first_commit_is_never_cut() {
+        let mut answer = Answer::new("<ms>".to_string(), 4 + 2);
+        assert_eq!(answer.place(3), Place::Over);
+        answer.commit_end(3, false);
+        assert_eq!(answer.place(3), Place::Over, "a commit below the horizon is no cut point");
+        assert!(!answer.cut);
+        assert_eq!(answer.body, "<ms>");
+    }
+
+    /// The short form keeps the other properties and gives `calendar-data` a 404 propstat.
+    #[test]
+    fn the_short_form_has_a_404_calendar_data() {
+        let data = PropName::new(NS_CALDAV, "calendar-data");
+        let etag = PropName::dav("getetag");
+        let propstats = vec![PropStat {
+            status: 200,
+            props: vec![(etag.clone(), PropValue::Text("\"e\"".to_string())), (data.clone(), PropValue::Text("TEXT".to_string()))],
+            error: None,
+        }];
+        let short = short_form(propstats);
+        assert_eq!(short.len(), 2);
+        assert_eq!((short[0].status, short[0].props.len()), (200, 1));
+        assert_eq!(short[0].props[0].0, etag);
+        assert_eq!((short[1].status, short[1].props[0].0.clone()), (404, data));
+    }
+
+    /// No gone member in a first sync; else each gone name once, and none that a changed member has.
+    #[test]
+    fn gone_names_are_sent_once() {
+        let known = |name: &str| (name.to_string(), false);
+        let kept = vec![("b".to_string(), known("b.ics"))];
+        let gone = vec![(known("a.ics"), 1), (known("b.ics"), 2), (known("a.ics"), 3)];
+        assert_eq!(gone_to_send(true, &kept, gone.clone()), []);
+        assert_eq!(gone_to_send(false, &kept, gone), [(known("a.ics"), 1)]);
     }
 }

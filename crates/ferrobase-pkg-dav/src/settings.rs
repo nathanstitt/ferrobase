@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use ferrobase_packages::rust_package::PackageContext;
 
+use crate::caldav::query::ANSWER_BYTES;
 use crate::xml::XmlLimits;
 
 /// The settings of the package, with the defaults of spec 21.
@@ -23,6 +24,9 @@ pub struct DavSettings {
     pub max_series_instances: usize,
     /// The most hrefs in one multiget.
     pub max_multiget_hrefs: usize,
+    /// The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, `sync-collection` of a
+    /// calendar, the principal reports).
+    pub max_answer_bytes: usize,
     /// The most rows of one folder DELETE, COPY or MOVE.
     pub max_tree_items: usize,
     /// How long departures and tombstones of a mapped collection are kept.
@@ -58,6 +62,7 @@ impl DavSettings {
             max_expand_instances: count("maxExpandInstances", 1000),
             max_series_instances: count("maxSeriesInstances", 100_000),
             max_multiget_hrefs: count("maxMultigetHrefs", 1000),
+            max_answer_bytes: count("maxAnswerBytes", u64::try_from(ANSWER_BYTES).unwrap_or(u64::MAX)),
             max_tree_items: count("maxTreeItems", 10_000),
             sync_retention: duration("syncRetention", Duration::from_secs(30 * 24 * 3600)),
             lock_max_duration: duration("lockMaxDuration", Duration::from_secs(600)),

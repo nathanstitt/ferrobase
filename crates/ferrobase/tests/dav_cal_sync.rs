@@ -11,8 +11,9 @@ use crate::dav_support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use dav_support::report::responses_with_status;
+use dav_support::report::{response_blocks, responses_with_status};
 use dav_support::{DavAnswer, DavApp, DavClient};
+use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
 const ANN: &str = "ann@example.test";
@@ -375,4 +376,136 @@ fn tokens_and_ctags_survive_a_restart() {
     };
     assert_eq!(etags(&again), etags(&members), "the ETags");
     assert_eq!(etags(&members).len(), 3, "{members:?}");
+}
+
+/// The answer bound of the tests of the cut (`maxAnswerBytes`): about two commits of three web-made events.
+const SMALL_ANSWER: &str = "pkg.dav.maxAnswerBytes=6144";
+
+/// A new empty calendar of Ann, made by the web app: its id.
+fn new_calendar(dav: &DavApp, key: &str) -> String {
+    let row = json!({ "id": test_id(key), "owner": dav.seeded.ann, "name": key });
+    web_write(dav, &dav.seeded.ann, json!([{ "op": "insert", "collection": "calendar/calendars", "row": row }]));
+    test_id(key)
+}
+
+/// One web write (one commit) of `count` events of `calendar_id`, with the ids `<prefix>-<n>`: their DAV names.
+fn insert_events(dav: &DavApp, calendar_id: &str, prefix: &str, count: usize) -> Vec<String> {
+    let mut ops = Vec::new();
+    let mut names = Vec::new();
+    for index in 0..count {
+        let key = format!("{prefix}-{index}");
+        let start = 1_784_116_800_000_i64 + i64::try_from(index).unwrap() * 3_600_000;
+        let row = json!({
+            "id": test_id(&key), "calendar": calendar_id, "ical_uid": format!("{key}@example.test"), "kind": "VEVENT",
+            "title": format!("Event {key}"), "start": start, "ends": start + 1_800_000, "all_day": false,
+        });
+        ops.push(json!({ "op": "insert", "collection": "calendar/events", "row": row }));
+        names.push(format!("{}.ics", test_id(&key)));
+    }
+    web_write(dav, &dav.seeded.ann, Value::Array(ops));
+    names
+}
+
+/// True when the answer has the 507 `response` of RFC 6578 3.6 for the request URI `path`.
+fn is_cut(answer: &DavAnswer, path: &str) -> bool {
+    response_blocks(answer).iter().any(|block| block.contains(&format!("<D:href>{path}</D:href>")) && block.contains("507"))
+}
+
+/// The hrefs of the responses of `answer` whose `calendar-data` is a 404 propstat (the short form of ruling T9c-A).
+fn short_forms(answer: &DavAnswer) -> BTreeSet<String> {
+    response_blocks(answer)
+        .into_iter()
+        .filter(|block| block.contains("<C:calendar-data/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status>"))
+        .filter_map(|block| block.split("<D:href>").nth(1)?.split("</D:href>").next().map(str::to_string))
+        .collect()
+}
+
+/// I1 (S16; RFC 6578 3.6): with `maxAnswerBytes` of a few KiB, four commits of three events come in answers that each
+/// end at a whole commit, with the 507 for the request URI and a token; the next sync continues from it. Each event
+/// comes one time, with its `calendar-data`, and no answer passes the bound.
+#[test]
+fn a_cut_answer_ends_on_a_commit_and_continues() {
+    let dav = DavApp::start_with(&[SMALL_ANSWER]);
+    let client = dav.client(ANN);
+    let ann = dav.seeded.ann.clone();
+    let id = new_calendar(&dav, "i1-cal");
+    let path = calendar(&ann, &id);
+    let (_, mut token) = sync(&client, &path, None);
+    let commits: Vec<Vec<String>> = (0..4).map(|commit| insert_events(&dav, &id, &format!("i1-{commit}"), 3)).collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut cuts = 0;
+    for round in 0..8 {
+        let answer = report(&client, &path, Some(&token));
+        assert_eq!(answer.status, 207, "round {round}: {}", shown(&answer));
+        assert!(answer.body.len() <= 6144, "round {round}: {} bytes", answer.body.len());
+        assert!(short_forms(&answer).is_empty(), "round {round}: {}", shown(&answer));
+        let cut = is_cut(&answer, &path);
+        let mut members = statuses(&responses_with_status(&answer));
+        members.remove(&path);
+        for names in &commits {
+            let held = names.iter().filter(|name| members.contains_key(&object(&ann, &id, name))).count();
+            assert!(held == 0 || held == names.len(), "round {round}: a commit is whole or absent: {}", shown(&answer));
+        }
+        seen.extend(members.into_keys());
+        token = token_of(&answer.xml());
+        if !cut {
+            break;
+        }
+        cuts += 1;
+    }
+    assert!(cuts >= 1, "the bound cut an answer");
+    let want: Vec<String> = commits.iter().flatten().map(|name| object(&ann, &id, name)).collect();
+    let mut sorted = seen.clone();
+    sorted.sort();
+    let mut want_sorted = want.clone();
+    want_sorted.sort();
+    assert_eq!(sorted, want_sorted, "each event one time");
+    let (members, _) = sync(&client, &path, Some(&token));
+    assert!(members.is_empty(), "{members:?}");
+}
+
+/// T9c-A: one commit larger than `maxAnswerBytes` is never cut: the token sync is 207 with each event (`getetag` 200),
+/// the events past the bound have a 404 `calendar-data`, there is no 507 and the token covers the commit. The twin: the
+/// first events have their `calendar-data`.
+#[test]
+fn one_commit_over_the_bound_has_short_forms() {
+    let dav = DavApp::start_with(&[SMALL_ANSWER]);
+    let client = dav.client(ANN);
+    let ann = dav.seeded.ann.clone();
+    let id = new_calendar(&dav, "t9ca-cal");
+    let path = calendar(&ann, &id);
+    let (_, token) = sync(&client, &path, None);
+    let names = insert_events(&dav, &id, "t9ca", 20);
+    let answer = report(&client, &path, Some(&token));
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert!(!is_cut(&answer, &path), "{}", shown(&answer));
+    let members = responses_with_status(&answer);
+    let want: BTreeMap<String, String> = names.iter().map(|name| (object(&ann, &id, name), OK.to_string())).collect();
+    assert_eq!(statuses(&members), want);
+    assert!(members.values().all(|(_, etag, _)| etag.is_some()), "{}", shown(&answer));
+    let short = short_forms(&answer);
+    assert!(!short.is_empty() && short.len() < names.len(), "{}", shown(&answer));
+    assert!(members.iter().all(|(href, (_, _, data))| short.contains(href) != data.is_some()), "{}", shown(&answer));
+    let (members, _) = sync(&client, &path, Some(&token_of(&answer.xml())));
+    assert!(members.is_empty(), "the token covers the commit: {members:?}");
+}
+
+/// T9c-A: a first sync larger than `maxAnswerBytes` is 207 with each event and a token (never 507 for its size); the
+/// events past the bound have a 404 `calendar-data`.
+#[test]
+fn a_first_sync_over_the_bound_has_a_token() {
+    let dav = DavApp::start_with(&[SMALL_ANSWER]);
+    let client = dav.client(ANN);
+    let ann = dav.seeded.ann.clone();
+    let id = new_calendar(&dav, "t9cb-cal");
+    let path = calendar(&ann, &id);
+    let names = insert_events(&dav, &id, "t9cb", 20);
+    let answer = report(&client, &path, None);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert!(!is_cut(&answer, &path), "{}", shown(&answer));
+    let members = responses_with_status(&answer);
+    assert_eq!(members.len(), names.len(), "{}", shown(&answer));
+    assert!(!short_forms(&answer).is_empty(), "{}", shown(&answer));
+    let (members, _) = sync(&client, &path, Some(&token_of(&answer.xml())));
+    assert!(members.is_empty(), "{members:?}");
 }

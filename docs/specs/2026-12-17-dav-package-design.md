@@ -707,6 +707,7 @@ Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`).
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query or free-busy request expands |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series with COUNT |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (P6 of plan dav-3) |
 | `maxTreeItems` | int | `10000` | The most rows of one list of a folder (PROPFIND `Depth: 1`; a longer list is cut with `dav_list_cut`), of one first sync (section 17.2), and the most folders above a row in a walk up the tree (a MOVE, a LOCK). A DELETE, COPY or MOVE has no size limit (dav-2) |
 | `syncRetention` | duration | `"30d"` | How long departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout |

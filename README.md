@@ -1987,6 +1987,7 @@ registries.provide('dav.hooks', async (input) => {
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT. A query or a multiget above it is 507; a calendar sync ends at a whole commit, with a token |
 | `maxTreeItems` | int | `10000` | The most rows of one folder list and of one first sync, and the most folders above a row in a walk up the tree |
 | `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |

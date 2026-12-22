@@ -33,7 +33,7 @@ use ferrobase_packages::package_data::PackageData;
 
 use crate::caldav::filter::{Collation, MAX_FILTER_ELEMENTS, MAX_TEXT_MATCH_BYTES, MatchType, TextMatch, text_matches};
 use crate::caldav::home::data_of;
-use crate::caldav::query::{ANSWER_BYTES, Pages, response_of, too_many};
+use crate::caldav::query::{Pages, response_of, too_many};
 use crate::error::{DavError, Precondition};
 use crate::methods::Target;
 use crate::methods::copymove::url_path;
@@ -74,18 +74,19 @@ fn search_too_large() -> DavError {
     DavError::Status { status: 403, precondition: None, code: "dav_search_too_large" }
 }
 
-/// The answer body: one buffer of at most [`ANSWER_BYTES`], checked before each part is added (P6).
+/// The answer body: one buffer of at most `maxAnswerBytes`, checked before each part is added (P6).
 struct Answer {
     body: String,
+    limit: usize,
 }
 
 impl Answer {
-    fn new() -> Answer {
-        Answer { body: multistatus_open() }
+    fn new(target: &Target<'_>) -> Answer {
+        Answer { body: multistatus_open(), limit: target.state.settings.max_answer_bytes }
     }
 
     fn push(&mut self, part: &str) -> Result<(), DavError> {
-        if self.body.len().saturating_add(part.len()) > ANSWER_BYTES {
+        if self.body.len().saturating_add(part.len()) > self.limit {
             return Err(too_many());
         }
         self.body.push_str(part);
@@ -136,7 +137,7 @@ struct Expansion<'a> {
     walker: Walker,
     hrefs: usize,
     /// The bytes of the expanded parts: an upper bound of the answer. An inner part is also in its outer part, so with
-    /// [`MAX_EXPAND_DEPTH`] 2 a byte counts at most three times, and an answer near [`ANSWER_BYTES`] can get 507 early.
+    /// [`MAX_EXPAND_DEPTH`] 2 a byte counts at most three times, and an answer near `maxAnswerBytes` can get 507 early.
     bytes: usize,
 }
 
@@ -192,7 +193,7 @@ impl<'a> Expansion<'a> {
                 },
             };
             self.bytes = self.bytes.saturating_add(part.len());
-            if self.bytes > ANSWER_BYTES {
+            if self.bytes > self.target.state.settings.max_answer_bytes {
                 return Err(too_many());
             }
             Ok(part)
@@ -205,7 +206,7 @@ impl<'a> Expansion<'a> {
 ///
 /// # Errors
 /// 403 `supported-report` on another resource than the principal; 400 for a bad body; 507
-/// `number-of-matches-within-limits` past [`MAX_EXPAND_DEPTH`], [`MAX_EXPAND_HREFS`] or [`ANSWER_BYTES`]; 503 for a
+/// `number-of-matches-within-limits` past [`MAX_EXPAND_DEPTH`], [`MAX_EXPAND_HREFS`] or `maxAnswerBytes`; 503 for a
 /// stopped read; 500 for a fault of the storage.
 pub async fn expand_property(target: &Target<'_>, raw: &str) -> Result<Response, DavError> {
     check_target(target)?;
@@ -213,7 +214,7 @@ pub async fn expand_property(target: &Target<'_>, raw: &str) -> Result<Response,
     let wanted = wanted_of(&root, 0)?;
     let mut run = Expansion { target, walker: Walker::default(), hrefs: 0, bytes: 0 };
     let propstats = run.propstats(target.path, target.resource, &wanted).await?;
-    let mut answer = Answer::new();
+    let mut answer = Answer::new(target);
     answer.push(&response_of(Href::of(target.root, target.path), propstats))?;
     run.walker.report("REPORT", &crate::locks::lock_path(target.path));
     Ok(multistatus_close(answer.body))
@@ -443,7 +444,7 @@ fn user_propstats(target: &Target<'_>, id: &str, row: &Row, names: &[PropName]) 
 /// 403 `supported-report` on another resource than the principal or the principal collection; 400 for a bad body; 403
 /// `dav_search_not_supported` for an unknown match type, or under `allof` for a property whose column the asker cannot
 /// read; 403 `dav_search_too_large` for a `match` over 1 KiB or more than 100 `property-search` and property elements
-/// (S17); 507 past [`ANSWER_BYTES`]; 503 for a stopped read; 500 for a fault of the storage.
+/// (S17); 507 past `maxAnswerBytes`; 503 for a stopped read; 500 for a fault of the storage.
 pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result<Response, DavError> {
     check_target(target)?;
     let root = parse_raw(raw, target.state.settings.xml_limits())?;
@@ -459,7 +460,7 @@ pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result
         _ => Vec::new(),
     };
     let max_rows = target.state.settings.max_tree_items;
-    let mut answer = Answer::new();
+    let mut answer = Answer::new(target);
     let (mut read, mut hits, mut cut) = (0usize, 0usize, false);
     let mut pages = Pages::all();
     'pages: while let Some(rows) = pages.next_in(&data, USERS, USERS).await? {

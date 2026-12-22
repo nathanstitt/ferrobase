@@ -101,6 +101,12 @@ pub const DECL: PackageDecl = PackageDecl {
             description: "The most hrefs in one multiget",
         },
         KeyDecl {
+            key: "maxAnswerBytes",
+            key_type: ConfigType::Int,
+            default: Some("67108864"),
+            description: "The most bytes of the answer body of one REPORT",
+        },
+        KeyDecl {
             key: "maxTreeItems",
             key_type: ConfigType::Int,
             default: Some("10000"),

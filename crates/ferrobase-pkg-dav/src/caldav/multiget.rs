@@ -15,7 +15,7 @@
 //!    text that does not parse, or whose times cannot be read, has the `warn` line of the query; its `calendar-data` is
 //!    the GET text (with the GET ETag) when the request asks for no `expand` and no `limit-recurrence-set`, else a
 //!    separate propstat with 500, and the other properties keep their 200.
-//! 5. The answer body is one buffer of at most `ANSWER_BYTES`; the responses of one group are kept until the group is
+//! 5. The answer body is one buffer of at most `maxAnswerBytes`; the responses of one group are kept until the group is
 //!    written in the order of its hrefs, and they count against the same bound. Past it the REPORT is 507
 //!    `number-of-matches-within-limits` (P6).
 
@@ -28,7 +28,7 @@ use ferrobase_data::{Expr, Scalar};
 
 use super::calendar_data::data_request_of;
 use super::home::{CalendarRef, data_of};
-use super::query::{ANSWER_BYTES, Asked, Budget, Pages, live_in, response_of, row_propstats, split_data, too_many};
+use super::query::{Asked, Budget, Pages, live_in, response_of, row_propstats, split_data, too_many};
 use crate::error::{DavError, Precondition};
 use crate::methods::Target;
 use crate::methods::copymove::url_path;
@@ -85,7 +85,8 @@ pub async fn calendar_multiget(target: &Target<'_>, headers: &HeaderMap, raw: &s
     let data = Arc::new(data);
     let asked = Asked { target, calendar, path_user, objects: &objects, filter: None, data: &data, props: &props, zone: calendar.zone() };
     let scope = Scope { headers, roots: target.mapping.roots(), path_user, path_entry, segments: [path_parent, &calendar.parent_id] };
-    let mut run = Run { budget: Budget::of(settings), walker: Walker::default(), body: multistatus_open() };
+    let mut run =
+        Run { budget: Budget::of(settings), walker: Walker::default(), body: multistatus_open(), limit: settings.max_answer_bytes };
     for group in hrefs.chunks(PAGE_ROWS) {
         run.group(&asked, &scope, group).await?;
     }
@@ -112,11 +113,12 @@ impl Scope<'_> {
     }
 }
 
-/// The state of one REPORT: the expansion budget, the lock walker and the answer body.
+/// The state of one REPORT: the expansion budget, the lock walker, the answer body and its bound (`maxAnswerBytes`).
 struct Run {
     budget: Budget,
     walker: Walker,
     body: String,
+    limit: usize,
 }
 
 impl Run {
@@ -172,9 +174,9 @@ impl Run {
         Ok(())
     }
 
-    /// Add `part` to the body, within [`ANSWER_BYTES`].
+    /// Add `part` to the body, within `maxAnswerBytes`.
     fn push(&mut self, part: &str) -> Result<(), DavError> {
-        if self.body.len().saturating_add(part.len()) > ANSWER_BYTES {
+        if self.body.len().saturating_add(part.len()) > self.limit {
             return Err(too_many());
         }
         self.body.push_str(part);
@@ -207,7 +209,7 @@ impl Run {
                 for href in hrefs {
                     let part = response_of((*href).clone(), propstats.clone());
                     *held = held.saturating_add(part.len());
-                    if self.body.len().saturating_add(*held) > ANSWER_BYTES {
+                    if self.body.len().saturating_add(*held) > self.limit {
                         return Err(too_many());
                     }
                     found.insert(*href, part);
