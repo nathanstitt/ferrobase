@@ -1050,3 +1050,34 @@ async fn each_rule_is_at_most_8_exists() {
     .collect();
     assert_eq!(costs, expected, "the cost table of task S2");
 }
+
+/// S2 review F5 (b): a client never changes or deletes a `thread_states` row and never deletes a message (only the
+/// server does). The owner `ann` reads each row (the twin of each refusal), and the server write passes.
+#[tokio::test]
+async fn a_client_writes_no_summary_and_deletes_no_message() {
+    let fx = fixture().await;
+    let ann = fx.user(&fx.ann);
+    assert!(ann.get(THREAD_STATES, &fx.thread_state).expect("a read").is_some(), "ann reads the summary");
+    assert!(ann.get(MESSAGES, &fx.message).expect("a read").is_some(), "ann reads the message");
+    refused(ann.update(THREAD_STATES, &fx.thread_state, row(&[("unread", Value::Int(0))]), None), "ann changes the summary");
+    refused(ann.delete(THREAD_STATES, &fx.thread_state, None), "ann deletes the summary");
+    refused(ann.delete(MESSAGES, &fx.message, None), "ann deletes the message");
+    assert_eq!(stored(&fx, THREAD_STATES, &fx.thread_state, "unread"), Some(Value::Int(1)));
+    passed(fx.system().update(THREAD_STATES, &fx.thread_state, row(&[("unread", Value::Int(0))]), None), "the server changes it");
+    passed(fx.system().delete(MESSAGES, &fx.message, None), "the server deletes the message");
+}
+
+/// S2 review F5 (c), the accepted behavior of S2 concern 2: an author who becomes a `reader` still reads and flags the
+/// draft until the hourly sweep, and cannot move it. The twin: as a reader he cannot flag the shared row.
+#[tokio::test]
+async fn a_reader_author_keeps_the_draft_until_the_sweep() {
+    let fx = fixture().await;
+    fx.system().update(MEMBERS, &test_id("m-team"), row(&[("role", text("reader"))]), None).expect("team is a reader now");
+    let bob = fx.user(&fx.bob);
+    assert!(bob.get(MESSAGES, &fx.draft).expect("a read").is_some(), "bob reads his draft");
+    assert!(bob.get(STATES, &fx.draft_state).expect("a read").is_some(), "bob reads the state of his draft");
+    passed(bob.update(STATES, &fx.draft_state, row(&[("flagged", Value::Bool(true))]), None), "bob flags his draft");
+    refused(bob.update(STATES, &fx.draft_state, row(&[("folder", text(&fx.archive))]), None), "bob moves his draft");
+    refused(bob.update(STATES, &fx.state, row(&[("flagged", Value::Bool(true))]), None), "a reader flags the shared row");
+    assert_eq!(stored(&fx, STATES, &fx.draft_state, "flagged"), Some(Value::Bool(true)));
+}
