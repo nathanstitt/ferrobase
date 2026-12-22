@@ -1793,3 +1793,60 @@ fn db_table_readme_before_commit_example_counts_with_full_authority() {
     server.write(&bob(), vec![insert(note("b2", "bob", false, "x"))]).unwrap();
     assert_eq!(server.title("b2"), Some(text("x")));
 }
+
+/// Fix L, the table of the two `db`s of the README: the imported `db` throws `unavailable_here` in a guard. The twin: a
+/// job runs the same `find` with full authority (the private note of bob too).
+#[test]
+fn db_table_imported_db_throws_in_a_guard() {
+    let server = server(
+        "const count = async () => String((await db.find('notes/notes')).length)
+hooks.guard('notes/notes', 'create', async () => {
+    let seen
+    try { seen = 'ran ' + (await count()) } catch (error) { seen = error.code }
+    throw reject('seen', seen)
+})
+jobs.define('count', count)
+",
+    );
+    server.seed(vec![insert(note("n1", "alice", false, "public")), insert(note("n2", "bob", true, "private"))]);
+    match server.write(&alice(), vec![insert(note("a1", "alice", false, "x"))]) {
+        Err(WriteError::Rejected { reason, message, .. }) => assert_eq!((reason.as_str(), message.as_str()), ("seen", "unavailable_here")),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+    assert_eq!(server.run("count", "null"), Ok("\"2\"".to_string()));
+}
+
+/// Fix L, the table: `ctx.db` of a `before` hook has full authority. Alice writes; her rules see no note, and the hook
+/// counts the private note of bob.
+#[test]
+fn db_table_ctx_db_of_a_before_hook_has_full_authority() {
+    let server = server(
+        "hooks.before('notes/notes', 'create', async ({ record, db }) => {
+    record.title = String((await db.find('notes/notes')).length)
+})
+",
+    );
+    server.seed(vec![insert(note("n2", "bob", true, "private"))]);
+    server.write(&alice(), vec![insert(note("a1", "alice", false, "x"))]).unwrap();
+    assert_eq!(server.title("a1"), Some(text("1")));
+}
+
+/// Fix L, the table: `ctx.db` of a job and of an `after` hook is the imported `db`, with full authority (the after hook
+/// of the write of alice counts her note and the private note of bob).
+#[test]
+fn db_table_ctx_db_of_a_job_and_an_after_hook_is_the_imported_db() {
+    let au = test_id("au");
+    let server = server(&format!(
+        "hooks.after('notes/notes', 'create', async (ctx) => {{
+    if (ctx.record.title !== 'x') return
+    await db.create('notes/authors', {{ id: '{au}', name: `${{ctx.db === db}}:${{(await db.find('notes/notes')).length}}` }})
+}})
+jobs.define('same', (ctx) => ctx.db === db)
+"
+    ));
+    assert_eq!(server.run("same", "null"), Ok("true".to_string()));
+    server.seed(vec![insert(note("n2", "bob", true, "private"))]);
+    server.write(&alice(), vec![insert(note("a1", "alice", false, "x"))]).unwrap();
+    settle(&server.pool);
+    assert_eq!(server.get(&authors(), "au").and_then(|row| row.get("name").cloned()), Some(text("true:2")));
+}

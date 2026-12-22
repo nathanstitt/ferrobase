@@ -720,6 +720,32 @@ fn a_listener_request_outside_a_listener_call_is_unavailable_here() {
     assert_eq!(conn.written(), r#"{"done":true}"#);
 }
 
+/// Fix L, the table of the two `db`s of the README: the imported `db` throws `unavailable_here` in a listener, also after
+/// `ctx.authenticate`, and Rust refuses a raw request of the global view there. The twin: a job serves the same raw text.
+#[test]
+fn db_table_imported_db_throws_in_a_listener() {
+    let raw = r#"JSON.parse(await __test.request(JSON.stringify({ op: 'get', name: 'db.get', view: 'global', as: null, collection: 'notes/notes', id: 'x' })))"#;
+    let server = server(&format!(
+        "jobs.define('twin', async () => {raw})\n{}",
+        on_frame(&format!(
+            "if (line.startsWith('AUTH ')) {{ await ctx.authenticate(line.slice(5)); return }}
+let thrown = null
+try {{ await db.find('notes/notes', {{}}) }} catch (error) {{ thrown = {{ code: error.code, message: error.message }} }}
+await ctx.write(JSON.stringify({{ thrown, raw: {raw} }}))"
+        ))
+    ));
+    let mut conn = server.conn();
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    server.call(&mut conn, "GLOBAL").unwrap();
+    let body: serde_json::Value = serde_json::from_str(&conn.written()).unwrap();
+    assert_eq!(body["thrown"]["code"], "unavailable_here", "{body}");
+    assert!(body["thrown"]["message"].as_str().unwrap().contains("ctx.db"), "{body}");
+    assert_eq!(body["raw"]["error"]["code"], "unavailable_here", "{body}");
+    assert!(body["raw"]["error"]["message"].as_str().unwrap().contains("ctx.db"), "{body}");
+    let twin = server.runtime.block_on(server.pool.run_for_tests("twin", "null")).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&twin).unwrap(), serde_json::json!({ "record": null }));
+}
+
 /// D14: `onConnect` runs only when the table entry has one: a call of `onConnect` for a listener with none fails with a
 /// `TypeError`. The twin with `onConnect` answers.
 #[test]
