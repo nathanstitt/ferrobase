@@ -106,6 +106,9 @@ pub(crate) struct Typed {
     lock_waits: Vec<u64>,
     /// The largest measured latencies of this task, with their times (S4 stall analysis).
     top: Vec<Append>,
+    /// Each committed append, measured or not: its arrival and its latency from the arrival (microseconds). Task 4h
+    /// finds the appends that arrived during a RESTART checkpoint in it.
+    arrivals: Vec<(Instant, u64)>,
 }
 
 /// One typing task: a batch each 20 ms from `start + offset`, until `end`. A batch's latency counts when its tick is at
@@ -133,6 +136,9 @@ fn typing_until<E: Engine>(
 ) -> Typed {
     let doc = MapClient::new(client);
     let mut out = Typed::default();
+    // Reserved now, so that no push in the timed loop reallocates.
+    let ticks = end.saturating_duration_since(start).as_micros() / BATCH_INTERVAL.as_micros().max(1) + 1;
+    out.arrivals.reserve(usize::try_from(ticks).unwrap_or(0));
     let key = format!("t{client}");
     let mut n = 0_u64;
     loop {
@@ -153,6 +159,7 @@ fn typing_until<E: Engine>(
         out.sent += 1;
         match result {
             Ok(Appended::Committed(_)) => {
+                out.arrivals.push((arrived, latency));
                 if tick >= measure_from {
                     out.latencies.push(latency);
                     out.tick_latencies.push(from_tick);
@@ -797,9 +804,10 @@ pub(crate) struct LoadRun {
     pub(crate) wal_frames_bytes: u64,
     /// Set when the WAL file passed [`WAL_CUT`] and the load ended early.
     pub(crate) cut: Option<String>,
-    /// Each RESTART checkpoint, with the writer's wait ([`restart_listing`]), and the largest wait (microseconds).
+    /// Each RESTART checkpoint, with its (a), (b) and (c) ([`restart_listing`]), and the largest (b): the append
+    /// latency from the arrival of an append that arrived during a RESTART (microseconds).
     pub(crate) restart_lines: Vec<String>,
-    pub(crate) restart_wait_max: u64,
+    pub(crate) restart_append_max: u64,
 }
 
 /// The WAL file size at which a load run ends early (Task 4h): a controlled checkpoint whose WAL is never reset must
@@ -857,46 +865,59 @@ fn checkpoint_line(origin: Instant, c: &store::WalCheckpoint, by_task: bool) -> 
     } else {
         String::new()
     };
-    let who = match (by_task, c.restart) {
-        (false, _) => "commit",
-        (true, false) => "task (PASSIVE)",
-        (true, true) => "task (RESTART)",
-    };
-    format!("{at}: {} by the {who}, {} frames at the ask{lag}; {result}", ms_of(c.took), c.pages)
+    format!("{at}: {} {}, {} frames at the ask{lag}; {result}", ms_of(c.took), c.who(), c.pages)
 }
 
-/// Each RESTART checkpoint in full (Task 4h, arm `controlled-restart`), with the wait of the writer: the longest Yjs
-/// append transaction (pick-up to return) and the longest row write that overlapped it. Gives the lines and the
-/// largest of those waits (microseconds).
+/// Each RESTART checkpoint in full (Task 4h, arm `controlled-restart`), from its start `s` to its end `e`:
+/// - (a) the blocked BEGIN: the largest `began - called` of a Yjs append transaction called before `e` that began
+///   after `s` (a row write's BEGIN is inside `Database::write` and is not timed);
+/// - (b) the largest append latency, from the arrival, of the appends that arrived in `[s, e]`;
+/// - (c) whether a write (a Yjs append transaction from its BEGIN, or a row write) ran at `s`: then the RESTART waited
+///   for it first, and its time holds that wait.
+///
+/// `arrivals` is sorted by the arrival. Gives the lines and the largest (b) (microseconds).
 fn restart_listing(
     origin: Instant,
     task: &[store::WalCheckpoint],
     transactions: &[crate::room::Transaction],
     rows: &[RowWrite],
+    arrivals: &[(Instant, u64)],
 ) -> (Vec<String>, u64) {
-    let overlaps = |start: Instant, end: Instant, from: Instant, to: Instant| start < to && end > from;
     let (mut lines, mut largest) = (Vec::new(), 0);
+    let timed = || transactions.iter().filter_map(|t| t.times);
     for c in task.iter().filter(|c| c.restart) {
-        let (from, to) = (c.started, c.started + c.took);
-        let append = transactions
-            .iter()
-            .filter_map(|t| t.times.map(|times| (t.picked, times.returned)))
-            .filter(|(picked, returned)| overlaps(*picked, *returned, from, to))
-            .map(|(picked, returned)| micros(returned.saturating_duration_since(picked)))
+        let (s, e) = (c.started, c.started + c.took);
+        let blocked = timed()
+            .filter(|t| t.called < e && t.began > s)
+            .map(|t| t.began.saturating_duration_since(t.called))
             .max()
-            .unwrap_or(0);
-        let row = rows
+            .map_or("none (no Yjs transaction was called in it and began after its start)".to_string(), ms_of);
+        let first = arrivals.partition_point(|(at, _)| *at < s);
+        let last = arrivals.partition_point(|(at, _)| *at <= e);
+        let arrived = arrivals.get(first..last).unwrap_or(&[]);
+        let latency = arrived.iter().map(|(_, l)| *l).max();
+        largest = largest.max(latency.unwrap_or(0));
+        let latency = latency.map_or("none (no append arrived in it)".to_string(), |l| format!("{} ({} appends)", ms(l), arrived.len()));
+        let append_ran = timed().find(|t| t.began <= s && t.returned > s).map(|t| {
+            format!(
+                "a Yjs append transaction (began {} before, returned {} after)",
+                ms_of(s.saturating_duration_since(t.began)),
+                ms_of(t.returned.saturating_duration_since(s))
+            )
+        });
+        let row_ran = rows
             .iter()
-            .filter(|r| overlaps(r.started, r.started + Duration::from_micros(r.took), from, to))
-            .map(|r| r.took)
-            .max()
-            .unwrap_or(0);
-        largest = largest.max(append).max(row);
+            .find(|r| r.started <= s && r.started + Duration::from_micros(r.took) > s)
+            .map(|r| format!("a row write (started {} before, took {})", ms_of(s.saturating_duration_since(r.started)), ms(r.took)));
+        let ran: Vec<String> = append_ran.into_iter().chain(row_ran).collect();
+        let ran = if ran.is_empty() {
+            "no: no write ran at its start".to_string()
+        } else {
+            format!("yes: {} (the RESTART waited for it; its time holds that wait)", ran.join(" and "))
+        };
         lines.push(format!(
-            "{}; writer wait: longest append transaction that overlapped {}, longest row write that overlapped {}",
-            checkpoint_line(origin, c, true),
-            ms(append),
-            ms(row)
+            "{}; (a) blocked BEGIN: {blocked}; (b) largest append latency of the appends that arrived in it: {latency}; (c) a write ran at its start: {ran}",
+            checkpoint_line(origin, c, true)
         ));
     }
     (lines, largest)
@@ -988,6 +1009,8 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
     // The WAL size each second; past `WAL_CUT` it ends the load (Task 4h: a WAL that the checkpoints do not reset).
     let stop = Arc::new(AtomicBool::new(false));
     let wal_path: PathBuf = dir.join("data.sqlite-wal");
+    // The sampler tells the compaction of a cut, so that it does not run on a machine with no load.
+    let (cut_notice, cut_heard) = mpsc::channel::<()>();
     let wal_sampler = {
         let (stop, cut) = (stop.clone(), cut.clone());
         ferrobase_spawn::thread("s4-wal")
@@ -999,6 +1022,8 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
                     if bytes > WAL_CUT && cut_at.is_none() {
                         cut_at = Some((now, bytes));
                         cut.store(true, Ordering::Release);
+                        // No compaction (none, or it ran already) means no listener: nothing to tell.
+                        let _ = cut_notice.send(());
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -1010,13 +1035,17 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
     let compaction = match &big {
         Some(big) => {
             let (big, sender) = (big.clone(), writer.sender());
-            let at = measure_from + config.window / 2;
+            let (at, cut) = (measure_from + config.window / 2, cut.clone());
             Some(
                 ferrobase_spawn::thread("s4-compact")
-                    .spawn(move || -> Result<(String, CompactionTimes), String> {
+                    .spawn(move || -> Result<Option<(String, CompactionTimes)>, String> {
                         let now = Instant::now();
-                        if at > now {
-                            std::thread::sleep(at - now);
+                        // The wait of the workload until the compaction time, which a cut ends early.
+                        if at > now && cut_heard.recv_timeout(at - now).is_ok() {
+                            return Ok(None);
+                        }
+                        if cut.load(Ordering::Acquire) {
+                            return Ok(None);
                         }
                         let (done, answer) = mpsc::channel();
                         let job: Box<dyn FnOnce(&Database) + Send> = Box::new(move |db| {
@@ -1048,7 +1077,7 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
                             let _ = done.send(result);
                         });
                         sender.send(Job::Run(job)).map_err(|_| "the writer task is gone")?;
-                        answer.recv().map_err(|_| "the compaction did not answer".to_string())?
+                        answer.recv().map_err(|_| "the compaction did not answer".to_string())?.map(Some)
                     })
                     .map_err(|e| format!("start the compaction: {}", e.kind()))?,
             )
@@ -1056,13 +1085,14 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
         None => None,
     };
     let (mut all, mut all_tick, mut lock_waits, mut top) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut sent, mut update_bytes, mut errors) = (0, 0, Vec::new());
+    let (mut sent, mut update_bytes, mut errors, mut arrivals) = (0, 0, Vec::new(), Vec::new());
     for handle in typists {
         let typed = handle.join().map_err(|_| "a typing task panicked")?;
         all.extend(typed.latencies);
         all_tick.extend(typed.tick_latencies);
         lock_waits.extend(typed.lock_waits);
         top.extend(typed.top);
+        arrivals.extend(typed.arrivals);
         sent += typed.sent;
         update_bytes += typed.update_bytes;
         errors.extend(typed.errors);
@@ -1077,7 +1107,8 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
     }
     let (compaction, compaction_times) = match compaction {
         Some(handle) => match handle.join().map_err(|_| "the compaction task panicked")? {
-            Ok((text, times)) => (Some(text), Some(times)),
+            Ok(Some((text, times))) => (Some(text), Some(times)),
+            Ok(None) => (Some("not run: the load ended early (WAL cut) before the compaction time".to_string()), None),
             Err(e) => (Some(format!("ERROR {e}")), None),
         },
         None => (None, None),
@@ -1090,7 +1121,7 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
             |d| format!("{:.1} s", d.as_secs_f64()),
         );
         format!(
-            "the WAL file passed {} at {from} from the window start ({}): the typing and row writes ended there, so the measured window is shorter",
+            "the WAL file passed {} at {from} from the window start ({}): the typing and row writes ended there, so the measured window is shorter; a compaction not yet run did not run",
             mib(WAL_CUT),
             mib(bytes)
         )
@@ -1105,18 +1136,21 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
     let writer_checkpoints = wal_events.checkpoints.len();
     let task_checkpoints = task_events.len();
     let checkpoint_lines = checkpoint_listing(measure_from, &wal_events.checkpoints, &task_events);
-    let (restart_lines, restart_wait_max) = restart_listing(measure_from, &task_events, &writer_stats.log, &row_writes);
+    arrivals.sort_by_key(|(at, _)| *at);
+    let (restart_lines, restart_append_max) = restart_listing(measure_from, &task_events, &writer_stats.log, &row_writes, &arrivals);
+    drop(arrivals);
     wal_events.checkpoints.extend(task_events);
     wal_events.checkpoints.sort_by_key(|c| c.started);
     let wal_frames_max = wal_events.largest_pages;
     let checkpointer = match (config.controlled, config.restart_frames) {
-        (false, _) => "hook on the writer connection, the same work as SQLite's auto-checkpoint",
+        (false, _) => "hook on the writer connection, the same work as SQLite's auto-checkpoint".to_string(),
         (true, None) => {
             "the checkpoint task on its own connection, PASSIVE, asked by the writer's WAL hook; the writer's auto-checkpoint is off"
+                .to_string()
         }
-        (true, Some(_)) => {
-            "the checkpoint task on its own connection, PASSIVE, and RESTART from 4,000 frames, asked by the writer's WAL hook; the writer's auto-checkpoint is off"
-        }
+        (true, Some(frames)) => format!(
+            "the checkpoint task on its own connection, PASSIVE, and RESTART from {frames} frames, asked by the writer's WAL hook; the writer's auto-checkpoint is off"
+        ),
     };
     let stall_text = Timeline {
         origin: measure_from,
@@ -1126,7 +1160,7 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
         rows: &row_writes,
         wal_events: &wal_events,
         autocheckpoint: if config.controlled { CONTROLLED_FRAMES } else { autocheckpoint },
-        checkpointer,
+        checkpointer: &checkpointer,
         compaction: compaction_times,
         wal: &wal_samples,
         samples: &record.samples,
@@ -1186,7 +1220,7 @@ pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result
         wal_frames_bytes: 32 + wal_frames_max * (page_size + 24),
         cut: cut_line,
         restart_lines,
-        restart_wait_max,
+        restart_append_max,
     })
 }
 
@@ -1413,6 +1447,7 @@ pub fn run_s6(engine: &str) -> ExitCode {
 // The result files
 
 pub fn report(spike: &str) -> ExitCode {
+    let checkpoint_intro = crate::checkpoint::intro();
     let intro = match spike {
         "s1" => {
             "# S1: crash recovery (spec section 20, row S1)\n\nPass when: each acknowledged update is in the reloaded document; no half compaction (the checkpoint and the prune are one transaction); the room loads; a trigger that did not finish runs again. Ruling 4: 1,000 self-kill points and 200 parent kills for each of the five operations. A kill is not a power loss: S1 proves nothing about `synchronous=NORMAL`.\n\nThe `notified` check: the list of pending triggers is the query `seq > notified_seq`, so \"the document is in the list\" holds by definition when `notified_seq < seq`; the real checks are `notified_seq` >= the acknowledged value and `notified_seq` <= `seq`.\n\nMutation check (row \"S1 mutation check\"): `yjs-2d3 s1 compact-split` runs `compact` with `store::compact_split_mutation`, a deliberate fault (the checkpoint and the prune in two transactions). S1 must find it; the row gives the count of runs that failed. On 2026-12-21, before this command existed, the same fault (made by hand in `store::compact`, then removed) failed 82 of 1,000 self-kill runs and 11 of 200 parent-kill runs (\"checkpoint row seq X but checkpoint_seq Y\")."
@@ -1427,7 +1462,7 @@ pub fn report(spike: &str) -> ExitCode {
             "# S4: writer latency under mixed load (spec section 20, row S4)\n\nPass when: p99 append latency <= 100 ms; the WAL size stays under the ceiling of `database.rs` (256 MiB).\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its rows give no pass or fail. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also measured the latency from the scheduled tick, not from the arrival. Their numbers are information only. The valid numbers come from the Linux machine.\n\nNotes:\n- The WAL samples are the file size. With `journal_size_limit` = 256 MiB the file does not get smaller, so the samples are a high-water mark: they show the ceiling, not whether the checkpoints keep up.\n- The WAL never comes near the ceiling here, so S4 does not test that a Yjs-only commit does not start the stop round (checklist row 20): not tested.\n- The resident memory: the 100 rooms hold empty documents, so \"100 rooms\" does not measure risk 7 for large documents; only the one 17 MB room shows the size of a large room. \"database open, 0 rooms\" is a clean value in each Linux run (each run is its own process, `--run n`), but only in run 1 of a Mac `runs-123` part (runs 2 and 3 are in the same process).\n- The typing batch is about 200 bytes from the commit after 4d390595 (189 bytes before).\n- From Task 4c each Linux part is one run of one engine (`--run n`), run in turn; the row \"S4 worst p99 ... (linux, all parts)\" is made by `yjs-2d3 report s4` from the `S4RUN` lines. Each run has a stall analysis: the phases of each writer transaction, the WAL checkpoints (timed by a WAL hook that does SQLite's own auto-checkpoint), the compaction, the largest stalls with what ran then, and /proc/pressure each second.\n- The Linux parts of 2026-12-22 ran at commit 113375df with the patched engines (yrs with local changes 1-4, y-octo with spike patches (a) and (b)). The unpatched Linux parts of 2026-12-21 (commit 11de8418, the engines in blocks, no stall analysis) stay in `parts/` as `unpatched-*.md`; `report` does not read them."
         }
         "s3-slices" => crate::slices::INTRO,
-        "s4-checkpoint" => crate::checkpoint::INTRO,
+        "s4-checkpoint" => checkpoint_intro.as_str(),
         "s6" => {
             "# S6: the cost of synchronous=FULL on the append path (spec section 20, row S6)\n\nPass when: a number for the owner; no change unless the owner decides. On macOS SQLite `FULL` uses `fsync`, which does not flush the disk cache: the Mac number is not the cost of power-loss safety. The ratio is computed from the time of each writer transaction (the commit), and also from the append latency from the arrival.\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its row gives no ratio. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also had only the latency from the scheduled tick, which hides the commit time under the late wake-up of the threads. They give no usable ratio. The valid numbers come from the Linux machine."
         }

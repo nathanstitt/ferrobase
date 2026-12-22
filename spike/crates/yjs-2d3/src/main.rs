@@ -13,8 +13,8 @@
 //!   yjs-2d3 s3-slices octo-prod --round <1|2|3>         (Task 4g: S3 with the import in smaller slices; one round)
 //!   yjs-2d3 s3-slices octo-prod --smoke                  (one short round that proves the code paths; not a result)
 //!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>] [--smoke]      (S4: mixed load on the writer, with the stall analysis)
-//!   yjs-2d3 s4-checkpoint octo-prod --run <1|2|3>        (Task 4h: S4 with a controlled WAL checkpoint; both arms)
-//!   yjs-2d3 s4-checkpoint octo-prod --smoke              (one short run of both arms that proves the code paths)
+//!   yjs-2d3 s4-checkpoint octo-prod --run <1|2|3>        (Task 4h: S4 with a controlled WAL checkpoint; three arms)
+//!   yjs-2d3 s4-checkpoint octo-prod --smoke              (one short run of the three arms that proves the code paths)
 //!   yjs-2d3 s6 <yrs|octo> [--smoke]                      (S6: synchronous=NORMAL against FULL)
 //!   yjs-2d3 report <s1|s2|s3|s3-slices|s4|s4-checkpoint|s6>   (joins the part files into results/<spike>.md)
 //!
@@ -155,5 +155,25 @@ fn main() -> ExitCode {
             _ => usage(),
         },
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_of;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    #[test]
+    fn a_named_run_is_1_2_or_3() {
+        for n in ["1", "2", "3"] {
+            assert_eq!(runs_of(&args(&["s4-checkpoint", "octo-prod", "--run", n]), "--run").map(|r| r.len()), Some(1));
+        }
+        for n in ["0", "4", "-1", "x", ""] {
+            assert_eq!(runs_of(&args(&["s4-checkpoint", "octo-prod", "--run", n]), "--run"), None, "--run {n}");
+        }
+        assert_eq!(runs_of(&args(&["s4-checkpoint", "octo-prod", "--round", "1"]), "--run"), None);
     }
 }

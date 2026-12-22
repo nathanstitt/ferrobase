@@ -492,6 +492,19 @@ pub struct WalCheckpoint {
     pub result: Option<(i32, i32)>,
     /// A `RESTART` checkpoint of the checkpoint task (Task 4h, arm `controlled-restart`); else PASSIVE.
     pub restart: bool,
+    /// The checkpoint task ran it (Task 4h); else the commit of the writer.
+    pub by_task: bool,
+}
+
+impl WalCheckpoint {
+    /// The mode and who ran it, for a stall cause and a listing.
+    pub fn who(&self) -> &'static str {
+        match (self.by_task, self.restart) {
+            (false, _) => "PASSIVE, by the commit",
+            (true, false) => "PASSIVE, by the task",
+            (true, true) => "RESTART, by the task",
+        }
+    }
 }
 
 /// The WAL events of the writer connection, from [`watch_wal`]: one process runs one S4 load at a time.
@@ -521,7 +534,7 @@ fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Res
     if limit > 0 && pages >= limit {
         let started = Instant::now();
         let result = wal.checkpoint_v2(rusqlite::hooks::CheckpointMode::PASSIVE).ok();
-        let event = WalCheckpoint { asked: started, started, took: started.elapsed(), pages, result, restart: false };
+        let event = WalCheckpoint { asked: started, started, took: started.elapsed(), pages, result, restart: false, by_task: false };
         if let Ok(mut events) = WAL_CHECKPOINTS.lock() {
             events.push(event);
         }
@@ -581,6 +594,23 @@ pub fn page_size(db: &Database) -> Result<u64, String> {
 /// the controlled stall.
 pub struct CheckpointTask {
     handle: std::thread::JoinHandle<Vec<WalCheckpoint>>,
+    _signal: SignalGuard,
+}
+
+/// Clears [`CHECKPOINT_SIGNAL`] when it drops, so an early return or a panic of the load cannot leave the hook
+/// sending requests to a task that is gone (and the sender cannot keep the task thread alive).
+struct SignalGuard;
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        clear_signal();
+    }
+}
+
+fn clear_signal() {
+    // A poisoned lock still holds the value: clear it too.
+    let mut signal = CHECKPOINT_SIGNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *signal = None;
 }
 
 /// The constant text of each checkpoint mode (no SQL is built from a value).
@@ -593,6 +623,8 @@ impl CheckpointTask {
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| format!("busy_timeout: {e}"))?;
         let (sender, requests) = std::sync::mpsc::sync_channel::<Request>(1);
         *CHECKPOINT_SIGNAL.lock().map_err(|_| "the checkpoint signal is poisoned")? = Some((frames, sender));
+        // From here on, each way out (an error below, a drop of the task) clears the signal.
+        let signal = SignalGuard;
         let handle = ferrobase_spawn::thread("s4-checkpoint")
             .spawn(move || {
                 let mut events = Vec::new();
@@ -607,30 +639,21 @@ impl CheckpointTask {
                         .ok()
                         .filter(|(busy, _, _)| *busy == 0)
                         .map(|(_, log, done)| (log, done));
-                    events.push(WalCheckpoint { asked, started, took: started.elapsed(), pages, result, restart });
+                    events.push(WalCheckpoint { asked, started, took: started.elapsed(), pages, result, restart, by_task: true });
                     // A request that came while this checkpoint ran is old: the next commit asks again when the WAL
                     // still has the frames.
                     while requests.try_recv().is_ok() {}
                 }
                 events
             })
-            .map_err(|e| format!("start the checkpoint task: {}", e.kind()));
-        match handle {
-            Ok(handle) => Ok(CheckpointTask { handle }),
-            Err(e) => {
-                if let Ok(mut signal) = CHECKPOINT_SIGNAL.lock() {
-                    *signal = None;
-                }
-                Err(e)
-            }
-        }
+            .map_err(|e| format!("start the checkpoint task: {}", e.kind()))?;
+        Ok(CheckpointTask { handle, _signal: signal })
     }
 
     /// Stops the requests, waits for a checkpoint that runs, and gives each checkpoint of the task.
     pub fn stop(self) -> Result<Vec<WalCheckpoint>, String> {
-        if let Ok(mut signal) = CHECKPOINT_SIGNAL.lock() {
-            *signal = None;
-        }
+        // The sender must go before the join: the task ends when its channel closes.
+        clear_signal();
         self.handle.join().map_err(|_| "the checkpoint task panicked".to_string())
     }
 }

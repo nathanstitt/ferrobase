@@ -131,7 +131,21 @@ impl Timeline<'_> {
         let checkpoints: Vec<&WalCheckpoint> =
             self.wal_events.checkpoints.iter().filter(|c| overlaps(c.started, c.started + c.took, from, to)).collect();
         if let Some(longest) = checkpoints.iter().max_by_key(|c| c.took) {
-            parts.push(format!("{} WAL checkpoint(s), longest {} ({} frames)", checkpoints.len(), dur_ms(longest.took), longest.pages));
+            let kinds: Vec<String> = ["PASSIVE, by the commit", "PASSIVE, by the task", "RESTART, by the task"]
+                .iter()
+                .filter_map(|who| {
+                    let count = checkpoints.iter().filter(|c| c.who() == *who).count();
+                    (count > 0).then(|| format!("{count} {who}"))
+                })
+                .collect();
+            parts.push(format!(
+                "{} WAL checkpoint(s) ({}), longest {} ({} frames; {})",
+                checkpoints.len(),
+                kinds.join("; "),
+                dur_ms(longest.took),
+                longest.pages,
+                longest.who()
+            ));
         }
         let rows: Vec<&RowWrite> =
             self.rows.iter().filter(|r| overlaps(r.started, r.started + Duration::from_micros(r.took), from, to)).collect();
@@ -225,7 +239,8 @@ impl Timeline<'_> {
         longest.sort_by_key(|c| std::cmp::Reverse(c.took));
         for c in longest.iter().take(5) {
             let result = c.result.map_or("error".into(), |(log, done)| format!("log {log}, checkpointed {done}"));
-            let _ = writeln!(out, "    - checkpoint at {}: {} ({} frames; {result})", self.at(c.started), dur_ms(c.took), c.pages);
+            let _ =
+                writeln!(out, "    - checkpoint at {}: {} ({} frames; {}; {result})", self.at(c.started), dur_ms(c.took), c.pages, c.who());
         }
         if let Some(c) = self.compaction {
             let _ = writeln!(
