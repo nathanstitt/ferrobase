@@ -84,6 +84,9 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 # The MIME parser of the mailproto package (spec 10.2, owner decision 9). `full_encoding` decodes the legacy charsets
 # (Shift_JIS, ISO-2022-JP, …) that the default leaves out.
 mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
+# The HTML sanitizer of the mailproto package (spec 10.5, ruling 18). It brings `cssparser` (MPL-2.0, owner-approved
+# 2026-12-21, used unchanged from crates.io).
+ammonia = "=4.2.6"
 # The document converter of `ferrobase-convert`, from its git source at one commit. Only `ferrobase-convert` and the
 # tests of `ferrobase` name these crates. When a `deny.toml` is added, it must list the source in `[sources] allow-git`.
 omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }

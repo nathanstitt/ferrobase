@@ -57,6 +57,7 @@ rusqlite.workspace = true
 hickory-resolver.workspace = true
 # The parse of a message into its index and part list (spec 10.2).
 mail-parser.workspace = true
+ammonia.workspace = true
 # The JSON form of a part list entry (spec 10.2).
 serde.workspace = true
 serde_json.workspace = true
