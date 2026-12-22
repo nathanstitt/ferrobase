@@ -450,8 +450,8 @@ pub(crate) fn flow_strip_sources(id: &str, code: &str) -> Result<Vec<String>, Bu
 /// `import type` / `import typeof`, or when each of its names is a type import. A value import stays when the file
 /// uses its names in types only, so the imported module runs as under Metro (React Native's `ScrollView.js` imports
 /// `View` for a type). SWC's type strip alone would drop such an import, as TypeScript does. The class fields follow
-/// Babel's rule too (`BabelFlowClassFields`): a field with a type and no value is removed, and a `declare` field is
-/// an error.
+/// Babel's rule too (`BabelFlowClassFields`): a field with no value and no decorator is removed (typed or not), and a
+/// `declare` field is an error.
 fn strip_flow_types(unresolved: Mark, top_level: Mark) -> impl Pass {
     let config = swc_ecma_transforms_typescript::Config { no_empty_export: true, verbatim_module_syntax: true, ..Default::default() };
     (
@@ -1078,10 +1078,10 @@ mod tests {
         assert!(!out.contains("__flow_spread"), "{out}");
     }
 
-    /// G41: Babel's Flow strip removes a class field with a type and no value. Kept, the class transform defines it
-    /// as `undefined`, and React Native's `VirtualizedList` throws "property is not configurable".
+    /// G41: Babel's Flow strip removes a class field with no value. Kept, the class transform defines it as
+    /// `undefined`, and React Native's `VirtualizedList` throws "property is not configurable".
     #[test]
-    fn the_flow_strip_removes_a_typed_field_with_no_value() {
+    fn the_flow_strip_removes_a_field_with_no_value() {
         let code = "// @flow\nclass A { state: State; static s: number; [k]: T; n: number = 1; m = 2; #p: string; #q: number = 3; get g(): number { return 1 } h() { class D { z: T } } w = class { v: T }; }\nconst B = class { x: T; y: T = 1 };\n";
         let out = strip_flow("x.js", code).unwrap();
         for removed in ["state", "static s", "[k]"] {
@@ -1093,6 +1093,16 @@ mod tests {
         // The short fields (`z`, `v`, `x`) leave an empty class, or a class whose first member is the next field.
         let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
         for shape in ["classD{}", "w=class{}", "B=class{y=1"] {
+            assert!(compact.contains(shape), "no `{shape}`: {out}");
+        }
+    }
+
+    /// Babel's rule does not read the type: a field with no type and no value goes too.
+    #[test]
+    fn the_flow_strip_removes_an_untyped_field_with_no_value() {
+        let out = strip_flow("x.js", "// @flow\nclass A { x }\nclass B { y; z = 1 }\n").unwrap();
+        let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+        for shape in ["classA{}", "classB{z=1;}"] {
             assert!(compact.contains(shape), "no `{shape}`: {out}");
         }
     }
@@ -1129,6 +1139,18 @@ mod tests {
         let id = "node_modules/react-native/Libraries/Utilities/codegenNativeComponent.js";
         let out = codegen_and_strip_flow(id, code).unwrap();
         assert!(!out.contains("f;"), "{out}");
+    }
+
+    /// A Flow spec gets the strip in the codegen pass, so a `declare` field there is the same error, of the codegen step.
+    #[test]
+    fn a_declare_field_in_a_flow_spec_is_an_error_with_its_place() {
+        let code = "// @flow\nexport type T<P extends {...}> = P;\nfunction codegenNativeComponent<Props extends {...}>(name: string): Props { return (name: any) }\nexport default codegenNativeComponent;\nclass C {\n  declare f: string;\n}\n";
+        let id = "node_modules/react-native/Libraries/Utilities/codegenNativeComponent.js";
+        let error = codegen_and_strip_flow(id, code).unwrap_err().to_string();
+        assert!(error.contains(DECLARE_FIELD), "{error}");
+        assert!(error.contains("line 6"), "{error}");
+        assert!(error.starts_with(&format!("{id}:")), "{error}");
+        assert!(error.contains(CODEGEN), "{error}");
     }
 
     /// Spec 8 (ESM form): the text of a dev chunk for Hermes. The statements before the marker stay at script scope;
