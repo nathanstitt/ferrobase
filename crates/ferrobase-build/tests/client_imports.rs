@@ -651,16 +651,7 @@ async fn a_linked_package_gets_the_one_copy_packages_of_the_app() {
             write(root, "node_modules/@ferrobase/client/index.js", "export const marker = 'MARKER_APP_CLIENT'\n");
             fake_package(root, "@tanstack/db", "MARKER_APP_DB");
         } else {
-            // The fixture's `@tanstack` is a link to the fixture's own directory: a directory of links here, so that the
-            // stand-in does not go into the fixture.
-            let tanstack = root.join("node_modules/@tanstack");
-            let real = std::fs::canonicalize(&tanstack).unwrap();
-            std::fs::remove_file(&tanstack).unwrap();
-            std::fs::create_dir(&tanstack).unwrap();
-            for entry in std::fs::read_dir(&real).unwrap() {
-                let entry = entry.unwrap();
-                std::os::unix::fs::symlink(entry.path(), tanstack.join(entry.file_name())).unwrap();
-            }
+            tanstack_links(root, "react-db");
         }
         fake_package(root, "@tanstack/react-db", "MARKER_APP_REACT_DB");
         let outside = ferrobase_testlog::private_tempdir();
@@ -811,6 +802,24 @@ fn bare_user(root: &Path, name: &str, import: &str, marker: &str) {
     );
 }
 
+/// The native fixture's `node_modules/@tanstack` is a link to the fixture's own directory, and the files of its packages
+/// are hard links into the package manager's store: a write through the link changes the store for each app on the
+/// machine. This makes it a directory of links to each package but `stand_in` (which the test writes as a new
+/// directory). The fixture's route `live` needs the real TanStack packages, which a stand-in replaces: it goes too.
+fn tanstack_links(root: &Path, stand_in: &str) {
+    std::fs::remove_file(root.join("app/live.tsx")).unwrap();
+    let tanstack = root.join("node_modules/@tanstack");
+    let real = std::fs::canonicalize(&tanstack).unwrap();
+    std::fs::remove_file(&tanstack).unwrap();
+    std::fs::create_dir(&tanstack).unwrap();
+    for entry in std::fs::read_dir(&real).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != stand_in {
+            std::os::unix::fs::symlink(entry.path(), tanstack.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
 /// An app for `mode` whose tsconfig has the alias `~/*` and the `paths` entry `alias` (none when empty), and whose
 /// `app/index.tsx` imports `import` and the stand-in package `user`. On native the fixture's `@tanstack` becomes a
 /// directory of links, so that no stand-in goes into the fixture.
@@ -820,16 +829,7 @@ fn alias_app(mode: Mode, alias: &str, import: &str, user: &str) -> Fixture {
     if matches!(mode, Mode::Web | Mode::DevWeb) {
         fake_react(root, "APP");
     } else {
-        let tanstack = root.join("node_modules/@tanstack");
-        let real = std::fs::canonicalize(&tanstack).unwrap();
-        std::fs::remove_file(&tanstack).unwrap();
-        std::fs::create_dir(&tanstack).unwrap();
-        for entry in std::fs::read_dir(&real).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_name() != "react-db" {
-                std::os::unix::fs::symlink(entry.path(), tanstack.join(entry.file_name())).unwrap();
-            }
-        }
+        tanstack_links(root, "react-db");
     }
     let alias = if alias.is_empty() { String::new() } else { format!(", {alias}") };
     write(root, "tsconfig.json", &format!("{{\"compilerOptions\": {{\"paths\": {{\"~/*\": [\"./*\"]{alias}}}}}}}"));
