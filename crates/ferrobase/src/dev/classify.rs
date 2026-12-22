@@ -110,11 +110,21 @@ impl Classes {
     }
 }
 
-/// The directories that a package brings from outside the app, each with the link path where the build finds it.
+/// The directories that a package brings from outside the app, each with the link path where the build finds it, and the
+/// roots of the project: the app and each of those directories, canonical.
 #[derive(Debug, Clone, Default)]
-pub struct LinkMap(Vec<(PathBuf, PathBuf)>);
+pub struct LinkMap {
+    links: Vec<(PathBuf, PathBuf)>,
+    roots: Vec<PathBuf>,
+}
 
 impl LinkMap {
+    /// Whether the canonical path `real` is a root of the project or below one (plan nb-g40, R4).
+    #[must_use]
+    pub fn in_roots(&self, real: &Path) -> bool {
+        self.roots.iter().any(|root| real.starts_with(root))
+    }
+
     /// The path of the file `path` as an engine's graph names its module. A file that a package brings from a directory
     /// outside the app (a linked package, a companion that is a root) has the module id of its path through the link when
     /// the entry imports it, and its real path when another file of the package imports it by a relative path. A change
@@ -133,7 +143,7 @@ impl LinkMap {
     /// each link whose directory holds it.
     #[must_use]
     pub fn forms(&self, path: &Path) -> Vec<PathBuf> {
-        let through_links = self.0.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
+        let through_links = self.links.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
         std::iter::once(path.to_path_buf()).chain(through_links).collect()
     }
 }
@@ -144,7 +154,10 @@ impl Layout {
     pub fn link_map(&self) -> LinkMap {
         let packages = self.app.join("packages");
         let linked = self.linked.iter().map(|(dir, name)| (dir.clone(), packages.join(name)));
-        LinkMap(linked.chain(self.companions.iter().map(|companion| (companion.dir.clone(), companion.link.clone()))).collect())
+        let links: Vec<(PathBuf, PathBuf)> =
+            linked.chain(self.companions.iter().map(|companion| (companion.dir.clone(), companion.link.clone()))).collect();
+        let roots = std::iter::once(self.app.clone()).chain(links.iter().map(|(dir, _)| dir.clone())).collect();
+        LinkMap { links, roots }
     }
 }
 

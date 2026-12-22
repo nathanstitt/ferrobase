@@ -53,12 +53,14 @@ impl Picked {
 ///   `also_module` is true, passes;
 /// - a change that is no `Delete` of a path that a failed import would read (`missing.paths`, in any form of the path,
 ///   [`LinkMap::forms`], with names compared by `rule`) passes;
-/// - a `Create` of a directory gives a `Create` of each such path below it that is a regular file now (R4);
+/// - a `Create` of a directory, or of a link to a directory inside the roots of the project ([`LinkMap::in_roots`]),
+///   gives a `Create` of each such path below it that is a regular file now (R4); a link to a directory outside the
+///   roots is dropped;
 /// - a `Create` at or below a root of `missing` (or of a directory that holds a root) gives an `Update` of each importer
 ///   of that root;
 /// - anything else is dropped.
 ///
-/// The session opens no file here: a `Create` is checked with `symlink_metadata` only (R4).
+/// The session opens no file here: a `Create` is checked with stat calls only (R4).
 #[must_use]
 pub fn pick(
     changes: &[FileChange],
@@ -77,6 +79,9 @@ pub fn pick(
         }
     };
     for change in changes {
+        // Module ids match byte for byte, and missing paths by `rule`. An id is the path that the resolver found on disk,
+        // so an event of the same file has the same name; a missing path is a name that the import wrote, and on a file
+        // system that ignores case (macOS) a file whose name differs only in case is the file that the import reads.
         let ids: Vec<PathBuf> = links.module_paths(&change.path, modules).into_iter().filter(|id| modules.contains(id)).collect();
         if !ids.is_empty() {
             for path in ids {
@@ -94,8 +99,14 @@ pub fn pick(
         }
         let forms: Vec<PathBuf> = links.forms(&change.path).iter().map(|form| rule.key(form)).collect();
         // A directory is never given as itself, also when it is a missing path (the base of an import, which the
-        // resolver tries as a file first): R4 gives the files below it.
-        let is_dir = change.kind == ChangeKind::Create && std::fs::symlink_metadata(&change.path).is_ok_and(|metadata| metadata.is_dir());
+        // resolver tries as a file first): R4 gives the files below it. A link to a directory outside the roots is
+        // dropped with no repair.
+        let entry = if change.kind == ChangeKind::Create { created_entry(&change.path, links) } else { Created::File };
+        if entry == Created::DirectoryOutside {
+            picked.dropped.push(change.clone());
+            continue;
+        }
+        let is_dir = entry == Created::Directory;
         if !is_dir && forms.iter().any(|form| exact.contains(form)) {
             keep(&mut picked.kept, change.clone());
             continue;
@@ -107,6 +118,30 @@ pub fn pick(
         picked.dropped.push(change.clone());
     }
     picked
+}
+
+/// What a created path is, for R4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Created {
+    /// A file, or a path that is gone.
+    File,
+    /// A directory, or a link to a directory whose real path is inside the roots of the project.
+    Directory,
+    /// A link to a directory outside the roots: the engine reads nothing there.
+    DirectoryOutside,
+}
+
+/// What the created `path` is. Stat only: `symlink_metadata`, and for a link `metadata` and `canonicalize`, which follow
+/// it; no file is opened (R4).
+fn created_entry(path: &Path, links: &LinkMap) -> Created {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else { return Created::File };
+    if metadata.is_dir() {
+        return Created::Directory;
+    }
+    if !metadata.file_type().is_symlink() || !std::fs::metadata(path).is_ok_and(|target| target.is_dir()) {
+        return Created::File;
+    }
+    if std::fs::canonicalize(path).is_ok_and(|real| links.in_roots(&real)) { Created::Directory } else { Created::DirectoryOutside }
 }
 
 /// What a `Create` of a path (its forms keyed by `rule`; `is_dir` when it is a directory) that is no module and no
@@ -228,6 +263,44 @@ mod tests {
         let picked = pick(&created, &BTreeSet::new(), &no_more, &missing, &LinkMap::default(), CaseRule::Exact);
         assert_eq!(set(&picked.kept), set(&[FileChange { path: fresh.join("index.ts"), kind: ChangeKind::Create }]));
         assert_eq!(set(&picked.dropped), set(&created));
+    }
+
+    /// R4 (fix round of Task 5): a `Create` of a link to a directory inside the roots of the project is a directory (it
+    /// gives the missing files below it); a link to a directory outside the roots gives nothing, also not itself.
+    #[test]
+    fn a_link_to_a_directory_is_expanded_only_inside_the_roots() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let app = root.join("app");
+        let real = app.join("shared/fresh-value");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("index.ts"), "export const freshValue = 1\n").unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
+        let outside_real = outside.path().canonicalize().unwrap().join("fresh-value");
+        std::fs::create_dir_all(&outside_real).unwrap();
+        std::fs::write(outside_real.join("index.ts"), "export const freshValue = 2\n").unwrap();
+        std::fs::create_dir_all(app.join("lib")).unwrap();
+        let links = crate::dev::classify::Layout { app: app.clone(), ..Default::default() }.link_map();
+        let importer = importers(&["/w/app/app/index.tsx"]);
+        for (target, expanded) in [(&real, true), (&outside_real, false)] {
+            let link = app.join("lib/fresh-value");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let missing = MissingSet {
+                paths: BTreeMap::from([
+                    (link.clone(), importer.clone()),
+                    (link.join("index.ts"), importer.clone()),
+                    (link.join("index.tsx"), importer.clone()),
+                ]),
+                roots: BTreeMap::new(),
+            };
+            let created = [FileChange { path: link.clone(), kind: ChangeKind::Create }];
+            let picked = pick(&created, &BTreeSet::new(), &no_more, &missing, &links, CaseRule::Exact);
+            let kept =
+                if expanded { set(&[FileChange { path: link.join("index.ts"), kind: ChangeKind::Create }]) } else { BTreeSet::new() };
+            assert_eq!(set(&picked.kept), kept, "a link to {}", target.display());
+            assert_eq!(set(&picked.dropped), set(&created), "a link to {}", target.display());
+        }
     }
 
     /// R2, R4: a `Create` below a root of a failed bare-subpath import gives an `Update` of the importer of that root.

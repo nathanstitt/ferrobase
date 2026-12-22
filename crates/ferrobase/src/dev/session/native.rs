@@ -25,7 +25,7 @@ use axum::{
 };
 use ferrobase_build::{
     BYTECODE_VERSION, BundleError, CompileWatch, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeTask,
-    Platform, ReactCompiler, StyleInputs, UsedAssets,
+    Platform, ReactCompiler, StyleInputs, StyleScan, UsedAssets,
     dev::{ChangeKind, ClientUpdate, FileChange, PageChange, payload_url},
     head_line, process_environment, stale_style_entries, style_module_runs_first,
 };
@@ -187,15 +187,15 @@ pub(super) fn gates(platforms: &[(ClientPlatform, Platform)]) -> NativeGates {
     )
 }
 
-/// The CSS entries whose native style module is no longer current (plan nb-g40, R6). The scan reads files and runs the
-/// class scan, so it runs on a blocking thread, with no lock of the engine held. A scan that did not end gives no entry
-/// (as before this rule: the dropped path is no work), with a warning.
-async fn stale_entries(inputs: StyleInputs) -> Vec<PathBuf> {
+/// Whether each native style module is still current (plan nb-g40, R6). The scan reads files and runs the class scan, so
+/// it runs on a blocking thread, with no lock of the engine held. A scan that did not end checked no entry (as before
+/// this rule: the dropped path is no work, and the task scans for itself), with a warning.
+async fn stale_entries(inputs: StyleInputs) -> StyleScan {
     match ferrobase_log::spawn_blocking(move || stale_style_entries(&inputs)).await {
-        Ok(entries) => entries,
+        Ok(scan) => scan,
         Err(error) => {
             tracing::warn!(error = %error, "the check of the native style modules did not end");
-            Vec::new()
+            StyleScan::default()
         }
     }
 }
@@ -747,26 +747,29 @@ impl NativeWorker {
             let mut changes = picked.kept.clone();
             let drops = picked.drops_a_resolution();
             let style_dropped = picked.dropped.iter().any(|dropped| classified.iter().any(|(change, c)| change == dropped && c.style));
-            let style_entries = if drops || !picked.dropped.is_empty() {
+            let style_scan = if drops || !picked.dropped.is_empty() {
                 let state = gate.state.read().await;
                 if drops && let Some(dev) = &state.engine {
                     dev.note_dropped();
                 }
-                // R6: a dropped input of the class scan can change a native style module: a path of the class Style, or
-                // one below a base of the native module's own scan (the class Style knows only the web stylesheet's
-                // scan, which a session with no web page has not made). The inputs are copied under the lock; the scan
-                // runs after it, off the worker thread.
+                // R6: a dropped input of a native style module can change it: a path of the class Style, a stylesheet
+                // that Tailwind read for the module, or a file below a base of the module's own scan (the class Style
+                // knows only the web stylesheet, which a session with no web page has not made), in any form of the
+                // path (R5). The inputs are copied under the lock; the scan runs after it, off the worker thread, once
+                // for the batch: the task takes its result (`change_checked`) and does not scan again.
                 let inputs = state.engine.as_ref().map(DevNative::style_inputs);
                 drop(state);
+                let covered = |inputs: &StyleInputs| {
+                    picked.dropped.iter().any(|dropped| links.forms(&dropped.path).iter().any(|form| inputs.covers(form)))
+                };
                 match inputs {
-                    Some(inputs) if style_dropped || picked.dropped.iter().any(|dropped| inputs.covers(&dropped.path)) => {
-                        stale_entries(inputs).await
-                    }
-                    _ => Vec::new(),
+                    Some(inputs) if style_dropped || covered(&inputs) => Some(stale_entries(inputs).await),
+                    _ => None,
                 }
             } else {
-                Vec::new()
+                None
             };
+            let style_entries = style_scan.as_ref().map(StyleScan::stale).unwrap_or_default();
             for path in style_entries.iter().flat_map(|entry| links.module_paths(entry, &modules)) {
                 if !changes.iter().any(|change| change.path == path) {
                     changes.push(FileChange { path, kind: ChangeKind::Update });
@@ -786,7 +789,10 @@ impl NativeWorker {
                         Ok(task) => NativeWork::Task(Box::new(task)),
                         Err(error) => NativeWork::Failed(error.diagnostics()),
                     },
-                    Some(dev) => NativeWork::Task(Box::new(dev.change(&changes).await)),
+                    Some(dev) => NativeWork::Task(Box::new(match style_scan {
+                        Some(scan) => dev.change_checked(&changes, scan).await,
+                        None => dev.change(&changes).await,
+                    })),
                     None => NativeWork::Failed(state.start_errors.clone()),
                 }
             };

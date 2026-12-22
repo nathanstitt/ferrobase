@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
 use ferrobase_build::{
     BundleError, Bytecode, Cancel, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions,
-    NativeTask, Platform, build_native, head_line,
+    NativeTask, Platform, build_native, head_line, stale_style_entries,
 };
 use native_app::{App, fixture, options};
 use rquickjs::CatchResultExt;
@@ -941,6 +941,28 @@ async fn the_style_module_is_made_again_only_when_its_inputs_or_its_classes_chan
     let theme = app.write("theme.css", ".theme-probe {\n    color: blue;\n}\n");
     output(Platform::Ios, &dev.change(&[update(theme)]).await);
     assert_eq!(dev.style_runs(), 4, "an imported stylesheet");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 5 fix round (R6, one class scan for a batch): a task given the session's check of the style
+/// modules takes its result and does not scan again. The test counts the style runs: a check that said "current" before
+/// a new class keeps the style module (no second scan saw the class); a check that says "stale" makes it again.
+#[tokio::test]
+async fn a_checked_change_takes_the_check_and_does_not_scan_again() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    assert_eq!(dev.style_runs(), 1, "the first build");
+    let before = stale_style_entries(&dev.style_inputs());
+    assert!(before.stale().is_empty(), "{before:?}");
+    let text = app.read("app/styled.tsx");
+    let styled = app.write("app/styled.tsx", text.replace("h-24 w-24", "h-24 w-24 pt-[7417px]"));
+    output(Platform::Ios, &dev.change_checked(&[update(styled.clone())], before).await);
+    assert_eq!(dev.style_runs(), 1, "the task scanned again after the check said current");
+    let after = stale_style_entries(&dev.style_inputs());
+    assert_eq!(after.stale().len(), 1, "{after:?}");
+    output(Platform::Ios, &dev.change_checked(&[update(styled)], after).await);
+    assert_eq!(dev.style_runs(), 2, "a stale check did not make the style module again");
+    assert!(dev.style_module_for_tests().unwrap().contains("7417"), "the style module has no pt-[7417px]");
     dev.close().await.unwrap();
 }
 

@@ -85,9 +85,12 @@ impl StyleCheck {
         is_current(&self.read, &self.candidates, &self.sources)
     }
 
-    /// Whether `path` is below the base of a scan source that is not negated.
+    /// Whether a change of `path` can change the module: `path` is a stylesheet that Tailwind read for it (an `@import`
+    /// target, which is no module of the engine when it has no `.css` name or is outside the scan), or it is below the
+    /// base of a scan source that is not negated.
     pub(crate) fn covers(&self, path: &Path) -> bool {
-        self.sources.iter().any(|source| !source.negated && path.starts_with(&source.base))
+        self.read.iter().any(|(read, _)| read == path)
+            || self.sources.iter().any(|source| !source.negated && path.starts_with(&source.base))
     }
 }
 

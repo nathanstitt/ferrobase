@@ -300,7 +300,16 @@ impl DevNative {
     pub async fn change(&self, changes: &[FileChange]) -> NativeTask {
         let core = self.core.clone();
         let changes = changes.to_vec();
-        joined(ferrobase_spawn::spawn(async move { core.change(&changes).await })).await
+        joined(ferrobase_spawn::spawn(async move { core.change(&changes, None).await })).await
+    }
+
+    /// As [`DevNative::change`], after a check of the style modules (`scan`, from [`stale_style_entries`] of this
+    /// engine's [`DevNative::style_inputs`]): the start of the task takes its result for each entry that it checked, and
+    /// does not scan again (plan nb-g40, R6: one class scan for a batch).
+    pub async fn change_checked(&self, changes: &[FileChange], scan: StyleScan) -> NativeTask {
+        let core = self.core.clone();
+        let changes = changes.to_vec();
+        joined(ferrobase_spawn::spawn(async move { core.change(&changes, Some(&scan)).await })).await
     }
 
     /// Reads the routes again and builds everything in the same engine. Each registered client gets a reload.
@@ -599,9 +608,9 @@ impl Core {
     }
 
     /// The body of [`DevNative::change`].
-    async fn change(&self, changes: &[FileChange]) -> NativeTask {
+    async fn change(&self, changes: &[FileChange], scan: Option<&StyleScan>) -> NativeTask {
         let _turn = self.turn.lock().await;
-        self.begin().await;
+        self.begin(scan).await;
         forget_deleted(&self.findings.missing, |path| lock(&self.entry).owners.canonical_forms(path), changes);
         // After `begin`: the record of used assets and the module infos are of the last task, which has ended.
         let changes = &self.with_asset_modules(changes);
@@ -716,16 +725,17 @@ impl Core {
 
     /// The start of a turn: what a call whose future was dropped left behind (a running build, its results, the plugin's
     /// findings) belongs to no caller, and is dropped. Each call runs in a task of its own, so this is a guard.
-    async fn begin(&self) {
+    async fn begin(&self, scan: Option<&StyleScan>) {
         // A closed engine has nothing running; the call that follows gives the error.
         let _ = self.engine.wait_for_ongoing_bundle().await;
         let _ = self.collect();
         self.settle().await;
         // Review 11, item 2: a style module stays only while a module made now would be the same (its stylesheets have
         // the same bytes, and a class scan gives the same candidates); a load in this task makes each other one again.
-        // The scan is cheap; Tailwind's build and uniwind's build code are not.
+        // The scan is cheap; Tailwind's build and uniwind's build code are not. An entry that the caller's `scan`
+        // checked for this task is not scanned again (plan nb-g40, R6): a change after that check is a later batch.
         let mut styles = lock(&self.styles);
-        styles.retain(|_, styles| styles.still_current());
+        styles.retain(|entry, styles| scan.and_then(|scan| scan.current(entry)).unwrap_or_else(|| styles.still_current()));
         *lock(&self.styles_kept) = styles.keys().cloned().collect();
     }
 
@@ -742,7 +752,7 @@ impl Core {
         };
         let help_warnings = entry.as_ref().map(|entry| entry.help_warnings.clone()).unwrap_or_default();
         let _turn = self.turn.lock().await;
-        self.begin().await;
+        self.begin(None).await;
         // The full build resolves each import again: a failed one records itself again.
         lock(&self.findings.missing).clear();
         if let Some(entry) = entry {
@@ -1121,21 +1131,39 @@ impl UsedAssets {
 pub struct StyleInputs(Vec<(PathBuf, crate::uniwind::StyleCheck)>);
 
 impl StyleInputs {
-    /// Whether `path` is below a base of the class scan of a kept style module (plan nb-g40, R6): a file that the scan
-    /// can read. The session's own classes of a path know only the scan of the web stylesheet, which a session with no
-    /// web page has not made. Names only: no file is read.
+    /// Whether a change of `path` can change a kept style module (plan nb-g40, R6): `path` is a stylesheet that Tailwind
+    /// read for it, or a file below a base of its class scan. The session's own classes of a path know only the web
+    /// stylesheet, which a session with no web page has not made. Names only: no file is read.
     #[must_use]
     pub fn covers(&self, path: &Path) -> bool {
         self.0.iter().any(|(_, check)| check.covers(path))
     }
 }
 
-/// The CSS entries of `inputs` whose style module a build made now would not be the same (plan nb-g40, R6): a
-/// stylesheet that it read has other bytes, or a class scan of its sources gives other candidates. It reads files and
-/// scans the sources: call it off the async worker threads (`spawn_blocking`).
+/// What [`stale_style_entries`] found: for each CSS entry that it checked, whether its style module is still current.
+/// [`DevNative::change_checked`] gives it to the task, so that the start of the task does not scan again.
+#[derive(Debug, Clone, Default)]
+pub struct StyleScan(Vec<(PathBuf, bool)>);
+
+impl StyleScan {
+    /// The CSS entries whose style module a build made now would not be the same.
+    #[must_use]
+    pub fn stale(&self) -> Vec<PathBuf> {
+        self.0.iter().filter(|(_, current)| !current).map(|(entry, _)| entry.clone()).collect()
+    }
+
+    /// Whether the style module of `entry` was still current, when the scan checked it.
+    fn current(&self, entry: &Path) -> Option<bool> {
+        self.0.iter().find(|(checked, _)| checked == entry).map(|(_, current)| *current)
+    }
+}
+
+/// For each CSS entry of `inputs`, whether a build made now would give the same style module (plan nb-g40, R6): each
+/// stylesheet that it read has the same bytes, and a class scan of its sources gives the same candidates. It reads files
+/// and scans the sources: call it off the async worker threads (`spawn_blocking`).
 #[must_use]
-pub fn stale_style_entries(inputs: &StyleInputs) -> Vec<PathBuf> {
-    inputs.0.iter().filter(|(_, check)| !check.is_current()).map(|(entry, _)| entry.clone()).collect()
+pub fn stale_style_entries(inputs: &StyleInputs) -> StyleScan {
+    StyleScan(inputs.0.iter().map(|(entry, check)| (entry.clone(), check.is_current())).collect())
 }
 
 /// The asset files of the engine, by asset module.

@@ -1148,3 +1148,36 @@ async fn a_class_in_a_file_that_no_module_uses_reaches_the_native_style_module()
     assert!(!without.contains("2468ac"), "the style module keeps the removed class");
     h.stop().await;
 }
+
+/// Plan nb-g40, Task 5 fix round (R6): a stylesheet that Tailwind read for the native style module through `@import`,
+/// with a name that is no `.css` name (so the dev module has no `require` of it, and it is no module) and outside the
+/// class scan (the scan base is the entry's directory `styles/`), in a session with no web page. Its edit makes the
+/// style module again, and the phone gets an update whose patch has the new value.
+#[tokio::test]
+async fn an_imported_stylesheet_that_is_no_module_and_outside_the_scan_reaches_the_phone() {
+    let fixture = repo().join("e2e-native/fixture");
+    let css = std::fs::read_to_string(fixture.join("global.css")).unwrap();
+    let imports = "@import 'tailwindcss';\n@import 'uniwind';\n";
+    let theme = css.strip_prefix(imports).expect("the fixture's CSS entry changed").to_string();
+    assert!(theme.contains("--color-ink: #111827;"), "the fixture's theme changed");
+    let layout = std::fs::read_to_string(fixture.join("app/_layout.tsx")).unwrap();
+    assert!(layout.starts_with("import '../global.css'\n"), "the fixture's layout changed");
+    let layout = layout.replacen("import '../global.css'", "import '../styles/global.css'", 1);
+    let entry = format!("{imports}@import '../theme/tokens.pcss';\n");
+    let added = [("styles/global.css", entry.as_str()), ("theme/tokens.pcss", theme.as_str()), ("app/_layout.tsx", layout.as_str())];
+    let mut h = Harness::start_native(&[Platform::Ios], &added, |options| options.fast_refresh = true).await;
+    h.web_only = true;
+    let (mut phone, line, _) = h.phone("ios").await;
+    let secret = line["secret"].as_str().unwrap().to_string();
+    let (_, before) = h.bundle("ios").await;
+    assert!(!before.contains("2b4d6f"), "the fixture has the test's color");
+    h.send_one(h.write("theme/tokens.pcss", &theme.replacen("--color-ink: #111827;", "--color-ink: #2b4d6f;", 1)));
+    let (frame, _) = phone.next_of("update").await;
+    let url = frame["js"]["url"].as_str().unwrap_or_else(|| panic!("no js part: {frame}"));
+    let request = Request::get(url).header("x-ferrobase-dev-secret", &secret).body(Body::empty()).unwrap();
+    let response = h.request(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let code = body(response).await;
+    assert!(code.contains("#2b4d6f"), "the patch has not the new value:\n{code}");
+    h.stop().await;
+}
