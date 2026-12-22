@@ -1233,6 +1233,8 @@ fn u15_the_end_of_the_runtime_kills_a_live_shard() {
             handle.pid
         });
         drop(runtime);
+        #[cfg(target_os = "linux")]
+        crate::common::assert_killed(pid);
         wait_child_gone(pid);
     }
 }

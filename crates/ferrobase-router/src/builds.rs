@@ -41,8 +41,10 @@ use crate::{
 /// The kill of a build whose run is cancelled (plan 9-2, D3; ruling 57): a caller that goes away (a dropped open or
 /// build request) drops the run before the exit of the child, and the drop sends `Kill` to the child's group. The drop
 /// of the handle alone gives only a stop (SIGTERM, then SIGKILL after [`crate::child::KILL_AFTER`]), and a build has no
-/// owner after its run. Drop cannot wait, so the kill goes out on a task of the runtime; with no runtime the task of
-/// the child itself kills it at its drop.
+/// owner after its run. Drop cannot wait, so the kill goes out on a task of the current runtime. A run that is dropped
+/// on a thread with no current runtime while the runtime still lives sends no kill: the build gets only the stop of its
+/// dropped handle (SIGTERM, then SIGKILL after [`crate::child::KILL_AFTER`] on the timer) (fix round 2, M-2). At the
+/// end of the runtime the task of the child kills it at its drop.
 struct KillOnCancel {
     /// `None` after the exit of the child.
     privileged: Option<Arc<Privileged>>,
@@ -445,8 +447,20 @@ impl Builds {
             seconds: builds.seconds,
             limits,
         };
-        let mut child = inner.privileged.spawn(form).await?;
-        let mut cancelled = KillOnCancel { privileged: Some(Arc::clone(&inner.privileged)), id: child.id };
+        // The spawn runs on its own task: a cancel in the middle of the exchange with the helper would close the
+        // connection of the child, which gets only a stop. The kill guard is made with the handle and goes with it,
+        // so a run that is cancelled before it takes the handle (the send fails, or the value stays in the channel
+        // when the receiver drops) kills the build too.
+        let (given, taken) = tokio::sync::oneshot::channel();
+        let privileged = Arc::clone(&inner.privileged);
+        ferrobase_spawn::spawn(async move {
+            let spawned = privileged.spawn(form).await.map(|child| {
+                let guard = KillOnCancel { privileged: Some(Arc::clone(&privileged)), id: child.id };
+                (child, guard)
+            });
+            let _ = given.send(spawned);
+        });
+        let (mut child, mut cancelled) = taken.await.map_err(|_| PrivError::Lost("the spawn of the build stopped".into()))??;
         let mut kill = inner.timer.sleep(Duration::from_secs(builds.seconds).saturating_add(KILL_GRACE));
         self.event(BuildEvent::Running { slug: row.slug.clone() });
         let mut last = None;

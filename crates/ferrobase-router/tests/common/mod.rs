@@ -132,6 +132,21 @@ pub fn wait_child_gone(pid: u32) {
     assert!(matches!(waited, Ok(_) | Err(nix::errno::Errno::ECHILD)), "the wait of {pid}: {waited:?}");
 }
 
+/// Asserts (Linux) that the process `pid` is dead or dying now: `/proc/<pid>` is gone, its state is `Z` or `X`, or a
+/// SIGKILL is pending for it (bit 8, signal 9, of `SigPnd` or `ShdPnd`). Call it right after the step that must kill it:
+/// a kill is synchronous, so no wait is needed.
+#[cfg(target_os = "linux")]
+pub fn assert_killed(pid: u32) {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return };
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim).unwrap_or_default().to_string();
+    let state = field("State:");
+    let pending = |name: &str| u64::from_str_radix(&field(name), 16).is_ok_and(|mask| mask & (1 << 8) != 0);
+    assert!(
+        state.starts_with('Z') || state.starts_with('X') || pending("SigPnd:") || pending("ShdPnd:"),
+        "the process {pid} lives with no SIGKILL: {status}"
+    );
+}
+
 /// True when the process group `pid` has no process (`killpg` with no signal gives `ESRCH`).
 pub fn group_gone(pid: u32) -> bool {
     let raw = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());

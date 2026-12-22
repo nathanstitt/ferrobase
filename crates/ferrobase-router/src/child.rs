@@ -420,10 +420,20 @@ fn send(pid: u32, sig: Sig, cgroup: Option<&Cgroup>) {
 /// that task before the wait (an abort, or the end of the runtime with the router objects) kills the process group of
 /// the child, and writes `cgroup.kill` of its cgroup, in a synchronous step. Before the wait the child is not reaped,
 /// so its pid, the id of its group, cannot go to another process (the latch of [`GroupWatch`] is for the time after
-/// the wait). A child that the task reaped is never signalled here.
+/// the wait). A child that the task reaped is never signalled here. The guard owns the tokio `Child` and the wait goes
+/// through it (fix round 2, M-1): `Drop` of the guard runs before its fields drop, so the kill goes out before the
+/// `Child` goes to tokio's orphan reaper, which could reap it and free the pid.
+///
+/// The kill at the drop does not remove the cgroup and does not call `on_free` (fix round 2, M-3): the task that would
+/// do both is the one that is dropped. That is safe only at the end of the runtime, when the router ends with its table
+/// of slots. No sweep at a start removes a cgroup that is left over (the reap removes only the run directories and
+/// pid files), so the `warn` names the cgroup for the operator. An abort of a child task while the runtime runs does
+/// not happen: no code aborts the task of a child.
 struct Unreaped {
     /// The pid of the child: the id of its process group.
     pid: u32,
+    /// The child, until its wait.
+    child: tokio::process::Child,
     /// Its cgroup, which the end of the child takes after the wait.
     cgroup: Option<Cgroup>,
     /// False after the wait.
@@ -441,7 +451,8 @@ impl Unreaped {
 impl Drop for Unreaped {
     fn drop(&mut self) {
         if self.armed {
-            tracing::warn!(pid = self.pid, "the task of a live child ended before its wait; the child is killed");
+            let cgroup = self.cgroup.as_ref().map(Cgroup::name);
+            tracing::warn!(pid = self.pid, cgroup = ?cgroup, "the task of a live child ended before its wait; the child is killed");
             send(self.pid, Sig::Kill, self.cgroup.as_ref());
         }
     }
@@ -529,13 +540,13 @@ pub(crate) fn start(
     let (control, mut commands) = mpsc::unbounded_channel();
     let relay = ferrobase_spawn::spawn(lines::relay(stdout, stderr, lines_tx, Arc::clone(&timer)));
     // Made out of the task and moved into it: a task that the runtime drops before its first poll kills the child too.
-    let unreaped = Unreaped { pid, cgroup, armed: true };
+    let mut unreaped = Unreaped { pid, child, cgroup, armed: true };
     ferrobase_spawn::spawn(async move {
         let mut kill_at: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = None;
         let mut listening = true;
         let status = loop {
             tokio::select! {
-                status = child.wait() => break status,
+                status = unreaped.child.wait() => break status,
                 command = commands.recv(), if listening => match command {
                     Some(ChildCmd::Signal(sig, done)) => {
                         send(pid, sig, unreaped.cgroup.as_ref());

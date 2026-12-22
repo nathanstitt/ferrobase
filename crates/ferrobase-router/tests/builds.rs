@@ -1019,6 +1019,8 @@ fn b18_the_end_of_the_runtime_kills_a_live_build() {
             (started.wait().await, gate)
         });
         drop(runtime);
+        #[cfg(target_os = "linux")]
+        crate::common::assert_killed(pid);
         wait_child_gone(pid);
     }
 }
