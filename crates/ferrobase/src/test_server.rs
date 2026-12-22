@@ -219,10 +219,20 @@ async fn serve_bound(
     let prebuilt = match web {
         Web::Prebuilt(dir) => dir.as_path(),
         Web::Build(dir) => {
+            let (interrupt, interrupted) = crate::build_command::Interrupt::manual();
+            let build = build_once(app, dir.path(), interrupted);
+            tokio::pin!(build);
             built = tokio::select! {
-                built = build_once(app, dir.path()) => built?,
+                built = &mut build => built?,
                 signal = &mut stop => {
                     tracing::info!(event = "stopping", signal, "a signal stops the server during its build");
+                    // The build is stopped, not dropped: its task ends and deletes its staging directory before `run`
+                    // removes the build directory (a dropped build would go on writing there).
+                    interrupt.send_replace(Some(signal));
+                    match build.await {
+                        Ok(_) => tracing::info!(event = "build_stopped", "the build had ended before the stop"),
+                        Err(error) => tracing::info!(event = "build_stopped", error = %format!("{error:#}"), "the build stopped"),
+                    }
                     return Ok(());
                 }
             };
@@ -283,7 +293,9 @@ async fn serve_bound(
             anyhow::bail!("writer_died: the writer of the database ended ({end}); the server stopped");
         }
     };
-    // The listener serves during the close, so that each sync socket gets its close frame; it stops after it.
+    // The listener accepts no connection during the close (its accept future is not polled): a new connection waits in
+    // the backlog and is reset when the listener drops after the close. A connection that it accepted before goes on to
+    // its end on its own task, so each open sync socket gets its close frame.
     slot.close(ferrobase_sync::server::CLOSE_GOING_AWAY).await?;
     drop(served);
     if kept_full {
@@ -293,13 +305,10 @@ async fn serve_bound(
 }
 
 /// The one web build of a test server with no `--prebuilt` (ruling 1c), by the code path of `ferrobase build`, into
-/// `<dir>/web` with its React Compiler cache in `<dir>/cache`. As `serve` with no `--prebuilt`, the generated types of the
-/// server code are written first. The output has no schema-version define, which the test server does not check (F9).
-async fn build_once(app_dir: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
-    let app = crate::app::App::load(app_dir, &[], crate::rust_packages::compiled_in()?).await?;
-    if let crate::types_command::ServeTypes::NotWritten(error) = crate::types_command::write_types_for_serve(&app) {
-        tracing::warn!(error = %format!("{error:#}"), "the generated types of the server code were not written; the build checks them");
-    }
+/// `<dir>/web` with its React Compiler cache in `<dir>/cache`. The output has no schema-version define, which the test
+/// server does not check (F9). As `ferrobase build`, it checks the generated types of the server code and writes none.
+/// `interrupt` stops it in order: when this returns, no step of the build runs or writes in `dir`.
+async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command::Interrupt) -> anyhow::Result<PathBuf> {
     let out = dir.join("web");
     let args = crate::build_command::BuildArgs {
         app: app_dir.to_path_buf(),
@@ -314,7 +323,7 @@ async fn build_once(app_dir: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
         cache: Some(dir.join("cache")),
         runtime_load_limit: None,
     };
-    match crate::build_command::build(&args).await {
+    match crate::build_command::build_with(&args, Some(interrupt)).await {
         Ok(report) => {
             for warning in &report.warnings {
                 tracing::warn!(code = %warning.code, "{}", warning.message);

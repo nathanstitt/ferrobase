@@ -306,6 +306,14 @@ impl Interrupt {
         Ok(Self::never())
     }
 
+    /// An interrupt that the caller fires with the returned sender (the name of what stopped it), in place of a signal.
+    /// The signals keep their handlers. A dropped sender never fires it.
+    pub(crate) fn manual() -> (tokio::sync::watch::Sender<Option<&'static str>>, Self) {
+        let (sender, received) = tokio::sync::watch::channel(None);
+        let (_, count) = tokio::sync::watch::channel(0);
+        (sender, Self { received, count })
+    }
+
     /// No signal ever comes, and the process keeps the default action of the signals.
     #[cfg(any(test, not(unix)))]
     pub(crate) fn never() -> Self {
@@ -349,8 +357,18 @@ const UNWIND_GRACE: Duration = Duration::from_secs(1);
 ///
 /// Any error of the steps, or a limit that was passed.
 pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
+    build_with(args, None).await
+}
+
+/// [`build`], which `interrupt` also stops as a limit does (the code `interrupted`): the steps end and the staging
+/// directory is deleted before it returns, and the output is as it was.
+///
+/// # Errors
+///
+/// As [`build`], and `interrupted` when `interrupt` fires first.
+pub(crate) async fn build_with(args: &BuildArgs, interrupt: Option<Interrupt>) -> Result<BuildReport, BuildFailure> {
     let started = std::time::Instant::now();
-    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: args.max_memory_mb, interrupt: None };
+    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: args.max_memory_mb, interrupt };
     let step: Step = Arc::new(Mutex::new("loading the app"));
     let cancel = Cancel::new();
     let watch = CompileWatch::default();

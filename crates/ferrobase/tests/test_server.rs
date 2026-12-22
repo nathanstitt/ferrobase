@@ -265,6 +265,53 @@ fn without_prebuilt_the_build_is_private_and_outside_the_data_directory() {
     assert!(left.is_empty(), "the data and the build directories are removed: {left:?}");
 }
 
+/// Ruling 1c and the durability item: a stop that comes during the one build (here a SIGTERM while the hook holds the
+/// evaluation of a schema in the build) stops the build in order (`build_stopped`: its task ended before the build
+/// directory was removed), and the exit is in order with no directory left.
+#[test]
+fn a_stop_during_the_build_stops_it_in_order_and_removes_the_build_directory() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut child = ferrobase(&["test-server", "--app", harness().app.to_str().unwrap()])
+        .env("TMPDIR", tmp.path())
+        .env("RUST_LOG", "info")
+        .env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (sent, lines) = std::sync::mpsc::channel::<String>();
+    let _reader = ferrobase_log::spawn_thread(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sent.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    loop {
+        let line = lines.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+            let _ = child.kill();
+            panic!("the build never held its schema evaluation:\n{}", seen.join("\n"))
+        });
+        let held = line.contains("test hook: the schema evaluation is held");
+        seen.push(line);
+        if held {
+            break;
+        }
+    }
+    let pid = i32::try_from(child.id()).unwrap();
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM).unwrap();
+    let status = wait_guarded(&mut child).unwrap();
+    seen.extend(lines.iter());
+    let log = seen.join("\n");
+    assert!(status.success(), "{status}\n{log}");
+    assert!(log.contains("build_stopped"), "the stop waited for the end of the build:\n{log}");
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "the data and the build directories are removed: {left:?}\n{log}");
+}
+
 /// X2: a job with `delay: 60_000` has not run; `/_test/clock` moves the clock by 60 s, `/_test/jobs-idle` waits for the
 /// run, and a public route reads its KV row.
 #[test]
