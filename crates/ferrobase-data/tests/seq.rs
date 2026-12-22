@@ -782,6 +782,31 @@ fn a_raw_change_in_with_writer_refuses_a_delta_from_the_old_number() {
     assert_eq!(*db.commit_wake().borrow(), 2);
 }
 
+/// Fix A, final wave: a raise is not a commit. `on_commit` gets nothing and `on_raise` gets the new number. A write with
+/// no op and a write with no net change answer the number of the last commit (1), which a listener of `on_commit` saw,
+/// and not the raised number (2), which no commit has.
+#[test]
+fn a_raise_calls_on_raise_and_a_write_with_no_change_answers_the_last_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let raises = Arc::new(Mutex::new(Vec::new()));
+    let (commit_sink, raise_sink) = (commits.clone(), raises.clone());
+    let options = Options {
+        on_commit: Box::new(move |commit: Arc<Commit>| commit_sink.lock().unwrap().push(commit.seq)),
+        on_raise: Box::new(move |seq| raise_sink.lock().unwrap().push(seq)),
+        ..Options::default()
+    };
+    let db = open_with(dir.path(), options);
+    let before = commits.lock().unwrap().len();
+    let last = db.write(&alice(), vec![parent("p1")]).unwrap();
+    db.with_writer(|conn| conn.execute("UPDATE demo_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap()).unwrap();
+    assert_eq!(db.seq().unwrap(), last + 1);
+    assert_eq!(commits.lock().unwrap()[before..], [last], "the raise is not a commit");
+    assert_eq!(raises.lock().unwrap().last(), Some(&(last + 1)));
+    assert_eq!(db.write(&alice(), Vec::new()).unwrap(), last, "a write with no op");
+    assert_eq!(db.write(&alice(), vec![update("parents", "p1", "x")]).unwrap(), last, "a write with no net change");
+}
+
 /// A closure that changes no collection row leaves the number and the horizon as they are.
 #[test]
 fn a_read_only_closure_moves_neither_the_number_nor_the_horizon() {

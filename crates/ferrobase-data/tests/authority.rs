@@ -347,6 +347,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::with_writer",
         Bound::Unruled("the migration runner and set-up: the raw writer connection, with capture off; not for serving clients"),
     ),
+    (
+        "database::Database::behind_the_writer",
+        Bound::Unruled("test support only (feature `test-support`): a second connection to the file, a fault behind the server"),
+    ),
     ("database::Database::query", Bound::User),
     ("database::Database::query_window", Bound::User),
     ("database::Database::query_ordered", Bound::User),

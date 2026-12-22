@@ -261,7 +261,7 @@ fn a_query_of_a_dependent_collection_gives_the_rows_of_the_model_for_each_user_w
         let user = user(&format!("u{u}"));
         let snapshot = db.query(&user, &notes(), None).unwrap();
         assert_eq!(snapshot.rows, model_notes(&data, &user, None), "{}", user.id);
-        assert_eq!(snapshot.seq, 1, "the load by raw SQL moved the number up by 1, with a commit of no change");
+        assert_eq!(snapshot.seq, 1, "the load by raw SQL moved the number up by 1, with no commit");
         if u == 4 {
             assert!(snapshot.rows.is_empty(), "a user who is a member of no project sees no note");
         } else {

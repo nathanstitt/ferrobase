@@ -100,7 +100,7 @@ async fn result_of(client: &mut Client, id: &str) -> Json {
 #[tokio::test]
 async fn two_connections_of_one_user_that_send_one_key_at_once_apply_it_once() {
     let (server, calls) = serve().await;
-    // The users of the start are raw SQL: they moved the number, with a commit of no change.
+    // The users of the start are raw SQL: they moved the number with no commit.
     let base = server.database.seq().unwrap();
     let mut first = Client::connect(server.port, &test_id("alice")).await;
     let mut second = Client::connect(server.port, &test_id("alice")).await;

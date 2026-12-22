@@ -263,6 +263,12 @@ pub struct Options {
     /// Gets each commit on the writer thread, before `Database::write` returns. It must not block:
     /// every write waits for it. A panic in it is logged and does not fail the write.
     pub on_commit: Box<dyn Fn(Arc<Commit>) + Send>,
+    /// Gets the new number of each raise (rows changed with no `_seq`: a `with_writer` closure, an operation, a down step,
+    /// an uninstall) on the writer thread, before the next command, so before any later commit reaches `on_commit`. A
+    /// raise is not a commit. A live feed that holds rows from before the raise must end here: a later commit would move
+    /// its number past the new horizon, and the rows that the raise changed (with their old `_seq`) would never come. It
+    /// must not block. A panic in it is logged.
+    pub on_raise: Box<dyn Fn(u64) + Send>,
     /// How long the trim keeps a tombstone ([`DEFAULT_TOMBSTONE_RETENTION`]).
     pub tombstone_retention: Duration,
     /// How long the trim keeps a write key ([`DEFAULT_WRITE_KEY_RETENTION`]).
@@ -417,6 +423,7 @@ impl Default for Options {
             #[cfg(any(test, feature = "test-support"))]
             request_fault: None,
             on_commit: Box::new(|_| {}),
+            on_raise: Box::new(|_| {}),
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
             failed_job_retention: DEFAULT_FAILED_JOB_RETENTION,
@@ -3159,7 +3166,7 @@ fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<Option<u6
 /// Marks changes that have no `_seq` (raw SQL of a `with_writer` closure, an operation, a down step, an uninstall, a
 /// restore by another tool): moves the sequence number up by 1 with no stamp on a row, and raises the horizon and each
 /// horizon of `_horizons` to the new number (`raise_horizon`). Gives the new `_meta.seq` (the value of the commit watch;
-/// the writer then gives `on_commit` a commit of that number with no change, `publish_raised`). A cursor
+/// it is not a commit, and `on_commit` does not get it: `wake_raised`). A cursor
 /// at the old number or below is then refused (a delta, a follow, a DAV token), so its client reads in full and sees
 /// the changes; without the move up, a cursor at the current number would be at the horizon, and get an empty delta.
 ///
@@ -4123,20 +4130,19 @@ fn closure_status<R>(
     }
 }
 
-/// After a closure that moved `_meta.seq` (a raise of `end_closure`, or one that the closure made itself), `on_commit`
-/// gets a commit of the new number with no change, and the commit watch takes the number. So each number that a write
-/// can answer (a write with no net change answers the current number) is the number of a commit that each sync session
-/// gets as a `commit` frame, and a client that waits for it settles. The watch stays equal to `_meta.seq` as at open, and
-/// each follow that waits wakes and meets the new horizon. Runs on the writer thread, after the commit of the raise and
-/// before the next command.
+/// After a closure that moved `_meta.seq` (a raise of `end_closure`, or one that the closure made itself), the commit
+/// watch takes the new number, so that it stays equal to `_meta.seq` as at open, and each follow that waits wakes and
+/// meets the new horizon. Runs on the writer thread, after the commit of the raise and before the next command.
 ///
-/// The commit has no change: the rows that the closure changed keep their old `_seq`, and no listener can name them. A
-/// cursor below the new horizon is refused, so a client that connects again reads them in full.
-fn publish_raised(on_commit: &(dyn Fn(Arc<Commit>) + Send), commit_wake: &tokio::sync::watch::Sender<u64>, moved: Option<u64>) {
+/// A raise is not a commit: `on_commit` does not get it, so no sync session takes the raised number as its own. A
+/// commit frame of the raise would put a client's number at the horizon, and the rows that the closure changed (with
+/// their old `_seq`) would never come. `on_raise` gets the number first, before any later commit: the sync hub ends each
+/// live feed there, so that no later commit moves a client's number past the horizon while it holds the old rows. At its
+/// next connect its number is below the horizon, and it reads in full.
+fn wake_raised(on_raise: &(dyn Fn(u64) + Send), commit_wake: &tokio::sync::watch::Sender<u64>, moved: Option<u64>) {
     let Some(seq) = moved else { return };
-    let commit = Arc::new(Commit { seq, changes: Vec::new(), origin: plain_origin(None), generation: None });
-    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
-        tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_raise(seq))) {
+        tracing::error!(seq, panic = %panic_message(payload), "the on_raise callback panicked");
     }
     commit_wake.send_replace(seq);
 }
@@ -4235,6 +4241,7 @@ fn writer_loop(
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
+        on_raise,
         tombstone_retention,
         write_key_retention,
         failed_job_retention,
@@ -4254,6 +4261,7 @@ fn writer_loop(
     let (
         Options {
             on_commit,
+            on_raise,
             tombstone_retention,
             write_key_retention,
             failed_job_retention,
@@ -4300,6 +4308,11 @@ fn writer_loop(
     let mut file_fields = crate::files::refs::file_fields(&schema);
     // The number of the generation of the writer (`Served::stamp`).
     let mut stamp = served.stamp.load(std::sync::atomic::Ordering::SeqCst);
+    // The number of the newest commit that `on_commit` got: `_meta.seq` at open (the watch holds it now), then the number
+    // of each commit. A raise moves `_meta.seq` and not this. A write with no net change, or with no op, answers this
+    // number: each sync session gets a `commit` frame of it, so a client that settles at `seq >= answer` settles; an
+    // answer of a raised number would wait for the next real commit.
+    let mut published: u64 = *commit_wake.borrow();
     while let Ok(command) = commands.recv() {
         // The read-only mode (plan 9-1, ruling 14): the one check of each write of the app, at the one place that commits.
         let command = if read_only.is_on() {
@@ -4327,7 +4340,7 @@ fn writer_loop(
             }
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
             WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() && write.also.is_none() => {
-                let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
+                let _ = write.reply.send(Ok(Written { seq: published, records: Vec::new() }));
             }
             WriterCommand::Write(write) => {
                 let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, expect, also, span, reply } =
@@ -4398,8 +4411,11 @@ fn writer_loop(
                         capture.clear();
                         Ok(Written { seq, records })
                     }
-                    Ok((Applied::Unchanged(seq), records)) => {
+                    Ok((Applied::Unchanged(current), records)) => {
                         capture.clear();
+                        // The number of the last commit, not `_meta.seq`: after a raise they differ (`published`). The key
+                        // stores the same number, so a repeat gets it too.
+                        let seq = current.min(published);
                         if let Some(keyed) = &key {
                             match job_answer(Some(keyed), &records) {
                                 Ok(answer) => store_unchanged(&mut conn, keyed, seq, answer.as_deref(), now),
@@ -4413,6 +4429,7 @@ fn writer_loop(
                         // The session lives until the listeners have the commit: its generation is still held when
                         // the `after` hooks of the commit are queued.
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
+                        published = seq;
                         wal.after_commit();
                         Ok(Written { seq, records })
                     }
@@ -4554,6 +4571,7 @@ fn writer_loop(
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
+                        published = seq;
                         wal.after_commit();
                         drop(session);
                         let _ = reply.send(TxReply::Committed(seq));
@@ -4561,7 +4579,8 @@ fn writer_loop(
                     Ended::Unchanged { seq, reply } => {
                         capture.clear();
                         drop(session);
-                        let _ = reply.send(TxReply::Committed(seq));
+                        // The number of the last commit, as for a batch with no net change (`published`).
+                        let _ = reply.send(TxReply::Committed(seq.min(published)));
                     }
                     Ended::RolledBack => {
                         capture.clear();
@@ -4604,6 +4623,7 @@ fn writer_loop(
                 let answer = match result {
                     Ok((Some(seq), rows)) => {
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &command.origin);
+                        published = seq;
                         wal.after_commit();
                         Ok((Some(seq), rows))
                     }
@@ -4631,7 +4651,7 @@ fn writer_loop(
                     }
                     // The closure may have made or changed tables, also when it panicked after that.
                     ClosureEnd::Ran { ran, raised, moved } => {
-                        publish_raised(&*on_commit, &commit_wake, moved);
+                        wake_raised(&*on_raise, &commit_wake, moved);
                         closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
                     }
                 };
@@ -4674,12 +4694,14 @@ fn writer_loop(
                         stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         // The commit watch wakes each follow that waits, so that it sees the new schema (fix round 2 of
                         // mail-1b Task 6). The operation made no commit: the watch keeps its number, or takes the new
-                        // `_meta.seq` when the work raised (a row change, a down, an uninstall), with a commit of that
-                        // number with no change.
+                        // `_meta.seq` when the work raised (a row change, a down, an uninstall).
                         commit_wake.send_modify(|_| {});
-                        publish_raised(&*on_commit, &commit_wake, moved);
-                        // On the writer thread, before the next command: no command sees the old values after it.
-                        match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
+                        // On the writer thread, before the next command: no command sees the old values after it. The
+                        // swap runs before the raise: a socket that the swap closes (4005) does not get the close of
+                        // the raise, and a socket that the swap keeps does.
+                        let swapped = std::panic::catch_unwind(AssertUnwindSafe(swap));
+                        wake_raised(&*on_raise, &commit_wake, moved);
+                        match swapped {
                             Ok(()) => raised,
                             Err(payload) => {
                                 let message = panic_message(payload);
@@ -4693,7 +4715,7 @@ fn writer_loop(
                     // The work gave `Err` (its transaction rolled back) or panicked: nothing is installed and the swap
                     // does not run. A work that changed a row and then panicked still raised.
                     ClosureEnd::Ran { ran, raised, moved } => {
-                        publish_raised(&*on_commit, &commit_wake, moved);
+                        wake_raised(&*on_raise, &commit_wake, moved);
                         closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
                     }
                 };
@@ -4739,11 +4761,14 @@ fn writer_loop(
                     Ok(Ok((seq, committed))) => {
                         if committed {
                             publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), &plain_origin(None));
+                            published = seq;
                             wal.after_commit();
+                            Ok(seq)
                         } else {
                             capture.clear();
+                            // The number of the last commit, as for a batch with no net change (`published`).
+                            Ok(seq.min(published))
                         }
-                        Ok(seq)
                     }
                     Ok(Err(error)) => {
                         capture.clear();
@@ -6824,8 +6849,8 @@ impl Database {
     /// Change capture is off while `work` runs: its writes make no commit of their rows, get no `_seq`, and
     /// leave nothing for the next commit. After a change of a row of a collection, the sequence number
     /// moves up by 1 and the horizon follows it ([`raise_unstamped`]), so each older cursor gets a full
-    /// read and not an empty delta; `on_commit` gets a commit of the new number with no change (so each sync
-    /// session gets a `commit` frame of it), and the commit watch takes the number.
+    /// read and not an empty delta; the commit watch takes the number. The raise is not a commit: `on_commit`
+    /// does not get it, and a write with no net change still answers the number of the last commit.
     /// A closure that changes no such row moves neither. Afterwards, also when
     /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
     /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
@@ -8406,6 +8431,20 @@ impl Database {
     #[must_use]
     pub fn served(&self) -> (Arc<Schema>, Option<Arc<PackageAccess>>) {
         self.served.snapshot()
+    }
+
+    /// Runs `work` on a second connection to the database file, outside the writer: a stored value that goes bad behind
+    /// the server (a disk fault, another tool), for the tests of values that do not convert. The writer does not see the
+    /// change, so, as for a real fault, the number and the horizon do not move and `on_raise` is not called. A change
+    /// that the server makes goes through `with_writer` instead.
+    ///
+    /// # Panics
+    ///
+    /// When the file does not open.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn behind_the_writer<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+        let conn = crate::connection::open(db_path(&self.dir)).expect("a second connection to the database file");
+        work(&conn)
     }
 
     /// The sequence number of the last commit.

@@ -709,11 +709,6 @@ async fn a_server_code_only_operation_keeps_a_current_web_socket() {
         fixture.op_async(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.done();
         assert_ne!(serving.live()["number"], number, "{args:?}: the operation made a new generation");
         assert_eq!(schema_version(serving.port(), &token).await, version, "{args:?}: the schema version stays");
-        if args[0] == "uninstall" {
-            // Fix A: an uninstall raises the number; the open socket gets the commit of the raise, which has no change.
-            let raise = client.next().await;
-            assert_eq!(raise["t"], "commit", "{args:?}: {raise}");
-        }
         ping_pong(&mut client).await;
         ready(serving.port(), &token, current.clone()).await;
     }

@@ -359,7 +359,7 @@ fn an_empty_collection_gives_one_group_with_no_group_by_and_none_with_one() {
             ("max", Scalar::Null),
         ],
     );
-    // The parents that `open` stored by raw SQL moved the number up by 1, with a commit of no change.
+    // The parents that `open` stored by raw SQL moved the number up by 1, with no commit.
     assert_eq!(ungrouped, AggregateSnapshot { groups: vec![expected.clone()], seq: 1 });
     let grouped = aggregate(&db, &alice(), None, &query(&["t"], measures.clone())).unwrap();
     assert_eq!(grouped.groups, vec![]);

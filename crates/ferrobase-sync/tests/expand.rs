@@ -1249,12 +1249,8 @@ async fn a_prefetch_read_that_fails_sends_the_change_frames_without_expanded() {
     // Text that is not UTF-8, written outside capture.
     server
         .database
-        .with_writer(|conn| conn.execute("UPDATE notes_authors SET name = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("bob")]))
-        .unwrap()
+        .behind_the_writer(|conn| conn.execute("UPDATE notes_authors SET name = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("bob")]))
         .unwrap();
-    // Fix A: the raw change raised the number; its commit has no change, so the client gets only its marker.
-    let raised = server.database.seq().unwrap();
-    assert_eq!(frames_until_commit(&mut client, raised).await, [commit(raised)]);
     let seq = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
     assert_eq!(
         frames_until_commit(&mut client, seq).await,

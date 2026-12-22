@@ -52,7 +52,7 @@ async fn serve() -> TestServer {
 }
 
 /// The number of a new test server before its first commit: the users of its start are raw SQL, which moves the number
-/// with a commit of no change (fix A).
+/// with no commit.
 fn base(server: &TestServer) -> u64 {
     server.database.seq().unwrap()
 }
@@ -815,16 +815,12 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
     // A bool column holding 2, written past the CHECK and outside capture.
     server
         .database
-        .with_writer(|conn| {
+        .behind_the_writer(|conn| {
             conn.execute_batch(
                 "PRAGMA ignore_check_constraints = ON; UPDATE notes_flags SET done = 2; PRAGMA ignore_check_constraints = OFF;",
             )
         })
-        .unwrap()
         .unwrap();
-    // Fix A: the raw change raised the number; its commit has no change, so Bob gets only its marker.
-    let raised = server.database.seq().unwrap();
-    assert_eq!(bob.next().await, json!({"t": "commit", "seq": raised}));
 
     let seq = write_ok(&mut alice, "w2", delete_parent(&test_id("p1"))).await;
     assert_eq!(
@@ -1019,7 +1015,7 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
     let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
-    // Above the number of the snapshot: the raw SQL of the start moved it, with a commit of no change.
+    // Above the number of the snapshot: the raw SQL of the start moved it with no commit.
     let base = base(&server);
     on_commit(Arc::new(Commit { seq: base + 1, changes: vec![change(&test_id("bob"))], origin: origin(), generation: None }));
     let other = alice.next().await;
@@ -1402,16 +1398,21 @@ async fn the_limits_of_a_filter_keep_their_codes_and_a_deep_filter_gets_an_error
     assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(1), "the connection stays usable: {snapshot}");
 }
 
-/// Fix A, final wave: an operation that changed a row and then failed moves the number with no write (the raise). A
-/// write after it with no net change answers the current number. The session gets a `commit` frame of that number, so
-/// a client that settles at `seq >= write.seq` settles it, and does not wait for the next real commit.
+/// Fix A, final wave: an operation that changed a row and then failed moves the number with no commit (the raise). The
+/// session gets no frame of the raise: a frame of it would put the client's number at the horizon, and the rows that the
+/// operation changed would never come; the socket closes with 1012 `data_changed` instead. A write after it with no net
+/// change answers the number of the last commit, which the client got as a `commit` frame, not the raised number, which
+/// no frame names: a client that settles at `seq >= write.seq` settles it at once. A repeat of its key gets the same
+/// number, and so does a write with no op.
 #[tokio::test]
-async fn a_no_change_write_after_a_raise_answers_a_number_that_the_session_gets() {
+async fn a_no_change_write_after_a_raise_answers_the_last_commit_and_the_raise_sends_no_frame() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let note = test_id("n1");
     let written = alice.write("w1", insert(&note, "a", &test_id("alice"), false)).await;
     assert_eq!(written["ok"], true, "{written}");
+    let last = written["seq"].as_u64().unwrap();
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": last}));
     let database = server.database.clone();
     let schema = (*database.schema()).clone();
     let failed = ferrobase_spawn::spawn_blocking(move || {
@@ -1427,16 +1428,16 @@ async fn a_no_change_write_after_a_raise_answers_a_number_that_the_session_gets(
     .await
     .unwrap();
     assert!(failed.is_err(), "{failed:?}");
-    let raised = server.database.seq().unwrap();
-    let answer = alice.write("w2", json!([])).await;
-    assert_eq!((answer["ok"].clone(), answer["seq"].clone()), (json!(true), json!(raised)), "{answer}");
-    loop {
-        let frame = alice
-            .next_within(ferrobase_sync::test_support::HANG_GUARD)
-            .await
-            .unwrap_or_else(|| panic!("no commit frame of {raised}: the client cannot settle the write"));
-        if frame["t"] == "commit" && frame["seq"].as_u64().is_some_and(|seq| seq >= raised) {
-            break;
-        }
+    assert_eq!(server.database.seq().unwrap(), last + 1, "the operation raised");
+    assert_eq!(alice.next_or_close().await, Err(Some(1012)), "the raise closes the socket and sends no frame");
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let key = ferrobase_sync::test_support::fresh_key();
+    let unchanged = json!([{"op": "update", "collection": "notes/notes", "id": test_id("n1"), "set": {"title": "raw"}}]);
+    for id in ["w2", "w3"] {
+        let answer = alice.write_keyed(id, &key, unchanged.clone()).await;
+        assert_eq!((answer["ok"].clone(), answer["seq"].clone()), (json!(true), json!(last)), "{id}: {answer}");
     }
+    let empty = alice.write("w4", json!([])).await;
+    assert_eq!((empty["ok"].clone(), empty["seq"].clone()), (json!(true), json!(last)), "{empty}");
+    alice.expect_nothing_before_pong().await;
 }
