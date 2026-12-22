@@ -102,9 +102,15 @@ pub struct Expander<'a> {
     default_tz: Option<chrono_tz::Tz>,
     budget: Cell<Budget>,
     walk_cut: Cell<bool>,
+    alarm_capped: Cell<bool>,
     cache: RefCell<Vec<(Window, Rc<Expanded>)>>,
     fault: RefCell<Option<DavError>>,
 }
+
+/// The most time that a relative alarm trigger, with its repeats, may reach from its instance: 366 days. A farther alarm
+/// does not match a VALARM time-range, so that one writer cannot make the window of each reader's query grow (and give
+/// 507) with one far trigger.
+pub const MAX_ALARM_REACH_MS: i64 = 366 * 86_400_000;
 
 impl<'a> Expander<'a> {
     /// The tests of `ical` with its zones, the zone of a floating time and the budget left.
@@ -116,6 +122,7 @@ impl<'a> Expander<'a> {
             default_tz,
             budget: Cell::new(budget),
             walk_cut: Cell::new(false),
+            alarm_capped: Cell::new(false),
             cache: RefCell::new(Vec::new()),
             fault: RefCell::new(None),
         }
@@ -131,6 +138,13 @@ impl<'a> Expander<'a> {
     #[must_use]
     pub fn walk_cut(&self) -> bool {
         self.walk_cut.get()
+    }
+
+    /// True when an alarm reached past [`MAX_ALARM_REACH_MS`] and did not match (the caller writes
+    /// `dav_alarm_reach_capped`).
+    #[must_use]
+    pub fn alarm_capped(&self) -> bool {
+        self.alarm_capped.get()
     }
 
     /// The instances in `window`, taken from the budget.
@@ -237,7 +251,12 @@ impl<'a> Expander<'a> {
                     return Ok(false);
                 };
                 // An instance whose trigger is in the range overlaps the range widened by the offset and the repeats.
-                let reach = offset.saturating_abs().saturating_add(every.saturating_mul(repeat)).saturating_add(1);
+                let reach = offset.saturating_abs().saturating_add(every.saturating_mul(repeat));
+                if reach > MAX_ALARM_REACH_MS {
+                    self.alarm_capped.set(true);
+                    return Ok(false);
+                }
+                let reach = reach.saturating_add(1);
                 let window = window_of(range);
                 let wide = Window { start: window.start.saturating_sub(reach), end: window.end.saturating_add(reach) };
                 Ok(self.expanded(wide)?.instances.iter().filter(|instance| instance.comp == parent).any(|instance| {
@@ -364,19 +383,20 @@ fn of_fault(error: DavError) -> Result<Tested, DavError> {
 
 /// The test of one text: the structure check, the parse, the filter and the `calendar-data` (spec 14.3 steps 2-4). The
 /// zones are found for each text (Task 4 `resolve_zones`: its VTIMEZONEs, the TZIDs it names and its sample year), so no
-/// text uses the zones of another. Gives the test, true when a walk stopped at `maxSeriesInstances`, and the budget left.
+/// text uses the zones of another. Gives the test, what the caller logs, and the budget left.
 fn test_text(
     text: &[u8],
     filter: &CompFilter,
     data: Option<&DataRequest>,
     zone: Option<chrono_tz::Tz>,
     budget: Budget,
-) -> Result<(Tested, bool, Budget), DavError> {
-    let Ok(text) = std::str::from_utf8(text) else { return Ok((Tested::Unreadable, false, budget)) };
+) -> Result<(Tested, Notes, Budget), DavError> {
+    let none = Notes::default();
+    let Ok(text) = std::str::from_utf8(text) else { return Ok((Tested::Unreadable, none, budget)) };
     if super::scan::scan(text).is_err() {
-        return Ok((Tested::Unreadable, false, budget));
+        return Ok((Tested::Unreadable, none, budget));
     }
-    let Entry::ICalendar(ical) = Parser::new(text).entry() else { return Ok((Tested::Unreadable, false, budget)) };
+    let Entry::ICalendar(ical) = Parser::new(text).entry() else { return Ok((Tested::Unreadable, none, budget)) };
     let (zones, _) = resolve_zones(&ical);
     let expander = Expander::new(&ical, &zones, zone, budget);
     let tested = match evaluate(&ical, filter, &expander) {
@@ -390,7 +410,17 @@ fn test_text(
         },
         Err(error) => of_fault(error)?,
     };
-    Ok((tested, expander.walk_cut(), expander.budget()))
+    let notes = Notes { walk_cut: expander.walk_cut(), alarm_capped: expander.alarm_capped() };
+    Ok((tested, notes, expander.budget()))
+}
+
+/// What the test of one text tells the caller to log.
+#[derive(Debug, Clone, Copy, Default)]
+struct Notes {
+    /// A walk stopped at `maxSeriesInstances`.
+    walk_cut: bool,
+    /// An alarm reached past [`MAX_ALARM_REACH_MS`].
+    alarm_capped: bool,
 }
 
 /// The answer of a `calendar-query` of the calendar of `target` (spec 14.3). `Depth: 1` (or `infinity`) queries the
@@ -520,9 +550,12 @@ async fn row_part(asked: &Asked<'_>, mut row: Row, budget: &mut Budget, walker: 
     let (filter, data) = (filter.clone(), data.clone());
     let (etag, length, bytes) = (text.etag, text.bytes.len(), text.bytes);
     let left = *budget;
-    let (tested, walk_cut, left) = blocking(move || test_text(&bytes, &filter, data.as_ref().as_ref(), zone, left)).await?;
+    let (tested, notes, left) = blocking(move || test_text(&bytes, &filter, data.as_ref().as_ref(), zone, left)).await?;
     *budget = left;
-    if walk_cut {
+    if notes.alarm_capped {
+        tracing::warn!(event = "dav_alarm_reach_capped", entry = %objects.name, row = %id, "an alarm reaches more than 366 days from its event: it matches no alarm range");
+    }
+    if notes.walk_cut {
         tracing::warn!(event = "dav_series_walk_cut", entry = %objects.name, row = %id, "a series has more instances than maxSeriesInstances: the query misses the later ones");
     }
     let calendar_data = match tested {

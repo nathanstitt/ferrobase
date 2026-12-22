@@ -322,6 +322,31 @@ fn a_row_that_the_rules_hide_is_left_out() {
     assert!(!answer.xml().contains("Hidden") && !answer.xml().contains("q06-hidden"), "{}", shown(&answer));
 }
 
+/// Q12 (ruling 13; alarm reach ruling): Ann writes a daily event whose alarm is 5000 weeks before each instance into
+/// `Home`, which Bob can read. Bob's VALARM range query is 207, not 507: an alarm that reaches more than 366 days does not
+/// match, the window does not grow, and one `warn` line `dav_alarm_reach_capped` names the row. The twin: a VEVENT range
+/// query still gives the event.
+#[test]
+fn a_far_alarm_does_not_stop_the_queries_of_others() {
+    let (dav, log) = DavApp::start_logged(|_| {});
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, bob_client) = (dav.client(ANN), dav.client(BOB));
+    put(&ann_client, &object(ann, &seeded.home, "far.ics"), &fixture("query", "q12-far-alarm.ics"));
+    let path = calendar(bob, &seeded.home);
+    let alarms = r#"<C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:comp-filter name="VALARM"><C:time-range start="20260713T000000Z" end="20260720T000000Z"/></C:comp-filter></C:comp-filter></C:comp-filter>"#;
+    let answer = query(&bob_client, &path, "<D:getetag/>", alarms);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert!(!hrefs(&answer).contains(&object(bob, &seeded.home, "far.ics")), "{}", shown(&answer));
+    let twin = query(&bob_client, &path, "<D:getetag/>", &in_range("VEVENT", "20260713T000000Z", "20260714T000000Z"));
+    assert!(hrefs(&twin).contains(&object(bob, &seeded.home, "far.ics")), "{}", shown(&twin));
+    let id = event_named(&dav, ann, &seeded.home, "far.ics")["id"].as_str().unwrap_or_default().to_string();
+    let lines = log.stop(dav);
+    let capped: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_alarm_reach_capped").collect();
+    assert_eq!(capped.len(), 1, "{capped:?}");
+    assert_eq!(capped[0]["fields"]["row"], json!(id), "{}", capped[0]);
+}
+
 /// Q1b (ruling 13; Task 4): the zones are found for each text. Two texts with no VTIMEZONE that name different zones
 /// (Europe/Berlin, America/New_York) are both in the answer of one range.
 #[test]
