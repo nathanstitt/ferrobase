@@ -1063,7 +1063,7 @@ Close codes: no new code (ruling 38). 4001 for a `hello` of protocol 7. 1009 sta
 
 ## 26. Spike results
 
-The spikes ran on 2026-12-21 (plan `docs/plans/2026-12-18-sync-2d-3-yjs.md`, Tasks 1-3). Each number below comes from a result file in `spike/crates/yjs-2d3/results/` (branch `sync-2d-3-spikes`). Each block names its file. `parts/` is `results/parts/`, the raw output of each run.
+The spikes ran on 2026-12-21, local time (the "Started" times of the Linux parts are in UTC: 2026-12-22T05:00:45Z to 05:32:59Z) (plan `docs/plans/2026-12-18-sync-2d-3-yjs.md`, Tasks 1-3). Each number below comes from a result file in `spike/crates/yjs-2d3/results/` (branch `sync-2d-3-spikes`). Each block names its file. `parts/` is `results/parts/`, the raw output of each run.
 
 Two engines ran in each spike where the engine matters (owner order of 2026-12-21):
 - **yrs** 0.28.2 in `vendor/yrs`, with the three approved local changes of `vendor/yrs/VENDORED.md`, through `crates/ferrobase-yjs`.
@@ -1109,15 +1109,21 @@ Files: `s2.md`, `parts/s2-mac-all.md` (Mac; not timed).
 
 ### S3. An import under typing: yrs FAIL, y-octo pass
 
-Files: `s3.md`, `parts/s3-linux-yrs.md`, `parts/s3-linux-octo.md` (Linux). Bound: the batch window (`yjs.batchWindowMs` 20 ms) plus 50 ms, so the import runs' largest append latency must not pass the baseline runs' largest plus 70 ms. Three rounds of baseline and import, 30,000 appends a run.
+Files: `s3.md`, `parts/s3-linux-yrs.md`, `parts/s3-linux-octo.md` (Linux). Bound: the batch window (`yjs.batchWindowMs` 20 ms) plus 50 ms beyond the baseline, that is 70 ms. Three rounds of baseline and import, 30,000 appends a run. The parts apply the bound in two ways:
+- **All-runs rule** (the verdict row): the largest latency of all import runs against the largest of all baseline runs + 70 ms.
+- **Own-baseline rule** (spec 20 says "its baseline"): each round's import max against the same round's baseline max + 70 ms. The "stricter bound" line of each part uses the smallest baseline max.
 
 | Row | yrs | y-octo |
 |---|---|---|
-| Largest append latency, import runs vs baseline + 70 ms | **FAIL**: 77.593 ms > 4.745 ms + 70 ms | pass: 67.284 ms <= 4.675 ms + 70 ms |
-| Import max of rounds 1 / 2 / 3 | 77.593 / 64.699 / 62.636 ms | 67.284 / 55.598 / 51.391 ms |
+| All-runs rule | **FAIL**: 77.593 ms > 4.745 ms + 70 ms (2.848 ms over) | pass: 67.284 ms <= 4.675 ms + 70 ms (7.391 ms under) |
+| Own-baseline rule, round 1 | **FAIL**: 77.593 ms > 4.146 ms + 70 ms (3.447 ms over) | pass: 67.284 ms <= 4.359 ms + 70 ms (7.075 ms under) |
+| Own-baseline rule, round 2 | pass: 64.699 ms <= 4.720 ms + 70 ms | pass: 55.598 ms <= 4.675 ms + 70 ms |
+| Own-baseline rule, round 3 | pass: 62.636 ms <= 4.745 ms + 70 ms | pass: 51.391 ms <= 4.297 ms + 70 ms |
+| Import max, yrs minus y-octo, rounds 1 / 2 / 3 | 10.309 / 9.101 / 11.245 ms slower | - |
 | Stale `expectSeq` refused atomically (not timed) | pass (3 of 3) | pass (3 of 3) |
 
-- yrs fails in round 1 only (77.593 ms against 4.745 ms + 70 ms, less than 3 ms over). Rounds 2 and 3 pass against their own baselines.
+- The margins ("over", "under") and the differences are computed from the numbers of the parts.
+- Round 1 is the slowest round for both engines. yrs fails only in round 1, but it is 9 to 11 ms slower than y-octo in each round. So "one round of three" is not a reason to accept it: the yrs margin is small in every round.
 - Where the time goes (round 1, import line of each part):
 
 | Step | yrs | y-octo |
@@ -1127,10 +1133,12 @@ Files: `s3.md`, `parts/s3-linux-yrs.md`, `parts/s3-linux-octo.md` (Linux). Bound
 | Lock held | 47.4 ms | 42.4 ms |
 | Commit of the 5 MB update, after the lock | 27.0 ms | 21.8 ms |
 
-- A typing append that comes during the import waits for the lock and then for the import's commit. In rounds 2 and 3 the yrs encode is 17.0 and 16.7 ms; the y-octo encode is 8.7 and 6.9 ms. Both engines commit the same 4,919,883 bytes, so the commit difference is not engine work.
-- **Breaks the pass rule of spec 20 row S3** for yrs (no plan ruling names this bound).
+- A typing append that comes during the import waits for the lock and then for the import's commit. Most of the yrs difference is the encode of the state under the lock: in rounds 2 and 3 the yrs encode is 17.0 and 16.7 ms, and the y-octo encode is 8.7 and 6.9 ms. Both engines commit the same 4,919,883 bytes, so the commit difference is not engine work.
+- **Breaks the pass rule of spec 20 row S3** for yrs, by both rules (no plan ruling names this bound).
 - The fallback of risk 1 (a separate SQLite file for the Yjs tables) does not remove this time. The lock time is engine work, and the 5 MB commit stays on the Yjs writer in a separate file too.
-- Options for the owner: accept the yrs result (one round of three, less than 3 ms over), or choose y-octo (see "Engine choice").
+- Context: in S4 the commit of a 17 MB compaction stops all writers for 117.0 to 122.3 ms in each run of both engines (once 298.9 ms). That is longer than the S3 bound, and no spec bound covers it.
+- Mitigation candidates (not measured): (a) the import reads the state outside the room lock, then applies with `expectSeq` and tries again on `stale` (the cost: a retry loop under typing); (b) the import commits its 5 MB update in parts (the cost: the import is no longer one atomic append).
+- Options for the owner: accept the yrs result, measure a mitigation, or choose y-octo (see "Engine choice").
 
 ### S4. Writer latency under mixed load: pass (both engines)
 
@@ -1147,7 +1155,13 @@ Files: `s4.md`, `parts/s4-linux-*-runs-{1,2,3}.md` (Linux). Load: 100 rooms typi
 | Verdict: worst p99 <= 100 ms and WAL < 256 MiB | pass | pass |
 
 - The spec bounds hold with a wide margin. The fallback of risk 1 is not needed.
-- The max is not a bound of spec 20. In yrs run 3 one append transaction took 647.2 ms (`parts/s4-linux-yrs-runs-3.md`). The part data do not show its cause. The writer transaction stores bytes and does no engine work. In the other runs the longest append transaction is 12.7 to 23.0 ms.
+- The max is not a bound of spec 20, but it differs by engine: yrs 330.688 / 155.072 / 649.394 ms, y-octo 148.971 / 152.146 / 149.262 ms. What the parts show:
+  - In each run of both engines the max is near the 17 MB compaction: its commit is 117.0 to 122.3 ms, and the max is about 150 ms.
+  - yrs run 1: the compaction commit took 298.9 ms. The append max is 330.688 ms; the row-write max is 297.064 ms and the search-write max is 287.665 ms. The longest append transaction is only 16.2 ms. So the long compaction commit stopped all writers.
+  - yrs run 3: one append transaction took 647.2 ms. The row-write max is 646.678 ms and the search-write max is 627.611 ms, so all writers stopped together (the writer, the process or the virtual machine). The compaction commit of that run is 117.0 ms.
+  - In the other runs the longest append transaction is 12.7 to 23.7 ms.
+  - An append transaction stores bytes and does no engine work. The compaction encode is engine work on the Yjs writer task, before its commit: yrs 26.3 to 29.7 ms, y-octo 24.4 to 25.0 ms. It is not the long part.
+  - The runs ran in engine blocks: yrs from 05:14Z to 05:21Z, then y-octo from 05:21Z to 05:28Z (the "Started" lines). So a stall of the host at one time cannot be told apart from the engine. These facts point away from engine work, but they do not prove it. Runs that alternate the engines on brokkr can settle it.
 - Resident memory with the 100 rooms and the 17 MB room: 67.44 to 69.97 MiB; after the load: 111.30 to 164.02 MiB (the parts). The 100 rooms hold empty documents, so this does not measure risk 7 for many large documents.
 - Not tested: the WAL never came near the 256 MiB ceiling, so S4 does not show that a Yjs-only commit does not start the stop round (`s4.md`).
 
@@ -1162,6 +1176,7 @@ File: `s5.md` (a copy of the local tinycld development database; no production r
 | Calc | 0 | - | - | - | - |
 
 - y-octo refuses Text row 3 (`invalid_update/varint_too_large`). The tinycld Go server writes a millisecond time as an `Any` varInt of about 41 bits. y-octo reads that varInt as i32. Yjs (53 bits) and yrs (i64) read it.
+- The base is small. Boards row 1 is an empty state of 2 bytes. Text rows 4 and 5 have the same size (72,692 bytes) and are probably one document at two epochs. So the rows hold about 3 distinct documents with content.
 - Where both engines load, the content is equal, or equal but for a known cause: yrs `Text::diff` splits adjacent runs with the same formats; the text and the formats are the same.
 - Cases that the local rows did not hold: a Calc row, a pending update after a load, a fingerprint mismatch, a Boards fingerprint, a state over `MAX_STATE_BYTES`, a content difference with no known cause (full list in `s5.md`). These need production rows (owner question 1).
 
@@ -1177,7 +1192,8 @@ Files: `s6.md`, `parts/s6-linux-yrs.md`, `parts/s6-linux-octo.md` (Linux). The S
 | Append latency from the arrival, p99 | 6.906 ms | 5.344 ms | 6.714 ms | 5.090 ms |
 
 - FULL/NORMAL of the commit time: yrs p50 x2.53, p99 x4.13; y-octo p50 x2.56, p99 x4.44.
-- FULL/NORMAL of the append latency: yrs p50 x3.28, p99 x0.77; y-octo p50 x3.38, p99 x0.76. At p99 the latency is not lower because of FULL: the p99 comes from the wait in the queue, not from the commit.
+- FULL/NORMAL of the append latency: yrs p50 x3.28, p99 x0.77; y-octo p50 x3.38, p99 x0.76. At p99 the latency is lower with FULL. A probable cause in the parts: with FULL each transaction holds more batches (yrs 167,850 and 174,947 transactions for 350,000 batches in each round, against 306,390 and 310,562 with NORMAL; y-octo 177,263 and 174,438 against 308,716 and 310,973).
+- FULL round 2 had one long append transaction on each engine: yrs 78.4 ms, y-octo 72.0 ms (commit max ratio: yrs x4.52, y-octo x4.06).
 - The disk is virtual. The cost of a flush on a real disk can be different.
 - No valid Mac number (R5).
 - The engine does not change the result. No change without the owner (spec 20, risk 2).
@@ -1209,7 +1225,7 @@ File: `s7-engines.md`, sections "tinycld client updates", "JavaScript yjs reads 
 | An `Any` integer of 2^40 (41-bit varInt) | pass | **FAIL** (`invalid_update`) |
 | V2 bytes are refused, not misread | **FAIL**: accepted as V1 with no error, kept as pending | pass |
 
-### Engine choice (a recommendation; the owner decides)
+### Engine choice (the owner decides)
 
 | Evidence | yrs 0.28.2 + local changes | y-octo 0.5.0 | File |
 |---|---|---|---|
@@ -1219,33 +1235,46 @@ File: `s7-engines.md`, sections "tinycld client updates", "JavaScript yjs reads 
 | Depth (K8) | pass with local change 2 | pass (default limit 128) | `s7-engines.md` |
 | `arbitrary_precision` floats (K7) | pass with local change 1 | FAIL: writes the corrupt value back; JavaScript reads it | `s7-engines.md` |
 | V2 bytes | FAIL (fail-open: kept as pending) | pass (refused) | `s7-engines.md` |
-| S3 import under typing | FAIL: 77.593 ms > 4.745 ms + 70 ms (round 1 of 3) | pass: 67.284 ms <= 4.675 ms + 70 ms | `s3.md` |
+| K9 restore order | converges; a yrs-made restore gives `ABCX`, JavaScript Yjs gives `XABC` (cause not tested) | converges; `XABC`, as JavaScript Yjs | `s7-engines.md` |
+| S3 import under typing | FAIL by both rules: 2.848 ms over (all runs), 3.447 ms over (round 1, own baseline); 9 to 11 ms slower than y-octo in each round | pass: 7.391 ms under (all runs) | `s3.md`, parts |
 | S4 worst p99 | pass: 8.533 ms | pass: 7.917 ms | `s4.md` |
+| S4 max per run | 330.688 / 155.072 / 649.394 ms: a 298.9 ms compaction commit in run 1; a stall of all writers in run 3; runs in engine blocks, so the cause is not settled | 148.971 / 152.146 / 149.262 ms | `s4.md`, parts |
 | S6 FULL/NORMAL commit p99 | x4.13 | x4.44 | `s6.md` |
 | API fit | `ferrobase-yjs` exists; add read and observer functions | all functions in the public API; a new wrapper crate; an integration error keeps a partial apply; `subscribe` not run | `s7-engines.md` |
-| `unsafe` | 72 lines in `vendor/yrs/src` | 0 (`forbid`); some of its new dependencies have `unsafe` | `s7-engines.md`, Task 1b report |
+| `unsafe` (the engine's own `src` only; the dependencies of both engines have `unsafe`, not counted) | 72 lines | 0 (`forbid`) | `s7-engines.md` |
 | Licence | MIT (manifest; the package has no licence file) | MIT (LICENSE file) | `vendor/yrs/VENDORED.md`, Task 1b report |
 | Vendored | yes, hash test, 3 approved changes | no (spike workspace only) | `vendor/yrs/VENDORED.md` |
 
 Changes that each engine still needs:
-- **yrs:** local change 4, a cap on decoded counts by the remaining bytes (K11). The owner approved it on 2026-12-21 and held it until this choice. A V2 guard in our code (`ferrobase-yjs`), not in `vendor/yrs`.
-- **y-octo:** vendoring (copy, hash table, test). Two new vendored changes, each an owner item: (a) read an `Any` varInt as i64 (`doc/codec/any.rs:179`, y-octo-core `varint.rs:73`); (b) read the private number map of `arbitrary_precision` as a number (`doc/codec/any.rs:640`), or build the server's `serde_json` without the feature (it is on for the whole workspace). A new wrapper crate in place of the yrs code of `ferrobase-yjs` (ruling 8).
+- **yrs:**
+  - Local change 4: a cap on decoded counts by the remaining bytes (K11). The owner approved it on 2026-12-21 and held it until this choice. It is not written yet, and no test shows that it turns the three K11 rows green.
+  - A V2 guard in our code (`ferrobase-yjs`), not in `vendor/yrs`.
+  - A decision on the K9 order: the restore expectations of spec 15.2 must not depend on the order, or the restore must give the order of Yjs.
+- **y-octo:**
+  - Vendoring (copy, hash table, test).
+  - Two new vendored changes, each an owner item: (a) read an `Any` varInt as i64 (`doc/codec/any.rs:179`, y-octo-core `varint.rs:73`); (b) read the private number map of `arbitrary_precision` as a number (`doc/codec/any.rs:640`), or build the server's `serde_json` without the feature (it is on for the whole workspace). Change (b) is the same kind of fix as yrs local change 1: unmodified yrs had the same K7 defect.
+  - A new wrapper crate in place of the yrs code of `ferrobase-yjs` (ruling 8). Its `apply` must be atomic: y-octo keeps the structs that it applied before an integration error.
 
-**Recommendation: yrs.**
-- Reason: yrs reads each local tinycld checkpoint and each client fixture correctly (the canonical read), and JavaScript reads what it writes. Its open defects have a fix that the owner approved (K11, change 4) or a fix in our code (V2). y-octo fails on real tinycld data in two ways: it refuses a real Text checkpoint, and it corrupts a float mark and sends the corrupt value to the clients. Each fix is a new change in a crate that is not vendored yet. The S3 fail of yrs is less than 3 ms, in one round of three.
-- Cost if wrong:
-  - The yrs decoder can have more unbounded allocations than K11 found. y-octo bounds all counts with `ReadLimits`, and yrs has no such general limit. Each new one is a new vendored change.
-  - The 72 `unsafe` lines stay.
-  - A larger import can pass the S3 bound.
-  - A later change of engine replaces the yrs code of `ferrobase-yjs` (ruling 8 keeps it in that one crate; the spike's `Engine` trait shows the shape).
+**No recommendation.** The evidence does not favour one engine clearly. The trade-off:
+- For yrs:
+  - Today it reads each local tinycld checkpoint and each client fixture correctly (the canonical read), and JavaScript reads what it writes. The base is small (about 3 distinct documents, see S5).
+  - It is vendored, with a hash test and three tested local changes, and `ferrobase-yjs` already wraps it. Less new work.
+- For y-octo:
+  - Its decode bounds are general (`ReadLimits`, capped preallocation): K11 passes. yrs needs change 4 for the cases that K11 found, and it has no general limit for cases not found yet.
+  - It refuses V2 bytes, gives the Yjs order in K9, has no `unsafe` in its own code, and is 9 to 11 ms faster in each S3 round (it passes S3; yrs fails).
+  - Its S4 max is about 150 ms in each run; the yrs runs have two larger values whose cause is not settled.
+- Against y-octo: it does not read real tinycld data today. It refuses a Text checkpoint (41-bit varInt) and corrupts a float mark. Changes (a) and (b) are narrow, but they are not written or tested, and the crate is not vendored.
+- Evidence that can settle the choice: change 4 written and tested against K11; y-octo with changes (a) and (b), run again on the fixtures and S5; S4 again on brokkr with the engines in turn.
+- Cost of a wrong choice: a later change of engine replaces the engine code of `ferrobase-yjs` (ruling 8 keeps it in that one crate; the spike's `Engine` trait shows the shape).
 
 ### Items for the owner (Task 4 gate)
 
-1. **The engine.** The recommendation above. With yrs: apply local change 4 (approved) and add the V2 guard. With y-octo: approve vendored changes (a) and (b), or the `serde_json` change.
+1. **The engine.** No recommendation (see "Engine choice"). With yrs: write and test local change 4 (approved), add the V2 guard, and rule on the K9 order. With y-octo: approve vendored changes (a) and (b), or the `serde_json` change, and an atomic `apply` in the wrapper. The owner can also ask for the evidence that settles the choice first.
 2. **The server client id after a restore or a power loss** (S2 cases 2 and 3; plan ruling 9 fails). Repair candidate: an id derived from the database id. It changes Tasks 1, 7, 9, 10, 15, 17, 18 and 20.
 3. **Server blocks that the server lost.** After a restore, a client can validly send back blocks of a server id that the server lost. Security checklist row 7 ("new blocks of that id from a client are refused") must then refuse only the current server id. Task 10 must accept the blocks of an old server id.
 4. **The 53-bit mask.** A release build of yrs masks a client id of 2^53 or more to its low 53 bits, so a client can name the server id in more than one way. The Task 10 check must compare the decoded id (`ClientID::get()`). A derived server id must stay below 2^53.
-5. **S3 with yrs:** accept the fail (less than 3 ms over, in one round of three), or choose y-octo.
-6. **`synchronous`** (S6): keep NORMAL (the power-loss caveat of risk 2), or set FULL (commit p99 x4.13 with yrs), or the middle path of risk 2. No valid Mac number exists.
-7. **The fallback of risk 1:** not needed. S4 passes on both engines.
-8. **S5 production rows** (owner question 1): the local rows held no Calc row, no pending update and no fingerprint mismatch. May the spike read production rows for these cases?
+5. **S3 with yrs:** it fails by both rules (2.848 ms over all runs; 3.447 ms over its own baseline in round 1) and is 9 to 11 ms slower than y-octo in each round. Accept it, measure a mitigation (a state read outside the room lock, or an import commit in parts), or choose y-octo. Context: a 17 MB compaction commit stops all writers for 117.0 to 122.3 ms in each S4 run.
+6. **The S4 max of yrs** (330.688 and 649.394 ms, against at most 152.146 ms for y-octo): not a spec bound, and its cause is not settled (see S4). S4 again on brokkr, with the engines in turn, can settle it. It needs the caller's go for brokkr.
+7. **`synchronous`** (S6): keep NORMAL (the power-loss caveat of risk 2), or set FULL (commit p99 x4.13 with yrs, x4.44 with y-octo), or the middle path of risk 2. The numbers come from one host with a virtual disk; no valid Mac number exists.
+8. **The fallback of risk 1:** not needed. S4 passes on both engines.
+9. **S5 production rows** (owner question 1): the local rows held no Calc row, no pending update and no fingerprint mismatch. May the spike read production rows for these cases?

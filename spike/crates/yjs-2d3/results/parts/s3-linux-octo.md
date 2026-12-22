@@ -53,4 +53,4 @@ VERDICT	S3 largest append latency, import runs vs baseline + 70 ms (linux)	octo	
 VERDICT	S3 stale expectSeq refused atomically (a result check, not timed) (linux)	octo	pass (3 of 3)
 
 - Load at the end: 23:14:06 up 12 days, 34 min,  3 users,  load average: 0.00, 0.43, 3.16
-- Source (a note added at the copy, not output of the run): the text above is copied unchanged from the buri-run job log ferrobase-2d-3-20261221-230731-9262.log of brokkr (.superpowers/sdd/2026-12-18-sync-2d-3-yjs/linux-logs/).
+- Source (a note added at the copy, not output of the run): the text above is copied unchanged from the buri-run job log ferrobase-2d-3-20261221-230731-9262.log of brokkr (/srv/ferrobase/jobs/ on brokkr; the local copy in .superpowers/sdd/2026-12-18-sync-2d-3-yjs/linux-logs/ is not in git).

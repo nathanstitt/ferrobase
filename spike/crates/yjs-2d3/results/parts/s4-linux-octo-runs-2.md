@@ -35,4 +35,4 @@ VERDICT	S4 p99 / max append latency per run (linux)	octo	run 2: 7.917 ms / 152.1
 VERDICT	S4 worst p99 <= 100 ms and WAL < 256 MiB (linux)	octo	pass: worst p99 7.917 ms <= 100 ms; WAL max 19.39 MiB < 256 MiB
 
 - Load at the end: 23:25:43 up 12 days, 46 min,  3 users,  load average: 1.14, 1.03, 2.05
-- Source (a note added at the copy, not output of the run): the text above is copied unchanged from the buri-run job log ferrobase-2d-3-20261221-232330-60717.log of brokkr (.superpowers/sdd/2026-12-18-sync-2d-3-yjs/linux-logs/).
+- Source (a note added at the copy, not output of the run): the text above is copied unchanged from the buri-run job log ferrobase-2d-3-20261221-232330-60717.log of brokkr (/srv/ferrobase/jobs/ on brokkr; the local copy in .superpowers/sdd/2026-12-18-sync-2d-3-yjs/linux-logs/ is not in git).

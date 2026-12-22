@@ -80,4 +80,4 @@ Append latency from the arrival FULL/NORMAL: p50 x3.38, p99 x0.76, mean x1.33, m
 VERDICT	S6 synchronous=FULL cost on the append path (linux)	octo	Writer transaction (commit) time FULL/NORMAL: p50 x2.56, p99 x4.44, mean x2.43, max x4.06 (means of the runs: NORMAL p50 0.131 ms p99 0.259 ms; FULL p50 0.337 ms p99 1.151 ms); Append latency from the arrival FULL/NORMAL: p50 x3.38, p99 x0.76, mean x1.33, max x3.97 (means of the runs: NORMAL p50 0.174 ms p99 6.714 ms; FULL p50 0.590 ms p99 5.090 ms) (a number for the owner)
 
 - Load at the end: 23:37:45 up 12 days, 58 min,  3 users,  load average: 1.23, 1.17, 1.56
-- Source (a note added at the copy, not output of the run): the text above is copied unchanged from the buri-run job log ferrobase-2d-3-20261221-233258-73059.log of brokkr (.superpowers/sdd/2026-12-18-sync-2d-3-yjs/linux-logs/).
+- Source (a note added at the copy, not output of the run): the text above is copied unchanged from the buri-run job log ferrobase-2d-3-20261221-233258-73059.log of brokkr (/srv/ferrobase/jobs/ on brokkr; the local copy in .superpowers/sdd/2026-12-18-sync-2d-3-yjs/linux-logs/ is not in git).
