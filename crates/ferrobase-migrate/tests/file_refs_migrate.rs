@@ -25,7 +25,7 @@ fn schema(collection: &str, field: Option<&str>) -> Schema {
         format!(r#""{field}": {{ "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] }},"#)
     });
     let text = format!(
-        r#"{{ "formatVersion": 6, "collections": {{ "{collection}": {{
+        r#"{{ "formatVersion": 7, "collections": {{ "{collection}": {{
             "fields": {{ {file} "title": {{ "type": "text", "required": false }} }},
             "indexes": [], {RULES} }} }} }}"#
     );

@@ -1043,7 +1043,7 @@ mod jobs {
     use ferrobase_sync::test_support::HANG_GUARD;
 
     const SCHEMA: &str = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "results": {
                 "fields": { "name": { "type": "text", "required": true } },

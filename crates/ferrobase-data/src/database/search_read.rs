@@ -423,9 +423,9 @@ mod tests {
 
     /// A database with `demo/notes` (title, body) and a search index on both, with 4000 notes of `many` and 20 of `few`.
     fn budget_db() -> (tempfile::TempDir, Database) {
-        let core = format!(r#"{{"formatVersion": 6, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], {ALLOW} }} }} }}"#);
+        let core = format!(r#"{{"formatVersion": 7, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], {ALLOW} }} }} }}"#);
         let app = format!(
-            r#"{{"formatVersion": 6, "collections": {{ "notes": {{
+            r#"{{"formatVersion": 7, "collections": {{ "notes": {{
                 "fields": {{ "title": {{ "type": "text", "required": true }}, "body": {{ "type": "text", "required": false }} }},
                 "indexes": [], {ALLOW},
                 "search": {{ "fields": ["title", "body"], "analyzer": "words", "prefixIndex": true }}

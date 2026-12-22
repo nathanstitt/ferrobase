@@ -507,7 +507,7 @@ mod tests {
     use crate::names::PackageName;
 
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":7,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&PackageName::parse("demo").unwrap(), json).unwrap()
     }
 

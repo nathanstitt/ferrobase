@@ -62,6 +62,7 @@ pub(crate) fn authorize_insert(
     row: &Row,
 ) -> Result<(), WriteError> {
     let Authority::User(user) = authority else { return Ok(()) };
+    refuse_derived(collection, spec, sent.iter())?;
     // An `exists` of the create rule reads the batch's earlier ops; one on this table does not see this row.
     allow(conn, schema, collection, "create", spec.rules.create.as_ref(), row, user, None)?;
     // The hook's changes after this step are not checked.
@@ -88,9 +89,23 @@ pub(crate) fn authorize_update(
     new: &Row,
 ) -> Result<(), WriteError> {
     let Authority::User(user) = authority else { return Ok(()) };
+    refuse_derived(collection, spec, set.keys())?;
     allow(conn, schema, collection, "update", spec.rules.update.as_ref(), old, user, Some(id))?;
     allow(conn, schema, collection, "update", spec.rules.update.as_ref(), new, user, Some(id))?;
     check_field_writes(collection, spec, update_changes(spec, set, old, user), old, user)
+}
+
+/// Refuses a write of a user that names a `derived` field (spec 10.1): only the server writes one. The check reads
+/// only the schema, so it runs before the rules and tells nothing about the row. `invalid_row` names the field.
+fn refuse_derived<'a>(collection: &CollectionName, spec: &Collection, names: impl Iterator<Item = &'a String>) -> Result<(), WriteError> {
+    match names.into_iter().find(|name| spec.fields.get(name.as_str()).is_some_and(|field| field.derived)) {
+        Some(name) => Err(WriteError::InvalidRow {
+            collection: collection.clone(),
+            message: format!("the field \"{name}\" is derived: only the server writes it"),
+            field: Some(name.clone()),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The rule step of a delete: the delete rule of the named row only, on the stored row `old`, before the

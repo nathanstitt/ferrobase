@@ -18,7 +18,7 @@ use support::{HANG_GUARD, TestTimer, bundle};
 use tokio::sync::watch;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {},

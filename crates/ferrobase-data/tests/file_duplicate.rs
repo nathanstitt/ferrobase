@@ -16,7 +16,7 @@ use ferrobase_data::{Database, DbError, Durability, Options, PackageName, Schema
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
+const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {}}"#;
 
 /// The start of the test clock: 2026-12-10 in milliseconds.
 const NOW: i64 = 1_796_860_800_000;

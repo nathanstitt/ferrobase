@@ -15,7 +15,7 @@ use crate::support;
 use crate::two_valued;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "projects": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [], "rules": {} },
         "members": {

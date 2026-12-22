@@ -67,6 +67,7 @@ fn type_name(field_type: &FieldType) -> String {
     match field_type {
         FieldType::Text | FieldType::Relation { .. } => "text without a NUL character".into(),
         FieldType::File(_) => "a file id (a ULID of 26 characters)".into(),
+        FieldType::Yjs(_) => "a document id (a ULID of 26 characters)".into(),
         FieldType::Int => format!("an integer from {} to {MAX_INT}", -MAX_INT),
         FieldType::Real => "a number".into(),
         FieldType::Bool => "a boolean".into(),
@@ -92,7 +93,7 @@ pub(crate) fn value_problem(field: &Field, value: &Value) -> Option<String> {
         (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
         (FieldType::Json, Value::Json(json)) => json_fits(json),
         (FieldType::Text | FieldType::Relation { .. }, Value::Text(text)) => !text.contains('\0'),
-        (FieldType::File(_), Value::Text(text)) => crate::names::is_ulid(text),
+        (FieldType::File(_) | FieldType::Yjs(_), Value::Text(text)) => crate::names::is_ulid(text),
         (FieldType::Real, Value::Real(_)) | (FieldType::Bool, Value::Bool(_)) => true,
         _ => false,
     };
@@ -237,7 +238,9 @@ impl Value {
             )]
             (ValueRef::Integer(i), FieldType::Real) => Value::Real(i as f64),
             (ValueRef::Real(r), FieldType::Real) => Value::Real(r),
-            (ValueRef::Text(t), FieldType::Text | FieldType::Relation { .. } | FieldType::File(_)) => Value::Text(text(t)?.to_string()),
+            (ValueRef::Text(t), FieldType::Text | FieldType::Relation { .. } | FieldType::File(_) | FieldType::Yjs(_)) => {
+                Value::Text(text(t)?.to_string())
+            }
             (ValueRef::Text(t), FieldType::Enum(values)) => {
                 let t = text(t)?;
                 if !values.iter().any(|value| value == t) {
@@ -391,7 +394,7 @@ mod tests {
     #[test]
     fn a_file_value_is_null_or_a_ulid() {
         let options = crate::schema::FileOptions { public: false, max_bytes: None, types: vec![], thumbs: vec![] };
-        let field = Field { field_type: FieldType::File(options), required: false, default: None, read: None, write: None };
+        let field = Field { field_type: FieldType::File(options), required: false, default: None, read: None, write: None, derived: false };
         let ulid = "01J00000000000000000000000";
         assert_eq!(value_problem(&field, &Value::Null), None);
         assert_eq!(value_problem(&field, &Value::Text(ulid.into())), None);

@@ -14,7 +14,7 @@ use crate::support;
 /// `notes` has a pure read rule (public, or mine) and a relation `author` with an index. `comments` is
 /// dependent: a comment is readable when its note is public (`_exists` on `notes`).
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "authors": {
             "fields": { "name": { "type": "text", "required": false } },

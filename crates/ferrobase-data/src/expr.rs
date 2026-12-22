@@ -597,7 +597,11 @@ impl Expr {
                             if fields.get(name).is_some_and(|field| {
                                 matches!(
                                     field.field_type,
-                                    FieldType::Bool | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_)
+                                    FieldType::Bool
+                                        | FieldType::Enum(_)
+                                        | FieldType::Relation { .. }
+                                        | FieldType::File(_)
+                                        | FieldType::Yjs(_)
                                 )
                             }) =>
                         {
@@ -1015,7 +1019,12 @@ mod tests {
     fn text_fields(names: &[&str]) -> BTreeMap<String, Field> {
         names
             .iter()
-            .map(|name| (name.to_string(), Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None }))
+            .map(|name| {
+                (
+                    name.to_string(),
+                    Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None, derived: false },
+                )
+            })
             .collect()
     }
 
@@ -1026,7 +1035,10 @@ mod tests {
     #[test]
     fn check_refuses_a_json_field_as_an_operand() {
         let mut fields = fields();
-        fields.insert("data".into(), Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None });
+        fields.insert(
+            "data".into(),
+            Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, derived: false },
+        );
         let not_eq = Expr::Not(Box::new(eq(Expr::Field("data".into()), Expr::Value(Scalar::Int(1)))));
         assert_eq!(not_eq.check(&fields, false), Err(ExprError::JsonOperand { field: "data".into() }));
         assert_eq!(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))).check(&fields, false), Ok(()));
@@ -1081,7 +1093,7 @@ mod tests {
     }
 
     fn typed_fields() -> BTreeMap<String, Field> {
-        let field = |field_type: FieldType| Field { field_type, required: false, default: None, read: None, write: None };
+        let field = |field_type: FieldType| Field { field_type, required: false, default: None, read: None, write: None, derived: false };
         let target = crate::names::CollectionName::parse("demo/people").unwrap();
         [
             ("t", field(FieldType::Text)),
@@ -1115,7 +1127,10 @@ mod tests {
     fn check_allows_every_comparison_on_text_int_real_and_date() {
         for name in ["t", "n", "r", "d", "id"] {
             let mut fields = typed_fields();
-            fields.insert("id".into(), Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None });
+            fields.insert(
+                "id".into(),
+                Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, derived: false },
+            );
             for (op, _) in ORDERING {
                 assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&fields, true), Ok(()), "{name}");
                 assert_eq!(compare(op, Expr::User("id".into()), field(name)).check(&fields, true), Ok(()), "{name}");

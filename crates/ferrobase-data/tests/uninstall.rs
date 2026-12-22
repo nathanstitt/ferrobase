@@ -49,7 +49,7 @@ fn address(text: &str) -> CollectionName {
 }
 
 fn package_schema(package: &str, collections: &str) -> Schema {
-    let text = format!(r#"{{ "formatVersion": 6, "collections": {{ {collections} }} }}"#);
+    let text = format!(r#"{{ "formatVersion": 7, "collections": {{ {collections} }} }}"#);
     Schema::from_compiled(&name(package), &text).unwrap()
 }
 

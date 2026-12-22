@@ -288,7 +288,7 @@ mod tests {
             rule.check_targets(|_| None, |_| true).unwrap_err(),
             r#""_exists" names the collection "demo/members", which does not exist"#
         );
-        let json = Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None };
+        let json = Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, derived: false };
         let json_fields = BTreeMap::from([("f0".to_string(), json)]);
         assert_eq!(
             rule.check_targets(|_| Some(&json_fields), |_| true).unwrap_err(),

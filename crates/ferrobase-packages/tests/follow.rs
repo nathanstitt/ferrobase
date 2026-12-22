@@ -28,7 +28,7 @@ const ALL: &str = r#"{ "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 fn core_schema() -> Schema {
     let json = format!(
         r#"{{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {{
             "users": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {ALL} }},
             "user_groups": {{ "fields": {{ "name": {{ "type": "text", "required": true }} }}, "indexes": [], "rules": {ALL} }},
@@ -58,7 +58,7 @@ fn package_schema_with(package: &str, collections: &[(&str, &str)]) -> Schema {
         .iter()
         .map(|(short, fields)| format!(r#""{short}": {{ "fields": {fields}, "indexes": [], "rules": {ALL} }}"#))
         .collect();
-    let json = format!(r#"{{ "formatVersion": 6, "collections": {{ {} }} }}"#, collections.join(", "));
+    let json = format!(r#"{{ "formatVersion": 7, "collections": {{ {} }} }}"#, collections.join(", "));
     Schema::from_compiled(&PackageName::parse(package).unwrap(), &json).unwrap()
 }
 

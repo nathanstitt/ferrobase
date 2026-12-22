@@ -4078,7 +4078,7 @@ Upgrade notes for a wrapper of a client `Connection`:
 - `Connection.subscribeKeys` is now a required member. A wrapper must pass it through.
 - `Connection.onReady` and `Connection.onClose` stay optional. A wrapper without them loses retry and recovery of related rows: a key set that the server ended does not subscribe again at the next `ready`, and a recovery does not end at a close. The client reports this once, with the code `incomplete_connection`.
 
-The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (see "Files"). Format 5 added the `search` of a collection. Format 4 added a rule with three values for null (see "Rules and null"). A server refuses a compiled schema of an older format ("... has formatVersion 5; this server reads formatVersion 6 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
+The compiled schema has `formatVersion` 7. Format 7 adds the field type `yjs` and the flag `derived` of a `text` field. Format 6 added the field type `file` (see "Files"). Format 5 added the `search` of a collection. Format 4 added a rule with three values for null (see "Rules and null"). A server refuses a compiled schema of an older format ("... has formatVersion 6; this server reads formatVersion 7 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 
 | Client to server | What it does |
 |---|---|

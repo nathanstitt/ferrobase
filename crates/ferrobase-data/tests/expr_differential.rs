@@ -410,7 +410,8 @@ fn collection(rules: &[Option<Expr>]) -> Collection {
         .iter()
         .zip(rules)
         .map(|(column, read)| {
-            let field = Field { field_type: field_type(column), required: false, default: None, read: read.clone(), write: None };
+            let field =
+                Field { field_type: field_type(column), required: false, default: None, read: read.clone(), write: None, derived: false };
             (column.to_string(), field)
         })
         .collect();
@@ -689,7 +690,8 @@ fn the_generator_of_the_proof_reaches_each_case() {
 #[test]
 fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     let rule = Expr::Ne(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
-    let text = |read: Option<Expr>| Field { field_type: FieldType::Text, required: false, default: None, read, write: None };
+    let text =
+        |read: Option<Expr>| Field { field_type: FieldType::Text, required: false, default: None, read, write: None, derived: false };
     let fields: BTreeMap<String, Field> = [("owner".to_string(), text(None)), ("secret".to_string(), text(Some(rule.clone())))].into();
     let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None };
     let row: Row = [("owner".to_string(), Value::Null), ("secret".to_string(), Value::from(Scalar::Text("s".into())))].into();

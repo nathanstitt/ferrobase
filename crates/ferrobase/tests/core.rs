@@ -164,7 +164,7 @@ fn manager_roles_fill_the_marker() {
     let refused = |text: &str| fill_manager_roles(text, &roles(&["owner"])).expect_err("refused").to_string();
     let with_role = |role: &str| {
         format!(
-            r#"{{"formatVersion":6,"collections":{{"users":{{"fields":{{"role":{role}}},"indexes":[],"rules":{{"read":{{}},"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":7,"collections":{{"users":{{"fields":{{"role":{role}}},"indexes":[],"rules":{{"read":{{}},"create":null,"update":null,"delete":null}}}}}}}}"#
         )
     };
     let field = r#"{"type":"text","required":true,"default":"member""#;

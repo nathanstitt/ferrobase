@@ -9,9 +9,9 @@ const ALLOW: &str = r#""rules": { "read": {}, "create": {}, "update": {}, "delet
 
 /// The schema of the tests, with a search index of `analyzer` on `demo/notes` (`title`, `body`).
 pub fn notes_schema(analyzer: Analyzer) -> Schema {
-    let core = format!(r#"{{"formatVersion": 6, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], {ALLOW} }} }} }}"#);
+    let core = format!(r#"{{"formatVersion": 7, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], {ALLOW} }} }} }}"#);
     let app = format!(
-        r#"{{"formatVersion": 6, "collections": {{
+        r#"{{"formatVersion": 7, "collections": {{
             "projects": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], {ALLOW} }},
             "notes": {{
                 "fields": {{

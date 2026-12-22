@@ -16,7 +16,7 @@ use ferrobase_js::{CallError, OutgoingEvent, Pool, PoolSettings};
 use support::{CALL_MEMORY, TestTimer, bundle, tokio_runtime, within_guard};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

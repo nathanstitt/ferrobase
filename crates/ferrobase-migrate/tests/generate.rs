@@ -24,7 +24,7 @@ fn package() -> PackageName {
 /// the JSON text inside its braces or brackets.
 fn schema(collections: &[(&str, &str, &str)]) -> Schema {
     let compiled = |package: &PackageName, body: &str| {
-        Schema::from_compiled(package, &format!(r#"{{"formatVersion":6,"collections":{{{body}}}}}"#)).expect("schema")
+        Schema::from_compiled(package, &format!(r#"{{"formatVersion":7,"collections":{{{body}}}}}"#)).expect("schema")
     };
     let mut schema = compiled(&PackageName::builtin(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     let body: Vec<String> = collections

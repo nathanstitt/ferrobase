@@ -196,7 +196,7 @@ fn open(dir: &Path, seed: Option<Arc<SeedSource>>) -> Arc<Database> {
         Some(source) => source.clock(),
         None => Arc::new(SystemClock),
     };
-    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 7, "collections": {}}"#).unwrap();
     let options = Options { seed, clock, durability: Durability::Off, ..Options::default() };
     Arc::new(Database::open(&dir.join("data"), schema, options).unwrap())
 }
@@ -236,7 +236,7 @@ async fn the_writer_ids_of_a_seeded_database() {
 #[test]
 fn a_seeded_database_needs_the_clock_of_its_seed() {
     let dir = ferrobase_testlog::private_tempdir();
-    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 7, "collections": {}}"#).unwrap();
     let seed = Some(Arc::new(SeedSource::new(SEED_EPOCH_MS, "test")));
     let options = Options { seed, clock: Arc::new(SystemClock), durability: Durability::Off, ..Options::default() };
     let Err(error) = Database::open(&dir.path().join("data"), schema, options) else {

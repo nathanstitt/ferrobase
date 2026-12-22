@@ -4930,11 +4930,11 @@ fn children_statement(condition: &Condition<'_>, field: &str, parents: &[&RowId]
     Ok((text, params))
 }
 
-/// A row as `authority` may see it (`Collection::project` for a user); full authority and a collection with
-/// no field read rule give the row as it is.
+/// A row as `authority` may see it (`Collection::project` for a user); full authority and a collection that
+/// hides no field (`Collection::hides_fields`) give the row as it is.
 pub(crate) fn project_row(collection: &Collection, authority: &Authority, row: Row) -> Row {
     match authority {
-        Authority::User(user) if collection.has_field_read_rules() => collection.project(&row, user),
+        Authority::User(user) if collection.hides_fields() => collection.project(&row, user),
         Authority::User(_) | Authority::Full => row,
     }
 }
@@ -5724,10 +5724,10 @@ fn end_value_statement(condition: &Condition<'_>, order: CheckedOrder<'_>, limit
 }
 
 /// The rows as `authority` may see them (`Collection::project` for a user). Full authority and a collection
-/// with no field read rule give the rows as they are, with no copy.
+/// that hides no field (`Collection::hides_fields`) give the rows as they are, with no copy.
 pub(crate) fn projected(collection: &Collection, authority: &Authority, rows: Vec<Row>) -> Vec<Row> {
     match authority {
-        Authority::User(user) if collection.has_field_read_rules() => rows.iter().map(|row| collection.project(row, user)).collect(),
+        Authority::User(user) if collection.hides_fields() => rows.iter().map(|row| collection.project(row, user)).collect(),
         Authority::User(_) | Authority::Full => rows,
     }
 }
@@ -8685,7 +8685,7 @@ mod tests {
         let synchronous = |options: Options| {
             let dir = ferrobase_testlog::private_tempdir();
             let schema =
-                Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+                Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":7,"collections":{}}"#).unwrap();
             let db = Database::open(dir.path(), schema, options).unwrap();
             db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
         };
@@ -8720,7 +8720,7 @@ mod tests {
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = ferrobase_testlog::private_tempdir();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":7,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
@@ -8733,7 +8733,7 @@ mod tests {
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
         let dir = ferrobase_testlog::private_tempdir();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":7,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
         let all_open = std::sync::Barrier::new(BURST);
@@ -8761,7 +8761,7 @@ mod tests {
         const BURST: usize = 20;
         let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":7,"collections":{}}"#).unwrap();
         let readers = Readers { open: 3, max_idle: 5 };
         let db = Database::open(dir.path(), schema, Options { readers, ..Options::default() }).unwrap();
         assert_eq!(db.readers(), readers);
@@ -8786,13 +8786,13 @@ mod tests {
     #[test]
     fn shutdown_reports_a_writer_thread_that_panicked() {
         let dir = ferrobase_testlog::private_tempdir();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":7,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.kill_writer_for_tests();
         assert!(matches!(db.shutdown(), Err(WriterPanicked)));
         assert!(db.shutdown().is_ok(), "the second call");
         let dir = ferrobase_testlog::private_tempdir();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":7,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.shutdown().is_ok(), "a writer that did not panic");
     }
@@ -8802,7 +8802,7 @@ mod tests {
     #[test]
     fn shutdown_waits_for_a_reader_in_use_and_leaves_no_connection_open() {
         let dir = ferrobase_testlog::private_tempdir();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":7,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.open_connections() >= 2, "the writer and the readers of the pool are open");
         let order = Mutex::new(Vec::new());
@@ -8897,7 +8897,7 @@ mod tests {
     fn a_unique_failure_names_the_fields_of_its_index() {
         let schema = Schema::from_compiled(
             &crate::PackageName::parse("demo").unwrap(),
-            r#"{"formatVersion":6,"collections":{"c":{
+            r#"{"formatVersion":7,"collections":{"c":{
                 "fields":{"a":{"type":"text","required":false},"b":{"type":"text","required":false}},
                 "indexes":[{"fields":["a"],"unique":true},{"fields":["a","b"],"unique":true}],
                 "rules":{}}}}"#,
@@ -8924,7 +8924,7 @@ mod tests {
 
     /// `items`: an indexed `title`, an unindexed `rank`, an enum `state`, and `secret`, readable by the
     /// row's owner. Its table in the canonical form of the migration generator, with the index on `title`.
-    const WINDOW_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"items":{
+    const WINDOW_SCHEMA: &str = r#"{"formatVersion":7,"collections":{"items":{
         "fields":{
             "title":{"type":"text","required":false},
             "rank":{"type":"int","required":false},
@@ -9023,7 +9023,7 @@ mod tests {
 
     /// `authors`, readable when public or own, with a field that only its owner reads; `comments`, with
     /// the same rules and an index on `note`; `loose`, with no index on `note`.
-    const EXPAND_SCHEMA: &str = r#"{"formatVersion":6,"collections":{
+    const EXPAND_SCHEMA: &str = r#"{"formatVersion":7,"collections":{
         "notes":{"fields":{},"indexes":[],"rules":{"read":{}}},
         "authors":{"fields":{
             "owner":{"type":"text","required":true},
@@ -9160,7 +9160,7 @@ mod tests {
     /// searches the other table's primary key. No scan of either table.
     #[test]
     fn a_key_read_on_a_dependent_collection_searches_by_the_key_and_the_exists_by_primary_key() {
-        const SCHEMA: &str = r#"{"formatVersion":6,"collections":{
+        const SCHEMA: &str = r#"{"formatVersion":7,"collections":{
             "notes":{"fields":{"private":{"type":"bool","required":true}},"indexes":[],"rules":{"read":{}}},
             "tasks":{"fields":{
                 "note":{"type":"relation","target":"notes","onDelete":"cascade","required":true}},

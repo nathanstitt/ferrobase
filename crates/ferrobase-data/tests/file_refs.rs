@@ -25,7 +25,7 @@ fn schema_text(public_photo: bool, with_doc: bool) -> String {
     let doc = r#""doc": { "type": "file", "required": false, "public": false, "maxBytes": 10, "types": ["text/plain"], "thumbs": [] },"#;
     format!(
         r#"{{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {{
         "parents": {{
             "fields": {{ "title": {{ "type": "text", "required": false }} }},

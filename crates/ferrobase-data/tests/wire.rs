@@ -539,7 +539,14 @@ fn an_unknown_session_field_and_a_session_value_in_a_filter_are_refused() {
     }
     let fields: std::collections::BTreeMap<String, ferrobase_data::Field> = [(
         "a".to_string(),
-        ferrobase_data::Field { field_type: ferrobase_data::FieldType::Text, required: false, default: None, read: None, write: None },
+        ferrobase_data::Field {
+            field_type: ferrobase_data::FieldType::Text,
+            required: false,
+            default: None,
+            read: None,
+            write: None,
+            derived: false,
+        },
     )]
     .into();
     for json in [r#"{"_session":{"mfa":{"_eq":true}}}"#, r#"{"a":{"_eq":{"_session":"kind"}}}"#] {

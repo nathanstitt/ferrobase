@@ -111,3 +111,4 @@ mod wal_ceiling;
 mod wire;
 mod write_keys;
 mod writer_end;
+mod yjs_schema;

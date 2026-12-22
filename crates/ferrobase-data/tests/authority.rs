@@ -14,7 +14,7 @@ use crate::support;
 /// `notes`: each rule is "the row's owner is the user"; `pinned` is writable by an admin only. `tags`
 /// has a relation to `notes`, for the relation check.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

@@ -176,8 +176,9 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
         FieldType::Json => Some(format!("json_valid({column})")),
         FieldType::Int => Some(range_check(&column, MAX_INT)),
         FieldType::Date => Some(range_check(&column, MAX_DATE)),
-        // A file id is a ULID of 26 characters; there is no foreign key, as a file is not a row of a collection.
-        FieldType::File(_) => Some(format!("length({column}) = 26")),
+        // A file id and a document id are ULIDs of 26 characters; there is no foreign key, as a file or a document is
+        // not a row of a collection.
+        FieldType::File(_) | FieldType::Yjs(_) => Some(format!("length({column}) = 26")),
         FieldType::Text | FieldType::Real | FieldType::Relation { .. } => None,
     };
     if let Some(check) = check {

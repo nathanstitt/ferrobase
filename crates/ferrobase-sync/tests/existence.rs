@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 /// A user reads their own notes and the shared ones; the owner and the editor of a note may update and delete it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

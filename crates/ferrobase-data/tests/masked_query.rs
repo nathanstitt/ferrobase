@@ -27,7 +27,7 @@ fn schema(wide: usize) -> Schema {
     }
     let all = json!({});
     let compiled = json!({
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": { "items": { "fields": fields, "indexes": [], "rules": { "read": all, "create": all, "update": all, "delete": all } } }
     });
     Schema::from_compiled(&PackageName::parse("demo").unwrap(), &compiled.to_string()).unwrap()

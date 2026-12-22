@@ -1115,7 +1115,7 @@ type ServerCallbacks = (Box<dyn Fn(Vec<UserChange>) + Send>, Box<dyn Fn(Arc<ferr
 
 /// As [`open_database`]; with `server`, the changes also go to the cell and the commits to the hub.
 /// The compiled schema of the package `demo` of the test server: one collection, `notes`.
-pub const APP_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
+pub const APP_SCHEMA: &str = r#"{"formatVersion":7,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 fn open_database_with(
     dir: &Path,

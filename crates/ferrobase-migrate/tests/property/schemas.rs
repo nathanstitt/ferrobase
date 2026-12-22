@@ -54,7 +54,7 @@ fn name(short: &str) -> CollectionName {
 }
 
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, derived: false }
 }
 
 /// The number of field kinds: text, int, real, bool, date, enum, json, relation.
@@ -77,7 +77,7 @@ fn enum_values(p: &mut Picker) -> Vec<String> {
 pub fn value_of(field_type: &FieldType, p: &mut Picker) -> Value {
     match field_type {
         FieldType::Text | FieldType::Relation { .. } => Value::Text((*p.pick(&TEXTS)).to_string()),
-        FieldType::File(_) => Value::Text(ferrobase_data::test_id("file")),
+        FieldType::File(_) | FieldType::Yjs(_) => Value::Text(ferrobase_data::test_id("file")),
         FieldType::Int => Value::Int(*p.pick(&INTS)),
         FieldType::Real => Value::Real(*p.pick(&REALS)),
         FieldType::Bool => Value::Bool(p.chance(1, 2)),
@@ -119,7 +119,7 @@ pub fn field_of_kind(kind: usize, p: &mut Picker, targets: &[CollectionName]) ->
     let required = p.chance(1, 3);
     let relation = matches!(field_type, FieldType::Relation { .. });
     let default = (!relation && p.chance(1, 3)).then(|| value_of(&field_type, p));
-    let mut field = Field { field_type, required, default, read: None, write: None };
+    let mut field = Field { field_type, required, default, read: None, write: None, derived: false };
     if let FieldType::Relation { target, .. } = &field.field_type {
         field.field_type = FieldType::Relation { target: target.clone(), on_delete: on_delete(p, field.nullable()) };
     }

@@ -15,7 +15,7 @@ use crate::events;
 use crate::support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "body": { "type": "text", "required": true } },

@@ -142,6 +142,7 @@ const FIELD_KINDS: Readonly<Record<CompiledField['type'], ValueKind | null>> = {
     enum: 'text',
     relation: 'text',
     file: 'text',
+    yjs: 'text',
     int: 'number',
     real: 'number',
     date: 'number',

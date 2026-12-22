@@ -639,6 +639,8 @@ fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
     let wrong = || format!("the value {shown} is not a value of type {}", field.field_type.name());
     match (&field.field_type, value) {
         (_, Value::Null | Value::Json(serde_json::Value::Null)) => Err("a backfill cannot be null".into()),
+        // One value for each row would give all the rows one document.
+        (FieldType::Yjs(_), _) => Err("a yjs field cannot be backfilled: each row needs its own document id".into()),
         (FieldType::Text | FieldType::Relation { .. } | FieldType::File(_), Value::Text(_))
         | (FieldType::Real, Value::Real(_))
         | (FieldType::Bool, Value::Bool(_)) => Ok(value.clone()),

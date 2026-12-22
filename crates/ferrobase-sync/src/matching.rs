@@ -68,7 +68,7 @@ pub(crate) fn event_with(
     match (before, after) {
         (false, Some(row)) => Some((Event::Insert, sent(row), id_of(row))),
         (true, Some(row)) => {
-            if !collection.has_field_read_rules() {
+            if !collection.hides_fields() {
                 return Some((Event::Update, Some(row.clone()), id_of(row)));
             }
             let new = row_as_sent(collection, user, row);
@@ -92,17 +92,18 @@ fn same_visible_content(a: &Row, b: &Row) -> bool {
 }
 
 /// The row of a change as it goes to `user` in a `change` frame of the in-memory path: projected
-/// (`Collection::project`). Give it the FULL row of the commit. A collection with no field read rule
-/// gives the row as it is. The rows of `Database::query` and `Database::query_ids` (snapshots and the
-/// `diff` of a dependent collection) are projected by the data layer and do not go through this.
+/// (`Collection::project`). Give it the FULL row of the commit. A collection that hides no field
+/// (`Collection::hides_fields`: no field read rule and no `derived` field) gives the row as it is. The rows
+/// of `Database::query` and `Database::query_ids` (snapshots and the `diff` of a dependent collection) are
+/// projected by the data layer and do not go through this.
 #[must_use]
 pub fn row_as_sent(collection: &Collection, user: &User, row: &Row) -> Row {
-    if collection.has_field_read_rules() { collection.project(row, user) } else { row.clone() }
+    if collection.hides_fields() { collection.project(row, user) } else { row.clone() }
 }
 
 /// A 64-bit hash of the visible content of a row as sent (see the module): of its JSON text, which has
-/// every key and value in key order (a `Row` is sorted), and `_version` only when `collection` has no
-/// field read rule. The hasher is `DefaultHasher::new()`: SipHash with fixed keys, so equal rows give
+/// every key and value in key order (a `Row` is sorted), and `_version` only when `collection` hides no
+/// field. The hasher is `DefaultHasher::new()`: SipHash with fixed keys, so equal rows give
 /// equal fingerprints for the life of the process, which is as long as a fingerprint lives. Two different
 /// rows give the same fingerprint with a chance of about 2^-64; the update is then lost.
 #[must_use]
@@ -119,7 +120,7 @@ pub fn fingerprint(collection: &Collection, row: &Row) -> u64 {
     }
     let mut hasher = DefaultHasher::new();
     let without_version;
-    let content = if collection.has_field_read_rules() && row.contains_key("_version") {
+    let content = if collection.hides_fields() && row.contains_key("_version") {
         without_version = row.iter().filter(|(key, _)| key.as_str() != "_version").map(|(k, v)| (k.clone(), v.clone())).collect::<Row>();
         &without_version
     } else {
@@ -223,7 +224,7 @@ mod tests {
         let rule = r#"{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]}"#;
         let salary = if salary_rule { r#","read":{"owner":{"_eq":{"_user":"id"}}}"# } else { "" };
         let json = format!(
-            r#"{{"formatVersion":6,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
+            r#"{{"formatVersion":7,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
             if read { rule } else { "null" }
         );
         let schema = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), &json).unwrap();

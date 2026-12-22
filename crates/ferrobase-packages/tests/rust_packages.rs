@@ -696,7 +696,7 @@ fn the_table_gives_the_handles_of_an_entry_until_it_is_removed() {
 }
 
 /// `crm/deals`: a user reads the deals that they own.
-const DEALS: &str = r#"{"formatVersion":6,"collections":{"deals":{
+const DEALS: &str = r#"{"formatVersion":7,"collections":{"deals":{
     "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true}},
     "indexes":[],
     "rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;

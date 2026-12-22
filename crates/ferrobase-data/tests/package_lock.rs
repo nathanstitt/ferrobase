@@ -8,7 +8,7 @@ use ferrobase_data::package_lock::{LockChange, LockRow, lock_rows_on, replace_lo
 use ferrobase_data::{Database, Options, Origin, PackageName, Schema, TestClock};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

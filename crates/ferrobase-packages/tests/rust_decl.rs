@@ -33,7 +33,7 @@ const GOOD: PackageDecl = PackageDecl {
     crate_name: "demo-crate",
     description: "A demo package",
     peer_versions: &[],
-    schema: Some(r#"{"formatVersion":6,"collections":{}}"#),
+    schema: Some(r#"{"formatVersion":7,"collections":{}}"#),
     migrations: &[EmbeddedMigration { name: "0001_init.sql", sql: HEADER }],
     private_tables: &["_demo_state"],
     registries: &[HOOKS],

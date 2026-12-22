@@ -22,7 +22,7 @@ use tokio::sync::{Notify, mpsc};
 /// The one wait that a failure reaches.
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
-const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
+const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {}}"#;
 
 struct Key;
 

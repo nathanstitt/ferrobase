@@ -714,7 +714,7 @@ mod tests {
         let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(
             &PackageName::parse("demo").unwrap(),
-            r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
+            r#"{"formatVersion":7,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
                 "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#,
         )
         .unwrap();

@@ -24,10 +24,10 @@ use ferrobase_packages::rust_package::PackageContext;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-const CORE: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+const CORE: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
 
 /// `crm/deals`: a user reads, creates, updates and deletes the deals that they own.
-const CRM: &str = r#"{"formatVersion":6,"collections":{"deals":{
+const CRM: &str = r#"{"formatVersion":7,"collections":{"deals":{
     "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true}},
     "indexes":[{"fields":["owner"],"unique":false}],
     "rules":{
@@ -38,9 +38,9 @@ const CRM: &str = r#"{"formatVersion":6,"collections":{"deals":{
     }}}}"#;
 
 const NOTES: &str =
-    r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{}}}}"#;
+    r#"{"formatVersion":7,"collections":{"notes":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{}}}}"#;
 
-const OTHER: &str = r#"{"formatVersion":6,"collections":{"things":{
+const OTHER: &str = r#"{"formatVersion":7,"collections":{"things":{
     "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":false}},
     "indexes":[],"rules":{}}}}"#;
 
