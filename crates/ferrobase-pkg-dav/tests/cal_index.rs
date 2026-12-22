@@ -51,8 +51,9 @@ fn as_json(values: &IndexValues) -> Value {
     Value::Object(values.0.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect())
 }
 
-/// The index of `ics` with `ctx` against the expected object `expected`; each spec key is in the index.
-fn check(ics: &str, ctx: &IndexCtx, expected: &Value) {
+/// The index of `ics` with `ctx` against the expected object `expected`; each spec key is in the index. Gives true when
+/// the walk of the series was cut.
+fn check(ics: &str, ctx: &IndexCtx, expected: &Value) -> bool {
     let ical = calendar(ics);
     let (zones, _) = resolve_zones(&ical);
     let index = index_of(&ical, &zones, ctx).unwrap_or_else(|e| panic!("{ics}: {e:?}"));
@@ -62,10 +63,11 @@ fn check(ics: &str, ctx: &IndexCtx, expected: &Value) {
     assert_eq!(as_json(&index.values), *expected, "{ics}");
     assert_eq!(json!(index.component), expected["component"], "{ics}");
     assert_eq!(json!(index.uid), expected["uid"], "{ics}");
+    index.walk_cut
 }
 
 fn check_fixture(name: &str) {
-    check(&format!("{name}.ics"), &ctx(None), &json_of(&format!("{name}.json")));
+    assert!(!check(&format!("{name}.ics"), &ctx(None), &json_of(&format!("{name}.json"))), "{name}: no cut walk");
 }
 
 /// I1.
@@ -316,22 +318,15 @@ fn an_rdate_period_end_is_the_recurrence_end() {
 }
 
 /// A series with UNTIL and more starts than `maxSeriesInstances`: `recurrenceEnd` is the bound of UNTIL (in the zone of
-/// DTSTART) plus the instance length, not the end of the last walked instance; one `warn` line `dav_series_walk_cut`
-/// with no client text. The twin: the same text with the full walk gives the same value and no line.
+/// DTSTART) plus the instance length, not the end of the last walked instance, and the index says that the walk was cut
+/// (the PUT writes the `warn` line `dav_series_walk_cut` with the entry and the row id, ruling 13: `cal_codec.rs`). The
+/// twin: the same text with the full walk gives the same value and no cut.
 #[test]
 fn a_cut_until_series_keeps_an_upper_bound() {
     let expected = json_of("i14-cut-until.json");
     let max = usize_of(&expected["maxSeriesInstances"]);
-    let (log, ()) = ferrobase_testlog::capture(|| {
-        check("i14-cut-until.ics", &IndexCtx { calendar_tz: None, max_series_instances: max }, &expected["index"]);
-    });
-    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("dav_series_walk_cut")).collect();
-    let [line] = &lines[..] else { panic!("one line: {:?}", log.events) };
-    assert_eq!(line.level, tracing::Level::WARN);
-    let all: String = format!("{line:?}");
-    assert!(!all.contains("i14@example.test") && !all.contains("walked with"), "no client text: {all}");
-    let (log, ()) = ferrobase_testlog::capture(|| check("i14-cut-until.ics", &ctx(None), &expected["index"]));
-    assert!(log.events.iter().all(|event| event.field("event") != Some("dav_series_walk_cut")), "{:?}", log.events);
+    assert!(check("i14-cut-until.ics", &IndexCtx { calendar_tz: None, max_series_instances: max }, &expected["index"]));
+    assert!(!check("i14-cut-until.ics", &ctx(None), &expected["index"]));
     // A cut COUNT series has no bound: `recurrenceEnd` is null, as for a series with no end.
     let mut count = json_of("i04-count.json");
     count["recurrenceEnd"] = Value::Null;

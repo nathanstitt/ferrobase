@@ -1,0 +1,430 @@
+//! PUT, DELETE, COPY and MOVE of calendar objects (plan dav-3, Task 5, U1-U8; DAV spec sections 9.5, 14.4, 16.1 and
+//! 16.4; plan rulings 9, 13, P4, P7, P8, P9). Each `.ics` input is a file in
+//! `crates/ferrobase-pkg-dav/tests/fixtures/ical/put/`.
+//!
+//! Test rules: no sleep, no poll, no time bound. No password and no `Authorization` header goes into a failure message:
+//! each assert names a status, a header of the answer or a body of the answer.
+#![cfg(unix)]
+use crate::dav_support;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use dav_support::{DavAnswer, DavApp, DavClient};
+use ferrobase_pkg_dav::object::IndexValues;
+use ferrobase_pkg_dav::object::etag::etag_of;
+use ferrobase_pkg_dav::object::mark::mark_of;
+use serde_json::{Value, json};
+
+const ANN: &str = "ann@example.test";
+const BOB: &str = "bob@example.test";
+
+/// The client segment of K3 (a UUID, as Apple makes it).
+const SEGMENT: &str = "9F3B1C2A-0000-4000-8000-000000000001";
+
+/// The spec key and the column of each index column of the example entry.
+const COLUMNS: [(&str, &str); 15] = [
+    ("uid", "ical_uid"),
+    ("component", "kind"),
+    ("summary", "title"),
+    ("description", "description"),
+    ("location", "location"),
+    ("start", "start"),
+    ("end", "ends"),
+    ("allDay", "all_day"),
+    ("tz", "timezone"),
+    ("rrule", "recurrence"),
+    ("recurrenceEnd", "recurrence_end"),
+    ("status", "status"),
+    ("due", "due"),
+    ("transp", "busy_status"),
+    ("organizer", "organizer_email"),
+];
+
+/// The bytes of the fixture `name`.
+fn fixture(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-dav/tests/fixtures/ical/put").join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The status and the body of an answer, for a failure message.
+fn shown(answer: &DavAnswer) -> String {
+    format!("{} {}", answer.status, answer.xml())
+}
+
+/// The path of the object `name` in the calendar `calendar` of the home of `user`.
+fn object(user: &str, calendar: &str, name: &str) -> String {
+    format!("/dav/cal/{user}/calendar/{calendar}/{name}")
+}
+
+/// A `PUT` of `body` as `text/calendar` with the more headers `headers`.
+fn put(client: &DavClient, path: &str, body: &[u8], headers: &[(&str, &str)]) -> DavAnswer {
+    let mut all = vec![("Content-Type", "text/calendar; charset=utf-8")];
+    all.extend_from_slice(headers);
+    client.send("PUT", path, &all, body)
+}
+
+/// The events that a sync read of `user` gives (also the soft-deleted ones).
+fn events(dav: &DavApp, user: &str) -> Vec<Value> {
+    dav.sync_rows(user, "calendar/events")
+}
+
+/// The event of the calendar `calendar` whose `dav_name` is `name`, as `user` reads it.
+fn event_named(dav: &DavApp, user: &str, calendar: &str, name: &str) -> Option<Value> {
+    events(dav, user).into_iter().find(|row| row["calendar"] == calendar && row["dav_name"] == name)
+}
+
+/// The event `id`, as `user` reads it.
+fn event(dav: &DavApp, user: &str, id: &str) -> Option<Value> {
+    events(dav, user).into_iter().find(|row| row["id"] == id)
+}
+
+/// A web write of `ops` by `user`, which must pass.
+fn web_write(dav: &DavApp, user: &str, ops: Value) {
+    let answer = dav.sync_write(user, ops);
+    assert!(answer["error"].is_null(), "the web write failed: {answer}");
+}
+
+/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
+fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
+    let file = app.join(path);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from), "{path} has no {from}");
+    std::fs::write(&file, text.replace(from, to)).unwrap();
+}
+
+/// `text` added to the end of the file `path` of `app`.
+fn append_to(app: &Path, path: &str, text: &str) {
+    let file = app.join(path);
+    let old = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, old + text).unwrap();
+}
+
+/// A `MKCALENDAR` of `path` with the display name `name`.
+fn mkcalendar(client: &DavClient, path: &str, name: &str) -> DavAnswer {
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop><D:displayname>{name}</D:displayname></D:prop></D:set></C:mkcalendar>"#
+    );
+    client.send("MKCALENDAR", path, &[("Content-Type", "application/xml")], body.as_bytes())
+}
+
+/// U1 (spec 16.1): Ann's PUT of a new text to Work is 201 with the ETag of the bytes. The row holds the bytes, the name,
+/// each index column and the mark of the index values. A PUT below the client segment of a calendar that MKCALENDAR
+/// made goes into that calendar.
+#[test]
+fn put_stores_the_bytes_and_the_index() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let bytes = fixture("u01-new.ics");
+    let answer = put(&client, &object(ann, &seeded.work, "new.ics"), &bytes, &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    assert_eq!(answer.header("etag"), Some(etag_of(&bytes).as_str()));
+    let row = event_named(&dav, ann, &seeded.work, "new.ics").unwrap_or_else(|| panic!("no row"));
+    assert_eq!(row["ics"], json!(String::from_utf8(bytes.clone()).unwrap()));
+    let expected: Value = serde_json::from_slice(&fixture("u01-new.json")).unwrap();
+    let mut values = BTreeMap::new();
+    for (key, column) in COLUMNS {
+        assert_eq!(row[column], expected[key], "the column {column}");
+        values.insert(key, expected[key].clone());
+    }
+    let keys: Vec<&'static str> = COLUMNS.iter().map(|(key, _)| *key).collect();
+    assert_eq!(row["ics_mark"], json!(mark_of(&IndexValues(values), &keys)));
+
+    let segment = format!("/dav/cal/{ann}/calendar/{SEGMENT}/");
+    let answer = mkcalendar(&client, &segment, "Client");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let calendar = dav
+        .sync_rows(ann, "calendar/calendars")
+        .into_iter()
+        .find(|row| row["name"] == "Client")
+        .and_then(|row| row["id"].as_str().map(str::to_string))
+        .unwrap_or_else(|| panic!("no calendar Client"));
+    let answer = put(&client, &format!("{segment}below.ics"), &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    assert!(event_named(&dav, ann, &calendar, "below.ics").is_some(), "the row is in the calendar of the segment");
+}
+
+/// U2 (spec 14.4; P8, P9; S14, S15): each precondition and each limit of the structure check refuses with its status
+/// and its element, and no row is made. The twin, a text in each limit (a COUNT of `maxSeriesInstances`), passes.
+#[test]
+fn each_precondition_refuses_and_writes_nothing() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = object(ann, &seeded.work, "u2.ics");
+    let cases: [(&str, u16, &str); 14] = [
+        ("u02-zone-date.ics", 400, "valid-calendar-data"),
+        ("u02-two-uids.ics", 400, "valid-calendar-object-resource"),
+        ("u02-method.ics", 400, "valid-calendar-object-resource"),
+        ("u02-two-kinds.ics", 400, "valid-calendar-object-resource"),
+        ("u02-journal.ics", 403, "supported-calendar-component"),
+        ("u02-unknown-tzid.ics", 400, "valid-calendar-data"),
+        ("u02-before-1900.ics", 403, "min-date-time"),
+        ("u02-after-2100.ics", 403, "max-date-time"),
+        ("u02-count.ics", 403, "max-instances"),
+        ("u02-bad-date.ics", 400, "valid-calendar-data"),
+        ("u02-cut.ics", 400, "valid-calendar-data"),
+        ("u02-wrong-end.ics", 400, "valid-calendar-data"),
+        ("u02-byday-xx.ics", 400, "valid-calendar-data"),
+        ("u02-rule-number.ics", 400, "valid-calendar-data"),
+    ];
+    // Each case is judged, and the assert names each wrong one: one run shows each precondition.
+    let mut wrong = Vec::new();
+    let mut judge = |case: &str, answer: DavAnswer, status: u16, element: &str| {
+        if answer.status != status || !answer.xml().contains(&format!(":{element}")) {
+            wrong.push(format!("{case}: {}", shown(&answer)));
+        }
+    };
+    for (name, status, element) in cases {
+        judge(name, put(&client, &path, &fixture(name), &[]), status, element);
+    }
+    judge("u02-vcard.ics", put(&client, &path, &fixture("u02-vcard.ics"), &[]), 400, "valid-calendar-data");
+    let plain = client.send("PUT", &path, &[("Content-Type", "text/plain")], &fixture("u02-pass.ics"));
+    judge("text/plain", plain, 415, "supported-calendar-data");
+    judge("not UTF-8", put(&client, &path, &[0xff, 0xfe, 0x00], &[]), 400, "valid-calendar-data");
+    judge("over maxObjectBytes", put(&client, &path, &vec![b'x'; 10_485_761], &[]), 413, "max-resource-size");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(event_named(&dav, ann, &seeded.work, "u2.ics").is_none(), "no row is made");
+
+    let answer = put(&client, &path, &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 201, "the twin: {}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.work, "u2.ics").is_some());
+}
+
+/// U3 (spec 16.1 step 4): `If-None-Match: *` on an href that exists is 412, an old `If-Match` is 412, and the current
+/// `If-Match` is 204 with the ETag of the new bytes. The twin of `If-None-Match: *` is a new href: 201.
+#[test]
+fn conditional_puts() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = object(ann, &seeded.work, "new.ics");
+    let first = fixture("u01-new.ics");
+    let answer = put(&client, &path, &first, &[("If-None-Match", "*")]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let etag = etag_of(&first);
+    let changed = fixture("u03-changed.ics");
+    let answer = put(&client, &path, &changed, &[("If-None-Match", "*")]);
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    let answer = put(&client, &path, &changed, &[("If-Match", "\"00000000000000000000000000000000\"")]);
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    assert_eq!(event_named(&dav, ann, &seeded.work, "new.ics").map(|row| row["title"].clone()), Some(json!("Planning")));
+    let answer = put(&client, &path, &changed, &[("If-Match", &etag)]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let new_etag = etag_of(&changed);
+    assert_eq!(answer.header("etag"), Some(new_etag.as_str()));
+    assert_ne!(new_etag, etag);
+    assert_eq!(event_named(&dav, ann, &seeded.work, "new.ics").map(|row| row["title"].clone()), Some(json!("Planning moved")));
+    let answer = put(&client, &path, &changed, &[("If-Match", &etag)]);
+    assert_eq!(answer.status, 412, "the ETag before the write is old now: {}", shown(&answer));
+}
+
+/// The rules of the copy of U4: Ann cannot read an event whose title is `Hidden`.
+fn hide_titled(app: &Path) {
+    replace_in(app, "packages/calendar/schema.ts", "import { and,", "import { and, isNull, ne,");
+    replace_in(
+        app,
+        "packages/calendar/schema.ts",
+        "read: (event): RuleExpr =>\n            or(",
+        "read: (event): RuleExpr =>\n            and(or(isNull(event.title), ne(event.title, 'Hidden')), or(",
+    );
+    replace_in(
+        app,
+        "packages/calendar/schema.ts",
+        "\n            ),\n        create: (event)",
+        "\n            )),\n        create: (event)",
+    );
+}
+
+/// U4 (ruling 9; S4, S5): a PUT of a UID that another readable row of the calendar has is 409 `no-uid-conflict` with the
+/// href of that row, and no row is made. The twin: a row of that UID that Ann cannot read does not conflict, and a PUT to
+/// the name of a row that Ann cannot read is 409 with no href and no value of that row.
+#[test]
+fn the_uid_conflict_names_the_other_href() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let bytes = fixture("u01-new.ics");
+    assert_eq!(put(&client, &object(ann, &seeded.work, "new.ics"), &bytes, &[]).status, 201);
+    let answer = put(&client, &object(ann, &seeded.work, "other.ics"), &bytes, &[]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    let href = format!("<D:href>{}</D:href>", object(ann, &seeded.work, "new.ics"));
+    let xml = answer.xml();
+    assert!(xml.contains(":no-uid-conflict>") && xml.contains(&href), "{xml}");
+    assert!(event_named(&dav, ann, &seeded.work, "other.ics").is_none());
+
+    let dav = DavApp::start_edited(hide_titled, &[]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let answer = put(&client, &object(ann, &seeded.work, "hidden.ics"), &fixture("u04-hidden.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let answer = put(&client, &object(ann, &seeded.work, "new.ics"), &bytes, &[]);
+    assert_eq!(answer.status, 201, "a hidden row of the UID does not conflict: {}", shown(&answer));
+    let answer = put(&client, &object(ann, &seeded.work, "hidden.ics"), &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    let xml = answer.xml();
+    assert!(!xml.contains("href") && !xml.contains("Hidden") && !xml.contains("u1-new"), "{xml}");
+}
+
+/// The `dav.hooks` entry of the copy of U5.
+const WRITE_HOOK: &str = "\nregistries.provide('dav.hooks', async (input) => {\n\
+    if (input.event === 'beforeDelete') throw new Error('the hook fails')\n\
+    if (input.event !== 'beforeWrite') return { ok: true }\n\
+    if (input.index?.summary === 'The twin that passes') throw new Error('the hook fails')\n\
+    if (input.index?.summary === 'quota') return { refuse: { status: 507, reason: 'over quota' } }\n\
+    if (input.index?.summary === 'mapped') return { ok: true, set: { title: 'x' } }\n\
+    return { ok: true, set: { color_hint: 'x' } }\n\
+})\n";
+
+/// U5 (spec 9.5): the `set` of a `beforeWrite` hook adds a column that the entry does not map; a refusal with 507 is 507
+/// `dav_hook_refused`; a `set` of a mapped column is a failed hook (500). No refused write makes a row. A write that the
+/// rule refuses runs no hook: Bob's PUT to Home and his DELETE in Home are 403 `need-privileges`, not the 500 of the
+/// throwing hook; the twins, Ann's PUT of the same text and her DELETE, run the hook (500) and change nothing.
+#[test]
+fn hooks_add_columns_and_refuse() {
+    let dav = DavApp::start_edited(
+        |app| {
+            replace_in(
+                app,
+                "packages/calendar/schema.ts",
+                "        updated: date(),\n",
+                "        updated: date(),\n        color_hint: text(),\n",
+            );
+            replace_in(
+                app,
+                "packages/calendar/migrations/0001_init.sql",
+                "ON DELETE CASCADE,\n    \"dav_name\" TEXT,",
+                "ON DELETE CASCADE,\n    \"color_hint\" TEXT,\n    \"dav_name\" TEXT,",
+            );
+            append_to(app, "packages/calendar/server/index.ts", WRITE_HOOK);
+        },
+        &[],
+    );
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let answer = put(&client, &object(ann, &seeded.work, "new.ics"), &fixture("u01-new.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    assert_eq!(event_named(&dav, ann, &seeded.work, "new.ics").map(|row| row["color_hint"].clone()), Some(json!("x")));
+    let answer = put(&client, &object(ann, &seeded.work, "quota.ics"), &fixture("u05-quota.ics"), &[]);
+    assert_eq!(answer.status, 507, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_hook_refused"), "{}", shown(&answer));
+    let answer = put(&client, &object(ann, &seeded.work, "mapped.ics"), &fixture("u05-mapped.ics"), &[]);
+    assert_eq!(answer.status, 500, "{}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.work, "quota.ics").is_none() && event_named(&dav, ann, &seeded.work, "mapped.ics").is_none());
+
+    let bob = dav.client(BOB);
+    let answer = put(&bob, &object(&seeded.bob, &seeded.home, "b.ics"), &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
+    let answer = put(&client, &object(ann, &seeded.home, "b.ics"), &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 500, "the hook runs for an allowed PUT: {}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.home, "b.ics").is_none());
+    let answer = bob.send("DELETE", &object(&seeded.bob, &seeded.home, "home-dst-series.ics"), &[], b"");
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    let answer = client.send("DELETE", &object(ann, &seeded.home, "home-dst-series.ics"), &[], b"");
+    assert_eq!(answer.status, 500, "the hook runs for an allowed DELETE: {}", shown(&answer));
+    assert_eq!(event(&dav, ann, &seeded.dst_series).map(|row| row["deleted_at"].clone()), Some(Value::Null));
+}
+
+/// U6 (S4; Review Focus 3): Bob, a reader of Home, cannot PUT to it, DELETE in it, or MOVE or COPY an event into it (403
+/// `need-privileges`, no change).
+/// The twins: Bob's PUT to his own calendar and Ann's PUT to Bob's calendar (she is a writer member) pass.
+#[test]
+fn a_reader_cannot_write() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let bob_client = dav.client(BOB);
+    let answer = put(&bob_client, &object(bob, &seeded.home, "b.ics"), &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.home, "b.ics").is_none());
+    let answer = bob_client.send("DELETE", &object(bob, &seeded.home, "home-dst-series.ics"), &[], b"");
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
+    assert_eq!(event(&dav, ann, &seeded.dst_series).map(|row| row["deleted_at"].clone()), Some(Value::Null));
+    let into_home = object(bob, &seeded.home, "moved.ics");
+    for method in ["MOVE", "COPY"] {
+        let answer = bob_client.send(method, &object(bob, &seeded.bob_cal, "bob-event.ics"), &[("Destination", &into_home)], b"");
+        assert_eq!(answer.status, 403, "{method}: {}", shown(&answer));
+        assert!(answer.xml().contains("need-privileges"), "{method}: {}", shown(&answer));
+    }
+    assert!(event_named(&dav, ann, &seeded.home, "moved.ics").is_none(), "nothing goes into Home");
+
+    let answer = put(&bob_client, &object(bob, &seeded.bob_cal, "b.ics"), &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let answer = put(&dav.client(ANN), &object(ann, &seeded.bob_cal, "a.ics"), &fixture("u01-new.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    assert!(event_named(&dav, bob, &seeded.bob_cal, "a.ics").is_some());
+}
+
+/// U7 (spec 16.1; RFC 4918 sections 9.8, 9.9): a DELETE with the current `If-Match` is 204 and the object is gone; a
+/// MOVE of an event from Work to Home is 201 and the row is in Home; a COPY into the same calendar is 409
+/// `no-uid-conflict`; a MOVE to the file tree is 502.
+#[test]
+fn delete_move_and_copy() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = object(ann, &seeded.work, "new.ics");
+    let bytes = fixture("u01-new.ics");
+    assert_eq!(put(&client, &path, &bytes, &[]).status, 201);
+    let answer = client.send("DELETE", &path, &[("If-Match", "\"00000000000000000000000000000000\"")], b"");
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    let answer = client.send("DELETE", &path, &[("If-Match", &etag_of(&bytes))], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let answer = client.send("GET", &path, &[], b"");
+    assert_eq!(answer.status, 404, "{}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.work, "new.ics").is_none(), "the name is free");
+
+    let destination = object(ann, &seeded.home, "moved.ics");
+    let answer = client.send("MOVE", &object(ann, &seeded.work, "work-series.ics"), &[("Destination", &destination)], b"");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let moved = event(&dav, ann, &seeded.series).unwrap_or_else(|| panic!("no row"));
+    assert_eq!((&moved["calendar"], &moved["dav_name"]), (&json!(seeded.home), &json!("moved.ics")));
+
+    let copy_to = object(ann, &seeded.work, "copy.ics");
+    let answer = client.send("COPY", &object(ann, &seeded.work, "work-allday.ics"), &[("Destination", &copy_to)], b"");
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(answer.xml().contains(":no-uid-conflict>"), "{}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.work, "copy.ics").is_none());
+    let copy_to = object(ann, &seeded.home, "copy.ics");
+    let answer = client.send("COPY", &object(ann, &seeded.work, "work-allday.ics"), &[("Destination", &copy_to)], b"");
+    assert_eq!(answer.status, 201, "the twin, a COPY to another calendar: {}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.home, "copy.ics").is_some());
+
+    let files = format!("/dav/files/{ann}/drive/Documents/x.ics");
+    let answer = client.send("MOVE", &object(ann, &seeded.work, "work-todo.ics"), &[("Destination", &files)], b"");
+    assert_eq!(answer.status, 502, "{}", shown(&answer));
+    assert_eq!(event(&dav, ann, &seeded.todo).map(|row| row["calendar"].clone()), Some(json!(seeded.work)));
+}
+
+/// U8 (ruling P4): the name of a soft-deleted row can be used again. A DAV DELETE (the mark and no name) and then a PUT
+/// to the same name: 201. A web delete (the mark, the name kept) and then a PUT to that name: 201, and the old row loses
+/// its name in the same write.
+#[test]
+fn a_soft_deleted_href_can_be_used_again() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = object(ann, &seeded.work, "work-allday.ics");
+    let answer = client.send("DELETE", &path, &[], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let old = event(&dav, ann, &seeded.allday).unwrap_or_else(|| panic!("the row stays, with the mark"));
+    assert!(old["deleted_at"].is_i64() && old["dav_name"].is_null(), "{old}");
+    let answer = put(&client, &path, &fixture("u02-pass.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+
+    let now = 1_784_000_000_000_i64;
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": seeded.series, "set": { "deleted_at": now } }]));
+    assert_eq!(event(&dav, ann, &seeded.series).map(|row| row["dav_name"].clone()), Some(json!("work-series.ics")));
+    let path = object(ann, &seeded.work, "work-series.ics");
+    let answer = put(&client, &path, &fixture("u01-new.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    assert_eq!(event(&dav, ann, &seeded.series).map(|row| row["dav_name"].clone()), Some(Value::Null));
+    assert_eq!(
+        event_named(&dav, ann, &seeded.work, "work-series.ics").map(|row| row["ical_uid"].clone()),
+        Some(json!("u1-new@example.test"))
+    );
+}

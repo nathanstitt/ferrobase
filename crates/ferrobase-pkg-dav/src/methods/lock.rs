@@ -133,16 +133,40 @@ pub(crate) fn written(path: &DavPath, resource: &Resource) -> Written {
             _ => none(),
         },
         Resource::FileEntryRoot(entry) => Written::folder(path, entry, None),
-        // A calendar has its row key, so that a lock of its row at any path covers it.
+        // A calendar and a calendar object have their row key, so that a lock of the row at any path covers it.
         Resource::Calendar(calendar) => Written { target: none().target.with_row(&calendar.props_key()), ..none() },
+        Resource::CalObject(calendar, row) => match text_of(row, "id") {
+            Some(id) => Written { target: none().target.with_row(&format!("{}:{id}", calendar.entry.name)), ..none() },
+            None => none(),
+        },
         _ => none(),
     }
+}
+
+/// The calendar of a calendar object at `path` (an object or a new name in it): a write that binds or unbinds a member in
+/// it. `None` for another resource.
+fn calendar_parent(path: &DavPath, resource: &Resource) -> Option<Written> {
+    let calendar = match resource {
+        Resource::CalObject(calendar, _) => calendar,
+        Resource::Missing { parent: Some(parent) } => match parent.as_ref() {
+            Resource::Calendar(calendar) => calendar,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let DavPath::CalObject { user, entry, parent, .. } = path else { return None };
+    let path = DavPath::Calendar { user: user.clone(), entry: entry.clone(), parent: parent.clone() };
+    let target = LockTarget::at(&lock_path(&path)).with_row(&calendar.props_key());
+    Some(Written { target, entry: None, from: None, skip: 0, root_owner: None, always: false })
 }
 
 /// The folder of `resource` at `path` (a bind or an unbind changes it, RFC 4918 section 7.4): the path with no last
 /// name, and the row of the folder. For a row, the folder is its `parent` (a row of another user for a shared root);
 /// for a missing name, the folder that the resolve found. `None` for a path with no names.
 pub(crate) fn written_parent(path: &DavPath, resource: &Resource) -> Option<Written> {
+    if let Some(calendar) = calendar_parent(path, resource) {
+        return Some(calendar);
+    }
     let parent_path = parent_path(path)?;
     match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => match text_of(row, &entry.parent) {
@@ -290,10 +314,12 @@ pub(crate) fn parent_path(path: &DavPath) -> Option<DavPath> {
     Some(DavPath::Files { user: user.clone(), entry: entry.clone(), names: above.to_vec() })
 }
 
-/// The ETag of `resource` at `path`, for the entity tags of the `If` header: a file with a stored file has one.
+/// The ETag of `resource` at `path`, for the entity tags of the `If` header: a file with a stored file and a calendar
+/// object have one.
 pub(crate) fn etag_pair(path: &DavPath, resource: &Resource) -> Option<(String, String)> {
     match resource {
         Resource::File(_, _, Some(record)) => Some((lock_path(path), etag_of(record))),
+        Resource::CalObject(calendar, row) => Some((lock_path(path), crate::object::stored_etag(&calendar.entry, row))),
         _ => None,
     }
 }

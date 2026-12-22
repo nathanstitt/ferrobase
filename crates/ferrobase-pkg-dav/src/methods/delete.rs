@@ -87,6 +87,9 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
     if let Resource::Calendar(calendar) = target.resource {
         return delete_calendar(target, headers, calendar).await;
     }
+    if let Resource::CalObject(..) = target.resource {
+        return crate::object::delete::delete(target, headers).await;
+    }
     let (entry, row, folder) = match target.resource {
         Resource::File(entry, row, _) => (entry, row.clone(), false),
         Resource::Folder(entry, row) => (entry, row.clone(), true),

@@ -317,7 +317,8 @@ impl LiveProps for Live<'_> {
             }
             Resource::FileHome | Resource::CardHome | Resource::FileEntryRoot(_) | Resource::Inbox | Resource::Outbox => dav(&HOME_NAMES),
             Resource::Calendar(_) => crate::caldav::props::calendar_names(),
-            Resource::Missing { .. } => Vec::new(),
+            // The properties of a calendar object come with its GET (Task 6).
+            Resource::CalObject(..) | Resource::Missing { .. } => Vec::new(),
         }
     }
 
@@ -367,7 +368,7 @@ impl LiveProps for Live<'_> {
             Resource::Outbox => home(local, "Outbox"),
             Resource::CardHome => home(local, "Contacts"),
             Resource::FileEntryRoot(entry) => home(local, &entry.name),
-            Resource::Missing { .. } => None,
+            Resource::CalObject(..) | Resource::Missing { .. } => None,
         }
     }
 }

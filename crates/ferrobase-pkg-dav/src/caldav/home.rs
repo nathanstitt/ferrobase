@@ -15,6 +15,7 @@ use crate::caldav::entry::CalendarEntryTyped;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::mapping::Mapping;
+use crate::object::{ObjectEntry, object_named};
 use crate::resolve::{Resource, blocking, read_error, text_of};
 use crate::state::DavState;
 
@@ -48,6 +49,14 @@ impl CalendarRef {
     #[must_use]
     pub fn props_key(&self) -> String {
         format!("{}:{}", self.entry.name, self.parent_id)
+    }
+
+    /// The zone of the `timezone` column: the zone of a floating time (spec 14.5). `None` for no column, no value or a
+    /// name that is no IANA zone (UTC).
+    #[must_use]
+    pub fn zone(&self) -> Option<chrono_tz::Tz> {
+        let column = self.entry.parent.timezone.as_ref()?;
+        text_of(&self.row, column)?.parse().ok()
     }
 }
 
@@ -181,6 +190,33 @@ pub(crate) async fn resolve_calendar(
         Ok(Resource::Missing { parent: None })
     })
     .await
+}
+
+/// The resource of the object path `<entry>/<segment>/<name>` of `user`: the live object row at `name` of the calendar of
+/// the path (read as the user, ruling P4), else a missing resource whose parent is the calendar, else (no calendar) a
+/// missing resource with no parent.
+///
+/// # Errors
+/// 507 `dav_row_too_large` (P7); 503 for a stopped read; 500 for a fault of the storage or a context with no data parts.
+pub(crate) async fn resolve_object(
+    state: &DavState,
+    user: &VerifiedUser,
+    mapping: &Mapping,
+    entry: &str,
+    segment: &str,
+    name: &str,
+) -> Result<Resource, DavError> {
+    let Resource::Calendar(calendar) = resolve_calendar(state, user, mapping, entry, segment).await? else {
+        return Ok(Resource::Missing { parent: None });
+    };
+    let objects = ObjectEntry::of_calendar(&calendar.entry);
+    let data = data_of(state, user)?;
+    let (parent, name) = (calendar.parent_id.clone(), name.to_string());
+    let row = blocking(move || object_named(&data, &objects, &parent, &name)).await?;
+    Ok(match row {
+        Some(row) => Resource::CalObject(calendar, row),
+        None => Resource::Missing { parent: Some(Box::new(Resource::Calendar(calendar))) },
+    })
 }
 
 /// The keys of `user` whose private segment of `entry` is `segment` and whose row is not a calendar of the home now

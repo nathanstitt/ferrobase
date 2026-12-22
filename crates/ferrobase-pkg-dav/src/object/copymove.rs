@@ -1,0 +1,284 @@
+//! `COPY` and `MOVE` of a calendar object (spec 14.4, 16.1; RFC 4918 sections 9.8 and 9.9; ruling 9).
+//!
+//! The target is an object path of the same user and the same entry: a path of another entry or outside the calendars is
+//! 502 `dav_cross_entry`, a path of another user 403 `dav_bad_destination`, the path of the source 403 `dav_same_target`,
+//! and a path whose calendar the user cannot read or that is missing 409 `dav_parent_missing`.
+//!
+//! - A COPY is a PUT of the stored text of the source into the target calendar ([`super::put`]): the check of the codec,
+//!   the UID check, the locks, the rule, the `beforeWrite` hook and the write. A COPY into the calendar of the source is
+//!   409 `no-uid-conflict` with the href of the source: the copy would have the UID of the source.
+//! - A MOVE updates `parent` and `href` of the row with the row version. The rule of the update as the user and
+//!   `can_create` of the row in the target calendar hold (403 `need-privileges`), the UID is free in the target calendar
+//!   (409 `no-uid-conflict`), the locks of the source, the target and the two calendars pass, the `beforeWrite` hook of
+//!   the target and the `beforeDelete` hook of a replaced row pass. The UID check runs again under the gate of the write
+//!   (S22). A stale row is read and checked again one time, then 409.
+//!
+//! With `Overwrite: F` a row at the target is 412; with `Overwrite: T` the row is removed in the same transaction, with
+//! the checks of a DELETE. The answer is 201, or 204 when a row was replaced.
+
+use axum::body::Body;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use ferrobase_data::{Row, Value};
+use ferrobase_packages::package_data::{DataError, DataOp};
+use serde_json::{Map, Value as Json, json};
+
+use super::delete::{ObjectRemoval, removal};
+use super::put::{Mode, Place, Store, check_text, other_of_uid, uid_conflict};
+use super::{ObjectEntry, PutOutcome, deleted_holders};
+use crate::dead_props::DeadProps;
+use crate::error::DavError;
+use crate::files::{allowed, id_of, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
+use crate::hooks::{HookEvent, KIND_CALENDARS, call_hook};
+use crate::locks::{LockTarget, lock_path};
+use crate::methods::{Target, lock};
+use crate::path::DavPath;
+use crate::resolve::{blocking, resolve, text_of};
+
+/// 502 `dav_cross_entry`.
+fn cross_entry() -> DavError {
+    refusal(502, "dav_cross_entry")
+}
+
+/// 409 `dav_parent_missing`.
+fn parent_missing() -> DavError {
+    refusal(409, "dav_parent_missing")
+}
+
+/// The answer of a COPY (`moved` false) or a MOVE of the calendar object of `target` to `destination`.
+///
+/// # Errors
+/// As the module says; 503 and 500 for the reads and the writes.
+pub async fn copy_or_move(
+    target: &Target<'_>,
+    headers: &HeaderMap,
+    destination: DavPath,
+    overwrite: bool,
+    moved: bool,
+) -> Result<Response, DavError> {
+    let source = Place::of(target.path, target.resource)?;
+    let entry = ObjectEntry::of_calendar(&source.calendar().entry);
+    let (
+        DavPath::CalObject { user: own, entry: name, parent: segment, href },
+        DavPath::CalObject { parent: source_segment, href: source_href, .. },
+    ) = (&destination, target.path)
+    else {
+        return Err(cross_entry());
+    };
+    if *name != entry.name {
+        return Err(cross_entry());
+    }
+    if own != target.user.id.as_str() {
+        return Err(refusal(403, "dav_bad_destination"));
+    }
+    if segment == source_segment && href == source_href {
+        return Err(refusal(403, "dav_same_target"));
+    }
+    let outcome = if moved {
+        move_object(target, headers, &entry, &destination, overwrite).await?
+    } else {
+        copy_object(target, headers, &entry, &source, &destination, overwrite).await?
+    };
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = match outcome {
+        PutOutcome::Created { .. } => StatusCode::CREATED,
+        PutOutcome::Replaced { .. } => StatusCode::NO_CONTENT,
+    };
+    Ok(response)
+}
+
+/// The place of `destination`, read as the user: 409 `dav_parent_missing` with no calendar that the user reads.
+async fn place_of(target: &Target<'_>, destination: &DavPath) -> Result<Place, DavError> {
+    let resource = resolve(target.state, target.user, target.mapping, destination).await?;
+    Place::of(destination, &resource).map_err(|_| parent_missing())
+}
+
+/// The COPY of the object of `source` to `destination` (a PUT of its stored text).
+async fn copy_object(
+    target: &Target<'_>,
+    headers: &HeaderMap,
+    entry: &ObjectEntry,
+    source: &Place,
+    destination: &DavPath,
+    overwrite: bool,
+) -> Result<PutOutcome, DavError> {
+    let row = source.row().ok_or_else(crate::resolve::not_found)?;
+    let mut place = place_of(target, destination).await?;
+    if place.calendar().parent_id == source.calendar().parent_id {
+        return Err(uid_conflict(target, entry, source, row));
+    }
+    let raw = entry.raw_of(row).to_string();
+    // A row of the web app has no stored text; the text built from its index comes with Task 6.
+    if raw.is_empty() {
+        return Err(DavError::NotImplemented);
+    }
+    let new_id = new_row_id(target.state)?;
+    let checked = check_text(target, entry, place.calendar(), raw, &new_id).await?;
+    let store = Store { target, entry, headers, mode: Mode::Copy { overwrite }, new_id };
+    for attempt in 0..2 {
+        if attempt > 0 {
+            place = place_of(target, destination).await?;
+        }
+        if let Some(outcome) = store.attempt(&place, &checked, Vec::new()).await? {
+            return Ok(outcome);
+        }
+    }
+    Err(refusal(409, "conflict"))
+}
+
+/// The MOVE of the object of `target` to `destination`: one try after the first stale row.
+async fn move_object(
+    target: &Target<'_>,
+    headers: &HeaderMap,
+    entry: &ObjectEntry,
+    destination: &DavPath,
+    overwrite: bool,
+) -> Result<PutOutcome, DavError> {
+    let mut source_resource = target.resource.clone();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            source_resource = resolve(target.state, target.user, target.mapping, target.path).await?;
+        }
+        let source = Place::of(target.path, &source_resource)?;
+        let place = place_of(target, destination).await?;
+        let mover = Mover { target, headers, entry, overwrite };
+        if let Some(outcome) = mover.attempt(&source, &place).await? {
+            return Ok(outcome);
+        }
+    }
+    Err(refusal(409, "conflict"))
+}
+
+/// The parts of one MOVE.
+struct Mover<'a> {
+    target: &'a Target<'a>,
+    headers: &'a HeaderMap,
+    entry: &'a ObjectEntry,
+    overwrite: bool,
+}
+
+impl Mover<'_> {
+    /// One try of the MOVE of the row of `source` to `place`: the outcome, or `None` for a stale row.
+    async fn attempt(&self, source: &Place, place: &Place) -> Result<Option<PutOutcome>, DavError> {
+        let Target { state, user, mapping, .. } = *self.target;
+        let entry = self.entry;
+        let row = source.row().ok_or_else(crate::resolve::not_found)?;
+        let id = id_of(row)?;
+        let existing = place.row();
+        if existing.is_some() && !self.overwrite {
+            return Err(DavError::Status { status: 412, precondition: None, code: "precondition_failed" });
+        }
+        let uid_column = entry.map.index.get("uid").ok_or_else(crate::auth::server_error)?;
+        let uid = text_of(row, uid_column).unwrap_or_default().to_string();
+        let mut own = vec![id.clone()];
+        own.extend(existing.map(id_of).transpose()?);
+        let parent = place.calendar().parent_id.clone();
+        if !uid.is_empty() {
+            let (data, read_entry, read_parent, read_uid, read_own) =
+                (user_data(state, user)?, entry.clone(), parent.clone(), uid.clone(), own.clone());
+            if let Some(other) = blocking(move || other_of_uid(&data, &read_entry, &read_parent, &read_uid, &read_own)).await? {
+                return Err(uid_conflict(self.target, entry, place, &other));
+            }
+        }
+        // The lock check (spec 13.4): the source and its calendar (an unbind), the target and its calendar (a bind).
+        let mut writes = vec![lock::written(self.target.path, &source.resource)];
+        writes.extend(lock::written_parent(self.target.path, &source.resource));
+        writes.push(lock::written(&place.path, &place.resource));
+        writes.extend(lock::written_parent(&place.path, &place.resource));
+        let mut etags: Vec<(String, String)> = lock::etag_pair(self.target.path, &source.resource).into_iter().collect();
+        etags.extend(lock::etag_pair(&place.path, &place.resource));
+        let checked = lock::check(self.target, self.headers, writes, &etags).await?;
+        let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
+        let (name, _) = place.name_and_segment();
+        let mut set =
+            Row::from([(entry.map.parent.clone(), Value::Text(parent.clone())), (entry.map.href.clone(), Value::Text(name.to_string()))]);
+        self.check_rule(&id, row, &set).await?;
+        let replaced: Option<ObjectRemoval> = match existing {
+            Some(existing) => Some(removal(self.target, entry, existing).await?),
+            None => None,
+        };
+        let index: Map<String, Json> = entry
+            .map
+            .index
+            .iter()
+            .map(|(key, column)| {
+                ((*key).to_string(), row.get(column).map_or(Json::Null, |value| serde_json::to_value(value).unwrap_or(Json::Null)))
+            })
+            .collect();
+        let shown: Map<String, Json> =
+            set.iter().map(|(column, value)| (column.clone(), serde_json::to_value(value).unwrap_or(Json::Null))).collect();
+        let input = json!({
+            "kind": KIND_CALENDARS,
+            "entry": entry.name,
+            "user": user.id.as_str(),
+            "resource": id,
+            "create": false,
+            "index": index,
+            "set": shown,
+        });
+        let answer = call_hook(state, mapping, &entry.package, HookEvent::BeforeWrite, input, &user.user()).await?;
+        set.extend(answer.set.into_iter().map(|(key, value)| (key, Value::from_json(value))));
+        let mut ops = Vec::new();
+        match &replaced {
+            Some(replaced) => ops.push(replaced.op.clone()),
+            None => {
+                let (data, holders_entry, holders_parent, holders_name) =
+                    (user_data(state, user)?, entry.clone(), parent.clone(), name.to_string());
+                let holders = blocking(move || deleted_holders(&data, &holders_entry, &holders_parent, &holders_name)).await?;
+                for holder in &holders {
+                    ops.push(DataOp::Update {
+                        collection: entry.map.collection.clone(),
+                        id: id_of(holder)?,
+                        set: Row::from([(entry.map.href.clone(), Value::Null)]),
+                        version: version_of(holder),
+                    });
+                }
+            }
+        }
+        ops.push(DataOp::Update { collection: entry.map.collection.clone(), id: id.clone(), set, version: version_of(row) });
+        let key = replaced.as_ref().map(|replaced| replaced.key.clone());
+        let (data, write_entry) = (user_data(state, user)?, entry.clone());
+        let gate = state.objects.lock().await;
+        let written = blocking(move || {
+            if !uid.is_empty()
+                && let Some(other) = other_of_uid(&data, &write_entry, &parent, &uid, &own)?
+            {
+                return Ok(Err(other));
+            }
+            Ok(Ok(data.batch_also(ops, move |tx| {
+                if let Some(key) = &key {
+                    DeadProps::delete_resource_in(tx, key)?;
+                }
+                Ok(Ok::<(), ()>(()))
+            })))
+        })
+        .await?;
+        drop(gate);
+        match written {
+            Err(other) => Err(uid_conflict(self.target, entry, place, &other)),
+            Ok(Ok(_)) => {
+                let to = LockTarget::at(&lock_path(&place.path)).with_row(&entry.props_key(&id));
+                state.locks.moved(&removed, Some(&to));
+                Ok(Some(match replaced {
+                    Some(_) => PutOutcome::Replaced { etag: String::new() },
+                    None => PutOutcome::Created { etag: String::new() },
+                }))
+            }
+            Ok(Err(DataError::Stale)) => Ok(None),
+            Ok(Err(error)) => Err(write_refusal(&error)),
+        }
+    }
+
+    /// 403 `need-privileges` unless the user may update the row `row` (`id`) with `set` and may create it in the target
+    /// calendar (the row with the columns of `set`).
+    async fn check_rule(&self, id: &str, row: &Row, set: &Row) -> Result<(), DavError> {
+        let Target { state, user, .. } = *self.target;
+        let (data, collection, id, set) = (user_data(state, user)?, self.entry.map.collection.clone(), id.to_string(), set.clone());
+        let mut created = row.clone();
+        created.extend(set.clone());
+        let permitted =
+            blocking(move || Ok(allowed(data.can_update(&collection, &id, &set))? && allowed(data.can_create(&collection, &created))?))
+                .await?;
+        if permitted { Ok(()) } else { Err(need_privileges()) }
+    }
+}

@@ -29,6 +29,10 @@ pub struct DavState {
     /// The gate of a MKCALENDAR: the second count of the calendar limit (P12) and the insert run under it, so two
     /// requests cannot both pass the limit (Task 3 fix round 1, S20).
     pub new_calendars: tokio::sync::Mutex<()>,
+    /// The gate of an object write: the second UID check of a PUT, a COPY or a MOVE and its write run under it, so two
+    /// writes of one UID at two hrefs cannot both pass (S22). The also step of a write cannot read a collection (the
+    /// scope of the package), so the check cannot run in its transaction (the ruling of S20).
+    pub objects: tokio::sync::Mutex<()>,
     /// The context that the binary gave the package.
     pub cx: Arc<PackageContext>,
 }
@@ -47,6 +51,7 @@ impl DavState {
             walks: Walks::default(),
             moves: tokio::sync::Mutex::new(()),
             new_calendars: tokio::sync::Mutex::new(()),
+            objects: tokio::sync::Mutex::new(()),
             cx: cx.clone(),
         }
     }

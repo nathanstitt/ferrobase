@@ -36,6 +36,8 @@ pub enum Resource {
     CalHome,
     /// A calendar of the home of the user (boxed: it is the largest kind).
     Calendar(Box<CalendarRef>),
+    /// A live calendar object that the user reads: its calendar and its row (spec 10.1, 12; ruling P4).
+    CalObject(Box<CalendarRef>, Row),
     /// The scheduling inbox of the user (its members come with dav-5).
     Inbox,
     /// The scheduling outbox of the user.
@@ -59,10 +61,10 @@ pub enum Resource {
 }
 
 impl Resource {
-    /// True for a resource that is a collection: each kind but a file and a missing resource.
+    /// True for a resource that is a collection: each kind but a file, a calendar object and a missing resource.
     #[must_use]
     pub fn is_collection(&self) -> bool {
-        !matches!(self, Resource::File(..) | Resource::Missing { .. })
+        !matches!(self, Resource::File(..) | Resource::CalObject(..) | Resource::Missing { .. })
     }
 }
 
@@ -152,10 +154,12 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
             blocking(move || walk.resource(&names)).await
         }
         DavPath::Calendar { entry, parent, .. } => crate::caldav::home::resolve_calendar(state, user, mapping, entry, parent).await,
+        DavPath::CalObject { entry, parent, href, .. } => {
+            crate::caldav::home::resolve_object(state, user, mapping, entry, parent, href).await
+        }
         DavPath::Inbox { .. } => Ok(Resource::Inbox),
         DavPath::Outbox { .. } => Ok(Resource::Outbox),
-        // The objects of a calendar, the address books and the items of the inbox come in later tasks and in dav-4 and
-        // dav-5.
+        // The address books and the items of the inbox come in dav-4 and dav-5.
         _ => Ok(Resource::Missing { parent: None }),
     }
 }

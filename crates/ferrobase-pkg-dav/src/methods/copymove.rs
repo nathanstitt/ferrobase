@@ -82,6 +82,12 @@ struct Request<'a> {
 }
 
 async fn run(target: &Target<'_>, headers: &HeaderMap, method: Method) -> Result<Response, DavError> {
+    if let Resource::CalObject(..) = target.resource {
+        let overwrite = overwrite(headers)?;
+        let path = destination_path(headers, &target.mapping.roots())?;
+        let moved = method == Method::Move;
+        return crate::object::copymove::copy_or_move(target, headers, path, overwrite, moved).await;
+    }
     let (entry, _, folder) = source_of(target.resource, method)?;
     let DavPath::Files { names: source_names, .. } = target.path else { return Err(not_this(method)) };
     let deep = depth(headers, method, folder)?;
@@ -163,6 +169,21 @@ fn overwrite(headers: &HeaderMap) -> Result<bool, DavError> {
 /// another host; 502 `dav_cross_entry` for a path outside the file tree or in another entry; 403 `dav_bad_destination`
 /// for a path in the tree of another user or the root folder of the entry.
 pub(crate) fn destination(headers: &HeaderMap, roots: &[String], entry: &FileEntry, own: &str) -> Result<DavPath, DavError> {
+    let parsed = destination_path(headers, roots)?;
+    match &parsed {
+        DavPath::Files { entry: name, .. } if *name != entry.name => Err(cross_entry()),
+        DavPath::Files { user, names, .. } if user != own || names.is_empty() => Err(refusal(403, "dav_bad_destination")),
+        DavPath::Files { .. } => Ok(parsed),
+        _ => Err(cross_entry()),
+    }
+}
+
+/// The parsed path of the `Destination` header, of any kind (the checks of [`destination`] before its file checks).
+///
+/// # Errors
+/// 400 `dav_bad_destination` for no header, a value that is no URL or path, or a bad segment; 502 `dav_cross_host` for
+/// another host; 502 `dav_cross_entry` for a path outside each root of `dav`.
+pub(crate) fn destination_path(headers: &HeaderMap, roots: &[String]) -> Result<DavPath, DavError> {
     let Some(value) = headers.get("destination").and_then(|value| value.to_str().ok()).map(str::trim) else {
         return Err(bad_destination());
     };
@@ -189,12 +210,7 @@ pub(crate) fn destination(headers: &HeaderMap, roots: &[String], entry: &FileEnt
         return Err(cross_entry());
     }
     let Some((_, parsed)) = parse(path, roots) else { return Err(bad_destination()) };
-    match &parsed {
-        DavPath::Files { entry: name, .. } if *name != entry.name => Err(cross_entry()),
-        DavPath::Files { user, names, .. } if user != own || names.is_empty() => Err(refusal(403, "dav_bad_destination")),
-        DavPath::Files { .. } => Ok(parsed),
-        _ => Err(cross_entry()),
-    }
+    Ok(parsed)
 }
 
 impl Request<'_> {

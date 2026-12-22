@@ -44,6 +44,9 @@ pub struct CalIndex {
     pub component: String,
     /// The UID.
     pub uid: String,
+    /// True when the walk of a series with an end reached `maxSeriesInstances`: `recurrenceEnd` is then a bound. The
+    /// caller writes the `warn` line `dav_series_walk_cut` with the entry and the row id (ruling 13).
+    pub walk_cut: bool,
 }
 
 /// One date or date-time value in its zone. A DATE is in UTC: an all-day event is indexed from 00:00 UTC.
@@ -231,7 +234,7 @@ pub fn index_of(ical: &ICalendar, zones: &Zones, ctx: &IndexCtx) -> Result<CalIn
         None => None,
     };
     let base = if masters.is_empty() { reader.base(master, todo)? } else { master_base };
-    let (start, end, recurrence_end) = match (masters.is_empty(), base) {
+    let (start, end, recurrence_end, walk_cut) = match (masters.is_empty(), base) {
         (false, Some(base)) => {
             let series = Series { reader: &reader, master, base, overrides: &overrides, max: ctx.max_series_instances };
             series.span(rrule)?
@@ -241,7 +244,7 @@ pub fn index_of(ical: &ICalendar, zones: &Zones, ctx: &IndexCtx) -> Result<CalIn
             let own = base.map_or((0, 0), |(start, length)| (start.instant(), length.end(&start)));
             let first = overrides.iter().min_by_key(|item| item.start).map_or(own, |item| (item.start, item.end));
             let last = overrides.iter().map(|item| item.end).max();
-            (first.0, first.1, last)
+            (first.0, first.1, last, false)
         }
     };
 
@@ -263,7 +266,7 @@ pub fn index_of(ical: &ICalendar, zones: &Zones, ctx: &IndexCtx) -> Result<CalIn
     values.insert("recurrenceEnd", recurrence_end.map_or(Value::Null, |at| json!(at)));
     let due = if todo { reader.prop(master, &ICalendarProperty::Due)? } else { None };
     values.insert("due", due.map_or(Value::Null, |due| json!(due.instant())));
-    Ok(CalIndex { values: IndexValues(values), component: component.to_string(), uid })
+    Ok(CalIndex { values: IndexValues(values), component: component.to_string(), uid, walk_cut })
 }
 
 /// The instances of a master with its overrides.
@@ -276,8 +279,8 @@ struct Series<'a> {
 }
 
 impl Series<'_> {
-    /// `start` and `end` of the first instance, and `recurrenceEnd`.
-    fn span(&self, rrule: Option<&ICalendarRecurrenceRule>) -> Result<(i64, i64, Option<i64>), DavError> {
+    /// `start` and `end` of the first instance, `recurrenceEnd`, and true when the walk of a series with an end was cut.
+    fn span(&self, rrule: Option<&ICalendarRecurrenceRule>) -> Result<(i64, i64, Option<i64>, bool), DavError> {
         let (start, length) = self.base;
         let exdates: BTreeSet<i64> =
             self.reader.list(self.master, &ICalendarProperty::Exdate)?.iter().map(|(when, _)| when.instant()).collect();
@@ -299,11 +302,6 @@ impl Series<'_> {
                     NaiveDate::from_ymd_opt(2100, 12, 31).and_then(|day| day.and_hms_opt(23, 59, 59)).ok_or_else(invalid_data)?;
                 let starts = local_starts(start.local, &rule.to_string(), &start.zone, walk_end, walk)?;
                 if starts.cut && has_end {
-                    tracing::warn!(
-                        event = "dav_series_walk_cut",
-                        walk,
-                        "a series has more instances than maxSeriesInstances: its recurrenceEnd is a bound"
-                    );
                     cut_end = Some(match &rule.until {
                         Some(until) => Some(length.end(&start.at(local_until(until, &start.zone)?))),
                         None => None,
@@ -340,7 +338,7 @@ impl Series<'_> {
             Some(Some(bound)) => candidates().map(|(_, end)| end).chain(Some(bound)).max(),
             None => candidates().map(|(_, end)| end).max(),
         };
-        Ok((first.0, first.1, recurrence_end))
+        Ok((first.0, first.1, recurrence_end, cut_end.is_some()))
     }
 }
 
