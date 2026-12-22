@@ -247,9 +247,21 @@ impl MailServer {
 
     /// [`MailServer::deliver_fixture`] with the verdict `verdict` (for example `virus`) on the copy.
     pub fn deliver_fixture_as(&self, user: &str, fixture: &str, verdict: &str) -> String {
+        self.store_fixture(user, fixture, &format!("verdict={verdict}"))
+    }
+
+    /// Stores the fixture file `fixture` as a draft of `user` in the Drafts folder of the personal mailbox of `user` (the
+    /// query `direction=draft` of the test route); gives the id of the message.
+    pub fn draft_fixture(&self, user: &str, fixture: &str) -> String {
+        self.store_fixture(user, fixture, "direction=draft")
+    }
+
+    /// `POST /api/mailproto/_test/deliver/{user}?{query}` with the bytes of the fixture file `fixture`; gives the id of
+    /// the one copy.
+    fn store_fixture(&self, user: &str, fixture: &str, query: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-mailproto/tests/fixtures").join(fixture);
         let raw = std::fs::read(&path).unwrap_or_else(|error| panic!("the fixture {}: {error}", path.display()));
-        let url = format!("{}/api/mailproto/_test/deliver/{user}?verdict={verdict}", self.url());
+        let url = format!("{}/api/mailproto/_test/deliver/{user}?{query}", self.url());
         let answer = answer_of(ureq::post(&url).timeout(HANG_GUARD).send_bytes(&raw), &url);
         assert_eq!(answer.status, 200, "{}", answer.body);
         let messages = answer.json()["messages"].as_array().cloned().unwrap_or_default();
@@ -303,6 +315,14 @@ impl MailServer {
             assert_eq!(ready["t"], "ready", "{ready}");
             client.write("write", ops).await
         })
+    }
+
+    /// Gives `user` the role `role` in `mailbox` with a `members` row (the id is the test id of `key`), written by the
+    /// manager `manager` through sync.
+    pub fn add_member(&self, manager: &Session, key: &str, mailbox: &str, user: &str, role: &str) {
+        let row = json!({ "id": test_id(key), "mailbox": mailbox, "user": user, "role": role });
+        let written = self.sync_write(manager, json!([{ "op": "insert", "collection": "mailproto/members", "row": row }]));
+        assert!(written["error"].is_null(), "{written}");
     }
 
     /// The port of the HTTP server.

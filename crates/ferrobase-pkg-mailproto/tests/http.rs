@@ -68,6 +68,7 @@ struct Fx {
     ids: ClockIds,
     bob: String,
     bob_bearer: String,
+    dan: String,
     dan_bearer: String,
     bob_box: String,
 }
@@ -76,7 +77,7 @@ async fn fixture() -> Fx {
     let h = MailHarness::start(&[]).await;
     h.clock().set(T0);
     let (bob, bob_bearer) = h.signed_user("member").await;
-    let (_dan, dan_bearer) = h.signed_user("member").await;
+    let (dan, dan_bearer) = h.signed_user("member").await;
     let inst = MailInstance::of_context(h.cx()).expect("an instance");
     let fx = Fx {
         router: routes(Arc::clone(&inst)),
@@ -87,6 +88,7 @@ async fn fixture() -> Fx {
         bob_box: test_id("box-bob"),
         bob,
         bob_bearer,
+        dan,
         dan_bearer,
         h,
     };
@@ -111,15 +113,6 @@ impl Fx {
 
     /// Stores the fixture `name` in bob's mailbox as the message `key`, with `verdict`; gives the message id.
     async fn store(&self, name: &str, key: &str, verdict: Verdict) -> String {
-        let raw = fixture_bytes(name);
-        let blob = put_raw(&self.files, None, RawSource::Bytes(Bytes::copy_from_slice(&raw)), LIMIT).await.expect("the blob");
-        let system = self.h.system();
-        let store = Store { data: &system, files: &self.files, settings: &self.settings, ids: &self.ids };
-        let target = CopyTarget {
-            mailbox: self.bob_box.clone(),
-            delivered_to: None,
-            state: StateTarget { folder: SpecialFolder::Inbox, seen: false, flagged: false },
-        };
         let meta = CopyMeta {
             id: test_id(key),
             direction: Direction::In,
@@ -132,7 +125,35 @@ impl Fx {
             received_at: T0,
             quota: QuotaMode::Grace,
         };
-        match store_copy(store, &blob, &parse_message(&raw, &self.limits()), &target, &meta, &[]).expect("the copy") {
+        self.copy(name, SpecialFolder::Inbox, &meta).await
+    }
+
+    /// Stores the fixture `name` in bob's Drafts as the draft `key` of bob; gives the message id.
+    async fn store_draft(&self, name: &str, key: &str) -> String {
+        let meta = CopyMeta {
+            id: test_id(key),
+            direction: Direction::Draft,
+            verdict: Verdict::Accept,
+            score: 0.0,
+            reasons: Vec::new(),
+            auth: None,
+            envelope_from: None,
+            sent_by: Some(self.bob.clone()),
+            received_at: T0,
+            quota: QuotaMode::Strict,
+        };
+        self.copy(name, SpecialFolder::Drafts, &meta).await
+    }
+
+    /// Stores the fixture `name` in the folder `folder` of bob's mailbox with `meta`; gives the message id.
+    async fn copy(&self, name: &str, folder: SpecialFolder, meta: &CopyMeta) -> String {
+        let raw = fixture_bytes(name);
+        let blob = put_raw(&self.files, None, RawSource::Bytes(Bytes::copy_from_slice(&raw)), LIMIT).await.expect("the blob");
+        let system = self.h.system();
+        let store = Store { data: &system, files: &self.files, settings: &self.settings, ids: &self.ids };
+        let target =
+            CopyTarget { mailbox: self.bob_box.clone(), delivered_to: None, state: StateTarget { folder, seen: false, flagged: false } };
+        match store_copy(store, &blob, &parse_message(&raw, &self.limits()), &target, meta, &[]).expect("the copy") {
             CopyOutcome::Stored { message, .. } => message,
             other => panic!("a stored copy: {other:?}"),
         }
@@ -354,6 +375,46 @@ async fn access_is_the_row_rule() {
     let raw = bytes_of(fx.get(&paths[1], Some(&fx.bob_bearer)).await).await;
     assert_eq!(raw, fixture_bytes("related.eml"));
     assert_eq!(refusal(fx.get(&format!("/api/mailproto/messages/{id}/parts/9"), Some(&fx.bob_bearer)).await).await, missing);
+}
+
+/// HS1 and HS3 (shared-state plan S8; spec 11.3): `dan`, a `member` of bob's mailbox, gets the 404 of a message that does
+/// not exist for each read of bob's draft, before any open of a blob; `eve`, a guest with a `member` row, gets it for
+/// each read of each message of the mailbox. The twins: bob reads his draft, and dan reads the received message.
+#[tokio::test]
+async fn a_draft_and_a_guest_member_read_nothing() {
+    let fx = fixture().await;
+    let (eve, eve_bearer) = fx.h.signed_user("guest").await;
+    let system = fx.h.system();
+    for (key, user) in [("member-dan", &fx.dan), ("member-eve", &eve)] {
+        let member = row(&[("id", text(&test_id(key))), ("mailbox", text(&fx.bob_box)), ("user", text(user)), ("role", text("member"))]);
+        system.insert(MEMBERS, member).expect("the member row");
+    }
+    let received = fx.store("alternative.eml", "received", Verdict::Accept).await;
+    let draft = fx.store_draft("related.eml", "draft").await;
+    let paths = |id: &str| {
+        [
+            format!("/api/mailproto/messages/{id}/parts/1"),
+            format!("/api/mailproto/messages/{id}/raw"),
+            format!("/api/mailproto/messages/{id}/html"),
+        ]
+    };
+    let missing = refusal(fx.get("/api/mailproto/messages/nosuchmessage1/raw", Some(&fx.bob_bearer)).await).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+    for path in paths(&draft) {
+        assert_eq!(refusal(fx.get(&path, Some(&fx.dan_bearer)).await).await, missing, "dan, another member: {path}");
+        assert_eq!(refusal(fx.get(&path, Some(&eve_bearer)).await).await, missing, "eve, a guest: {path}");
+    }
+    for path in paths(&received) {
+        assert_eq!(refusal(fx.get(&path, Some(&eve_bearer)).await).await, missing, "eve, a guest: {path}");
+    }
+    assert!(fx.inst.http_probe().opens().is_empty(), "no blob was opened for dan or eve");
+    for path in paths(&draft) {
+        assert_eq!(fx.get(&path, Some(&fx.bob_bearer)).await.status(), StatusCode::OK, "bob, the author: {path}");
+    }
+    for path in paths(&received) {
+        assert_eq!(fx.get(&path, Some(&fx.dan_bearer)).await.status(), StatusCode::OK, "dan, a member: {path}");
+    }
 }
 
 /// H6: the first read makes the cache file and the second serves it; a cache of another version is made again; two first

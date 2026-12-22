@@ -93,6 +93,33 @@ fn search_follows_the_read_rule() {
     drop(s.server.stop());
 }
 
+/// HS2 and HS3 (shared-state plan S8; spec 11.3): `dan`, a `member` of bob's mailbox, finds no word of bob's draft (not
+/// the subject word `budget`, not the attachment word `quarterly`); `gus`, a guest with a `member` row, finds no message
+/// of the mailbox. The twins: bob finds his draft, and dan finds the received message (`plan`).
+#[test]
+fn a_draft_and_a_guest_member_find_nothing() {
+    let s = scene();
+    let mailboxes = s.server.rows(&s.bob_session, "mailproto/mailboxes");
+    assert_eq!(mailboxes.len(), 1, "bob reads his personal mailbox only: {mailboxes:?}");
+    let bob_box = mailboxes[0]["id"].as_str().unwrap().to_string();
+    let gus_id = s.server.make_user("gus", "guest");
+    let gus = s.server.sign_in(&gus_id);
+    s.server.add_member(&s.mgr, "member-dan", &bob_box, &test_id("dan"), "member");
+    s.server.add_member(&s.mgr, "member-gus", &bob_box, &gus_id, "member");
+    let received = s.server.deliver_fixture(&s.bob, "alternative.eml");
+    let draft = s.server.draft_fixture(&s.bob, "search-docx.eml");
+    assert!(s.server.extracted(2) >= 2);
+
+    for word in ["budget", "quarterly"] {
+        assert_eq!(s.server.search(&s.dan, MESSAGES, word, false), Vec::<String>::new(), "dan, another member: {word}");
+        assert_eq!(s.server.search(&gus, MESSAGES, word, false), Vec::<String>::new(), "gus, a guest: {word}");
+        assert_eq!(s.server.search(&s.bob_session, MESSAGES, word, false), std::slice::from_ref(&draft), "bob, the author: {word}");
+    }
+    assert_eq!(s.server.search(&gus, MESSAGES, "plan", false), Vec::<String>::new(), "gus, a guest: the received message");
+    assert_eq!(s.server.search(&s.dan, MESSAGES, "plan", false), [received], "dan, a member: the received message");
+    drop(s.server.stop());
+}
+
 /// Q3: a word of the subject (`budget`) and a word of the from name (`wilhelmina`) find the message; neither word is
 /// in another field of it.
 #[test]

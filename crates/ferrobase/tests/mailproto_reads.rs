@@ -15,26 +15,32 @@ const SANDBOX_CSP: &str = "sandbox; default-src 'none'";
 /// The CSP of the HTML of a message.
 const HTML_CSP: &str = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'";
 
-/// A server with the manager `mgr` and the members `bob` and `dan`, each with a personal mailbox (the reconcile route
-/// made them), and the sessions of bob and dan.
+/// A server with the manager `mgr`, the members `bob` and `dan`, each with a personal mailbox (the reconcile route made
+/// them), and the guest `gus` (no mailbox), and the session of each.
 struct Scene {
     server: MailServer,
+    mgr: Session,
     bob: String,
     bob_session: Session,
+    dan_id: String,
     dan: Session,
+    gus_id: String,
+    gus: Session,
 }
 
 fn scene() -> Scene {
     let server = MailServer::start(MailServerOptions::default());
     let mgr = server.make_user("mgr", "admin");
     let bob = server.make_user("bob", "member");
-    let dan = server.make_user("dan", "member");
+    let dan_id = server.make_user("dan", "member");
+    let gus_id = server.make_user("gus", "guest");
     let mgr = server.sign_in(&mgr);
     let answer = server.call("POST", "/api/mailproto/reconcile", &[("Authorization", &mgr.bearer())], "");
     assert_eq!(answer.status, 200, "{}", answer.body);
     let bob_session = server.sign_in(&bob);
-    let dan = server.sign_in(&dan);
-    Scene { server, bob, bob_session, dan }
+    let dan = server.sign_in(&dan_id);
+    let gus = server.sign_in(&gus_id);
+    Scene { server, mgr, bob, bob_session, dan_id, dan, gus_id, gus }
 }
 
 impl Scene {
@@ -84,6 +90,41 @@ fn reads_follow_the_read_rule() {
     assert!(raw.body.contains("Subject: A picture in the text"), "{}", raw.body);
     let html = s.get(&format!("/api/mailproto/messages/{id}/html"), &s.bob_session);
     assert!(html.body.contains(&format!("<img src=\"/api/mailproto/messages/{id}/parts/2\">")), "{}", html.body);
+    drop(s.server.stop());
+}
+
+/// HS1 and HS3 (shared-state plan S8; spec 11.3): `dan`, a `member` of bob's mailbox, gets for each read of bob's draft
+/// the 404 of a message that does not exist; `gus`, a guest with a `member` row, gets it for each read of each message of
+/// the mailbox. The twins: bob reads his draft, and dan reads the received message.
+#[test]
+fn a_draft_and_a_guest_member_read_nothing() {
+    let s = scene();
+    let mailboxes = s.server.rows(&s.bob_session, "mailproto/mailboxes");
+    assert_eq!(mailboxes.len(), 1, "bob reads his personal mailbox only: {mailboxes:?}");
+    let bob_box = mailboxes[0]["id"].as_str().unwrap().to_string();
+    s.server.add_member(&s.mgr, "member-dan", &bob_box, &s.dan_id, "member");
+    s.server.add_member(&s.mgr, "member-gus", &bob_box, &s.gus_id, "member");
+    let received = s.server.deliver_fixture(&s.bob, "alternative.eml");
+    let draft = s.server.draft_fixture(&s.bob, "related.eml");
+    assert_ne!(received, draft);
+    let missing = s.get("/api/mailproto/messages/nosuchmessage1/raw", &s.bob_session);
+    assert_eq!(missing.status, 404, "{}", missing.body);
+
+    for (path, csp) in reads(&draft) {
+        for (name, session) in [("dan, another member", &s.dan), ("gus, a guest", &s.gus)] {
+            let refused = s.get(&path, session);
+            assert_eq!((refused.status, &refused.body), (missing.status, &missing.body), "{name}: {path}");
+            assert_secure(&refused, csp, &path);
+        }
+        let answer = s.get(&path, &s.bob_session);
+        assert_eq!(answer.status, 200, "bob, the author: {path}: {}", answer.body);
+    }
+    for (path, _) in reads(&received) {
+        let refused = s.get(&path, &s.gus);
+        assert_eq!((refused.status, &refused.body), (missing.status, &missing.body), "gus, a guest: {path}");
+        let answer = s.get(&path, &s.dan);
+        assert_eq!(answer.status, 200, "dan, a member: {path}: {}", answer.body);
+    }
     drop(s.server.stop());
 }
 

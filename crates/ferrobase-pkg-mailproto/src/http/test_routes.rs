@@ -4,7 +4,9 @@
 //! - `POST /api/mailproto/_test/deliver/{user}`: the body is the raw bytes of a message. The route stores it as an
 //!   inbound copy in the personal mailbox of `user` with the delivery path (`put_message`, `targets`, `store_copy`) and
 //!   sends the id of each stored copy to the extraction job after the commit. The answer is `{"messages": [<id>, …]}`.
-//!   The query `verdict=<value>` gives the copy that verdict (for example `virus`); with no query it is `accept`.
+//!   The query `verdict=<value>` gives the copy that verdict (for example `virus`); with no query it is `accept`. The
+//!   query `direction=draft` stores it as a draft of `user` in the Drafts folder of that mailbox (`sent_by` = `user`, a
+//!   strict quota) in place of an inbound copy; another value of `direction` than `in` or `draft` is refused.
 //! - `GET /api/mailproto/_test/extracted/{count}`: waits until the extraction job wrote the text of at least `count`
 //!   messages; the answer is `{"done": <count>}`.
 //!
@@ -27,10 +29,10 @@ use serde_json::json;
 use crate::extract::job::parse_limits;
 use crate::ids::{ClockIds, RowIds as _};
 use crate::instance::MailInstance;
-use crate::model::{Direction, Verdict};
+use crate::model::{Direction, SpecialFolder, Verdict};
 use crate::route::{Recipient, targets};
 use crate::store::blob::put_message;
-use crate::store::deliver::{CopyMeta, CopyOutcome, QuotaMode, Store, store_copy};
+use crate::store::deliver::{CopyMeta, CopyOutcome, QuotaMode, StateTarget, Store, store_copy};
 
 /// The test routes, for the state of an instance.
 pub(crate) fn routes() -> Router<Arc<MailInstance>> {
@@ -54,6 +56,17 @@ fn verdict_of(request: &Request) -> Option<Verdict> {
     }
 }
 
+/// The direction of the query `direction` of `request`: `in` when the query does not have it, `None` when its value is
+/// not `in` or `draft`.
+fn direction_of(request: &Request) -> Option<Direction> {
+    let Ok(Query(query)) = Query::<HashMap<String, String>>::try_from_uri(request.uri()) else { return None };
+    match query.get("direction").map(|text| Direction::parse(text)) {
+        None => Some(Direction::In),
+        Some(Some(direction @ (Direction::In | Direction::Draft))) => Some(direction),
+        Some(_) => None,
+    }
+}
+
 /// The answer to a peer that is not loopback: the answer of a path that does not exist.
 fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, "not_found")
@@ -72,20 +85,27 @@ async fn deliver_route(State(inst): State<Arc<MailInstance>>, user: Result<Path<
     }
     let Ok(Path(user)) = user else { return not_found() };
     let Some(verdict) = verdict_of(&request) else { return error(StatusCode::BAD_REQUEST, "mail_bad_verdict") };
+    let Some(direction) = direction_of(&request) else { return error(StatusCode::BAD_REQUEST, "mail_bad_direction") };
     let limit = usize::try_from(inst.settings.max_message_bytes).unwrap_or(usize::MAX);
     let Ok(raw) = axum::body::to_bytes(request.into_body(), limit).await else {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "mail_too_large");
     };
-    match deliver(&inst, &user, &raw, verdict).await {
+    match deliver(&inst, &user, &raw, verdict, direction).await {
         Ok(messages) => Json(json!({ "messages": messages })).into_response(),
         Err(code) => error(StatusCode::INTERNAL_SERVER_ERROR, code),
     }
 }
 
-/// Stores `raw` as an inbound copy with `verdict` in the personal mailbox of `user`, then sends the id of each stored copy
-/// to the extraction job (after the commit; a full queue drops the id, and the next start scan finds the row). Gives the
-/// id of each copy.
-async fn deliver(inst: &Arc<MailInstance>, user: &str, raw: &[u8], verdict: Verdict) -> Result<Vec<String>, &'static str> {
+/// Stores `raw` with `verdict` in the personal mailbox of `user`: an inbound copy in the inbox, or for
+/// `Direction::Draft` a draft of `user` in Drafts. Then sends the id of each stored copy to the extraction job (after the
+/// commit; a full queue drops the id, and the next start scan finds the row). Gives the id of each copy.
+async fn deliver(
+    inst: &Arc<MailInstance>,
+    user: &str,
+    raw: &[u8],
+    verdict: Verdict,
+    direction: Direction,
+) -> Result<Vec<String>, &'static str> {
     let (Some(files), Some(data)) = (inst.cx.files(), inst.cx.system()) else { return Err("mail_no_data") };
     let settings = Arc::clone(&inst.settings);
     let stored = put_message(&files, None, raw, &settings.hostname, settings.max_message_bytes, parse_limits(inst))
@@ -99,23 +119,28 @@ async fn deliver(inst: &Arc<MailInstance>, user: &str, raw: &[u8], verdict: Verd
     let copies = ferrobase_spawn::spawn_blocking(move || -> Result<Vec<String>, &'static str> {
         // `Admins` of one user is the personal mailbox of that user, with no `delivered_to`.
         let recipients = [(user.clone(), Recipient::Admins)];
-        let copies = targets(&data, &[user], &recipients, verdict).map_err(|_| "mail_route_failed")?;
+        let copies = targets(&data, std::slice::from_ref(&user), &recipients, verdict).map_err(|_| "mail_route_failed")?;
         let store = Store { data: &data, files: &files, settings: &settings, ids: &ids };
+        let draft = direction == Direction::Draft;
         let mut messages = Vec::new();
         for target in &copies {
+            let mut target = target.clone();
+            if draft {
+                target.state = StateTarget { folder: SpecialFolder::Drafts, seen: true, flagged: false };
+            }
             let meta = CopyMeta {
                 id: ids.new_id().map_err(|_| "mail_no_id")?,
-                direction: Direction::In,
+                direction,
                 verdict,
                 score: 0.0,
                 reasons: Vec::new(),
                 auth: None,
                 envelope_from: None,
-                sent_by: None,
+                sent_by: draft.then(|| user.clone()),
                 received_at,
-                quota: QuotaMode::Grace,
+                quota: if draft { QuotaMode::Strict } else { QuotaMode::Grace },
             };
-            match store_copy(store, &stored.record, &stored.parsed, target, &meta, &[]) {
+            match store_copy(store, &stored.record, &stored.parsed, &target, &meta, &[]) {
                 Ok(CopyOutcome::Stored { message, .. } | CopyOutcome::Duplicate { message }) => messages.push(message),
                 Err(_) => return Err("mail_store_failed"),
             }
