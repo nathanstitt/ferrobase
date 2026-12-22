@@ -1128,6 +1128,27 @@ async fn a_file_that_no_module_uses_gives_no_native_build_and_a_new_file_for_a_f
     h.stop().await;
 }
 
+/// Plan nb-g40, final fix wave (R1): a new module with a syntax error enters the graph in a failed task; its fix is a
+/// change of a module of each engine, so the session does not drop it, and the repair reaches the bundle.
+#[tokio::test]
+async fn a_new_module_with_a_syntax_error_then_its_fix_builds_on_native() {
+    let mut h = ios().await;
+    let home = h.read("app/index.tsx");
+    let importing =
+        format!("import {{ broken }} from '../lib/broken'\n{home}\n(globalThis as Record<string, unknown>).broken = broken\n");
+    let broken = h.write("lib/broken.ts", "export const broken = (\n");
+    let importer = h.write("app/index.tsx", &importing);
+    h.send(vec![vec![broken, importer]]);
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:#?}");
+    h.send_one(h.write("lib/broken.ts", "export const broken = 'MARKER_BROKEN_FIXED'\n"));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { .. })), "{events:#?}");
+    let (_, bundle) = h.bundle("ios").await;
+    assert!(bundle.contains("MARKER_BROKEN_FIXED"), "the iOS bundle has not the fix");
+    h.stop().await;
+}
+
 /// Plan nb-g40, Task 5 (R6): a class in a file that no module uses is an input of the native style module (the class
 /// scan reads the file), so its `Create` and its `Delete` make the style module again; the file does not reach the
 /// engine as an entry. No module change follows, which would make the style module again and hide a miss.

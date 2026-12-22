@@ -1862,6 +1862,25 @@ async fn a_new_directory_repairs_a_failed_import_below_it() {
     h.stop().await;
 }
 
+/// Plan nb-g40, final fix wave (R1): a new module with a syntax error enters the graph in a failed task; the fix of
+/// that file is a change of a module of the engine, so the session does not drop it, and the repair reaches the page.
+/// A guard against a Rolldown upgrade that records a module only after its parse.
+#[tokio::test]
+async fn a_new_module_with_a_syntax_error_then_its_fix_builds() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let broken = h.write("lib/broken.ts", "export const broken = (\n");
+    let importer = h.write("app/Counter.tsx", &counter_importing(&h, "broken", "../lib/broken"));
+    h.send(vec![vec![broken, importer]]);
+    let errors = failed(h.event().await);
+    assert!(!errors.is_empty(), "the syntax error gave no error");
+    h.send_one(h.write("lib/broken.ts", "export const broken = 'MARKER_BROKEN_FIXED'\n"));
+    built(h.event().await);
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_BROKEN_FIXED"), "{code}");
+    h.stop().await;
+}
+
 /// Plan nb-g40, Task 5 (R10 at the session level): the session drops a `Create` of `lib/widget.ts` (no module uses it,
 /// no failed import asks for it), and the next edit of an importer of `lib/widget/` takes the file, as production does.
 #[tokio::test]
