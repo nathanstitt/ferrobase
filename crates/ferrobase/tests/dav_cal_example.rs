@@ -209,3 +209,64 @@ fn a_member_changes_its_color_and_only_the_owner_its_role() {
     let row = rows.iter().find(|row| row["id"] == membership.as_str()).unwrap_or_else(|| panic!("{rows:?}"));
     assert_eq!((&row["color"], &row["role"], &row["calendar"]), (&json!("#ff0000"), &json!("writer"), &json!(seeded.home)), "{row}");
 }
+
+/// The `error` of the write is `rejected` with the reason `calendar_member_owner_only`.
+fn assert_owner_only(error: &Value) {
+    assert_eq!((&error["code"], &error["reason"]), (&json!("rejected"), &json!("calendar_member_owner_only")), "{error}");
+}
+
+/// Fix round 1, review C1: the owner of one calendar cannot move a membership of his own calendar to another calendar.
+/// Bob owns `Bob`, adds himself as a `writer` of it, and then sets the `calendar` of that row to Ann's `Work`: the
+/// update is refused, and Bob reads no event of `Work`. A change of `user` is refused too, also for the owner. The twin:
+/// Bob's insert of the row passes.
+#[test]
+fn a_membership_cannot_move_to_another_calendar() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let own = json!({ "id": test_id("bob-self"), "calendar": seeded.bob_cal, "user": seeded.bob, "role": "writer" });
+    let insert = json!([{ "op": "insert", "collection": "calendar/members", "row": own }]);
+    assert_eq!(write_error(&dav, &seeded.bob, insert), Value::Null);
+    let set = |values: Value| json!([{ "op": "update", "collection": "calendar/members", "id": test_id("bob-self"), "set": values }]);
+    assert_owner_only(&write_error(&dav, &seeded.bob, set(json!({ "calendar": seeded.work }))));
+    assert_owner_only(&write_error(&dav, &seeded.bob, set(json!({ "user": seeded.carl }))));
+    let events = dav.sync_rows(&seeded.bob, "calendar/events");
+    assert!(!ids(&events).contains(&seeded.series), "Bob reads the series of Work: {events:?}");
+    let home_bob = ferrobase_data::seed::seed_row_id("calendar", dav_support::SEED_ENV, "home-bob").unwrap();
+    let moved = json!([{ "op": "update", "collection": "calendar/members", "id": home_bob, "set": { "user": seeded.carl } }]);
+    assert_owner_only(&write_error(&dav, &seeded.ann, moved));
+}
+
+/// Fix round 1, review I2: an insert and an update of one membership in one write give the guard no stored row. The
+/// guard fails closed: a change of `role` (or `calendar`, `user`) is refused, also for the owner. The twin: the same
+/// write with a change of `color` only passes.
+#[test]
+fn an_update_of_a_new_membership_in_the_same_write_fails_closed() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let write = |key: &str, set: Value| {
+        let row = json!({ "id": test_id(key), "calendar": seeded.home, "user": seeded.carl, "role": "reader" });
+        json!([
+            { "op": "insert", "collection": "calendar/members", "row": row },
+            { "op": "update", "collection": "calendar/members", "id": test_id(key), "set": set },
+        ])
+    };
+    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-role", json!({ "role": "writer" }))));
+    assert_eq!(write_error(&dav, &seeded.ann, write("carl-color", json!({ "color": "#00ff00" }))), Value::Null);
+}
+
+/// Fix round 1: a member cannot change the membership of another member. Bob, a `reader` of `Home`, updates the row of
+/// Carl, a member of `Home` too: `not_found` (he cannot read it), and the row keeps its color. The twin: Carl changes it.
+#[test]
+fn a_member_cannot_change_the_row_of_another_member() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let carl = json!({ "id": test_id("carl-home"), "calendar": seeded.home, "user": seeded.carl, "role": "reader" });
+    assert_eq!(write_error(&dav, &seeded.ann, json!([{ "op": "insert", "collection": "calendar/members", "row": carl }])), Value::Null);
+    let set =
+        |color: &str| json!([{ "op": "update", "collection": "calendar/members", "id": test_id("carl-home"), "set": { "color": color } }]);
+    assert_eq!(write_error(&dav, &seeded.bob, set("#000001"))["code"], "not_found");
+    assert_eq!(write_error(&dav, &seeded.carl, set("#000002")), Value::Null);
+    let rows = dav.sync_rows(&seeded.carl, "calendar/members");
+    let row = rows.iter().find(|row| row["id"] == test_id("carl-home").as_str()).unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(row["color"], "#000002", "{row}");
+}

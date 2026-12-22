@@ -56,15 +56,22 @@ hooks.before('calendar/events', 'update', ({ record }) => {
     record.updated = Date.now()
 })
 
-// A member may change the own members row (its color), but only the owner of the calendar changes the calendar, the
-// user and the role of a membership. Else a `reader` could make itself a `writer`, or move its row to another calendar.
-// The rules cannot say this: a field rule has no `exists`.
+// A member may change the own members row (its color). The rules cannot say more: a field rule has no `exists`. So:
+// - `calendar` and `user` never change on an update, also for the owner. Else a user could add a membership to an own
+//   calendar and then move it to a calendar of another user, where the update rule passes on both rows (`user` is the
+//   writer).
+// - Only the owner of the calendar changes `role`. Else a `reader` could make itself a `writer`.
+// - With no stored row (an insert and an update of the row in one write) the guard cannot find the calendar: it refuses
+//   each of the three values.
+const refuseMemberChange = (field: string) =>
+    reject('calendar_member_owner_only', 'Only the owner of the calendar changes the role of a membership; its calendar and user stay', { field })
+
 hooks.guard('calendar/members', 'update', async ({ user, values, old, db }) => {
-    if (old === null) return
-    const changed = (['calendar', 'user', 'role'] as const).filter((field) => values[field] !== undefined && values[field] !== old[field])
-    if (changed.length === 0) return
-    const calendar = await db.get('calendar/calendars', old.calendar)
-    if (calendar === null || calendar.owner !== user.id) {
-        throw reject('calendar_member_owner_only', 'Only the owner of the calendar changes this value', { field: changed[0] })
+    for (const field of ['calendar', 'user'] as const) {
+        if (values[field] !== undefined && (old === null || values[field] !== old[field])) throw refuseMemberChange(field)
     }
+    if (values.role === undefined || (old !== null && values.role === old.role)) return
+    if (old === null) throw refuseMemberChange('role')
+    const calendar = await db.get('calendar/calendars', old.calendar)
+    if (calendar === null || calendar.owner !== user.id) throw refuseMemberChange('role')
 })
