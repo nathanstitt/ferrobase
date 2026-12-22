@@ -727,6 +727,10 @@ jobs:
             # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            # Real react-native-web, Reanimated, worklets and gesture-handler for e2e/worklets.spec.ts (its fixture links
+            # this node_modules).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
             # The browsers are cached by the lock file of e2e (it pins the Playwright version, and so the browser
             # builds): a slow download of the browsers stopped a run at the 10 minutes of the step below. With a
             # cache hit, the install only adds the system packages. Only a run on main saves it (see the top of this file).
