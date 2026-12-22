@@ -26,6 +26,7 @@ use crate::{generate::is_file_column, shape::Shape};
 
 pub(crate) const MOVES: &str = "-- This step moves the files of: ";
 pub(crate) const FREES: &str = "-- This step frees the files of: ";
+pub(crate) const DOCUMENTS: &str = "-- This step makes the documents of: ";
 
 /// A `file` field by its collection address and its name: `notes/notes.cover`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +66,9 @@ pub enum FileStep {
     },
     /// The field is gone, or is no longer a `file` field: its files are freed.
     Free(FileField),
+    /// A new `yjs` field: the SQL gave each row its own document id, and this step makes the `_yjs_documents` row of each
+    /// (plan 2d-3 Task 6).
+    Documents(FileField),
 }
 
 impl FileStep {
@@ -74,21 +78,25 @@ impl FileStep {
         match self {
             FileStep::Move { from, to } => format!("{MOVES}{from} to {to}"),
             FileStep::Free(field) => format!("{FREES}{field}"),
+            FileStep::Documents(field) => format!("{DOCUMENTS}{field}"),
         }
     }
 
-    /// Reads a line that starts with one of the two prefixes; `None` when the rest has the wrong form.
+    /// Reads a line that starts with one of the prefixes; `None` when the rest has the wrong form.
     pub(crate) fn parse_line(line: &str) -> Option<FileStep> {
         if let Some(rest) = line.strip_prefix(MOVES) {
             let (from, to) = rest.split_once(" to ")?;
             return Some(FileStep::Move { from: FileField::parse(from)?, to: FileField::parse(to)? });
         }
+        if let Some(rest) = line.strip_prefix(DOCUMENTS) {
+            return FileField::parse(rest).map(FileStep::Documents);
+        }
         line.strip_prefix(FREES).and_then(FileField::parse).map(FileStep::Free)
     }
 
-    /// True when the line is meant as a file step: it starts with one of the two prefixes.
+    /// True when the line is meant as a step: it starts with one of the prefixes.
     pub(crate) fn is_step_line(line: &str) -> bool {
-        line.starts_with(MOVES) || line.starts_with(FREES)
+        line.starts_with(MOVES) || line.starts_with(FREES) || line.starts_with(DOCUMENTS)
     }
 
     /// True when the line is nearly a step line but is not one: indented, another case, other spaces after `--` or
@@ -99,7 +107,9 @@ impl FileStep {
         }
         let Some(rest) = line.trim().strip_prefix("--") else { return false };
         let words = rest.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        words.starts_with("this step moves the files of") || words.starts_with("this step frees the files of")
+        words.starts_with("this step moves the files of")
+            || words.starts_with("this step frees the files of")
+            || words.starts_with("this step makes the documents of")
     }
 
     /// Checks the step against the package of its migration file and against `shape`, the tables after the SQL of its
@@ -111,7 +121,7 @@ impl FileStep {
         };
         let fields = match self {
             FileStep::Move { from, to } => vec![from, to],
-            FileStep::Free(field) => vec![field],
+            FileStep::Free(field) | FileStep::Documents(field) => vec![field],
         };
         for field in &fields {
             let of_package = field.collection.package().map_or(package.is_builtin(), |owner| owner == package);
@@ -129,6 +139,10 @@ impl FileStep {
             FileStep::Move { to, .. } if !is_file(to) => {
                 Err(format!("moves to {to}, which is not a file field after the SQL of the section"))
             }
+            // The column of a `yjs` field has the shape of a `file` column (a 26-character id).
+            FileStep::Documents(field) if !is_file(field) => {
+                Err(format!("makes the documents of {field}, which is not a yjs field after the SQL of the section"))
+            }
             _ => Ok(()),
         }
     }
@@ -140,6 +154,7 @@ impl FileStep {
                 ferrobase_data::files::move_field_refs(conn, &from.collection, &from.field, &to.collection, &to.field)
             }
             FileStep::Free(field) => ferrobase_data::files::free_field_refs(conn, &field.collection, &field.field, now_ms),
+            FileStep::Documents(field) => ferrobase_data::yjs::make_documents(conn, &field.collection, &field.field, now_ms),
         }
     }
 }

@@ -330,6 +330,7 @@ mod tests {
             tables: &tables,
             columns: &no_columns,
             file_fields: &no_files,
+            yjs_fields: &no_files,
             auth_triggers: &[],
             access: None,
             triggers: &triggers,

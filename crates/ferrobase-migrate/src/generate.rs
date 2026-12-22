@@ -639,8 +639,8 @@ fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
     let wrong = || format!("the value {shown} is not a value of type {}", field.field_type.name());
     match (&field.field_type, value) {
         (_, Value::Null | Value::Json(serde_json::Value::Null)) => Err("a backfill cannot be null".into()),
-        // One value for each row would give all the rows one document.
-        (FieldType::Yjs(_), _) => Err("a yjs field cannot be backfilled: each row needs its own document id".into()),
+        // One value for each row would give all the rows one document; the migration gives each row its own.
+        (FieldType::Yjs(_), _) => Err("a yjs field is not backfilled: the migration gives each row its own document".into()),
         (FieldType::Text | FieldType::Relation { .. } | FieldType::File(_), Value::Text(_))
         | (FieldType::Real, Value::Real(_))
         | (FieldType::Bool, Value::Bool(_)) => Ok(value.clone()),
@@ -735,12 +735,29 @@ impl Source<'_> {
                 "_version" | SEQ_COLUMN => true,
                 // `_doc` is the primary key, which `ADD COLUMN` cannot add.
                 "id" | DOC_COLUMN => false,
-                name => schema_field(schema, table, name).is_some_and(addable_in_place),
+                // A `yjs` column is filled by a rebuild: each row needs its own document id.
+                name => schema_field(schema, table, name).is_some_and(|field| addable_in_place(field) && !is_yjs(field)),
             },
             Source::Shape(_) => shape_column_addable(column),
         }
     }
+
+    /// True for a `yjs` field of the schema. The old shape of a down has no field types, so it has none.
+    fn yjs(&self, table: &str, column: &str) -> bool {
+        match self {
+            Source::Schema(schema) => schema_field(schema, table, column).is_some_and(is_yjs),
+            Source::Shape(_) => false,
+        }
+    }
 }
+
+fn is_yjs(field: &Field) -> bool {
+    matches!(field.field_type, FieldType::Yjs(_))
+}
+
+/// The SQL of a new document id for each row of a rebuild that adds a `yjs` column (controller ruling, 2026-12-22): 26
+/// characters of the ULID alphabet with a first character of `0`, of 100 random bits. A constant text.
+const NEW_DOCUMENT_ID: &str = "'0' || substr(hex(randomblob(13)), 1, 25)";
 
 /// The statements that remove the old search objects of a table and that make the new ones, each with its `;`.
 #[derive(Default)]
@@ -1095,6 +1112,13 @@ impl Planner<'_> {
             let key = (new.to_string(), column.name.clone());
             match source {
                 None if offered.contains(&column.name) => {}
+                // Each row gets its own document: an id from the SQL, and its document row from the step after the SQL.
+                None if self.source.yjs(new, &column.name) => {
+                    copies.push((column.name.clone(), NEW_DOCUMENT_ID.to_string()));
+                    if let Some(field) = self.names.file_field(new, &column.name) {
+                        self.plan.files.push(FileStep::Documents(field));
+                    }
+                }
                 None if column.not_null && column.default.is_none() && !column.primary_key => {
                     if let Some(value) = self.value_for(&key, column, Why::NewRequired, &mut Vec::new(), &mut Vec::new()) {
                         copies.push((column.name.clone(), value));

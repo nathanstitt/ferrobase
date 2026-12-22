@@ -310,6 +310,30 @@ pub struct Options {
     /// The seed source of a fresh seed run (plan 4d): the ids of the jobs and files of the writer come from it. Its
     /// clock must be `clock`, else `Database::open` fails with `seed_clock_mismatch`. `None`: random ids.
     pub seed: Option<Arc<SeedSource>>,
+    /// The store notice for the rooms: gets the outcome of each Yjs batch of an explicit transaction
+    /// (`TxRequest::YjsAppend`) on the writer thread after the transaction committed. `Database::yjs_append` gives its
+    /// result to its caller and does not call it. It must not block. A panic in it is logged.
+    pub on_yjs_append: crate::yjs::OnYjsAppend,
+    /// A failure point for tests: the nth `yjs_append` transaction after `Database::mark_yjs_append_fault` rolls back with
+    /// `storage`, one time. Only in a build with the feature `test-support`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub yjs_append_fault: Option<crate::yjs::YjsAppendFault>,
+    /// Gets each checkpoint of the checkpoint task (test-support).
+    #[cfg(any(test, feature = "test-support"))]
+    pub on_checkpoint: Option<crate::checkpoint::OnCheckpoint>,
+    /// The checkpoint task waits for one message before each checkpoint (test-support).
+    #[cfg(any(test, feature = "test-support"))]
+    pub checkpoint_gate: Option<mpsc::Receiver<()>>,
+    /// How the writer checkpoints (test-support; the default is the controlled checkpoint of ruling 30).
+    #[cfg(any(test, feature = "test-support"))]
+    pub checkpoint: crate::checkpoint::CheckpointMode,
+    /// The busy wait of the checkpoint connection in ms (test-support); `None`: the store's 5 s.
+    #[cfg(any(test, feature = "test-support"))]
+    pub checkpoint_busy_timeout_ms: Option<u32>,
+    /// When set, the checkpoint connection gets a busy handler that calls it at its first call for each checkpoint, then
+    /// sleeps and retries up to the busy wait of the checkpoint connection (test-support).
+    #[cfg(any(test, feature = "test-support"))]
+    pub on_checkpoint_busy: Option<Box<dyn Fn() + Send>>,
 }
 
 /// One row of the changes table of the auth crate: its number, a user, and the kind of the change (`role`,
@@ -435,6 +459,19 @@ impl Default for Options {
             on_user_changes: Box::new(|_| {}),
             packages: None,
             seed: None,
+            on_yjs_append: Box::new(|_| {}),
+            #[cfg(any(test, feature = "test-support"))]
+            yjs_append_fault: None,
+            #[cfg(any(test, feature = "test-support"))]
+            on_checkpoint: None,
+            #[cfg(any(test, feature = "test-support"))]
+            checkpoint_gate: None,
+            #[cfg(any(test, feature = "test-support"))]
+            checkpoint: crate::checkpoint::CheckpointMode::Controlled,
+            #[cfg(any(test, feature = "test-support"))]
+            checkpoint_busy_timeout_ms: None,
+            #[cfg(any(test, feature = "test-support"))]
+            on_checkpoint_busy: None,
         }
     }
 }
@@ -1772,6 +1809,8 @@ pub(crate) struct Feed<'a> {
     pub(crate) columns: &'a BTreeMap<CollectionName, Vec<String>>,
     /// The `file` fields of each collection that has some (`files::refs::file_fields`).
     pub(crate) file_fields: &'a BTreeMap<CollectionName, Vec<String>>,
+    /// The `yjs` fields of each collection that has some (`yjs::yjs_fields`).
+    pub(crate) yjs_fields: &'a BTreeMap<CollectionName, Vec<String>>,
     /// The triggers of the auth guard (`AuthGuard::triggers`), whose statements raw SQL lets through; none before the
     /// guard is set.
     pub(crate) auth_triggers: &'static [&'static str],
@@ -1849,6 +1888,9 @@ pub(crate) struct Batch {
     /// The marks of the record of seeding that the transaction wrote (`seed.mark`): it commits when it is above 0, as for a
     /// KV write, because a put that changes no field still sets the run of its row.
     pub(crate) seeded_written: usize,
+    /// The outcome of each Yjs batch of the transaction (`TxRequest::YjsAppend`): it commits when one was appended, and
+    /// after its commit the writer gives them to `Options::on_yjs_append`.
+    pub(crate) yjs_appended: Vec<crate::yjs::Appended>,
 }
 
 impl Batch {
@@ -1862,6 +1904,7 @@ impl Batch {
             jobs_added: 0,
             kv_written: 0,
             seeded_written: 0,
+            yjs_appended: Vec::new(),
         }
     }
 }
@@ -1968,10 +2011,12 @@ pub(crate) fn deleted_version(old: &[Stored], columns: &[String]) -> i64 {
 }
 
 /// The new row of an insert before its rule steps: the keys that the writer sent (before defaults), and
-/// the row with the defaults filled and its values normalized.
-pub(crate) fn prepare_insert(spec: &Collection, mut row: Row) -> (BTreeSet<String>, Row) {
+/// the row with the defaults filled, each `yjs` field that it left out given a new document id from `new_id` (fact
+/// B3), and its values normalized.
+pub(crate) fn prepare_insert(spec: &Collection, mut row: Row, new_id: &mut dyn FnMut() -> String) -> (BTreeSet<String>, Row) {
     let sent: BTreeSet<String> = row.keys().cloned().collect();
     apply_defaults(spec, &mut row);
+    crate::yjs::fill_new(spec, &mut row, new_id);
     normalize(spec, &mut row);
     (sent, row)
 }
@@ -2124,7 +2169,8 @@ pub(crate) fn apply(
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
                 run_guards(w, session, place, &mut deadline, &collection, Operation::Create, user, Some(&row), None)?;
             }
-            let (sent, row) = prepare_insert(spec, row);
+            let (now, seed, next_job) = (w.clock.now_ms(), w.seed, w.next_job);
+            let (sent, row) = prepare_insert(spec, row, &mut || crate::jobs::new_job_id(now, seed, next_job));
             // The rules see the new row after defaults and normalization, before the hook and before it is stored.
             authorize_insert(w.conn, w.schema, &collection, spec, authority, &sent, &row)?;
             check_types(&collection, spec, &row, true)?;
@@ -2835,6 +2881,8 @@ pub(crate) fn finish_batch(
     }
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
+    // The document rows follow their record rows in the same transaction (spec 10.1).
+    crate::yjs::settle(&tx, feed, at)?;
     let Stamped { stamped, tombstones, departures } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -3405,6 +3453,13 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::files::FilesAnswer, DbError>>,
     },
+    /// A write of the Yjs store (`crate::yjs`): its own small write transaction on the four `_yjs_` tables only, with no
+    /// sequence number and no `Commit`.
+    Yjs {
+        op: Box<crate::yjs::YjsOp>,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::yjs::YjsAnswer, crate::yjs::StoreError>>,
+    },
     /// Replaces the live watches of a package (`Database::watch`): its own small transaction on `_horizons` only, with
     /// no sequence number and no `Commit`. The writer then holds the watch set of the table.
     Watch {
@@ -3440,6 +3495,7 @@ impl WriterCommand {
             | WriterCommand::Code { .. }
             | WriterCommand::Cron { .. }
             | WriterCommand::Files { .. }
+            | WriterCommand::Yjs { .. }
             | WriterCommand::Watch { .. } => true,
             WriterCommand::Guard { .. } | WriterCommand::Shutdown { .. } | WriterCommand::EnterReadOnly { .. } => false,
             #[cfg(any(test, feature = "test-support"))]
@@ -3465,6 +3521,7 @@ impl WriterCommand {
             WriterCommand::Code { .. } => "code",
             WriterCommand::Cron { .. } => "cron",
             WriterCommand::Files { .. } => "files",
+            WriterCommand::Yjs { .. } => "yjs",
             WriterCommand::Watch { .. } => "watch",
             WriterCommand::Guard { .. } => "guard",
             WriterCommand::Shutdown { .. } => "shutdown",
@@ -3524,6 +3581,9 @@ impl WriterCommand {
             }
             WriterCommand::Files { reply, .. } => {
                 let _ = reply.send(Err(read_only()));
+            }
+            WriterCommand::Yjs { reply, .. } => {
+                let _ = reply.send(Err(crate::yjs::StoreError::ReadOnly));
             }
             WriterCommand::Watch { reply, .. } => {
                 let _ = reply.send(Err(WatchError::ReadOnly));
@@ -3750,6 +3810,15 @@ pub struct Database {
     owner_role: OwnerRole,
     /// The read-only mode of the app (plan 9-1, ruling 14); the writer thread holds the same value.
     read_only: crate::ReadOnly,
+    /// The checkpoint task of this database (ruling 30); `None` with SQLite's own checkpoint (test-support). It is joined
+    /// after the writer thread ends, which drops the sender of its asks.
+    checkpoint: Mutex<Option<crate::checkpoint::CheckpointTask>>,
+    /// The value of `PRAGMA wal_autocheckpoint` that the open read back before the WAL hook went on (test-support).
+    #[cfg(any(test, feature = "test-support"))]
+    autocheckpoint_read_back: i32,
+    /// The count of `Options::yjs_append_fault` since its mark (test-support); the writer thread holds the same count.
+    #[cfg(any(test, feature = "test-support"))]
+    yjs_fault: Arc<crate::yjs::FaultCount>,
 }
 
 /// See `Database::use_state`.
@@ -3862,6 +3931,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     conn.execute_batch(crate::package_ops::PACKAGE_OPS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::yjs::YJS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(DEPARTURES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(HORIZONS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -4007,6 +4077,9 @@ struct ClosureSide<'a> {
     on_user_changes: &'a (dyn Fn(Vec<UserChange>) + Send),
     /// The wake of the job runner (`Database::job_wake`).
     wake: &'a tokio::sync::watch::Sender<u64>,
+    /// True with the controlled checkpoint: after the closure the WAL hook goes on again (a `wal_autocheckpoint` pragma of
+    /// the closure would replace it).
+    controlled: bool,
 }
 
 /// How the closure path ended.
@@ -4029,7 +4102,7 @@ enum ClosureEnd<R> {
 /// of the authorizer is set again, the changes of `users` that `job` wrote go out, and the job runner wakes when `job`
 /// wrote `_jobs`. The caller reads the columns.
 fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool, job: impl FnOnce(&mut Connection) -> R) -> ClosureEnd<R> {
-    let ClosureSide { capture, guard, scope, again, on_user_changes, wake } = *side;
+    let ClosureSide { capture, guard, scope, again, on_user_changes, wake, controlled } = *side;
     let auth = Auth { guard: guard.as_ref(), scope, again };
     // The closure's writes are not changes of clients: capture is off while it runs, and
     // anything recorded before it is dropped.
@@ -4060,7 +4133,12 @@ fn closure_path<R>(conn: &mut Connection, side: &ClosureSide<'_>, in_scope: bool
     // In the scope: the guard refuses a pragma that sets a value, and the restore may set one.
     let restored = {
         let _scope = scope.enter();
-        restore_writer(conn)
+        restore_writer(conn).and_then(|()| {
+            if controlled {
+                crate::checkpoint::take_control(conn).map_err(|e| format!("the controlled checkpoint cannot be set again: {e}"))?;
+            }
+            Ok(())
+        })
     };
     if let Err(problem) = restored {
         // Serving clients on this connection would lose cascades or keep a transaction
@@ -4225,6 +4303,11 @@ struct WriterSide {
     next_job: Arc<AtomicU64>,
     /// The read-only mode of the app (`Database::read_only`): the writer turns it on, and refuses each write while it is on.
     read_only: crate::ReadOnly,
+    /// The asks of the controlled checkpoint (ruling 30); `None` with SQLite's own checkpoint (test-support).
+    checkpoint: Option<crate::checkpoint::Asker>,
+    /// The count of `Options::yjs_append_fault` since its mark (test-support).
+    #[cfg(any(test, feature = "test-support"))]
+    yjs_fault: Arc<crate::yjs::FaultCount>,
 }
 
 fn writer_loop(
@@ -4236,7 +4319,10 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only } = side;
+    #[cfg(any(test, feature = "test-support"))]
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, checkpoint, yjs_fault } = side;
+    #[cfg(not(any(test, feature = "test-support")))]
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, checkpoint } = side;
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -4256,6 +4342,13 @@ fn writer_loop(
         on_user_changes,
         mut packages,
         seed,
+        on_yjs_append,
+        yjs_append_fault,
+        on_checkpoint: _,
+        checkpoint_gate: _,
+        checkpoint: _,
+        checkpoint_busy_timeout_ms: _,
+        on_checkpoint_busy: _,
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
     let (
@@ -4275,9 +4368,15 @@ fn writer_loop(
             on_user_changes,
             mut packages,
             seed,
+            on_yjs_append,
         },
         request_fault,
     ) = (options, None::<RequestFault>);
+    // The test-support fault of `yjs_append`: true for the transaction that it rolls back.
+    #[cfg(any(test, feature = "test-support"))]
+    let yjs_fault_hit = || yjs_append_fault.is_some_and(|fault| yjs_fault.hit(fault.nth));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let yjs_fault_hit = || false;
     // The guard of the auth tables, once `guard_auth` gave it.
     let mut guard: Option<AuthGuard> = None;
     let retention = Retention { tombstones: tombstone_retention, write_keys: write_key_retention, failed_jobs: failed_job_retention };
@@ -4306,6 +4405,7 @@ fn writer_loop(
     // its swap. The capture's hook sees every table; `tables` and `columns` map its changes to collections.
     let mut tables = table_names(&schema);
     let mut file_fields = crate::files::refs::file_fields(&schema);
+    let mut yjs_fields = crate::yjs::yjs_fields(&schema);
     // The number of the generation of the writer (`Served::stamp`).
     let mut stamp = served.stamp.load(std::sync::atomic::Ordering::SeqCst);
     // The number of the newest commit that `on_commit` got: `_meta.seq` at open (the watch holds it now), then the number
@@ -4313,7 +4413,14 @@ fn writer_loop(
     // number: each sync session gets a `commit` frame of it, so a client that settles at `seq >= answer` settles; an
     // answer of a raised number would wait for the next real commit.
     let mut published: u64 = *commit_wake.borrow();
-    while let Ok(command) = commands.recv() {
+    loop {
+        // After each command, and so after each commit of the writer connection (a record write, a transaction, a store
+        // write, a small transaction, the commits of the open): the frame count of the last commit asks the checkpoint task
+        // (ruling 30). The ask never waits.
+        if let Some(asker) = &checkpoint {
+            asker.after_commit();
+        }
+        let Ok(command) = commands.recv() else { break };
         // The read-only mode (plan 9-1, ruling 14): the one check of each write of the app, at the one place that commits.
         let command = if read_only.is_on() {
             match command.refuse_read_only() {
@@ -4379,6 +4486,7 @@ fn writer_loop(
                     tables: &tables,
                     columns: &columns,
                     file_fields: &file_fields,
+                    yjs_fields: &yjs_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
@@ -4508,6 +4616,20 @@ fn writer_loop(
                 }
                 let _ = reply.send(answer);
             }
+            WriterCommand::Yjs { op, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let fault = matches!(*op, crate::yjs::YjsOp::Append(_)) && yjs_fault_hit();
+                let answer = crate::yjs::yjs_alone(&mut conn, &schema, *op, now, fault);
+                // The store writes only `_yjs_` tables: no change of a record to send.
+                capture.clear();
+                if let Err(problem) = close_open_transaction(&conn, "yjs") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a write of the Yjs store; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
+            }
             WriterCommand::Watch { package, watches, span, reply } => {
                 let _entered = span.enter();
                 // The caller checked the address and the schema that it was served; the writer checks again against its
@@ -4551,6 +4673,7 @@ fn writer_loop(
                     tables: &tables,
                     columns: &columns,
                     file_fields: &file_fields,
+                    yjs_fields: &yjs_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
@@ -4567,12 +4690,18 @@ fn writer_loop(
                     break;
                 }
                 match end {
-                    Ended::Committed { seq, reply } => {
+                    Ended::Committed { seq, reply, appended } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), &origin);
                         published = seq;
                         wal.after_commit();
+                        // The store notice runs only after the commit (ruling 14).
+                        if !appended.is_empty()
+                            && let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_yjs_append(&appended)))
+                        {
+                            tracing::error!(panic = %panic_message(payload), "the on_yjs_append callback panicked");
+                        }
                         drop(session);
                         let _ = reply.send(TxReply::Committed(seq));
                     }
@@ -4605,6 +4734,7 @@ fn writer_loop(
                     tables: &tables,
                     columns: &columns,
                     file_fields: &file_fields,
+                    yjs_fields: &yjs_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
@@ -4641,7 +4771,15 @@ fn writer_loop(
             }
             WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
-                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes, wake };
+                let side = ClosureSide {
+                    capture: &capture,
+                    guard,
+                    scope: &scope,
+                    again: &again,
+                    on_user_changes: &*on_user_changes,
+                    wake,
+                    controlled: checkpoint.is_some(),
+                };
                 let status = match closure_path(&mut conn, &side, false, job) {
                     ClosureEnd::NotRun(error) => Err(error),
                     ClosureEnd::Died => {
@@ -4660,7 +4798,15 @@ fn writer_loop(
             }
             WriterCommand::Operation { job, next, swap, span, done } => {
                 let _entered = span.enter();
-                let side = ClosureSide { capture: &capture, guard, scope: &scope, again: &again, on_user_changes: &*on_user_changes, wake };
+                let side = ClosureSide {
+                    capture: &capture,
+                    guard,
+                    scope: &scope,
+                    again: &again,
+                    on_user_changes: &*on_user_changes,
+                    wake,
+                    controlled: checkpoint.is_some(),
+                };
                 let status = match closure_path(&mut conn, &side, true, job) {
                     ClosureEnd::NotRun(error) => Err(error),
                     ClosureEnd::Died => {
@@ -4688,6 +4834,7 @@ fn writer_loop(
                         schema = next_schema;
                         tables = table_names(&schema);
                         file_fields = crate::files::refs::file_fields(&schema);
+                        yjs_fields = crate::yjs::yjs_fields(&schema);
                         packages = access;
                         served.install((schema.clone(), packages.clone()));
                         // A write that the hub decided before this point carries an older number: it is refused below.
@@ -4737,6 +4884,7 @@ fn writer_loop(
                     tables: &tables,
                     columns: &columns,
                     file_fields: &file_fields,
+                    yjs_fields: &yjs_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
                     triggers: &triggers,
@@ -5974,6 +6122,27 @@ impl Database {
     /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
     pub fn open(dir: &Path, mut schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
+        #[cfg(any(test, feature = "test-support"))]
+        let mut options = options;
+        #[cfg(any(test, feature = "test-support"))]
+        let (controlled, task_settings) = (
+            options.checkpoint == crate::checkpoint::CheckpointMode::Controlled,
+            crate::checkpoint::TaskSettings {
+                on_checkpoint: options.on_checkpoint.take(),
+                gate: options.checkpoint_gate.take(),
+                busy_timeout_ms: options.checkpoint_busy_timeout_ms,
+                on_busy: options.on_checkpoint_busy.take(),
+            },
+        );
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (controlled, task_settings) = (true, crate::checkpoint::TaskSettings::default());
+        let (asker, asks) = crate::checkpoint::CheckpointTask::channel();
+        let asker = controlled.then_some(asker);
+        #[cfg(any(test, feature = "test-support"))]
+        let yjs_fault = Arc::new(crate::yjs::FaultCount::default());
+        #[cfg(any(test, feature = "test-support"))]
+        let writer_yjs_fault = yjs_fault.clone();
+        let (read_back_tx, read_back_rx) = mpsc::channel();
         options.row_limits.checked()?;
         // Only the data pointers: two pointers to one object can have two vtables.
         if options.seed.as_ref().is_some_and(|seed| Arc::as_ptr(&seed.clock()).cast::<()>() != Arc::as_ptr(&options.clock).cast::<()>()) {
@@ -6012,6 +6181,15 @@ impl Database {
             .spawn(move || {
                 let scope = ScopeFlag::default();
                 let opened = open_writer_connection(&data_dir, &scope, &writer_owner_role).and_then(|mut conn| {
+                    // The controlled checkpoint (ruling 30): no checkpoint of SQLite's own on the writer, and the WAL hook
+                    // that writes the frame count of each commit. The value read back goes to the test-support reader.
+                    let setup = |source| OpenError::Setup { path: db_path(&data_dir), source };
+                    let read_back = if controlled {
+                        crate::checkpoint::take_control(&conn).map_err(setup)?
+                    } else {
+                        crate::checkpoint::read_autocheckpoint(&conn).map_err(setup)?
+                    };
+                    let _ = read_back_tx.send(read_back);
                     if let Some((old_id, new_id)) = mark_open(&mut conn, durability)? {
                         tracing::warn!(
                             event = "unclean_stop",
@@ -6047,6 +6225,9 @@ impl Database {
                                 watched,
                                 next_job: writer_next_job,
                                 read_only: writer_read_only,
+                                checkpoint: asker,
+                                #[cfg(any(test, feature = "test-support"))]
+                                yjs_fault: writer_yjs_fault,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -6072,6 +6253,14 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
+        #[cfg(any(test, feature = "test-support"))]
+        let autocheckpoint_read_back = read_back_rx.recv().map_err(|_| OpenError::WriterStopped)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        drop(read_back_rx);
+        // After the writer made the file and its tables: the task has its own connection to it. With no task the receiver
+        // is dropped, and the writer has no sender.
+        let checkpoint =
+            if controlled { Some(crate::checkpoint::CheckpointTask::start(&db_path(dir), asks, task_settings)?) } else { None };
         let readers = (0..reader_sizes.open).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
         Ok(Database {
             dir: dir.to_path_buf(),
@@ -6097,7 +6286,36 @@ impl Database {
             next_job,
             owner_role,
             read_only,
+            checkpoint: Mutex::new(checkpoint),
+            #[cfg(any(test, feature = "test-support"))]
+            autocheckpoint_read_back,
+            #[cfg(any(test, feature = "test-support"))]
+            yjs_fault,
         })
+    }
+
+    /// The value of `PRAGMA wal_autocheckpoint` that the open read back on the writer connection before it put the WAL
+    /// hook on (test-support): 0 with the controlled checkpoint.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn writer_autocheckpoint_read_back(&self) -> i32 {
+        self.autocheckpoint_read_back
+    }
+
+    /// The count of `Options::yjs_append_fault` (test-support).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn yjs_fault_count(&self) -> &crate::yjs::FaultCount {
+        &self.yjs_fault
+    }
+
+    /// Sends a write of the Yjs store to the writer and waits for its answer.
+    pub(crate) fn yjs_command(&self, op: crate::yjs::YjsOp) -> Result<crate::yjs::YjsAnswer, crate::yjs::StoreError> {
+        // A call from the writer thread would wait for itself.
+        self.not_on_writer().map_err(|_| crate::yjs::StoreError::Busy)?;
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Yjs { op: Box::new(op), span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| crate::yjs::StoreError::Busy)?;
+        answer.recv().map_err(|_| crate::yjs::StoreError::Busy)?
     }
 
     /// Sets the owner role of the last-owner triggers of the auth crate (plan mail-1b, rulings R19 and R20): the role
@@ -8602,6 +8820,11 @@ impl Database {
             if joined.is_err() || self.life.ended() == Some(WriterEnd::Died) {
                 writer = Err(WriterPanicked);
             }
+        }
+        // The writer thread has ended and dropped the sender of the asks, so the checkpoint task ends after its current
+        // checkpoint (ruling 30).
+        if let Some(mut task) = lock_or_inner(&self.checkpoint).take() {
+            task.join();
         }
         // A query that holds a reader (a task of the server whose socket has closed can still run one) ends first;
         // its reader then closes (a reader that a query gives back from now on is not kept), and so does each reader of

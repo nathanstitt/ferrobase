@@ -61,7 +61,7 @@ fn unclean_stops_from(old_id: u64) -> Vec<events::Logged> {
 }
 
 #[test]
-fn the_writer_runs_with_normal_and_the_default_automatic_checkpoint() {
+fn the_writer_runs_with_normal_and_no_automatic_checkpoint() {
     let pragma = |options: Options, name: &'static str| {
         let dir = ferrobase_testlog::private_tempdir();
         let db = open(dir.path(), options);
@@ -75,7 +75,8 @@ fn the_writer_runs_with_normal_and_the_default_automatic_checkpoint() {
     };
     // 1 is NORMAL, 0 is OFF.
     assert_eq!(pragma(Options::default(), "synchronous"), 1);
-    assert_eq!(pragma(Options::default(), "wal_autocheckpoint"), 1000);
+    // The checkpoint task of the database checkpoints, not the writer's commits (plan 2d-3 ruling 30).
+    assert_eq!(pragma(Options::default(), "wal_autocheckpoint"), 0);
     assert_eq!(pragma(Options::default(), "journal_size_limit"), i64::try_from(DEFAULT_WAL_CEILING).unwrap());
     assert_eq!(pragma(off(), "synchronous"), 0);
 }

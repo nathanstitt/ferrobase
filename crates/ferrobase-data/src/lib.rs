@@ -9,6 +9,7 @@ pub mod aggregate;
 mod authority;
 pub mod authorizer;
 mod capture;
+mod checkpoint;
 pub mod connection;
 mod cron;
 pub mod database;
@@ -47,12 +48,16 @@ mod tx;
 pub mod uninstall;
 mod wire;
 mod write_key;
+pub mod yjs;
 
 pub use aggregate::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
 pub use authority::{Authority, CheckOperation};
+#[cfg(any(test, feature = "test-support"))]
+pub use checkpoint::CheckpointMode;
+pub use checkpoint::{CheckpointEvent, OnCheckpoint};
 pub use cron::CronRow;
 pub use database::{
     BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
@@ -117,3 +122,6 @@ pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
+#[cfg(any(test, feature = "test-support"))]
+pub use yjs::YjsAppendFault;
+pub use yjs::{AppendBatch, AppendRefusal, Appended, BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow};

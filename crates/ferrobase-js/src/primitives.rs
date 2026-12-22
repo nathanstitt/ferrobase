@@ -1514,6 +1514,14 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             drop(claim);
             answered
         }
+        // Outside a transaction a batch is its own store transaction (`Database::yjs_append`).
+        TxRequest::YjsAppend(batch) => {
+            blocking(move || {
+                let mut appended = database.yjs_append(vec![batch]).map_err(|cause| error(cause.code(), cause.to_string()))?;
+                appended.pop().map(TxReply::YjsAppended).ok_or_else(|| error("server_error", "the store gave no outcome for the batch"))
+            })
+            .await
+        }
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
         // `parse` makes these only as `Request::Seed`, which `serve_parsed` serves on the handle of a seed's transaction.
         TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
@@ -1708,11 +1716,26 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
         TxReply::Enqueued(id) => Ok(json!({ "enqueued": id })),
         TxReply::Kv(answer) => Ok(kv_answer(answer)),
+        TxReply::YjsAppended(appended) => Ok(appended_value(appended)),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
     };
     value
         .unwrap_or_else(|cause| error_value(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))))
         .to_string()
+}
+
+/// The JSON of the outcome of one Yjs batch: the new document sequence, or the code of its refusal (with the document
+/// sequence for `stale_revision`).
+fn appended_value(appended: &ferrobase_data::Appended) -> Value {
+    let document = appended.document.as_str();
+    match appended.outcome {
+        Ok(seq) => json!({ "appended": { "document": document, "seq": seq } }),
+        Err(ferrobase_data::AppendRefusal::NotAllowed) => json!({ "appended": { "document": document, "refused": "not_allowed" } }),
+        Err(ferrobase_data::AppendRefusal::Gone) => json!({ "appended": { "document": document, "refused": "unknown_document" } }),
+        Err(ferrobase_data::AppendRefusal::Stale { seq }) => {
+            json!({ "appended": { "document": document, "refused": "stale_revision", "seq": seq } })
+        }
+    }
 }
 
 /// The JSON of the answer of a KV operation. A value is JSON text that the data core stored, so it stays text here: the JS

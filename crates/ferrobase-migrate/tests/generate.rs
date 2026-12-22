@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use ferrobase_data::{PackageName, Schema, test_id};
 use ferrobase_migrate::{
-    Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape, render,
-    run_statements, wanted_shape,
+    Decisions, Down, FileStep, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape,
+    render, run_statements, wanted_shape,
 };
 use rusqlite::{Connection, types::Value as Sql};
 
@@ -760,19 +760,29 @@ fn a_backfill_of_the_wrong_type_is_an_error() {
     );
 }
 
-/// One backfill value would give every row the same document. Task 6 of plan 2d-3 gives each row its own document
-/// id and removes this refusal.
+/// A new `yjs` field needs no backfill (plan 2d-3 Task 6): the migration gives each row its own document id, and a step
+/// after the SQL makes its document row. One backfill value would give every row the same document, so a `--backfill` of
+/// it is still an error.
 #[test]
-fn a_new_yjs_field_cannot_be_backfilled() {
+fn a_new_yjs_field_needs_no_backfill() {
     let old = notes(TITLE, "");
     let new = notes(&format!(r#"{TITLE}, "body": {{"type": "yjs", "required": true, "protectedKeys": []}}"#), "");
     let conn = database(&old, NOTE_ROWS);
-    assert_eq!(needed(&conn, &new, &[]), ["--backfill notes.body=<value>"]);
     assert_eq!(
         error(&conn, &new, &["--backfill notes.body=06E31000000000000000000000"]),
-        "--backfill notes.body=\"06E31000000000000000000000\" does not fit the field: a yjs field cannot be backfilled: each row needs its own document id"
+        "--backfill notes.body=\"06E31000000000000000000000\" does not fit the field: a yjs field is not backfilled: the migration gives each row its own document"
     );
-    // The twin: a new required text field takes the same backfill.
+    // No decision is asked for.
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(m.files_on_up.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step makes the documents of: notes/notes.body"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    let ids: Vec<String> =
+        conn.prepare("SELECT body FROM notes_notes").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(ids.len() >= 2 && ids.iter().all(|id| ferrobase_data::is_ulid(id)), "{ids:?}");
+    assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), ids.len(), "{ids:?}");
+    // The twin, on the old database: a new required text field takes the same backfill.
+    let conn = database(&old, NOTE_ROWS);
     let text_field = notes(&format!(r#"{TITLE}, "body": {{"type": "text", "required": true}}"#), "");
     let m = migration(&conn, &text_field, &["--backfill notes.body=06E31000000000000000000000"]);
     apply(&conn, &m.up).expect("up");

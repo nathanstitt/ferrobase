@@ -235,6 +235,49 @@ fn m7_a_step_line_that_does_not_fit_the_tables_is_refused() {
     }
 }
 
+/// A migration that adds a `yjs` field to a collection with rows (plan 2d-3 Task 6): the generator asks for no backfill,
+/// each row gets its own new document id, and the step after the SQL makes the `_yjs_documents` row of each.
+#[test]
+fn a_migration_that_adds_a_yjs_field_gives_each_row_a_document() {
+    let mut fx = Fx::new(schema("notes", None));
+    let user = test_user(test_id("u1"), "member");
+    for record in ["n1", "n2"] {
+        let row: Row = [("id".to_string(), Value::Text(test_id(record)))].into_iter().collect();
+        fx.db.write(&user, vec![Op::Insert { collection: name("notes"), row }]).unwrap();
+    }
+    let with_body = Schema::from_compiled(
+        &package(),
+        &format!(
+            r#"{{ "formatVersion": 7, "collections": {{ "notes": {{
+                "fields": {{ "body": {{ "type": "yjs", "required": true, "protectedKeys": [] }},
+                             "title": {{ "type": "text", "required": false }} }},
+                "indexes": [], {RULES} }} }} }}"#
+        ),
+    )
+    .unwrap();
+    // No flag: the generator asks for no backfill.
+    fx.migrate(with_body, &[]);
+    let rows: Vec<(String, String, Option<String>)> = fx
+        .db
+        .with_writer(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT n.id, n.body, d.record FROM demo_notes AS n
+                 LEFT JOIN _yjs_documents AS d ON d.id = n.body AND d.collection = 'demo/notes' AND d.field = 'body'
+                 ORDER BY n.id",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, body, record) in &rows {
+        assert!(ferrobase_data::is_ulid(body), "{body}");
+        assert_eq!(record.as_deref(), Some(id.as_str()), "the document row of {id}");
+    }
+    assert_ne!(rows[0].1, rows[1].1, "each row has its own document");
+}
+
 /// The twin of m7: a hand-written rename with its move line passes the checks and keeps the file.
 #[test]
 fn m8_a_hand_written_rename_with_its_move_line_keeps_the_file() {

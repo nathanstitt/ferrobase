@@ -217,7 +217,9 @@ pub(crate) fn check_on(
     };
     let checked = match operation {
         CheckOperation::Create => {
-            let (sent, row) = prepare_insert(spec, record.clone());
+            // A document id that the write would make is a new random ULID here too; the check makes no seed id.
+            let fallback = std::sync::atomic::AtomicU64::new(0);
+            let (sent, row) = prepare_insert(spec, record.clone(), &mut || crate::jobs::new_job_id(0, None, &fallback));
             authorize_insert(conn, schema, collection, spec, &authority, &sent, &row)
         }
         CheckOperation::Read => return Ok(stored()?.is_some()),

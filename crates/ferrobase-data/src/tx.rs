@@ -86,6 +86,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
             TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
+            TxRequest::YjsAppend(_) => Some(unavailable("a guard cannot write a Yjs document: a guard reads only")),
             TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
                 Some(unavailable("a guard cannot read or change the record of seeding"))
             }
@@ -149,6 +150,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Sql { text, params, scope } => self.raw(&text, &params, scope.as_ref()),
             TxRequest::Enqueue(job) => self.enqueue(&job),
             TxRequest::Kv(op) => self.kv(&op),
+            TxRequest::YjsAppend(batch) => self.yjs_append(batch),
             TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
             TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
@@ -175,6 +177,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         // The jobs that the hooks of this write enqueue are undone with the savepoint, so their count is too.
         let jobs_before = self.w.batch.jobs_added;
         let kv_before = self.w.batch.kv_written;
+        let yjs_before = self.w.batch.yjs_appended.len();
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
@@ -214,6 +217,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         self.w.feed.capture.truncate(start);
         self.w.batch.jobs_added = jobs_before;
         self.w.batch.kv_written = kv_before;
+        self.w.batch.yjs_appended.truncate(yjs_before);
         self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
@@ -268,6 +272,21 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
             Err(error) => TxReply::Failed(error),
+        }
+    }
+
+    /// One Yjs batch on the transaction (ruling 14): its outcome counts in `Batch::yjs_appended`, so the transaction
+    /// commits for an appended batch, and the writer gives the outcomes to `Options::on_yjs_append` after the commit. A
+    /// refused batch writes nothing and leaves the transaction usable; a failure of SQLite is fatal.
+    fn yjs_append(&mut self, batch: crate::yjs::AppendBatch) -> TxReply {
+        let now = self.w.clock.now_ms();
+        match crate::yjs::append_on(self.w.conn, self.w.schema, &batch, now) {
+            Ok(outcome) => {
+                let appended = crate::yjs::Appended { document: batch.document, outcome };
+                self.w.batch.yjs_appended.push(appended.clone());
+                TxReply::YjsAppended(appended)
+            }
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
         }
     }
 
@@ -383,8 +402,9 @@ pub(crate) struct Open<'o> {
 
 /// How an explicit transaction ended.
 pub(crate) enum Ended {
-    /// The transaction committed as `seq`. The writer publishes it and then answers `reply`.
-    Committed { seq: u64, reply: Sender<TxReply> },
+    /// The transaction committed as `seq`. The writer publishes it, gives `appended` (its Yjs batches) to
+    /// `Options::on_yjs_append`, and then answers `reply`.
+    Committed { seq: u64, reply: Sender<TxReply>, appended: Vec<crate::yjs::Appended> },
     /// A commit with no net change (none, or changes that cancel out): the transaction rolled back, with no number, no
     /// stamp and no publish. The writer
     /// answers `reply` with `Committed(seq)`, the current number.
@@ -588,7 +608,7 @@ pub(crate) fn serve_transaction(
             match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref()) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
-                    Ended::Committed { seq, reply }
+                    Ended::Committed { seq, reply, appended: batch.yjs_appended }
                 }
                 Err(error) => {
                     // `finish_batch` dropped the transaction, which rolled it back.

@@ -131,6 +131,20 @@ const ALLOWED: &[Allowed] = &[
         reason: "A thread local text of the last refusal of one statement: it holds no org data.",
     },
     Allowed {
+        path: "crates/ferrobase-data/src/checkpoint.rs",
+        item: "WAL_FRAMES",
+        class: Class::Nature,
+        reason: "A frame count that the WAL hook of the writer connection writes and the same writer thread reads after the same \
+                 commit: it holds no org data, and each Database has its own writer thread.",
+    },
+    Allowed {
+        path: "crates/ferrobase-data/src/checkpoint.rs",
+        item: "BUSY_HOOK",
+        class: Class::Nature,
+        reason: "The test-support busy handler of one checkpoint thread (rusqlite takes a bare fn): it holds no org data, and \
+                 each Database has its own checkpoint thread.",
+    },
+    Allowed {
         path: "crates/ferrobase-data/src/database.rs",
         item: "TRACED",
         class: Class::TestOnly,

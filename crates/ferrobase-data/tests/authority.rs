@@ -697,6 +697,48 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`ferrobase data reindex` and migrations: fills an index from its own table, on a raw connection"),
     ),
     ("search::index_is_intact", Bound::Unruled("the integrity check of an index, on a raw connection; it returns no row")),
+    // Plan 2d-3 Task 6: the Yjs store. Its tables are tables of the server, not collections; the sync service checks
+    // the right of a client before it calls the store, and `yjs_append` checks each batch of users again.
+    (
+        "yjs::store::Database::yjs_document_of",
+        Bound::Unruled("reads `_yjs_documents` only: the document id of a target, no row of a collection"),
+    ),
+    (
+        "yjs::store::Database::yjs_load",
+        Bound::Unruled("reads the Yjs tables of the server only, for the sync service that checked the right"),
+    ),
+    (
+        "yjs::store::Database::yjs_append",
+        Bound::Unruled(
+            "writes the Yjs tables of the server only; a batch of users is checked against the update rule of its row and a share batch against its share row, in the transaction",
+        ),
+    ),
+    ("yjs::store::Database::yjs_compact", Bound::Unruled("writes the Yjs tables of the server only: the compaction of the sync service")),
+    (
+        "yjs::store::Database::yjs_state_at",
+        Bound::Unruled("reads the Yjs tables of the server only, for the sync service that checked the right"),
+    ),
+    (
+        "yjs::store::Database::yjs_create_version",
+        Bound::Unruled("writes `_yjs_versions` only, for the sync service that checked the right"),
+    ),
+    ("yjs::store::Database::yjs_versions", Bound::Unruled("reads `_yjs_versions` only, for the sync service that checked the right")),
+    ("yjs::store::Database::yjs_version_state", Bound::Unruled("reads `_yjs_versions` only, for the sync service that checked the right")),
+    (
+        "yjs::store::Database::yjs_delete_version",
+        Bound::Unruled("writes `_yjs_versions` only, for the sync service that checked the right"),
+    ),
+    ("yjs::store::Database::yjs_mark_notified", Bound::Unruled("writes the notify mark of `_yjs_documents` only: no row of a collection")),
+    ("yjs::store::Database::yjs_mark_text", Bound::Unruled("writes the text mark of `_yjs_documents` only: no row of a collection")),
+    ("yjs::store::Database::yjs_pending_triggers", Bound::Unruled("reads `_yjs_documents` only: the marks of the after-append trigger")),
+    ("yjs::store::Database::mark_yjs_append_fault", Bound::NoRows),
+    (
+        "yjs::make_documents",
+        Bound::Unruled(
+            "the step of a migration that adds a `yjs` field: makes the document rows of the ids that its SQL gave, on a raw connection",
+        ),
+    ),
+    ("database::Database::writer_autocheckpoint_read_back", Bound::NoRows),
 ];
 
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an
