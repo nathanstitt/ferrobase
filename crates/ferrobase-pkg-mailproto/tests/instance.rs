@@ -13,7 +13,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, test_id};
 use ferrobase_packages::package_data::{DataOp, PackageData};
-use ferrobase_pkg_mailproto::backfill::{BackfillCount, ROWS_PER_BATCH, backfill_mailbox, backfill_mailbox_with_hook, read_plans};
+use ferrobase_pkg_mailproto::backfill::{
+    BackfillCount, PageReads, ROWS_PER_BATCH, backfill_mailbox, backfill_mailbox_reads, backfill_mailbox_with_hook, read_plans,
+};
 use ferrobase_pkg_mailproto::folders::ensure_special;
 use ferrobase_pkg_mailproto::follower::PassEnd;
 use ferrobase_pkg_mailproto::ids::ClockIds;
@@ -97,6 +99,19 @@ impl Fx {
         let collection = CollectionName::parse("group_members").expect("a core collection");
         let fields = [("id", text(&self.team_dan)), ("group_id", text(&self.team)), ("user", text(&self.dan))];
         self.core_write(Op::Insert { collection, row: row(&fields) });
+    }
+
+    /// A new user `name` with a direct `member` row of `support`.
+    fn add_member(&self, name: &str) -> String {
+        let user = self.h.make_user(name, "member");
+        let fields = [
+            ("id", text(&test_id(&format!("mem-{name}")))),
+            ("mailbox", text(&self.support)),
+            ("user", text(&user)),
+            ("role", text("member")),
+        ];
+        self.insert(MEMBERS, &fields);
+        user
     }
 
     fn remove_dan_from_team(&self) {
@@ -589,4 +604,43 @@ async fn a_backfill_page_reads_by_index_whatever_its_place() {
     );
     // The sort of the state rows is of the rows found: at most one for each of the 100 messages.
     assert!(!states.iter().any(|step| step.starts_with("SCAN") || step.contains("MULTI-INDEX")), "{states:#?}");
+}
+
+/// The state rows that each page of a run reads through the data handle (each one is decoded).
+fn state_reads(pages: &[PageReads]) -> Vec<usize> {
+    pages.iter().map(|page| page.scanned + page.own + page.threads).collect()
+}
+
+/// I11 (the cost of a backfill with many members): the backfill of one new member reads no state row of the members who
+/// already have their rows. The state rows that each page reads are the same with 1 and with 5 members who have their
+/// rows, and the removal of a member reads only the rows of that member. The counts are of rows, not of time: the test
+/// has no time bound.
+#[tokio::test]
+async fn a_backfill_reads_no_row_of_the_members_who_have_theirs() {
+    let fx = fixture().await;
+    fx.fill().await;
+    backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill of ann");
+
+    fx.add_dan_to_team();
+    let (count, few) = backfill_mailbox_reads(&fx.system(), &fx.ids, &fx.support).expect("the backfill of dan");
+    assert_eq!(count.added, MESSAGE_COUNT, "dan gets each row");
+
+    for name in ["eve", "fay", "gus"] {
+        fx.add_member(name);
+    }
+    backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill of three more members");
+    let newcomer = fx.add_member("nell");
+    let (count, many) = backfill_mailbox_reads(&fx.system(), &fx.ids, &fx.support).expect("the backfill of the newcomer");
+    assert_eq!(count.added, MESSAGE_COUNT, "the newcomer gets each row");
+    assert_eq!(fx.state_count(&newcomer), i64::try_from(MESSAGE_COUNT).expect("a small count"));
+
+    assert_eq!(few.len(), many.len(), "the same pages");
+    assert!(many[0].members > few[0].members, "the membership grew: {few:?} {many:?}");
+    assert_eq!(state_reads(&many), state_reads(&few), "the reads do not grow with the members who have their rows: {few:?} {many:?}");
+
+    fx.remove_dan_from_team();
+    let (count, removal) = backfill_mailbox_reads(&fx.system(), &fx.ids, &fx.support).expect("the removal of dan");
+    assert_eq!(count.removed, MESSAGE_COUNT);
+    let scanned: usize = removal.iter().map(|page| page.scanned).sum();
+    assert_eq!(scanned, MESSAGE_COUNT, "only the rows of dan are read to delete them: {removal:?}");
 }
