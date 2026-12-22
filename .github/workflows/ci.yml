@@ -284,6 +284,10 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part == 'rest' || startsWith(matrix.part, 'server-')
               working-directory: crates/ferrobase-js/tests/fixtures/boards
+            # The test `no_aws_lc` of ferrobase-client-tls runs `cargo tree --offline`, which reads the registry of the
+            # dependencies; this job builds nothing, so it fetches them.
+            - run: cargo fetch --locked
+              if: matrix.part == 'rest'
             # One step for all parts: an unknown part fails, and a part with no tests fails (nextest), so no part can pass
             # with no tests. The archive goes to target/ of the checkout (see rust-build); cargo makes target/tmp
             # (CARGO_TARGET_TMPDIR) at build time, so it is made here.
