@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "The spawn helpers: each task and thread that our code starts keeps the log span of the app that starts it."
+description = "The spawn helpers: each task and thread that our code starts keeps the log span of the app that starts it; the guard of a file lock that a spawned child cannot keep."
 
 # A crate below every other crate of the workspace, so that each crate can use the helpers (`ferrobase-log` depends on
 # `ferrobase-data`, so `ferrobase-data` cannot use the helpers of `ferrobase-log`). `ferrobase-log` exports them again.
@@ -17,6 +17,7 @@ futures-util.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+tempfile.workspace = true
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [lints]
