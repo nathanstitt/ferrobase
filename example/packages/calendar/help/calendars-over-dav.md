@@ -1,6 +1,6 @@
 ---
 title: Calendars over CalDAV
-summary: How to see your calendars in Apple Calendar or DAVx5
+summary: How to see your calendars in Apple Calendar, Thunderbird or DAVx5
 tags: [calendar, caldav, dav]
 order: 1
 ---
@@ -19,6 +19,13 @@ To sign in, use your sign-in name (your email address or your user name) and one
 2. Select the account type **Manual**.
 3. Type your sign-in name, your password and the server address `https://{{server-host}}/dav/`, then select **Sign In**.
 
+## Thunderbird
+
+1. In the calendar view, select **New Calendar**, then **On the Network**.
+2. Type your sign-in name in **Username** and `https://{{server-host}}/calendar/` in **Location**, then select **Find Calendars**.
+3. Type your password when Thunderbird asks for it.
+4. Select the calendars to show, then select **Subscribe**.
+
 ## DAVx5 (Android)
 
 1. In DAVx5, select the add button (**+**).
@@ -31,3 +38,5 @@ To sign in, use your sign-in name (your email address or your user name) and one
 - Your own calendars, and the calendars of other users that you have access to.
 - In a calendar that you can only read, you cannot add, change or delete events.
 - An event or a calendar that is deleted is not shown.
+- When you change an event in this app, the client gets the change at its next sync. The client keeps its alarms and its attendees of that event.
+- To make a new calendar, use this app or the client. A user can have at most 1000 calendars that a client makes.
