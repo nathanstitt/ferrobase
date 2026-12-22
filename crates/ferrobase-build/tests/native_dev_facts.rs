@@ -221,21 +221,26 @@ async fn n2_react_lazy_of_app_code_is_in_the_chunk() {
     }
 }
 
-#[tokio::test]
-async fn n2_the_lowered_chunk_compiles_with_hermes() {
+/// Compiles the script `js` with the Hermes compiler of the repo; `what` names the script in a failure.
+fn assert_compiles_with_hermes(what: &str, js: &str) {
     let hermesc = repo().join("target/hermesc/hermesc");
     assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    let work = ferrobase_testlog::private_tempdir();
+    let file = work.path().join("bundle.js");
+    std::fs::write(&file, js).unwrap();
+    let out = work.path().join("bundle.hbc");
+    let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&file).output().unwrap();
+    assert!(run.status.success(), "{what}: hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(out.metadata().unwrap().len() > 0, "{what}: hermesc wrote no bytecode");
+}
+
+#[tokio::test]
+async fn n2_the_lowered_chunk_compiles_with_hermes() {
     let app = App::new();
     for platform in PLATFORMS {
         let (dev, task) = start(&app, platform).await;
         let lowered = lower(&output(platform, &task).chunk).unwrap();
-        let work = ferrobase_testlog::private_tempdir();
-        let js = work.path().join("bundle.js");
-        std::fs::write(&js, &lowered).unwrap();
-        let out = work.path().join("bundle.hbc");
-        let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&js).output().unwrap();
-        assert!(run.status.success(), "{platform}: hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
-        assert!(out.metadata().unwrap().len() > 0, "{platform}: hermesc wrote no bytecode");
+        assert_compiles_with_hermes(&format!("{platform}: the chunk"), &lowered);
         dev.close().await.unwrap();
     }
 }
@@ -243,8 +248,6 @@ async fn n2_the_lowered_chunk_compiles_with_hermes() {
 /// G39: Hermes has no async generators, so the lowered chunk has none: an app module with an async generator compiles.
 #[tokio::test]
 async fn n2_a_chunk_with_an_async_generator_compiles_with_hermes() {
-    let hermesc = repo().join("target/hermesc/hermesc");
-    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
     let app = App::new();
     let index = app.read("app/index.tsx");
     app.write("app/index.tsx", format!("import {{ numbers }} from '../lib/agen'\n{index}\nexport const agenResult = numbers()\n"));
@@ -252,12 +255,7 @@ async fn n2_a_chunk_with_an_async_generator_compiles_with_hermes() {
     for platform in PLATFORMS {
         let (dev, task) = start(&app, platform).await;
         let lowered = lower(&output(platform, &task).chunk).unwrap();
-        let work = ferrobase_testlog::private_tempdir();
-        let js = work.path().join("bundle.js");
-        std::fs::write(&js, &lowered).unwrap();
-        let out = work.path().join("bundle.hbc");
-        let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&js).output().unwrap();
-        assert!(run.status.success(), "{platform}: hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
+        assert_compiles_with_hermes(&format!("{platform}: the chunk"), &lowered);
         dev.close().await.unwrap();
     }
 }
@@ -266,8 +264,6 @@ async fn n2_a_chunk_with_an_async_generator_compiles_with_hermes() {
 /// patch compiles with Hermes.
 #[tokio::test]
 async fn n2_a_lowered_patch_has_no_async_generator() {
-    let hermesc = repo().join("target/hermesc/hermesc");
-    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
     let app = App::new();
     let index = app.read("app/index.tsx");
     app.write("app/index.tsx", format!("import {{ g }} from '../lib/agen'\n{index}\nexport const agenResult = g()\n"));
@@ -281,12 +277,9 @@ async fn n2_a_lowered_patch_has_no_async_generator() {
         let patch = the_patch(platform, &task);
         assert!(patch.code.contains("yield 2"), "{platform}: the patch does not hold the change: {}", patch.code);
         assert!(!patch.code.contains("async function*"), "{platform}: the patch has an async generator: {}", patch.code);
-        let work = ferrobase_testlog::private_tempdir();
-        let js = work.path().join("patch.js");
-        std::fs::write(&js, &patch.code).unwrap();
-        let out = work.path().join("patch.hbc");
-        let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&js).output().unwrap();
-        assert!(run.status.success(), "{platform}: hermesc failed on the patch: {}", String::from_utf8_lossy(&run.stderr));
+        // A patch runs on its own, so it carries the helpers that its lowered code calls (ruling R2).
+        assert!(patch.code.contains("function _wrap_async_generator("), "{platform}: the patch has no helper: {}", patch.code);
+        assert_compiles_with_hermes(&format!("{platform}: the patch"), &patch.code);
         dev.close().await.unwrap();
     }
 }
@@ -803,6 +796,23 @@ async fn n6_a_throw_in_a_worklet_file_maps_to_its_line() {
     let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
     let (bundle, map) = bundle_and_map(Platform::Ios, &task);
     assert_eq!(source_of(&bundle, &map, "\"N6_WORKLET\""), ("app/worklet.tsx".to_string(), line));
+    dev.close().await.unwrap();
+}
+
+/// G39: the Hermes lowering turns an async function into a generator; a throw in its body still maps to its line.
+#[tokio::test]
+async fn n6_a_throw_in_an_async_function_maps_to_its_line() {
+    let app = App::new();
+    app.write(
+        "lib/async-n6.ts",
+        "export async function asyncN6(value: number) {\n    await null\n    if (globalThis.__n6) throw new Error('N6_ASYNC')\n    return value\n}\n",
+    );
+    let index = app.read("app/index.tsx");
+    app.write("app/index.tsx", format!("import {{ asyncN6 }} from '../lib/async-n6'\n{index}\nexport const n6Async = asyncN6(1)\n"));
+    let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    let (bundle, map) = bundle_and_map(Platform::Ios, &task);
+    assert!(!bundle.contains("async function asyncN6"), "the async function is not lowered");
+    assert_eq!(source_of(&bundle, &map, "\"N6_ASYNC\""), ("lib/async-n6.ts".to_string(), 3));
     dev.close().await.unwrap();
 }
 
