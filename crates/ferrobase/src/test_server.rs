@@ -638,8 +638,9 @@ impl Slot {
 
     /// Takes the router away, so that a later request gets 503 `server_stopped`. Each request that runs holds the
     /// router until its instance answers, and a request that never answers would hold the stop for ever (ruling 3b):
-    /// the wait is bounded by `STOP_LIMIT`, the bound of the other waits of a stop. After it the stop goes on with a
-    /// warning; the instance is closed or dropped already, and the end of the process ends those requests.
+    /// the wait is bounded by `STOP_LIMIT`, the bound of the other waits of a stop. Both callers take the instance away
+    /// first (`close` closes it, `drop_unclosed` drops it), so the requests that still run are on an instance that has
+    /// ended. After the bound the stop goes on with a warning, and the end of the process ends those requests.
     async fn clear_router(&self) {
         match tokio::time::timeout(crate::backend::STOP_LIMIT, self.router.write()).await {
             Ok(mut router) => *router = None,
@@ -652,12 +653,15 @@ impl Slot {
     }
 
     /// Drops the current instance with no stop in order (`Instance::drop_unclosed`), at an end that has no stop: a
-    /// listener that ended, a writer that died.
+    /// listener that ended, a writer that died. The instance goes first, as in `close`: each of its parts stops at its
+    /// drop, so a request that runs on it can end, and the wait for the router does not wait on an instance that runs.
+    /// The two locks are taken one after the other, never together, so the lock order of the slot holds.
     async fn drop_unclosed(&self) {
-        self.clear_router().await;
-        if let Some(instance) = self.instance.lock().await.take() {
+        let instance = self.instance.lock().await.take();
+        if let Some(instance) = instance {
             instance.drop_unclosed();
         }
+        self.clear_router().await;
     }
 }
 

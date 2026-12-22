@@ -9,8 +9,8 @@
 //! adds `ferrobase test-server` (a process, spec 8.13: a free port for each JS listener, the shifted clock) and a `dev`
 //! session in this process (the harness of `tests/common/dev.rs`).
 //!
-//! Test rules: no sleep, no poll with a deadline, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a
-//! failure path. No random input. Each server and each listener binds `127.0.0.1:0`; the fixed port of a bind that must
+//! Test rules: no sleep, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a failure path. One poll waits
+//! for an event that has no signal (the start of `GET /api/fbtest/hang`); its deadline is `HANG_GUARD`. No random input. Each server and each listener binds `127.0.0.1:0`; the fixed port of a bind that must
 //! fail is never bound, since the start fails before it binds.
 use crate::common;
 use crate::dev;
@@ -99,6 +99,17 @@ impl Logged {
     fn stop(self) -> String {
         drop(self.server);
         self.log.join().unwrap()
+    }
+
+    /// Stops the server in order (SIGTERM) and gives its exit status and its whole log. The wait for the exit fails the
+    /// test at `HANG_GUARD`.
+    fn stop_with_status(mut self) -> (std::process::ExitStatus, String) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.server.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let status = common::wait_guarded(&mut self.server.child).unwrap_or_else(|message| panic!("{message}"));
+        // The child has ended: the drop of `Server` sees it and sends nothing.
+        drop(self.server);
+        (status, self.log.join().unwrap())
     }
 }
 
@@ -908,8 +919,13 @@ fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
         let answer = ureq::get(&format!("{url}/api/fbtest/hangs")).call().unwrap_or_else(|error| panic!("hangs: {error}"));
         serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap()["begun"].as_u64().unwrap()
     };
-    while begun(&url) == 0 {}
-    let log = server.stop();
+    // The route gives no event to wait on, so this is a wait with a deadline: a request that never began fails here.
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    while begun(&url) == 0 {
+        assert!(std::time::Instant::now() < deadline, "GET /api/fbtest/hang did not begin within {HANG_GUARD:?}");
+    }
+    let (status, log) = server.stop_with_status();
+    assert!(status.success(), "the stop ends in order: {status}\n{log}");
     assert!(log.contains("stop_requests_running"), "{log}");
     assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none(), "the directories of the test server are removed");
     hang.join().unwrap();
