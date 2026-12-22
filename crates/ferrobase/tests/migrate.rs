@@ -726,7 +726,7 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
 #[test]
 fn down_refuses_an_old_builtin_ledger() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
     let conn = ferrobase_data::connection::open(&file).unwrap();

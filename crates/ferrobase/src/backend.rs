@@ -931,6 +931,12 @@ pub(crate) fn open_backend_checking(
         options.clock = seed.clock();
         options.seed = Some(seed.clone());
     }
+    // A ledger of an older Ferrobase (its built-in package was named `core`) stops every start here, on a read-only
+    // connection: `Database::open` writes before the runner reads the ledger.
+    if let Some(conn) = crate::operation::record::read_only(data).map_err(StartFailure::Unchanged)? {
+        ferrobase_migrate::refuse_old_builtin_ledger(&conn)
+            .map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("{}: {error}", error.code())))?;
+    }
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)

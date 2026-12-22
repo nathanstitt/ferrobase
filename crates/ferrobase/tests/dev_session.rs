@@ -1311,6 +1311,32 @@ async fn dev_refuses_a_bad_bind_at_the_start() {
     assert!(!data.join("db/data.sqlite").exists(), "no database opened");
 }
 
+/// The bytes of the database file and of its WAL (an empty WAL and none are the same state).
+fn database_bytes(data: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let wal = std::fs::read(data.join("db/data.sqlite-wal")).ok().filter(|bytes| !bytes.is_empty());
+    (std::fs::read(data.join("db/data.sqlite")).unwrap(), wal)
+}
+
+/// A data directory that an older Ferrobase made (its built-in package was named `core`) stops the start of `dev` with
+/// `ledger_old_builtin_name` before the database opens: no byte of the database changes.
+#[tokio::test]
+async fn dev_refuses_an_old_data_directory_and_changes_nothing() {
+    let (dir, app, data) = dev::copy_app(&fixture(), &[]);
+    let dir = Harness::start_on(&app, &data, vec![dir], |_| {}).await.stop().await;
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).unwrap();
+    drop(conn);
+    let before = database_bytes(&data);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = Harness::options(&app, &data, listener.local_addr().unwrap().port());
+    let (_sender, source) = ferrobase::dev::change::ChannelSource::new();
+    let error = ferrobase::dev::session::DevSession::start(options, Box::new(source)).await.err().expect("the start fails");
+    drop(listener);
+    assert!(format!("{error:#}").contains("ledger_old_builtin_name"), "{error:#}");
+    assert!(database_bytes(&data) == before, "the refused start changed the database");
+    drop(dir);
+}
+
 /// The packages `demo` and `extra` of the seed fixture, added to the copy of the dev fixture.
 const SEEDED: [(&str, &str); 8] = [
     ("packages/demo/manifest.ts", include_str!("fixtures/seed/packages/demo/manifest.ts")),

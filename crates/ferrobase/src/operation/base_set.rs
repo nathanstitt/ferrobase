@@ -203,21 +203,22 @@ fn refusal_text(refused: &OpRefused) -> String {
 }
 
 /// The plan of the change from the rows of `_packages` and the ledger of `conn` to the set of `app`, with every refusal
-/// of a start ([`refusals`], and `ledger_old_builtin_name` for a ledger of an older Ferrobase) and of the downs (`downgrade_diverged`, `uninstall_needs_down`, `no_down`,
-/// `irreversible_migration`). Reads only. The rows of origin `operator` stay as they are (ruling 50).
+/// of a start ([`refusals`], and `ledger_old_builtin_name` for a ledger of an older Ferrobase) and of the downs
+/// (`downgrade_diverged`, `uninstall_needs_down`, `no_down`, `irreversible_migration`). Reads only. The rows of origin
+/// `operator` stay as they are (ruling 50).
 ///
 /// # Errors
 /// The refusal, with each failure in its details.
 pub(crate) fn plan_base_set(conn: &rusqlite::Connection, app: &App, allow: &Allow) -> Result<BaseSetPlan, OpRefused> {
     let internal = |text: String| OpRefused::new("plan_internal_error", text);
+    // A ledger of an older Ferrobase (its built-in package was named `core`) stops the start here, first, on the read-only
+    // connection, before the database opens: the open of the backend writes before the runner reads the ledger.
+    ferrobase_migrate::refuse_old_builtin_ledger(conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
     let rows = if super::record::has_table(conn, "_packages").map_err(|error| internal(error.to_string()))? {
         ferrobase_data::packages::rows_on(conn).map_err(|error| internal(error.to_string()))?
     } else {
         Vec::new()
     };
-    // A ledger of an older Ferrobase (its built-in package was named `core`) stops the start here, on the read-only
-    // connection, before the database opens: the open of the backend writes before the runner reads the ledger.
-    ferrobase_migrate::refuse_old_builtin_ledger(conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
     let ledger = ferrobase_migrate::ledger(conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
     let lines = refusals(&rows, app, allow, Hint::Serve);
     if let Some(first) = lines.first() {

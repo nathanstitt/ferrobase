@@ -882,6 +882,7 @@ fn builtin_of(packages: &[PackageMigrations]) -> Option<&PackageMigrations> {
 ///
 /// [`RunError::LedgerOldBuiltinName`], [`RunError::LedgerOldFormat`] and [`RunError::Step`].
 pub fn refuse_old_builtin_ledger(conn: &Connection) -> Result<(), RunError> {
+    // Full rows through `ledger` on purpose: a ledger of the older format then gives its own clear code too.
     let rows = ledger(conn)?;
     if rows.is_empty() || rows.iter().any(|row| row.package == ferrobase_data::BUILTIN_PACKAGE) {
         Ok(())
