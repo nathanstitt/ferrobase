@@ -749,7 +749,7 @@ impl NativeWorker {
             let mut changes = picked.kept.clone();
             let drops = picked.drops_a_resolution();
             let style_dropped = picked.dropped.iter().any(|dropped| classified.iter().any(|(change, c)| change == dropped && c.style));
-            let style_scan = if drops || !picked.dropped.is_empty() {
+            let style_scan = if !picked.dropped.is_empty() {
                 let state = gate.state.read().await;
                 if drops && let Some(dev) = &state.engine {
                     dev.note_dropped();
