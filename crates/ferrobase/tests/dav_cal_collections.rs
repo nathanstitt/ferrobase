@@ -261,7 +261,8 @@ fn mkcalendar_makes_a_calendar() {
     assert!(!bob_rows.iter().any(|row| row["name"] == "Bobs"), "{bob_rows:?}");
 }
 
-/// P12 (S20): a user with 1000 live calendars gets 403 `dav_calendar_limit`; the twin, at 999, makes the 1000th.
+/// P12 (S20): a user with 1000 live calendars gets 403 `dav_calendar_limit`; the twin, at 999, makes the 1000th. Fix
+/// round 1: at 999, of four MKCALENDAR at one time, one makes the 1000th and three get 403.
 #[test]
 fn the_calendar_limit_holds() {
     let dav = DavApp::start();
@@ -278,8 +279,18 @@ fn the_calendar_limit_holds() {
         web_write(&dav, &ann, Value::Array(ops));
     }
     let client = dav.client(ANN);
-    let answer = mkcalendar(&client, &format!("/dav/cal/{ann}/calendar/seg-999/"), "<D:displayname>Last</D:displayname>");
-    assert_eq!(answer.status, 201, "the 1000th: {}", shown(&answer));
+    let mut statuses: Vec<u16> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..4)
+            .map(|index| {
+                let (client, path) = (dav.client(ANN), format!("/dav/cal/{ann}/calendar/seg-last-{index}/"));
+                ferrobase_log::spawn_scoped(scope, move || mkcalendar(&client, &path, "<D:displayname>Last</D:displayname>").status)
+            })
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 403, 403, 403], "one 1000th");
+    assert_eq!(calendars_named(&dav, "Last").len(), 1);
     let answer = mkcalendar(&client, &format!("/dav/cal/{ann}/calendar/seg-1000/"), "<D:displayname>Over</D:displayname>");
     assert_eq!(answer.status, 403, "{}", shown(&answer));
     assert!(answer.xml().contains("dav_calendar_limit"), "{}", shown(&answer));
@@ -505,4 +516,95 @@ fn the_folder_watches_stay() {
     let want: BTreeSet<(String, String)> =
         [("calendar/events", "calendar"), ("drive/items", "parent")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     assert_eq!(watches, want);
+}
+
+/// The update rule of `calendar/calendars` in the copy of fix round 1: a member may update the calendar row too.
+const MEMBER_UPDATE: &str = "update: (calendar): RuleExpr =>\n            or(eq(calendar.owner, user.id), exists(members, (member) => \
+and(eq(member.calendar, calendar.id), eq(member.user, user.id)))),";
+
+/// S10 (fix round 1): with an entry whose members map has no `color`, a member who is not the owner cannot change the
+/// color of the calendar, also when the update rule lets the member write the calendar row: 403 `need-privileges`, and
+/// the row keeps its color. The twin: the same member renames the calendar (the rule lets it), 200.
+#[test]
+fn a_member_with_no_color_column_cannot_change_the_color() {
+    let dav = DavApp::start_edited(
+        |app| {
+            replace_in(app, "packages/calendar/server/index.ts", ", user: 'user', color: 'color' }", ", user: 'user' }");
+            replace_in(app, "packages/calendar/schema.ts", "update: (calendar): RuleExpr => eq(calendar.owner, user.id),", MEMBER_UPDATE);
+        },
+        &[],
+    );
+    let seeded = &dav.seeded;
+    let (bob, path) = (dav.client(BOB), calendar_path(&seeded.bob, &seeded.home));
+    let answer = proppatch(&bob, &path, "<A:calendar-color>#00ff00</A:calendar-color>");
+    let xml = answer.xml();
+    assert_eq!(status_of(&xml, "<A:calendar-color"), Some(403), "{}", shown(&answer));
+    assert!(xml.contains("<D:need-privileges/>"), "{xml}");
+    assert_eq!(row(&dav, &seeded.ann, "calendar/calendars", &seeded.home).map(|row| row["color"].clone()), Some(json!("#40a02b")));
+
+    let answer = proppatch(&bob, &path, "<D:displayname>Shared</D:displayname>");
+    assert_eq!(status_of(&answer.xml(), "<D:displayname"), Some(200), "{}", shown(&answer));
+    assert_eq!(row(&dav, &seeded.ann, "calendar/calendars", &seeded.home).map(|row| row["name"].clone()), Some(json!("Shared")));
+}
+
+/// S10 (fix round 1): an empty color of the members row is no color: the member sees the color of the calendar. The twin
+/// is K7, where the row has a color.
+#[test]
+fn an_empty_member_color_is_not_served() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let member = ferrobase_data::seed::seed_row_id("calendar", dav_support::SEED_ENV, "home-bob").unwrap();
+    web_write(&dav, &seeded.bob, json!([{ "op": "update", "collection": "calendar/members", "id": member, "set": { "color": "" } }]));
+    let answer = propfind(&dav.client(BOB), &calendar_path(&seeded.bob, &seeded.home), "0", "<A:calendar-color/>");
+    assert_eq!(inner(&answer.xml(), "A:calendar-color"), Some("#40a02b"), "{}", shown(&answer));
+}
+
+/// D8 (fix round 1): a dead property of an object (a key `calendar:<event id>`; DAV writes them from Task 5) stays after
+/// the trim while the event exists; the twin, a key whose id no collection of the entry has, goes. The rows are put in
+/// `_dav_props` with static SQL: no path of this task writes the property of an object.
+#[test]
+fn the_trim_keeps_the_properties_of_an_object() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let conn = ferrobase_data::connection::open(dav.data.path().join("db/data.sqlite")).unwrap();
+    let value = r#"{"xml":"x","lang":null}"#;
+    for resource in [format!("calendar:{}", seeded.series), "calendar:01JZZZZZZZZZZZZZZZZZZZZZZZ".to_string()] {
+        conn.execute(
+            "INSERT INTO _dav_props (user, resource, name, value, updated_at) VALUES (?1, ?2, '{urn:x}color', ?3, 1)",
+            [seeded.ann.as_str(), resource.as_str(), value],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    assert_eq!(trim(&dav), json!({ "removed": 1, "names": 0 }), "only the key of no row goes");
+    assert_eq!(props_rows(&dav, &format!("calendar:{}", seeded.series)), 1);
+    assert_eq!(props_rows(&dav, "calendar:01JZZZZZZZZZZZZZZZZZZZZZZZ"), 0);
+}
+
+/// A `dav.hooks` entry of `calendar` for fix round 1: it throws on each `beforeDelete`.
+const DELETE_HOOK: &str = "\nregistries.provide('dav.hooks', async (input) => {\n\
+    if (input.event === 'beforeDelete') throw new Error('the hook fails')\n\
+    return { ok: true }\n\
+})\n";
+
+/// Spec 9.5 (fix round 1): a DELETE that the rule refuses runs no hook. Bob, a reader of `Home`, gets 403
+/// `need-privileges` (not the 500 of the throwing hook); the twin, Ann's DELETE, runs the hook and is 500, and the row
+/// stays live.
+#[test]
+fn a_refused_delete_runs_no_hook() {
+    let dav = DavApp::start_edited(
+        |app| {
+            let path = app.join("packages/calendar/server/index.ts");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text + DELETE_HOOK).unwrap();
+        },
+        &[],
+    );
+    let seeded = &dav.seeded;
+    let answer = dav.client(BOB).send("DELETE", &calendar_path(&seeded.bob, &seeded.home), &[], b"");
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
+    let answer = dav.client(ANN).send("DELETE", &calendar_path(&seeded.ann, &seeded.home), &[], b"");
+    assert_eq!(answer.status, 500, "the hook runs for an allowed DELETE: {}", shown(&answer));
+    assert_eq!(row(&dav, &seeded.ann, "calendar/calendars", &seeded.home).map(|row| row["deleted_at"].clone()), Some(Value::Null));
 }

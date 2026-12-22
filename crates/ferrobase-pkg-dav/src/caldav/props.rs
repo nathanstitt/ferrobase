@@ -212,22 +212,23 @@ enum Column {
     Parent(String),
     /// The color column of the members row of the user.
     Member(String),
+    /// No column the user may write: the color of a calendar of another user when the members map has no `color` (S10).
+    Refused,
 }
 
-/// The column of the mapped property `name` for `user`; `None` for a property that the entry does not map.
+/// The column of the mapped property `name` for `user`; `None` for a property that the entry does not map. The color of
+/// a calendar of another user is the color of the members row, never the color of the calendar row (S10): with no
+/// `color` in the members map it is [`Column::Refused`].
 fn column_of(calendar: &CalendarRef, user: &str, name: &PropName) -> Option<Column> {
     let parent = &calendar.entry.parent;
     let column = match (name.ns.as_str(), name.local.as_str()) {
         (NS_DAV, "displayname") => parent.name.clone(),
         (NS_CALDAV, "calendar-description") => parent.description.clone(),
-        (NS_APPLE, "calendar-color") => {
-            if !calendar.is_owned_by(user)
-                && let Some(color) = parent.members.as_ref().and_then(|members| members.color.clone())
-            {
-                return Some(Column::Member(color));
-            }
-            parent.color.clone()
+        (NS_APPLE, "calendar-color") if !calendar.is_owned_by(user) => {
+            let member = parent.members.as_ref().and_then(|members| members.color.clone());
+            return Some(member.map_or(Column::Refused, Column::Member));
         }
+        (NS_APPLE, "calendar-color") => parent.color.clone(),
         (NS_APPLE, "calendar-order") => parent.order.clone(),
         (NS_CALDAV, "calendar-timezone") => parent.timezone.clone(),
         _ => None,
@@ -307,6 +308,7 @@ pub(crate) async fn proppatch_calendar(
                 (None, _) => outcomes[index] = Some((400, None)),
                 (Some(_), None) => outcomes[index] = Some(need_privileges()),
             },
+            Some(Column::Refused) => outcomes[index] = Some(need_privileges()),
             None if is_calendar_name(name) || crate::props::is_live_name(name) => outcomes[index] = Some(protected()),
             None => {
                 dead_ops.push(op.clone());

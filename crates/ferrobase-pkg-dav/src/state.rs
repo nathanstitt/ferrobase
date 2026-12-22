@@ -26,6 +26,9 @@ pub struct DavState {
     pub walks: Walks,
     /// The gate of a MOVE: the check of the folders above its target and its write run under it (Task 9 fix round 1, M1).
     pub moves: tokio::sync::Mutex<()>,
+    /// The gate of a MKCALENDAR: the second count of the calendar limit (P12) and the insert run under it, so two
+    /// requests cannot both pass the limit (Task 3 fix round 1, S20).
+    pub new_calendars: tokio::sync::Mutex<()>,
     /// The context that the binary gave the package.
     pub cx: Arc<PackageContext>,
 }
@@ -43,6 +46,7 @@ impl DavState {
             clock: Arc::new(SystemClock),
             walks: Walks::default(),
             moves: tokio::sync::Mutex::new(()),
+            new_calendars: tokio::sync::Mutex::new(()),
             cx: cx.clone(),
         }
     }

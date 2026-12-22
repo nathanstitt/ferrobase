@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use ferrobase_data::schema::Collection;
 use ferrobase_data::{FieldType, Row, Value};
-use ferrobase_packages::package_data::DataOp;
+use ferrobase_packages::package_data::{DataOp, PackageData};
 use serde_json::json;
 
 use crate::caldav::entry::CalendarEntryTyped;
@@ -23,6 +23,7 @@ use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
 use crate::files::{new_row_id, refusal, write_refusal};
 use crate::hooks::{HookEvent, HookTarget, KIND_CALENDARS, call_hook_on};
+use crate::mapping::Mapping;
 use crate::methods::proppatch::display_text;
 use crate::methods::{Target, lock};
 use crate::path::DavPath;
@@ -30,7 +31,7 @@ use crate::resolve::{Resource, blocking, read_error};
 use crate::xml::names::{NS_APPLE, NS_CALDAV, NS_DAV, PropName};
 use crate::xml::read::{PatchOp, RequestBody, XmlValue, read_body};
 
-/// The most live calendars that one user owns in one entry (plan ruling P12).
+/// The most live calendars that one user owns in all the calendar entries (plan ruling P12).
 pub const MAX_CALENDARS: usize = 1000;
 
 /// The name of a new calendar whose body has no `displayname`.
@@ -160,6 +161,18 @@ fn columns_of(
     Ok((row, dead))
 }
 
+/// `Ok` while `user` owns fewer than [`MAX_CALENDARS`] live calendars in all the calendar entries of `mapping` (P12).
+///
+/// # Errors
+/// 403 `dav_calendar_limit` at the limit; the errors of the read.
+async fn over_limit(data: &PackageData, mapping: &Mapping, user: &str) -> Result<(), DavError> {
+    let (data, entries, user) = (data.clone(), mapping.calendars.clone(), user.to_string());
+    if blocking(move || owned_count(&data, &entries, &user, MAX_CALENDARS)).await? >= MAX_CALENDARS {
+        return Err(DavError::Status { status: 403, precondition: None, code: "dav_calendar_limit" });
+    }
+    Ok(())
+}
+
 /// Makes a calendar at the calendar path of `target` with the properties `set` (ruling 11).
 ///
 /// # Errors
@@ -206,10 +219,8 @@ pub async fn make_calendar(target: &Target<'_>, headers: &HeaderMap, set: Vec<(P
     if entry.name != *entry_name {
         return Err(DavError::Status { status: 403, precondition: None, code: "dav_mkcalendar_entry" });
     }
-    let (count_data, count_entry, count_user) = (data.clone(), entry.clone(), own.clone());
-    if blocking(move || owned_count(&count_data, &count_entry, &count_user, MAX_CALENDARS)).await? >= MAX_CALENDARS {
-        return Err(DavError::Status { status: 403, precondition: None, code: "dav_calendar_limit" });
-    }
+    // The first count refuses early, before the hook; the second one runs under the gate (S20).
+    over_limit(&data, mapping, &own).await?;
     let (stale_data, db, stale_entry, stale_user, stale_segment) =
         (data.clone(), state.cx.db().clone(), entry.clone(), own.clone(), segment.clone());
     let Some(stale) = blocking(move || stale_segment_keys(&stale_data, &db, &stale_entry, &stale_user, &stale_segment)).await? else {
@@ -233,6 +244,10 @@ pub async fn make_calendar(target: &Target<'_>, headers: &HeaderMap, set: Vec<(P
     let key = format!("{}:{id}", entry.name);
     let (entry_name, segment, now) = (entry.name.clone(), segment.clone(), state.clock.now_ms());
     let insert = DataOp::Insert { collection: entry.parent.collection.clone(), row };
+    // S20: the gate holds each other MKCALENDAR between the second count and the commit of the insert. The also step of
+    // the insert cannot read a collection (the scope of the package), so the count cannot run in its transaction.
+    let _gate = state.new_calendars.lock().await;
+    over_limit(&data, mapping, &own).await?;
     // S23: the keys of the segment are read again in the transaction of the insert. A key that the read above did not
     // find as stale is a calendar that another request made: the insert rolls back.
     let written = blocking(move || {

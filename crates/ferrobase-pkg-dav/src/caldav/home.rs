@@ -203,12 +203,21 @@ pub(crate) fn stale_segment_keys(
     Ok(Some(keys))
 }
 
-/// The count of the live calendars that `user` owns in `entry`, at most `limit + 1`.
-pub(crate) fn owned_count(data: &PackageData, entry: &CalendarEntryTyped, user: &str, limit: usize) -> Result<usize, DavError> {
-    let mut filter = vec![eq(&entry.parent.owner, user)];
-    filter.extend(entry.parent.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
-    // The ids only matter here; `bounded` reads in pages of 50, so the count of 1000 is 21 reads.
-    Ok(bounded(data, &entry.parent.collection, &Expr::And(filter), limit.saturating_add(1))?.len())
+/// The count of the live calendars that `user` owns in all the calendar entries `entries` (P12: the limit is per user),
+/// at most `limit + 1`. Two entries on one parent collection and owner column count its rows once.
+pub(crate) fn owned_count(data: &PackageData, entries: &[Arc<CalendarEntryTyped>], user: &str, limit: usize) -> Result<usize, DavError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut count = 0usize;
+    for entry in entries {
+        if count > limit || !seen.insert((entry.parent.collection.as_str(), entry.parent.owner.as_str())) {
+            continue;
+        }
+        let mut filter = vec![eq(&entry.parent.owner, user)];
+        filter.extend(entry.parent.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
+        // The ids only matter here; `bounded` reads in pages of 50, so the count of 1000 is 21 reads.
+        count += bounded(data, &entry.parent.collection, &Expr::And(filter), limit.saturating_add(1) - count)?.len();
+    }
+    Ok(count)
 }
 
 /// The value of the `order` column of a calendar, for the sort of the home: an integer, or a text; none sorts last.

@@ -175,8 +175,8 @@ fn each_page(db: &PackageDb, statement: &'static str, mut each: impl FnMut(Vec<S
     }
 }
 
-/// The collections whose rows can have a key of the entry name `name`: the items of a file entry and the calendars of a
-/// calendar entry (S28: a file entry and a calendar entry can have one name, so a key is gone only when no collection of
+/// The collections whose rows can have a key of the entry name `name`: the items of a file entry, and the calendars and objects
+/// of a calendar entry (S28: a file entry and a calendar entry can have one name, so a key is gone only when no collection of
 /// that name holds its row). `None` when the trim cannot tell: an address-book entry has the name (dav-4 adds its
 /// check), or no valid entry has it.
 fn collections_of(mapping: &Mapping, name: &str) -> Option<Vec<String>> {
@@ -184,7 +184,9 @@ fn collections_of(mapping: &Mapping, name: &str) -> Option<Vec<String>> {
         return None;
     }
     let mut collections: Vec<String> = mapping.file(name).map(|entry| entry.items.clone()).into_iter().collect();
-    collections.extend(mapping.calendar(name).map(|entry| entry.parent.collection.clone()));
+    if let Some(entry) = mapping.calendar(name) {
+        collections.extend([entry.parent.collection.clone(), entry.objects.collection.clone()]);
+    }
     (!collections.is_empty()).then_some(collections)
 }
 
