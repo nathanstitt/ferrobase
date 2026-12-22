@@ -3,11 +3,14 @@
 //! four listeners are placeholders that close each connection until the tasks that serve them land (plan ruling 4).
 #![forbid(unsafe_code)]
 
+pub mod dns;
 pub mod model;
 pub mod registries;
 pub mod settings;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+#[cfg(feature = "test-support")]
+pub mod testnet;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};

@@ -39,6 +39,8 @@ ferrobase-mail = { path = "../ferrobase-mail" }
 # The placeholder listeners (`BoundListener::serve`, `ListenLimits`, `Handler`).
 ferrobase-listen = { path = "../ferrobase-listen" }
 axum.workspace = true
+# The resolver of `HickoryDns` (spec 12.6).
+hickory-resolver.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
