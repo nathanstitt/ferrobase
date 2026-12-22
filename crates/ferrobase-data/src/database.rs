@@ -5246,6 +5246,20 @@ pub(crate) fn aggregate_on(
     filter: Option<&Expr>,
     query: &AggregateQuery,
 ) -> Result<AggregateSnapshot, QueryError> {
+    aggregate_groups_on(conn, schema, authority, collection, filter, query, None)
+}
+
+/// `aggregate_on`; with `page`, the first `page` groups in key order (1 to [`MAX_GROUPS`], clamped), and no
+/// `TooManyGroups` refusal: a caller reads the next groups with a filter on the group field after the last key.
+pub(crate) fn aggregate_groups_on(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    query: &AggregateQuery,
+    page: Option<usize>,
+) -> Result<AggregateSnapshot, QueryError> {
     let definition = definition_in(schema, collection)?;
     let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
     if let Some(filter) = filter {
@@ -5254,7 +5268,9 @@ pub(crate) fn aggregate_on(
     let condition = condition_in(schema, definition, authority, collection, filter, CheckedOrder::ID)?;
     let text = aggregate.statement(&condition.source, &condition.sql);
     let mut params = condition.params.clone();
-    params.push(Scalar::Int(i64::try_from(MAX_GROUPS + 1).map_err(storage)?));
+    // With no page, one group more than the most tells a full result from one that is too large.
+    let read = page.map_or(MAX_GROUPS + 1, |page| page.clamp(1, MAX_GROUPS));
+    params.push(Scalar::Int(i64::try_from(read).map_err(storage)?));
     // The first read of the transaction fixes its snapshot; the groups come from the same one.
     let seq = read_seq(conn)?;
     let overflowed = |error: rusqlite::Error| match &error {
@@ -5280,7 +5296,7 @@ pub(crate) fn aggregate_on(
         groups.push(group);
     }
     let dependent = schema.is_dependent(collection);
-    if groups.len() > MAX_GROUPS {
+    if page.is_none() && groups.len() > MAX_GROUPS {
         tracing::debug!(collection = %collection, dependent, limit = MAX_GROUPS, "an aggregate has too many groups");
         return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
     }
