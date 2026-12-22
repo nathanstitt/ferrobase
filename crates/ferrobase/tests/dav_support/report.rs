@@ -84,13 +84,32 @@ impl Current {
     }
 }
 
-/// The raw XML of each `response` of a 207, in the order of the answer.
+/// The raw XML of each `response` of a 207, in the order of the answer. The answer must hold at least one: a change of
+/// the writer's prefix fails here, with the answer, and not later in the test.
 pub fn response_blocks(answer: &DavAnswer) -> Vec<String> {
     let xml = answer.xml();
-    xml.split("<D:response>")
+    let blocks: Vec<String> = xml
+        .split("<D:response>")
         .skip(1)
         .map(|rest| format!("<D:response>{}", rest.split_once("</D:response>").map_or(rest, |(inner, _)| inner)))
-        .collect()
+        .collect();
+    assert!(!blocks.is_empty(), "no <D:response> in the answer: {}", shown(answer));
+    blocks
+}
+
+/// A text of `index` of about 10 MB (below `maxObjectBytes`) from the fixture head `head` (the start of a VEVENT with
+/// `INDEX` in it) and padding lines: seven of them are more than one page of a read (64 MiB). A 10 MiB file in the
+/// repository would add 10 MiB to each clone.
+pub fn large_text(head: &[u8], index: usize) -> Vec<u8> {
+    let head = String::from_utf8_lossy(head);
+    let mut text = head.replace("\r\n", "\n").replace('\n', "\r\n").replace("INDEX", &index.to_string());
+    // Long lines: a text has at most 100,000 properties (ruling P8).
+    let pad = format!("X-PAD:{}\r\n", "a".repeat(4_000));
+    for _ in 0..2_500 {
+        text.push_str(&pad);
+    }
+    text.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    text.into_bytes()
 }
 
 /// The content lines of a text, unfolded.

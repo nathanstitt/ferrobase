@@ -19,7 +19,7 @@ use crate::xml::read::{PropRequest, RequestBody};
 use crate::xml::write::{MsResponse, Multistatus};
 
 /// 403 `supported-report`: the resource does not support the report.
-fn unsupported() -> DavError {
+pub(crate) fn unsupported() -> DavError {
     DavError::Status { status: 403, precondition: Some(Precondition::dav("supported-report")), code: "supported_report" }
 }
 

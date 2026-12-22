@@ -10,7 +10,7 @@ use crate::dav_support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use dav_support::report::{instances, responses};
+use dav_support::report::{self, instances, responses};
 use dav_support::{DavAnswer, DavApp, DavClient, hide_titled};
 use ferrobase_pkg_dav::object::etag::etag_of;
 use serde_json::{Value, json};
@@ -291,18 +291,9 @@ fn vtodo_without_dates_matches_each_range() {
     assert_eq!(hrefs(&may), set(ann, &seeded.work, &["plants.ics", "work-todo.ics"]), "{}", shown(&may));
 }
 
-/// A text of `index` of about 10 MB (below `maxObjectBytes`): seven of them are more than one page of a read (64 MiB).
-/// The text is a fixture head with padding lines; a 10 MiB file in the repository would add 10 MiB to each clone.
+/// A text of `index` of about 10 MB (`report::large_text` with the head `q08-large-head.ics`).
 fn large_text(index: usize) -> Vec<u8> {
-    let head = String::from_utf8(fixture("query", "q08-large-head.ics")).unwrap_or_default();
-    let mut text = head.replace("\r\n", "\n").replace('\n', "\r\n").replace("INDEX", &index.to_string());
-    // Long lines: a text has at most 100,000 properties (ruling P8).
-    let pad = format!("X-PAD:{}\r\n", "a".repeat(4_000));
-    for _ in 0..2_500 {
-        text.push_str(&pad);
-    }
-    text.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
-    text.into_bytes()
+    report::large_text(&fixture("query", "q08-large-head.ics"), index)
 }
 
 /// Q8 (Review Focus 6; P7; S16): seven objects of about 10 MB each (70 MB, more than one page of 64 MiB) in `Home`: a

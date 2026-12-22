@@ -298,11 +298,6 @@ pub fn evaluate(ical: &ICalendar, filter: &CompFilter, expander: &Expander<'_>) 
     }
 }
 
-/// 403 `supported-report`.
-fn unsupported_report() -> DavError {
-    DavError::Status { status: 403, precondition: Some(Precondition::dav("supported-report")), code: "supported_report" }
-}
-
 fn field(name: &str) -> Box<Expr> {
     Box::new(Expr::Field(name.to_string()))
 }
@@ -315,6 +310,13 @@ fn text(value: &str) -> Box<Expr> {
     Box::new(Expr::Value(Scalar::Text(value.to_string())))
 }
 
+/// The terms of the scope of a REPORT (ruling P4): the rows of the calendar `parent` that are not soft-deleted.
+pub(crate) fn live_in(entry: &ObjectEntry, parent: &str) -> Vec<Expr> {
+    let mut terms = vec![Expr::Eq(field(&entry.map.parent), text(parent))];
+    terms.extend(entry.map.deleted_at.as_ref().map(|deleted| Expr::IsNull(field(deleted))));
+    terms
+}
+
 /// The candidate filter of ruling 12 for `filter`, as terms on the columns that the entry maps: the calendar, live rows,
 /// and for one `comp-filter` of VEVENT or VTODO its component; for a VEVENT with a `time-range` also
 /// `start < E and (recurrenceEnd is null or recurrenceEnd >= S or end >= S or rrule is not null)`. A term whose column
@@ -322,8 +324,7 @@ fn text(value: &str) -> Box<Expr> {
 /// not mapped (a term left out of it would narrow the set). The filter is a superset: the exact test decides.
 fn candidates(entry: &ObjectEntry, parent: &str, filter: &CompFilter) -> Expr {
     let column = |key: &str| entry.map.index.get(key).cloned();
-    let mut terms = vec![Expr::Eq(field(&entry.map.parent), text(parent))];
-    terms.extend(entry.map.deleted_at.as_ref().map(|deleted| Expr::IsNull(field(deleted))));
+    let mut terms = live_in(entry, parent);
     let [only] = filter.comps.as_slice() else { return Expr::And(terms) };
     if only.is_not_defined || !matches!(only.name.as_str(), "VEVENT" | "VTODO") {
         return Expr::And(terms);
@@ -453,7 +454,7 @@ struct Notes {
 /// `number-of-matches-within-limits` (rulings 13, P6); 503 for a stopped read; 500 for a fault of the storage.
 pub async fn calendar_query(target: &Target<'_>, headers: &HeaderMap, raw: &str) -> Result<Response, DavError> {
     let (Resource::Calendar(calendar), DavPath::Calendar { user: path_user, .. }) = (target.resource, target.path) else {
-        return Err(unsupported_report());
+        return Err(crate::methods::report::unsupported());
     };
     let body = query_body(raw, target)?;
     match headers.get("depth").map(|value| value.to_str().map(str::trim)) {
@@ -612,8 +613,10 @@ async fn row_part(asked: &Asked<'_>, row: Row, budget: &mut Budget, walker: &mut
     Ok(row_propstats(asked, &path, row, budget, walker).await?.map(|propstats| response_of(href, propstats)))
 }
 
-/// The propstats of one row at `path`, or `None` when it does not match or has no text (a text that does not parse, or
-/// whose times cannot be read, has its `warn` line). The row is dropped when its propstats are made.
+/// The propstats of one row at `path`, or `None` when it does not match or has no text. A text that does not parse, or
+/// whose times cannot be read, has its `warn` line; a query leaves it out (S32), a multiget (no filter) answers it
+/// (ruling T9-A): `calendar-data` is the GET text when the request asks for no expansion, else a 500 propstat. The row is
+/// dropped when its propstats are made.
 ///
 /// # Errors
 /// 507 past the budget; the faults of the reads.
@@ -633,10 +636,17 @@ pub(crate) async fn row_propstats(
         Err(error) => return Err(error),
     };
     row.remove(&objects.map.raw);
+    let named = filter.is_none();
+    // A request whose `calendar-data` is the text as it is (no expansion): the GET text answers it (ruling T9-A).
+    let plain = data.as_ref().as_ref().is_some_and(|request| request.expand.is_none() && request.limit_recurrence_set.is_none());
     let (filter, data) = (filter.cloned(), data.clone());
     let (etag, length, bytes) = (text.etag, text.bytes.len(), text.bytes);
     let left = *budget;
-    let (tested, notes, left) = blocking(move || test_text(&bytes, filter.as_deref(), data.as_ref().as_ref(), zone, left)).await?;
+    let (tested, notes, left, bytes) = blocking(move || {
+        let (tested, notes, left) = test_text(&bytes, filter.as_deref(), data.as_ref().as_ref(), zone, left)?;
+        Ok((tested, notes, left, bytes))
+    })
+    .await?;
     *budget = left;
     if notes.alarm_capped {
         tracing::warn!(event = "dav_alarm_reach_capped", entry = %objects.name, row = %id, "an alarm reaches more than 366 days from its event: it matches no alarm range");
@@ -646,25 +656,51 @@ pub(crate) async fn row_propstats(
     }
     let calendar_data = match tested {
         Tested::No => return Ok(None),
-        Tested::Unreadable => {
-            tracing::warn!(event = "dav_text_unreadable", entry = %objects.name, row = %id, "a stored text does not parse: the report leaves it out");
+        Tested::Unreadable if !named => {
+            tracing::warn!(event = "dav_text_unreadable", entry = %objects.name, row = %id, "a stored text does not parse: the query leaves it out");
             return Ok(None);
         }
-        Tested::Unexpandable => {
-            tracing::warn!(event = "dav_text_unexpandable", entry = %objects.name, row = %id, "the times of a stored text cannot be read: the report leaves it out");
+        Tested::Unexpandable if !named => {
+            tracing::warn!(event = "dav_text_unexpandable", entry = %objects.name, row = %id, "the times of a stored text cannot be read: the query leaves it out");
             return Ok(None);
         }
-        Tested::Yes(calendar_data) => calendar_data,
+        // A multiget names the row, so the row is never 404 (ruling T9-A).
+        Tested::Unreadable | Tested::Unexpandable => {
+            let event = if matches!(tested, Tested::Unreadable) { "dav_text_unreadable" } else { "dav_text_unexpandable" };
+            tracing::warn!(event, entry = %objects.name, row = %id, "a stored text cannot be parsed or expanded: the multiget gives its GET text, or a 500 calendar-data");
+            match String::from_utf8(bytes) {
+                Ok(text) if plain => Data::Text(text),
+                _ => Data::Failed,
+            }
+        }
+        Tested::Yes(Some(text)) => Data::Text(text),
+        Tested::Yes(None) => Data::None,
     };
     let known = Some((etag, length));
     let resource = Resource::CalObject(Box::new(calendar.clone()), row);
     let mut propstats = prop_values_with(target, path, &resource, props, walker, known).await?;
-    if let Some(calendar_data) = calendar_data {
-        let value = (PropName::new(NS_CALDAV, "calendar-data"), PropValue::Text(calendar_data));
-        match propstats.iter_mut().find(|propstat| propstat.status == 200) {
-            Some(found) => found.props.push(value),
-            None => propstats.insert(0, PropStat { status: 200, props: vec![value], error: None }),
+    let data_name = PropName::new(NS_CALDAV, "calendar-data");
+    match calendar_data {
+        Data::None => {}
+        Data::Text(text) => {
+            let value = (data_name, PropValue::Text(text));
+            match propstats.iter_mut().find(|propstat| propstat.status == 200) {
+                Some(found) => found.props.push(value),
+                None => propstats.insert(0, PropStat { status: 200, props: vec![value], error: None }),
+            }
         }
+        // The other properties keep their status (RFC 4918 9.2: a status for each property).
+        Data::Failed => propstats.push(PropStat { status: 500, props: vec![(data_name, PropValue::Empty)], error: None }),
     }
     Ok(Some(propstats))
+}
+
+/// The `calendar-data` of one response.
+enum Data {
+    /// Not asked.
+    None,
+    /// The text.
+    Text(String),
+    /// Asked with an expansion that the text cannot give: a 500 propstat.
+    Failed,
 }

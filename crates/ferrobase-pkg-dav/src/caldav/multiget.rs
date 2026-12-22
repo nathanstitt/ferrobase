@@ -2,16 +2,19 @@
 //!
 //! 1. A body with more than `maxMultigetHrefs` hrefs is 403 `number-of-matches-within-limits` (ruling 15).
 //! 2. An href names an object of the calendar of the request only when its path is an object path of the same user,
-//!    entry and calendar (the segment of the request path or the calendar id). Another href, also one of an object that
-//!    the user can read in another calendar, is 404 with no read (S6).
+//!    entry and calendar (the segment of the request path or the calendar id). Another href is 404 with no read: an href
+//!    that does not parse as a path below a root of `dav` (no 400), and an object path of another calendar, also of an
+//!    object that the user can read (S6).
 //! 3. The hrefs are taken in groups of [`PAGE_ROWS`]. The rows of one group are read as the user (`as_user`, S1) with
 //!    `find_within` in pages of [`PAGE_ROWS`] rows and `PAGE_BYTES` stored bytes (P7, S16): first the live rows whose
 //!    `href` is one of the names, then for each name `<row id>.ics` that no `href` gave, the live row with that id and no
 //!    `href` (spec 10.1, as a path read). A row that the rules hide is not read, so its href is 404 with the bytes of a
 //!    missing or soft-deleted object (S3).
 //! 4. Each response is made as the `calendar-query` makes it (`query::row_propstats`: the GET text, `calendar-data` by
-//!    `render`, the zones of each text, the expansion budget of the REPORT). A text that does not parse, or whose times
-//!    cannot be read, has the `warn` line of the query and a 404 response.
+//!    `render`, the zones of each text, the expansion budget of the REPORT). A readable row is never 404 (ruling T9-A): a
+//!    text that does not parse, or whose times cannot be read, has the `warn` line of the query; its `calendar-data` is
+//!    the GET text (with the GET ETag) when the request asks for no `expand` and no `limit-recurrence-set`, else a
+//!    separate propstat with 500, and the other properties keep their 200.
 //! 5. The answer body is one buffer of at most `ANSWER_BYTES`; the responses of one group are kept until the group is
 //!    written in the order of its hrefs, and they count against the same bound. Past it the REPORT is 507
 //!    `number-of-matches-within-limits` (P6).
@@ -25,7 +28,7 @@ use ferrobase_data::{Expr, Scalar};
 
 use super::calendar_data::data_request_of;
 use super::home::{CalendarRef, data_of};
-use super::query::{ANSWER_BYTES, Asked, Budget, Pages, response_of, row_propstats, split_data, too_many};
+use super::query::{ANSWER_BYTES, Asked, Budget, Pages, live_in, response_of, row_propstats, split_data, too_many};
 use crate::error::{DavError, Precondition};
 use crate::methods::Target;
 use crate::methods::copymove::url_path;
@@ -44,11 +47,6 @@ fn too_many_hrefs() -> DavError {
         precondition: Some(Precondition::dav("number-of-matches-within-limits")),
         code: "dav_multiget_too_large",
     }
-}
-
-/// 403 `supported-report`.
-fn unsupported_report() -> DavError {
-    DavError::Status { status: 403, precondition: Some(Precondition::dav("supported-report")), code: "supported_report" }
 }
 
 fn field(name: &str) -> Box<Expr> {
@@ -70,7 +68,7 @@ pub async fn calendar_multiget(target: &Target<'_>, headers: &HeaderMap, raw: &s
     let (Resource::Calendar(calendar), DavPath::Calendar { user: path_user, entry: path_entry, parent: path_parent }) =
         (target.resource, target.path)
     else {
-        return Err(unsupported_report());
+        return Err(crate::methods::report::unsupported());
     };
     let settings = &target.state.settings;
     let root = parse_raw(raw, settings.xml_limits())?;
@@ -166,7 +164,7 @@ impl Run {
             let part = match (found.get(href), *count) {
                 (Some(_), 0) => found.remove(href).unwrap_or_default(),
                 (Some(part), _) => part.clone(),
-                // Missing, hidden, soft-deleted, unreadable or outside the calendar: the same bytes (S3, S6).
+                // Missing, hidden by the rules, soft-deleted or outside the calendar: the same bytes (S3, S6).
                 (None, _) => response_xml(&MsResponse::Status { href: href.clone(), status: 404, error: None }),
             };
             self.push(&part)?;
@@ -220,9 +218,9 @@ impl Run {
     }
 }
 
-/// `filter` on the live rows of `calendar` (ruling P4).
+/// `filter` on the live rows of `calendar` (ruling P4, `query::live_in`).
 fn scope_filter(objects: &ObjectEntry, calendar: &CalendarRef, filter: Expr) -> Expr {
-    let mut terms = vec![Expr::Eq(field(&objects.map.parent), Box::new(Expr::Value(Scalar::Text(calendar.parent_id.clone())))), filter];
-    terms.extend(objects.map.deleted_at.as_ref().map(|deleted| Expr::IsNull(field(deleted))));
+    let mut terms = live_in(objects, &calendar.parent_id);
+    terms.push(filter);
     Expr::And(terms)
 }

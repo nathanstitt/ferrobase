@@ -110,7 +110,8 @@ fn multiget_returns_each_href() {
 
 /// H2 (Review Focus 3; S1, S3, S6): Bob, a reader of Ann's `Home`, sends a multiget on `Home` at his path that names its
 /// event and the series of `Work` (at his path and at Ann's path): 200 with the data of the first, 404 with no data for
-/// the others.
+/// the others. Both hidden hrefs are outside the calendar of the request, so the scope check alone makes them 404; H2b
+/// tests the read rules on hrefs inside the calendar.
 #[test]
 fn multiget_hides_what_the_user_cannot_read() {
     let dav = DavApp::start();
@@ -230,4 +231,86 @@ fn multiget_with_expand() {
     let query = client.send("REPORT", &path, &[("Content-Type", "application/xml"), ("Depth", "1")], body.as_bytes());
     let queried = responses(&query).get(&series).and_then(|(_, data)| data.clone());
     assert_eq!(queried, Some(data), "the data of calendar-query");
+}
+
+/// Write the text of the fixture `query/<name>` by the web into the row of `new.ics` of `Work` (a PUT first), as in
+/// Q10. Gives the href of the row.
+fn web_text(dav: &DavApp, client: &DavClient, name: &str) -> String {
+    let (ann, work) = (&dav.seeded.ann, &dav.seeded.work);
+    let href = object(ann, work, "new.ics");
+    put(client, &href, &fixture("put", "u01-new.ics"));
+    let id = event_id(dav, ann, work, "new.ics");
+    let text = String::from_utf8(fixture("query", name)).unwrap_or_default();
+    web_write(dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": id, "set": { "ics": text } }]));
+    href
+}
+
+/// H11 (ruling T9-A; S32): a readable row whose stored text does not parse is never 404 in a multiget. With no `expand`
+/// and no `limit-recurrence-set`, the `calendar-data` is the GET body and the ETag is the GET ETag, also with a `comp`
+/// selection.
+#[test]
+fn an_unreadable_text_gives_its_get_bytes() {
+    let dav = DavApp::start();
+    let client = dav.client(ANN);
+    let href = web_text(&dav, &client, "q10-unreadable.ics");
+    let get = client.send("GET", &href, &[], b"");
+    assert_eq!(get.status, 200, "{}", shown(&get));
+    let want = (OK.to_string(), get.header("etag").map(str::to_string), Some(String::from_utf8(get.body.clone()).unwrap_or_default()));
+    let path = calendar(&dav.seeded.ann, &dav.seeded.work);
+    for data in ["<C:calendar-data/>", r#"<C:calendar-data><C:comp name="VCALENDAR"/></C:calendar-data>"#] {
+        let answer = multiget(&client, &path, &format!("<D:getetag/>{data}"), std::slice::from_ref(&href));
+        assert_eq!(responses_with_status(&answer).get(&href).cloned(), Some(want.clone()), "{data}: {}", shown(&answer));
+    }
+}
+
+/// H12 (ruling T9-A): with `expand`, a readable row whose text does not parse, or whose times cannot be read (a zone that
+/// no table has), gives `getetag` in a 200 propstat and `calendar-data` in its own 500 propstat, with no data.
+#[test]
+fn an_unexpandable_text_gives_a_500_propstat() {
+    let prop = r#"<D:getetag/><C:calendar-data><C:expand start="20260713T000000Z" end="20260720T000000Z"/></C:calendar-data>"#;
+    for name in ["q10-unreadable.ics", "q10-unknown-zone.ics"] {
+        let dav = DavApp::start();
+        let client = dav.client(ANN);
+        let href = web_text(&dav, &client, name);
+        let answer = multiget(&client, &calendar(&dav.seeded.ann, &dav.seeded.work), prop, std::slice::from_ref(&href));
+        let (status, etag, data) = responses_with_status(&answer).get(&href).cloned().unwrap_or_else(|| panic!("{}", shown(&answer)));
+        assert_eq!((status.as_str(), etag.is_some(), data), (OK, true, None), "{name}: {}", shown(&answer));
+        let block = response_blocks(&answer).concat();
+        assert!(
+            block.contains("<C:calendar-data/></D:prop><D:status>HTTP/1.1 500 Internal Server Error</D:status>"),
+            "{name}: {}",
+            shown(&answer)
+        );
+    }
+}
+
+/// H13 (P6; S16): the answer body is at most 64 MiB. One object of about 10 MB named seven times with `calendar-data` is
+/// 507 `number-of-matches-within-limits` (the bound before each response is added); so are seven spellings of its href
+/// (the bound before each response of a group is kept). The twins, six hrefs and six spellings, are 207.
+#[test]
+fn the_answer_bound_is_507() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let text = dav_support::report::large_text(&fixture("query", "q08-large-head.ics"), 0);
+    assert!(text.len() > 10_000_000 && text.len() <= 10_485_760, "{}", text.len());
+    put(&client, &object(ann, &seeded.home, "large-0.ics"), &text);
+    let path = calendar(ann, &seeded.home);
+    let same = vec![object(ann, &seeded.home, "large-0.ics"); 7];
+    // Each spelling encodes one more byte of the name: the same object for the parser of the path.
+    let spellings: Vec<String> = (0..7)
+        .map(|at| {
+            let name: String =
+                "large-0.ics".char_indices().map(|(i, c)| if i == at { format!("%{:02X}", c as u32) } else { c.to_string() }).collect();
+            object(ann, &seeded.home, &name)
+        })
+        .collect();
+    for hrefs in [&same, &spellings] {
+        let seven = multiget(&client, &path, "<D:getetag/><C:calendar-data/>", hrefs);
+        assert_eq!(seven.status, 507, "{} {}", seven.status, hrefs[1]);
+        assert!(seven.xml().contains("number-of-matches-within-limits"), "{}", hrefs[1]);
+        let six = multiget(&client, &path, "<D:getetag/><C:calendar-data/>", &hrefs[..6]);
+        assert_eq!(six.status, 207, "{} {}", six.status, hrefs[1]);
+        assert_eq!(response_blocks(&six).len(), 6, "{}", hrefs[1]);
+    }
 }
