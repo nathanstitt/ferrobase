@@ -375,6 +375,8 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/data/write", axum::routing::post(data::write))
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))
+            .route("/api/fbtest/hang", get(hang))
+            .route("/api/fbtest/hangs", get(hangs))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .with_state(cx.clone())
@@ -775,6 +777,21 @@ fn failure(status: StatusCode, code: &str, message: &str) -> Response {
 fn storage_failure(message: &str) -> Response {
     tracing::warn!(error = message, "a database call of fbtest failed");
     failure(StatusCode::INTERNAL_SERVER_ERROR, "fbtest_storage", "the database call failed")
+}
+
+/// The count of the `GET /api/fbtest/hang` requests that have begun, in this process.
+static HANGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `GET /api/fbtest/hang`: a request that never answers, also after the close of its instance, to test a stop while a
+/// request cannot end. It counts itself first, so a test knows when it runs (`GET /api/fbtest/hangs`).
+async fn hang() -> Response {
+    HANGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::future::pending().await
+}
+
+/// `GET /api/fbtest/hangs`: `{"begun": n}`, the count of the `hang` requests that have begun.
+async fn hangs() -> Response {
+    Json(json!({ "begun": HANGS.load(std::sync::atomic::Ordering::SeqCst) })).into_response()
 }
 
 async fn state(State(cx): State<Arc<PackageContext>>) -> Response {

@@ -582,6 +582,11 @@ impl Slot {
     /// directory goes, and an instance opens on a new private data directory with the settings, the build and the
     /// listener ports of the first open; its open restores the seed snapshot (F3) and sets the clock to the seed start.
     /// A reset that fails leaves no instance, and the test server stops with its error.
+    ///
+    /// The wait for the write lock has no bound, by design (ruling 3a): a reset never closes an instance under a request
+    /// that runs, so it waits for each such request to answer. A request that never answers holds the reset for ever.
+    /// Server code that fetches the URL of its own test server while a reset waits deadlocks against it: the reset waits
+    /// for the request that fetches, and the fetch waits behind the reset. This is so in test-server only.
     async fn reset(self: Arc<Self>) -> Result<(), ResetError> {
         let Some(reopen) = &self.reopen else { return Err(ResetError::Stopped) };
         let mut router = self.router.write().await;
@@ -616,7 +621,7 @@ impl Slot {
     }
 
     /// Closes the current instance in order: its sync sockets close with `close_code`. A request that comes after the
-    /// close gets 503 `server_stopped`.
+    /// close gets 503 `server_stopped`. The wait for the requests that still run is bounded (ruling 3b).
     ///
     /// # Errors
     ///
@@ -627,14 +632,29 @@ impl Slot {
             Some(instance) => instance.close(close_code).await,
             None => Ok(()),
         };
-        *self.router.write().await = None;
+        self.clear_router().await;
         closed
+    }
+
+    /// Takes the router away, so that a later request gets 503 `server_stopped`. Each request that runs holds the
+    /// router until its instance answers, and a request that never answers would hold the stop for ever (ruling 3b):
+    /// the wait is bounded by `STOP_LIMIT`, the bound of the other waits of a stop. After it the stop goes on with a
+    /// warning; the instance is closed or dropped already, and the end of the process ends those requests.
+    async fn clear_router(&self) {
+        match tokio::time::timeout(crate::backend::STOP_LIMIT, self.router.write()).await {
+            Ok(mut router) => *router = None,
+            Err(_) => tracing::warn!(
+                event = "stop_requests_running",
+                "a request still ran {} s after the stop began; the stop goes on without it",
+                crate::backend::STOP_LIMIT.as_secs()
+            ),
+        }
     }
 
     /// Drops the current instance with no stop in order (`Instance::drop_unclosed`), at an end that has no stop: a
     /// listener that ended, a writer that died.
     async fn drop_unclosed(&self) {
-        *self.router.write().await = None;
+        self.clear_router().await;
         if let Some(instance) = self.instance.lock().await.take() {
             instance.drop_unclosed();
         }
@@ -780,7 +800,8 @@ impl Control for Running {
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let (jobs, cron) = (self.jobs.clone(), self.cron.clone());
         // A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes
-        // while a test still waits stops the runner at the end of that request.
+        // while a test still waits stops the runner at the end of that request. The stop waits for that request at most
+        // `STOP_LIMIT` (ruling 3b, `Slot::clear_router`); a reset waits for it with no bound (ruling 3a).
         Box::pin(async move {
             let Some(jobs) = jobs.upgrade() else { return };
             let cron = match cron {

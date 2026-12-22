@@ -890,6 +890,31 @@ fn a_reset_of_the_test_server_keeps_the_ports_of_its_listeners() {
     server.stop();
 }
 
+/// Ruling 3b of plan test-e2e: a stop of `test-server` ends while a request cannot end. `GET /api/fbtest/hang` never
+/// answers and holds the slot; the stop closes the instance, waits for that request at most `STOP_LIMIT`, logs
+/// `stop_requests_running`, and goes on, so the process ends and removes its directories. `HANG_GUARD` bounds the stop.
+#[test]
+fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
+    let app = app_with_fbtest();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut command = test_server_command(app.path(), &[], "ferrobase=info");
+    command.env("TMPDIR", tmp.path());
+    let server = Logged::start(command);
+    let url = server.server.url.clone();
+    let hang_url = format!("{url}/api/fbtest/hang");
+    // The answer does not matter: the end of the process ends the connection.
+    let hang = ferrobase_log::spawn_thread(move || drop(ureq::get(&hang_url).call()));
+    let begun = |url: &str| -> u64 {
+        let answer = ureq::get(&format!("{url}/api/fbtest/hangs")).call().unwrap_or_else(|error| panic!("hangs: {error}"));
+        serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap()["begun"].as_u64().unwrap()
+    };
+    while begun(&url) == 0 {}
+    let log = server.stop();
+    assert!(log.contains("stop_requests_running"), "{log}");
+    assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none(), "the directories of the test server are removed");
+    hang.join().unwrap();
+}
+
 /// Ruling 4 for `test-server`: a bad value of a flag of the listeners stops the start with its code and its key (a name
 /// that the bundle does not define, a limit out of range). The twin is the second server of T12.
 #[test]
