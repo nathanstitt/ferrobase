@@ -229,8 +229,9 @@ impl std::ops::Deref for Core {
 
 /// The lowering step for a whole chunk or a patch: the ESM text of the dev engine becomes the script that Hermes runs
 /// (`swc::hermes_dev_text`: no `export`, no `import.meta`, the runtime's `import()` through the shell's loader, the
-/// modules in a function scope after the prelude), and block scoping becomes function scoping, so that a closure made
-/// in a loop of Hermes reads the value of its own turn. The notice of the prelude stays the first line.
+/// modules in a function scope after the prelude), async functions and generators become generators that helpers
+/// wrap, because Hermes has no async generators, and block scoping becomes function scoping, so that a closure made in
+/// a loop of Hermes reads the value of its own turn. The notice of the prelude stays the first line.
 ///
 /// # Errors
 ///

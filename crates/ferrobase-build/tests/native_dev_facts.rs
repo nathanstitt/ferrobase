@@ -240,6 +240,57 @@ async fn n2_the_lowered_chunk_compiles_with_hermes() {
     }
 }
 
+/// G39: Hermes has no async generators, so the lowered chunk has none: an app module with an async generator compiles.
+#[tokio::test]
+async fn n2_a_chunk_with_an_async_generator_compiles_with_hermes() {
+    let hermesc = repo().join("target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    let app = App::new();
+    let index = app.read("app/index.tsx");
+    app.write("app/index.tsx", format!("import {{ numbers }} from '../lib/agen'\n{index}\nexport const agenResult = numbers()\n"));
+    app.write("lib/agen.ts", "export async function* numbers() {\n    yield 1\n    yield 2\n}\n");
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let lowered = lower(&output(platform, &task).chunk).unwrap();
+        let work = ferrobase_testlog::private_tempdir();
+        let js = work.path().join("bundle.js");
+        std::fs::write(&js, &lowered).unwrap();
+        let out = work.path().join("bundle.hbc");
+        let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&js).output().unwrap();
+        assert!(run.status.success(), "{platform}: hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
+        dev.close().await.unwrap();
+    }
+}
+
+/// G39: a patch is lowered as the chunk is: a changed async generator gives a patch with no async generator, and the
+/// patch compiles with Hermes.
+#[tokio::test]
+async fn n2_a_lowered_patch_has_no_async_generator() {
+    let hermesc = repo().join("target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    let app = App::new();
+    let index = app.read("app/index.tsx");
+    app.write("app/index.tsx", format!("import {{ g }} from '../lib/agen'\n{index}\nexport const agenResult = g()\n"));
+    for platform in PLATFORMS {
+        let file = app.write("lib/agen.ts", "export async function* g() {\n    yield 1\n}\n");
+        let (dev, _) = start(&app, platform).await;
+        dev.register_client(CLIENT).await;
+        app.write("lib/agen.ts", "export async function* g() {\n    yield 2\n}\n");
+        let task = dev.change(&[update(file)]).await;
+        output(platform, &task);
+        let patch = the_patch(platform, &task);
+        assert!(patch.code.contains("yield 2"), "{platform}: the patch does not hold the change: {}", patch.code);
+        assert!(!patch.code.contains("async function*"), "{platform}: the patch has an async generator: {}", patch.code);
+        let work = ferrobase_testlog::private_tempdir();
+        let js = work.path().join("patch.js");
+        std::fs::write(&js, &patch.code).unwrap();
+        let out = work.path().join("patch.hbc");
+        let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&js).output().unwrap();
+        assert!(run.status.success(), "{platform}: hermesc failed on the patch: {}", String::from_utf8_lossy(&run.stderr));
+        dev.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn n2_a_lowered_patch_has_no_block_scoped_loop_binding() {
     let app = App::new();
@@ -473,6 +524,28 @@ async fn n2_a_sloppy_commonjs_package_runs_sloppy_in_the_hermes_vm() {
     let lowered = lower(&output(Platform::Ios, &task).chunk).unwrap();
     let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n"));
     assert_eq!(printed.trim_end(), "this=object leaked=number callee=function esm=sloppy");
+    dev.close().await.unwrap();
+}
+
+/// G39: async generators of a package and of the app run in the Hermes VM from the lowered chunk, with `yield*` and
+/// `for await`.
+#[tokio::test]
+async fn n2_async_generators_run_in_the_hermes_vm() {
+    let package = |name: &str| format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\",\"main\":\"index.js\"}}");
+    let packages = [
+        ("agen/package.json", package("agen")),
+        (
+            "agen/index.js",
+            "export async function* numbers() { yield 1; yield* inner() }\nasync function* inner() { yield 2 }\n".to_string(),
+        ),
+    ];
+    let packages: Vec<(&str, &str)> = packages.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let index = "import { numbers } from 'agen';\nasync function* local() { yield 3 }\nasync function main() { const out = []; for await (const n of numbers()) out.push(n); for await (const n of local()) out.push(n); print(out.join(',')) }\nmain().catch((e) => print('error ' + e));\n";
+    let (_dir, root) = plain_app_with_packages(&packages, index);
+    let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    let lowered = lower(&output(Platform::Ios, &task).chunk).unwrap();
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n"));
+    assert_eq!(printed.trim_end(), "1,2,3");
     dev.close().await.unwrap();
 }
 

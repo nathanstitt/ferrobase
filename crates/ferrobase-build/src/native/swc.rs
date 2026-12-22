@@ -681,7 +681,9 @@ const RUNTIME_IMPORT_PREFIX: &str = "/@vite/lazy?id=";
 ///   package is sloppy code (Review 7). The text is read with no error that only strict mode gives;
 /// - top-level `await` is an error: the function of the module scope is not `async`. In a patch, Rolldown gives the
 ///   factory of a module with a top-level `await` as an `async` function, and that factory is the error;
-/// - block scoping is lowered, as [`lower_block_scoping`] does.
+/// - async functions and generators, and block scoping, are lowered, as [`lower_block_scoping`] does
+///   ([`hermes_lowering`]). The helpers that the lowering uses are put once at the start of the script: of a chunk
+///   before the prelude, and of each patch that uses one (it defines them again with the same text).
 ///
 /// # Errors
 ///
@@ -693,8 +695,8 @@ pub(crate) fn hermes_dev_text(code: &str, kind: HermesText) -> Result<String, Bu
     hermes_dev_text_with(code, kind, false).map(|stepped| stepped.code)
 }
 
-/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering of block scoping are one SWC pass, so its map
-/// covers the removed exports, the rewrites and the module scope).
+/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering for Hermes are one SWC pass, so its map covers
+/// the removed exports, the rewrites, the module scope and the lowered code; the helpers have no source position).
 ///
 /// # Errors
 ///
@@ -709,7 +711,7 @@ pub(crate) fn hermes_dev_text_mapped(code: &str, kind: HermesText) -> Result<Ste
 ///
 /// # Errors
 ///
-/// The errors of [`hermes_dev_text`], but an error of the lowering of block scoping or of the printer.
+/// The errors of [`hermes_dev_text`], but an error of the lowering for Hermes or of the printer.
 pub(crate) fn hermes_dev_check(code: &str, kind: HermesText) -> Result<(), BuildError> {
     transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, false, |_, program| {
         checked_body(program, kind, Mark::new())?;
@@ -747,7 +749,8 @@ fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Step
         let unresolved = Mark::new();
         let mut body = checked_body(program, kind, unresolved)?;
         let mut script = Program::Script(Script { body: std::mem::take(&mut body), ..Script::default() });
-        swc_ecma_transforms_compat::es2015::block_scoping(unresolved).process(&mut script);
+        hermes_lowering(unresolved).process(&mut script);
+        inject_helpers(unresolved).process(&mut script);
         hygiene().process(&mut script);
         fixer(None).process(&mut script);
         *program = script;
