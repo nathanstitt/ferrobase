@@ -1,26 +1,15 @@
 import { c as _c } from "react/compiler-runtime";
-import { findSettingsScreen } from '@ferrobase/client/packages';
+import { findHelpTopic } from '@ferrobase/client/packages';
 import packages from 'ferrobase:packages';
 import { useParams } from 'one';
-import { type ComponentType, type LazyExoticComponent, lazy, Suspense } from 'react';
+import { Suspense } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-type SettingsScreen = NonNullable<ReturnType<typeof findSettingsScreen>>;
-
-// The lazy component of each settings screen, made one time: a new `lazy` at a render would load and suspend again.
-const screens = new WeakMap<SettingsScreen, LazyExoticComponent<ComponentType>>();
-function lazyScreen(screen: SettingsScreen): LazyExoticComponent<ComponentType> {
-  let component = screens.get(screen);
-  if (component === undefined) {
-    component = lazy(screen.load);
-    screens.set(screen, component);
-  }
-  return component;
-}
-function MissingScreen() {
+import { HelpView } from '../../../lib/help-view';
+function MissingTopic() {
   const $ = _c(1);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={styles.screen} testID="settings-missing"><Text>No settings screen has this name.</Text></View>;
+    t0 = <View style={styles.screen} testID="help-missing"><Text>No help topic has this name.</Text></View>;
     $[0] = t0;
   } else {
     t0 = $[0];
@@ -28,57 +17,44 @@ function MissingScreen() {
   return t0;
 }
 
-// A settings screen of a package, loaded only when it opens (its code is a lazy import of `ferrobase:packages`).
-// The param is `id`, not `screen`: React Navigation reserves the params `screen` and `params` for nested navigators,
-// and a link to `[screen]` lost its value (`/settings/notes/undefined`).
-export default function SettingsScreenPage() {
-  const $ = _c(8);
+// A topic by its link: also a topic that the server's conditions hide from the hub (ruling 29).
+export default function HelpTopicPage() {
+  const $ = _c(6);
   const params = useParams();
-  let t0;
+  const t0 = `${params.package ?? ""}:${params.topic ?? ""}`;
   let t1;
-  if ($[0] !== params.id || $[1] !== params.package) {
-    t1 = Symbol.for("react.early_return_sentinel");
-    bb0: {
-      const screen = findSettingsScreen(packages, params.package ?? "", params.id ?? "");
-      if (screen === undefined) {
-        let t2;
-        if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-          t2 = <MissingScreen />;
-          $[4] = t2;
-        } else {
-          t2 = $[4];
-        }
-        t1 = t2;
-        break bb0;
-      }
-      t0 = lazyScreen(screen);
+  if ($[0] !== t0) {
+    t1 = findHelpTopic(packages, t0);
+    $[0] = t0;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  const topic = t1;
+  if (topic === undefined) {
+    let t2;
+    if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <MissingTopic />;
+      $[2] = t2;
+    } else {
+      t2 = $[2];
     }
-    $[0] = params.id;
-    $[1] = params.package;
-    $[2] = t0;
-    $[3] = t1;
-  } else {
-    t0 = $[2];
-    t1 = $[3];
+    return t2;
   }
-  if (t1 !== Symbol.for("react.early_return_sentinel")) {
-    return t1;
-  }
-  const Screen = t0;
   let t2;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
     t2 = <Text style={styles.screen}>Loading</Text>;
-    $[5] = t2;
+    $[3] = t2;
   } else {
-    t2 = $[5];
+    t2 = $[3];
   }
   let t3;
-  if ($[6] !== Screen) {
-    t3 = <Suspense fallback={t2}><Screen /></Suspense>;
-    $[6] = Screen;
-    $[7] = t3;
+  if ($[4] !== topic) {
+    t3 = <Suspense fallback={t2}><HelpView topic={topic} /></Suspense>;
+    $[4] = topic;
+    $[5] = t3;
   } else {
-    t3 = $[7];
+    t3 = $[5];
   }
   return t3;
 }

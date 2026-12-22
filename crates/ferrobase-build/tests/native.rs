@@ -717,15 +717,17 @@ async fn fixture_bundle_builds_for_each_platform() {
         assert_eq!(output.manifest.bytecode_version, Some(BYTECODE_VERSION), "{name}");
         assert_eq!(bytecode_version(&hbc.join("bundle.hbc")).unwrap(), BYTECODE_VERSION, "{name}");
         // Hermes compiled the output of React Compiler. The compiler read each script of the fixture that the
-        // bundle has (all of app/ and lib/ but the web file), and so no file of node_modules.
+        // bundle has (all of app/ and lib/, with their subdirectories, but the web file), and so no file of node_modules.
         let report = &output.react_compiler;
         assert_eq!(report.state, "on", "{name}");
         assert!(report.compiled_files > 0 && report.failed_files == 0, "{name}: {report:?}");
         assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{name}: {:?}", output.warnings);
         let own = ["app", "lib"]
             .iter()
-            .flat_map(|dir| std::fs::read_dir(app.join(dir)).unwrap())
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .flat_map(|dir| walkdir::WalkDir::new(app.join(dir)))
+            .map(Result::unwrap)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|f| (f.ends_with(".ts") || f.ends_with(".tsx")) && !f.contains(".web."))
             .count();
         let read = report.compiled_files + report.unchanged_files + report.already_compiled_files + report.failed_files;
@@ -774,6 +776,15 @@ async fn fixture_bundle_builds_for_each_platform() {
         // is checked on the installed file below.
         assert!(code.contains("init_getShadowNodeFromRef"), "{name}: gesture-handler's getShadowNodeFromRef is not in the bundle");
         assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
+        // G42 (e2e-native/maestro/safe-area.yaml): the routes of One's <Stack> and <Tabs> are in the bundle, and the
+        // fixture, which does not list react-native-safe-area-context, gets One's copy and no view of the npm package.
+        for marker in ["MARKER_SAFE_AREA_STACK", "MARKER_SAFE_AREA_TABS"] {
+            assert!(code.contains(marker), "{name}: the route of {marker} is not in the bundle");
+        }
+        assert!(code.contains("OneNativeSafeAreaProvider"), "{name}: One's safe area provider is not in the bundle");
+        for npm in ["RNCSafeAreaProvider", "RNCSafeAreaView"] {
+            assert!(!code.contains(npm), "{name}: the bundle has {npm} of the npm package");
+        }
         // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
         assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
         // Task 19: the fixture uses `@ferrobase/client/updates`, and the core of the client module is in the bundle.

@@ -24,7 +24,7 @@ const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
 const CLIENT: &str = "spike";
 
 /// The marker text of each route file of `e2e-native/fixture/app`.
-const MARKERS: [(&str, &str); 15] = [
+const MARKERS: [(&str, &str); 17] = [
     ("app/_layout.tsx", "MARKER_LAYOUT"),
     ("app/assets.tsx", "MARKER_ASSETS"),
     ("app/depfix.tsx", "MARKER_DEPFIX"),
@@ -37,6 +37,8 @@ const MARKERS: [(&str, &str); 15] = [
     ("app/native-views.tsx", "MARKER_NATIVE_VIEWS"),
     ("app/q6.tsx", "MARKER_Q6"),
     ("app/queue.tsx", "MARKER_QUEUE"),
+    ("app/safe-area-tabs/index.tsx", "MARKER_SAFE_AREA_TABS"),
+    ("app/safe-area/index.tsx", "MARKER_SAFE_AREA_STACK"),
     ("app/second.tsx", "MARKER_SECOND"),
     ("app/sqlite.tsx", "MARKER_SQLITE"),
     ("app/styled.tsx", "MARKER_STYLED"),
