@@ -706,15 +706,18 @@ fn a_default_on_a_relation_is_refused() {
 
 #[test]
 fn an_index_on_id_or_on_version_is_refused() {
-    let fields = r#""title":{"type":"text","required":false}"#;
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false}"#;
     let error = refused(&one(fields, r#"{"fields":["id"],"unique":true}"#, "null"));
     assert!(error.contains("notes/things") && error.contains("\"id\"") && error.contains("primary key"), "{error}");
     let error = refused(&one(fields, r#"{"fields":["title","_version"],"unique":false}"#, "null"));
     assert!(error.contains("notes/things") && error.contains("\"_version\""), "{error}");
     // `id` only as the last field of a plain index of two or more fields
-    for index in
-        [r#"{"fields":["id"],"unique":false}"#, r#"{"fields":["id","title"],"unique":false}"#, r#"{"fields":["title","id"],"unique":true}"#]
-    {
+    for index in [
+        r#"{"fields":["id"],"unique":false}"#,
+        r#"{"fields":["id","title"],"unique":false}"#,
+        r#"{"fields":["title","id","x"],"unique":false}"#,
+        r#"{"fields":["title","id"],"unique":true}"#,
+    ] {
         let error = refused(&one(fields, index, "null"));
         assert!(error.contains("notes/things") && error.contains("\"id\"") && error.contains("primary key"), "{index}: {error}");
     }

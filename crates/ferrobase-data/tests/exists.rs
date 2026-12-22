@@ -623,6 +623,28 @@ fn a_candidate_with_a_json_value_in_a_field_that_the_rule_reads_fails_closed() {
     assert!(candidate(&conn, &schema, &not_member, &alice(), &other));
 }
 
+/// An `in` of texts only in a rule with `exists` (one kind guard and SQL's `IN`): the candidate form binds the row's
+/// value, and gives what the stored form gives. A null value is unknown, a value of another kind is false.
+#[test]
+fn an_in_of_texts_in_a_candidate_rule() {
+    let (schema, conn) = fixture();
+    let owners = vec![text(&test_id("alice")), text(&test_id("carol"))];
+    let owned = rule(RuleTree::And(vec![
+        condition(Expr::In(Box::new(Expr::Field("owner".into())), owners)),
+        exists("members", vec![("project", field("project"))]),
+    ]));
+    // n1 (alice, p1 with m1) is kept; n4 (carol) has the project p3, with no member; n2 is bob's
+    assert_eq!(matching(&conn, &schema, &owned, &alice()), ids(&["n1"]));
+    let candidate_of = |owner: Value| row(&[("id", Value::Text(test_id("c"))), ("owner", owner), ("project", Value::Text(test_id("p1")))]);
+    let truth = |owner: Value| candidate_truth(&conn, &schema, &owned, &alice(), &candidate_of(owner));
+    assert_eq!(truth(Value::Text(test_id("alice"))), Some(true));
+    assert_eq!(truth(Value::Text(test_id("carol"))), Some(true));
+    assert_eq!(truth(Value::Text(test_id("bob"))), Some(false));
+    assert_eq!(truth(Value::Text(test_id("alice").to_lowercase())), Some(false), "by bytes: the other case does not match");
+    assert_eq!(truth(Value::Int(1)), Some(false), "a value of another kind");
+    assert_eq!(truth(Value::Null), None, "a null value is unknown");
+}
+
 #[test]
 fn a_self_referencing_candidate_does_not_see_itself() {
     let (schema, conn) = fixture();
