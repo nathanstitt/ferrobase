@@ -13,7 +13,6 @@ publish = false
 test-support = [
     "dep:ferrobase-auth",
     "ferrobase-auth/test-support",
-    "dep:ferrobase-data",
     "ferrobase-data/test-support",
     "dep:ferrobase-sync",
     "ferrobase-sync/test-support",
@@ -26,7 +25,13 @@ test-support = [
 # The harness of the tests (`MailHarness`, feature `test-support`): the database, the files service, the auth service of a
 # `TestAuth` server, and the directory of the files.
 ferrobase-auth = { path = "../ferrobase-auth", optional = true }
-ferrobase-data = { path = "../ferrobase-data", optional = true }
+# The filters, rows and values of the reads of the routing, the members, the quota and the folders; the database of the
+# harness.
+ferrobase-data = { path = "../ferrobase-data" }
+# The random part of the id of a new folder row.
+getrandom.workspace = true
+# The punycode form of a recipient's domain (spec 11.1).
+idna.workspace = true
 # The test clock of the `TestAuth` server.
 ferrobase-sync = { path = "../ferrobase-sync", optional = true }
 tempfile = { workspace = true, optional = true }

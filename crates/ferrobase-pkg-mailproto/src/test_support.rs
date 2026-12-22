@@ -211,7 +211,16 @@ impl MailHarness {
     pub fn system(&self) -> PackageData {
         self.cx.system().expect("the data parts")
     }
+
+    /// Makes each later read of the database fail, as a read that a stop round stopped: a handle then gets `Busy` for
+    /// each read. A test of the path of a database fault (spec 11.1: `451 4.3.0`).
+    pub fn break_reads(&self) {
+        self.database().script_reads_for_tests(&[true; BROKEN_READS]);
+    }
 }
+
+/// The reads that [`MailHarness::break_reads`] makes fail: more than one test makes.
+const BROKEN_READS: usize = 4096;
 
 /// A temporary directory with mode 0700.
 fn private_dir() -> tempfile::TempDir {

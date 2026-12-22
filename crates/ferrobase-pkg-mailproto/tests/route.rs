@@ -1,0 +1,533 @@
+//! Routing, members, quota and special folders (plan mail-2, Task 6; spec 9.1, 10.7, 11.1, 11.2; rulings 7, 30 and 44).
+//!
+//! Each test starts a `MailHarness` with the fixture of this file, written with `system()`:
+//! - the users `ann` (admin, a manager), `bob`, `cat`, `dan`, `fay` (members) and `eve` (a guest);
+//! - the core groups `team` (bob, cat, dan), `helpers` (bob, fay) and `lonely` (dan);
+//! - a personal mailbox for ann, bob and cat (dan and eve have none), each with its owner's `owner` row;
+//! - the shared mailbox `support`: ann `owner`, the group `helpers` `member`, bob and cat `reader` (direct rows), eve
+//!   `member` (a direct row); the shared mailbox `sales`: fay `owner`;
+//! - the domains `example.test` (inbound), `xn--bcher-kva.test` (inbound) and `out.test` (`inbound = false`);
+//! - the addresses `ann@` and `ann.alias@` (ann's mailbox), `team@` (group `team`), `lonely@` (group `lonely`),
+//!   `support@` and `*@` (support) of `example.test`, `ann@xn--bcher-kva.test` (ann's mailbox), `*@out.test` (support).
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input. Each "refused" case has a twin that passes.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Barrier};
+
+use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, test_id};
+use ferrobase_packages::package_data::PackageData;
+use ferrobase_pkg_mailproto::MailSettings;
+use ferrobase_pkg_mailproto::folders::{SpecialIds, ensure_special, ensure_special_after_stale_read};
+use ferrobase_pkg_mailproto::members::{SendAs, mailbox_users, send_as, user_mailboxes};
+use ferrobase_pkg_mailproto::model::{MemberRole, SpecialFolder, Verdict};
+use ferrobase_pkg_mailproto::quota::{QuotaRoom, quota_of, room};
+use ferrobase_pkg_mailproto::route::{Recipient, RouteError, resolve, targets};
+use ferrobase_pkg_mailproto::store::deliver::{CopyTarget, StateTarget};
+use ferrobase_pkg_mailproto::test_support::MailHarness;
+
+const DOMAINS: &str = "mailproto/domains";
+const MAILBOXES: &str = "mailproto/mailboxes";
+const MEMBERS: &str = "mailproto/members";
+const ADDRESSES: &str = "mailproto/addresses";
+const FOLDERS: &str = "mailproto/folders";
+
+const MIB: u64 = 1024 * 1024;
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+fn row(fields: &[(&str, Value)]) -> Row {
+    fields.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+}
+
+/// The ids of the fixture.
+struct Fx {
+    h: MailHarness,
+    settings: MailSettings,
+    ann: String,
+    bob: String,
+    cat: String,
+    dan: String,
+    eve: String,
+    fay: String,
+    team: String,
+    lonely: String,
+    /// The `group_members` row of fay in `helpers`.
+    helpers_fay: String,
+    example: String,
+    ann_box: String,
+    bob_box: String,
+    cat_box: String,
+    support: String,
+    sales: String,
+    a_ann: String,
+    a_alias: String,
+    a_team: String,
+    a_support: String,
+    a_catch_all: String,
+    a_bucher: String,
+}
+
+impl Fx {
+    fn system(&self) -> PackageData {
+        self.h.system()
+    }
+
+    fn insert(&self, collection: &str, fields: &[(&str, Value)]) {
+        self.system().insert(collection, row(fields)).unwrap_or_else(|error| panic!("the fixture row of {collection}: {error}"));
+    }
+
+    /// Writes a core row with full authority.
+    fn core_insert(&self, collection: &str, fields: &[(&str, Value)]) {
+        let collection = CollectionName::parse(collection).expect("a core collection");
+        self.h.database().write_as(&Authority::Full, vec![Op::Insert { collection, row: row(fields) }]).expect("the core row");
+    }
+
+    fn core_delete(&self, collection: &str, id: &str) {
+        let collection = CollectionName::parse(collection).expect("a core collection");
+        self.h.database().write_as(&Authority::Full, vec![Op::Delete { collection, id: id.into() }]).expect("the core delete");
+    }
+
+    fn member(&self, id: &str, mailbox: &str, user: Option<&str>, group: Option<&str>, role: &str) {
+        let mut fields = vec![("id", text(id)), ("mailbox", text(mailbox)), ("role", text(role))];
+        fields.extend(user.map(|user| ("user", text(user))));
+        fields.extend(group.map(|group| ("group_id", text(group))));
+        self.insert(MEMBERS, &fields);
+    }
+
+    fn address(&self, id: &str, local: &str, domain: &str, mailbox: Option<&str>, group: Option<&str>) {
+        let mut fields = vec![("id", text(id)), ("local_part", text(local)), ("domain", text(domain))];
+        fields.extend(mailbox.map(|mailbox| ("mailbox", text(mailbox))));
+        fields.extend(group.map(|group| ("group_id", text(group))));
+        self.insert(ADDRESSES, &fields);
+    }
+
+    fn resolve(&self, address: &str) -> Result<Recipient, RouteError> {
+        resolve(&self.system(), &self.settings, address)
+    }
+
+    fn mailbox_of(&self, mailbox: &str, address: &str) -> Recipient {
+        Recipient::Mailbox { mailbox: mailbox.to_string(), address: address.to_string() }
+    }
+
+    /// The recipients of `addresses`, each resolved.
+    fn recipients(&self, addresses: &[&str]) -> Vec<(String, Recipient)> {
+        addresses
+            .iter()
+            .map(|address| ((*address).to_string(), self.resolve(address).unwrap_or_else(|error| panic!("{address}: {error:?}"))))
+            .collect()
+    }
+
+    /// The admins of `PackageUsers::admins`.
+    async fn admins(&self) -> Vec<String> {
+        self.h.cx().users().expect("the users handle").admins().await.expect("the admins")
+    }
+}
+
+async fn fixture() -> Fx {
+    let h = MailHarness::start(&[]).await;
+    let settings = MailSettings::from_context(h.cx()).expect("the settings");
+    let fx = Fx {
+        ann: h.make_user("ann", "admin"),
+        bob: h.make_user("bob", "member"),
+        cat: h.make_user("cat", "member"),
+        dan: h.make_user("dan", "member"),
+        eve: h.make_user("eve", "guest"),
+        fay: h.make_user("fay", "member"),
+        h,
+        settings,
+        team: test_id("team"),
+        lonely: test_id("lonely"),
+        helpers_fay: test_id("helpers-fay"),
+        example: test_id("example"),
+        ann_box: test_id("box-ann"),
+        bob_box: test_id("box-bob"),
+        cat_box: test_id("box-cat"),
+        support: test_id("support"),
+        sales: test_id("sales"),
+        a_ann: test_id("a-ann"),
+        a_alias: test_id("a-alias"),
+        a_team: test_id("a-team"),
+        a_support: test_id("a-support"),
+        a_catch_all: test_id("a-catch"),
+        a_bucher: test_id("a-bucher"),
+    };
+    let helpers = test_id("helpers");
+    for (id, name) in [(&fx.team, "team"), (&helpers, "helpers"), (&fx.lonely, "lonely")] {
+        fx.core_insert("user_groups", &[("id", text(id)), ("name", text(name))]);
+    }
+    let in_groups = [
+        ("team-bob", &fx.team, &fx.bob),
+        ("team-cat", &fx.team, &fx.cat),
+        ("team-dan", &fx.team, &fx.dan),
+        ("helpers-bob", &helpers, &fx.bob),
+        ("helpers-fay", &helpers, &fx.fay),
+        ("lonely-dan", &fx.lonely, &fx.dan),
+    ];
+    for (id, group, user) in in_groups {
+        fx.core_insert("group_members", &[("id", text(&test_id(id))), ("group_id", text(group)), ("user", text(user))]);
+    }
+    let bucher = test_id("bucher");
+    let out = test_id("out");
+    fx.insert(DOMAINS, &[("id", text(&fx.example)), ("name", text("example.test")), ("status", text("active"))]);
+    fx.insert(DOMAINS, &[("id", text(&bucher)), ("name", text("xn--bcher-kva.test")), ("status", text("active"))]);
+    fx.insert(DOMAINS, &[("id", text(&out)), ("name", text("out.test")), ("status", text("active")), ("inbound", Value::Bool(false))]);
+    for (id, user, name) in [(&fx.ann_box, &fx.ann, "ann"), (&fx.bob_box, &fx.bob, "bob"), (&fx.cat_box, &fx.cat, "cat")] {
+        fx.insert(MAILBOXES, &[("id", text(id)), ("kind", text("personal")), ("name", text(name)), ("owner", text(user))]);
+        fx.member(&test_id(&format!("own-{name}")), id, Some(user), None, "owner");
+    }
+    for (id, name) in [(&fx.support, "support"), (&fx.sales, "sales")] {
+        fx.insert(MAILBOXES, &[("id", text(id)), ("kind", text("shared")), ("name", text(name))]);
+    }
+    fx.member(&test_id("s-ann"), &fx.support, Some(&fx.ann), None, "owner");
+    fx.member(&test_id("s-helpers"), &fx.support, None, Some(&helpers), "member");
+    fx.member(&test_id("s-bob"), &fx.support, Some(&fx.bob), None, "reader");
+    fx.member(&test_id("s-cat"), &fx.support, Some(&fx.cat), None, "reader");
+    fx.member(&test_id("s-eve"), &fx.support, Some(&fx.eve), None, "member");
+    fx.member(&test_id("sales-fay"), &fx.sales, Some(&fx.fay), None, "owner");
+    fx.address(&fx.a_ann, "ann", &fx.example, Some(&fx.ann_box), None);
+    fx.address(&fx.a_alias, "ann.alias", &fx.example, Some(&fx.ann_box), None);
+    fx.address(&fx.a_team, "team", &fx.example, None, Some(&fx.team));
+    fx.address(&test_id("a-lonely"), "lonely", &fx.example, None, Some(&fx.lonely));
+    fx.address(&fx.a_support, "support", &fx.example, Some(&fx.support), None);
+    fx.address(&fx.a_catch_all, "*", &fx.example, Some(&fx.support), None);
+    fx.address(&fx.a_bucher, "ann", &bucher, Some(&fx.ann_box), None);
+    fx.address(&test_id("a-out"), "*", &out, Some(&fx.support), None);
+    fx
+}
+
+/// The state targets of `users` in `folder`, unread and not flagged.
+fn states(users: &[&String], folder: SpecialFolder) -> Vec<StateTarget> {
+    users.iter().map(|user| StateTarget { user: (*user).clone(), folder, seen: false, flagged: false }).collect()
+}
+
+/// T1: an exact row in any case, a sub-address at the first separator, the catch-all, an unknown address, and a domain
+/// that is not ours (no row, or `inbound = false`).
+#[tokio::test]
+async fn exact_plus_catch_all_unknown() {
+    let mut fx = fixture().await;
+    let ann = fx.mailbox_of(&fx.ann_box, &fx.a_ann);
+    assert_eq!(fx.resolve("ann@example.test"), Ok(ann.clone()), "the exact row");
+    assert_eq!(fx.resolve("Ann@Example.TEST"), Ok(ann.clone()), "the whole address is made lower case");
+    assert_eq!(fx.resolve("ANN@example.test."), Ok(ann.clone()), "a final dot of the domain");
+    assert_eq!(fx.resolve("ann+news@example.test"), Ok(ann.clone()), "a sub-address gives the base row");
+    assert_eq!(fx.resolve("ann+news+x@example.test"), Ok(ann.clone()), "the split is at the first separator");
+    assert_eq!(fx.resolve("Ann@Bücher.TEST"), Ok(fx.mailbox_of(&fx.ann_box, &fx.a_bucher)), "the domain is made punycode");
+    let catch_all = fx.mailbox_of(&fx.support, &fx.a_catch_all);
+    assert_eq!(fx.resolve("zed@example.test"), Ok(catch_all.clone()), "the catch-all");
+    assert_eq!(fx.resolve("ann.news@example.test"), Ok(catch_all.clone()), "another sign is not the separator");
+    assert_eq!(fx.resolve("x@out.test"), Err(RouteError::NotOurs), "a domain with inbound = false");
+    assert_eq!(fx.resolve("x@other.test"), Err(RouteError::NotOurs), "a domain with no row");
+    assert_eq!(fx.resolve("no-at-sign"), Err(RouteError::NotOurs), "no domain");
+
+    fx.settings.plus_separator = "-".to_string();
+    assert_eq!(fx.resolve("ann-news@example.test"), Ok(ann.clone()), "the separator of the setting");
+    assert_eq!(fx.resolve("ann+news@example.test"), Ok(catch_all.clone()), "+ is not the separator now");
+    fx.settings.plus_separator = String::new();
+    assert_eq!(fx.resolve("ann+news@example.test"), Ok(catch_all), "no separator: the catch-all");
+    assert_eq!(fx.resolve("ann@example.test"), Ok(ann), "no separator: the exact row");
+
+    fx.system().delete(ADDRESSES, &fx.a_catch_all, None).expect("the delete of the catch-all");
+    assert_eq!(fx.resolve("zed@example.test"), Err(RouteError::Unknown), "no row and no catch-all");
+}
+
+/// T2: `postmaster@` and `abuse@` with no row go to the personal mailbox of each admin, also with a catch-all; with a
+/// `postmaster@` row, that row wins.
+#[tokio::test]
+async fn postmaster_and_abuse() {
+    let fx = fixture().await;
+    assert_eq!(fx.resolve("postmaster@example.test"), Ok(Recipient::Admins));
+    assert_eq!(fx.resolve("Abuse@Example.Test"), Ok(Recipient::Admins));
+    let admins = fx.admins().await;
+    assert_eq!(admins, vec![fx.ann.clone()], "ann is the one manager");
+    let copies = targets(&fx.system(), &admins, &fx.recipients(&["postmaster@example.test"]), Verdict::Accept).expect("the targets");
+    let expected = CopyTarget { mailbox: fx.ann_box.clone(), delivered_to: None, users: states(&[&fx.ann], SpecialFolder::Inbox) };
+    assert_eq!(copies, vec![expected]);
+
+    let row = test_id("a-postmaster");
+    fx.address(&row, "postmaster", &fx.example, Some(&fx.support), None);
+    assert_eq!(fx.resolve("Postmaster@example.test"), Ok(fx.mailbox_of(&fx.support, &row)), "the row wins");
+    assert_eq!(fx.resolve("abuse@example.test"), Ok(Recipient::Admins), "abuse has no row yet");
+}
+
+/// The security item of Task 6: a stored local part with an upper-case letter never matches. A shared owner who is not a
+/// manager can write a `Postmaster` row (the rule compares the stored text); mail to `postmaster@` still goes to the
+/// admins, and nobody may send as it. Twin: a lower-case row matches, for the resolve and for `send_as`.
+#[tokio::test]
+async fn an_upper_case_row_never_matches() {
+    let fx = fixture().await;
+    let fay = fx.h.as_user(&fx.fay);
+    let upper = test_id("a-upper");
+    let fields = [("id", text(&upper)), ("local_part", text("Postmaster")), ("domain", text(&fx.example)), ("mailbox", text(&fx.sales))];
+    fay.insert(ADDRESSES, row(&fields)).expect("a shared owner writes a Postmaster row");
+    for address in ["postmaster@example.test", "Postmaster@example.test", "POSTMASTER@EXAMPLE.TEST"] {
+        assert_eq!(fx.resolve(address), Ok(Recipient::Admins), "{address}");
+    }
+    assert_eq!(send_as(&fx.system(), &fx.fay, "Postmaster@example.test"), Ok(SendAs::Denied));
+
+    let sales = test_id("a-sales");
+    let fields = [("id", text(&sales)), ("local_part", text("sales")), ("domain", text(&fx.example)), ("mailbox", text(&fx.sales))];
+    fay.insert(ADDRESSES, row(&fields)).expect("a shared owner writes a lower-case row");
+    let allowed = SendAs::Allowed { mailbox: fx.sales.clone(), address_id: sales.clone() };
+    assert_eq!(send_as(&fx.system(), &fx.fay, "Sales@Example.TEST"), Ok(allowed), "twin: a lower-case row");
+    assert_eq!(fx.resolve("SALES@example.test"), Ok(fx.mailbox_of(&fx.sales, &sales)), "twin: a lower-case row");
+
+    let lower = test_id("a-postmast");
+    fx.address(&lower, "postmaster", &fx.example, Some(&fx.support), None);
+    assert_eq!(fx.resolve("Postmaster@example.test"), Ok(fx.mailbox_of(&fx.support, &lower)), "twin: the lower-case row");
+    let allowed = SendAs::Allowed { mailbox: fx.support.clone(), address_id: lower };
+    assert_eq!(send_as(&fx.system(), &fx.bob, "Postmaster@example.test"), Ok(allowed), "twin: the lower-case row");
+}
+
+/// T3: a group address gives the personal mailbox of each member that has one (dan has none); a group with no member that
+/// can receive is unknown.
+#[tokio::test]
+async fn groups_fan_out() {
+    let fx = fixture().await;
+    let team = Recipient::Group { group: fx.team.clone(), address: fx.a_team.clone() };
+    assert_eq!(fx.resolve("Team@example.test"), Ok(team.clone()));
+    assert_eq!(fx.resolve("team+x@example.test"), Ok(team));
+    let copies = targets(&fx.system(), &[], &fx.recipients(&["team@example.test"]), Verdict::Accept).expect("the targets");
+    let expected = vec![
+        CopyTarget { mailbox: fx.bob_box.clone(), delivered_to: Some(fx.a_team.clone()), users: states(&[&fx.bob], SpecialFolder::Inbox) },
+        CopyTarget { mailbox: fx.cat_box.clone(), delivered_to: Some(fx.a_team.clone()), users: states(&[&fx.cat], SpecialFolder::Inbox) },
+    ];
+    let mut copies = copies;
+    copies.sort_by(|a, b| a.mailbox.cmp(&b.mailbox));
+    let mut expected = expected;
+    expected.sort_by(|a, b| a.mailbox.cmp(&b.mailbox));
+    assert_eq!(copies, expected, "bob and cat; dan has no personal mailbox");
+    assert_eq!(fx.resolve("lonely@example.test"), Err(RouteError::Unknown), "a group with no member that can receive");
+}
+
+/// T4: one copy for each mailbox, with `delivered_to` the address of the first recipient in RCPT order; the state targets
+/// of a junk verdict; one state target for a user with a direct and a group row.
+#[tokio::test]
+async fn one_copy_per_mailbox() {
+    let fx = fixture().await;
+    let system = fx.system();
+    let copies = targets(&system, &[], &fx.recipients(&["ann@example.test", "team@example.test", "ann+x@example.test"]), Verdict::Accept)
+        .expect("the targets");
+    let mailboxes: Vec<&str> = copies.iter().map(|copy| copy.mailbox.as_str()).collect();
+    assert_eq!(mailboxes.len(), 3, "{copies:?}");
+    assert_eq!(
+        mailboxes.iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([&fx.ann_box.as_str(), &fx.bob_box.as_str(), &fx.cat_box.as_str()])
+    );
+    let ann = copies.iter().find(|copy| copy.mailbox == fx.ann_box).expect("ann's copy");
+    assert_eq!(ann.delivered_to.as_deref(), Some(fx.a_ann.as_str()));
+
+    let copies =
+        targets(&system, &[], &fx.recipients(&["ann.alias@example.test", "team@example.test", "ann@example.test"]), Verdict::Accept)
+            .expect("the targets");
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    let ann = copies.iter().find(|copy| copy.mailbox == fx.ann_box).expect("ann's copy");
+    assert_eq!(ann.delivered_to.as_deref(), Some(fx.a_alias.as_str()), "the first recipient in RCPT order");
+
+    let copies = targets(&system, &[], &fx.recipients(&["ann@example.test", "team@example.test"]), Verdict::Junk).expect("the targets");
+    let users: Vec<&StateTarget> = copies.iter().flat_map(|copy| &copy.users).collect();
+    assert_eq!(users.len(), 3, "{copies:?}");
+    assert!(users.iter().all(|state| state.folder == SpecialFolder::Junk && !state.seen && !state.flagged), "{users:?}");
+
+    let copies = targets(&system, &[], &fx.recipients(&["zed@example.test"]), Verdict::Accept).expect("the targets");
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let users: Vec<&str> = copies[0].users.iter().map(|state| state.user.as_str()).collect();
+    let expected = BTreeSet::from([fx.ann.as_str(), fx.bob.as_str(), fx.cat.as_str(), fx.eve.as_str(), fx.fay.as_str()]);
+    assert_eq!(users.len(), expected.len(), "one state target for each user: {users:?}");
+    assert_eq!(users.into_iter().collect::<BTreeSet<_>>(), expected);
+    assert!(copies[0].users.iter().all(|state| state.folder == SpecialFolder::Inbox && !state.seen));
+}
+
+/// T5: who may send as an address. An owner or a member may; a reader, a guest, an ex-member and a non-member may not; a
+/// group address and the catch-all are no one's.
+#[tokio::test]
+async fn send_as_members_only() {
+    let fx = fixture().await;
+    let system = fx.system();
+    let support = SendAs::Allowed { mailbox: fx.support.clone(), address_id: fx.a_support.clone() };
+    assert_eq!(send_as(&system, &fx.bob, "support@example.test"), Ok(support.clone()), "bob: a reader row and a member group row");
+    assert_eq!(send_as(&system, &fx.bob, "SUPPORT@Example.Test"), Ok(support.clone()), "any case");
+    assert_eq!(send_as(&system, &fx.ann, "support@example.test"), Ok(support.clone()), "ann: an owner");
+    assert_eq!(send_as(&system, &fx.cat, "support@example.test"), Ok(SendAs::Reader), "cat: a reader");
+    assert_eq!(send_as(&system, &fx.dan, "support@example.test"), Ok(SendAs::Denied), "dan: not a member");
+    assert_eq!(send_as(&system, &fx.eve, "support@example.test"), Ok(SendAs::Denied), "eve: a guest with a member row");
+    assert_eq!(send_as(&system, &fx.fay, "support@example.test"), Ok(support), "fay: a member through helpers");
+    fx.core_delete("group_members", &fx.helpers_fay);
+    assert_eq!(send_as(&system, &fx.fay, "support@example.test"), Ok(SendAs::Denied), "fay: an ex-member of helpers");
+    for user in [&fx.ann, &fx.bob, &fx.cat] {
+        assert_eq!(send_as(&system, user, "team@example.test"), Ok(SendAs::Denied), "a group address");
+    }
+    assert_eq!(send_as(&system, &fx.ann, "*@example.test"), Ok(SendAs::Denied), "the catch-all");
+    assert_eq!(send_as(&system, &fx.ann, "zed@example.test"), Ok(SendAs::Denied), "an address of the catch-all");
+    assert_eq!(send_as(&system, &fx.ann, "ann+x@example.test"), Ok(SendAs::Denied), "a sub-address");
+    let ann = SendAs::Allowed { mailbox: fx.ann_box.clone(), address_id: fx.a_ann.clone() };
+    assert_eq!(send_as(&system, &fx.ann, "ann@example.test"), Ok(ann));
+    assert_eq!(send_as(&system, &fx.bob, "ann@example.test"), Ok(SendAs::Denied), "another user's mailbox");
+
+    let bob: BTreeMap<String, MemberRole> = user_mailboxes(&system, &fx.bob).expect("bob's mailboxes").into_iter().collect();
+    assert_eq!(bob, BTreeMap::from([(fx.bob_box.clone(), MemberRole::Owner), (fx.support.clone(), MemberRole::Member)]));
+    let fay: BTreeMap<String, MemberRole> = user_mailboxes(&system, &fx.fay).expect("fay's mailboxes").into_iter().collect();
+    assert_eq!(fay, BTreeMap::from([(fx.sales.clone(), MemberRole::Owner)]), "not support after the group row went");
+}
+
+/// T6: the quota of a mailbox: NULL is the default, 0 is none; the room at and around the quota.
+#[tokio::test]
+async fn quota_room() {
+    let mut fx = fixture().await;
+    assert_eq!(quota_of(&fx.settings, None), Some(10_240 * MIB), "the default of defaultQuotaMb");
+    assert_eq!(quota_of(&fx.settings, Some(0)), None, "0 is no quota");
+    assert_eq!(quota_of(&fx.settings, Some(5000)), Some(5000));
+    fx.settings.default_quota_mb = 0;
+    assert_eq!(quota_of(&fx.settings, None), None, "a default of 0 is no quota");
+    fx.settings.default_quota_mb = 1;
+    let system = fx.system();
+    let set = |quota: Value, used: i64| {
+        system.update(MAILBOXES, &fx.support, row(&[("quota_bytes", quota), ("used_bytes", Value::Int(used))]), None).expect("the update");
+    };
+    set(Value::Int(1000), 1000);
+    assert_eq!(room(&system, &fx.settings, &fx.support, 1), Ok(QuotaRoom::Full), "used = quota");
+    assert_eq!(room(&system, &fx.settings, &fx.support, 0), Ok(QuotaRoom::Full), "used = quota, no bytes");
+    set(Value::Int(1000), 900);
+    assert_eq!(room(&system, &fx.settings, &fx.support, 101), Ok(QuotaRoom::OverAfter), "used + add > quota");
+    assert_eq!(room(&system, &fx.settings, &fx.support, 100), Ok(QuotaRoom::Fits), "used + add = quota");
+    set(Value::Null, i64::try_from(MIB).expect("a small number") - 10);
+    assert_eq!(room(&system, &fx.settings, &fx.support, 11), Ok(QuotaRoom::OverAfter), "NULL: the default quota");
+    assert_eq!(room(&system, &fx.settings, &fx.support, 10), Ok(QuotaRoom::Fits), "NULL: the default quota");
+    set(Value::Int(0), 1_000_000_000);
+    assert_eq!(room(&system, &fx.settings, &fx.support, u64::MAX), Ok(QuotaRoom::Fits), "0: no quota");
+}
+
+/// The special folders of `user` in `mailbox`, by `special`.
+fn special_rows(fx: &Fx, user: &str, mailbox: &str) -> Vec<Row> {
+    let filter = Expr::And(vec![
+        Expr::Eq(Box::new(Expr::Field("user".into())), Box::new(Expr::Value(Scalar::Text(user.into())))),
+        Expr::Eq(Box::new(Expr::Field("mailbox".into())), Box::new(Expr::Value(Scalar::Text(mailbox.into())))),
+        Expr::Not(Box::new(Expr::IsNull(Box::new(Expr::Field("special".into()))))),
+    ]);
+    fx.system().find(FOLDERS, Some(&filter), &[], None).expect("the folders")
+}
+
+/// The id of each special of `ids`, by special name.
+fn by_special(ids: &SpecialIds) -> BTreeMap<&'static str, String> {
+    BTreeMap::from([
+        ("inbox", ids.inbox.clone()),
+        ("sent", ids.sent.clone()),
+        ("drafts", ids.drafts.clone()),
+        ("archive", ids.archive.clone()),
+        ("junk", ids.junk.clone()),
+        ("trash", ids.trash.clone()),
+    ])
+}
+
+/// Asserts that the special rows of `user` in `mailbox` are exactly `ids`, one row for each special.
+fn assert_one_set(fx: &Fx, user: &str, mailbox: &str, ids: &SpecialIds) {
+    let rows = special_rows(fx, user, mailbox);
+    assert!(!rows.is_empty(), "the folders exist");
+    let stored: BTreeMap<&'static str, String> = rows
+        .iter()
+        .map(|row| {
+            let special = match row.get("special") {
+                Some(Value::Text(special)) => SpecialFolder::parse(special).expect("a special").as_str(),
+                other => panic!("a special value: {other:?}"),
+            };
+            let id = match row.get("id") {
+                Some(Value::Text(id)) => id.clone(),
+                other => panic!("an id: {other:?}"),
+            };
+            (special, id)
+        })
+        .collect();
+    assert_eq!(rows.len(), 6, "one row for each special: {rows:?}");
+    assert_eq!(stored, by_special(ids));
+}
+
+/// T7: the special folders are made one time. Two calls give the same ids; two threads at one time give one set; a call
+/// whose read is older than another call's write reads that call's rows; a user folder that holds a special's name does
+/// not stop the special.
+#[tokio::test]
+async fn special_folders_once() {
+    let fx = fixture().await;
+    let system = fx.system();
+    let first = ensure_special(&system, &fx.ann, &fx.ann_box).expect("the first call");
+    let again = ensure_special(&system, &fx.ann, &fx.ann_box).expect("the second call");
+    assert_eq!(first, again);
+    assert_eq!(by_special(&first).values().collect::<BTreeSet<_>>().len(), 6, "six ids");
+    assert_one_set(&fx, &fx.ann, &fx.ann_box, &first);
+
+    let stale = ensure_special_after_stale_read(&system, &fx.ann, &fx.ann_box);
+    assert_eq!(stale, Ok(first.clone()), "the loser reads the winner's rows");
+    assert_one_set(&fx, &fx.ann, &fx.ann_box, &first);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let race: Vec<_> = (0..2)
+        .map(|_| {
+            let (system, barrier, bob, support) = (fx.system(), Arc::clone(&barrier), fx.bob.clone(), fx.support.clone());
+            ferrobase_spawn::spawn_thread(move || {
+                barrier.wait();
+                ensure_special(&system, &bob, &support)
+            })
+        })
+        .collect();
+    let answers: Vec<SpecialIds> = race.into_iter().map(|thread| thread.join().expect("the thread").expect("ensure_special")).collect();
+    assert_eq!(answers[0], answers[1], "one set");
+    assert_one_set(&fx, &fx.bob, &fx.support, &answers[0]);
+
+    let junk = test_id("cat-junk");
+    let fields = [("id", text(&junk)), ("user", text(&fx.cat)), ("mailbox", text(&fx.support)), ("name", text("Junk"))];
+    fx.h.as_user(&fx.cat).insert(FOLDERS, row(&fields)).expect("cat makes a folder named Junk");
+    let answer = ensure_special(&system, &fx.cat, &fx.support);
+    assert!(answer.is_ok(), "a taken name does not stop the special: {answer:?}");
+    let ids = answer.expect("the specials of cat");
+    assert_ne!(ids.junk, junk, "the special is another row");
+    assert_one_set(&fx, &fx.cat, &fx.support, &ids);
+}
+
+/// T8: a read that fails is `Lookup`, never `Unknown`: when each read fails, and when the read of the addresses fails
+/// after the read of the domain worked. Twin: before the fault the address resolves.
+#[tokio::test]
+async fn a_lookup_failure_is_lookup() {
+    let fx = fixture().await;
+    assert_eq!(fx.resolve("zed@example.test"), Ok(fx.mailbox_of(&fx.support, &fx.a_catch_all)), "before the fault");
+    let recipients = fx.recipients(&["team@example.test"]);
+    fx.h.database()
+        .with_writer(|conn| conn.execute_batch(r#"ALTER TABLE "mailproto_addresses" RENAME TO "mailproto_addresses_gone""#))
+        .expect("the writer")
+        .expect("the rename");
+    for address in ["zed@example.test", "ann@example.test", "postmaster@example.test"] {
+        assert!(matches!(fx.resolve(address), Err(RouteError::Lookup(_))), "{address}: {:?}", fx.resolve(address));
+    }
+    assert!(targets(&fx.system(), &[], &recipients, Verdict::Accept).is_ok(), "the targets do not read the addresses");
+    fx.h.break_reads();
+    for address in ["zed@example.test", "x@other.test"] {
+        assert!(matches!(fx.resolve(address), Err(RouteError::Lookup(_))), "{address}");
+    }
+    let answer = targets(&fx.system(), std::slice::from_ref(&fx.ann), &recipients, Verdict::Accept);
+    assert!(matches!(answer, Err(RouteError::Lookup(_))), "{answer:?}");
+}
+
+/// T9: two direct rows of one user in one mailbox give the user one time, with the highest role (ruling 44), in each order
+/// of the rows.
+#[tokio::test]
+async fn duplicate_member_rows() {
+    let fx = fixture().await;
+    let system = fx.system();
+    for (name, roles) in [("dup-a", ["owner", "reader", "member"]), ("dup-b", ["reader", "member", "owner"])] {
+        let mailbox = test_id(name);
+        fx.insert(MAILBOXES, &[("id", text(&mailbox)), ("kind", text("shared")), ("name", text(name))]);
+        for (place, role) in roles.iter().enumerate() {
+            fx.member(&test_id(&format!("{name}-{place}")), &mailbox, Some(&fx.bob), None, role);
+        }
+        assert_eq!(mailbox_users(&system, &mailbox), Ok(vec![(fx.bob.clone(), MemberRole::Owner)]), "{name}");
+    }
+    let support = mailbox_users(&system, &fx.support).expect("the users of support");
+    let mut expected = vec![
+        (fx.ann.clone(), MemberRole::Owner),
+        (fx.bob.clone(), MemberRole::Member),
+        (fx.cat.clone(), MemberRole::Reader),
+        (fx.eve.clone(), MemberRole::Member),
+        (fx.fay.clone(), MemberRole::Member),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(support, expected, "in user id order; a direct reader row and a member group row give member");
+}

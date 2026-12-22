@@ -4,8 +4,13 @@
 #![forbid(unsafe_code)]
 
 pub mod dns;
+pub mod folders;
+pub mod members;
 pub mod model;
+pub mod quota;
 pub mod registries;
+pub mod route;
+mod rows;
 pub mod settings;
 pub mod store;
 #[cfg(feature = "test-support")]
