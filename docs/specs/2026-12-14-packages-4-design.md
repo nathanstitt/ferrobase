@@ -579,6 +579,18 @@ export default defineSeed(async (ctx) => {
 - On a data directory that is not a dev directory (no `dev` mark in `_meta`), `seed` also needs `--production-seed`. A seed then runs with `ctx.mode` `dev` and a warning line.
 - `ferrobase dev --seed` restores the snapshot at the start of the dev session, also when the dev database has data: dev data is not precious, and the flag says so.
 
+### 15.6 Seed dates (plan 2026-12-22 seed-dates)
+
+A seed writes most dates relative to one anchor day, so the data stays fresh. A fixed date stays allowed.
+
+- **The anchor** is the UTC day of the start of the seed clock (`seed.clock`): `2026-01-01` for `fixed`, the day for `today` and for `YYYY-MM-DD`. It is the same for each package of a run; it does not move with the ticks of the clock.
+- **Midnight** is UTC midnight of the anchor day minus `seed.utcOffsetMinutes` (an integer from -840 to 840, default 0; the same input paths as `seed.clock`). The offset is an input of the snapshot key.
+- **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one, at most 6 digits each (`-1d`, `+10m`, `+1d10m`, `+2h30m`). A day is 24 hours. The value is the ms of a `date` field, always a whole minute. Any other text is an error.
+- **A day** (`YYYY-MM-DD`, for a `text` field) is `{ days }`, `{ months, day? }` or `{ years, month?, day? }` from the anchor. `day` is 1 to 31 or `'end'`; a day after the end of its month becomes the last day (29 February becomes 28 February in a common year). A result year outside 1 to 9999 is an error.
+- **In a seed:** `ctx.clock.day`, `ctx.clock.utcOffsetMinutes`, `ctx.clock.at(interval, day?)` and `ctx.clock.dayAt(spec)`. An error has the code `invalid_seed_date`.
+- **In a test:** `at(interval, anchor)` and `dayAt(spec, anchor)` of `@ferrobase/client/seed`, where `anchor` is `{ day, utcOffsetMinutes }`, for example the `seed` of the ready line of the test server (`{"day","startMs","utcOffsetMinutes"}`). The engine runs the same file as the module `ferrobase:seed-clock`, so the two cannot disagree. No code of it reads a local time.
+- **A later run** with a later clock gives new values, and `ctx.put` rewrites the dated rows that the seed owns. A run with the same clock changes nothing.
+
 ## 16. Security
 
 ### 16.1 The trust model
