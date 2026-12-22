@@ -663,6 +663,46 @@ async fn a_map_package_whose_directory_holds_the_app_owns_no_file() {
     let imports = PackageImports::new(vec![companion, map_package(dir.path(), "b", &[], &[])], BTreeMap::new()).unwrap();
     let error = refused_imports(dir.path(), &["b"], &imports).await;
     assert!(matches!(&error, BuildError::ServerImportOutsidePackage { importer } if importer == "lib/y.ts"), "{error:?}");
+
+    // The companion requires `a`, but a file of the app is no file of the companion: its import of an entry of `a` is
+    // judged by no package, so `b` (no peer of `a`) does not reach `a` through it.
+    let uses = "import { hooks } from 'ferrobase:server'\nimport { mark } from '../../../lib/y.ts'\nhooks.use(mark('x'))\n";
+    let dir = app(&[
+        ("packages/a/lib/norm.ts", NORM),
+        ("lib/y.ts", "export { norm as mark } from '@t/a/lib/norm'\n"),
+        ("packages/b/server/index.ts", uses),
+    ]);
+    let mut companion = map_package(dir.path(), "fbclient", &["a"], &[]);
+    companion.dir = dir.path().canonicalize().unwrap();
+    companion.exports = PackageExports::default();
+    let map = vec![companion, map_package(dir.path(), "a", &[], &[]), map_package(dir.path(), "b", &[], &[])];
+    let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
+    let error = refused_imports(dir.path(), &["b"], &imports).await;
+    let codes: Vec<String> = error.diagnostics().into_iter().map(|diagnostic| diagnostic.code).collect();
+    assert_eq!(codes, ["unresolved_import"], "{error}");
+    assert!(error.to_string().contains("@t/a/lib/norm") && error.to_string().contains("lib/y.ts"), "{error}");
+}
+
+/// A data step imports a pure entry of a required peer, in the build of the packages and in its stored module; an impure
+/// entry is `package_import_not_pure`.
+#[tokio::test]
+async fn a_data_step_imports_a_pure_entry() {
+    let impure = "import { hooks } from 'ferrobase:server'\nexport const norm = (): string => String(hooks)\n";
+    let step =
+        |entry: &str| format!("import {{ norm }} from '{entry}'\nexport default {{ up: () => norm('up'), down: () => norm('down') }}\n");
+    let pure_step = step("@t/a/lib/norm");
+    let dir =
+        app(&[("packages/a/lib/norm.ts", NORM), ("packages/a/lib/db.ts", impure), ("packages/b/migrations/0001_x.data.ts", &pure_step)]);
+    let bundle = built_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+    assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
+    let stored: Vec<&str> = bundle.step_modules.iter().map(|module| module.key.as_str()).collect();
+    assert_eq!(stored, ["b/0001_x"]);
+    assert!(bundle.step_modules[0].code.contains("MARKER_NORM"), "{}", bundle.step_modules[0].code);
+
+    write(dir.path(), "packages/b/migrations/0001_x.data.ts", &step("@t/a/lib/db"));
+    let error = refused_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+    assert_eq!(error.code(), "package_import_not_pure", "{error}");
+    assert!(error.to_string().contains("packages/a/lib/db.ts"), "{error}");
 }
 
 /// A file of `a` (no input: it has no server code) that an npm module or a file of the app reaches by a path is no

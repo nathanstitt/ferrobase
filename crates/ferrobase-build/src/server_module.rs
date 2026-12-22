@@ -630,8 +630,10 @@ impl ServerModulePlugin {
     /// no file of a package (an npm module, a file of the app), and it resolves as before (ruling 6); the walk after the
     /// build refuses a reach into a file of a package from there.
     ///
-    /// The importer's package comes from the map. A file of a package of the build that the map does not know is refused
-    /// for an import that the map would judge, never resolved by `node_modules` (fail closed).
+    /// The importer's package is its owner in `Owners`, the one that the walk after the build judges it as; a file that
+    /// no owner has is no package importer, also when a map package that `Owners::new` left out holds it. A file of a
+    /// package that the map does not know, or knows as another package, is refused for an import that the map would
+    /// judge, never resolved by `node_modules` (fail closed).
     async fn entry_step(
         &self,
         ctx: &PluginContext,
@@ -645,11 +647,14 @@ impl ServerModulePlugin {
         if !optional && self.imports.by_npm(npm).is_none() {
             return None;
         }
+        // The importer's package is the one of the walk and the cross refusal (`Owners`); the map must name the same.
+        let index = importer_package?;
         let canonical = Path::new(split_query(importer).0).canonicalize().ok()?;
         let label = self.owners.name(&canonical);
-        let judged = match self.imports.owner_of(&canonical) {
+        let mapped = self.imports.owner_of(&canonical).filter(|package| package.package().name == self.owners.packages[index].name);
+        let judged = match mapped {
             Some(package) => self.imports.judge(Importer::Package { package, label: &label }, bare, Side::Server)?,
-            None => Err(self.unknown_importer(importer_package?, &label, bare)?),
+            None => Err(self.unknown_importer(index, &label, bare)?),
         };
         Some(self.entry_of(ctx, importer, importer_package, specifier, query, &label, judged).await)
     }
