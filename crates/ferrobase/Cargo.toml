@@ -107,6 +107,8 @@ ferrobase-s3 = { path = "../ferrobase-s3" }
 ferrobase-thumbs = { path = "../ferrobase-thumbs" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
+# The wire types of the shard's sockets, exported again as `shard::protocol` (plan 9-2, ruling 24).
+ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 # The hidden `convert-worker` command (`main` runs it as its first step).
 ferrobase-convert.workspace = true
 # `ferrobase logs` reads the log database.

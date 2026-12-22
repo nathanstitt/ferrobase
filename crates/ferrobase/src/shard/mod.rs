@@ -16,8 +16,11 @@ mod config;
 mod events;
 mod http;
 mod listen;
-pub mod protocol;
 mod slot;
+
+/// The messages of the three sockets of a shard: the crate `ferrobase-shard-protocol`, which the router uses with no
+/// link to the server (plan 9-2, ruling 24).
+pub use ferrobase_shard_protocol as protocol;
 
 #[cfg(feature = "test-support")]
 pub use crate::instance::HEADERS_PATH_FOR_TESTS;
@@ -61,9 +64,6 @@ pub const EXIT_STOP_FAILED: u8 = 70;
 /// The key of the public URL of an org: the `set` of each open must give it.
 const PUBLIC_URL_KEY: &str = "http.publicUrl";
 
-/// The longest name of an org: a DNS label.
-const MAX_ORG_NAME: usize = 63;
-
 /// The name of an org (ruling 4): `^[a-z0-9][a-z0-9-]{0,62}$`, a DNS label, because the supervisor uses it as a host
 /// label.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,13 +76,10 @@ impl OrgName {
     ///
     /// `invalid_org` for a text that is not a DNS label of lower case letters, digits and hyphens.
     pub fn parse(text: &str) -> Result<OrgName, ShardError> {
-        let bytes = text.as_bytes();
-        let first = bytes.first().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-        let rest = bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-');
-        if first && rest && bytes.len() <= MAX_ORG_NAME {
+        if protocol::is_org_name(text) {
             return Ok(OrgName(text.to_string()));
         }
-        let shown: String = text.chars().take(MAX_ORG_NAME + 1).collect();
+        let shown: String = text.chars().take(protocol::MAX_ORG_NAME + 1).collect();
         Err(ShardError::new(
             ShardCode::InvalidOrg,
             format!("the org name {shown:?} is not a DNS label: 1 to 63 lower case letters, digits and hyphens, not first a hyphen"),

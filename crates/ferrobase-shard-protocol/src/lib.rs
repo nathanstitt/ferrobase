@@ -1,5 +1,7 @@
-//! The messages of the three sockets of a shard (plan 9-1, rulings 6, 7, 18, 19 and 21): the serde types and the fixed
-//! names only, with no server code, so that the supervisor (part 9-2) uses the same types.
+//! The messages of the three sockets of a shard (plan 9-1, rulings 6, 7, 18, 19 and 21): the serde types, the fixed
+//! names and the org name rule only, with no server code. The shard (`ferrobase::shard::protocol` exports this crate
+//! again) and the router of part 9-2 use the same types; the router depends on this crate, not on `ferrobase` (plan
+//! 9-2, ruling 24).
 //!
 //! The config socket is HTTP/1.1 over a Unix socket with JSON bodies: `POST /shard/open` takes an [`OpenBody`] and gives
 //! an [`OpenAnswer`]; `POST /shard/close` takes a [`CloseBody`] and gives a [`CloseAnswer`]; `GET /shard/orgs` gives an
@@ -63,6 +65,19 @@ pub const EVENTS_PATH: &str = "/org/events";
 
 /// The longest wait of one long poll of `/org/events` for an event, in ms (ruling 22).
 pub const EVENTS_WAIT_MS: u64 = 30_000;
+
+/// The longest name of an org: a DNS label.
+pub const MAX_ORG_NAME: usize = 63;
+
+/// True when `text` is the name of an org (plan 9-1, ruling 4): `^[a-z0-9][a-z0-9-]{0,62}$`, a DNS label, because the
+/// supervisor uses it as a host label and as a directory name.
+#[must_use]
+pub fn is_org_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let first = bytes.first().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let rest = bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-');
+    first && rest && bytes.len() <= MAX_ORG_NAME
+}
 
 /// The first line of a connection on the listener socket for the listener `listener` (`<package>.<name>`) of the org
 /// `org`, with the address of the client and the TLS server name that it sent (`None`: `-`).
