@@ -260,21 +260,57 @@ impl Engine for Yrs {
 // ---------------------------------------------------------------------------------------------------------------
 // y-octo
 
-/// The y-octo backend. `LIMITS` true: updates go through `apply_update_from_binary_v1_with_origin_and_limits` with
-/// the default `ReadLimits` and `max_input_bytes` = [`MAX_STATE_BYTES`] (the server's choice). `LIMITS` false: the
-/// plain `apply_update_from_binary_v1` (to show what the default path does, K11 only).
-pub struct Octo<const LIMITS: bool> {
+/// The y-octo backend. `MODE` [`OCTO_DEFAULT`]: updates go through
+/// `apply_update_from_binary_v1_with_origin_and_limits` with the default `ReadLimits` and `max_input_bytes` =
+/// [`MAX_STATE_BYTES`]. [`OCTO_PROD`]: the same with the candidate production limits ([`octo_prod_limits`]).
+/// [`OCTO_PLAIN`]: the plain `apply_update_from_binary_v1` (to show what the default path does, K11 only).
+pub struct Octo<const MODE: u8> {
     doc: Mutex<y_octo::Doc>,
     poisoned: AtomicBool,
 }
 
-/// The server backend of y-octo.
-pub type OctoLimited = Octo<true>;
-/// y-octo with the plain apply (no explicit limits), for K11.
-pub type OctoPlain = Octo<false>;
+pub const OCTO_PLAIN: u8 = 0;
+pub const OCTO_DEFAULT: u8 = 1;
+pub const OCTO_PROD: u8 = 2;
 
-fn octo_limits() -> y_octo::ReadLimits {
+/// The spike's y-octo backend: the default `ReadLimits` with `max_input_bytes` = [`MAX_STATE_BYTES`].
+pub type OctoLimited = Octo<OCTO_DEFAULT>;
+/// y-octo with the plain apply (no explicit limits), for K11.
+pub type OctoPlain = Octo<OCTO_PLAIN>;
+/// y-octo with the candidate production limits, for K11 and the fixtures.
+pub type OctoProd = Octo<OCTO_PROD>;
+
+fn octo_default_limits() -> y_octo::ReadLimits {
     y_octo::ReadLimits { max_input_bytes: MAX_STATE_BYTES, ..y_octo::ReadLimits::default() }
+}
+
+/// Candidate production limit: structs (items, GC and skip ranges) in one input.
+pub const PROD_MAX_STRUCTS: usize = 1_000_000;
+/// Candidate production limit: clients in one input.
+pub const PROD_MAX_CLIENTS: usize = 10_000;
+/// Candidate production limit: entries of all collections (content lists, `Any` arrays and maps) in one input.
+pub const PROD_MAX_ENTRIES: usize = 2_000_000;
+
+/// The candidate production `ReadLimits` (Task 4d fix round 1). The reasons are in `s7-engines.md`, section "K11 at
+/// the transfer and state sizes".
+pub fn octo_prod_limits() -> y_octo::ReadLimits {
+    y_octo::ReadLimits {
+        max_input_bytes: MAX_STATE_BYTES,
+        max_structs: PROD_MAX_STRUCTS,
+        max_clients: PROD_MAX_CLIENTS,
+        max_collection_entries: PROD_MAX_ENTRIES,
+        max_any_depth: y_octo::Any::DEFAULT_MAX_DEPTH,
+        max_content_bytes: MAX_STATE_BYTES,
+    }
+}
+
+/// The limits of a mode; `None` for the plain apply.
+pub fn octo_limits(mode: u8) -> Option<y_octo::ReadLimits> {
+    match mode {
+        OCTO_DEFAULT => Some(octo_default_limits()),
+        OCTO_PROD => Some(octo_prod_limits()),
+        _ => None,
+    }
 }
 
 /// A y-octo `Value` as JSON (y-octo's own `Serialize`).
@@ -330,7 +366,7 @@ fn octo_xml_nodes(children: impl Iterator<Item = y_octo::Value>) -> Value {
     Value::Array(out)
 }
 
-impl<const LIMITS: bool> Octo<LIMITS> {
+impl<const MODE: u8> Octo<MODE> {
     fn from_doc(doc: y_octo::Doc) -> Self {
         Octo { doc: Mutex::new(doc), poisoned: AtomicBool::new(false) }
     }
@@ -341,7 +377,7 @@ impl<const LIMITS: bool> Octo<LIMITS> {
         let state = self.encode_state()?;
         guarded(EngineError::InvalidUpdate, || {
             let doc = y_octo::DocOptions::from_identity(READER_CLIENT_ID, "reader".to_string()).auto_gc(true).build();
-            doc.apply_update_from_binary_v1_with_origin_and_limits(&state, None::<y_octo::Origin>, &octo_limits())
+            doc.apply_update_from_binary_v1_with_origin_and_limits(&state, None::<y_octo::Origin>, &octo_default_limits())
                 .map_err(|_| EngineError::InvalidUpdate)?;
             Ok(doc)
         })
@@ -365,8 +401,12 @@ impl<const LIMITS: bool> Octo<LIMITS> {
     }
 }
 
-impl<const LIMITS: bool> Engine for Octo<LIMITS> {
-    const NAME: &'static str = if LIMITS { "octo" } else { "octo-plain" };
+impl<const MODE: u8> Engine for Octo<MODE> {
+    const NAME: &'static str = match MODE {
+        OCTO_DEFAULT => "octo",
+        OCTO_PROD => "octo-prod",
+        _ => "octo-plain",
+    };
 
     fn new_server_doc() -> Self {
         Self::from_doc(y_octo::DocOptions::from_identity(SERVER_CLIENT_ID, "server".to_string()).auto_gc(true).build())
@@ -397,18 +437,18 @@ impl<const LIMITS: bool> Engine for Octo<LIMITS> {
     /// leave a partial apply unpoisoned; the production wrapper must close this, see the Task 4b report).
     fn apply(&self, update: &[u8]) -> Result<(), EngineError> {
         self.run(EngineError::InvalidUpdate, |doc| {
-            let applied = if LIMITS {
-                doc.apply_update_from_binary_v1_with_origin_and_limits(update, None::<y_octo::Origin>, &octo_limits())
-                    .map_err(|_| EngineError::InvalidUpdate)
-            } else {
-                doc.apply_update_from_binary_v1(update).map_err(|_| EngineError::InvalidUpdate)
+            let limits = octo_limits(MODE);
+            let applied = match &limits {
+                Some(limits) => doc
+                    .apply_update_from_binary_v1_with_origin_and_limits(update, None::<y_octo::Origin>, limits)
+                    .map_err(|_| EngineError::InvalidUpdate),
+                None => doc.apply_update_from_binary_v1(update).map_err(|_| EngineError::InvalidUpdate),
             };
             if applied.is_err() {
                 // A panic in the re-check also poisons: `run` catches it.
-                let decodes = if LIMITS {
-                    y_octo::Update::decode_v1_with_limits(update, &octo_limits()).is_ok()
-                } else {
-                    y_octo::Update::decode_v1(update).is_ok()
+                let decodes = match &limits {
+                    Some(limits) => y_octo::Update::decode_v1_with_limits(update, limits).is_ok(),
+                    None => y_octo::Update::decode_v1(update).is_ok(),
                 };
                 if decodes {
                     self.poisoned.store(true, Ordering::Release);
@@ -465,10 +505,11 @@ impl<const LIMITS: bool> Engine for Octo<LIMITS> {
 
     fn merge(updates: &[&[u8]]) -> Result<Vec<u8>, EngineError> {
         guarded(EngineError::InvalidUpdate, || {
-            let merged = if LIMITS {
-                y_octo::merge_updates_v1_with_limits(updates.iter().copied(), &octo_limits()).map_err(|_| EngineError::InvalidUpdate)?
-            } else {
-                y_octo::merge_updates_v1(updates.iter().copied()).map_err(|_| EngineError::InvalidUpdate)?
+            let merged = match octo_limits(MODE) {
+                Some(limits) => {
+                    y_octo::merge_updates_v1_with_limits(updates.iter().copied(), &limits).map_err(|_| EngineError::InvalidUpdate)?
+                }
+                None => y_octo::merge_updates_v1(updates.iter().copied()).map_err(|_| EngineError::InvalidUpdate)?,
             };
             merged.encode_v1().map_err(|_| EngineError::InvalidUpdate)
         })

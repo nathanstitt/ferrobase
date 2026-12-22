@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::builders::{K11_CASES, awareness_update, bad_parent_update, decode_state_vector, item_update, split_origins_update, var_int};
 use crate::canon::canonical;
 use crate::child::peak_kib;
-use crate::engine::{Engine, EngineError, OctoLimited, RootKind, SERVER_CLIENT_ID, Yrs};
+use crate::engine::{Engine, EngineError, OctoLimited, OctoProd, RootKind, SERVER_CLIENT_ID, Yrs};
 use crate::peer::{Attrs, OctoPeer, Peer, YrsPeer};
 
 pub struct Options {
@@ -755,6 +755,173 @@ fn summary(out: &mut String, not_pass: &[(String, String)]) -> usize {
     failures
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// K11 at the transfer and state sizes (Task 4d fix round 1)
+
+/// A row of the big K11 tables: the case, the engine, and the child's numbers. Information rows: no pass or fail.
+fn big_row(label: &str, engine: &str, case: &str) -> Vec<String> {
+    let row = run_child(engine, case);
+    let before: Option<u64> = field(&row, "peak_kib_before").parse().ok();
+    let peak: Option<u64> = field(&row, "peak_kib").parse().ok();
+    let bytes: Option<u64> = field(&row, "bytes").parse().ok();
+    let growth = before.zip(peak).map(|(b, p)| p.saturating_sub(b));
+    let mib = |kib: u64| format!("{:.1}", kib as f64 / 1024.0);
+    let ratio = growth.zip(bytes).filter(|(_, b)| *b > 0).map_or("-".to_string(), |(g, b)| format!("{:.1}", (g * 1024) as f64 / b as f64));
+    vec![
+        label.to_string(),
+        engine.to_string(),
+        field(&row, "bytes").to_string(),
+        row.status.clone(),
+        field(&row, "result").to_string(),
+        field(&row, "refused_by").to_string(),
+        before.map_or("-".to_string(), mib),
+        peak.map_or("-".to_string(), mib),
+        growth.map_or("-".to_string(), mib),
+        ratio,
+    ]
+}
+
+fn not_run_row(label: &str, engine: &str, bytes: usize, reason: &str) -> Vec<String> {
+    let mut row = vec![label.to_string(), engine.to_string(), bytes.to_string(), "not run".to_string()];
+    row.extend(["-", "-", "-", "-", "-", reason].map(str::to_string));
+    row
+}
+
+const BIG_HEAD: [&str; 10] =
+    ["Case", "Engine", "Bytes", "Child exit", "Result", "y-octo refused by", "Peak before MiB", "Peak MiB", "Growth MiB", "Growth / input"];
+
+/// yrs grows its memory with the square of the item count of a chain (the counted rows), so a large chain needs far
+/// more memory than the Mac has. Manual probes (Task 4d fix round 1 report): 40,000 items (263,494 bytes) gave a peak of
+/// 18.3 GiB; the 64 MiB chain ended with no result line at a peak of about 26 GiB.
+const YRS_CHAIN_NOT_RUN: &str = "not run: about 9.6 million items (64 MiB) or 19 million (128 MiB); yrs memory grows with the square of the items (counted rows); a manual 64 MiB probe ended with no result at a peak of about 26 GiB";
+
+fn big_k11(out: &mut String) {
+    use crate::builders::{BIG_SHAPES, BIG_SIZES_MIB, big_case, counted_case};
+    use crate::engine::{PROD_MAX_CLIENTS, PROD_MAX_ENTRIES, PROD_MAX_STRUCTS};
+    let engines = ["yrs", "octo", "octo-prod"];
+    let _ = writeln!(out, "## K11 at the transfer and state sizes (64 MiB, 128 MiB), in a child process\n");
+    let _ = writeln!(
+        out,
+        "Information rows (no pass or fail; the budget is an owner item). Each input is valid lib0 v1: the same bytes \
+         go to each engine. The parent writes the bytes to a file and the child reads them, so the child's peak before \
+         the decode holds the input once. Growth: the peak after the decode less the peak before (`getrusage` \
+         `ru_maxrss`, the high-water mark of the child). `octo`: the default `ReadLimits` (`max_input_bytes` 128 MiB, \
+         `max_structs` 2,000,000, `max_clients` 100,000, `max_collection_entries` 10,000,000, `max_any_depth` 128, \
+         `max_content_bytes` 1 GiB). `octo-prod`: the candidate production limits (`max_input_bytes` 128 MiB, \
+         `max_structs` {PROD_MAX_STRUCTS}, `max_clients` {PROD_MAX_CLIENTS}, `max_collection_entries` \
+         {PROD_MAX_ENTRIES}, `max_any_depth` 128, `max_content_bytes` 128 MiB). y-octo checks a declared count against \
+         these limits before it reads the entries, so a refused input costs no memory. Times are not recorded (the Mac \
+         is loaded).\n"
+    );
+    let _ = writeln!(
+        out,
+        "Shapes: `nested_maps_8`: 8 nested `Any` maps that each declare 2^26 entries and hold one, around a string that \
+         fills the input (the Task 4b probe of 724 MiB). `nested_maps_8_honest`: the same content with a count of 1 at \
+         each level (no false count). `any_array_nulls`: one `Any` array of `null`s (1 byte each). \
+         `content_any_nulls`: one item whose content is a list of `null`s (1 byte each). `struct_chain`: one client, \
+         many items of one `null`, each to the right of the one before (about 7 bytes each). `text_chain`: the same \
+         with a one-character string in each item (a text typed one character at a time, sent with no merge).\n"
+    );
+    let temp = TempDir::new().ok();
+    let mut rows = Vec::new();
+    for shape in BIG_SHAPES {
+        for mib in BIG_SIZES_MIB {
+            let label = format!("{shape}, {mib} MiB");
+            let Some(bytes) = big_case(shape, mib * 1024 * 1024) else {
+                rows.push(not_run_row(&label, "all", 0, "the case does not build"));
+                continue;
+            };
+            let path = temp.as_ref().map(|t| t.0.join(format!("{shape}-{mib}.bin")));
+            let written = path.as_ref().is_some_and(|p| std::fs::write(p, &bytes).is_ok());
+            for engine in engines {
+                if engine == "yrs" && shape == "struct_chain" {
+                    rows.push(not_run_row(&label, engine, bytes.len(), YRS_CHAIN_NOT_RUN));
+                } else if let (true, Some(path)) = (written, &path) {
+                    rows.push(big_row(&label, engine, &format!("file:{}", path.display())));
+                } else {
+                    rows.push(not_run_row(&label, engine, bytes.len(), "the temp file was not written"));
+                }
+            }
+            if let Some(path) = &path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    table(out, &BIG_HEAD, &rows);
+
+    // Counted cases: a given number of entries or structs, just under a y-octo limit, or a yrs chain small enough to run.
+    // The last field: `None` runs yrs too; `Some(reason)` does not run yrs (its memory by the square rule).
+    let counted: [(&str, u64, Option<&str>); 15] = [
+        ("text_chain", 10_000, None),
+        ("text_chain", 20_000, None),
+        // 262,094 bytes: under the update limit of 262,144 bytes.
+        ("text_chain", 39_800, None),
+        ("text_chain", 999_999, Some("not run: by the square rule of the rows above, about 650 GiB")),
+        ("struct_chain", 10_000, None),
+        ("struct_chain", 20_000, None),
+        (
+            "struct_chain",
+            39_800,
+            Some("not run: by the square rule, about 18 GiB (a manual probe of 40,000 items, 263,494 bytes: a peak of 18.3 GiB)"),
+        ),
+        ("struct_chain", 999_999, Some("not run: by the square rule of the rows above, about 11 TiB")),
+        ("struct_chain", 1_999_999, Some("not run: by the square rule of the rows above, about 45 TiB")),
+        ("content_any_nulls", 999_990, None),
+        ("content_any_nulls", 1_999_990, None),
+        ("content_any_nulls", 9_999_990, None),
+        ("any_array_nulls", 999_990, None),
+        ("any_array_nulls", 1_999_990, None),
+        ("any_array_nulls", 9_999_990, None),
+    ];
+    let mut rows = Vec::new();
+    for (shape, n, yrs_not_run) in counted {
+        let label = format!("{shape}, {n}");
+        let len = counted_case(shape, n).map_or(0, |b| b.len());
+        for engine in engines {
+            match (engine, yrs_not_run) {
+                ("yrs", Some(reason)) => rows.push(not_run_row(&label, engine, len, reason)),
+                _ => rows.push(big_row(&label, engine, &format!("count:{shape}:{n}"))),
+            }
+        }
+    }
+    let _ = writeln!(out, "### Counted cases: just under a y-octo limit, and yrs chains that fit in memory\n");
+    let _ = writeln!(
+        out,
+        "The child builds the bytes (no file), so the peak before holds the input and its build buffer. A chain item \
+         takes about 7 input bytes and an entry 1 byte.\n"
+    );
+    table(out, &BIG_HEAD, &rows);
+
+    // The production limits must not refuse real data.
+    let mut rows = Vec::new();
+    let workbook = crate::load::workbook_state(crate::load::WORKBOOK_CELLS);
+    let applied = OctoProd::new_server_doc().apply(&workbook).map_or_else(|e| format!("FAIL: {}", e.code()), |()| "pass".to_string());
+    rows.push(vec![format!("S3/S4 workbook state ({} cells, {} bytes)", crate::load::WORKBOOK_CELLS, workbook.len()), applied]);
+    for name in ["text", "calc", "boards"] {
+        let verdict = match load_fixture(name) {
+            Err(reason) => format!("FAIL: fixture: {reason}"),
+            Ok(fixture) => {
+                let doc = OctoProd::new_server_doc();
+                let one_by_one = fixture.updates.iter().try_for_each(|u| doc.apply(u));
+                let state = OctoProd::new_server_doc().apply(&fixture.state);
+                match (one_by_one, state) {
+                    (Ok(()), Ok(())) => "pass".to_string(),
+                    (Err(e), _) | (_, Err(e)) => format!("FAIL: {}", e.code()),
+                }
+            }
+        };
+        rows.push(vec![format!("fixture {name}: each update, then the full state"), verdict]);
+    }
+    let _ = writeln!(out, "### Real data with the candidate production limits (`octo-prod`)\n");
+    let _ = writeln!(
+        out,
+        "Each struct and each entry takes at least 1 input byte, so an input under {PROD_MAX_STRUCTS} bytes (the 256 KiB \
+         update limit included) can never pass `max_structs` or `max_collection_entries` of `octo-prod`. The S5 rows \
+         are at most 72,692 bytes.\n"
+    );
+    table(out, &["Input", "octo-prod apply"], &rows);
+}
+
 pub fn run(options: &Options) -> ExitCode {
     // A panic of a check prints only "panic" (no content in output; checklist rows 9 and 10).
     std::panic::set_hook(Box::new(|_| eprintln!("panic")));
@@ -966,8 +1133,8 @@ pub fn run(options: &Options) -> ExitCode {
     let _ = writeln!(out, "## K11: a small update with a huge count, in a child process\n");
     let _ = writeln!(
         out,
-        "Want: `invalid_update` (twin: ok) and a peak below 64 MiB. `octo` applies with `ReadLimits` (the server's \
-         choice); `octo-plain` with the plain `apply_update_from_binary_v1`. Peak: the child's own \
+        "Want: `invalid_update` (twin: ok) and a peak below 64 MiB. `octo` applies with the default `ReadLimits` and \
+         `max_input_bytes` = 128 MiB; `octo-plain` with the plain `apply_update_from_binary_v1`. Peak: the child's own \
          `getrusage(RUSAGE_SELF).ru_maxrss` before and after the decode. \"Children max\" is the parent's \
          `RUSAGE_CHILDREN` after the wait (a running maximum over all children so far).\n"
     );
@@ -988,6 +1155,7 @@ pub fn run(options: &Options) -> ExitCode {
         ],
         &rows,
     );
+    big_k11(&mut out);
 
     // Fixtures.
     let temp = if options.node_modules.is_some() { TempDir::new().ok() } else { None };

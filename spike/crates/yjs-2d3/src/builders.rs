@@ -248,6 +248,143 @@ pub fn k11_case(name: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// The input sizes of the big K11 cases, in MiB: `yjs.maxTransferBytes` (64 MiB, a chunked first update of a client,
+/// spec 12.4) and `yjs.maxStateBytes` (128 MiB, a checkpoint or a log batch).
+pub const BIG_SIZES_MIB: [usize; 2] = [64, 128];
+
+/// The shapes of the big K11 cases (the same bytes go to each engine):
+/// - `nested_maps_8`: 8 nested `Any` maps that each declare 2^26 entries and hold one (the next map), around a string
+///   that fills the input (the shape of the Task 4b probe of 724 MiB);
+/// - `nested_maps_8_honest`: the same content with honest counts (1 entry each): the decode cost of the content alone,
+///   with no reservation from a false count;
+/// - `any_array_nulls`: one item whose `Any` value is an array of `null`s (1 input byte each) that fills the input;
+/// - `content_any_nulls`: one item whose content is a list of `null`s (1 input byte each) that fills the input;
+/// - `struct_chain`: one client with many items of one `null` each, each item to the right of the one before (about 8
+///   input bytes for each struct), as in a long text typed one character at a time.
+pub const BIG_SHAPES: [&str; 5] = ["nested_maps_8", "nested_maps_8_honest", "any_array_nulls", "content_any_nulls", "struct_chain"];
+
+fn var_uint_len(value: u64) -> usize {
+    let mut out = Vec::new();
+    var_uint(value, &mut out);
+    out.len()
+}
+
+/// The bytes of a big K11 case: `shape` (one of [`BIG_SHAPES`]) with an input of at most `size` bytes. All shapes but
+/// `struct_chain` are exactly `size` bytes.
+pub fn big_case(shape: &str, size: usize) -> Option<Vec<u8>> {
+    let bytes = match shape {
+        "nested_maps_8" | "nested_maps_8_honest" => {
+            let count = if shape == "nested_maps_8" { 1 << 26 } else { 1 };
+            let mut any = Vec::new();
+            for _ in 0..8 {
+                any.push(118);
+                var_uint(count, &mut any);
+                var_string("a", &mut any);
+            }
+            any.push(119);
+            // The frame with an empty string, less the 1 byte of its length.
+            let frame = item_update(5, 8, 1, &[any.as_slice(), &[0]].concat()).len() - 1;
+            let mut pad = size.checked_sub(frame)?;
+            while pad > 0 && frame + var_uint_len(pad as u64) + pad > size {
+                pad -= 1;
+            }
+            var_string(&"x".repeat(pad), &mut any);
+            item_update(5, 8, 1, &any)
+        }
+        "any_array_nulls" => {
+            let frame = item_update(5, 8, 1, &[117]).len();
+            let mut n = size.checked_sub(frame)?;
+            while n > 0 && frame + var_uint_len(n as u64) + n > size {
+                n -= 1;
+            }
+            let mut any = vec![117];
+            var_uint(n as u64, &mut any);
+            any.resize(any.len() + n, 126);
+            item_update(5, 8, 1, &any)
+        }
+        "content_any_nulls" => {
+            let frame = item_update(5, 8, 0, &[]).len() - 1;
+            let mut n = size.checked_sub(frame)?;
+            while n > 0 && frame + var_uint_len(n as u64) + n > size {
+                n -= 1;
+            }
+            item_update(5, 8, n as u64, &vec![126; n])
+        }
+        "struct_chain" => struct_chain(u64::MAX, size),
+        _ => return None,
+    };
+    (bytes.len() <= size).then_some(bytes)
+}
+
+/// One client with at most `blocks` items in the root array `a`, in at most `size` bytes: the first item a `null`,
+/// each next item a `null` with the left origin (5, clock - 1).
+fn struct_chain(blocks: u64, size: usize) -> Vec<u8> {
+    chain(blocks, size, false)
+}
+
+/// As [`struct_chain`], but each item holds the one-character string "a" (content 4) in the root `a`: a text typed
+/// one character at a time, sent with no merge of the items.
+fn text_chain(blocks: u64) -> Vec<u8> {
+    chain(blocks, usize::MAX, true)
+}
+
+fn chain(blocks: u64, size: usize, text: bool) -> Vec<u8> {
+    let content = |out: &mut Vec<u8>| {
+        if text {
+            var_string("a", out);
+        } else {
+            var_uint(1, out);
+            out.push(126);
+        }
+    };
+    let content_ref = if text { 4 } else { 8 };
+    let mut body = vec![content_ref];
+    var_uint(1, &mut body);
+    var_string("a", &mut body);
+    content(&mut body);
+    let mut n: u64 = 1;
+    // The frame: 1 client, the block count (at most 4 bytes), the client, the clock, the empty delete set.
+    let frame = 1 + 4 + 1 + 1 + 1;
+    while n < blocks {
+        let mut block = vec![content_ref | 0x80];
+        var_uint(5, &mut block);
+        var_uint(n - 1, &mut block);
+        content(&mut block);
+        if frame + body.len() + block.len() > size {
+            break;
+        }
+        body.extend_from_slice(&block);
+        n += 1;
+    }
+    let mut out = Vec::with_capacity(body.len() + frame);
+    var_uint(1, &mut out);
+    var_uint(n, &mut out);
+    var_uint(5, &mut out);
+    var_uint(0, &mut out);
+    out.extend_from_slice(&body);
+    var_uint(0, &mut out);
+    out
+}
+
+/// The bytes of a counted K11 case: `shape` (`any_array_nulls`, `content_any_nulls`, `struct_chain` as in
+/// [`BIG_SHAPES`], or `text_chain`) with `n` entries or structs in place of a size, to measure an engine just under a
+/// y-octo limit.
+pub fn counted_case(shape: &str, n: u64) -> Option<Vec<u8>> {
+    let len = usize::try_from(n).ok()?;
+    Some(match shape {
+        "any_array_nulls" => {
+            let mut any = vec![117];
+            var_uint(n, &mut any);
+            any.resize(any.len() + len, 126);
+            item_update(5, 8, 1, &any)
+        }
+        "content_any_nulls" => item_update(5, 8, n, &vec![126; len]),
+        "struct_chain" => struct_chain(n, usize::MAX),
+        "text_chain" => text_chain(n),
+        _ => return None,
+    })
+}
+
 /// The K11 cases with a huge count, in the order of the task 1 report, then the twin.
 pub const K11_CASES: [&str; 9] = [
     "any_map_2_26",

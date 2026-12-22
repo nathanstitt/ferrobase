@@ -42,10 +42,19 @@ never types a root of the server document.
    byte check (a fingerprint) of a re-encoded wide integer would differ.
 2. y-octo `Serialize` of `Any::Float32` rounds a large float32 in a serde read: 2^40 from a JavaScript client reads
    back as 1099511600000 (the float32 row). If y-octo is chosen, a third y-octo change is needed; it is not approved.
-3. yrs change 4 does not bound the decode memory of the 64 MiB transfer and the 128 MiB state inputs: the cap grows
-   with the input size and the nesting depth (8 nested maps in a 64 MiB input: a peak of 724 MiB). Only the 256 KiB
-   update limit keeps K11 under 64 MiB. y-octo bounds all of them with `ReadLimits`. If yrs is chosen, those paths need
-   their own count limit or a smaller input limit.
+3. yrs change 4 does not bound the decode memory of the 64 MiB transfer and the 128 MiB state inputs (section "K11 at
+   the transfer and state sizes"): 8 nested maps with false counts grow it by 9 times the input; honest dense content
+   by 24 times (`content_any_nulls`) or 48 times (`any_array_nulls`) the input. yrs has no count limit. y-octo refuses
+   each of these inputs before it allocates (`ReadLimits`), but its default limits permit about 722 MiB for 2 million
+   structs and 308 MiB for 10 million entries in an input of 10 to 14 MB. A production `ReadLimits` with smaller
+   counts is necessary (candidate `octo-prod`).
+8. yrs grows its memory with the square of the number of items in one chain of one client (counted rows:
+   `struct_chain` 10,000 items, 59,878 bytes: about 1.2 GiB; 20,000 items: about 4.7 GiB; `text_chain` 39,800 items,
+   262,094 bytes, under the update limit: 1,024 MiB). From the code: at the commit, `ClientBlockList::squash_left`
+   (vendor/yrs/src/block_store.rs:222) merges the chain from right to left; each step appends a clone of the merged
+   content on its right (`ItemContent::try_squash`, block.rs:2124-2139), and the merged blocks are dropped only after
+   the loop. The input of this case is under the 256 KiB update limit, so the limit does not stop it. y-octo grows
+   linearly (about 370 bytes for each struct). If yrs is chosen, a vendored change to the squash is necessary.
 4. yrs refuses a Yjs-valid update (an item whose parent is a value; JavaScript Yjs 13.6.33 and y-octo apply it) and
    keeps a part of it (the value-parent row). If yrs is chosen, `YDoc::apply` needs a poison on any error after the
    decode.

@@ -1,6 +1,6 @@
 # S7 engines: yrs (vendored 0.28.2 + local changes 1-4) and y-octo 0.5.0 (spike copy with patches (a) and (b), spike/vendor/README.md)
 
-Made by `cargo run --release --manifest-path spike/Cargo.toml -p yjs-2d3 -- engines` (release build, macos). Each row is `pass`, `FAIL: <reason>` or `not run`. Commit: 356daa8573a02f01af3fadf50ae2f47be0c03b93.
+Made by `cargo run --release --manifest-path spike/Cargo.toml -p yjs-2d3 -- engines` (release build, macos). Each row is `pass`, `FAIL: <reason>` or `not run`. Commit: 913663b10a22afd64beb27ce91a071e9cbfdff00 + the uncommitted spike changes of this commit.
 
 ## K1-K10 (record_tests.rs ported), fixed client ids
 
@@ -27,48 +27,150 @@ Want: 32 and 128 levels apply and read back at the same depth; 129 and 100,000 a
 
 | Case | Engine | Child exit | Result | Depth read | Decode µs | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |
-| depth:100000 | yrs | exit 0 | invalid_update | - | 49 | pass |
-| depth:100000 | octo | exit 0 | invalid_update | - | 105 | pass |
-| depth:32 | yrs | exit 0 | ok | 32 | 91 | pass |
-| depth:32 | octo | exit 0 | ok | 32 | 90 | pass |
-| depth:128 | yrs | exit 0 | ok | 128 | 91 | pass |
-| depth:128 | octo | exit 0 | ok | 128 | 108 | pass |
-| depth:129 | yrs | exit 0 | invalid_update | - | 50 | pass |
-| depth:129 | octo | exit 0 | invalid_update | - | 102 | pass |
+| depth:100000 | yrs | exit 0 | invalid_update | - | 28 | pass |
+| depth:100000 | octo | exit 0 | invalid_update | - | 51 | pass |
+| depth:32 | yrs | exit 0 | ok | 32 | 44 | pass |
+| depth:32 | octo | exit 0 | ok | 32 | 54 | pass |
+| depth:128 | yrs | exit 0 | ok | 128 | 86 | pass |
+| depth:128 | octo | exit 0 | ok | 128 | 120 | pass |
+| depth:129 | yrs | exit 0 | invalid_update | - | 24 | pass |
+| depth:129 | octo | exit 0 | invalid_update | - | 52 | pass |
 
 ## K11: a small update with a huge count, in a child process
 
-Want: `invalid_update` (twin: ok) and a peak below 64 MiB. `octo` applies with `ReadLimits` (the server's choice); `octo-plain` with the plain `apply_update_from_binary_v1`. Peak: the child's own `getrusage(RUSAGE_SELF).ru_maxrss` before and after the decode. "Children max" is the parent's `RUSAGE_CHILDREN` after the wait (a running maximum over all children so far).
+Want: `invalid_update` (twin: ok) and a peak below 64 MiB. `octo` applies with the default `ReadLimits` and `max_input_bytes` = 128 MiB; `octo-plain` with the plain `apply_update_from_binary_v1`. Peak: the child's own `getrusage(RUSAGE_SELF).ru_maxrss` before and after the decode. "Children max" is the parent's `RUSAGE_CHILDREN` after the wait (a running maximum over all children so far).
 
 | Case | Engine | Bytes | Child exit | Result | Decode µs | Peak before KiB | Peak KiB | Children max KiB | Parent ms | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| any_map_2_26 | yrs | 17 | exit 0 | invalid_update | 31 | 6256 | 6464 | 10272 | 8 | pass |
-| any_map_2_26 | octo | 17 | exit 0 | invalid_update | 37 | 6304 | 6624 | 10272 | 9 | pass |
-| any_map_2_26 | octo-plain | 17 | exit 0 | invalid_update | 62 | 6272 | 6608 | 10272 | 9 | pass |
-| any_array_2_31 | yrs | 18 | exit 0 | invalid_update | 33 | 6288 | 6496 | 10272 | 8 | pass |
-| any_array_2_31 | octo | 18 | exit 0 | invalid_update | 53 | 6288 | 6608 | 10272 | 9 | pass |
-| any_array_2_31 | octo-plain | 18 | exit 0 | invalid_update | 55 | 6288 | 6624 | 10272 | 7 | pass |
-| any_nested_maps_4x2_26 | yrs | 41 | exit 0 | invalid_update | 38 | 6288 | 6512 | 10272 | 6 | pass |
-| any_nested_maps_4x2_26 | octo | 41 | exit 0 | invalid_update | 52 | 6288 | 6608 | 10272 | 7 | pass |
-| any_nested_maps_4x2_26 | octo-plain | 41 | exit 0 | invalid_update | 57 | 6288 | 6624 | 10272 | 7 | pass |
-| any_nested_maps_128x2_26_at_size_limit | yrs | 262144 | exit 0 | invalid_update | 5749 | 7104 | 44256 | 44256 | 16 | pass |
-| any_nested_maps_128x2_26_at_size_limit | octo | 262144 | exit 0 | invalid_update | 31 | 7104 | 7424 | 44256 | 6 | pass |
-| any_nested_maps_128x2_26_at_size_limit | octo-plain | 262144 | exit 0 | invalid_update | 32 | 7104 | 7440 | 44256 | 5 | pass |
-| content_any_2_31 | yrs | 16 | exit 0 | invalid_update | 20 | 6272 | 6480 | 44256 | 5 | pass |
-| content_any_2_31 | octo | 16 | exit 0 | invalid_update | 30 | 6272 | 6576 | 44256 | 5 | pass |
-| content_any_2_31 | octo-plain | 16 | exit 0 | invalid_update | 33 | 6272 | 6592 | 44256 | 5 | pass |
-| content_json_2_30 | yrs | 16 | exit 0 | invalid_update | 19 | 6272 | 6480 | 44256 | 5 | pass |
-| content_json_2_30 | octo | 16 | exit 0 | invalid_update | 35 | 6272 | 6576 | 44256 | 8 | pass |
-| content_json_2_30 | octo-plain | 16 | exit 0 | invalid_update | 32 | 6272 | 6592 | 44256 | 5 | pass |
-| update_clients_2_26 | yrs | 4 | exit 0 | invalid_update | 12 | 6272 | 6400 | 44256 | 5 | pass |
-| update_clients_2_26 | octo | 4 | exit 0 | invalid_update | 25 | 6272 | 6544 | 44256 | 5 | pass |
-| update_clients_2_26 | octo-plain | 4 | exit 0 | invalid_update | 30 | 6272 | 6592 | 44256 | 6 | pass |
-| update_blocks_2_31 | yrs | 8 | exit 0 | invalid_update | 14 | 6272 | 6432 | 44256 | 4 | pass |
-| update_blocks_2_31 | octo | 8 | exit 0 | invalid_update | 27 | 6272 | 6544 | 44256 | 5 | pass |
-| update_blocks_2_31 | octo-plain | 8 | exit 0 | invalid_update | 31 | 6272 | 6592 | 44256 | 5 | pass |
-| twin_map_3 | yrs | 23 | exit 0 | ok | 45 | 6288 | 6768 | 44256 | 5 | pass |
-| twin_map_3 | octo | 23 | exit 0 | ok | 52 | 6288 | 6800 | 44256 | 7 | pass |
-| twin_map_3 | octo-plain | 23 | exit 0 | ok | 51 | 6288 | 6800 | 44256 | 5 | pass |
+| any_map_2_26 | yrs | 17 | exit 0 | invalid_update | 26 | 6256 | 6464 | 10352 | 6 | pass |
+| any_map_2_26 | octo | 17 | exit 0 | invalid_update | 27 | 6304 | 6672 | 10352 | 6 | pass |
+| any_map_2_26 | octo-plain | 17 | exit 0 | invalid_update | 39 | 6320 | 6720 | 10352 | 4 | pass |
+| any_array_2_31 | yrs | 18 | exit 0 | invalid_update | 15 | 6272 | 6480 | 10352 | 5 | pass |
+| any_array_2_31 | octo | 18 | exit 0 | invalid_update | 53 | 6272 | 6624 | 10352 | 5 | pass |
+| any_array_2_31 | octo-plain | 18 | exit 0 | invalid_update | 68 | 6272 | 6656 | 10352 | 4 | pass |
+| any_nested_maps_4x2_26 | yrs | 41 | exit 0 | invalid_update | 18 | 6288 | 6528 | 10352 | 3 | pass |
+| any_nested_maps_4x2_26 | octo | 41 | exit 0 | invalid_update | 28 | 6304 | 6656 | 10352 | 6 | pass |
+| any_nested_maps_4x2_26 | octo-plain | 41 | exit 0 | invalid_update | 30 | 6304 | 6688 | 10352 | 6 | pass |
+| any_nested_maps_128x2_26_at_size_limit | yrs | 262144 | exit 0 | invalid_update | 2653 | 7104 | 44560 | 44560 | 8 | pass |
+| any_nested_maps_128x2_26_at_size_limit | octo | 262144 | exit 0 | invalid_update | 28 | 7072 | 7424 | 44560 | 4 | pass |
+| any_nested_maps_128x2_26_at_size_limit | octo-plain | 262144 | exit 0 | invalid_update | 51 | 7072 | 7456 | 44560 | 6 | pass |
+| content_any_2_31 | yrs | 16 | exit 0 | invalid_update | 16 | 6288 | 6496 | 44560 | 6 | pass |
+| content_any_2_31 | octo | 16 | exit 0 | invalid_update | 48 | 6304 | 6656 | 44560 | 6 | pass |
+| content_any_2_31 | octo-plain | 16 | exit 0 | invalid_update | 29 | 6272 | 6656 | 44560 | 5 | pass |
+| content_json_2_30 | yrs | 16 | exit 0 | invalid_update | 16 | 6288 | 6496 | 44560 | 5 | pass |
+| content_json_2_30 | octo | 16 | exit 0 | invalid_update | 56 | 6272 | 6624 | 44560 | 7 | pass |
+| content_json_2_30 | octo-plain | 16 | exit 0 | invalid_update | 29 | 6256 | 6640 | 44560 | 4 | pass |
+| update_clients_2_26 | yrs | 4 | exit 0 | invalid_update | 11 | 6240 | 6384 | 44560 | 3 | pass |
+| update_clients_2_26 | octo | 4 | exit 0 | invalid_update | 23 | 6256 | 6560 | 44560 | 3 | pass |
+| update_clients_2_26 | octo-plain | 4 | exit 0 | invalid_update | 27 | 6224 | 6592 | 44560 | 4 | pass |
+| update_blocks_2_31 | yrs | 8 | exit 0 | invalid_update | 13 | 6240 | 6416 | 44560 | 3 | pass |
+| update_blocks_2_31 | octo | 8 | exit 0 | invalid_update | 23 | 6256 | 6560 | 44560 | 3 | pass |
+| update_blocks_2_31 | octo-plain | 8 | exit 0 | invalid_update | 46 | 6256 | 6624 | 44560 | 6 | pass |
+| twin_map_3 | yrs | 23 | exit 0 | ok | 42 | 6272 | 6736 | 44560 | 4 | pass |
+| twin_map_3 | octo | 23 | exit 0 | ok | 48 | 6288 | 6832 | 44560 | 4 | pass |
+| twin_map_3 | octo-plain | 23 | exit 0 | ok | 42 | 6304 | 6848 | 44560 | 4 | pass |
+
+## K11 at the transfer and state sizes (64 MiB, 128 MiB), in a child process
+
+Information rows (no pass or fail; the budget is an owner item). Each input is valid lib0 v1: the same bytes go to each engine. The parent writes the bytes to a file and the child reads them, so the child's peak before the decode holds the input once. Growth: the peak after the decode less the peak before (`getrusage` `ru_maxrss`, the high-water mark of the child). `octo`: the default `ReadLimits` (`max_input_bytes` 128 MiB, `max_structs` 2,000,000, `max_clients` 100,000, `max_collection_entries` 10,000,000, `max_any_depth` 128, `max_content_bytes` 1 GiB). `octo-prod`: the candidate production limits (`max_input_bytes` 128 MiB, `max_structs` 1000000, `max_clients` 10000, `max_collection_entries` 2000000, `max_any_depth` 128, `max_content_bytes` 128 MiB). y-octo checks a declared count against these limits before it reads the entries, so a refused input costs no memory. Times are not recorded (the Mac is loaded).
+
+Shapes: `nested_maps_8`: 8 nested `Any` maps that each declare 2^26 entries and hold one, around a string that fills the input (the Task 4b probe of 724 MiB). `nested_maps_8_honest`: the same content with a count of 1 at each level (no false count). `any_array_nulls`: one `Any` array of `null`s (1 byte each). `content_any_nulls`: one item whose content is a list of `null`s (1 byte each). `struct_chain`: one client, many items of one `null`, each to the right of the one before (about 7 bytes each). `text_chain`: the same with a one-character string in each item (a text typed one character at a time, sent with no merge).
+
+| Case | Engine | Bytes | Child exit | Result | y-octo refused by | Peak before MiB | Peak MiB | Growth MiB | Growth / input |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| nested_maps_8, 64 MiB | yrs | 67108864 | exit 0 | invalid_update | - | 70.1 | 646.7 | 576.5 | 9.0 |
+| nested_maps_8, 64 MiB | octo | 67108864 | exit 0 | invalid_update | collection_entries | 70.1 | 70.5 | 0.4 | 0.0 |
+| nested_maps_8, 64 MiB | octo-prod | 67108864 | exit 0 | invalid_update | collection_entries | 70.1 | 70.5 | 0.4 | 0.0 |
+| nested_maps_8, 128 MiB | yrs | 134217728 | exit 0 | invalid_update | - | 134.2 | 1286.8 | 1152.6 | 9.0 |
+| nested_maps_8, 128 MiB | octo | 134217728 | exit 0 | invalid_update | collection_entries | 134.1 | 134.5 | 0.4 | 0.0 |
+| nested_maps_8, 128 MiB | octo-prod | 134217728 | exit 0 | invalid_update | collection_entries | 134.1 | 134.5 | 0.4 | 0.0 |
+| nested_maps_8_honest, 64 MiB | yrs | 67108864 | exit 0 | ok | - | 70.1 | 134.6 | 64.5 | 1.0 |
+| nested_maps_8_honest, 64 MiB | octo | 67108864 | exit 0 | ok | - | 70.1 | 134.7 | 64.6 | 1.0 |
+| nested_maps_8_honest, 64 MiB | octo-prod | 67108864 | exit 0 | ok | - | 70.1 | 134.7 | 64.6 | 1.0 |
+| nested_maps_8_honest, 128 MiB | yrs | 134217728 | exit 0 | ok | - | 134.1 | 262.6 | 128.5 | 1.0 |
+| nested_maps_8_honest, 128 MiB | octo | 134217728 | exit 0 | ok | - | 134.1 | 262.7 | 128.6 | 1.0 |
+| nested_maps_8_honest, 128 MiB | octo-prod | 134217728 | exit 0 | ok | - | 134.1 | 262.7 | 128.6 | 1.0 |
+| any_array_nulls, 64 MiB | yrs | 67108864 | exit 0 | ok | - | 70.1 | 3142.6 | 3072.5 | 48.0 |
+| any_array_nulls, 64 MiB | octo | 67108864 | exit 0 | invalid_update | collection_entries | 70.1 | 70.5 | 0.4 | 0.0 |
+| any_array_nulls, 64 MiB | octo-prod | 67108864 | exit 0 | invalid_update | collection_entries | 70.1 | 70.5 | 0.4 | 0.0 |
+| any_array_nulls, 128 MiB | yrs | 134217728 | exit 0 | ok | - | 134.2 | 6278.6 | 6144.5 | 48.0 |
+| any_array_nulls, 128 MiB | octo | 134217728 | exit 0 | invalid_update | collection_entries | 134.1 | 134.5 | 0.4 | 0.0 |
+| any_array_nulls, 128 MiB | octo-prod | 134217728 | exit 0 | invalid_update | collection_entries | 134.1 | 134.5 | 0.4 | 0.0 |
+| content_any_nulls, 64 MiB | yrs | 67108864 | exit 0 | ok | - | 70.1 | 1606.6 | 1536.5 | 24.0 |
+| content_any_nulls, 64 MiB | octo | 67108864 | exit 0 | invalid_update | collection_entries | 70.1 | 70.5 | 0.3 | 0.0 |
+| content_any_nulls, 64 MiB | octo-prod | 67108864 | exit 0 | invalid_update | collection_entries | 70.1 | 70.5 | 0.3 | 0.0 |
+| content_any_nulls, 128 MiB | yrs | 134217728 | exit 0 | ok | - | 134.1 | 3206.6 | 3072.5 | 24.0 |
+| content_any_nulls, 128 MiB | octo | 134217728 | exit 0 | invalid_update | collection_entries | 134.1 | 134.5 | 0.3 | 0.0 |
+| content_any_nulls, 128 MiB | octo-prod | 134217728 | exit 0 | invalid_update | collection_entries | 134.1 | 134.5 | 0.3 | 0.0 |
+| struct_chain, 64 MiB | yrs | 67108862 | not run | - | - | - | - | - | not run: about 9.6 million items (64 MiB) or 19 million (128 MiB); yrs memory grows with the square of the items (counted rows); a manual 64 MiB probe ended with no result at a peak of about 26 GiB |
+| struct_chain, 64 MiB | octo | 67108862 | exit 0 | invalid_update | structs | 70.1 | 70.4 | 0.3 | 0.0 |
+| struct_chain, 64 MiB | octo-prod | 67108862 | exit 0 | invalid_update | structs | 70.1 | 70.4 | 0.3 | 0.0 |
+| struct_chain, 128 MiB | yrs | 134217726 | not run | - | - | - | - | - | not run: about 9.6 million items (64 MiB) or 19 million (128 MiB); yrs memory grows with the square of the items (counted rows); a manual 64 MiB probe ended with no result at a peak of about 26 GiB |
+| struct_chain, 128 MiB | octo | 134217726 | exit 0 | invalid_update | structs | 134.1 | 134.4 | 0.3 | 0.0 |
+| struct_chain, 128 MiB | octo-prod | 134217726 | exit 0 | invalid_update | structs | 134.1 | 134.4 | 0.3 | 0.0 |
+
+### Counted cases: just under a y-octo limit, and yrs chains that fit in memory
+
+The child builds the bytes (no file), so the peak before holds the input and its build buffer. A chain item takes about 7 input bytes and an entry 1 byte.
+
+| Case | Engine | Bytes | Child exit | Result | y-octo refused by | Peak before MiB | Peak MiB | Growth MiB | Growth / input |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| text_chain, 10000 | yrs | 59878 | exit 0 | ok | - | 6.3 | 80.1 | 73.8 | 1291.8 |
+| text_chain, 10000 | octo | 59878 | exit 0 | ok | - | 6.4 | 11.0 | 4.7 | 81.8 |
+| text_chain, 10000 | octo-prod | 59878 | exit 0 | ok | - | 6.4 | 11.0 | 4.7 | 81.8 |
+| text_chain, 20000 | yrs | 123494 | exit 0 | ok | - | 6.5 | 295.8 | 289.4 | 2457.1 |
+| text_chain, 20000 | octo | 123494 | exit 0 | ok | - | 6.5 | 14.3 | 7.8 | 66.3 |
+| text_chain, 20000 | octo-prod | 123494 | exit 0 | ok | - | 6.5 | 14.3 | 7.8 | 66.3 |
+| text_chain, 39800 | yrs | 262094 | exit 0 | ok | - | 6.7 | 1031.1 | 1024.4 | 4098.3 |
+| text_chain, 39800 | octo | 262094 | exit 0 | ok | - | 6.7 | 21.0 | 14.2 | 57.0 |
+| text_chain, 39800 | octo-prod | 262094 | exit 0 | ok | - | 6.8 | 21.4 | 14.6 | 58.5 |
+| text_chain, 999999 | yrs | 6983487 | not run | - | - | - | - | - | not run: by the square rule of the rows above, about 650 GiB |
+| text_chain, 999999 | octo | 6983487 | exit 0 | ok | - | 21.6 | 364.5 | 342.9 | 51.5 |
+| text_chain, 999999 | octo-prod | 6983487 | exit 0 | ok | - | 21.6 | 364.5 | 342.9 | 51.5 |
+| struct_chain, 10000 | yrs | 59878 | exit 0 | ok | - | 6.3 | 1232.4 | 1226.0 | 21469.8 |
+| struct_chain, 10000 | octo | 59878 | exit 0 | ok | - | 6.3 | 11.2 | 4.9 | 85.6 |
+| struct_chain, 10000 | octo-prod | 59878 | exit 0 | ok | - | 6.3 | 11.2 | 4.9 | 85.4 |
+| struct_chain, 20000 | yrs | 123494 | exit 0 | ok | - | 6.5 | 4769.2 | 4762.7 | 40439.7 |
+| struct_chain, 20000 | octo | 123494 | exit 0 | ok | - | 6.5 | 14.8 | 8.2 | 70.0 |
+| struct_chain, 20000 | octo-prod | 123494 | exit 0 | ok | - | 6.5 | 14.7 | 8.2 | 69.9 |
+| struct_chain, 39800 | yrs | 262094 | not run | - | - | - | - | - | not run: by the square rule, about 18 GiB (a manual probe of 40,000 items, 263,494 bytes: a peak of 18.3 GiB) |
+| struct_chain, 39800 | octo | 262094 | exit 0 | ok | - | 6.8 | 22.3 | 15.6 | 62.3 |
+| struct_chain, 39800 | octo-prod | 262094 | exit 0 | ok | - | 6.7 | 21.8 | 15.1 | 60.4 |
+| struct_chain, 999999 | yrs | 6983487 | not run | - | - | - | - | - | not run: by the square rule of the rows above, about 11 TiB |
+| struct_chain, 999999 | octo | 6983487 | exit 0 | ok | - | 21.6 | 385.0 | 363.4 | 54.6 |
+| struct_chain, 999999 | octo-prod | 6983487 | exit 0 | ok | - | 21.6 | 383.0 | 361.4 | 54.3 |
+| struct_chain, 1999999 | yrs | 13983487 | not run | - | - | - | - | - | not run: by the square rule of the rows above, about 45 TiB |
+| struct_chain, 1999999 | octo | 13983487 | exit 0 | ok | - | 34.9 | 757.2 | 722.3 | 54.2 |
+| struct_chain, 1999999 | octo-prod | 13983487 | exit 0 | invalid_update | structs | 35.0 | 35.2 | 0.3 | 0.0 |
+| content_any_nulls, 999990 | yrs | 1000004 | exit 0 | ok | - | 8.1 | 31.4 | 23.4 | 24.5 |
+| content_any_nulls, 999990 | octo | 1000004 | exit 0 | ok | - | 8.1 | 42.2 | 34.1 | 35.8 |
+| content_any_nulls, 999990 | octo-prod | 1000004 | exit 0 | ok | - | 8.1 | 42.2 | 34.2 | 35.8 |
+| content_any_nulls, 1999990 | yrs | 2000004 | exit 0 | ok | - | 11.9 | 58.2 | 46.2 | 24.2 |
+| content_any_nulls, 1999990 | octo | 2000004 | exit 0 | ok | - | 11.9 | 73.5 | 61.6 | 32.3 |
+| content_any_nulls, 1999990 | octo-prod | 2000004 | exit 0 | ok | - | 11.9 | 73.6 | 61.6 | 32.3 |
+| content_any_nulls, 9999990 | yrs | 10000005 | exit 0 | ok | - | 25.2 | 254.6 | 229.3 | 24.0 |
+| content_any_nulls, 9999990 | octo | 10000005 | exit 0 | ok | - | 25.2 | 333.0 | 307.8 | 32.3 |
+| content_any_nulls, 9999990 | octo-prod | 10000005 | exit 0 | invalid_update | collection_entries | 25.2 | 25.6 | 0.3 | 0.0 |
+| any_array_nulls, 999990 | yrs | 1000006 | exit 0 | ok | - | 8.1 | 54.3 | 46.3 | 48.5 |
+| any_array_nulls, 999990 | octo | 1000006 | exit 0 | ok | - | 8.1 | 42.2 | 34.2 | 35.8 |
+| any_array_nulls, 999990 | octo-prod | 1000006 | exit 0 | ok | - | 8.1 | 42.2 | 34.1 | 35.8 |
+| any_array_nulls, 1999990 | yrs | 2000006 | exit 0 | ok | - | 11.9 | 104.0 | 92.0 | 48.3 |
+| any_array_nulls, 1999990 | octo | 2000006 | exit 0 | ok | - | 11.9 | 73.6 | 61.6 | 32.3 |
+| any_array_nulls, 1999990 | octo-prod | 2000006 | exit 0 | ok | - | 11.9 | 73.6 | 61.6 | 32.3 |
+| any_array_nulls, 9999990 | yrs | 10000007 | exit 0 | ok | - | 25.2 | 483.5 | 458.3 | 48.1 |
+| any_array_nulls, 9999990 | octo | 10000007 | exit 0 | ok | - | 25.2 | 333.0 | 307.8 | 32.3 |
+| any_array_nulls, 9999990 | octo-prod | 10000007 | exit 0 | invalid_update | collection_entries | 25.2 | 25.6 | 0.3 | 0.0 |
+
+### Real data with the candidate production limits (`octo-prod`)
+
+Each struct and each entry takes at least 1 input byte, so an input under 1000000 bytes (the 256 KiB update limit included) can never pass `max_structs` or `max_collection_entries` of `octo-prod`. The S5 rows are at most 72,692 bytes.
+
+| Input | octo-prod apply |
+| --- | --- |
+| S3/S4 workbook state (50000 cells, 17001915 bytes) | pass |
+| fixture text: each update, then the full state | pass |
+| fixture calc: each update, then the full state | pass |
+| fixture boards: each update, then the full state | pass |
 
 ## tinycld client updates (fixtures/, JavaScript yjs 13.6.33 and @tiptap/y-tiptap 3.0.9)
 
@@ -187,10 +289,19 @@ never types a root of the server document.
    byte check (a fingerprint) of a re-encoded wide integer would differ.
 2. y-octo `Serialize` of `Any::Float32` rounds a large float32 in a serde read: 2^40 from a JavaScript client reads
    back as 1099511600000 (the float32 row). If y-octo is chosen, a third y-octo change is needed; it is not approved.
-3. yrs change 4 does not bound the decode memory of the 64 MiB transfer and the 128 MiB state inputs: the cap grows
-   with the input size and the nesting depth (8 nested maps in a 64 MiB input: a peak of 724 MiB). Only the 256 KiB
-   update limit keeps K11 under 64 MiB. y-octo bounds all of them with `ReadLimits`. If yrs is chosen, those paths need
-   their own count limit or a smaller input limit.
+3. yrs change 4 does not bound the decode memory of the 64 MiB transfer and the 128 MiB state inputs (section "K11 at
+   the transfer and state sizes"): 8 nested maps with false counts grow it by 9 times the input; honest dense content
+   by 24 times (`content_any_nulls`) or 48 times (`any_array_nulls`) the input. yrs has no count limit. y-octo refuses
+   each of these inputs before it allocates (`ReadLimits`), but its default limits permit about 722 MiB for 2 million
+   structs and 308 MiB for 10 million entries in an input of 10 to 14 MB. A production `ReadLimits` with smaller
+   counts is necessary (candidate `octo-prod`).
+8. yrs grows its memory with the square of the number of items in one chain of one client (counted rows:
+   `struct_chain` 10,000 items, 59,878 bytes: about 1.2 GiB; 20,000 items: about 4.7 GiB; `text_chain` 39,800 items,
+   262,094 bytes, under the update limit: 1,024 MiB). From the code: at the commit, `ClientBlockList::squash_left`
+   (vendor/yrs/src/block_store.rs:222) merges the chain from right to left; each step appends a clone of the merged
+   content on its right (`ItemContent::try_squash`, block.rs:2124-2139), and the merged blocks are dropped only after
+   the loop. The input of this case is under the 256 KiB update limit, so the limit does not stop it. y-octo grows
+   linearly (about 370 bytes for each struct). If yrs is chosen, a vendored change to the squash is necessary.
 4. yrs refuses a Yjs-valid update (an item whose parent is a value; JavaScript Yjs 13.6.33 and y-octo apply it) and
    keeps a part of it (the value-parent row). If yrs is chosen, `YDoc::apply` needs a poison on any error after the
    decode.

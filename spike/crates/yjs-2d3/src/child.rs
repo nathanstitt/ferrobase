@@ -2,11 +2,14 @@
 //! stack of a spawned Rust thread and of a tokio blocking thread). A stack overflow or an abort kills only this
 //! process; the parent reads its exit status and signal. On a normal end it prints one line:
 //!   child result=<ok|code> micros=<decode time> peak_kib_before=<peak before> peak_kib=<peak after> depth_read=<n|->
+//!   bytes=<input size> refused_by=<y-octo limit|integration|decode|->
+//! `refused_by` is set for a refused big case of a y-octo engine: the limit name of a second decode with the same
+//! limits, `integration` when that decode passes, `decode` for another decode error.
 use std::process::ExitCode;
 use std::time::Instant;
 
-use crate::builders::{item_update, k11_case, nested_arrays};
-use crate::engine::{Engine, OctoLimited, OctoPlain, Yrs};
+use crate::builders::{big_case, counted_case, item_update, k11_case, nested_arrays};
+use crate::engine::{Engine, OCTO_DEFAULT, OCTO_PROD, OctoLimited, OctoPlain, OctoProd, Yrs, octo_limits};
 
 const CHILD_STACK: usize = 2 * 1024 * 1024;
 
@@ -22,11 +25,24 @@ fn show(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_string(), |v| v.to_string())
 }
 
-/// The bytes of a case: `depth:<n>` (an `Any` of n nested arrays at `m.k`) or `k11:<name>`.
+/// The bytes of a case: `depth:<n>` (an `Any` of n nested arrays at `m.k`), `k11:<name>`, `big:<shape>:<MiB>`, or
+/// `count:<shape>:<n>`, or `file:<path>` (the bytes of a file that the parent wrote, so that the child's peak holds
+/// the input once and no build buffer).
 pub fn bytes_of(case: &str) -> Option<Vec<u8>> {
     if let Some(depth) = case.strip_prefix("depth:") {
         let depth: usize = depth.parse().ok()?;
         return Some(item_update(5, 8, 1, &nested_arrays(depth)));
+    }
+    if let Some(big) = case.strip_prefix("big:") {
+        let (shape, mib) = big.rsplit_once(':')?;
+        return big_case(shape, mib.parse::<usize>().ok()?.checked_mul(1024 * 1024)?);
+    }
+    if let Some(path) = case.strip_prefix("file:") {
+        return std::fs::read(path).ok();
+    }
+    if let Some(counted) = case.strip_prefix("count:") {
+        let (shape, n) = counted.rsplit_once(':')?;
+        return counted_case(shape, n.parse().ok()?);
     }
     k11_case(case.strip_prefix("k11:")?)
 }
@@ -53,16 +69,36 @@ pub fn run(engine: &str, case: &str) -> ExitCode {
         return ExitCode::from(2);
     };
     let read_depth = case.starts_with("depth:");
+    let limits = match engine {
+        "octo" => octo_limits(OCTO_DEFAULT),
+        "octo-prod" => octo_limits(OCTO_PROD),
+        _ => None,
+    };
     let engine = engine.to_string();
+    let len = bytes.len();
     let worker = ferrobase_spawn::thread("decode").stack_size(CHILD_STACK).spawn(move || match engine.as_str() {
         "yrs" => Some(decode::<Yrs>(&bytes, read_depth)),
         "octo" => Some(decode::<OctoLimited>(&bytes, read_depth)),
+        "octo-prod" => Some(decode::<OctoProd>(&bytes, read_depth)),
         "octo-plain" => Some(decode::<OctoPlain>(&bytes, read_depth)),
         _ => None,
     });
     match worker.map(|handle| handle.join()) {
         Ok(Ok(Some(line))) => {
-            println!("{line} bytes={}", bytes_of(case).map_or(0, |b| b.len()));
+            // After the peak is read: which limit of y-octo refused the input (a second decode, not measured).
+            let big = ["big:", "count:", "file:"].iter().any(|prefix| case.starts_with(prefix));
+            let refused_by = match (big && !line.contains("result=ok "), limits) {
+                (true, Some(limits)) => bytes_of(case).map_or_else(
+                    || "-".to_string(),
+                    |b| match y_octo::Update::decode_v1_with_limits(&b, &limits) {
+                        Ok(_) => "integration".to_string(),
+                        Err(y_octo::ReadError::ResourceLimit(name)) => name.replace(' ', "_"),
+                        Err(_) => "decode".to_string(),
+                    },
+                ),
+                _ => "-".to_string(),
+            };
+            println!("{line} bytes={len} refused_by={refused_by}");
             ExitCode::SUCCESS
         }
         Ok(Ok(None)) => {
