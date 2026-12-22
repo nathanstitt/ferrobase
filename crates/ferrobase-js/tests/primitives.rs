@@ -1817,18 +1817,18 @@ jobs.define('count', count)
 }
 
 /// Fix L, the table: `ctx.db` of a `before` hook has full authority. Alice writes; her rules see no note, and the hook
-/// counts the private note of bob.
+/// counts the private note of bob. The view has no `transaction`.
 #[test]
 fn db_table_ctx_db_of_a_before_hook_has_full_authority() {
     let server = server(
         "hooks.before('notes/notes', 'create', async ({ record, db }) => {
-    record.title = String((await db.find('notes/notes')).length)
+    record.title = `${(await db.find('notes/notes')).length}:${typeof db.transaction}`
 })
 ",
     );
     server.seed(vec![insert(note("n2", "bob", true, "private"))]);
     server.write(&alice(), vec![insert(note("a1", "alice", false, "x"))]).unwrap();
-    assert_eq!(server.title("a1"), Some(text("1")));
+    assert_eq!(server.title("a1"), Some(text("1:undefined")), "full authority, and no transaction");
 }
 
 /// Fix L, the table: `ctx.db` of a job and of an `after` hook is the imported `db`, with full authority (the after hook
