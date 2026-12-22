@@ -1604,6 +1604,8 @@ The key is the SHA-256 of: the executable, the environment, the start of the clo
 
 `ferrobase seed --data <dir> --app <dir> [--env <name>] [--production-seed] [--seed-limit-ms <ms>] [--json]` runs the seeds of the app on a data directory. It uses no snapshot.
 
+The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `--public-url` flag: set `FERROBASE_HTTP_PUBLIC_URL`, or `publicUrl` in the `[http]` section of `<data>/ferrobase.toml`. With no public URL the command stops with an error that names the setting.
+
 - A directory with no database (a new directory) gets the seeded rows, a new key (`secret.key`, unless the environment gives the master key) and its files. A run that fails leaves the directory with no database.
 - A directory with a database and no server gets a run in place.
 - When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
