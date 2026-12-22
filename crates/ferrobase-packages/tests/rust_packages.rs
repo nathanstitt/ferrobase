@@ -48,6 +48,7 @@ const DEMO: PackageDecl = PackageDecl {
     has_seed: false,
     client: None,
     wrapped_tables: &[],
+    audit: &[],
 };
 
 struct Demo;

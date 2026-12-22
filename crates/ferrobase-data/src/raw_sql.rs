@@ -1127,6 +1127,7 @@ pub(crate) fn run_sql_command(
     crate::database::origin_mark(&command.origin, tools.marks)
         .and_then(|mark| crate::database::write_mark(&tx, mark, seq, at))
         .map_err(|error| DbError::from(&error))?;
+    let actor = crate::audit::AuditActor::of(&command.origin);
     let seq = finish_batch(
         tx,
         feed,
@@ -1136,6 +1137,7 @@ pub(crate) fn run_sql_command(
         crate::database::StoredAnswer::default(),
         Some((end, tools.timer.as_ref())),
         command.claim.as_deref(),
+        tools.audit(schema, &actor),
     )
     .map_err(|error| DbError::from(&error))?;
     Ok((Some(seq), rows))

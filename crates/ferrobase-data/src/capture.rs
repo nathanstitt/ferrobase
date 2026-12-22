@@ -501,6 +501,37 @@ pub(crate) fn record_changes(feed: &Feed<'_>, schema: &Schema, collection: &Coll
     Ok(changes)
 }
 
+/// The changes of `collection` so far, as the audit log records them: as [`record_changes`], but with each change, also
+/// one that only raw SQL made (a raw statement writes records too). A record that the transaction made and removed is
+/// no change. Reads the capture only: no statement runs.
+///
+/// A row with a value that its field cannot hold, or with no text id, comes only from outside server code (see
+/// [`record_changes`]); its change is left out, and `to_row` logs it. The commit stands: the audit log must not stop the
+/// write that repairs such a row.
+pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &CollectionName) -> Vec<RecordChange> {
+    let (Some(spec), Some(names)) = (schema.collections.get(collection), feed.columns.get(collection)) else { return Vec::new() };
+    let mut changes = Vec::new();
+    for merged in merge(feed.capture.changes_of(&collection.table()), feed.tables, feed.columns) {
+        let row = |values: Option<Vec<Stored>>| values.map(|values| to_row(values, names, collection, spec));
+        let (old, record) = match (row(merged.old), row(merged.new)) {
+            (Some(None), _) | (_, Some(None)) => continue,
+            (old, record) => (old.flatten(), record.flatten()),
+        };
+        let operation = match (&old, &record) {
+            (None, None) => continue,
+            (None, Some(_)) => Operation::Create,
+            (Some(_), Some(_)) => Operation::Update,
+            (Some(_), None) => Operation::Delete,
+        };
+        let Some(id) = merged.id else {
+            tracing::error!(collection = %collection, "a changed row has no text id; the audit log does not record it");
+            continue;
+        };
+        changes.push(RecordChange { operation, id: RowId::from(id.as_str()), record, old });
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

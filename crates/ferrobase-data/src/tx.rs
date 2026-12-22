@@ -585,7 +585,9 @@ pub(crate) fn serve_transaction(
             let stamp_end = Some((end, tools.timer.as_ref()));
             // A transaction stores its callback's result, and no creates: its result is not an answer of creates.
             let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
-            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref()) {
+            let actor = crate::audit::AuditActor::of(origin);
+            let audit = tools.audit(schema, &actor);
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
                     Ended::Committed { seq, reply }

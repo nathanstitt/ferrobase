@@ -581,7 +581,15 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     let core_applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(
         core_applied,
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
+        [
+            "0001_users.sql",
+            "0002_role.sql",
+            "0003_seq.sql",
+            "0004_users_auth.sql",
+            "0005_groups.sql",
+            "0006_app_passwords.sql",
+            "0007_audit.sql"
+        ]
     );
     // The example also has `drive` and its peer `dav`, which come before `notes` in the order.
     let listed: Vec<&str> = json["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();

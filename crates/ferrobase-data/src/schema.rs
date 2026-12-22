@@ -8,6 +8,7 @@ use std::{
 use serde::{Deserialize, Deserializer};
 
 use crate::{
+    audit::AuditSet,
     authority::Authority,
     database::normalize_value,
     expand::{ExpandError, ExpandPlan},
@@ -634,6 +635,8 @@ pub struct Schema {
     /// The extra fields of `users` that the app's `users.ts` declares (empty with no `users.ts`); the fields of `users`
     /// that are not built-in.
     app_user_fields: BTreeSet<String>,
+    /// The collections that the audit log records (empty: none). The loader of the app sets it after the merge.
+    audit: AuditSet,
 }
 
 /// Why a schema was refused.
@@ -1375,7 +1378,12 @@ impl Schema {
         for (name, collection) in &collections {
             check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
         }
-        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]), app_user_fields: BTreeSet::new() })
+        Ok(Schema {
+            collections,
+            peers: BTreeMap::from([(package.clone(), peers.clone())]),
+            app_user_fields: BTreeSet::new(),
+            audit: AuditSet::default(),
+        })
     }
 
     /// The extra fields of `users` that the app's `users.ts` declares; empty when the app has none.
@@ -1388,6 +1396,18 @@ impl Schema {
     /// merge of `users.ts`.
     pub fn set_app_user_fields(&mut self, fields: BTreeSet<String>) {
         self.app_user_fields = fields;
+    }
+
+    /// The collections that the audit log records.
+    #[must_use]
+    pub fn audit(&self) -> &AuditSet {
+        &self.audit
+    }
+
+    /// Records the collections that the audit log records; the loader of the app calls it after the merge. A merge keeps
+    /// the set of this schema.
+    pub fn set_audit(&mut self, audit: AuditSet) {
+        self.audit = audit;
     }
 
     /// Checks every collection, the table names, each relation and each `exists`. Names go into SQL text, so a schema must pass this

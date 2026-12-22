@@ -6,6 +6,7 @@
 //! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, [`Database::query_delta`] for what changed after a sequence number, and [`Database::query_aggregate`] for the groups of an aggregate, [`Database::query_expanded`] for the root rows and the related rows of an expand plan, [`Database::query_keys`] and [`Database::query_keys_delta`] for the rows whose key field is one of a set of values, and [`Database::expand_rows`] for the related rows of given rows) and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 pub mod aggregate;
+pub mod audit;
 mod authority;
 pub mod authorizer;
 mod capture;
@@ -53,6 +54,7 @@ pub use aggregate::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
+pub use audit::{ActorKind, AuditActor, AuditEntry, AuditSet};
 pub use authority::{Authority, CheckOperation};
 pub use cron::CronRow;
 pub use database::{

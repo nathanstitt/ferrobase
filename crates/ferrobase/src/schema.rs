@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
-use ferrobase_data::{PackageName, Peers, Schema};
+use ferrobase_data::{AuditEntry, AuditSet, CollectionName, PackageName, Peers, Schema};
 
 use crate::app::{Origin, Package, base_set};
 
@@ -88,8 +88,28 @@ pub(crate) async fn compiled_schemas_with_files(
         schema.merge(part).with_context(|| format!("{file} cannot be merged with the schemas before it"))?;
         texts.push((package.name.clone(), compiled));
     }
+    schema.set_audit(audit_set(packages)?);
     schema.validate().context("the schema of the app is not valid")?;
     Ok((schema, texts))
+}
+
+/// The collections that the audit log records: each `AuditDecl` of each Rust package of `packages`, by the address of its
+/// collection.
+///
+/// # Errors
+/// A collection name of a decl that is not a short name.
+fn audit_set(packages: &[Package]) -> anyhow::Result<AuditSet> {
+    let mut entries = Vec::new();
+    for package in packages {
+        let Some(rust) = package.rust() else { continue };
+        for decl in rust.decl().audit {
+            let collection = CollectionName::new(&package.name, decl.collection)
+                .with_context(|| format!("the audit collection \"{}\" of {} is not a collection name", decl.collection, package.name))?;
+            let fields = decl.fields.iter().map(|field| (*field).to_string()).collect();
+            entries.push((collection, AuditEntry { fields, parent: decl.parent.map(str::to_string) }));
+        }
+    }
+    Ok(AuditSet::new(entries))
 }
 
 /// The peers that the manifest of `package` names.

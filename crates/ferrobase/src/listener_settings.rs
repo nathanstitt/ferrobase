@@ -927,6 +927,7 @@ mod tests {
         has_seed: false,
         client: None,
         wrapped_tables: &[],
+        audit: &[],
     };
 
     struct Listening;

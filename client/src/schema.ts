@@ -1274,6 +1274,11 @@ function managersOnly(): RuleExpr {
  * owner reads and deletes the rows; a delete revokes the app password at once. No client creates or updates a
  * row: the server's create call makes the row and gives the password text one time, and the server writes
  * `last_used`. The secret is never in this collection.
+ *
+ * `audit` is the record audit log: one row for each change of a record of a collection that a package registers, with
+ * the time of the commit (`at`), the operation, the collection address, the record id, the value of the registered
+ * parent field, the actor (`actor_kind`, and the user id for `user`) and the old and the new value of each registered
+ * field that changed (`changes`: `{ "<field>": [old, new] }`). Only the server writes it. No client reads it yet.
  */
 export const ferrobaseTables: {
     readonly users: CollectionDefinition<
@@ -1307,6 +1312,21 @@ export const ferrobaseTables: {
             scopes: TextSpec<true, false>
             created: FieldSpec<number, true, false, 'ordered'>
             last_used: FieldSpec<number, false, false, 'ordered'>
+        },
+        never,
+        never,
+        never
+    >
+    readonly audit: CollectionDefinition<
+        {
+            at: FieldSpec<number, true, false, 'ordered'>
+            op: FieldSpec<'create' | 'update' | 'delete', true, false, 'equality'>
+            collection: TextSpec<true, false>
+            record: TextSpec<true, false>
+            parent: TextSpec<false, false>
+            actor_kind: FieldSpec<'user' | 'system' | 'cli' | 'job', true, false, 'equality'>
+            actor: TextSpec<false, false>
+            changes: FieldSpec<Record<string, [unknown, unknown]>, true, false, 'json'>
         },
         never,
         never,
@@ -1373,6 +1393,22 @@ export const ferrobaseTables: {
         rules: { read: (row) => eq(row.user, user.id), delete: (row) => eq(row.user, user.id) },
         // Each read rule, the cap count and the list of one user filter on `user`.
         indexes: [{ fields: ['user'] }],
+    }),
+    audit: collection({
+        fields: {
+            at: date({ required: true }),
+            op: enumOf(['create', 'update', 'delete'], { required: true }),
+            collection: text({ required: true }),
+            record: text({ required: true }),
+            parent: text(),
+            actor_kind: enumOf(['user', 'system', 'cli', 'job'], { required: true }),
+            actor: text(),
+            changes: json<Record<string, [unknown, unknown]>>({ required: true }),
+        },
+        // No client reads a row yet: an `or` of no parts is false. No client writes a row: the server does.
+        rules: { read: () => or() },
+        // The history of one record, the history under one parent, and the trim by age.
+        indexes: [{ fields: ['collection', 'record', 'at'] }, { fields: ['collection', 'parent', 'at'] }, { fields: ['at'] }],
     }),
 })
 

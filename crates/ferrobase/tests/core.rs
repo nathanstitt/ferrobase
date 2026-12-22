@@ -321,11 +321,19 @@ fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it(
     let files = core_files();
     assert_eq!(
         files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
+        [
+            "0001_users.sql",
+            "0002_role.sql",
+            "0003_seq.sql",
+            "0004_users_auth.sql",
+            "0005_groups.sql",
+            "0006_app_passwords.sql",
+            "0007_audit.sql"
+        ]
     );
     let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::builtin());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0006_app_passwords.sql"), &text, refresh);
+    assert_file(&Path::new(CORE).join("migrations/0007_audit.sql"), &text, refresh);
 }
 
 /// The lower-case name of the table at `at`, after an `IF [NOT] EXISTS` and a schema name.

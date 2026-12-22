@@ -334,6 +334,7 @@ mod tests {
             access: None,
             triggers: &triggers,
             watched: &watched,
+            audit: schema.audit(),
         };
         let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");

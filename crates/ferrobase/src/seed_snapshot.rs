@@ -995,6 +995,7 @@ mod tests {
         top_level_paths: &[],
         has_seed: false,
         wrapped_tables: &[],
+        audit: &[],
         ..ferrobase_pkg_fbtest::DECL
     };
 

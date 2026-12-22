@@ -107,6 +107,21 @@ pub struct PackageDecl {
     /// The private tables that hold values sealed with a package key (ruling 4 of plan mail-1b): a master key rotation
     /// seals them again, `secrets.reset` removes them, and a start with no key file stops when one is there.
     pub wrapped_tables: &'static [WrappedTable],
+    /// The collections of this package whose changes the core audit log records (design of the audit log, section 3.1).
+    pub audit: &'static [AuditDecl],
+}
+
+/// One collection of a Rust package that the audit log records: each commit that changes one of its records writes one
+/// row of the core collection `audit`, with the old and the new value of each field of `fields` that changed.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditDecl {
+    /// The short name of a collection of this package.
+    pub collection: &'static str,
+    /// The fields to record. At least 1, at most 64.
+    pub fields: &'static [&'static str],
+    /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
+    /// user who can read the row that this field names. `None`: only a superuser reads them.
+    pub parent: Option<&'static str>,
 }
 
 /// One private table of a Rust package that holds values sealed with a package key (ruling 4 of plan mail-1b). The

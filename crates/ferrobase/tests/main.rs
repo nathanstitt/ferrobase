@@ -35,6 +35,7 @@ mod server_code;
 mod tls;
 
 // The test files.
+mod audit;
 mod auth_cli;
 mod authority_property;
 mod backup_cli;

@@ -1,0 +1,197 @@
+//! The record audit log (design `docs/specs/2026-12-22-audit-core-design.md`): the collections that packages register
+//! ([`AuditSet`]), and the rows of the core collection `audit` that each commit writes for them, in its own transaction.
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
+
+use rusqlite::Connection;
+
+use crate::{
+    database::{Feed, WriteError, write_storage},
+    names::CollectionName,
+    scalar::{Row, Value},
+    schema::Schema,
+    seed::SeedSource,
+    session::{Operation, Origin, RecordChange},
+};
+
+/// Who made a change, as an audit row records it in `actor_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActorKind {
+    /// A user: a client write, and the server code that acts for its caller.
+    User,
+    /// Server code that acts for no user.
+    System,
+    /// The control socket (`ferrobase auth`).
+    Cli,
+    /// A job or a cron run.
+    Job,
+}
+
+impl ActorKind {
+    /// The stored name: `user`, `system`, `cli` or `job`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActorKind::User => "user",
+            ActorKind::System => "system",
+            ActorKind::Cli => "cli",
+            ActorKind::Job => "job",
+        }
+    }
+}
+
+/// The actor of a commit: its kind, and the user id for [`ActorKind::User`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditActor {
+    /// The kind.
+    pub kind: ActorKind,
+    /// The user id for `User`; `None` otherwise.
+    pub user: Option<String>,
+}
+
+impl AuditActor {
+    /// The actor of a write of `origin`: the caller as a user, or the system when it has no caller.
+    #[must_use]
+    pub fn of(origin: &Origin) -> AuditActor {
+        match &origin.caller {
+            Some(caller) => AuditActor { kind: ActorKind::User, user: Some(caller.id.as_str().to_string()) },
+            None => AuditActor { kind: ActorKind::System, user: None },
+        }
+    }
+}
+
+/// The most bytes of the JSON text of one recorded value. A longer value is stored as `{"_truncated": <bytes>}`.
+pub const MAX_VALUE_BYTES: usize = 1024;
+
+/// The statement that writes one audit row. The table is the core collection `audit`: a constant, never a value.
+const INSERT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collection\", \"record\", \"parent\", \"actor_kind\", \"actor\", \
+                      \"changes\", \"_seq\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+
+/// What the audit log records of one registered collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    /// The fields to record, in the order of the registration.
+    pub fields: Vec<String>,
+    /// The relation field whose value each row keeps in `parent`; `None`: no parent.
+    pub parent: Option<String>,
+}
+
+/// The collections that the audit log records, by collection address. A plain value: the loader of the app builds it
+/// from the registrations, and a test builds it directly. It changes only with the schema that holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditSet {
+    entries: BTreeMap<CollectionName, AuditEntry>,
+}
+
+impl AuditSet {
+    /// The set of `entries`. A second entry of one collection replaces the first; the checks of a registration refuse
+    /// two entries of one collection before this.
+    #[must_use]
+    pub fn new(entries: impl IntoIterator<Item = (CollectionName, AuditEntry)>) -> AuditSet {
+        AuditSet { entries: entries.into_iter().collect() }
+    }
+
+    /// The entry of `collection`, when the audit log records it.
+    #[must_use]
+    pub fn get(&self, collection: &CollectionName) -> Option<&AuditEntry> {
+        self.entries.get(collection)
+    }
+
+    /// True when the audit log records no collection.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Each registered collection with its entry, in address order.
+    pub fn iter(&self) -> impl Iterator<Item = (&CollectionName, &AuditEntry)> {
+        self.entries.iter()
+    }
+}
+
+/// What a commit needs to write its audit rows beside the capture: the schema (the field types of a captured row), the
+/// actor of the commit, and the source of the row ids (as for a job id: a seed run makes the same ids at each run).
+#[derive(Clone, Copy)]
+pub(crate) struct AuditCommit<'a> {
+    pub(crate) schema: &'a Schema,
+    pub(crate) actor: &'a AuditActor,
+    pub(crate) seed: Option<&'a SeedSource>,
+    pub(crate) next_id: &'a AtomicU64,
+}
+
+/// One audit row before its insert.
+struct AuditRow {
+    op: Operation,
+    collection: String,
+    record: String,
+    parent: Option<String>,
+    changes: serde_json::Value,
+}
+
+/// Writes the audit rows of the commit `seq` at the time `at` in the open transaction on `conn`: one row for each record
+/// of a registered collection that the transaction left changed in a registered field. The inserts run under the raw
+/// mark of the capture, so no hook sees them as record changes; the stamping pass after this gives them their `_seq`,
+/// and they reach the subscribers with the commit.
+///
+/// # Errors
+///
+/// `storage` when an insert fails or a value does not convert to JSON text.
+pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
+    if feed.audit.is_empty() {
+        return Ok(());
+    }
+    let mut rows = Vec::new();
+    for (collection, entry) in feed.audit.iter() {
+        for change in crate::capture::audit_changes(feed, commit.schema, collection) {
+            rows.extend(row_of(collection, entry, change));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let _raw = feed.capture.raw_mark();
+    let (kind, actor) = (commit.actor.kind.as_str(), commit.actor.user.as_deref());
+    for row in rows {
+        let id = crate::jobs::new_job_id(at, commit.seed, commit.next_id);
+        let changes = serde_json::to_string(&row.changes).map_err(|e| write_storage(format!("the changes of an audit row: {e}")))?;
+        conn.execute(INSERT, rusqlite::params![id, at, row.op.as_str(), row.collection, row.record, row.parent, kind, actor, changes, seq])
+            .map_err(|e| write_storage(format!("the audit row of {} {}: {e}", row.collection, row.record)))?;
+    }
+    Ok(())
+}
+
+/// The audit row of one change of a record of `collection`; `None` when no registered field changed.
+fn row_of(collection: &CollectionName, entry: &AuditEntry, change: RecordChange) -> Option<AuditRow> {
+    let RecordChange { operation, id, record, old } = change;
+    let mut changes = serde_json::Map::new();
+    for field in &entry.fields {
+        let before = value_of(old.as_ref(), field);
+        let after = value_of(record.as_ref(), field);
+        // A delete keeps the last value of each field; a create and an update keep the fields that changed.
+        if operation == Operation::Delete || before != after {
+            changes.insert(field.clone(), serde_json::Value::Array(vec![recorded(&before), recorded(&after)]));
+        }
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    // The parent of a deleted record is its last value.
+    let parent = entry.parent.as_ref().and_then(|field| match value_of(record.as_ref().or(old.as_ref()), field) {
+        Value::Text(text) => Some(text),
+        _ => None,
+    });
+    Some(AuditRow { op: operation, collection: collection.to_string(), record: id.as_str().to_string(), parent, changes: changes.into() })
+}
+
+/// The value of `field` in `row`: null when there is no row or no such field.
+fn value_of(row: Option<&Row>, field: &str) -> Value {
+    row.and_then(|row| row.get(field)).cloned().unwrap_or(Value::Null)
+}
+
+/// The JSON of a recorded value: the value, or `{"_truncated": <bytes>}` when its JSON text is longer than
+/// [`MAX_VALUE_BYTES`].
+fn recorded(value: &Value) -> serde_json::Value {
+    let json = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+    let bytes = json.to_string().len();
+    if bytes > MAX_VALUE_BYTES { serde_json::json!({ "_truncated": bytes }) } else { json }
+}

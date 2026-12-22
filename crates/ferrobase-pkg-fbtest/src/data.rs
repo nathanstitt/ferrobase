@@ -185,3 +185,16 @@ pub(crate) async fn get(State(cx): State<Arc<PackageContext>>, Query(query): Que
     };
     answer(move || data.get(&collection, &id), |row| json!({ "row": row })).await
 }
+
+/// `GET /api/fbtest/data/find?user=&role=&collection=`: each row of `collection` that the handle may read, with no filter
+/// and no order; no `user` is the system. Answers `{"rows": [...]}`.
+pub(crate) async fn find(State(cx): State<Arc<PackageContext>>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let data = match handle(&cx, query.get("user").map(String::as_str), query.get("role").map(String::as_str)) {
+        Ok(data) => data,
+        Err(refusal) => return refusal.answer(),
+    };
+    let Some(collection) = query.get("collection").cloned() else {
+        return bad_request("the query needs collection");
+    };
+    answer(move || data.find(&collection, None, &[], None), |rows| json!({ "rows": rows })).await
+}

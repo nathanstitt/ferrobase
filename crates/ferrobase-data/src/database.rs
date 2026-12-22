@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
+    audit::{AuditActor, AuditCommit, AuditSet},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
@@ -1795,6 +1796,8 @@ pub(crate) struct Feed<'a> {
     pub(crate) triggers: &'a TriggerMap,
     /// The live watches: the stamping pass writes the departures of their scopes (ruling 14 of plan dav-1b).
     pub(crate) watched: &'a WatchSet,
+    /// The collections that the audit log records (`Schema::audit` of the writer's schema): the commit writes their rows.
+    pub(crate) audit: &'a AuditSet,
 }
 
 /// The triggers of `guard`, for [`Feed::auth_triggers`].
@@ -2053,6 +2056,11 @@ impl Tools<'_> {
         if jobs_added > 0 {
             self.wake.send_modify(|count| *count += 1);
         }
+    }
+
+    /// What the audit rows of a commit of `actor` need: `schema`, and the id source of the jobs.
+    pub(crate) fn audit<'a>(&'a self, schema: &'a Schema, actor: &'a AuditActor) -> AuditCommit<'a> {
+        AuditCommit { schema, actor, seed: self.seed, next_id: self.next_job }
     }
 }
 
@@ -2764,7 +2772,8 @@ fn write_batch(
     let created = job_created(key, &created)?;
     let stored = StoredAnswer { answer: answer.as_deref(), created: created.as_deref() };
     write_mark(&tx, mark, batch.seq, at)?;
-    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim)?;
+    let actor = AuditActor::of(origin);
+    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim, tools.audit(schema, &actor))?;
     tools.wake_jobs(batch.jobs_added);
     Ok((Applied::Committed(seq), records))
 }
@@ -2830,7 +2839,8 @@ fn records_after_rollback(conn: &Connection, schema: &Schema, records: &[(Collec
 /// the commit. `stored` is what a job key stores beside its number ([`StoredAnswer`]): the answer as it is at the
 /// commit, and the records that the creates of a record write made. `end` is the end of the time of an
 /// explicit transaction or of a raw statement: the stamp stops there. `claim` is the claim of a write of a call: the
-/// commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`).
+/// commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`). `audit` has the actor of
+/// the commit and what its audit rows need (`crate::audit::write_rows`).
 #[expect(clippy::too_many_arguments, reason = "each argument is one part of the commit; a struct would only rename them")]
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
@@ -2841,6 +2851,7 @@ pub(crate) fn finish_batch(
     stored_answer: StoredAnswer<'_>,
     end: StampEnd<'_>,
     claim: Option<&WriteClaim>,
+    audit: AuditCommit<'_>,
 ) -> Result<u64, WriteError> {
     // No statement of the commit may run in autocommit mode: each would commit at once.
     if let Some(gone) = transaction_gone(&tx) {
@@ -2848,6 +2859,8 @@ pub(crate) fn finish_batch(
     }
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
+    // Before the stamp, so that each audit row gets the `_seq` of this commit and goes out with it.
+    crate::audit::write_rows(&tx, feed, audit, seq, at)?;
     let Stamped { stamped, tombstones, departures } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -3058,7 +3071,8 @@ fn system_batch(
         tx.commit().map_err(write_storage)?;
         return Ok((number(seq - 1)?, false));
     }
-    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None)?;
+    let actor = AuditActor::of(&origin);
+    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, tools.audit(schema, &actor))?;
     tracing::debug!(seq, "system commit");
     Ok((seq, true))
 }
@@ -4396,6 +4410,7 @@ fn writer_loop(
                     access: packages.as_ref(),
                     triggers: &triggers,
                     watched: &watched,
+                    audit: schema.audit(),
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4568,6 +4583,7 @@ fn writer_loop(
                     access: packages.as_ref(),
                     triggers: &triggers,
                     watched: &watched,
+                    audit: schema.audit(),
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4622,6 +4638,7 @@ fn writer_loop(
                     access: packages.as_ref(),
                     triggers: &triggers,
                     watched: &watched,
+                    audit: schema.audit(),
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -4754,6 +4771,7 @@ fn writer_loop(
                     access: packages.as_ref(),
                     triggers: &triggers,
                     watched: &watched,
+                    audit: schema.audit(),
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
