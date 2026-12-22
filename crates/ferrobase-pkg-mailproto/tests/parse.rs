@@ -135,7 +135,7 @@ fn each_range_gives_its_part() {
             assert_ranges_inside(name, &raw, &parse_message(&raw, &limits));
         }
         let parsed = parse_message(&raw, &wide);
-        let Some(reference) = MessageParser::new().max_encoded_nesting(0).parse(&raw) else {
+        let Some(reference) = MessageParser::new().max_encoded_nesting(0).max_depth(MAX_DEPTH).parse(&raw) else {
             assert!(!parsed.parse_ok, "{name}: the parser gives nothing");
             assert_eq!(parsed.parts.len(), 1, "{name}: one part covers the input");
             continue;
@@ -144,9 +144,8 @@ fn each_range_gives_its_part() {
         assert_eq!(parsed.parts.len(), leaves.len(), "{name}: one entry for each leaf and each message part");
         for (entry, part) in parsed.parts.iter().zip(&leaves) {
             assert_eq!(part.message().source(), Source::Raw, "{name} {}", entry.id);
-            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-            assert_eq!(text(range(&raw, entry.body)), text(part.raw_body()), "{name} {}: the encoded body", entry.id);
-            assert_eq!(text(range(&raw, entry.header)), text(part.raw_headers()), "{name} {}: the header block", entry.id);
+            assert_eq!(range(&raw, entry.body), part.raw_body(), "{name} {}: the encoded body", entry.id);
+            assert_eq!(range(&raw, entry.header), part.raw_headers(), "{name} {}: the header block", entry.id);
         }
     }
 
@@ -337,11 +336,11 @@ fn deep_nesting_is_bounded() {
 
             let raw = fixture("nested-100.eml");
             let parsed = parse_message(&raw, &LIMITS);
-            let reference = MessageParser::new().max_depth(MAX_DEPTH).parse(&raw).expect("a message");
-            assert_eq!(parsed.parts.len(), reference.parts().filter(|part| !part.is_multipart()).count(), "where mail-parser stops");
-            assert!(parsed.parts.len() < 101, "the parser stopped before the innermost message");
+            // Each level is one message part, and its message is one container: the walk stops at MAX_DEPTH entries.
+            assert_eq!(MAX_DEPTH, 60, "the limit of the plan, not the parser's default of 64");
+            assert_eq!(parsed.parts.len(), MAX_DEPTH, "one entry for each container that the parser opened");
             let deepest = parsed.parts.last().expect("a part").id.split('.').count();
-            assert!(deepest <= MAX_DEPTH, "{deepest} levels");
+            assert_eq!(deepest, MAX_DEPTH, "the id of the last entry has one level for each container");
             assert_ranges_inside("nested-100.eml", &raw, &parsed);
         })
         .expect("a thread");
@@ -400,6 +399,9 @@ fn our_auth_results_are_removed() {
     // CRLF line ends, a quoted id, and the last header of the block.
     let crlf = b"Subject: s\r\nAuthentication-Results: \"mx.example.test\"; none\r\n\r\nbody\r\n";
     assert_eq!(strip_own_auth_results(crlf, "mx.example.test").as_ref(), b"Subject: s\r\n\r\nbody\r\n");
+    // A bare CR ends a line: our header after it does not hide in the header before it.
+    let bare_cr = b"Subject: s\rAuthentication-Results: mx.example.test; spf=pass\r\n\r\nbody\r\n";
+    assert_eq!(strip_own_auth_results(bare_cr, "mx.example.test").as_ref(), b"Subject: s\r\r\nbody\r\n");
     // Input with none of our headers is not copied.
     let plain = fixture("plain.eml");
     assert!(matches!(strip_own_auth_results(&plain, "mx.example.test"), Cow::Borrowed(_)));

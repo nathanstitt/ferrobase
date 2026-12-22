@@ -17,6 +17,8 @@ pub fn strip_own_auth_results<'a>(raw: &'a [u8], authserv_id: &str) -> Cow<'a, [
         return Cow::Borrowed(raw);
     }
     let mut removed: Vec<(usize, usize)> = Vec::new();
+    // The SMTP DATA path (mail-3) gives CRLF lines. A bare CR also ends a line here, so that a sender cannot hide a
+    // header with our id behind a bare CR from a reader that splits lines at CR.
     let mut at = 0;
     while at < raw.len() {
         let line_end = next_line(raw, at);
@@ -49,11 +51,17 @@ pub fn strip_own_auth_results<'a>(raw: &'a [u8], authserv_id: &str) -> Cow<'a, [
     Cow::Owned(out)
 }
 
-/// The offset after the line end of the line that starts at `at` (the end of the input when the line has none).
+/// The offset after the line end (LF, CRLF or a bare CR) of the line that starts at `at` (the end of the input when the
+/// line has none).
 fn next_line(raw: &[u8], at: usize) -> usize {
-    raw.get(at..)
-        .and_then(|rest| rest.iter().position(|byte| *byte == b'\n'))
-        .map_or(raw.len(), |end| at.saturating_add(end).saturating_add(1))
+    let Some(end) = raw.get(at..).and_then(|rest| rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'))) else {
+        return raw.len();
+    };
+    let end = at.saturating_add(end);
+    match (raw.get(end), raw.get(end.saturating_add(1))) {
+        (Some(b'\r'), Some(b'\n')) => end.saturating_add(2),
+        _ => end.saturating_add(1),
+    }
 }
 
 /// Whether the field is `Authentication-Results` with the id `ours`.

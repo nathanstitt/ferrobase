@@ -11,8 +11,9 @@
 use mail_parser::{AddressList, Encoding, HeaderName, MessageParser, MessagePart, PartFlags, PartId, Source};
 
 /// The most nested containers (multiparts and messages) that the parser opens, the root message included. A deeper
-/// container is one leaf entry that covers its bytes.
-pub const MAX_DEPTH: usize = 64;
+/// container is one leaf entry that covers its bytes. It is lower than the parser's default (64), so that a test can see
+/// that the package sets it.
+pub const MAX_DEPTH: usize = 60;
 
 /// The most bytes of one header block (256 KiB; the parser's default is 1 MiB). The fields after it are not read (the
 /// bytes stay in the blob).
@@ -52,6 +53,9 @@ pub struct ParseLimits {
 }
 
 /// One entry of the part list (spec 10.2).
+///
+/// A `message/rfc822` part with a transfer encoding (base64 or quoted-printable) is one leaf entry with no inner
+/// entries (no `X.1`): its range is the encoded body in the raw blob. IMAP (mail-6) serves it as one body.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PartEntry {
     /// The IMAP part number (RFC 3501, section 6.4.5).
@@ -461,7 +465,10 @@ fn unparsed(raw: &[u8]) -> ParsedMessage {
 fn cover(raw: &[u8], root: MessagePart<'_>) -> PartEntry {
     let len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
     let header = span(raw, root.offset_header(), root.offset_body()).unwrap_or([0, 0]);
-    let body = span(raw, root.offset_body(), root.offset_end()).unwrap_or([header[1], len.saturating_sub(header[1])]);
+    // The parser keeps its offsets inside the input, so the fallback only guards a parser bug: the body is then the
+    // bytes after the header block.
+    let body_start = header[0].checked_add(header[1]).filter(|start| *start <= len).unwrap_or(len);
+    let body = span(raw, root.offset_body(), root.offset_end()).unwrap_or([body_start, len.saturating_sub(body_start)]);
     octet_stream(header, body)
 }
 
