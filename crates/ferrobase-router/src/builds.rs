@@ -424,8 +424,7 @@ impl Builds {
         error.into()
     }
 
-    /// Runs the child of the build to its end, with the hard time limit on the timer: `builds.seconds` and
-    /// [`KILL_GRACE`]. Gives the code of its JSON result when it fails.
+    /// Runs the child of the build to its end ([`Builds::run_form`]).
     async fn run_child(
         &self,
         row: &OrgRow,
@@ -447,10 +446,76 @@ impl Builds {
             seconds: builds.seconds,
             limits,
         };
+        self.run_form(&row.slug, form).await
+    }
+
+    /// Runs the package command `form` (a [`SpawnForm::Package`] with no slot and no limits) of the org `slug` in a
+    /// place of the job pool (ruling 55), with a job slot: the org directory goes to the slot, the child runs with the
+    /// limits of `[builds]` (ruling 49) and its time limit, and the directory goes back (ruling 43). The caller holds
+    /// the org lock, and the org is closed.
+    ///
+    /// # Errors
+    ///
+    /// A [`BuildError`]: [`BuildError::Failed`] with the code of the JSON result of the command, or `build_failed` for
+    /// a kill at its time limit.
+    pub async fn run_package(&self, slug: &str, mut form: SpawnForm) -> Result<(), BuildError> {
+        if !lock(&self.inner.state).building.insert(slug.to_string()) {
+            return Err(BuildError::Busy);
+        }
+        let mut run = RunGuard { builds: self, slug: slug.to_string(), permit: None, slot: None };
+        self.event(BuildEvent::Waiting { slug: slug.to_string() });
+        run.permit = Some(self.job_permit().await);
+        run.slot = self.inner.shards.take_job_slot().map_err(|_| BuildError::NoSlot)?;
+        let slot = run.slot;
+        let settings = &self.inner.settings;
+        if let SpawnForm::Package { slot: form_slot, limits, .. } = &mut form {
+            *form_slot = slot.map(|slot| slot.0);
+            *limits = settings.shards.cgroup_root.as_ref().and_then(|_| Limits::of_builds(&settings.builds));
+        }
+        let target = GiveTarget::Org(slug.to_string());
+        if let Some(slot) = slot {
+            self.inner.shards.lend_job_slot(slot);
+        }
+        if let Err(error) = self.inner.privileged.give(target.clone(), slot.map_or(Owner::Router, Slot::owner)).await {
+            // The give back logs its own failure; the error of the give is the one that the caller gets.
+            let _ = self.give_back(&target, slot).await;
+            return Err(self.busy(slot, error));
+        }
+        let ran = self.run_form(slug, form).await;
+        let back = self.give_back(&target, slot).await;
+        ran?;
+        back
+    }
+
+    /// Names the build `key` with the hash `hash` for the org `slug` again (the restore of ruling 20), under the lock of
+    /// the sweep: true when the build is still there, false when the sweep deleted it (the caller builds again).
+    ///
+    /// # Errors
+    ///
+    /// A [`BuildError`] of the list or of the store.
+    pub async fn restore_build(&self, slug: &str, key: &str, hash: &str) -> Result<bool, BuildError> {
+        let inner = &self.inner;
+        let _sweep = inner.sweep.lock().await;
+        let Some(parsed) = BuildKey::parse(key) else { return Ok(false) };
+        if !inner.privileged.list_builds().await?.contains(&BuildName::Key(parsed)) {
+            return Ok(false);
+        }
+        inner.store.set_build(slug, key, hash).await?;
+        // The build that the org leaves gets its unnamed time at the next sweep.
+        inner.store.clear_unnamed(key).await?;
+        Ok(true)
+    }
+
+    /// Runs the child of `form` for the org `slug` to its end, with the hard time limit on the timer: `builds.seconds`
+    /// and [`KILL_GRACE`]. Gives the code of its JSON result when it fails.
+    async fn run_form(&self, slug: &str, form: SpawnForm) -> Result<(), BuildError> {
+        let inner = &self.inner;
+        let builds = &inner.settings.builds;
         // The spawn runs on its own task: a cancel in the middle of the exchange with the helper would close the
         // connection of the child, which gets only a stop. The kill guard is made with the handle and goes with it,
         // so a run that is cancelled before it takes the handle (the send fails, or the value stays in the channel
         // when the receiver drops) kills the build too.
+        let kind = form.kind();
         let (given, taken) = tokio::sync::oneshot::channel();
         let privileged = Arc::clone(&inner.privileged);
         ferrobase_spawn::spawn(async move {
@@ -462,7 +527,7 @@ impl Builds {
         });
         let (mut child, mut cancelled) = taken.await.map_err(|_| PrivError::Lost("the spawn of the build stopped".into()))??;
         let mut kill = inner.timer.sleep(Duration::from_secs(builds.seconds).saturating_add(KILL_GRACE));
-        self.event(BuildEvent::Running { slug: row.slug.clone() });
+        self.event(BuildEvent::Running { slug: slug.to_string() });
         let mut last = None;
         let mut lines_open = true;
         let mut killed = false;
@@ -479,9 +544,9 @@ impl Builds {
                 }
                 () = &mut kill, if !killed => {
                     killed = true;
-                    tracing::warn!(org = %row.slug, seconds = builds.seconds, "a build ran past its time limit; the router kills it");
+                    tracing::warn!(org = %slug, kind, seconds = builds.seconds, "a job ran past its time limit; the router kills it");
                     if let Err(error) = inner.privileged.signal(child.id, Sig::Kill).await {
-                        tracing::info!(org = %row.slug, error = %error, "the kill of a build did not go out: it ended");
+                        tracing::info!(org = %slug, kind, error = %error, "the kill of a job did not go out: it ended");
                     }
                 }
             }

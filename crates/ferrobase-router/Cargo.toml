@@ -39,6 +39,9 @@ ferrobase-log = { path = "../ferrobase-log" }
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 # `store.rs`: the random part of an org id.
 getrandom.workspace = true
+# `backups.rs`: `CronSpec::next_after` of `backup.schedule` (ruling 22); `create.rs` and `packages.rs`: the
+# `FERROBASE_*` name of a key (`Registry::env_name`).
+ferrobase-config = { path = "../ferrobase-config" }
 # The org name rule (ruling 24), also for the names of plans and apps.
 ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 ipnet.workspace = true

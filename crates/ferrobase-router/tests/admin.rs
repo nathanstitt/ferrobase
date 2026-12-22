@@ -187,7 +187,8 @@ async fn event_kinds(fixture: &Fixture, slug: &str) -> Vec<String> {
 }
 
 /// A1: each op through the CLI. Each op changes only the store (status, flag, plan, an event) and calls its hook once,
-/// after the change; `org create`, `org package` and `shard list` are `not_ready` and change nothing. Each wrong move
+/// after the change; `shard list` is `not_ready`, and a create of an app that router.toml does not have and a package
+/// operation of an org that is not active change nothing. Each wrong move
 /// is refused with no change and no hook (the twins of the moves that pass).
 #[tokio::test]
 async fn a1_each_op_through_the_cli() {
@@ -252,8 +253,10 @@ async fn a1_each_op_through_the_cli() {
     // The ops of later tasks, and the wrong moves: refused, with no change and no hook.
     let rows = fixture.rows().await;
     let calls = fixture.hooks.calls().len();
-    cli_refused(&root, &["org", "create", "new", "--plan", "small", "--app", "main", "--owner-email", "o@example.test"], "not_ready").await;
-    cli_refused(&root, &["org", "package", "beta", "install", "some-package"], "not_ready").await;
+    // Task 9: router.toml of the fixture has no app, and beta is not active.
+    cli_refused(&root, &["org", "create", "new", "--plan", "small", "--app", "main", "--owner-email", "o@example.test"], "unknown_app")
+        .await;
+    cli_refused(&root, &["org", "package", "beta", "install", "some-package"], "bad_status").await;
     cli_refused(&root, &["shard", "list"], "not_ready").await;
     cli_refused(&root, &["org", "resume", "acme"], "bad_status").await;
     cli_refused(&root, &["org", "suspend", "beta"], "bad_status").await;

@@ -2234,6 +2234,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "ferrobase-config",
  "ferrobase-data",
  "ferrobase-log",
  "ferrobase-router",

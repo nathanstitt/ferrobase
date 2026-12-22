@@ -630,6 +630,27 @@ impl Store {
         .await
     }
 
+    /// [`Store::start_operation`] with the note `detail` of its start (the old build of a package operation, which the
+    /// restore of ruling 20 needs). `detail` never holds a secret.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::start_operation`].
+    pub async fn start_operation_with(&self, org: &str, kind: &str, at: i64, detail: &str) -> Result<i64, StoreError> {
+        let (org, kind, detail) = (org.to_owned(), kind.to_owned(), detail.to_owned());
+        self.write(move |conn| {
+            let inserted = conn
+                .prepare_cached("INSERT INTO operations (org, kind, state, started_at, detail) VALUES (?1, ?2, ?3, ?4, ?5)")?
+                .execute(params![org, kind, OPERATION_STARTED, at, detail]);
+            match inserted {
+                Ok(_) => Ok(conn.last_insert_rowid()),
+                Err(error) if is_foreign_key_violation(&error) => Err(StoreError::UnknownOrg),
+                Err(error) => Err(StoreError::Sqlite(error)),
+            }
+        })
+        .await
+    }
+
     /// Ends the running operation `id` with the state `state` at `at`.
     ///
     /// # Errors
@@ -642,6 +663,32 @@ impl Store {
                 .prepare_cached("UPDATE operations SET state = ?2, ended_at = ?3, detail = ?4 WHERE id = ?1 AND ended_at IS NULL")?
                 .execute(params![id, state, at, detail])?;
             if changed == 1 { Ok(()) } else { Err(StoreError::UnknownOperation) }
+        })
+        .await
+    }
+
+    /// Each operation of the org `org` (an org id), in the order of their start.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn operations(&self, org: &str) -> Result<Vec<OperationRow>, StoreError> {
+        let org = org.to_owned();
+        self.read(move |conn| {
+            let mut statement = conn
+                .prepare_cached("SELECT id, org, kind, state, started_at, ended_at, detail FROM operations WHERE org = ?1 ORDER BY id")?;
+            let rows = statement.query_map(params![org], |row| {
+                Ok(OperationRow {
+                    id: row.get(0)?,
+                    org: row.get(1)?,
+                    kind: row.get(2)?,
+                    state: row.get(3)?,
+                    started_at: row.get(4)?,
+                    ended_at: row.get(5)?,
+                    detail: row.get(6)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
         .await
     }

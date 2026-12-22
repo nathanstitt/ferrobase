@@ -551,8 +551,16 @@ fn h5_the_build_form() {
     let ids = helper_ids(100_000, 10);
     let mut set = BTreeMap::new();
     set.insert("files.maxUploadMb".to_string(), "20".to_string());
-    let builds =
-        BuildsSettings { memory_mb: 900, seconds: 600, keep_days: 7, concurrency: 2, max_mb: 2048, pids: Some(300), cpu: Some(150) };
+    let builds = BuildsSettings {
+        memory_mb: 900,
+        seconds: 600,
+        keep_days: 7,
+        concurrency: 2,
+        max_mb: 2048,
+        copy_max_mb: 8192,
+        pids: Some(300),
+        cpu: Some(150),
+    };
     let limits = Limits::of_builds(&builds);
     assert_eq!(limits, Some(Limits { memory_mb: 900, pids: 300, cpu: 150 }), "the limits of BuildsSettings (ruling 49)");
     let form = SpawnForm::Build {
@@ -617,8 +625,16 @@ fn h5_the_package_form() {
     let ids = helper_ids(100_000, 10);
     let mut env = BTreeMap::new();
     env.insert("FERROBASE_PACKAGES_NPM_REGISTRY".to_string(), Hidden("https://npm.example".into()));
-    let builds =
-        BuildsSettings { memory_mb: 700, seconds: 600, keep_days: 7, concurrency: 2, max_mb: 2048, pids: Some(200), cpu: Some(100) };
+    let builds = BuildsSettings {
+        memory_mb: 700,
+        seconds: 600,
+        keep_days: 7,
+        concurrency: 2,
+        max_mb: 2048,
+        copy_max_mb: 8192,
+        pids: Some(200),
+        cpu: Some(100),
+    };
     let form = SpawnForm::Package {
         slug: "acme".into(),
         slot: Some(1),

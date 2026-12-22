@@ -298,6 +298,21 @@ pub fn child_spec(form: &SpawnForm, layout: &Layout, ids: &UidMap) -> Result<Chi
     Ok(ChildSpec { program: layout.ferrobase_bin.clone(), args, env, uid, cwd })
 }
 
+/// The check of a package form in the router, before it goes to `Privileged::spawn` (ruling 20, G8): the same checks
+/// as [`child_spec`] (the helper checks the form again). A form of another kind is `bad_name`.
+///
+/// # Errors
+///
+/// `bad_name` or `bad_path`, as [`child_spec`].
+pub fn check_package(form: &SpawnForm, root: &Path) -> Result<(), PrivError> {
+    if !matches!(form, SpawnForm::Package { .. }) {
+        return Err(bad(Code::BadName));
+    }
+    let layout = Layout { root: root.to_path_buf(), ferrobase_bin: PathBuf::new(), has_cgroup: form.limits().is_some() };
+    let ids = UidMap { root_uid: 0, router_uid: 0, router_gid: 0, range: None, own: None };
+    child_spec(form, &layout, &ids).map(drop)
+}
+
 /// The flags of a package form.
 struct PackageFlags<'a> {
     specs: &'a [String],

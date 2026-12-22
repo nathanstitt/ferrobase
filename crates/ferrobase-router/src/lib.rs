@@ -6,10 +6,12 @@
 //! `ferrobase-shard-protocol`.
 
 pub mod admin;
+pub mod backups;
 pub mod build_key;
 pub mod builds;
 pub mod cgroup;
 pub mod child;
+mod create;
 mod engine;
 pub mod fds;
 pub mod forms;
@@ -22,6 +24,7 @@ pub mod lifecycle;
 pub mod lines;
 pub mod lock;
 pub mod org_files;
+pub mod packages;
 pub mod place;
 pub mod private_temp;
 pub mod privileged;

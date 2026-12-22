@@ -287,8 +287,8 @@ struct EntryState {
 #[derive(Debug)]
 struct Entry {
     slug: String,
-    /// The org lock.
-    lock: tokio::sync::Mutex<()>,
+    /// The org lock; an [`OrgHold`] holds an owned guard of it.
+    lock: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<EntryState>,
     /// A new value after each change of the route.
     changed: watch::Sender<u64>,
@@ -385,6 +385,12 @@ impl std::fmt::Debug for Lifecycle {
 /// True when a request may reach the org of `row`: `active`, not hidden, not purged (ruling 13).
 fn routable(row: &OrgRow) -> bool {
     row.status == OrgStatus::Active && !row.hidden && !row.purged
+}
+
+/// True when an operation of the router can open the org of `row`: a create (`provisioning`) or a package operation
+/// (`active`), hidden or not.
+fn op_openable(row: &OrgRow) -> bool {
+    matches!(row.status, OrgStatus::Provisioning | OrgStatus::Active) && !row.purged
 }
 
 /// The code of a refusal of a shard.
@@ -709,12 +715,76 @@ impl AdminHooks for Lifecycle {
     }
 
     fn on_purge<'a>(&'a self, _org: &'a OrgRow) -> HookFuture<'a> {
-        // Task 9 deletes the directory; an archived org is closed already (its delete closed it).
+        // `OrgOps` (packages.rs) deletes the directory; an archived org is closed already (its delete closed it).
         Box::pin(std::future::ready(Ok(())))
     }
 
     fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
         Box::pin(self.plan_now(org))
+    }
+}
+
+/// The hold of one org for an operation of the router (rulings 20, 21 and 43): it holds the org lock until its drop,
+/// so no request opens the org, and each give of its directory runs under that lock. While the org is closed by
+/// [`OrgHold::close`], a request gets [`GetError::Unavailable`]; the drop of a hold that did not open the org again
+/// leaves it closed.
+pub struct OrgHold {
+    inner: Arc<Inner>,
+    entry: Arc<Entry>,
+    _org: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl std::fmt::Debug for OrgHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrgHold").field("slug", &self.entry.slug).finish_non_exhaustive()
+    }
+}
+
+impl Lifecycle {
+    /// Takes the org lock of `slug` for an operation; it waits while an open, a close or another hold of the org runs.
+    pub async fn hold(&self, slug: &str) -> OrgHold {
+        let entry = self.inner.entry(slug);
+        let org = Arc::clone(&entry.lock).lock_owned().await;
+        OrgHold { inner: Arc::clone(&self.inner), entry, _org: org }
+    }
+}
+
+impl OrgHold {
+    /// Closes the org (with the drain [`DRAIN`]) and gives its directory back to the router's uid; then requests get
+    /// [`GetError::Unavailable`] until [`OrgHold::open`] or the drop of the hold.
+    ///
+    /// # Errors
+    ///
+    /// A [`CloseError`]; [`CloseError::Stopped`] while the root helper is lost or recovers (the directory could stay
+    /// with a slot).
+    pub async fn close(&self) -> Result<(), CloseError> {
+        if self.inner.halted() {
+            return Err(CloseError::Stopped("the root helper is lost or recovers; try the operation again later".to_string()));
+        }
+        self.inner.close_locked(&self.entry, Only::Any).await?;
+        self.entry.set(Route::Busy);
+        Ok(())
+    }
+
+    /// Opens the org (also a `provisioning` one) and gives the handle of its shard: the operation sends its control
+    /// ops there (ruling 42).
+    ///
+    /// # Errors
+    ///
+    /// A [`GetError`] of the open.
+    pub async fn open(&self) -> Result<ShardHandle, GetError> {
+        let open = self.inner.open_locked(&self.entry, true).await?;
+        let handle = open.handle.clone();
+        self.inner.set_open(&self.entry, open);
+        Ok(handle)
+    }
+}
+
+impl Drop for OrgHold {
+    fn drop(&mut self) {
+        if matches!(self.entry.state().route, Route::Busy) {
+            self.entry.set(Route::Closed);
+        }
     }
 }
 
@@ -772,7 +842,7 @@ async fn run_open(inner: Arc<Inner>, entry: Arc<Entry>, attempt: u64) {
     if !matches!(entry.state().route, Route::Opening(current) if current == attempt) {
         return;
     }
-    match inner.open_locked(&entry).await {
+    match inner.open_locked(&entry, false).await {
         Ok(open) => inner.set_open(&entry, open),
         Err(error) => entry.fail(attempt, error),
     }
@@ -801,7 +871,7 @@ impl Inner {
         }
         .await;
         let opened = match built {
-            Ok(_) => self.open_locked(&entry).await.map_err(|error| HookError(format!("the open failed: {error}"))),
+            Ok(_) => self.open_locked(&entry, false).await.map_err(|error| HookError(format!("the open failed: {error}"))),
             Err(error) => Err(error),
         };
         match opened {
@@ -925,7 +995,7 @@ impl Inner {
         let entry = entries.entry(slug.to_string()).or_insert_with(|| {
             Arc::new(Entry {
                 slug: slug.to_string(),
-                lock: tokio::sync::Mutex::new(()),
+                lock: Arc::new(tokio::sync::Mutex::new(())),
                 state: Mutex::new(EntryState { route: Route::Closed, attempt: 0, failed: None, requests: 0, last_request_ms: i64::MIN }),
                 changed: watch::channel(0).0,
                 waiting: watch::channel(0).0,
@@ -975,8 +1045,9 @@ impl Inner {
         entry.set(Route::Open(open));
     }
 
-    /// The open of the org of `entry`; the caller holds the org lock.
-    async fn open_locked(&self, entry: &Entry) -> Result<OpenParts, GetError> {
+    /// The open of the org of `entry`; the caller holds the org lock. With `for_op` (an operation of the router, rulings
+    /// 20 and 21) a `provisioning` org and a hidden org open too.
+    async fn open_locked(&self, entry: &Entry, for_op: bool) -> Result<OpenParts, GetError> {
         let slug = entry.slug.as_str();
         if self.halted() {
             tracing::info!(org = %slug, "the root helper is lost or recovers; the org does not open now");
@@ -988,7 +1059,7 @@ impl Inner {
         }
         self.emit(|| LifeEvent::OpenStarts { slug: slug.to_string() });
         let row = match self.store.org_by_slug(slug).await {
-            Ok(Some(row)) if routable(&row) => row,
+            Ok(Some(row)) if routable(&row) || (for_op && op_openable(&row)) => row,
             Ok(_) => return Err(GetError::Unknown),
             Err(error) => {
                 tracing::error!(org = %slug, error = %error, "the store cannot read an org for its open");

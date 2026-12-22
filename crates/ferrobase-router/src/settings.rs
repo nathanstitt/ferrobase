@@ -69,6 +69,9 @@ pub const DEFAULT_BUILD_CONCURRENCY: usize = 2;
 /// The default of `builds.maxMb`: the largest sum of the file sizes of a build that the seal hashes, in MiB.
 pub const DEFAULT_BUILD_MAX_MB: u64 = 2048;
 
+/// The factor of `builds.maxMb` that gives the default of `builds.copyMaxMb` (B5).
+pub const COPY_MAX_MB_FACTOR: u64 = 4;
+
 /// The default of `shard.memoryMb` of the core, when `shards.memoryMb` and `shards.set` do not give it.
 pub const CORE_SHARD_MEMORY_MB: u64 = 8192;
 
@@ -222,6 +225,10 @@ pub struct BuildsSettings {
     /// `builds.maxMb`: the largest sum of the file sizes of a build, in MiB, at most `MAX_SEAL_MB`; the seal refuses a
     /// larger tree.
     pub max_mb: u64,
+    /// `builds.copyMaxMb`: the largest sum of the file sizes of the copy of a data directory before a package
+    /// operation, in MiB (B5); `builds.maxMb` × [`COPY_MAX_MB_FACTOR`] when absent. A larger directory refuses the
+    /// operation.
+    pub copy_max_mb: u64,
     /// `builds.pids`: `pids.max` of the cgroup of a job; `shards.pids` when absent.
     pub pids: Option<u64>,
     /// `builds.cpu`: `cpu.max` of the cgroup of a job, in percent of one CPU; `shards.cpu` when absent.
@@ -598,6 +605,7 @@ struct FileBuilds {
     keep_days: Option<u64>,
     concurrency: Option<usize>,
     max_mb: Option<u64>,
+    copy_max_mb: Option<u64>,
     pids: Option<u64>,
     cpu: Option<u32>,
 }
@@ -723,12 +731,14 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
 
 /// The table `[builds]` with its defaults: `pids` and `cpu` take the values of the shards when absent (ruling 49).
 fn builds_settings(file: FileBuilds, shards: &ShardsSettings) -> Result<BuildsSettings, SettingsError> {
+    let max_mb = at_most("builds.maxMb", positive("builds.maxMb", file.max_mb.unwrap_or(DEFAULT_BUILD_MAX_MB))?, MAX_SEAL_MB)?;
     Ok(BuildsSettings {
         memory_mb: positive("builds.memoryMb", file.memory_mb.unwrap_or(DEFAULT_BUILD_MEMORY_MB))?,
         seconds: positive("builds.seconds", file.seconds.unwrap_or(DEFAULT_BUILD_SECONDS))?,
         keep_days: positive("builds.keepDays", file.keep_days.unwrap_or(DEFAULT_BUILD_KEEP_DAYS))?,
         concurrency: positive("builds.concurrency", file.concurrency.unwrap_or(DEFAULT_BUILD_CONCURRENCY))?,
-        max_mb: at_most("builds.maxMb", positive("builds.maxMb", file.max_mb.unwrap_or(DEFAULT_BUILD_MAX_MB))?, MAX_SEAL_MB)?,
+        max_mb,
+        copy_max_mb: positive("builds.copyMaxMb", file.copy_max_mb.unwrap_or(max_mb.saturating_mul(COPY_MAX_MB_FACTOR)))?,
         pids: file.pids.map(|value| positive("builds.pids", value)).transpose()?.or(shards.pids),
         cpu: file.cpu.map(|value| positive("builds.cpu", value)).transpose()?.or(shards.cpu),
     })

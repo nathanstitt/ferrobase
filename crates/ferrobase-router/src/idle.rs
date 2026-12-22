@@ -18,11 +18,12 @@ use ferrobase_shard_protocol::{OrgReport, OrgState};
 use ferrobase_sync::time::{Every, Timer, TimerError, every};
 
 use crate::{
+    backups::{self, BACKUP_RETRY},
     lifecycle::Lifecycle,
     place::Placement,
     settings::RouterSettings,
     store::Store,
-    supervise::{ShardHandle, Shards},
+    supervise::{ShardHandle, Shards, client::ShardClient},
 };
 
 /// The time between two sweeps (ruling 15).
@@ -57,6 +58,9 @@ struct Inner {
     timer: Arc<dyn Timer>,
     /// The time on the timer since which each running shard (by generation) holds no org.
     empty_since: Mutex<HashMap<u64, i64>>,
+    /// The time on the timer before which the sweep does not try the backup (and the park) of an org again, after a
+    /// failed backup (ruling 22).
+    backup_retry: Mutex<HashMap<String, i64>>,
     #[cfg(feature = "test-support")]
     events: tokio::sync::broadcast::Sender<IdleEvent>,
     /// When set, the sweep waits for one permit after it read the reports of a shard (a test seam of K7).
@@ -106,6 +110,7 @@ impl Idle {
             settings,
             timer,
             empty_since: Mutex::new(HashMap::new()),
+            backup_retry: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             events: tokio::sync::broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
@@ -215,7 +220,9 @@ impl Idle {
             if i64::try_from(report.last_activity_ms).unwrap_or(i64::MAX) > before_ms {
                 continue;
             }
-            // Task 9 adds the backup before the park here (ruling 22).
+            if !self.backed_up(&client, &report.org, now_ms).await {
+                continue;
+            }
             match self.inner.lifecycle.park_idle(&report.org, handle.generation, before_ms).await {
                 Ok(true) => {
                     tracing::info!(org = %report.org, shard = %handle.name, idle_minutes, "an idle org was parked");
@@ -228,6 +235,49 @@ impl Idle {
             }
         }
         parked
+    }
+
+    /// The backup of the org `slug` before its park (ruling 22) through `client`: true when the park can go on. A
+    /// failed backup keeps the org open, with one `error` line, and the next try is after [`BACKUP_RETRY`].
+    async fn backed_up(&self, client: &ShardClient, slug: &str, now_ms: i64) -> bool {
+        if self.backup_retry().get(slug).is_some_and(|after| now_ms < *after) {
+            return false;
+        }
+        let row = match self.inner.store.org_by_slug(slug).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(org = %slug, error = %error, "the store cannot read an org for its backup");
+                return false;
+            }
+        };
+        let settings = Arc::clone(&self.inner.settings);
+        let schedule = ferrobase_spawn::spawn_blocking(move || backups::schedule_of(&row, &settings)).await;
+        let done = match schedule {
+            Ok(Ok(schedule)) => backups::before_close(client, slug, schedule.as_deref(), now_ms).await,
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(backups::BackupError::OrgFiles(error.to_string())),
+        };
+        match done {
+            Ok(done) => {
+                self.backup_retry().remove(slug);
+                if done == backups::BeforeClose::Done {
+                    tracing::info!(org = %slug, "the backup before the park of an idle org ran");
+                }
+                true
+            }
+            Err(error) => {
+                let retry_ms = i64::try_from(BACKUP_RETRY.as_millis()).unwrap_or(i64::MAX);
+                self.backup_retry().insert(slug.to_string(), now_ms.saturating_add(retry_ms));
+                tracing::error!(org = %slug, error = %error, retry_minutes = BACKUP_RETRY.as_secs() / 60, "the backup before the park of an idle org failed; the org stays open, and the sweep tries again later");
+                false
+            }
+        }
+    }
+
+    /// The times of the next backup tries.
+    fn backup_retry(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        self.inner.backup_retry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The `idleMinutes` of the plan of the org `slug`; `None` for 0 ("never park"), or when the org or its plan is

@@ -87,6 +87,29 @@ impl std::fmt::Debug for ControlAnswer {
     }
 }
 
+impl ControlAnswer {
+    /// The `result` of the answer of the control dispatch of the core (`{"ok": true, "result": …}`), or the `code` of
+    /// its `{"ok": false, "error": {code, message}}`. The shard answers both with a status of success. The error gives
+    /// the code only: its message is not read.
+    ///
+    /// # Errors
+    ///
+    /// The code of the error of the op; `bad_answer` for an answer that is neither form.
+    pub fn result(self) -> Result<serde_json::Value, String> {
+        let serde_json::Value::Object(mut answer) = self.0 else { return Err("bad_answer".to_string()) };
+        match answer.get("ok").and_then(serde_json::Value::as_bool) {
+            Some(true) => answer.remove("result").ok_or_else(|| "bad_answer".to_string()),
+            Some(false) => Err(answer
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("bad_answer")
+                .to_string()),
+            None => Err("bad_answer".to_string()),
+        }
+    }
+}
+
 /// The client of the config socket of one shard. Do not use it after the shard ended ([`super::ShardHandle::ended`]):
 /// a later shard can get the same socket path.
 #[derive(Clone)]

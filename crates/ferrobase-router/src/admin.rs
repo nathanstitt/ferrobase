@@ -43,7 +43,7 @@ use tokio::{
 use crate::{
     root::Root,
     settings::RouterSettings,
-    store::{EventRow, OrgChange, OrgRow, OrgStatus, Store, StoreError},
+    store::{EventRow, NewOrg, OrgChange, OrgRow, OrgStatus, Store, StoreError},
 };
 
 /// The path of the admin socket below the root (ruling 3).
@@ -240,7 +240,9 @@ pub struct AdminError {
 }
 
 impl AdminError {
-    fn new(code: &'static str, status: u16, message: impl Into<String>) -> AdminError {
+    /// An error with the fixed code `code`, the HTTP status `status` and the text `message` (no secret).
+    #[must_use]
+    pub fn new(code: &'static str, status: u16, message: impl Into<String>) -> AdminError {
         AdminError { code, status, message: message.into() }
     }
 
@@ -274,6 +276,28 @@ pub struct HookError(pub String);
 /// The future of a hook.
 pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<(), HookError>> + Send + 'a>>;
 
+/// The future of an op hook that gives a result: the result goes into the answer.
+pub type OpFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, AdminError>> + Send + 'a>>;
+
+/// The fields of `org package` (ruling 20): the closed list of its flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageOp {
+    /// The command.
+    pub command: PackageCommand,
+    /// The specs.
+    pub specs: Vec<String>,
+    /// `--grant`.
+    pub grants: Vec<String>,
+    /// `--grant-all`.
+    pub grant_all: bool,
+    /// `--dry-run`.
+    pub dry_run: bool,
+    /// `--allow-data-loss`.
+    pub allow_data_loss: bool,
+    /// `--files-gone`.
+    pub files_gone: bool,
+}
+
 /// The work of an op after its change of the store (ruling 51). Each hook gets the org row after the change, and is
 /// called once for each op that passes. A hook that fails does not undo the change of the store: the answer gives its
 /// error, and the org stays in its new status.
@@ -291,6 +315,18 @@ pub trait AdminHooks: Send + Sync {
     fn on_purge<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a>;
     /// After `org plan --now`: Task 6 closes the org, builds it with the new plan, and opens it.
     fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a>;
+    /// `org create` of the `provisioning` org `org` (ruling 21): the directories, the first build, the open and the
+    /// first superuser with the address `owner_email`. Gives the result of the owner (the one-time link). The op sets
+    /// `active` after it. By default `not_ready`.
+    fn on_create<'a>(&'a self, org: &'a OrgRow, owner_email: &'a str) -> OpFuture<'a> {
+        let _ = (org, owner_email);
+        Box::pin(std::future::ready(Err(AdminError::not_ready("org create"))))
+    }
+    /// `org package` of the `active` org `org` (ruling 20). By default `not_ready`.
+    fn on_package<'a>(&'a self, org: &'a OrgRow, op: &'a PackageOp) -> OpFuture<'a> {
+        let _ = (org, op);
+        Box::pin(std::future::ready(Err(AdminError::not_ready("org package"))))
+    }
 }
 
 /// The hooks of this part: each does nothing.
@@ -328,6 +364,7 @@ const PLAN_NOTE: &str = "the new plan applies at the next open of the org, after
 pub struct Admin {
     store: Store,
     plans: BTreeSet<String>,
+    apps: BTreeSet<String>,
     hooks: Arc<dyn AdminHooks>,
     timer: Arc<dyn Timer>,
     /// The lock of each slug that an op changes now (the lock of [`AdminHooks`]): the check, the change and the hook of
@@ -364,6 +401,7 @@ impl Admin {
         Ok(Admin {
             store,
             plans: settings.plans.keys().cloned().collect(),
+            apps: settings.app_dirs.keys().cloned().collect(),
             hooks,
             timer,
             locks: Mutex::new(HashMap::new()),
@@ -409,6 +447,17 @@ impl Admin {
         SlugLock { locks: &self.locks, slug: slug.to_owned(), guard: Some(guard) }
     }
 
+    /// Takes the lock of `slug` when no other op holds it; `None` else (a package operation is `busy`, ruling 20).
+    fn try_lock_slug(&self, slug: &str) -> Option<SlugLock<'_>> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(locks.entry(slug.to_owned()).or_default())
+        };
+        // A failed try means another op holds the entry: it stays for that op, which removes it at its end.
+        let guard = lock.try_lock_owned().ok();
+        Some(SlugLock { locks: &self.locks, slug: slug.to_owned(), guard: Some(guard?) })
+    }
+
     /// The slugs of the orgs whose purge a restart cut: the router goes on with each (Task 9).
     #[must_use]
     pub fn resume_purges(&self) -> &[String] {
@@ -423,8 +472,11 @@ impl Admin {
     /// `not_ready`, `hook_failed`, or a code of the store.
     pub async fn run(&self, op: AdminOp) -> Result<Value, AdminError> {
         match op {
-            AdminOp::OrgCreate { .. } => Err(AdminError::not_ready("org create")),
-            AdminOp::OrgPackage { .. } => Err(AdminError::not_ready("org package")),
+            AdminOp::OrgCreate { slug, plan, app, owner_email } => self.create(&slug, &plan, &app, &owner_email).await,
+            AdminOp::OrgPackage { slug, command, specs, grants, grant_all, dry_run, allow_data_loss, files_gone } => {
+                let op = PackageOp { command, specs, grants, grant_all, dry_run, allow_data_loss, files_gone };
+                self.package(&slug, &op).await
+            }
             AdminOp::ShardList => Err(AdminError::not_ready("shard list")),
             AdminOp::OrgList => {
                 let orgs: Vec<Value> = self.store.orgs().await?.iter().map(org_view).collect();
@@ -467,6 +519,42 @@ impl Admin {
             }
             AdminOp::OrgPlan { slug, plan, now } => self.set_plan(&slug, &plan, now).await,
         }
+    }
+
+    /// `org create` (ruling 21): the `provisioning` row, the hook `on_create`, then `active`. A create that stopped half
+    /// way (a `provisioning` org of the same plan and app) runs again with the same slug.
+    async fn create(&self, slug: &str, plan: &str, app: &str, owner_email: &str) -> Result<Value, AdminError> {
+        if !self.plans.contains(plan) {
+            return Err(AdminError::new("unknown_plan", 400, format!("router.toml has no plan {plan}")));
+        }
+        if !self.apps.contains(app) {
+            return Err(AdminError::new("unknown_app", 400, format!("router.toml has no app {app}")));
+        }
+        let _lock = self.lock_slug(slug).await;
+        let org = match self.store.org_by_slug(slug).await? {
+            None => {
+                let new = NewOrg { slug: slug.to_owned(), plan: plan.to_owned(), app: app.to_owned(), hidden: false };
+                self.store.create_org(new, self.timer.now_ms()).await?
+            }
+            Some(row) if row.status == OrgStatus::Provisioning && !row.purged && row.plan == plan && row.app == app => row,
+            Some(_) => return Err(StoreError::SlugTaken.into()),
+        };
+        let owner = self.hooks.on_create(&org, owner_email).await?;
+        self.store.change_org(slug, OrgChange::Status(OrgStatus::Active), "created", self.timer.now_ms(), None).await?;
+        Ok(json!({ "org": org_view(&self.org(slug).await?), "owner": owner }))
+    }
+
+    /// `org package` (ruling 20) of an `active` org: `busy` while another op on the slug runs.
+    async fn package(&self, slug: &str, op: &PackageOp) -> Result<Value, AdminError> {
+        let Some(_lock) = self.try_lock_slug(slug) else {
+            return Err(AdminError::new("busy", 409, format!("an operation of the org {slug} runs; try again after it")));
+        };
+        let org = self.org(slug).await?;
+        if org.purged || org.status != OrgStatus::Active {
+            return Err(AdminError::bad_status(&org, "org package", "active"));
+        }
+        let operation = self.hooks.on_package(&org, op).await?;
+        Ok(json!({ "org": org_view(&self.org(slug).await?), "operation": operation }))
     }
 
     /// The org `slug`.

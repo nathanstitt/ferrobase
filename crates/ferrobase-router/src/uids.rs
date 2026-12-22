@@ -471,7 +471,10 @@ pub fn give(root: &OwnedFd, target: &GiveTarget, to: Owner, ids: &UidMap) -> Res
     let (uid, gid) = ids.effective(ids.ids_of(to)?);
     let run_dir_slot = matches!((target, to), (GiveTarget::RunDir(..), Owner::Slot(_))) && ids.range.is_some();
     let (target_gid, mode) = if run_dir_slot { (ids.effective((uid, ids.router_gid)).1, RUN_DIR_SLOT_MODE) } else { (gid, TARGET_MODE) };
-    if matches!((target, to), (GiveTarget::RunDir(..), Owner::Router)) {
+    // An org tree also gets its sockets removed (plan 9-2, Task 9): a shard that ended with no clean close of the org
+    // leaves the control socket of the core (`<data>/control.sock`), and the walk refuses a socket, so the org could
+    // never open again. A socket is no data: the next open binds it again.
+    if matches!((target, to), (GiveTarget::RunDir(..) | GiveTarget::Org(_), Owner::Router)) {
         remove_sockets(&reach(root, &target.components()?, ids)?, ids, 0)?;
     }
     let entries = plan(root, target, ids)?;
