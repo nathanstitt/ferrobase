@@ -343,11 +343,18 @@ impl Builds {
         back?;
         let old = row.build_key.as_deref().and_then(BuildKey::parse);
         inner.store.set_build(&row.slug, sealed.key.as_str(), &hash.0).await?;
-        // The build is named now. A failed record only moves a delete later: the next sweep records what it sees.
-        if let Some(old) = old.filter(|old| *old != sealed.key)
-            && let Err(error) = inner.store.mark_unnamed(old.as_str(), inner.timer.now_ms()).await
-        {
-            tracing::warn!(build = %old, error = %error, "the time since which a build is unnamed cannot be recorded");
+        // The build is named now. The old build is unnamed only when no other org names it: else its `keepDays` would
+        // run from this time and not from the time that its last org leaves it (fix round 3). A failed record only
+        // moves a delete later: the next sweep records what it sees.
+        if let Some(old) = old.filter(|old| *old != sealed.key) {
+            let marked = match inner.store.orgs().await {
+                Ok(rows) if rows.iter().any(|other| other.build_key.as_deref() == Some(old.as_str())) => Ok(()),
+                Ok(_) => inner.store.mark_unnamed(old.as_str(), inner.timer.now_ms()).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = marked {
+                tracing::warn!(build = %old, error = %error, "the time since which a build is unnamed cannot be recorded");
+            }
         }
         if let Err(error) = inner.store.clear_unnamed(sealed.key.as_str()).await {
             tracing::warn!(build = %sealed.key, error = %error, "the record of a build that is named again cannot be removed");

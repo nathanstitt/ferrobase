@@ -519,12 +519,25 @@ struct SealBounds {
     max_bytes: u64,
     bytes: u64,
     max_entries: usize,
+    /// The names that the listings of the tree gave so far (each entry of the tree once, at its listing).
+    listed: usize,
 }
 
 impl SealBounds {
     /// The bounds of a seal with `builds.maxMb` = `max_mb` and at most `max_entries` entries.
     fn of(max_mb: u64, max_entries: usize) -> SealBounds {
-        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0, max_entries }
+        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0, max_entries, listed: 0 }
+    }
+
+    /// The names of the directory `dir`, read with the room that the entry bound leaves for the whole tree; `limit` when
+    /// the directory has more. The read stops at the bound, so no listing holds more names than the bound.
+    fn list(&mut self, dir: &OwnedFd) -> Result<Vec<std::ffi::CString>, PrivError> {
+        let room = self.max_entries.saturating_sub(self.listed);
+        let Some(names) = fsat::names_at_most(dir, room).map_err(|error| io_code("sealBuild", &error))? else {
+            return Err(PrivError::Code(Code::Limit));
+        };
+        self.listed = self.listed.saturating_add(names.len());
+        Ok(names)
     }
 
     /// Adds a file of `size` bytes; `limit` when the sum passes the bound.
@@ -585,12 +598,9 @@ fn seal_tree(
     }
     fsat::chown_fd(dir, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
     fsat::chmod_fd(dir, 0o555).map_err(|error| io_code("sealBuild", &error))?;
-    // The read of the names stops at the bound: a directory with very many names is refused before it fills memory.
-    let room = bounds.max_entries.saturating_sub(entries.len());
-    let Some(names) = fsat::names_at_most(dir, room).map_err(|error| io_code("sealBuild", &error))? else {
-        return Err(PrivError::Code(Code::Limit));
-    };
-    for name in names {
+    // The bound counts the names of the whole tree, also those of the directories above that are not done yet (fix
+    // round 3): a tree of many levels cannot hold the bound at each level.
+    for name in bounds.list(dir)? {
         let name = fsat::os(&name);
         let Some(found) = fsat::facts_at(dir, name).map_err(|error| io_code("sealBuild", &error))? else { continue };
         let path = joined_path(prefix, name);

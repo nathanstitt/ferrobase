@@ -813,21 +813,63 @@ async fn b15_the_seal_stops_at_the_entry_bound() {
     let world = World::start(Setup::new(Mode::Direct)).await;
     let direct = Direct::with(&world.root, &world.settings.ferrobase_bin, None, Arc::clone(&world.timer)).unwrap().with_seal_entries(10);
     let direct = Privileged::Direct(direct);
-    for (n, files, sealed) in [(1, 10, false), (2, 9, true)] {
+    // (n, files at the top, files in the directory `d`, sealed): the bound counts the entries of the whole tree, so 11
+    // entries on two levels are refused too (fix round 3), and exactly 10 seal.
+    for (n, top, below, sealed) in
+        [(1, 10, 0, false), (2, 9, 0, true), (3, 0, 9, false), (4, 0, 8, true), (5, 4, 5, false), (6, 4, 4, true)]
+    {
         direct.make_build_dir(n, 0).await.unwrap();
         let dir = world.root.join("builds").join(format!("tmp-{n}"));
         std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {"n": n}}).to_string()).unwrap();
-        for i in 0..files {
+        for i in 0..top {
             std::fs::write(dir.join(format!("f{i}")), format!("{i}")).unwrap();
+        }
+        let mut entries = 1 + top;
+        if below > 0 {
+            std::fs::create_dir(dir.join("d")).unwrap();
+            for i in 0..below {
+                std::fs::write(dir.join("d").join(format!("g{i}")), format!("{i}")).unwrap();
+            }
+            entries += 1 + below;
         }
         let result = direct.seal_build(n, world.settings.builds.max_mb).await;
         if sealed {
+            assert_eq!(entries, 10);
             result.unwrap();
         } else {
-            assert!(matches!(result, Err(PrivError::Code(Code::Limit))), "{} entries: {result:?}", files + 1);
+            assert_eq!(entries, 11);
+            assert!(matches!(result, Err(PrivError::Code(Code::Limit))), "tmp-{n}, {entries} entries: {result:?}");
             direct.delete_build(BuildName::Tmp(n)).await.unwrap();
         }
     }
+}
+
+/// B16 (fix round 3): a build that another org still names is not marked unnamed when one org leaves it, so its
+/// `keepDays` run from the time that the last org leaves it. The twin: it goes `keepDays` after that time.
+#[tokio::test]
+async fn b16_a_build_that_another_org_names_is_not_unnamed() {
+    let world = World::start(Setup { builds: "keepDays = 2", ..Setup::new(Mode::Direct) }).await;
+    world.org("acme").await;
+    world.org("beta").await;
+    let shared = world.build("acme").await.unwrap();
+    assert_eq!(world.build("beta").await.unwrap(), shared, "equal builds share a key");
+    world.inputs("acme", &json!({"v": "acme"}));
+    let acme = world.build("acme").await.unwrap();
+    assert_eq!(world.store.unnamed_builds().await.unwrap(), std::collections::BTreeMap::new(), "beta still names it");
+
+    let day = i64::try_from(Duration::from_secs(24 * 60 * 60).as_millis()).unwrap();
+    world.clock.set(world.clock.now_ms() + day);
+    let left_at = world.clock.now_ms();
+    world.inputs("beta", &json!({"v": "beta"}));
+    let beta = world.build("beta").await.unwrap();
+    let marked: Vec<(String, i64)> = world.store.unnamed_builds().await.unwrap().into_iter().collect();
+    assert_eq!(marked, vec![(shared.to_string(), left_at)], "unnamed from the time the last org left it");
+
+    world.clock.set(left_at + 2 * day - 1);
+    assert_eq!(world.builds.sweep(world.clock.now_ms()).await.unwrap(), Vec::<BuildKey>::new(), "not before keepDays");
+    world.clock.set(left_at + 2 * day);
+    assert_eq!(world.builds.sweep(world.clock.now_ms()).await.unwrap(), vec![shared]);
+    assert_eq!(world.build_dirs(), [acme.to_string(), beta.to_string()].into_iter().collect());
 }
 
 /// B11 (fix round 1, I1): the hash of a file of a seal reads exactly the size of the lock: a file that gives more bytes
