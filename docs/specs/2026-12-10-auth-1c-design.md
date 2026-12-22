@@ -189,6 +189,30 @@ Sub-project 3 gives package server code raw SQL on the writer. That code is full
 - No user changes the own role, the own `disabled` or the own `superuser` through a route.
 - An API token can call the admin routes only with the scope `admin` (section 22).
 
+## 6a. A deleted user (2026-12-22)
+
+Owner decision 2026-12-22: a user delete no longer removes the `users` row. Other rows point to users (audit actors, authors, mail senders), and a removed row breaks them. A delete puts the row in the state "deleted". Plan: `docs/plans/2026-12-22-user-deleted-state.md`. Items marked (Q) wait for the owner's answer; the plan lists the questions.
+
+**The field.** `users` gets the built-in field `deleted` (bool, required, default false) (Q1). Each signed-in user reads it, as `id` and `name`, so a client shows "Alice (deleted)" and a member picker leaves the row out. It is a guarded column (section 5.5): outside the auth scope no statement changes it. A core migration (`0007_users_deleted.sql`, or the next free number at the merge) adds the column with `ALTER TABLE ADD COLUMN`.
+
+**What a delete does.** R44, the control socket op `user.delete` and the CLI `auth delete-user` do one system write in the auth scope:
+
+- `users`: `deleted` true, `disabled` true, `superuser` false, `role` the empty text (no power: `check_role` never gives it, so no role rule and no manager list matches it), `email` and `username` null (Q2), `email_verified` false. `id` and `name` stay.
+- The rows of the user in `group_members` and `app_passwords` are deleted in the same batch. The deletes are captured, so subscribers get them; the trigger `app_passwords_revoke` revokes each secret.
+- The trigger `users_auth_change_deleted` (`AFTER UPDATE OF deleted`, false to true) does what `users_auth_change_delete` does for a row delete: one `_auth_changes` row of kind `deleted`; a delete of the user's rows in each "cascade" table of section 5.2 (`_credentials`, so the address and the username are free at once; `_auth_tokens`, so each invite, reset, verify and email-change link ends; `_pending`, `_otp`, `_totp`, `_recovery_codes`, `_api_tokens`, `_oauth_identities`, `_push_devices`); and the clear of the refresh secrets in `_sessions`. The op ends the sessions in its transaction, as before (section 29a). The test that lists each private table with a `user` column checks both triggers. Ferrobase has no passkeys and no OAuth grants today; a later table of either goes into both triggers through that test.
+- Because `disabled` becomes true, each existing check of `disabled` refuses the user: sign-in, refresh, `hello`, bearer routes, Basic auth, API tokens, impersonation (actor and target), push targets, `manager_ids`, the OTP and the reset by mail. The last-superuser and last-owner triggers fire on the change of `disabled`, `superuser` and `role`, so the last enabled superuser and the last owner cannot be deleted (`last_superuser`, `last_owner`), as before.
+- The event `user.deleted` keeps `{email}`: the address before the delete, for the superuser's log (R48).
+
+**Deleted is final.** The trigger `users_deleted_final` (`BEFORE UPDATE`) aborts with `user_deleted` when the old row has `deleted` true and the new row changes `deleted`, `disabled`, `superuser`, `role`, `email` or `username`, on each path, the auth scope included. Only `name` and the app's extra fields can change (Q4 asks about an erase of the name). Each admin op on a deleted user (R41, R42, R43, R44 again, R45, R46, R47, impersonation, the `user.*` socket ops) answers `not_found`; `resolve_user` does not find a deleted row by id or by address. R40 with the id of a deleted user is `conflict`; the client makes a new id. The same address can be invited again at once, as a new user with a new id.
+
+**Removal of the row.** A statement of server code outside the auth scope cannot delete a `users` row (Q3): the trigger `users_no_raw_delete` (`BEFORE DELETE`, `ferrobase_auth_scope() = 0`) aborts with `user_delete_refused`. In the scope only the op `user.purge` deletes a row, and only a row that is deleted already (`not_deleted` otherwise). The foreign keys of the app then act as before. Its callers are the seeds (below), and an operator command if the owner wants one (Q4).
+
+**Seeds.** `ctx.users.delete` and the seed clean-up keep a true removal: one transaction puts the state "deleted", then a second purges the row. A seed rerun makes the user again with the id that comes from the address, and a kept row would hold that id. When `ctx.users.create` finds its id held by a deleted row that the same package and environment seeded, it purges that row first. A deleted row that another package or environment seeded is `seed_user_seeded_by_other`; one that no seed made is `seed_user_deleted`. `ctx.users.list` leaves out deleted rows.
+
+**Lists.** R39 leaves out deleted rows. A superuser gets them with `?deleted=true`, with `state: "deleted"` (before `disabled`). `manager_ids`, the push targets and the owner warning read `disabled = 0`, which leaves deleted users out. The DAV trim of a gone user (`ferrobase-pkg-dav`, `trim.rs`) also takes a deleted user. A package that lists members reads `deleted` from `users`.
+
+**Read rules.** The row read rule of `users` does not change: each signed-in user reads `id`, `name` and `deleted` of a deleted row, for history. The private fields keep the rule "the user, or a manager"; on a deleted row they hold no secret (`email` and `username` null, `role` empty). A deleted user has no credential, session, token or identity, so no rule ever runs with that user as `user`, and a membership row of a package never grants that user anything. Package rows that name the user stay; Q5 asks about a clean-up event for packages.
+
 ## 7. Tokens
 
 | Token | Form | Life | Stored |
@@ -678,7 +702,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - R19 lets the app's accept page show the address and the methods. R20 sets the name and the password, deletes the token, and signs the user in. It sets `email_verified` only when the invite was sent by mail to the user's own address (`sendMail: true` and no `sendTo`); see question 5. The MFA policy applies (section 19): with "require MFA", R20 answers a pending step for enrolment.
 - An invite can be accepted with a provider in place of a password (section 20). Such a user has no password until the user sets one with R12.
 - R41 makes a new token and ends the old one. `sendTo` sends the mail to another address and does not change the user's address. R42 ends the token; the user row stays, and a manager can delete it with R44.
-- A deleted user never comes back. An invite token is a row with a foreign key to the user, so the delete removes it. R40 with the id of a deleted user makes a new user, and the tombstone keeps the row version above the old one (spec 2b).
+- A deleted user never comes back (section 6a). The delete removes each invite token of the user. The row stays in the state "deleted", so R40 with its id is `conflict`; the address can be invited again with a new id.
 
 ### 16.2 First-run setup (D20)
 
@@ -1305,7 +1329,7 @@ Two more facts, not numbers of those sources:
 | Refresh-token reuse | That session | 4003 | | | The event `session.reuse` |
 | The idle or absolute limit | That session | 4003 at the next trim (at most 1 hour late); a refresh is refused at once | | | |
 | User disabled (R43, the control socket, the CLI) | Each session of the user, also impersonation on and by the user | 4003, also the sockets of API tokens | All end | Revoked, by the trigger on each path (review 28, item 2): a re-enable does not bring them back | A refresh is refused |
-| User deleted (R44, the control socket, the CLI) | All end; the rows stay as ended | 4003 | Deleted | Deleted | The foreign keys of the app decide its rows |
+| User deleted (R44, the control socket, the CLI) | All end; the rows stay as ended | 4003 | Deleted | Deleted | The `users` row stays as "deleted" (section 6a); its `group_members` and `app_passwords` rows go; other rows of the app stay |
 | Role change (R43, the control socket, the CLI) | Stay | 4004: the client connects again; the new `hello` reads the new role; each subscription takes a snapshot | | Their sockets also get 4004 | |
 | `superuser` removed | Stay; each impersonation session that the user started ends | 4003 for the impersonation sockets | | `admin` tokens are refused | |
 | MFA reset by a manager (R46) or the CLI | Each session of the user | 4003 | All end | Stay | A notice mail |
