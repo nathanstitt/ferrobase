@@ -55,6 +55,51 @@ pub struct UpdateScan {
     pub structs: u64,
 }
 
+impl UpdateScan {
+    /// The number of delete ranges of all clients. The apply weight of ruling 32 counts each at 16 bytes (fix round 3,
+    /// M3), so an update of many delete ranges and few structs does not weigh near 0.
+    #[must_use]
+    pub fn delete_ranges(&self) -> u64 {
+        self.deletes.iter().map(|(_, ranges)| u64::try_from(ranges.len()).unwrap_or(u64::MAX)).fold(0, u64::saturating_add)
+    }
+}
+
+/// An update with its own scan. Only [`ScannedUpdate::new`] makes one, from the bytes, so the scan that
+/// [`apply_with_roots`](crate::apply_with_roots) reads is always the scan of the bytes that it applies:
+///
+/// ```compile_fail
+/// use ferrobase_yjs::{ScannedUpdate, UpdateScan};
+/// // The fields are private: a scan of another update cannot be put with these bytes.
+/// let mixed = ScannedUpdate { update: &[0, 0], scan: UpdateScan::default() };
+/// ```
+#[derive(Debug, Clone)]
+pub struct ScannedUpdate<'a> {
+    update: &'a [u8],
+    scan: UpdateScan,
+}
+
+impl<'a> ScannedUpdate<'a> {
+    /// Scans `update` with [`scan_update`] under `limits`.
+    ///
+    /// # Errors
+    /// As [`scan_update`].
+    pub fn new(update: &'a [u8], limits: &ReadLimits) -> Result<ScannedUpdate<'a>, DocError> {
+        Ok(ScannedUpdate { update, scan: scan_update(update, limits)? })
+    }
+
+    /// The bytes of the update.
+    #[must_use]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.update
+    }
+
+    /// The scan of the bytes.
+    #[must_use]
+    pub fn scan(&self) -> &UpdateScan {
+        &self.scan
+    }
+}
+
 /// A reader of the bytes of an update. Each read refuses what the grammar refuses.
 struct Wire<'a> {
     bytes: &'a [u8],

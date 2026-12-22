@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::Extractor;
 use ferrobase_yjs::{
-    Awareness, DocError, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_ID_END, SERVER_ID_MIN, ServerEdit, UpdateScan, YDoc, apply_with_roots,
-    extract_text, has_new_blocks_of, has_new_deletes_of, restore_update, scan_update, server_client_id, touches_protected,
+    AppliedUpdate, Awareness, DocError, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_ID_END, SERVER_ID_MIN, ScannedUpdate, ServerEdit,
+    UpdateScan, YDoc, apply_with_roots, extract_text, has_new_blocks_of, has_new_deletes_of, restore_update, scan_update, server_client_id,
+    touches_protected,
 };
 use y_octo::{Any, DeleteSet, Doc, IncomingUpdate, JwstCodecResult, Origin, StateVector, TextAttributes, TextDeltaOp, Value, XMLText};
 use y_octo_core::CodecError;
@@ -31,9 +32,14 @@ fn scan(update: &[u8]) -> Result<UpdateScan, DocError> {
     scan_update(update, &PRODUCTION_READ_LIMITS)
 }
 
+/// Scans `update` with the production limits and applies it with roots.
+fn roots_apply(doc: &YDoc, update: &[u8]) -> Result<AppliedUpdate, DocError> {
+    apply_with_roots(doc, &ScannedUpdate::new(update, &PRODUCTION_READ_LIMITS)?)
+}
+
 /// Applies `update` with roots, asserts that nothing waits as pending, and gives the changed roots.
 fn applied(doc: &YDoc, update: &[u8]) -> BTreeSet<String> {
-    let result = ok(apply_with_roots(doc, update));
+    let result = ok(roots_apply(doc, update));
     assert!(!result.pending, "pending after the apply: {:?}", result.roots);
     result.roots
 }
@@ -1296,16 +1302,16 @@ fn a_pending_update_is_reported() {
     let base = changes(&b, |doc| doc.get_or_create_map("clientAuthors")?.insert("1".to_string(), Value::Any(Any::True)));
     let fresh = || ok(YDoc::load(SERVER_CLIENT_ID, Some(&base), &[]));
 
-    let waiting = ok(apply_with_roots(&fresh(), &wire(&[(9, 0, vec![after(8, (5, 1), &[1, 121])])], &[])));
+    let waiting = ok(roots_apply(&fresh(), &wire(&[(9, 0, vec![after(8, (5, 1), &[1, 121])])], &[])));
     assert!(waiting.pending, "a struct after a missing clock");
     assert!(waiting.roots.is_empty(), "{:?}", waiting.roots);
-    let held = ok(apply_with_roots(&fresh(), &wire(&[(9, 0, vec![after(8, (5, 0), &[1, 121])])], &[])));
+    let held = ok(roots_apply(&fresh(), &wire(&[(9, 0, vec![after(8, (5, 0), &[1, 121])])], &[])));
     assert!(!held.pending, "a struct after a held clock");
     assert!(touches_protected(&held.roots, &protected), "{:?}", held.roots);
 
-    let waiting = ok(apply_with_roots(&fresh(), &wire(&[], &[(5, vec![(1, 1)])])));
+    let waiting = ok(roots_apply(&fresh(), &wire(&[], &[(5, vec![(1, 1)])])));
     assert!(waiting.pending, "a delete of a missing clock");
-    let held = ok(apply_with_roots(&fresh(), &wire(&[], &[(5, vec![(0, 1)])])));
+    let held = ok(roots_apply(&fresh(), &wire(&[], &[(5, vec![(0, 1)])])));
     assert!(!held.pending, "a delete of a held clock");
     assert_eq!(held.roots, names(&["clientAuthors"]));
 }
@@ -1319,15 +1325,29 @@ fn pending_is_only_what_this_apply_added() {
     let base = changes(&b, |doc| doc.get_or_create_map("clientAuthors")?.insert("1".to_string(), Value::Any(Any::True)));
     let doc = ok(YDoc::load(SERVER_CLIENT_ID, Some(&base), &[]));
     // The origin (6, 0) never comes: the struct stays pending.
-    assert!(ok(apply_with_roots(&doc, &wire(&[(9, 0, vec![after(8, (6, 0), &[1, 121])])], &[]))).pending);
+    assert!(ok(roots_apply(&doc, &wire(&[(9, 0, vec![after(8, (6, 0), &[1, 121])])], &[]))).pending);
 
     let honest = changes(&b, |peer_doc| peer_doc.get_or_create_text("t")?.insert(0, "x"));
-    let result = ok(apply_with_roots(&doc, &honest));
+    let result = ok(roots_apply(&doc, &honest));
     assert!(!result.pending, "an honest update after earlier pending content");
     assert_eq!(result.roots, names(&["t"]));
 
-    assert!(ok(apply_with_roots(&doc, &wire(&[(10, 0, vec![after(8, (7, 0), &[1, 121])])], &[]))).pending, "a new gap");
-    assert!(ok(apply_with_roots(&doc, &wire(&[], &[(7, vec![(0, 1)])]))).pending, "a delete of a missing clock");
+    assert!(ok(roots_apply(&doc, &wire(&[(10, 0, vec![after(8, (7, 0), &[1, 121])])], &[]))).pending, "a new gap");
+    assert!(ok(roots_apply(&doc, &wire(&[], &[(7, vec![(0, 1)])]))).pending, "a delete of a missing clock");
+}
+
+/// Fix round 3, M3: a `ScannedUpdate` holds its bytes with their own scan (the doc test of `ScannedUpdate` shows that
+/// no caller can pair bytes with another scan), and `delete_ranges` counts the ranges of all clients for the weight.
+#[test]
+fn a_scanned_update_holds_the_scan_of_its_bytes() {
+    let update = wire(&[gcs(7, 3)], &[(7, vec![(0, 1), (2, 1)]), (8, vec![(5, 1)])]);
+    let scanned = ok(ScannedUpdate::new(&update, &PRODUCTION_READ_LIMITS));
+    assert_eq!(scanned.bytes(), update.as_slice());
+    assert_eq!(scanned.scan(), &ok(scan(&update)));
+    assert_eq!(scanned.scan().delete_ranges(), 3);
+    assert_eq!(scanned.scan().structs, 3);
+    let two_structs = ReadLimits { max_structs: 2, ..PRODUCTION_READ_LIMITS };
+    assert!(matches!(ScannedUpdate::new(&update, &two_structs), Err(DocError::InvalidUpdate)), "the scan's limits");
 }
 
 /// I3: a connection introduces at most 8 awareness ids; the entries of more new ids are dropped (the lowest ids are

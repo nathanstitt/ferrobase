@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use y_octo::{StateVector, TypeIdentity};
 
 use crate::doc::{DocError, YDoc};
-use crate::server_id::{UpdateScan, scan_update};
+use crate::server_id::{ScannedUpdate, UpdateScan};
 
 /// What an apply with roots found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -31,13 +31,14 @@ pub struct AppliedUpdate {
 
 /// Applies `update` (as [`YDoc::apply`]) and returns the names of the root types that it changed (spec 11.2 step 3):
 /// each root that holds a changed type, also when the change is inside a nested type of the root. It also tells
-/// whether structs or delete ranges of this update wait as pending after the apply. It scans the update first
-/// ([`scan_update`] with the document's read limits).
+/// whether structs or delete ranges of this update wait as pending after the apply. It reads the caller's scan of the
+/// update (one scan for each apply, fix round 3, M3); a [`ScannedUpdate`] holds the bytes with their own scan, so the
+/// scan of another update cannot be passed.
 ///
 /// # Errors
-/// As [`scan_update`] and [`YDoc::apply`].
-pub fn apply_with_roots(doc: &YDoc, update: &[u8]) -> Result<AppliedUpdate, DocError> {
-    let scan = scan_update(update, doc.limits())?;
+/// As [`YDoc::apply`].
+pub fn apply_with_roots(doc: &YDoc, update: &ScannedUpdate<'_>) -> Result<AppliedUpdate, DocError> {
+    let (bytes, scan) = (update.bytes(), update.scan());
     doc.run(DocError::InvalidUpdate, |inner| {
         let roots: Arc<Mutex<BTreeSet<String>>> = Arc::default();
         let sink = Arc::clone(&roots);
@@ -52,11 +53,11 @@ pub fn apply_with_roots(doc: &YDoc, update: &[u8]) -> Result<AppliedUpdate, DocE
         });
         // y-octo delivers the events of a commit on this thread when the apply lets its store lock go, so each event
         // of the apply has come when it returns.
-        let applied = doc.apply_client_update(inner, update);
+        let applied = doc.apply_client_update(inner, bytes);
         drop(subscription);
         applied?;
         let roots = std::mem::take(&mut *roots.lock().unwrap_or_else(PoisonError::into_inner));
-        Ok(AppliedUpdate { roots, pending: left_pending(&scan, &inner.get_state_vector()) })
+        Ok(AppliedUpdate { roots, pending: left_pending(scan, &inner.get_state_vector()) })
     })
 }
 

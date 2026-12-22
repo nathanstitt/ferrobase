@@ -24,4 +24,6 @@ pub use extract::extract_text;
 pub use limits::{INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, ReadLimits};
 pub use restore::restore_update;
 pub use roots::{AppliedUpdate, apply_with_roots, touches_protected};
-pub use server_id::{SERVER_ID_END, SERVER_ID_MIN, UpdateScan, has_new_blocks_of, has_new_deletes_of, scan_update, server_client_id};
+pub use server_id::{
+    SERVER_ID_END, SERVER_ID_MIN, ScannedUpdate, UpdateScan, has_new_blocks_of, has_new_deletes_of, scan_update, server_client_id,
+};
