@@ -187,6 +187,7 @@ fn needs_worklets_takes_app_code_and_the_worklets_packages() {
 #[test]
 fn needs_worklets_takes_a_package_that_ships_worklets() {
     assert!(needs_worklets_for_tests("/a/node_modules/other/index.js", "function f(){'worklet'}"));
+    assert!(needs_worklets_for_tests("/a/node_modules/other/index.js", "require('react-native-reanimated')"));
     assert!(needs_worklets_for_tests(
         "/a/node_modules/react-native-gesture-handler/src/handlers/gestures/panGesture.ts",
         "function c(){ 'worklet'; }"
@@ -854,6 +855,11 @@ fn the_production_text_of_each_step_is_unchanged() {
     for (id, code) in [("app/w.js", "function f(){'worklet';return 1}\nexport { f }\n"), ("app/b.js", BOUND_ERROR_WORKLET)] {
         same("worklets", id, code);
     }
+    // A Flow file with a worklet: the strip, then the worklets pass, and the join of their maps.
+    let flow_worklet = "// @flow\nexport function f(x: number): string {\n  'worklet';\n  return 'w' + x;\n}\n";
+    let (text, _) = native_step_texts_for_tests("flow-worklets", "app/f.js", flow_worklet, WORKLETS_VERSION).unwrap();
+    assert!(text.contains("__workletHash") && !text.contains(": number"), "{text}");
+    same("flow-worklets", "app/f.js", flow_worklet);
 }
 
 /// A shared value that a worklet writes and that render reads only through `useAnimatedStyle`: the compiler must not
