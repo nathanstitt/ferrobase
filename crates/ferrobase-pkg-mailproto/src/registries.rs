@@ -78,10 +78,10 @@ pub fn check_filter_result(value: &Value) -> Result<(), ValueFault> {
     }
     if let Some(reason) = object.get("reason") {
         let ok = reason.as_str().is_some_and(|text| {
-            (1..=MAX_FILTER_REASON).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            text.len() <= MAX_FILTER_REASON && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         });
         if !ok {
-            return Err(ValueFault::new("$.reason", "is not 1 to 64 characters of [a-z0-9_]"));
+            return Err(ValueFault::new("$.reason", "is not at most 64 characters of [a-z0-9_]"));
         }
     }
     if let Some(code) = object.get("smtpCode")

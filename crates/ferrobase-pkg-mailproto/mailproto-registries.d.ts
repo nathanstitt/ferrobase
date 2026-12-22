@@ -24,7 +24,7 @@ declare module 'ferrobase:server' {
         | {
               verdict?: MailprotoVerdict
               score?: number
-              /** 1 to 64 characters of `[a-z0-9_]`. */
+              /** At most 64 characters of `[a-z0-9_]`. */
               reason?: string
               /** An enhanced status code of class 4 or 5, for example `5.7.1`. */
               smtpCode?: string

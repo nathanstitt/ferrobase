@@ -202,6 +202,14 @@ impl Mail {
             None => Arc::new(MailInstance::new(cx)),
         }
     }
+
+    /// The instance that `router` made and that no start took yet (feature `test-support`): a test compares it with the
+    /// instance that [`Mail::state_for`] gives.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn made_instance(&self) -> Option<Arc<MailInstance>> {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 /// The text of a placeholder listener: SMTP gets `421`, IMAP gets `* BYE` (plan ruling 4).
@@ -292,13 +300,13 @@ impl RustPackage for Mail {
         Some(Box::pin(async { Ok(()) }))
     }
 
-    /// The host name of the mail server, when the setting has a value.
+    /// The host name of the mail server, when the setting has a value that is a DNS name (the start refuses another).
     fn tls_names(&self, settings: &BTreeMap<String, Option<serde_json::Value>>) -> Vec<String> {
         settings
             .get("hostname")
             .and_then(Option::as_ref)
             .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.is_empty())
+            .filter(|name| settings::dns_name(name).is_ok())
             .map(|name| vec![name.to_ascii_lowercase()])
             .unwrap_or_default()
     }

@@ -105,19 +105,22 @@ fn get_json(server: &Server, path: &str) -> (u16, Value) {
     (status, serde_json::from_str(&body).unwrap_or_else(|error| panic!("{path}: {error}: {body}")))
 }
 
-/// D4 (security T2): with no `hostname` the package is inactive: a route answers 503 `package_inactive`, and the bind of
-/// `mailproto.imaps` binds nothing. The twin is D5, where both keys have a value.
+/// D4 (security T2): with no `hostname`, and with no `outbound`, the package is inactive: a route answers 503
+/// `package_inactive`, and the bind of `mailproto.imaps` binds nothing. The twin is D5, where both keys have a value.
 #[test]
 fn the_package_is_inactive_without_its_two_keys() {
-    let app = mail_app();
-    let data = private_dir();
-    let logged = start(app.path(), data.path(), &[BIND_IMAPS], &[OUTBOUND_ENV]);
-    let (status, body) = get_json(&logged.server, "/api/mailproto/anything");
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["error"]["code"], "package_inactive", "{body}");
-    assert!(logged.ready.get("listeners").and_then(|listeners| listeners.get("mailproto.imaps")).is_none(), "{}", logged.ready);
-    let log = logged.stop();
-    assert!(log.lines().any(|line| line.contains("listener_not_bound") && line.contains("mailproto.imaps")), "{log}");
+    for (missing, env) in [("hostname", OUTBOUND_ENV), ("outbound", HOSTNAME_ENV)] {
+        let app = mail_app();
+        let data = private_dir();
+        let logged = start(app.path(), data.path(), &[BIND_IMAPS], &[env]);
+        let (status, body) = get_json(&logged.server, "/api/mailproto/anything");
+        assert_eq!(status, 503, "no {missing}: {body}");
+        assert_eq!(body["error"]["code"], "package_inactive", "no {missing}: {body}");
+        let listeners = logged.ready.get("listeners");
+        assert!(listeners.and_then(|listeners| listeners.get("mailproto.imaps")).is_none(), "no {missing}: {}", logged.ready);
+        let log = logged.stop();
+        assert!(log.lines().any(|line| line.contains("listener_not_bound") && line.contains("mailproto.imaps")), "no {missing}: {log}");
+    }
 }
 
 /// D3b (security T2): a bad value stops the start; the error names the key and holds no value. The twin is D5.

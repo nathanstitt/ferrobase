@@ -9,6 +9,7 @@ use std::time::Duration;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Database, Options, PackageAccess, PackageName, Peers, Schema};
 use ferrobase_js::{PackageSecretError, PackageSecrets, RegistryForm};
+use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::rust::{ListenerTls, compile_rust};
 use ferrobase_packages::rust_package::{PackageContext, PackageError, RustPackage, RustPackages};
 use ferrobase_pkg_mailproto::model::{Direction, MemberRole, SpecialFolder, Verdict};
@@ -86,6 +87,79 @@ const SPEC_KEYS: &[&str] = &[
     "extract.maxInputBytes",
 ];
 
+const S: ConfigType = ConfigType::String;
+const I: ConfigType = ConfigType::Int;
+const B: ConfigType = ConfigType::Bool;
+const D: ConfigType = ConfigType::Duration;
+
+/// The type and the default (JSON text) of each key of spec 27 (types: ruling 3).
+const SPEC_TYPES: &[(&str, ConfigType, Option<&str>)] = &[
+    ("hostname", S, None),
+    ("outbound", S, None),
+    ("inbound", S, Some("\"smtp\"")),
+    ("maxMessageBytes", I, Some("26214400")),
+    ("maxRecipients", I, Some("100")),
+    ("maxReceivedHeaders", I, Some("100")),
+    ("maxIndexedParts", I, Some("256")),
+    ("maxIndexedTextBytes", I, Some("1048576")),
+    ("extractInlineBytes", I, Some("2097152")),
+    ("defaultQuotaMb", I, Some("10240")),
+    ("plusSeparator", S, Some("\"+\"")),
+    ("threadSubjectDays", I, Some("60")),
+    ("smtpIdle", D, Some("\"5m\"")),
+    ("imapIdle", D, Some("\"30m\"")),
+    ("imapSessionsPerUser", I, Some("20")),
+    ("imapFetchBatch", I, Some("1000")),
+    ("qresyncRetention", D, Some("\"30d\"")),
+    ("listen.maxConnections", I, Some("1024")),
+    ("listen.maxPerAddress", I, Some("32")),
+    ("dns.servers", S, None),
+    ("dnsbl.zones", S, Some("\"\"")),
+    ("dnsbl.action", S, Some("\"reject\"")),
+    ("dnsbl.score", S, Some("\"5\"")),
+    ("dmarcReject", S, Some("\"reject\"")),
+    ("arcTrustedSealers", S, Some("\"\"")),
+    ("junkScore", S, Some("\"6\"")),
+    ("rejectScore", S, Some("\"15\"")),
+    ("filterFailure", S, Some("\"accept\"")),
+    ("clamav.address", S, None),
+    ("clamav.timeout", D, Some("\"30s\"")),
+    ("clamav.onError", S, Some("\"tempfail\"")),
+    ("rspamd.url", S, None),
+    ("rspamd.timeout", D, Some("\"15s\"")),
+    ("rspamd.onError", S, Some("\"accept\"")),
+    ("queue.concurrency", I, Some("8")),
+    ("queue.perDomain", I, Some("2")),
+    ("queue.warnAfter", D, Some("\"4h\"")),
+    ("queue.lifetime", D, Some("\"5d\"")),
+    ("outboundBind4", S, None),
+    ("outboundBind6", S, None),
+    ("outboundIps", S, None),
+    ("outboundDane", B, Some("false")),
+    ("relay.host", S, None),
+    ("relay.port", I, None),
+    ("relay.security", S, Some("\"starttls\"")),
+    ("relay.username", S, None),
+    ("relay.pool", I, Some("2")),
+    ("relay.timeoutSeconds", I, Some("30")),
+    ("relay.spfInclude", S, None),
+    ("postmark.messageStream", S, Some("\"outbound\"")),
+    ("postmark.webhookSources", S, Some("\"\"")),
+    ("sendLimit.recipients", I, Some("100")),
+    ("sendLimit.userHour", I, Some("500")),
+    ("sendLimit.userDay", I, Some("2000")),
+    ("sendLimit.deploymentDay", I, Some("0")),
+    ("containment.enabled", B, Some("true")),
+    ("containment.window", D, Some("\"24h\"")),
+    ("containment.minFailures", I, Some("5")),
+    ("containment.share", S, Some("\"0.8\"")),
+    ("dkim.rotateDays", I, Some("180")),
+    ("mtaSts.mode", S, Some("\"testing\"")),
+    ("notifyBatch", D, Some("\"2m\"")),
+    ("extract.timeout", D, Some("\"20s\"")),
+    ("extract.maxInputBytes", I, Some("16777216")),
+];
+
 fn set<'a>(items: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
     items.into_iter().map(str::to_string).collect()
 }
@@ -111,6 +185,14 @@ fn the_decl_compiles() {
     let keys: BTreeSet<String> = manifest.config.keys().cloned().collect();
     assert!(!keys.is_empty());
     assert_eq!(keys, set(SPEC_KEYS.iter().copied()));
+    // Each key has the type and the default of the spec.
+    let want: BTreeMap<&str, (ConfigType, Option<&str>)> =
+        SPEC_TYPES.iter().map(|(key, key_type, default)| (*key, (*key_type, *default))).collect();
+    let got: BTreeMap<&str, (ConfigType, Option<&str>)> =
+        DECL.config.iter().map(|declared| (declared.key, (declared.key_type, declared.default))).collect();
+    assert_eq!(want.len(), SPEC_TYPES.len(), "each key is in the table one time");
+    assert_eq!(set(want.keys().copied()), set(SPEC_KEYS.iter().copied()));
+    assert_eq!(got, want);
     assert!(!keys.contains("extract.processes") && !keys.contains("extract.maxMemoryMb"), "ruling 24");
 
     let secrets: BTreeSet<String> = manifest.secrets.keys().cloned().collect();
@@ -239,6 +321,11 @@ fn bad_values_name_the_key() {
         ("relay.pool", json!(65)),
         ("outboundBind4", json!("::1")),
         ("containment.share", json!("1.5")),
+        ("hostname", json!("_mx.example.test")),
+        ("dnsbl.zones", json!("_zen.test")),
+        ("relay.spfInclude", json!("_spf example.test")),
+        ("relay.host", json!("[::1]")),
+        ("relay.host", json!("smtp_relay!.test")),
     ];
     for (key, value) in cases {
         let error = MailSettings::from_map(&map_with(&[(key, value.clone())])).expect_err(&format!("{key} = {value}"));
@@ -253,6 +340,15 @@ fn bad_values_name_the_key() {
     assert!(error.why.contains("empty item"), "{error}");
     let error = MailSettings::from_map(&map_with(&[("outbound", json!("relay"))])).expect_err("relay with no host");
     assert_eq!(error, SettingError { key: "relay.host".to_string(), why: "is required when outbound is relay".to_string() });
+    // The security `none` is only for a loopback relay host (as `mail.smtp.security` of the core).
+    let error = MailSettings::from_map(&map_with(&[("relay.host", json!("smtp.example.test")), ("relay.security", json!("none"))]))
+        .expect_err("none with a public host");
+    assert_eq!(error.key, "relay.security", "{error}");
+    for loopback in ["127.0.0.1", "localhost", "::1"] {
+        let got = MailSettings::from_map(&map_with(&[("relay.host", json!(loopback)), ("relay.security", json!("none"))]))
+            .unwrap_or_else(|error| panic!("{loopback}: {error}"));
+        assert_eq!(got.relay_security, RelaySecurity::None);
+    }
 
     // The twins.
     let got = MailSettings::from_map(&map_with(&[
@@ -265,20 +361,37 @@ fn bad_values_name_the_key() {
         ("dnsbl.zones", json!("zen.test, b.test")),
         ("outboundBind4", json!("192.0.2.1")),
         ("dns.servers", json!("")),
+        ("outboundIps", json!("")),
+        ("relay.spfInclude", json!("_spf.example.test")),
+        ("arcTrustedSealers", json!("_arc.example.test, sealer.test")),
     ]))
     .expect("the twins pass");
+    assert_eq!(got.relay_spf_include.as_deref(), Some("_spf.example.test"));
+    assert_eq!(got.arc_trusted_sealers, ["_arc.example.test", "sealer.test"]);
+    assert_eq!(got.relay_host.as_deref(), Some("smtp.example.test"));
     assert_eq!(got.outbound, Outbound::Relay);
     assert_eq!(got.relay_port, 465, "tls with no port is 465");
     assert_eq!(got.dnsbl_action, DnsblAction::Score);
     assert!((got.junk_score - 6.5).abs() < f64::EPSILON);
     assert_eq!(got.dnsbl_zones, ["zen.test", "b.test"]);
-    assert_eq!(got.dns_servers, Some(Vec::new()), "an empty text is an empty list");
+    // An empty text of a list whose default is "no value" is that default: the system resolvers, the A and AAAA of hostname.
+    assert_eq!(got.dns_servers, None, "an empty dns.servers is the system resolvers");
+    assert_eq!(got.outbound_ips, None, "an empty outboundIps is the addresses of hostname");
+    let got = MailSettings::from_map(&map_with(&[("dns.servers", json!("192.0.2.53, [2001:db8::1]:53"))])).expect("two servers");
+    assert_eq!(got.dns_servers, Some(vec!["192.0.2.53".to_string(), "[2001:db8::1]:53".to_string()]));
 }
 
 /// R1: the result checks of the four registries (spec 23). Each refused shape has a twin that passes.
 #[test]
 fn registry_results_have_the_spec_shapes() {
-    for good in [json!(null), json!({}), json!({ "verdict": "junk", "score": 3.5, "reason": "my_rule_1", "smtpCode": "5.7.1" })] {
+    for good in [
+        json!(null),
+        json!({}),
+        json!({ "verdict": "junk", "score": 3.5, "reason": "my_rule_1", "smtpCode": "5.7.1" }),
+        // Spec 23.1: "at most 64 characters", so an empty reason passes, and the verdict stays.
+        json!({ "verdict": "reject", "reason": "" }),
+        json!({ "reason": "a".repeat(64) }),
+    ] {
         assert!(check_filter_result(&good).is_ok(), "{good}");
     }
     let bad_filters = [
@@ -379,15 +492,20 @@ fn an_instance_belongs_to_one_context() {
     let (first, _first_dir) = context();
     let (second, _second_dir) = context();
     let mail = Mail::default();
-    let (log, (same, other)) = ferrobase_testlog::capture(|| {
+    let (log, (made, same, made_again, other)) = ferrobase_testlog::capture(|| {
         let _router = mail.router(&first);
+        let made = mail.made_instance().expect("the router made an instance");
         let same = mail.state_for(&first);
         let _router = mail.router(&first);
+        let made_again = mail.made_instance().expect("the router made an instance");
         let other = mail.state_for(&second);
-        (same, other)
+        (made, same, made_again, other)
     });
-    assert!(Arc::ptr_eq(same.context(), &first), "the context of the router");
+    assert!(Arc::ptr_eq(&made, &same), "the start gets the instance that its router made");
+    assert!(Arc::ptr_eq(same.context(), &first));
+    assert!(!Arc::ptr_eq(&made_again, &other), "another context never gets the router's instance");
     assert!(Arc::ptr_eq(other.context(), &second), "another context gets a new instance");
+    assert!(mail.made_instance().is_none(), "the start took the instance");
     let mismatches = log
         .events
         .iter()
@@ -402,4 +520,8 @@ fn the_tls_name_is_the_hostname() {
     let mail = Mail::default();
     assert_eq!(mail.tls_names(&map_with(&[("hostname", json!("MX.Example.test"))])), ["mx.example.test"]);
     assert!(mail.tls_names(&BTreeMap::from([("hostname".to_string(), None)])).is_empty());
+    // A host name that is not a DNS name gives no TLS name (the start refuses it).
+    for bad in ["mx example.test", "_mx.example.test", ""] {
+        assert!(mail.tls_names(&map_with(&[("hostname", json!(bad))])).is_empty(), "{bad:?}");
+    }
 }

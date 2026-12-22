@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use ferrobase_mail::smtp::{host_fault, is_loopback_host};
 use ferrobase_packages::rust::duration_ms;
 use ferrobase_packages::rust_package::{PackageContext, PackageError};
 use serde_json::Value;
@@ -266,9 +267,13 @@ impl MailSettings {
         )?;
         let outbound =
             r.choice("outbound", &[("direct", Outbound::Direct), ("relay", Outbound::Relay), ("postmark", Outbound::Postmark)])?;
-        let relay_host = r.optional_text("relay.host", plain_text)?;
+        let relay_host = r.optional_text("relay.host", relay_host)?;
         if outbound == Outbound::Relay && relay_host.is_none() {
             return Err(bad("relay.host", "is required when outbound is relay"));
+        }
+        // As `mail.smtp.security` of the core: no TLS only to a relay on this machine.
+        if relay_security == RelaySecurity::None && relay_host.as_deref().is_some_and(|host| !is_loopback_host(host)) {
+            return Err(bad("relay.security", "none is only for a loopback relay host (localhost, 127.0.0.0/8 or ::1)"));
         }
         let relay_port = match r.optional_int("relay.port", 1)? {
             Some(port) => u16::try_from(port).map_err(|_| bad("relay.port", "is not a port from 1 to 65535"))?,
@@ -301,7 +306,7 @@ impl MailSettings {
             dnsbl_action: r.choice("dnsbl.action", &[("reject", DnsblAction::Reject), ("score", DnsblAction::Score)])?,
             dnsbl_score: r.number("dnsbl.score")?,
             dmarc_reject: r.choice("dmarcReject", &[("reject", DmarcAction::Reject), ("junk", DmarcAction::Junk)])?,
-            arc_trusted_sealers: r.list("arcTrustedSealers", dns_name)?,
+            arc_trusted_sealers: r.list("arcTrustedSealers", record_name)?,
             junk_score: r.number("junkScore")?,
             reject_score: r.number("rejectScore")?,
             filter_failure: r.choice("filterFailure", &failure)?,
@@ -325,7 +330,7 @@ impl MailSettings {
             relay_username: r.optional_text("relay.username", user_name)?,
             relay_pool: r.int_in("relay.pool", 1, MAX_RELAY_POOL)?,
             relay_timeout_seconds: r.int_in("relay.timeoutSeconds", 1, MAX_RELAY_TIMEOUT_SECONDS)?,
-            relay_spf_include: r.optional_text("relay.spfInclude", dns_name)?,
+            relay_spf_include: r.optional_text("relay.spfInclude", record_name)?,
             postmark_message_stream: r.text("postmark.messageStream", plain_text)?,
             postmark_webhook_sources: r.list("postmark.webhookSources", plain_text)?,
             send_limit_recipients: r.int("sendLimit.recipients", 1)?,
@@ -439,8 +444,9 @@ impl Reader<'_> {
 
     fn optional_list(&self, key: &str, rule: TextRule) -> Result<Option<Vec<String>>, SettingError> {
         let Some(text) = self.optional_text(key, |_| Ok(()))? else { return Ok(None) };
+        // An empty text is no value: the default of the key (the system resolvers, the addresses of `hostname`).
         if text.trim().is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(None);
         }
         let mut items = Vec::new();
         for item in text.split(',').map(str::trim) {
@@ -466,19 +472,36 @@ fn plain_text(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A DNS name: 1 to 253 bytes, labels of 1 to 63 bytes of `[A-Za-z0-9-]` that do not start or end with `-`.
-fn dns_name(text: &str) -> Result<(), &'static str> {
-    const WHY: &str = "is not a DNS name (labels of a-z, 0-9 and -, with a dot between)";
-    if text.is_empty() || text.len() > 253 {
-        return Err(WHY);
-    }
+/// A host name: 1 to 253 bytes, labels of 1 to 63 bytes of `[A-Za-z0-9-]` that do not start or end with `-`. The host
+/// name of the package and the DNSBL zones use it.
+///
+/// # Errors
+/// The rule, with no value.
+pub fn dns_name(text: &str) -> Result<(), &'static str> {
+    if name_ok(text, false) { Ok(()) } else { Err("is not a DNS name (labels of a-z, 0-9 and -, with a dot between)") }
+}
+
+/// The name of a DNS record that is not a host: as [`dns_name`], and a label can also hold `_` (`_spf.example.test`).
+fn record_name(text: &str) -> Result<(), &'static str> {
+    if name_ok(text, true) { Ok(()) } else { Err("is not a DNS name (labels of a-z, 0-9, - and _, with a dot between)") }
+}
+
+fn name_ok(text: &str, underscore: bool) -> bool {
     let label_ok = |label: &str| {
         (1..=63).contains(&label.len())
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || (underscore && b == b'_'))
             && !label.starts_with('-')
             && !label.ends_with('-')
     };
-    if text.split('.').all(label_ok) { Ok(()) } else { Err(WHY) }
+    (1..=253).contains(&text.len()) && text.split('.').all(label_ok)
+}
+
+/// The relay host, with the rule of `mail.smtp.host` of the core.
+fn relay_host(text: &str) -> Result<(), &'static str> {
+    match host_fault(text) {
+        Some(rule) => Err(rule),
+        None => Ok(()),
+    }
 }
 
 /// Empty (off), or one ASCII character that is not a letter, a digit, `@` or a space.
