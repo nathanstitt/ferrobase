@@ -2248,6 +2248,8 @@ Each collection has four row rules: `read`, `create`, `update` and `delete`. A m
 
 An update or a delete of a row that the user cannot read fails with `not_found`, the same answer as for a row that does not exist. So a user cannot learn that such a row exists. The `update` and `delete` rules therefore apply only to rows that the user can read: give a user who must change a row a `read` rule that lets the user read it. A row that the user can read and may not change fails with `rule_denied`.
 
+An update assigns only the columns that changed. So a trigger `AFTER UPDATE OF <col>` with no `WHEN` clause fires only when `<col>` changes.
+
 A row rule can read the role of the user:
 
 <!-- test: readme-rules -->
@@ -2389,9 +2391,9 @@ export default extendUsers({
 
 `users.ts` can import `@ferrobase/client/schema` and the files of the app directory.
 
-To make the migration, run `ferrobase migrate generate --app <app> --package app --name <what>`. It writes `<app>/migrations/NNNN_<what>.sql`. Commit it with `users.ts`. Then run `ferrobase types --app <app>`. `migrate check` and `migrate down` also take `--package app`. `migrate status` lists `app` when it has a file or a ledger row. The server applies the app's migrations at the next start: the built-in files first, then the app files, then the packages. The ledger owner of an app file is `app`. When `users` and `users.ts` disagree, the start stops and prints the `migrate generate --package app` command to run.
+To make the migration, run `ferrobase migrate generate --app <app> --package app --name <what>`. It writes `<app>/migrations/NNNN_<what>.sql`. Commit it with `users.ts`. The directory `<app>/migrations/` is only for these files: the server reads each `.sql` file in it as an app migration. Then run `ferrobase types --app <app>`. `migrate check` and `migrate down` also take `--package app`. `migrate status` lists `app` when it has a file or a ledger row. The server applies the app's migrations at the next start: the built-in files first, then the app files, then the packages. The ledger owner of an app file is `app`. When `users` and `users.ts` disagree, the start stops and prints the `migrate generate --package app` command to run.
 
-An app file may only add and drop its own columns of `users` (`ALTER TABLE "users" ADD COLUMN` and `ALTER TABLE "users" DROP COLUMN`). Do not write other statements in it. Any other statement, a data step, or a change of another object is refused with `app_file_refused`, and no file is applied.
+An app file may only add and drop its own columns of `users` (`ALTER TABLE "users" ADD COLUMN` and `ALTER TABLE "users" DROP COLUMN`). Do not write other statements in it. An added column cannot have `GENERATED`, `AS`, `REFERENCES` or `COLLATE`. Any other statement, such a column, a data step, or a change of another object is refused with `app_file_refused`, and no file is applied.
 
 To remove an extra field, remove it from `users.ts` and run `migrate generate --package app --allow-drop users.<field>`. Without the flag, the command stops with exit code 3. The values of the field are lost. To change the type, the default or `required` of an extra field, drop the field and add a new one: the generator refuses the change and says so. The generator never rebuilds `users`.
 
@@ -2401,7 +2403,7 @@ To remove an extra field, remove it from `users.ts` and run `migrate generate --
 - **A field with no write rule: no client can write it.** This is the opposite of a field of a normal collection. It applies also to a manager and to a superuser. Server code with full authority can write it.
 - A field whose read rule is `and()` is readable by each signed-in user, guests too. Use `userOrManager` (the user of the row, or a manager) or your own rule for a private field. A user who fails the read rule gets the row without the field, as with each field rule (see "Rules").
 - A client can update a row of `users` only when it is the user of the row, or a manager. Then the write rule of each changed field must pass. A write that changes a field of another user is refused by the row rule first, so a field rule never opens the row of another user.
-- A manager can write an extra field of each user, also of a user with an equal or higher role, when the write rule of the field lets managers write (`userOrManager`). There is no role comparison. When managers must not write a field, give it the write rule `eq(row.id, user.id)`, as `nickname` above.
+- A manager can write an extra field of each user, also of a user with an equal or higher role, when the write rule of the field lets managers write (`userOrManager`). There is no role comparison. When managers must not write the field of another user, give it the write rule `eq(row.id, user.id)`, as `nickname` above.
 - **The manager default.** A manager is a user whose role is in `auth.managerRoles`. That setting is empty by default, so with the default `userOrManager` is true only for the user of the row.
 - A client never writes a built-in field of `users`. A write that changes a built-in field is refused whole with `rule_denied`, and no field of it changes. A client cannot insert or delete a user.
 - `exists` cannot read extra fields: `ferrobaseTables.users` has only the built-in fields.
