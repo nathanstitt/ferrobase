@@ -810,9 +810,17 @@ pub(crate) struct DataDirLock {
 
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
 pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<DataDirLock> {
-    std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    // For this user only, whatever the umask: a command can take the lock before the check of the data directory, which
+    // would else find the directory and the lock open to others, close them and warn.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data)
+        .with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .truncate(false)
         .write(true)
@@ -2250,6 +2258,20 @@ mod tests {
         super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
         std::fs::remove_file(&marker).unwrap();
         super::lock_data_dir(&data).expect("a finished restore lets the start go");
+    }
+
+    /// The lock makes the data directory and its lock file for this user only, whatever the umask of the process: the
+    /// check of the data directory after it then has nothing to close and logs no warning.
+    #[test]
+    fn the_lock_makes_a_private_data_directory_and_lock_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = ferrobase_testlog::private_tempdir();
+        let data = dir.path().join("a").join("data");
+        let lock = super::lock_data_dir(&data).unwrap();
+        let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir.path().join("a")), mode(&data), mode(&data.join("lock"))), (0o700, 0o700, 0o600));
+        drop(lock);
     }
 
     /// A child that holds a copy of the descriptor of the lock does not keep the lock after the drop. A child that
