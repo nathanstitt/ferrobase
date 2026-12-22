@@ -164,7 +164,8 @@ pub enum RequestKind {
     /// A read: sent again after a connect failure, a cut answer, 429 and 503. A cut on the last try is `network`.
     Read,
     /// A write with an `Idempotency-Key`: the server gives the stored answer for a repeat, so it is sent again as a
-    /// read. When a try was cut after the send and no later try succeeds, the result is `unknown_outcome`.
+    /// read. When a try was cut after the send and no later try succeeds, the result is `unknown_outcome`, unless the
+    /// last try got a decided write refusal (a JSON 400, 403, 404, 409 or 422 other than `key_reused`).
     Keyed,
     /// A call or a route other than `GET`/`HEAD`: never sent again. A cut is `unknown_outcome`.
     Once,
@@ -425,11 +426,7 @@ impl Client {
                         Err(ReadFail::TooLarge) => (Outcome::Status(status), Some((headers, Err(status)))),
                     }
                 }
-                Err(error) if is_tls_failure(&error) => (Outcome::Tls, None),
-                Err(error) if error.is_connect() => (Outcome::Connect, None),
-                // Each other error (a timeout, a file that fails to read while it streams, a cut) can come after the
-                // server got the request, so it counts as a cut: a write then ends as `unknown_outcome` (fail closed).
-                Err(_) => (Outcome::Cut, None),
+                Err(error) => (outcome_of_send_error(error.is_connect(), is_tls_failure(&error)), None),
             };
             sent |= outcome == Outcome::Cut;
             let request_id = answer.as_ref().and_then(|(headers, _)| request_id_of(headers));
@@ -449,9 +446,10 @@ impl Client {
                 (None, None) => Err(RemoteError::network("no answer came")),
             };
             // A keyed write whose earlier try was sent and cut can be done on the server: a later failure (no
-            // connection, a 503) does not show that it is not, so the result stays unknown.
+            // connection, a 503) does not show that it is not, so the result stays unknown. A decided write refusal of
+            // the repeat does show it, so it keeps its own code.
             return match (kind, sent, result) {
-                (RequestKind::Keyed, true, Err(later)) => Err(unknown_after_cut(&later)),
+                (RequestKind::Keyed, true, Err(later)) if !is_decided_refusal(&later) => Err(unknown_after_cut(&later)),
                 (_, _, result) => result,
             };
         }
@@ -510,6 +508,27 @@ async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, ReadFail
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// The outcome of a send that gave no answer: `connect` when the error is of the connection (`is_connect`), `tls` when
+/// its chain holds a `rustls` error. A TLS failure counts only in the connection (the handshake): a `rustls` error
+/// after the send is a cut. Each other error (a timeout, a file that fails to read while it streams, a cut) can come
+/// after the server got the request, so it counts as a cut too: a write then ends as `unknown_outcome` (fail closed).
+#[must_use]
+pub fn outcome_of_send_error(connect: bool, tls: bool) -> Outcome {
+    match (connect, tls) {
+        (true, true) => Outcome::Tls,
+        (true, false) => Outcome::Connect,
+        (false, _) => Outcome::Cut,
+    }
+}
+
+/// `true` when `later`, the error of a repeat of a keyed write after a cut, shows that the write is not done: a JSON
+/// write refusal (400, 403, 404, 409, 422) other than `key_reused`. The server gives the stored refusal of the key, or
+/// the repeat ran and was refused. A 401, 429, 5xx, `key_reused`, an answer with no error document, and no answer are
+/// no proof.
+fn is_decided_refusal(later: &RemoteError) -> bool {
+    matches!(later.status, Some(400 | 403 | 404 | 409 | 422)) && !matches!(later.code.as_str(), "key_reused" | "invalid_answer")
 }
 
 /// `true` when the source chain of `error` holds a `rustls` error: the TLS handshake failed. A `rustls` error comes

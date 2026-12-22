@@ -16,8 +16,8 @@ use ferrobase_remote::{
     Exit, RemoteError,
     body::BodySource,
     http::{
-        Answer, Client, ClientOptions, Origin, Outcome, Pause, RequestBody, RequestKind, USER_AGENT, Verbose, should_retry,
-        uses_system_proxy, wait_of,
+        Answer, Client, ClientOptions, Origin, Outcome, Pause, RequestBody, RequestKind, USER_AGENT, Verbose, outcome_of_send_error,
+        should_retry, uses_system_proxy, wait_of,
     },
     store::Credential,
 };
@@ -299,6 +299,37 @@ async fn a_cut_keyed_write_stays_unknown() {
     let result = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), RequestKind::Keyed, HeaderMap::new())).await;
     assert_eq!(refusal(result), unknown);
     assert_eq!(stopped.connections(), 1, "the later tries found no listener");
+
+    // A JSON write refusal of the repeat shows that the write is not done: it keeps its own code and exit.
+    let refused = json!({"error": {"code": "invalid_row", "message": "a title is needed"}});
+    let cut_then_refused = FakeServer::start(vec![Reply::Cut, Reply::json(422, &refused, "req-422")]).await;
+    let client = client_of(&cut_then_refused.url(), None).unwrap();
+    let result = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), RequestKind::Keyed, HeaderMap::new())).await;
+    assert_eq!(refusal(result), Err(("invalid_row".to_owned(), Exit::Refused)));
+
+    // `key_reused`, a 401 and an error with no JSON are no proof: they stay unknown.
+    let reused = json!({"error": {"code": "key_reused", "message": "the key was used for another write"}});
+    let expired = json!({"error": {"code": "token_expired", "message": "the token ended"}});
+    for reply in [
+        Reply::json(409, &reused, "req-409"),
+        Reply::json(401, &expired, "req-401"),
+        Reply::raw(400, &[("content-type", "text/html")], b"<html>bad request</html>"),
+    ] {
+        let server = FakeServer::start(vec![Reply::Cut, reply]).await;
+        let client = client_of(&server.url(), None).unwrap();
+        let result = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), RequestKind::Keyed, HeaderMap::new())).await;
+        assert_eq!(refusal(result), unknown);
+    }
+}
+
+/// H4c: a `rustls` error is `tls_failed` only when the connection failed (the handshake); after the send it is a cut,
+/// so a write that may be done is `unknown_outcome`.
+#[test]
+fn a_tls_error_after_the_send_is_a_cut() {
+    assert_eq!(outcome_of_send_error(true, true), Outcome::Tls);
+    assert_eq!(outcome_of_send_error(true, false), Outcome::Connect);
+    assert_eq!(outcome_of_send_error(false, true), Outcome::Cut);
+    assert_eq!(outcome_of_send_error(false, false), Outcome::Cut);
 }
 
 /// H4 on the wire, `Once`: a 503 is not sent again (the next answer of the server would be a success), and a cut is
