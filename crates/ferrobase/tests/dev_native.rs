@@ -464,7 +464,7 @@ async fn the_refused_paths_are_404_not_the_page() {
 /// and an entry that is no process id stay.
 #[test]
 fn the_copies_of_ended_processes_are_removed() {
-    let parent = tempfile::tempdir().unwrap();
+    let parent = ferrobase_testlog::private_tempdir();
     let mut child = std::process::Command::new("true").spawn().unwrap();
     let ended = child.id().to_string();
     child.wait().unwrap();

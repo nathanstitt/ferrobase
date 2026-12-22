@@ -8,38 +8,19 @@
 #   `ferrobase_testlog::private_tempdir`, `private_tempdir_in` or `private_tempdir_with_prefix`
 #   (crates/ferrobase-testlog/src/temp.rs).
 #
-# This check fails when a .rs file under crates/ calls one of the tempfile functions, or joins a name to
+# This check fails when a .rs file of any crate under crates/ calls one of the tempfile functions, or joins a name to
 # `temp_dir()`, outside those helper files. A comment line is not checked.
-#
-# `pending` lists the crate directories that the sweep has not done yet; the check skips them.
 #
 # Usage: tools/check-private-tempdir.sh [root]; the root is the repository by default.
 set -eu
 
 root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 
-pending="
-ferrobase
-"
-
-is_pending() {
-    for crate in $pending; do
-        [ "$crate" = "$1" ] && return 0
-    done
-    return 1
-}
-
 found=$(
     find "$root/crates" -name '*.rs' ! -name private_temp.rs ! -path '*/crates/ferrobase-testlog/src/temp.rs' -print |
         sort |
         while IFS= read -r file; do
-            rel=${file#"$root"/}
-            crate=${rel#crates/}
-            crate=${crate%%/*}
-            if is_pending "$crate"; then
-                continue
-            fi
-            awk -v file="$rel" '
+            awk -v file="${file#"$root"/}" '
                 /^[[:space:]]*\/\// { next }
                 /tempfile::tempdir[[:space:]]*\(|(^|[^[:alnum:]_])tempdir_in[[:space:]]*\(|TempDir::(new|new_in|with_prefix|with_prefix_in|with_suffix|with_suffix_in)[[:space:]]*\(|\.tempdir[[:space:]]*\(|temp_dir\(\)\.join\(/ {
                     print file ":" FNR ": " $0

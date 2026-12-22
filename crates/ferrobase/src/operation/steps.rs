@@ -1530,7 +1530,7 @@ mod tests {
 
     /// A data directory with a database, and one store entry that no lock row names.
     fn data_with_a_fetched_entry() -> (tempfile::TempDir, PathBuf, PathBuf, Store, Integrity) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let (data, app) = (dir.path().join("data"), dir.path().join("app"));
         std::fs::create_dir_all(data.join("db")).unwrap();

@@ -15,7 +15,6 @@ use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _, path::Path};
 use common::{
     PUBLIC_URL, ferrobase, ferrobase_test, guarded_output,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of},
-    private_dir,
     shard::example_copy_with_no_js_listener,
 };
 use ferrobase::{
@@ -58,12 +57,17 @@ impl Org {
     /// An org of `app`, built.
     fn built(app: tempfile::TempDir) -> Org {
         let prebuilt = prebuilt_of(app.path());
-        Org { app, prebuilt, data: private_dir(), supervisor: private_dir() }
+        Org { app, prebuilt, data: ferrobase_testlog::private_tempdir(), supervisor: ferrobase_testlog::private_tempdir() }
     }
 
     /// An org of `app` with an empty prebuilt directory: for an open that is refused before the build is read.
     fn unbuilt(app: tempfile::TempDir) -> Org {
-        Org { app, prebuilt: private_dir(), data: private_dir(), supervisor: private_dir() }
+        Org {
+            app,
+            prebuilt: ferrobase_testlog::private_tempdir(),
+            data: ferrobase_testlog::private_tempdir(),
+            supervisor: ferrobase_testlog::private_tempdir(),
+        }
     }
 
     /// The layers of the supervisor with the env file `env` and the public URL.
@@ -438,7 +442,7 @@ fn the_process_env_does_not_reach_the_bundle() {
     assert!(output.status.success(), "the org opens: {}", String::from_utf8_lossy(&output.stderr));
     assert!(!holds(org.data.path(), MARK) && !holds(org.prebuilt.path(), MARK), "the value of the shard process is in no bundle");
 
-    let twin = private_dir();
+    let twin = ferrobase_testlog::private_tempdir();
     let mut build = ferrobase(&["build", "--app", org.app.path().to_str().unwrap(), "--out", twin.path().to_str().unwrap()]);
     let built = guarded_output(build.env("FERROBASE_PUBLIC_X", MARK));
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
@@ -539,7 +543,7 @@ fn no_setup_token_is_printed() {
     let org = Org::built(example_copy_with_no_js_listener());
     let env_file = org.layers("").env_file;
     let run = |supervised: bool| {
-        let data = private_dir();
+        let data = ferrobase_testlog::private_tempdir();
         let args = instance_open(org.app.path(), data.path(), supervised.then(|| (env_file.as_path(), org.prebuilt.path())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = guarded_output(&mut ferrobase_test(&args));

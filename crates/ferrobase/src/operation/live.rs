@@ -1754,7 +1754,7 @@ mod tests {
     #[test]
     fn a_run_guard_dropped_while_the_runtime_shuts_down_trims() {
         for multi in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ferrobase_testlog::private_tempdir();
             std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
             let (data, app) = (dir.path().join("data"), dir.path().join("app"));
             std::fs::create_dir_all(data.join("db")).unwrap();

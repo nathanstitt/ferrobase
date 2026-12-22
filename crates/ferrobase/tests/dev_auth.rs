@@ -248,7 +248,7 @@ async fn a_browser_sign_in_over_http_on_the_lan_address_is_refused_with_insecure
 /// port), and the session answers through its HTTPS listener with the cookie.
 #[tokio::test]
 async fn a_browser_sign_in_over_tls_with_a_public_url_of_the_tls_listener_is_accepted() {
-    let ca_dir = dev::private_tempdir();
+    let ca_dir = ferrobase_testlog::private_tempdir();
     let (ca, certificate) = prepare(&ca_dir.path().join("dev-ca"), None, time::OffsetDateTime::now_utc()).unwrap();
     let (dir, app, data) = copy_app(&example(), &[]);
     let tls = Some((ca.cert_pem().to_string(), certificate));

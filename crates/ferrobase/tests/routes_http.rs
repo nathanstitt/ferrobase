@@ -660,7 +660,7 @@ fn serve_answers_private_routes_with_401_until_1c() {
          routes.get('/open', async () => new Response('open'), { public: true })\n",
     );
     std::fs::write(&index, code).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app(app.path(), data.path());
     let get = |path: &str, bearer: Option<&str>| {
         let request = ureq::get(&format!("{}/api/notes{path}", server.url));

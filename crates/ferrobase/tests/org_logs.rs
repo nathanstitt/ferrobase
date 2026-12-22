@@ -21,7 +21,6 @@ use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
     copy_dir,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of, process_log_routes},
-    private_dir,
     shard::example_copy_with_no_js_listener,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
@@ -55,7 +54,12 @@ struct Org {
 
 impl Org {
     fn new(name: &'static str) -> Org {
-        Org { name, data: private_dir(), supervisor: private_dir(), sentry: SentryServer::start() }
+        Org {
+            name,
+            data: ferrobase_testlog::private_tempdir(),
+            supervisor: ferrobase_testlog::private_tempdir(),
+            sentry: SentryServer::start(),
+        }
     }
 
     /// The lines of the log database of this org that hold `marker`.
@@ -259,7 +263,7 @@ async fn blocking_and_js_lines(two: &Two) {
 /// cause no panic (review C1 of Task 4a: with a dispatch for each org, a span of a dependency task crossed span stores).
 #[test]
 fn a_line_with_no_org_goes_to_the_process() {
-    let process_data = private_dir();
+    let process_data = ferrobase_testlog::private_tempdir();
     let config = ferrobase_log::database::DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: 14 };
     // The one test of this binary that opens the log database of the process.
     routes().process().open_database(process_data.path(), config).expect("the log database of the process opens");

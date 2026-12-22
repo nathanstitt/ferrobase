@@ -23,7 +23,6 @@ use std::{
 use common::{
     PUBLIC_URL, copy_dir,
     in_process::{convert_worker, prebuilt_of, process_log_routes},
-    private_dir,
     shard::{HttpConn, example_copy_with_no_js_listener, guarded, supervisor_dir},
 };
 use ferrobase::shard::{OpenRequest, OrgName, Shard, ShardCode, serve_http};
@@ -60,7 +59,7 @@ struct Org {
 
 impl Org {
     fn new(name: &'static str) -> Org {
-        Org { name, data: private_dir(), supervisor: supervisor_dir("") }
+        Org { name, data: ferrobase_testlog::private_tempdir(), supervisor: supervisor_dir("") }
     }
 
     /// The request of its open, with the keys `more` in its `set`.
@@ -113,7 +112,7 @@ impl Scene {
     fn start(workers: usize) -> Scene {
         let settings = ShardSettings { convert: convert_settings(workers), ..ShardSettings::default() };
         let shard = Arc::new(Shard::new(settings, process_log_routes().clone(), convert_worker()));
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let http = dir.path().join("http.sock");
         ferrobase_log::spawn(serve_http(tokio::net::UnixListener::bind(&http).unwrap(), Arc::clone(&shard)));
         Scene { shard, http, _dir: dir }
@@ -231,8 +230,13 @@ fn a_convert_key_of_an_org_is_refused() {
 #[test]
 fn a_convert_key_in_the_env_file_is_refused() {
     let name = ferrobase_config::Registry::env_name("convert.workers");
-    let refused_org = Org { name: "convenv", data: private_dir(), supervisor: supervisor_dir(&format!("{name}=8\n")) };
-    let opened_org = Org { name: "convenvok", data: private_dir(), supervisor: supervisor_dir("FERROBASE_LOG_SENTRY_ENVIRONMENT=test\n") };
+    let refused_org =
+        Org { name: "convenv", data: ferrobase_testlog::private_tempdir(), supervisor: supervisor_dir(&format!("{name}=8\n")) };
+    let opened_org = Org {
+        name: "convenvok",
+        data: ferrobase_testlog::private_tempdir(),
+        supervisor: supervisor_dir("FERROBASE_LOG_SENTRY_ENVIRONMENT=test\n"),
+    };
     run(async {
         let scene = Scene::start(2);
         let refused = guarded("the open", scene.shard.open(refused_org.request_with(&[]))).await;
@@ -260,7 +264,7 @@ fn standalone_call(server: &common::Server, method: &str, path: &str, body: Opti
 // `test.gate` call holds it, and a conversion of server code gets `server_busy`; when the gate opens, it converts.
 #[test]
 fn a_standalone_serve_has_its_own_places() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = std::sync::Arc::new(common::start_app_with(
         shared().app.path(),
         data.path(),

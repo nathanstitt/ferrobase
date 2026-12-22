@@ -144,7 +144,7 @@ fn revoked_secrets(data: &Path) -> i64 {
 /// secrets; `revoke` with neither flag, or with both, exits 2.
 #[test]
 fn app_password_cli_lists_and_revokes() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(Path::new(EXAMPLE), data.path());
     create(data.path(), "alice@example.test", "member");
     let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
@@ -182,7 +182,7 @@ fn app_password_cli_lists_and_revokes() {
 /// serves the result.
 #[test]
 fn cli_without_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let alice = create(data.path(), "alice@example.test", "member");
     let carol = create(data.path(), "carol@example.test", "member");
     let bob = create(data.path(), "bob@example.test", "member");
@@ -232,7 +232,7 @@ fn cli_without_server() {
 /// `mfa.required_changed` with the actor `cli`.
 #[test]
 fn cli_settings() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     assert_eq!(ok(&auth(data.path(), &["settings", "get", "--json"], "")), json!({"requireMfa": false}));
     assert_eq!(
@@ -264,7 +264,7 @@ fn cli_settings() {
 /// with `server_unreachable`, and the database file is unchanged.
 #[test]
 fn cli_lock_held_no_socket() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     let before = database_bytes(data.path());
     assert!(!before.is_empty());
@@ -283,7 +283,7 @@ fn cli_lock_held_no_socket() {
 #[test]
 fn cli_refuses_a_data_directory_with_a_cut_restore() {
     use ferrobase_data::restore_marker::{CutRestore, RESTORE_MARKER};
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let set = "20251214T030000Z-manual-00000000";
     std::fs::create_dir_all(data.path().join("restore")).expect("the restore directory");
     std::fs::write(data.path().join(RESTORE_MARKER), CutRestore::render(set, true, false)).expect("the marker");
@@ -301,7 +301,7 @@ fn cli_refuses_a_data_directory_with_a_cut_restore() {
 /// Spec 26.3 (N7): `create-user` with the same values is success; other values are an error with no change.
 #[test]
 fn cli_create_user_is_idempotent() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let first = create(data.path(), "alice@example.test", "member");
     assert_eq!(first["created"], true);
     let again = create(data.path(), "Alice@Example.TEST", "member");
@@ -323,7 +323,7 @@ fn cli_create_user_is_idempotent() {
 /// socket, and the token works on R19 and R20 of that server. Again for a user who has not accepted: a new token.
 #[test]
 fn cli_create_user_invite() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let invite = |email: &str, json: bool| {
         let mut args = vec!["create-user", "--email", email, "--role", "member", "--invite"];
         if json {
@@ -365,7 +365,7 @@ fn cli_create_user_invite() {
 /// first superuser through R21.
 #[test]
 fn setup_token_on_stderr() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let mut child = common::serve_command(Path::new(EXAMPLE), data.path())
         .env("RUST_LOG", "trace")
         .stdout(Stdio::piped())
@@ -427,7 +427,7 @@ fn setup_token_on_stderr() {
 /// Spec 26.3: a secret comes from stdin, never from an argument: `--password x` is a usage error.
 #[test]
 fn cli_password_from_stdin_only() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let output = auth(data.path(), &["create-user", "--email", "a@example.test", "--role", "member", "--password", PASSWORD], "");
     assert_eq!(output.status.code(), Some(2), "a usage error: {}", String::from_utf8_lossy(&output.stderr));
     assert!(!data.path().join("db").exists(), "nothing was written");
@@ -444,7 +444,7 @@ fn cli_password_from_stdin_only() {
 /// Spec 26.3: `--password-hash-stdin` takes an Argon2id PHC text; the user signs in with its password.
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_password_hash_stdin() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let layers = ferrobase_config::Layers {
         flags: vec![("http.publicUrl".into(), PUBLIC_URL.into())],
         flag_names: ferrobase_auth::settings::AuthSettings::flag_names(),
@@ -476,7 +476,7 @@ async fn cli_password_hash_stdin() {
 /// usage error that writes nothing.
 #[test]
 fn cli_provider() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let data_arg = data.path().to_str().expect("a path").to_string();
     let output = exit_output(&mut ferrobase(&[
         "auth",
@@ -561,7 +561,7 @@ fn cli_provider() {
 /// socket and gives a token that `GET /api/auth/me` accepts.
 #[test]
 fn cli_token_beside_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(Path::new(EXAMPLE), data.path());
     let created = create(data.path(), "alice@example.test", "member");
     let id = created["user"]["id"].as_str().expect("id").to_string();
@@ -602,7 +602,7 @@ fn mfa_rows(data: &Path, id: &str) -> (i64, i64) {
 /// the actor `cli`. After it, a sign-in gives a session with no pending step.
 #[test]
 fn cli_reset_mfa() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let created = create(data.path(), "alice@example.test", "member");
     let id = created["user"]["id"].as_str().expect("id").to_string();
     enrol_rows(data.path(), &id);
@@ -631,7 +631,7 @@ fn cli_reset_mfa() {
 /// socket with the user and the role in `ready`; a token that does not verify is `invalid_token` and closes with 4002.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_takes_a_token_in_hello() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(Path::new(EXAMPLE), data.path());
     let created = create(data.path(), "alice@example.test", "member");
     let id = created["user"]["id"].as_str().expect("id").to_string();
@@ -652,7 +652,7 @@ async fn the_server_takes_a_token_in_hello() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_disable_closes_sockets_and_audits() {
     use ferrobase_sync::test_support::Client;
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let server =
         common::start_app_with(Path::new(EXAMPLE), data.path(), &["--set", "auth.roles=admin,member", "--set", "auth.managerRoles=admin"]);
     let alice = create(data.path(), "alice@example.test", "member")["user"]["id"].as_str().expect("id").to_string();
@@ -700,7 +700,7 @@ async fn control_disable_closes_sockets_and_audits() {
 /// a line on stderr.
 #[test]
 fn cli_json_errors() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     let output = auth(data.path(), &["disable", "--user", "nobody@example.test", "--json"], "");
     assert_eq!(failed(&output), "not_found");
@@ -715,7 +715,7 @@ fn cli_json_errors() {
 /// Spec 26.3: `auth events` reads `_auth_events` with its filters.
 #[test]
 fn cli_events() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     create(data.path(), "bob@example.test", "member");
     ok(&auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], ""));
@@ -742,7 +742,7 @@ fn open_bits(path: &Path) -> u32 {
 #[test]
 fn the_data_directory_is_private() {
     use std::os::unix::fs::PermissionsExt as _;
-    let parent = tempfile::tempdir().expect("a directory");
+    let parent = ferrobase_testlog::private_tempdir();
     let new = parent.path().join("new");
     create(&new, "alice@example.test", "member");
     let open = parent.path().join("open");
@@ -764,7 +764,7 @@ fn the_data_directory_is_private() {
 #[test]
 fn a_data_directory_of_another_user_is_refused() {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().expect("a directory");
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).expect("the mode");
     let own = nix::unistd::geteuid().as_raw();
     let refused = ferrobase::secure_data_dir_as(dir.path(), own.wrapping_add(1)).expect_err("another user's directory");
@@ -786,7 +786,7 @@ fn a_data_directory_of_another_user_is_refused() {
 #[test]
 fn the_files_of_the_data_directory_are_made_private() {
     use std::os::unix::fs::PermissionsExt as _;
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     let set = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("the mode");
     set(data.path(), 0o755);
@@ -818,7 +818,7 @@ fn the_files_of_the_data_directory_are_made_private() {
 #[cfg(target_os = "macos")]
 #[test]
 fn an_acl_on_the_data_directory_is_found() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     assert!(ferrobase::acl_paths(data.path()).is_empty(), "the positive control: no ACL");
     let added = Command::new("/bin/chmod")
@@ -849,7 +849,7 @@ fn an_acl_behind_a_symlink_is_found() {
         assert!(added.success());
     };
     // D9: `--data` is a link to the real directory.
-    let root = tempfile::tempdir().expect("root");
+    let root = ferrobase_testlog::private_tempdir();
     let real = root.path().join("real");
     create(&real, "alice@example.test", "member");
     let link = root.path().join("link");
@@ -877,7 +877,7 @@ fn an_acl_behind_a_symlink_is_found() {
 #[cfg(target_os = "macos")]
 #[test]
 fn an_acl_check_that_cannot_run_fails_closed() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     assert!(ferrobase::acl_findings_with(data.path(), Path::new("/bin/ls")).is_empty(), "the positive control: no ACL");
     for lister in ["/nonexistent/ls", "/usr/bin/false"] {
@@ -892,7 +892,7 @@ fn an_acl_check_that_cannot_run_fails_closed() {
 /// directly. A symbolic link at that path is refused, and nothing is written.
 #[test]
 fn a_stale_control_path_is_no_server_and_a_link_is_refused() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     std::fs::write(data.path().join("control.sock"), b"junk").expect("a stale file");
     ok(&auth(data.path(), &["settings", "get", "--json"], ""));
@@ -911,7 +911,7 @@ fn a_stale_control_path_is_no_server_and_a_link_is_refused() {
 /// socket and the pointer file. The socket is in the first short directory of the test's home.
 #[tokio::test]
 async fn serve_on_a_long_data_path_starts_and_the_cli_reaches_it() {
-    let base = tempfile::tempdir().expect("dir");
+    let base = ferrobase_testlog::private_tempdir();
     let data = base.path().join("d".repeat(60)).join("e".repeat(60));
     assert!(data.join("control.sock.d/socket").as_os_str().len() > 108, "{}", data.display());
     let mut child = common::serve_command(Path::new(EXAMPLE), &data).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("serve");
@@ -951,7 +951,7 @@ async fn serve_on_a_long_data_path_starts_and_the_cli_reaches_it() {
 /// URL it answers `invalid_request` with a message that names `--public-url`.
 #[test]
 fn the_direct_path_names_its_missing_settings() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let output = auth(data.path(), &["settings", "get", "--json"], "");
     ok(&output);
     assert!(String::from_utf8_lossy(&output.stderr).contains("the default password rules"), "{output:?}");
@@ -966,7 +966,7 @@ fn the_direct_path_names_its_missing_settings() {
 /// `disable` works.
 #[test]
 fn cli_last_superuser_without_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let made = |email: &str| {
         ok(&auth(
             data.path(),
@@ -996,7 +996,7 @@ fn key_file(data: &Path) -> Vec<u8> {
 /// works. With `--to-env` the command prints the new value and changes no file.
 #[test]
 fn cli_rotate_master_key() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     let old = key_file(data.path());
     let rotated = ok(&auth(data.path(), &["rotate-master-key", "--json"], ""));
@@ -1015,7 +1015,7 @@ fn cli_rotate_master_key() {
     assert_eq!(status, 200, "the access token of before: {me}");
     // Review 12, item 1: --to-env needs --key-out, a file that does not exist yet. Each refusal changes nothing.
     let before = key_file(data.path());
-    let keys = tempfile::tempdir().expect("keys");
+    let keys = ferrobase_testlog::private_tempdir();
     let path_of = |path: &Path| path.to_str().expect("a path").to_string();
     assert_eq!(failed(&auth(data.path(), &["rotate-master-key", "--to-env", "--json"], "")), "invalid_request");
     let taken = keys.path().join("taken.env");
@@ -1080,7 +1080,7 @@ fn cli_rotate_master_key() {
 /// server and `--yes` it makes a new key, and a server that starts then signs the user in with the password.
 #[test]
 fn cli_reset_secrets_needs_a_stopped_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     let old = key_file(data.path());
     {
@@ -1123,7 +1123,7 @@ fn cli_reset_secrets_needs_a_stopped_server() {
 /// Task 8 of 1e-1: `reset-secrets` names the keys of `_secrets` that it deleted, and never a value.
 #[test]
 fn cli_reset_secrets_names_the_deleted_keys() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     let marker = "fb-marker-cli-secret-value-31f0";
     {
@@ -1156,7 +1156,7 @@ fn cli_reset_secrets_names_the_deleted_keys() {
 /// M4 of the review of tasks 7 and 8: a reset that deleted no stored secret says so in a sentence, not as JSON.
 #[test]
 fn cli_reset_secrets_with_no_stored_secret_says_so() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     create(data.path(), "alice@example.test", "member");
     {
         use std::os::unix::fs::OpenOptionsExt as _;

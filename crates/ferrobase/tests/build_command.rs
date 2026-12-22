@@ -14,7 +14,7 @@ const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 /// One empty directory for the `PATH` of every command: the build needs no program on the machine (no Node).
 fn empty_path_dir() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| tempfile::tempdir().unwrap()).path()
+    DIR.get_or_init(ferrobase_testlog::private_tempdir).path()
 }
 
 /// The binary with an empty environment (a test adds the variables that it needs) and an empty `PATH`.
@@ -40,7 +40,7 @@ fn example_copy() -> tempfile::TempDir {
             }
         }
     }
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
@@ -92,7 +92,7 @@ fn app_with_index(text: &str) -> tempfile::TempDir {
 
 /// A build that must fail with `--json`: the exit code 1, the `error` object, nothing else on stdout.
 fn failure(app: &Path) -> (Value, Output) {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = build(app, &out.path().join("web"), &["--json"]);
     assert_eq!(output.status.code(), Some(1), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
     assert!(!out.path().join("web").exists(), "a failed build writes no output");
@@ -101,7 +101,7 @@ fn failure(app: &Path) -> (Value, Output) {
 
 #[test]
 fn a_build_prints_the_output_path_alone_on_stdout_and_exits_0() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let output = build(Path::new(EXAMPLE), &target, &[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -111,7 +111,7 @@ fn a_build_prints_the_output_path_alone_on_stdout_and_exits_0() {
 
 #[test]
 fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let output = build(Path::new(EXAMPLE), &target, &["--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -141,7 +141,7 @@ fn ferrobase_build_mounts_the_routes() {
     let app = example_copy();
     write(app.path(), "packages/notes/routes/index.tsx", "export default function Index() { return 'MARKER_NOTES_INDEX' }\n");
     write(app.path(), "packages/notes/routes/[id].tsx", "export default function Note() { return 'MARKER_NOTES_ID' }\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = build(app.path(), &out.path().join("web"), &["--json"]);
     assert_eq!(output.status.code(), Some(0), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
     let result = json(&output);
@@ -164,7 +164,7 @@ fn ferrobase_build_mounts_the_routes() {
 
 #[test]
 fn warnings_go_to_stderr_and_also_into_the_json() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     // The example has a vite.config.ts.
     let plain = build(Path::new(EXAMPLE), &out.path().join("a"), &[]);
     assert!(stderr(&plain).lines().any(|l| l.starts_with("warning: ") && l.contains("vite.config.ts")), "{}", stderr(&plain));
@@ -180,7 +180,7 @@ fn warnings_go_to_stderr_and_also_into_the_json() {
 #[test]
 fn a_vite_config_gives_exactly_one_warning_and_no_config_gives_none() {
     let app = example_copy();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     assert!(Path::new(EXAMPLE).join("vite.config.ts").is_file() && !app.path().join("vite.config.ts").exists());
     let none = build(app.path(), &out.path().join("a"), &["--json"]);
     assert_eq!(json(&none)["warnings"], serde_json::json!([]), "{}", stderr(&none));
@@ -322,7 +322,7 @@ fn two_errors_give_an_errors_array_and_one_error_gives_none() {
 #[test]
 fn without_json_a_failure_prints_nothing_on_stdout_and_one_error_line() {
     let app = app_with_index("import thing from './nope'\nexport default function Page() { return thing }\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = build(app.path(), &out.path().join("web"), &[]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "{}", stdout(&output));
@@ -376,7 +376,7 @@ fn example_with_server_fixture(name: &str) -> tempfile::TempDir {
 #[test]
 fn a_server_module_error_reaches_the_command_in_json_and_in_text() {
     let app = example_with_server_fixture("fixture-server-builtin");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let (result, output) = failure(app.path());
     assert_eq!(result["error"]["code"], "server_node_builtin", "{result}");
     let message = result["error"]["message"].as_str().unwrap();
@@ -391,7 +391,7 @@ fn a_server_module_error_reaches_the_command_in_json_and_in_text() {
 #[test]
 fn the_install_script_warning_of_the_server_module_reaches_the_command_in_json_and_in_text() {
     let app = example_with_server_fixture("fixture-server-install-script");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let with_json = build(app.path(), &out.path().join("json"), &["--json"]);
     assert_eq!(with_json.status.code(), Some(0), "{}", stderr(&with_json));
     let result = json(&with_json);
@@ -465,7 +465,7 @@ fn the_readme_tells_that_the_server_bundle_is_not_for_a_static_host() {
 fn a_thrown_text_with_a_line_end_is_one_escaped_line_on_stderr() {
     let app = example_copy();
     write(app.path(), "packages/notes/server/index.ts", "throw new Error('first line\\nsecond \\u001b[31mline \\\\n')\n");
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = build(app.path(), &out.path().join("web"), &[]);
     assert_eq!(output.status.code(), Some(1));
     let text = stderr(&output);
@@ -477,7 +477,7 @@ fn a_thrown_text_with_a_line_end_is_one_escaped_line_on_stderr() {
 
 #[test]
 fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     std::fs::write(out.path().join("precious.txt"), "keep").unwrap();
     let output = build(Path::new(EXAMPLE), out.path(), &["--json"]);
     assert_eq!(output.status.code(), Some(1));
@@ -491,7 +491,7 @@ fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
 /// says that, and tells the user to delete the directory. The directory stays as it was.
 #[test]
 fn a_build_of_an_older_format_in_the_output_is_refused_with_a_delete_remedy() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let manifest = r#"{"buildId": "x", "entry": "assets/entry-a.js", "files": {}, "formatVersion": 1, "routes": {}, "styles": []}"#;
     std::fs::write(out.path().join("build.json"), manifest).unwrap();
     std::fs::write(out.path().join("index.html"), "<!doctype html>").unwrap();
@@ -508,7 +508,7 @@ fn a_build_of_an_older_format_in_the_output_is_refused_with_a_delete_remedy() {
 
 #[test]
 fn a_usage_error_exits_2() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let target = target.to_str().unwrap();
     for args in [
@@ -542,7 +542,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let maps = out.path().join("maps");
     let target = out.path().join("web");
     let output = build(Path::new(EXAMPLE), &target, &["--source-maps", maps.to_str().unwrap()]);
@@ -574,7 +574,7 @@ fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
 
 #[test]
 fn no_minify_writes_larger_readable_code() {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let size = |name: &str, more: &[&str]| -> u64 {
         let target = out.path().join(name);
         let output = build(Path::new(EXAMPLE), &target, &[more, &["--json"]].concat());
@@ -646,7 +646,7 @@ const SWEEP_RUNS: usize = 40;
 #[test]
 fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
     let app = example_copy();
-    let parent = tempfile::tempdir().unwrap();
+    let parent = ferrobase_testlog::private_tempdir();
     let target = parent.path().join("web");
     let first = build(app.path(), &target, &[]);
     assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
@@ -723,7 +723,7 @@ fn a_limit_ends_the_process_promptly() {
     use ferrobase_sync::test_support::HANG_GUARD;
 
     let app = example_copy();
-    let parent = tempfile::tempdir().unwrap();
+    let parent = ferrobase_testlog::private_tempdir();
     let target = parent.path().join("web");
     let mut child = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()])
         .args(["--json", "--time-limit", "1000"])
@@ -793,7 +793,7 @@ fn a_limit_ends_the_process_promptly() {
 #[test]
 fn the_memory_limit_is_checked_by_sampling_the_resident_size() {
     let app = example_copy();
-    let parent = tempfile::tempdir().unwrap();
+    let parent = ferrobase_testlog::private_tempdir();
     let target = parent.path().join("web");
     // The process is above 1 MB before it starts.
     let output = build(app.path(), &target, &["--json", "--max-memory", "1"]);
@@ -838,7 +838,7 @@ fn json_output_has_no_absolute_path_of_the_machine() {
 /// Builds `app` by its absolute path, from a cwd that is another directory, and checks that no byte on stdout, and no `error:` line on stderr, names the app, its real path, the temp directory or a home
 /// directory. Returns the JSON error.
 fn error_without_paths(app: &tempfile::TempDir) -> Value {
-    let cwd = tempfile::tempdir().unwrap();
+    let cwd = ferrobase_testlog::private_tempdir();
     let mut command = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", "web-out", "--json"]);
     command.current_dir(cwd.path());
     let output = command.output().unwrap();
@@ -915,8 +915,8 @@ fn tailwind_app(css: &str) -> tempfile::TempDir {
 #[test]
 fn debug_star_in_the_environment_stops_a_tailwind_build_with_the_tailwind_code_and_writes_no_log() {
     let good = tailwind_app("@import 'tailwindcss';\n");
-    let out = tempfile::tempdir().unwrap();
-    let cwd = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
+    let cwd = ferrobase_testlog::private_tempdir();
     let run = |app: &Path, dir: &str, debug: bool| {
         let mut command = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().join(dir).to_str().unwrap(), "--json"]);
         command.current_dir(cwd.path());
@@ -975,7 +975,7 @@ fn compiler_fixture() -> tempfile::TempDir {
             }
         }
     }
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy(Path::new(COMPILER_FIXTURE), app.path());
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     app
@@ -1016,7 +1016,7 @@ const REPORT_FIELDS: [&str; 14] = [
 #[test]
 fn the_json_has_the_react_compiler_report() {
     let app = compiler_fixture();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let result = built(app.path(), &out.path().join("web"), &[]);
     let report = &result["reactCompiler"];
     assert_eq!(report["state"], "on", "{report}");
@@ -1034,7 +1034,7 @@ fn the_json_has_the_react_compiler_report() {
 #[test]
 fn no_react_compiler_turns_it_off_and_changes_the_build_id() {
     let app = compiler_fixture();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let on = built(app.path(), &out.path().join("on"), &[]);
     assert_eq!(on["reactCompiler"]["state"], "on", "{on}");
     let off = built(app.path(), &out.path().join("off"), &["--no-react-compiler"]);
@@ -1047,7 +1047,7 @@ fn no_react_compiler_turns_it_off_and_changes_the_build_id() {
 #[test]
 fn the_text_output_names_the_counts_on_stderr() {
     let app = compiler_fixture();
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let output = build(app.path(), &target, &[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -1082,7 +1082,7 @@ fn without_cache_counts_and_times(mut result: Value) -> Value {
 #[test]
 fn the_cache_flag_fills_the_cache_and_the_second_build_reads_it() {
     let app = compiler_fixture();
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let cache = work.path().join("c");
     let cache = cache.to_str().unwrap();
     let target = work.path().join("web");
@@ -1104,7 +1104,7 @@ fn the_cache_flag_fills_the_cache_and_the_second_build_reads_it() {
 #[test]
 fn a_cache_directory_inside_the_output_is_refused_before_the_build_writes() {
     let app = compiler_fixture();
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let target = work.path().join("web");
     let output = build(app.path(), &target, &["--json", "--cache", target.join("c").to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -1117,7 +1117,7 @@ fn a_cache_directory_inside_the_output_is_refused_before_the_build_writes() {
 #[test]
 fn with_the_compiler_off_the_cache_is_not_touched() {
     let app = compiler_fixture();
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let target = work.path().join("web");
     // A file is a place that the build refuses with the compiler on.
     let file = work.path().join("file");
@@ -1155,7 +1155,7 @@ fn set_react_compiler_key(app: &Path, on: bool) {
 fn the_flag_and_the_key_both_off_give_the_state_of_the_flag() {
     let app = compiler_fixture();
     set_react_compiler_key(app.path(), false);
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let key = built(app.path(), &out.path().join("key"), &[]);
     assert_eq!(key["reactCompiler"]["state"], "off (package.json)", "{key}");
     let both = built(app.path(), &out.path().join("both"), &["--no-react-compiler"]);
@@ -1166,7 +1166,7 @@ fn the_flag_and_the_key_both_off_give_the_state_of_the_flag() {
 fn more_than_20_skipped_functions_are_counted() {
     let app = compiler_fixture();
     write(app.path(), "app/many.tsx", &many_violators());
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let result = built(app.path(), &out.path().join("json"), &[]);
     let report = &result["reactCompiler"];
     assert_eq!(report["skippedFunctions"], 26, "{report}");
@@ -1189,7 +1189,7 @@ fn more_than_20_skipped_functions_are_counted() {
 
 #[test]
 fn react_18_fails_with_its_code() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     write(app.path(), "package.json", "{\"name\": \"tiny\"}");
     write(app.path(), "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
     write(app.path(), "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
@@ -1219,7 +1219,7 @@ fn a_failed_build_keeps_the_react_compiler_report_and_the_warnings() {
     let warnings = result["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {result}"));
     assert!(warnings.iter().any(|w| w["code"] == "react_compiler_failed" && w["file"] == "app/index.tsx"), "{result}");
     // Without --json: the warning, the counts and the error on stderr, nothing on stdout.
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = build(app.path(), &out.path().join("web"), &[]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(output.stdout.is_empty(), "{}", stdout(&output));
@@ -1259,7 +1259,7 @@ fn the_help_of_build_and_build_native_names_the_react_compiler_flags() {
 
 /// The ids of a build of `app`: (the build id, the client build id) of its `build.json`.
 fn ids_of_build(app: &Path) -> (String, String) {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let target = out.path().join("web");
     let output = build(app, &target, &[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -1300,7 +1300,7 @@ fn the_check_load_of_the_server_code_reads_the_runtime_load_limit() {
         "packages/notes/server/index.ts",
         "let sum = 0\nfor (let i = 0; i < 2000000; i++) sum += i\nexport const total = sum\n",
     );
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = build(app.path(), &out.path().join("web"), &["--json", "--runtime-load-limit-ms", "1"]);
     assert_eq!(output.status.code(), Some(1), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
     let result = json(&output);

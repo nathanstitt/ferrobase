@@ -720,7 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_memory_mode_is_immune_to_a_change_of_the_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let site = site(dir.path(), &[("index.html", "<html>"), ("assets/a-1.js", "one")], 1024);
         std::fs::write(dir.path().join("assets/a-1.js"), "two").unwrap();
         let response = site.respond(&Method::GET, "/assets/a-1.js", &HeaderMap::new()).await;
@@ -730,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_method_has_nosniff_too() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let site = site(dir.path(), &[("index.html", "<html>")], 0);
         let response = site.respond(&Method::POST, "/", &HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -739,7 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_disk_mode_refuses_a_file_that_changed_after_the_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let site = site(dir.path(), &[("index.html", "<html>"), ("assets/a-1.js", "one")], 0);
         let ok = site.respond(&Method::GET, "/assets/a-1.js", &HeaderMap::new()).await;
         assert_eq!(body(ok).await, b"one");
@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn a_file_that_changed_before_the_load_stops_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::write(dir.path().join("index.html"), "changed").unwrap();
         let mut manifest = BuildManifest::default();
         manifest.files.insert("index.html".to_string(), FileEntry { bytes: 7, sha256: hex_sha256(b"other!!") });
@@ -764,7 +764,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_preload_artifacts_get_stubs_and_an_asset_that_is_missing_gets_404() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let site = site(dir.path(), &[("index.html", "<html>")], 1024);
         let headers = HeaderMap::new();
         let stub = site.respond(&Method::GET, "/assets/notes_7_123_preload_css.js", &headers).await;

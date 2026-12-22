@@ -117,7 +117,7 @@ fn written(output: &Output) -> Vec<String> {
 
 /// `ferrobase build --app <app> --out <tmp> --json`.
 fn build(app: &Path) -> (Output, Value) {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["build", "--app", text(app), "--out", text(&out.path().join("web")), "--json"]).output().unwrap();
     let json = serde_json::from_str(stdout(&output).trim())
         .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}\nstderr: {}", stdout(&output), stderr(&output)));
@@ -540,7 +540,7 @@ fn types_of_the_client_fixture_equal_its_files() {
     // The type test of `ferrobase:server` (client/tests/server-types.test.ts) runs on these two files. They are the
     // output of this command for the fixture's schema, so the two cannot drift.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/tests/fixtures/server");
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     copy_dir(&fixture.join("packages"), &app.path().join("packages"));
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
     for file in [ENV, FIELDS] {
@@ -561,7 +561,7 @@ fn serve_writes_the_files_before_it_builds_and_serve_of_a_prebuilt_directory_wri
     // Server code that imports the field references: the build at start fails if the files are not written first.
     let app = example_without_types();
     write(app.path(), "packages/notes/server/index.ts", INDEX_WITH_FIELDS);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     assert!(server.port() > 0);
     drop(server);
@@ -569,20 +569,20 @@ fn serve_writes_the_files_before_it_builds_and_serve_of_a_prebuilt_directory_wri
     assert_eq!(read(app.path(), FIELDS), EXAMPLE_FIELDS);
 
     // `--prebuilt`: nothing is built, and nothing is written in the app.
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let built = ferrobase(&["build", "--app", text(app.path()), "--out", text(&out.path().join("web"))]).output().unwrap();
     assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
     std::fs::remove_file(app.path().join(ENV)).unwrap();
     write(app.path(), FIELDS, "// changed by hand\n");
     let before = tree(app.path());
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app_with(app.path(), data.path(), &["--prebuilt", text(&out.path().join("web"))]));
     assert_eq!(tree(app.path()), before);
 }
 
 #[test]
 fn types_with_no_app_directory_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&["types", "--app", text(&dir.path().join("none"))]).output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(stdout(&output).is_empty());
@@ -593,7 +593,7 @@ fn types_with_no_app_directory_fails() {
 #[test]
 fn types_refuses_a_server_directory_that_links_outside_the_app() {
     let app = example_copy();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     // A manifest that names the entry `server/index.ts` is refused at the load when the entry leaves the package, so
     // this manifest names none: the directory is the only thing that links outside.
     common::manifest::write_manifest(app.path(), "notes", &[]);
@@ -641,7 +641,7 @@ fn crlf_line_ends_are_current_for_build_and_types_and_a_real_difference_is_still
 #[test]
 fn the_messages_give_the_app_argument_as_it_was_given_and_quoted_for_the_shell() {
     let app = example_copy();
-    let links = tempfile::tempdir().unwrap();
+    let links = ferrobase_testlog::private_tempdir();
     let given = links.path().join("my app");
     std::os::unix::fs::symlink(app.path(), &given).unwrap();
     write(app.path(), "packages/notes/server/index.ts", INDEX_WITH_FIELDS);
@@ -679,7 +679,7 @@ fn serve_writes_nothing_for_an_app_with_no_server_directory() {
     std::fs::remove_dir_all(app.path().join("packages/notes/help")).unwrap();
     common::manifest::write_manifest(app.path(), "notes", &[]);
     let before = tree(app.path());
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let server = start_app(app.path(), data.path());
     assert!(server.port() > 0);
     drop(server);
@@ -757,7 +757,7 @@ fn serve_with_a_read_only_server_directory_warns_when_the_build_does_not_need_th
         write(app.path(), ENV, &stale_env);
         write(app.path(), FIELDS, fields);
         let before = tree(app.path());
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let read_only = ReadOnly::new(&app.path().join("packages/notes/server"));
         let (ready, _, err) = serve_outcome(app.path(), data.path());
         drop(read_only);
@@ -771,7 +771,7 @@ fn serve_with_a_read_only_server_directory_warns_when_the_build_does_not_need_th
     let app = example_copy();
     write(app.path(), "packages/notes/server/index.ts", INDEX_WITH_FIELDS);
     write(app.path(), FIELDS, &stale_fields);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let read_only = ReadOnly::new(&app.path().join("packages/notes/server"));
     let (ready, code, err) = serve_outcome(app.path(), data.path());
     drop(read_only);

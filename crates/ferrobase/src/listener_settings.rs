@@ -842,14 +842,6 @@ mod tests {
         texts.iter().map(|text| (*text).to_owned()).collect()
     }
 
-    /// A tempdir with mode 0700.
-    fn private_dir() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
-    }
-
     fn code_of(texts: &[&str]) -> String {
         let message = parse_binds(&values(texts)).map_or_else(|error| error.to_string(), |_| String::from("(passed)"));
         message.split(':').next().unwrap_or_default().to_owned()
@@ -961,7 +953,7 @@ mod tests {
     /// same, and binds again when they change: the twin is the session with no socket while the package is inactive.
     #[tokio::test]
     async fn kept_sockets_stay_until_the_active_binds_change() {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::write(dir.path().join("package.json"), serde_json::json!({"ferrobase": {"packages": ["listening"]}}).to_string()).unwrap();
         // No data directory: no operator rows.
         let rust = RustPackages::new(vec![Arc::new(Listening) as Arc<dyn RustPackage>]).unwrap();
@@ -1117,7 +1109,7 @@ mod tests {
 
     /// An app with the Rust package `listening` and the JS package `notes`.
     async fn app() -> (tempfile::TempDir, App) {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::write(dir.path().join("package.json"), serde_json::json!({"ferrobase": {"packages": ["listening"]}}).to_string()).unwrap();
         std::fs::create_dir_all(dir.path().join("packages/notes")).unwrap();
         std::fs::write(

@@ -369,7 +369,7 @@ async fn alice_on_binary(port: u16, data: &std::path::Path) -> (Client, Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rpc_max_in_flight_is_a_setting() {
     let app = server_code::fixture_copy("rpc");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app_with(app.path(), data.path(), &["--rpc-max-in-flight", "2"]);
     let (mut client, ready) = alice_on_binary(server.port(), data.path()).await;
     assert_eq!(ready["limits"]["maxCallsInFlight"], 2, "{ready}");

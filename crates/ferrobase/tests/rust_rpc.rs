@@ -583,7 +583,7 @@ fn start_binary(app: &Path, data: &Path, env: &[(&str, &str)]) -> common::Server
 async fn an_inactive_package_has_no_functions() {
     let app = app_naming(&["fbtest"]);
 
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let inactive = start_binary(app.path(), data.path(), &[]);
     let (mut client, _) = common::connect_as(inactive.port(), data.path(), "alice", None).await;
     client.send(call("c1", "fbtest.echo", &json!({ "text": "x" }))).await;
@@ -592,7 +592,7 @@ async fn an_inactive_package_has_no_functions() {
     drop(client);
     drop(inactive);
 
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let active = start_binary(app.path(), data.path(), &[("FERROBASE_PKG_FBTEST_TOKEN", "t1")]);
     let (mut client, _) = common::connect_as(active.port(), data.path(), "alice", None).await;
     let answer = ok_of(&mut client, "c1", "fbtest.echo", &json!({ "text": "x" })).await;

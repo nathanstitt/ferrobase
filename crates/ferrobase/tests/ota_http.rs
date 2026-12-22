@@ -160,7 +160,7 @@ fn manifest_id(server: &Server) -> String {
 
 #[test]
 fn the_manifest_is_served_with_its_headers() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -179,7 +179,7 @@ fn the_manifest_is_served_with_its_headers() {
 
 #[test]
 fn an_asset_is_served_with_its_headers() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let dir = bundle(work.path(), "a", "android", FP);
     ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"]);
@@ -211,7 +211,7 @@ fn an_asset_is_served_with_its_headers() {
 /// (only a new time) are served.
 #[test]
 fn an_asset_file_that_changed_after_its_verification_is_not_served() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     let log = work.path().join("log");
@@ -238,7 +238,7 @@ fn an_asset_file_that_changed_after_its_verification_is_not_served() {
 /// that changed with other bytes closes the line (503).
 #[test]
 fn a_load_does_not_keep_an_update_whose_file_changed() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -257,7 +257,7 @@ fn a_load_does_not_keep_an_update_whose_file_changed() {
 
 #[test]
 fn head_has_the_headers_and_no_body() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -274,7 +274,7 @@ fn head_has_the_headers_and_no_body() {
 
 #[test]
 fn another_method_is_405() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -298,7 +298,7 @@ fn refusal(answer: &Answer, status: u16, code: &str) -> Value {
 
 #[test]
 fn each_refusal_has_its_status_and_body() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     publish_beside(&data, work.path(), "b", OTHER_FP);
@@ -322,7 +322,7 @@ fn each_refusal_has_its_status_and_body() {
 
 #[test]
 fn a_path_part_that_does_not_match_is_400() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -350,7 +350,7 @@ fn a_path_part_that_does_not_match_is_400() {
 
 #[test]
 fn hostile_paths_never_give_a_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -372,7 +372,7 @@ fn hostile_paths_never_give_a_file() {
 
 #[test]
 fn an_asset_of_another_line_is_404() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     publish(&data, work.path(), "b", OTHER_FP);
@@ -386,7 +386,7 @@ fn an_asset_of_another_line_is_404() {
 
 #[test]
 fn a_publish_beside_the_server_changes_the_next_manifest() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let first = publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -397,7 +397,7 @@ fn a_publish_beside_the_server_changes_the_next_manifest() {
 
 #[test]
 fn an_asset_of_the_release_before_is_still_served() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -413,7 +413,7 @@ fn an_asset_of_the_release_before_is_still_served() {
 /// of a later generation is served again.
 #[test]
 fn an_index_that_does_not_parse_closes_every_line_and_logs_one_error() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     let log = work.path().join("log");
@@ -445,7 +445,7 @@ fn an_index_that_does_not_parse_closes_every_line_and_logs_one_error() {
 /// damaged line can be retired.
 #[test]
 fn a_damaged_release_closes_only_its_line() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let other = publish_beside(&data, work.path(), "o", OTHER_FP);
@@ -477,7 +477,7 @@ fn a_damaged_release_closes_only_its_line() {
 /// it.
 #[test]
 fn a_release_whose_update_directory_is_missing_closes_its_line_until_a_publish() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let other = publish_beside(&data, work.path(), "o", OTHER_FP);
@@ -503,7 +503,7 @@ fn a_release_whose_update_directory_is_missing_closes_its_line_until_a_publish()
 /// line, and the web app and sync start.
 #[test]
 fn an_index_that_does_not_read_at_start_answers_503() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     std::fs::write(data.join("ota/index.json"), "{").unwrap();
@@ -519,7 +519,7 @@ fn an_index_that_does_not_read_at_start_answers_503() {
 /// Review of Task 14, item 2: a retired line serves only the retire directive, so its updates are not verified.
 #[test]
 fn a_retired_line_is_not_verified() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let other = publish_beside(&data, work.path(), "o", OTHER_FP);
@@ -539,7 +539,7 @@ fn a_retired_line_is_not_verified() {
 /// loaded, and the next change is seen.
 #[test]
 fn a_generation_that_goes_back_is_loaded() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let backup_index = std::fs::read(data.join("ota/index.json")).unwrap();
@@ -560,7 +560,7 @@ fn a_generation_that_goes_back_is_loaded() {
 /// a new nonce, so the server loads the index again and serves the last change (the retire).
 #[test]
 fn a_generation_that_comes_back_to_the_loaded_number_is_loaded() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let backup_index = std::fs::read(data.join("ota/index.json")).unwrap();
@@ -585,7 +585,7 @@ fn a_generation_that_comes_back_to_the_loaded_number_is_loaded() {
 /// line that the operator published still gets its update.
 #[test]
 fn a_prebuilt_bundle_of_another_fingerprint_warns_and_retires_no_line() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let dir = bundle(work.path(), "stale", "android", OTHER_FP);
@@ -616,7 +616,7 @@ fn a_prebuilt_bundle_of_another_fingerprint_warns_and_retires_no_line() {
 /// Review of Task 14, item 6: an asset whose file is gone between the lookup and the open is 404, not 500.
 #[test]
 fn an_asset_whose_file_is_gone_is_404() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -629,7 +629,7 @@ fn an_asset_whose_file_is_gone_is_404() {
 /// Review of Task 14, item 8: `If-None-Match` is checked in each header line and each value of a list.
 #[test]
 fn if_none_match_checks_every_value() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -643,7 +643,7 @@ fn if_none_match_checks_every_value() {
 /// The ruling of Task 14: the server reads the index only after the generation changes, never for each request.
 #[test]
 fn the_index_is_read_again_only_after_a_change() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let log = work.path().join("log");
@@ -681,7 +681,7 @@ fn generation_file(data: &Path) -> u64 {
 /// generation is newer (a change that stopped between its two renames).
 #[test]
 fn a_server_start_reconciles_a_stale_generation_file() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let generation = generation_file(&data);
@@ -694,7 +694,7 @@ fn a_server_start_reconciles_a_stale_generation_file() {
 /// seen by a running server; the next `ota` command reconciles the file, and the server then loads the index.
 #[test]
 fn a_running_server_sees_a_stopped_change_after_the_next_command() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -714,7 +714,7 @@ fn a_running_server_sees_a_stopped_change_after_the_next_command() {
 /// loaded index's generation does not load it again.
 #[test]
 fn a_generation_file_equal_to_the_loaded_index_loads_nothing() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let server = start(&data, &work.path().join("log"));
@@ -737,7 +737,7 @@ fn a_generation_file_equal_to_the_loaded_index_loads_nothing() {
 /// that is on the disk.
 #[test]
 fn an_index_put_back_from_a_backup_is_served_after_the_next_command() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let a = publish(&data, work.path(), "a", FP);
     let backup = std::fs::read(data.join("ota/index.json")).unwrap();
@@ -758,7 +758,7 @@ fn rollback_that_fails(data: &Path) {
 
 #[test]
 fn a_channel_with_no_line_answers_404() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     // A store with a line reserves `/ota/v1` (final review, S10); a retire does not change that while the server runs.
     let dir = bundle(work.path(), "a", "android", FP);
@@ -774,7 +774,7 @@ fn a_channel_with_no_line_answers_404() {
 /// below it gets the page of the web app, as before part 5c, and the server makes no store.
 #[test]
 fn with_no_native_flag_and_no_line_ota_v1_is_a_web_route() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let server = start(&data, &work.path().join("log"));
     assert!(!data.join("ota").exists(), "the server makes no store");
@@ -788,7 +788,7 @@ fn with_no_native_flag_and_no_line_ota_v1_is_a_web_route() {
 
 #[test]
 fn each_request_is_a_debug_line() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let log = work.path().join("log");
@@ -806,7 +806,7 @@ fn each_request_is_a_debug_line() {
 
 #[test]
 fn the_426_log_is_bounded() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let log = work.path().join("log");
@@ -824,7 +824,7 @@ fn the_426_log_is_bounded() {
 
 #[test]
 fn a_download_ends_after_its_update_is_swept() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     // An update with one asset of 8 MiB.
     let dir = bundle(work.path(), "big", "android", FP);
@@ -857,7 +857,7 @@ fn a_download_ends_after_its_update_is_swept() {
 
 #[test]
 fn a_change_of_the_same_size_is_seen() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let x = publish(&data, work.path(), "x", FP);
     let y = publish(&data, work.path(), "y", FP);
@@ -875,7 +875,7 @@ fn a_change_of_the_same_size_is_seen() {
 /// line at the start, with an `ERROR` line; the other lines serve.
 #[test]
 fn an_update_that_does_not_verify_closes_its_line_at_start() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     publish_beside(&data, work.path(), "o", OTHER_FP);
@@ -897,7 +897,7 @@ fn an_update_that_does_not_verify_closes_its_line_at_start() {
 /// stop the start: the release is not made (one `ERROR` line), and the other lines serve as the store has them.
 #[test]
 fn a_release_at_start_beside_a_damaged_store_does_not_stop_the_start() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let a = publish(&data, work.path(), "a", FP);
     let other = publish_beside(&data, work.path(), "o", OTHER_FP);
@@ -926,7 +926,7 @@ fn a_release_at_start_beside_a_damaged_store_does_not_stop_the_start() {
 /// (fail closed), and does not stop a restart.
 #[test]
 fn an_ios_update_is_served_only_with_its_record() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let record = work.path().join("record.json");
     std::fs::write(&record, r#"{"groups": ["maps"], "frameworks": []}"#).unwrap();
@@ -966,7 +966,7 @@ fn an_ios_update_is_served_only_with_its_record() {
 
 #[test]
 fn a_plain_javascript_update_needs_the_flag() {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let data = work.path().join("data");
     let dir = work.path().join("plain");
     std::fs::create_dir_all(&dir).unwrap();

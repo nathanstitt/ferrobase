@@ -2234,7 +2234,7 @@ mod tests {
     /// A restore that was cut in its switch leaves its marker, and the lock refuses until a restore finishes it.
     #[test]
     fn a_cut_restore_stops_every_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let data = dir.path().join("data");
         super::lock_data_dir(&data).expect("a data directory with no marker is locked");
         std::fs::create_dir_all(data.join("restore")).unwrap();
@@ -2258,7 +2258,7 @@ mod tests {
     fn a_child_with_a_copy_of_the_descriptor_does_not_keep_the_lock() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let data = dir.path().join("data");
         let lock = super::lock_data_dir(&data).unwrap();
@@ -2305,11 +2305,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_build_past_a_bound_of_react_compiler_logs_one_restart_warning() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         copy_dir(&manifest.join("../ferrobase-build/tests/fixture-react-compiler"), app.path());
         std::os::unix::fs::symlink(manifest.join("../../example/node_modules").canonicalize().unwrap(), app.path().join("node_modules"))
             .unwrap();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         // A build of a fresh app: no data directory, so no operator rows.
@@ -2338,7 +2338,7 @@ mod tests {
     /// are 503).
     #[test]
     fn a_release_that_the_load_does_not_find_is_an_error_line_not_a_stop() {
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         std::fs::create_dir_all(data.path().join("ota")).unwrap();
         std::fs::write(data.path().join("ota/index.json"), "{").unwrap();
         let log = crate::test_log::Capture::start();
@@ -2362,7 +2362,7 @@ mod tests {
     #[test]
     fn ota_v1_is_reserved_only_with_a_native_flag_or_a_line() {
         let service = |index: Option<&str>| {
-            let data = tempfile::tempdir().unwrap();
+            let data = ferrobase_testlog::private_tempdir();
             if let Some(index) = index {
                 std::fs::create_dir_all(data.path().join("ota")).unwrap();
                 std::fs::write(data.path().join("ota/index.json"), index).unwrap();

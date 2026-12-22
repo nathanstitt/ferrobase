@@ -25,7 +25,6 @@ use axum::http::Request;
 use common::{
     copy_dir,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of},
-    private_dir,
     shard::example_copy_with_no_js_listener,
     token_for,
 };
@@ -112,7 +111,7 @@ fn read_only_example() -> tempfile::TempDir {
 
 /// Opens a supervised instance of [`read_only_example`], serves its router on a loopback listener, and makes [`USER`].
 async fn open() -> App {
-    let (app, data) = (read_only_example(), private_dir());
+    let (app, data) = (read_only_example(), ferrobase_testlog::private_tempdir());
     // The secret of `fbtest` makes the package active. It is in the `.env` of the data directory: a test does not set an
     // environment variable of its own process.
     let env = data.path().join(".env");
@@ -120,7 +119,7 @@ async fn open() -> App {
     std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
     // The public URL comes from the `set` of the supervisor (plan 9-1, ruling 7), whose env file is in its own private
     // directory; a shard never builds (ruling 2b), so the app is built first.
-    let (supervisor, prebuilt) = (private_dir(), prebuilt_of(app.path()));
+    let (supervisor, prebuilt) = (ferrobase_testlog::private_tempdir(), prebuilt_of(app.path()));
     let settings = Settings { backup: backup_in(data.path()), ..Settings::default() };
     let spec = InstanceSpec {
         app_dir: app.path(),

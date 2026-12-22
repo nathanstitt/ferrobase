@@ -171,17 +171,10 @@ fn link_modules(app: &Path) {
     std::os::unix::fs::symlink(tailwind, modules.join("tailwindcss")).unwrap();
 }
 
-/// A temporary directory that only its owner can open. The development CA refuses a parent that the group can write,
-/// and `tempfile` makes a directory with the mode of the umask (002, as on a build machine, gives 775).
-pub fn private_tempdir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
-
 /// A copy of `fixture` with the files `added` written into it, and its `node_modules`: the directory, the app and the
 /// path of a data directory (not made).
 pub fn copy_app(fixture: &Path, added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app");
     copy_tree(fixture, &app);
     for (path, text) in added {
@@ -199,7 +192,7 @@ pub fn copy_app(fixture: &Path, added: &[(&str, &str)]) -> (tempfile::TempDir, P
 /// `uniwind/uniwind.css`, and the read rule grants only a file inside the app): the directory, the app and the path of
 /// a data directory (not made).
 pub fn copy_native_app(added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    copy_native_app_into(private_tempdir(), added)
+    copy_native_app_into(ferrobase_testlog::private_tempdir(), added)
 }
 
 /// As [`copy_native_app`], into the empty directory `dir`.
@@ -348,13 +341,16 @@ pub fn remove_stale_copies(parent: &Path) {
 pub fn shared_ios() -> &'static SharedNative {
     static SHARED: std::sync::OnceLock<SharedNative> = std::sync::OnceLock::new();
     SHARED.get_or_init(|| {
-        // Not below the repository: the Tailwind scan of the app walks up to the root of its git work tree.
-        let parent = std::env::temp_dir().join("ferrobase-shared-native");
-        std::fs::create_dir_all(&parent).unwrap();
+        // Not below the repository: the Tailwind scan of the app walks up to the root of its git work tree. Each
+        // directory is made with mode 0700 (not the mode of the umask), so another user cannot read the copy.
+        use std::os::unix::fs::DirBuilderExt;
+        let mut parent = std::env::temp_dir();
+        parent.push("ferrobase-shared-native");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).unwrap();
         remove_stale_copies(&parent);
         let own = parent.join(std::process::id().to_string());
         let _ = std::fs::remove_dir_all(&own);
-        std::fs::create_dir(&own).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&own).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         // A process-wide worker: detached, so that the lines of the session are not in the span of the test that
         // started it (`crate::log_lines`).
@@ -362,7 +358,7 @@ pub fn shared_ios() -> &'static SharedNative {
             .spawn_detached(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
                 runtime.block_on(async move {
-                    let dir = tempfile::Builder::new().prefix("app").tempdir_in(&own).unwrap();
+                    let dir = ferrobase_testlog::private_tempdir_in(&own);
                     let (dir, app, data) = copy_native_app_into(dir, &[]);
                     let h = Harness::start_on(&app, &data, vec![dir], |options| options.native = vec![Platform::Ios]).await;
                     assert!(matches!(&h.ready, Event::Ready { native, .. } if native.len() == 1), "{:?}", h.ready);

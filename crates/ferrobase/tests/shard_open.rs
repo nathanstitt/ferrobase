@@ -18,8 +18,8 @@ use std::{
 };
 
 use common::{
-    PUBLIC_URL, example_copy, exit_output, ferrobase, in_process::prebuilt_of, private_dir, shard::example_copy_with_no_js_listener,
-    start_app, wait_guarded,
+    PUBLIC_URL, example_copy, exit_output, ferrobase, in_process::prebuilt_of, shard::example_copy_with_no_js_listener, start_app,
+    wait_guarded,
 };
 use ferrobase_log::test_support::SentryServer;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -130,7 +130,7 @@ struct ShardChild {
 impl ShardChild {
     /// Starts `ferrobase shard` with the arguments `more` and waits for its ready line.
     fn start(more: &[&str]) -> ShardChild {
-        let sockets = private_dir();
+        let sockets = ferrobase_testlog::private_tempdir();
         let paths = socket_paths(sockets.path());
         ShardChild::start_in(sockets, paths, more)
     }
@@ -138,7 +138,7 @@ impl ShardChild {
     /// Starts `ferrobase shard` with the arguments `more` and the variables `env` in its environment, and waits for its
     /// ready line.
     fn start_with_env(more: &[&str], env: &[(&str, &str)]) -> ShardChild {
-        let sockets = private_dir();
+        let sockets = ferrobase_testlog::private_tempdir();
         let paths = socket_paths(sockets.path());
         ShardChild::start_full(sockets, paths, more, env)
     }
@@ -264,7 +264,7 @@ struct Org {
 impl Org {
     /// The org `name` with a new data directory.
     fn new(name: &str) -> Org {
-        Org::on(name, private_dir())
+        Org::on(name, ferrobase_testlog::private_tempdir())
     }
 
     /// The org `name` on the data directory `data`.
@@ -274,7 +274,7 @@ impl Org {
 
     /// The org `name` on the data directory `data`, with the lines `env` in the env file of its supervisor.
     fn with_env(name: &str, data: tempfile::TempDir, env_text: &str) -> Org {
-        let supervisor = private_dir();
+        let supervisor = ferrobase_testlog::private_tempdir();
         let env = supervisor.path().join("supervisor.env");
         std::fs::write(&env, env_text).unwrap();
         std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -386,7 +386,7 @@ fn the_second_open_of_a_data_dir_is_locked() {
     assert_eq!(shard.org_names(), ["acme"], "the first org keeps its slot");
     assert_eq!(shard.org_get("acme", "/api/auth/config"), 200, "the first org keeps serving");
     // A data directory that a `serve` child holds.
-    let held = private_dir();
+    let held = ferrobase_testlog::private_tempdir();
     let server = start_app(shared().app.path(), held.path());
     let other = Org::on("other", held);
     let (status, answer) = shard.open(&other);
@@ -458,7 +458,7 @@ fn the_memory_ceiling_is_memory_full() {
 #[test]
 fn a_socket_directory_that_others_can_read_stops_the_start() {
     for (index, mode) in [(0, 0o755), (1, 0o750), (2, 0o701)] {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         let dirs: Vec<PathBuf> = ["config", "http", "listen"].iter().map(|name| root.path().join(name)).collect();
         for dir in &dirs {
             std::fs::create_dir(dir).unwrap();
@@ -475,7 +475,7 @@ fn a_socket_directory_that_others_can_read_stops_the_start() {
         assert!(stderr.contains(&named), "{named}: {stderr}");
         assert!(paths.iter().all(|path| !path.exists()), "no socket is bound: {stderr}");
     }
-    let root = private_dir();
+    let root = ferrobase_testlog::private_tempdir();
     let paths = socket_paths(&root.path().join("missing"));
     let args = shard_args(&paths, &[]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -579,7 +579,8 @@ fn a_line_of_the_shard_goes_to_the_sentry_of_the_shard() {
     let dsn = shard_sentry.dsn("shardkey");
     let args = ["--test-panic-boot", "acme", "--set", "log.sentry.environment=shard-env"];
     let mut shard = ShardChild::start_with_env(&args, &[("FERROBASE_LOG_SENTRY_DSN", &dsn)]);
-    let beta = Org::with_env("beta", private_dir(), &format!("FERROBASE_LOG_SENTRY_DSN={}\n", beta_sentry.dsn("betakey")));
+    let beta =
+        Org::with_env("beta", ferrobase_testlog::private_tempdir(), &format!("FERROBASE_LOG_SENTRY_DSN={}\n", beta_sentry.dsn("betakey")));
     assert_eq!(shard.open(&beta).0, 200, "{}", shard.stderr.text());
     assert_eq!(shard.open(&Org::new("acme")).0, 500, "{}", shard.stderr.text());
     // The stop closes each client, which sends each event that waits.
@@ -649,13 +650,13 @@ fn a_boot_runs_to_its_end_when_the_caller_goes_away() {
 /// a socket that answers belongs to a live process, and the start fails with `socket_in_use`.
 #[test]
 fn a_live_socket_is_in_use_and_a_stale_one_is_replaced() {
-    let sockets = private_dir();
+    let sockets = ferrobase_testlog::private_tempdir();
     let paths = socket_paths(sockets.path());
     drop(std::os::unix::net::UnixListener::bind(&paths[0]).unwrap());
     assert!(paths[0].exists(), "the stale socket file stays after its listener is gone");
     let shard = ShardChild::start_in(sockets, paths.clone(), &[]);
     assert!(shard.org_names().is_empty(), "the shard serves on the place of the stale socket");
-    let second = private_dir();
+    let second = ferrobase_testlog::private_tempdir();
     // The live socket comes last, so that the second start binds two sockets first; they go when it fails.
     let args = shard_args(&[second.path().join("c"), second.path().join("h"), paths[0].clone()], &[]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -672,9 +673,9 @@ fn a_live_socket_is_in_use_and_a_stale_one_is_replaced() {
 /// absolute paths in directories of mode 0700, and no file at the paths.
 #[test]
 fn the_start_refuses_bad_arguments_and_socket_paths() {
-    let root = private_dir();
+    let root = ferrobase_testlog::private_tempdir();
     let good = socket_paths(root.path());
-    let real = private_dir();
+    let real = ferrobase_testlog::private_tempdir();
     let link = root.path().join("link");
     std::os::unix::fs::symlink(real.path(), &link).unwrap();
     let plain = root.path().join("plain");
@@ -710,8 +711,8 @@ fn the_start_refuses_bad_arguments_and_socket_paths() {
 #[test]
 fn the_open_refuses_a_bad_body_and_a_nested_data_directory() {
     let shard = ShardChild::start(&[]);
-    let root = private_dir();
-    let acme = Org::on("acme", tempfile::Builder::new().tempdir_in(root.path()).unwrap());
+    let root = ferrobase_testlog::private_tempdir();
+    let acme = Org::on("acme", ferrobase_testlog::private_tempdir_in(root.path()));
     assert_eq!(shard.open(&acme).0, 200, "{}", shard.stderr.text());
     // Its env file stays while the test runs: a refusal that the shard missed would then open beta, not fail on it.
     let beta = Org::new("beta");
@@ -749,8 +750,8 @@ fn the_open_refuses_a_bad_body_and_a_nested_data_directory() {
 #[test]
 fn a_bad_setting_is_invalid_config_and_a_deep_new_data_directory_opens() {
     let shard = ShardChild::start(&[]);
-    let root = private_dir();
-    let acme = Org::on("acme", private_dir());
+    let root = ferrobase_testlog::private_tempdir();
+    let acme = Org::on("acme", ferrobase_testlog::private_tempdir());
     let mut body = acme.body();
     body["data"] = json!(root.path().join("new/acme"));
     let mut bad = body.clone();

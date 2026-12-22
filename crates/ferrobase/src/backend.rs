@@ -1714,7 +1714,7 @@ mod tests {
 
     /// A directory with `<dir>/mail/` that holds the files `names` (each with a valid template as its text).
     fn app_with_mail(names: &[&str]) -> tempfile::TempDir {
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         std::fs::create_dir(app.path().join("mail")).unwrap();
         for name in names {
             std::fs::write(app.path().join("mail").join(name), "Subject: Hi\n\nHello").unwrap();
@@ -1778,7 +1778,7 @@ mod tests {
     /// the filter module of the server code).
     fn example_app() -> (tempfile::TempDir, PathBuf) {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example").canonicalize().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap().join("app");
         copy_dir(&example.join("packages"), &app.join("packages"));
         std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
@@ -1930,7 +1930,7 @@ mod tests {
 
     async fn stop_closes_each_sync_socket_with(stop: Stop, code: u16, reason: &str) {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let (backend, _) = started_with_user(&load(&app).await.unwrap(), data.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1958,7 +1958,7 @@ mod tests {
     async fn a_backend_runs_its_server_code_and_keeps_its_jobs_across_a_restart() {
         let (_dir, app) = example_app();
         replace(&app.join("packages/notes/server/index.ts"), "delay: 1000", "delay: 3_600_000");
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let inputs = load(&app).await.unwrap();
         let (backend, token) = started_with_user(&inputs, data.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1990,7 +1990,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_that_cannot_end_fails_with_a_named_error_at_its_limit() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let backend = started(&load(&app).await.unwrap(), data.path());
         let database = backend.database.clone();
         let (entered, on_entered) = std::sync::mpsc::channel();
@@ -2020,7 +2020,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_after_the_writer_thread_panicked_is_panicked() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let backend = started(&load(&app).await.unwrap(), data.path());
         backend.database.kill_writer_for_tests();
         match backend.stop_until(Stop::Restart, std::future::pending()).await {
@@ -2035,7 +2035,7 @@ mod tests {
     #[test]
     fn the_stop_of_a_failed_start_has_a_limit_and_names_its_failure() {
         let open = || {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ferrobase_testlog::private_tempdir();
             let schema = ferrobase_data::Schema::from_compiled(
                 &ferrobase_data::PackageName::parse("demo").unwrap(),
                 r#"{"formatVersion":6,"collections":{}}"#,
@@ -2079,7 +2079,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_whose_sync_connection_does_not_end_fails_with_sockets_at_its_limit() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let backend = started(&load(&app).await.unwrap(), data.path());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2110,7 +2110,7 @@ mod tests {
     #[tokio::test]
     async fn a_start_that_fails_then_a_start_on_the_same_data_works() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         // b2: the database directory is a file.
         std::fs::write(data.path().join("db"), "x").unwrap();
         let inputs = load(&app).await.unwrap();
@@ -2137,7 +2137,7 @@ mod tests {
     #[tokio::test]
     async fn a_backend_starts_stops_and_starts_again_on_the_same_data() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let inputs = load(&app).await.unwrap();
         let (first, _) = started_with_user(&inputs, data.path()).await;
         let writer = ferrobase_data::test_user(test_id("u1"), "member");
@@ -2157,7 +2157,7 @@ mod tests {
     #[tokio::test]
     async fn a_seed_run_reads_two_host_tokens_as_two_items() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let inputs = load(&app).await.unwrap();
         let process = [
             ("FERROBASE_SECRET_KEY".to_string(), "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY".to_string()),
@@ -2185,7 +2185,7 @@ mod tests {
     #[tokio::test]
     async fn a_migration_that_fails_is_unchanged() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         let file = app.join("packages/notes/migrations/0099_x.sql");
         std::fs::write(&file, "CREATE TABL x (id TEXT);\n").unwrap();
         let inputs = load(&app).await.unwrap();
@@ -2202,7 +2202,7 @@ mod tests {
     #[tokio::test]
     async fn tables_that_do_not_match_are_shape_with_the_command() {
         let (_dir, app) = example_app();
-        let data = tempfile::tempdir().unwrap();
+        let data = ferrobase_testlog::private_tempdir();
         started(&load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
         replace(
             &app.join("packages/notes/schema.ts"),
