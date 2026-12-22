@@ -120,8 +120,8 @@ The files beside this directory are this repository's, not Oxc's:
 
 ## The hash
 
-SHA-256 over a list of the files of `vendor/`, this file (`oxc_react_compiler/VENDORED.md`) and the directory
-the directories `vendor/quick-xml/` and `vendor/calcard/` (other copies, each with its own record) not included: for
+SHA-256 over a list of the files of `vendor/`, with this file (`oxc_react_compiler/VENDORED.md`) and the directories
+`vendor/quick-xml/` and `vendor/calcard/` (other copies, each with its own record) not included: for
 each file, sorted by its path from `vendor/` (bytes, `/` between the parts), the path on one line and the SHA-256
 of its bytes (hex) on the next line. The list includes `vendor/Cargo.toml` (it sets the dependency features and
 the `rust-version` of the crate) and `vendor/.rustfmt.toml`. `.gitattributes` has `vendor/** -text`, so that git

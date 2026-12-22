@@ -69,6 +69,9 @@ Each crate that the copy added to `Cargo.lock` (plan ruling P11), with the licen
 `ahash`, `siphasher`, `serde`, `serde_json` and `uuid` were in `Cargo.lock` before. No crate has an AGPL, GPL or LGPL
 licence (spec 28).
 
+`chrono`, `iana-time-zone`, `iana-time-zone-haiku` and `sha1_smol` hold `unsafe` code. They are accepted as dependencies
+(controller ruling of Task 1): the ban on `unsafe` applies to the code of this repository, not to its dependencies.
+
 ## The gaps
 
 The gaps of the crate (plan dav-3, ruling 3). Each is pinned by a test of `crates/ferrobase-pkg-dav/tests/calcard_gaps.rs`
@@ -84,11 +87,11 @@ its own code; the copy does not change.
 - G6 VJOURNAL parses.
 - G7 UNTIL in UTC is compared with the local time of DTSTART as if it were UTC.
 - G8 An override is matched by (SEQUENCE, RECURRENCE-ID).
-- G9 A local time in a DST gap or overlap: DTSTART is an error, RDATE and EXDATE are dropped.
+- G9 An RDATE or EXDATE at a local time in a DST gap or overlap is dropped.
 - G10 A DATE-TIME event with no DTEND and no DURATION ends at 23:59:59.
 - G11 EXDATE and overrides do not apply to an RDATE; RDATEs do not count toward `limit`.
 - G12 After a THISANDFUTURE override, later EXDATE and RECURRENCE-ID values do not match.
-- G13 A VTODO with DUE only ends at 23:59:59; COMPLETED and CREATED are mixed into start and end.
+- G13 COMPLETED and CREATED of a VTODO are mixed into its start and end.
 
 ## The files
 

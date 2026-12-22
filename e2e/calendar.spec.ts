@@ -29,7 +29,8 @@ test.afterEach(async ({}, testInfo) => {
 test.beforeAll(async () => {
     test.setTimeout(300_000)
     work = mkdtempSync(join(tmpdir(), 'ferrobase-calendar-'))
-    const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
+    // Below `work`, so that the removal of `work` removes it too.
+    const emptyPath = mkdtempSync(join(work, 'path-'))
     // The public URL has no port, as in the Rust tests: a local origin, which the server lets in.
     const publicUrl = 'http://localhost'
     const env = { ...testHome(), PATH: emptyPath, FERROBASE_HTTP_PUBLIC_URL: publicUrl }

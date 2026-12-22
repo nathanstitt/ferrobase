@@ -341,10 +341,10 @@ fn a_peer_reaches_a_rust_package() {
     assert!(dav_added_for_the_example(added[0]), "{log}");
 }
 
-/// True when `line` says that `dav` is installed because a package of the example needs it: `calendar` or `drive`
-/// (each needs `dav`; the line names the first one that the install reads).
+/// True when `line` says that `dav` is installed because `calendar` needs it. `drive` needs `dav` too; the line names the
+/// first of the two, and the install reads the packages in the order of their names.
 fn dav_added_for_the_example(line: &str) -> bool {
-    ["calendar", "drive"].iter().any(|needer| line.contains(&format!("the package dav is installed because the package {needer} needs it")))
+    line.contains("the package dav is installed because the package calendar needs it")
 }
 
 /// P5: server code cannot read or write a private table; the collection table of a peer is open.

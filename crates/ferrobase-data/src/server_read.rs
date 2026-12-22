@@ -304,8 +304,8 @@ impl Database {
     }
 
     /// `find_records` with a byte bound: the rows in order while the sum of their stored bytes is at most `max_bytes`,
-    /// at most `limit` rows (1 to `MAX_FIND_ROWS`). A row is measured before it is copied, so the read never holds more
-    /// than `max_bytes` of row data.
+    /// at most `limit` rows (1 to `MAX_FIND_ROWS`). A row is measured before it is copied, so the rows that the read
+    /// copies hold at most `max_bytes` (SQLite still loads the row that does not fit).
     ///
     /// # Errors
     ///

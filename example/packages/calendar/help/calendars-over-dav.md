@@ -39,4 +39,4 @@ To sign in, use your sign-in name (your email address or your user name) and one
 - In a calendar that you can only read, you cannot add, change or delete events.
 - An event or a calendar that is deleted is not shown.
 - When you change an event in this app, the client gets the change at its next sync. The client keeps its alarms and its attendees of that event.
-- To make a new calendar, use this app or the client. A user can have at most 1000 calendars that a client makes.
+- To make a new calendar, use this app or the client. A client cannot make a new calendar when you have 1000 calendars or more. The calendars that you made in this app count too.

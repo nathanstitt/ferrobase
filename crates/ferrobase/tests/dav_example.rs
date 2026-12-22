@@ -36,12 +36,11 @@ fn the_example_installs_drive_and_dav() {
     assert_eq!(rust["kind"], "rust", "{list}");
     assert_eq!(rust["origin"], "app", "{list}");
     assert_eq!(rust["state"], "active", "{list}");
-    // `calendar` needs `dav` too: the one line names the first package of the two that the install reads.
+    // `drive` needs `dav` too: the one line names the first package of the two, and the install reads the packages in
+    // the order of their names.
     assert!(
-        dav.seed_log.lines().any(|line| line.contains("rust_package_added_as_peer")
-            && line.contains("dav")
-            && (line.contains("drive") || line.contains("calendar"))),
-        "no line rust_package_added_as_peer of dav for drive or calendar: {}",
+        dav.seed_log.lines().any(|line| line.contains("the package dav is installed because the package calendar needs it")),
+        "no line rust_package_added_as_peer of dav for calendar: {}",
         dav.seed_log
     );
 }

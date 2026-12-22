@@ -45,8 +45,8 @@ const members = collection({
         read: (member): RuleExpr =>
             or(eq(member.user, user.id), exists(calendars, (calendar) => and(eq(calendar.id, member.calendar), eq(calendar.owner, user.id)))),
         create: (member): RuleExpr => exists(calendars, (calendar) => and(eq(calendar.id, member.calendar), eq(calendar.owner, user.id))),
-        // A member changes the own row too, for the own color. The guard of server/index.ts lets only the owner of the
-        // calendar change `calendar`, `user` and `role`.
+        // A member changes the own row too, for the own color. The guard of server/index.ts keeps `calendar` and `user`
+        // and lets only the owner of the calendar change `role`.
         update: (member): RuleExpr =>
             or(eq(member.user, user.id), exists(calendars, (calendar) => and(eq(calendar.id, member.calendar), eq(calendar.owner, user.id)))),
         delete: (member): RuleExpr => exists(calendars, (calendar) => and(eq(calendar.id, member.calendar), eq(calendar.owner, user.id))),

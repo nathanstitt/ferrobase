@@ -38,12 +38,15 @@ function useEvents(start: number) {
             }))
     )
     const { data: names } = useLiveQuery((query) =>
-        query.from({ calendar: calendars }).select(({ calendar }) => ({ id: calendar.id, name: calendar.name }))
+        query
+            .from({ calendar: calendars })
+            .select(({ calendar }) => ({ id: calendar.id, name: calendar.name, deletedAt: calendar.deleted_at }))
     )
-    const nameOf = new Map(names.map((calendar) => [calendar.id, calendar.name]))
+    // Only the live calendars: the events of a soft-deleted calendar are not shown.
+    const nameOf = new Map(names.filter((calendar) => calendar.deletedAt == null).map((calendar) => [calendar.id, calendar.name]))
     const rangeEnd = start + RANGE_DAYS * DAY_MS
     return rows
-        .filter((row) => row.deletedAt == null && row.start < rangeEnd && lastEndOf(row) >= start)
+        .filter((row) => row.deletedAt == null && nameOf.has(row.calendar) && row.start < rangeEnd && lastEndOf(row) >= start)
         .map((row) => ({ id: row.id, title: row.title ?? '(no title)', start: new Date(row.start).toISOString(), calendar: nameOf.get(row.calendar) ?? '' }))
 }
 
