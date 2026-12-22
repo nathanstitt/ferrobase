@@ -1274,6 +1274,9 @@ struct Started {
     ota: Option<Arc<ota::OtaService>>,
     /// The `updates` of the ready line (`ready_updates`), when the server serves updates.
     updates: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The start of the seed clock in ms when this start seeded (`test-server` of an app that a package seeds), for the
+    /// `seed` of the ready line.
+    seed_start_ms: Option<i64>,
     /// The auth service of the database (1c): the hub checks each `hello` token with it.
     auth: Arc<Auth>,
     /// The files service: the file routes and the hourly trim use it.
@@ -1609,10 +1612,12 @@ async fn start(
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
+    let mut seed_start_ms = None;
     if let Some(on) = &settings.seed_on_start
         && seed_snapshot::has_seed(&inputs.app)
     {
         seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts).await?;
+        seed_start_ms = Some(on.start_ms);
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
@@ -2121,6 +2126,7 @@ async fn start(
         reloader,
         ota,
         updates,
+        seed_start_ms,
         auth,
         files,
         mailer,

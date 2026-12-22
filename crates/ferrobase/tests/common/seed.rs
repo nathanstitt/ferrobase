@@ -49,6 +49,39 @@ pub fn db_of(dir: &Path) -> std::path::PathBuf {
     dir.join("db/data.sqlite")
 }
 
+/// `seed.clock = 2026-03-15`, the day of the tests of the seed clock, and its start: `2026-03-15T12:00:00.000Z`.
+pub const CLOCK_DAY: &str = "2026-03-15";
+pub const CLOCK_DAY_NOON_MS: i64 = 1_773_576_000_000;
+
+/// Asserts that each seeded note of the data directory `data` has a stamp (`Date.now()` of the seed) in its first second
+/// after `start_ms`: the seed clock started there.
+pub fn assert_notes_start_at(data: &Path, start_ms: i64) {
+    let notes = table(&db_of(data), "demo_notes");
+    assert!(!notes.is_empty(), "the seed wrote no note");
+    for note in &notes {
+        let stamp = note["stamp"].as_i64().unwrap_or_else(|| panic!("no stamp: {note:?}"));
+        assert!((start_ms..=start_ms + 1000).contains(&stamp), "the stamp {stamp} is not in the first second after {start_ms}: {note:?}");
+    }
+}
+
+/// Writes `text` to `path` with mode 0600 (a `.env` file and a configuration file must not be open to others).
+pub fn write_private(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Sets `ferrobase.seed.clock` in the `package.json` of `app` to `clock` (the file is made when the app has none).
+pub fn set_package_clock(app: &Path, clock: &str) {
+    let path = app.join("package.json");
+    let mut package: Value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap(),
+        Err(_) => json!({}),
+    };
+    package["ferrobase"]["seed"]["clock"] = json!(clock);
+    std::fs::write(&path, package.to_string()).unwrap();
+}
+
 fn value_json(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,

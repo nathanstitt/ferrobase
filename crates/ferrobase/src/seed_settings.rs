@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
-use ferrobase_data::seed::SeedStart;
+use ferrobase_data::seed::{SeedStart, day_of_text};
 use ferrobase_js::seed::SeedEnv;
 
 use crate::serve_settings::scalar;
@@ -24,16 +24,22 @@ pub const DEFAULT_LIMIT_MS: u64 = 600_000;
 /// The most that `seed.limitMs` takes: one day.
 pub const MAX_LIMIT_MS: u64 = 86_400_000;
 
-/// `seed.clock`: `fixed` (the default) or `today` (ruling 18).
+/// `seed.clock`: `fixed` (the default), `today` or a day `YYYY-MM-DD` (ruling 18).
 ///
 /// # Errors
-/// `invalid_config` for another value; the message names the key and its source.
+/// `invalid_config` for another value, including a day that the calendar does not have; the message names the key and its
+/// source, not the value.
 pub fn seed_start_of(layers: &Layers, registry: &Registry) -> anyhow::Result<SeedStart> {
     let Some((text, source)) = text_of(layers, registry, "seed.clock")? else { return Ok(SeedStart::Fixed) };
     match text.as_str() {
         "fixed" => Ok(SeedStart::Fixed),
         "today" => Ok(SeedStart::Today),
-        _ => Err(crate::invalid_config(format!("the setting seed.clock ({}): must be fixed or today", source.describe("seed.clock")))),
+        day => day_of_text(day).map(SeedStart::Day).ok_or_else(|| {
+            crate::invalid_config(format!(
+                "the setting seed.clock ({}): must be fixed, today or a day YYYY-MM-DD from 1970-01-01 to 9999-12-31",
+                source.describe("seed.clock")
+            ))
+        }),
     }
 }
 

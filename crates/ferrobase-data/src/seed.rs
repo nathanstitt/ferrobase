@@ -30,8 +30,11 @@ pub const SEED_EPOCH_MS: i64 = 1_767_225_600_000;
 /// The label of the format of the seed source (spec 15.3).
 pub const SEED_LABEL: &str = "ferrobase-seed/1";
 
-/// The length of one day, for the midnight of `SeedStart::Today`.
+/// The length of one day, for the day of `SeedStart::Today` and `SeedStart::Day`.
 const DAY_MS: i64 = 86_400_000;
+
+/// UTC noon after the midnight of a day: where `SeedStart::Today` and `SeedStart::Day` start.
+const NOON_MS: i64 = 43_200_000;
 
 /// The stream of the writer of a seeded database (a job id, a file id): the built-in name, which no package can have.
 const WRITER_STREAM: &str = BUILTIN_PACKAGE;
@@ -44,19 +47,85 @@ const MAX_ROW_KEY_BYTES: usize = 200;
 pub enum SeedStart {
     /// `SEED_EPOCH_MS`: the same dates at each run.
     Fixed,
-    /// The UTC midnight of the day of the run.
+    /// UTC noon of the UTC day of the run.
     Today,
+    /// UTC noon of a day: its number of days since 1970-01-01 (`seed.clock = YYYY-MM-DD`).
+    Day(i64),
 }
 
 impl SeedStart {
-    /// `SEED_EPOCH_MS` for `Fixed`; the UTC midnight of `system_now_ms` for `Today`.
+    /// `SEED_EPOCH_MS` for `Fixed`; UTC noon of the UTC day of `system_now_ms` for `Today`; UTC noon of the day for `Day`.
+    ///
+    /// Noon and not midnight: at UTC noon the local date is the same day from UTC−11 to UTC+11, so a test that reads its
+    /// local date sees the day of the setting.
     #[must_use]
     pub fn start_ms(self, system_now_ms: i64) -> i64 {
-        match self {
-            SeedStart::Fixed => SEED_EPOCH_MS,
-            SeedStart::Today => system_now_ms.div_euclid(DAY_MS).saturating_mul(DAY_MS),
-        }
+        let day = match self {
+            SeedStart::Fixed => return SEED_EPOCH_MS,
+            SeedStart::Today => system_now_ms.div_euclid(DAY_MS),
+            SeedStart::Day(days) => days,
+        };
+        day.saturating_mul(DAY_MS).saturating_add(NOON_MS)
     }
+}
+
+/// The days since 1970-01-01 of a day `YYYY-MM-DD` (four, two and two ASCII digits), or `None`: another form, a month or a
+/// day that the Gregorian calendar does not have, or a year out of 1970 to 9999.
+#[must_use]
+pub fn day_of_text(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<i64> {
+        bytes.get(from..to)?.iter().try_fold(0_i64, |sum, &digit| digit.is_ascii_digit().then(|| sum * 10 + i64::from(digit - b'0')))
+    };
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+/// The UTC day `YYYY-MM-DD` of the time `ms`.
+#[must_use]
+pub fn day_text(ms: i64) -> String {
+    let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The days of `month` (1 to 12) of `year` in the Gregorian calendar.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The days since 1970-01-01 of a Gregorian date (H. Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The Gregorian date of a number of days since 1970-01-01 (H. Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days.saturating_add(719_468);
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 /// The clock of a seed run (ruling 4). It drives `Date`.
