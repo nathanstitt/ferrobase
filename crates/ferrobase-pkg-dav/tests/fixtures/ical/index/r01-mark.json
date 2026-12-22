@@ -18,5 +18,11 @@
   "mapped": ["uid", "summary", "start", "allDay", "recurrenceEnd", "tz"],
   "mappedOtherOrder": ["tz", "recurrenceEnd", "allDay", "start", "summary", "uid"],
   "canonical": "{\"allDay\":false,\"recurrenceEnd\":null,\"start\":1767686400000,\"summary\":\"Team \\\"A\\\" meeting\",\"tz\":null,\"uid\":\"r1@example.test\"}",
-  "changedSummary": "Team B meeting"
+  "changedSummary": "Team B meeting",
+  "rrule": {
+    "mapped": ["uid", "rrule"],
+    "written": "byday=TU;FREQ=WEEKLY;COUNT=4",
+    "canonical": "FREQ=WEEKLY;COUNT=4;BYDAY=TU",
+    "unread": "FREQ=NEVERLY"
+  }
 }

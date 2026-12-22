@@ -87,9 +87,11 @@ const INDEX_COLUMNS: [(&str, &str); 15] = [
 /// calendar (`calendar_tz`) for a floating time.
 fn assert_index_is_index_of(row: &Value, calendar_tz: chrono_tz::Tz) {
     use ferrobase_pkg_dav::caldav::index::{IndexCtx, index_of};
+    use ferrobase_pkg_dav::caldav::zones::resolve_zones;
     let text = row["ics"].as_str().unwrap_or_else(|| panic!("no ics: {row}"));
     let calcard::Entry::ICalendar(ical) = calcard::Parser::new(text).entry() else { panic!("not an iCalendar text: {text:?}") };
-    let index = index_of(&ical, &IndexCtx { calendar_tz: Some(calendar_tz), max_series_instances: 100_000 })
+    let (zones, _) = resolve_zones(&ical);
+    let index = index_of(&ical, &zones, &IndexCtx { calendar_tz: Some(calendar_tz), max_series_instances: 100_000 })
         .unwrap_or_else(|e| panic!("index_of {}: {e:?}", row["id"]));
     assert_eq!(index.values.0.len(), INDEX_COLUMNS.len(), "{:?}", index.values);
     for (key, column) in INDEX_COLUMNS {

@@ -73,9 +73,28 @@ pub fn local_starts(
     Ok(LocalStarts { starts, cut })
 }
 
+/// The one form of an RRULE (controller ruling): `calcard` parses it and writes it again (FREQ, UNTIL, COUNT, INTERVAL,
+/// then the BY parts), so two texts of the same rule compare equal. `None` for a rule that does not parse. The mark
+/// (ruling 6) and each compare of a stored `rrule` use it.
+#[must_use]
+pub fn normalize_rrule(rrule: &str) -> Option<String> {
+    // The RRULE goes into a text line: a line end in it would add a property.
+    if rrule.chars().any(char::is_control) {
+        return None;
+    }
+    let text = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Ferrobase//DAV rule//EN\r\nBEGIN:VEVENT\r\nUID:rule\r\nDTSTART:20000101T000000\r\nRRULE:{rrule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let Entry::ICalendar(ical) = Parser::new(&text).entry() else { return None };
+    ical.components.iter().find_map(|component| match component.property(&ICalendarProperty::Rrule)?.values.first()? {
+        ICalendarValue::RecurrenceRule(rule) => Some(rule.to_string()),
+        _ => None,
+    })
+}
+
 /// UNTIL as a local time of `zone`: a UTC (or offset) time is moved into the zone, a DATE is 23:59:59 of that day
 /// (ruling P5), a floating time stays.
-fn local_until(until: &PartialDateTime, zone: &Tz) -> Result<NaiveDateTime, DavError> {
+pub(crate) fn local_until(until: &PartialDateTime, zone: &Tz) -> Result<NaiveDateTime, DavError> {
     let value = until.to_date_time().ok_or_else(invalid_data)?;
     if !until.has_time() {
         let end_of_day = NaiveTime::from_hms_opt(23, 59, 59).ok_or_else(invalid_data)?;

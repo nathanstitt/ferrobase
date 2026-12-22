@@ -10,8 +10,10 @@ use calcard::{Entry, Parser};
 use chrono::{NaiveDateTime, Offset, TimeZone};
 use ferrobase_pkg_dav::caldav::entry::IndexKey;
 use ferrobase_pkg_dav::caldav::index::{IndexCtx, index_of};
-use ferrobase_pkg_dav::caldav::series::{local_starts, to_instant};
-use ferrobase_pkg_dav::caldav::zones::{MAX_OBSERVANCES, clean_tzid, resolve_zones, resolve_zones_with, warn_unmatched};
+use ferrobase_pkg_dav::caldav::series::{local_starts, normalize_rrule, to_instant};
+use ferrobase_pkg_dav::caldav::zones::{
+    MAX_CUSTOM_ZONES, MAX_OBSERVANCES, ONSET_BUDGET, ZoneLimits, clean_tzid, resolve_zones, resolve_zones_with, warn_unmatched,
+};
 use ferrobase_pkg_dav::object::IndexValues;
 use ferrobase_pkg_dav::object::mark::{canonical_json, mark_is_current, mark_of};
 use serde_json::{Map, Value, json};
@@ -51,7 +53,9 @@ fn as_json(values: &IndexValues) -> Value {
 
 /// The index of `ics` with `ctx` against the expected object `expected`; each spec key is in the index.
 fn check(ics: &str, ctx: &IndexCtx, expected: &Value) {
-    let index = index_of(&calendar(ics), ctx).unwrap_or_else(|e| panic!("{ics}: {e:?}"));
+    let ical = calendar(ics);
+    let (zones, _) = resolve_zones(&ical);
+    let index = index_of(&ical, &zones, ctx).unwrap_or_else(|e| panic!("{ics}: {e:?}"));
     let keys: BTreeSet<&str> = index.values.0.keys().copied().collect();
     let spec: BTreeSet<&str> = IndexKey::ALL.iter().map(|key| key.spec_key()).collect();
     assert_eq!(keys, spec, "{ics}: each spec key");
@@ -166,9 +170,17 @@ fn iana_and_lic_names_resolve() {
     assert!(zones.of("Not Used").is_none());
 }
 
+/// Limits of `ZoneLimits::DEFAULT` with `change` applied.
+fn limits(change: impl FnOnce(&mut ZoneLimits)) -> ZoneLimits {
+    let mut limits = ZoneLimits::DEFAULT;
+    change(&mut limits);
+    limits
+}
+
 /// Z2: the custom VTIMEZONE of gap G2 resolves by its fingerprint to the first zone of `chrono_tz::TZ_VARIANTS` with the
-/// offsets of Europe/Berlin at the 48 samples (ruling 5); the event is at 09:00 Berlin time. The twin: with the limit
-/// of observances below its two observances, the zone is the fixed offset of its first STANDARD observance.
+/// offsets of Europe/Berlin at the 48 samples (ruling 5; its TZID names no zone, so the name tie rule does not apply);
+/// the event is at 09:00 Berlin time. The twins: with the limit of observances below its two observances, or with an
+/// onset budget below its walks, the zone is the fixed offset of its first STANDARD observance.
 #[test]
 fn a_custom_berlin_zone_matches_by_fingerprint() {
     let expected = json_of("z02-custom-berlin.json");
@@ -188,16 +200,108 @@ fn a_custom_berlin_zone_matches_by_fingerprint() {
             }
         }
     }
-    let index = index_of(&ical, &ctx(None)).unwrap_or_else(|e| panic!("{e:?}"));
+    let index = index_of(&ical, &zones, &ctx(None)).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!((&index.values.0["start"], &index.values.0["end"]), (&expected["start"], &expected["end"]));
 
-    assert_eq!(MAX_OBSERVANCES, 200);
-    let (zones, unmatched) = resolve_zones_with(&ical, 1);
-    assert_eq!(zones.of("Customized Time Zone").map(|zone| zone.to_string()), Some("+01:00".to_string()));
-    assert_eq!(unmatched, ["Customized Time Zone"]);
-    let (zones, unmatched) = resolve_zones_with(&ical, 2);
-    assert_eq!(zones.of("Customized Time Zone").map(|zone| zone.to_string()), Some("Africa/Ceuta".to_string()));
+    assert_eq!((MAX_OBSERVANCES, MAX_CUSTOM_ZONES, ONSET_BUDGET), (200, 32, 100_000));
+    let zone_of = |limits: &ZoneLimits| {
+        let (zones, unmatched) = resolve_zones_with(&ical, limits);
+        (zones.of("Customized Time Zone").map(|zone| zone.to_string()), unmatched)
+    };
+    let fixed = (Some("+01:00".to_string()), vec!["Customized Time Zone".to_string()]);
+    let matched = (Some("Africa/Ceuta".to_string()), Vec::new());
+    assert_eq!(zone_of(&limits(|l| l.max_observances = 1)), fixed);
+    assert_eq!(zone_of(&limits(|l| l.max_observances = 2)), matched);
+    assert_eq!(zone_of(&limits(|l| l.onset_budget = 3)), fixed);
+    assert_eq!(zone_of(&limits(|l| l.onset_budget = 100)), matched);
+    assert_eq!(zone_of(&limits(|l| l.max_custom_zones = 0)), fixed);
+}
+
+/// Z5 (controller ruling, tie rule (a)): among the zones with the same offsets, a zone whose name (or the last part of
+/// its name) the TZID holds comes first: two custom zones named "Custom Berlin …" resolve to Europe/Berlin. With a limit
+/// of one fingerprinted zone for each text, the second is the fixed offset and is unmatched.
+#[test]
+fn a_zone_named_in_the_tzid_wins_and_custom_zones_are_bounded() {
+    let ical = calendar("z05-named-custom.ics");
+    let (zones, unmatched) = resolve_zones(&ical);
+    let names: Vec<String> = zones.iter().map(|(tzid, zone)| format!("{tzid}={zone}")).collect();
+    assert_eq!(names, ["Custom Berlin One=Europe/Berlin", "Custom Berlin Two=Europe/Berlin"]);
     assert!(unmatched.is_empty());
+    let (zones, unmatched) = resolve_zones_with(&ical, &limits(|l| l.max_custom_zones = 1));
+    let names: Vec<String> = zones.iter().map(|(tzid, zone)| format!("{tzid}={zone}")).collect();
+    assert_eq!(names, ["Custom Berlin One=Europe/Berlin", "Custom Berlin Two=+01:00"]);
+    assert_eq!(unmatched, ["Custom Berlin Two"]);
+}
+
+/// Z6 (controller ruling, tie rule (b)): of the zones with a constant +05:30, Asia/Calcutta (a link) is the first in
+/// `TZ_VARIANTS`; the canonical Asia/Colombo comes first.
+#[test]
+fn a_canonical_zone_wins_over_a_link() {
+    let ical = calendar("z06-link-tie.ics");
+    let (zones, unmatched) = resolve_zones(&ical);
+    assert_eq!(zones.of("Custom Plus Five Thirty").map(|zone| zone.to_string()), Some("Asia/Colombo".to_string()));
+    assert!(unmatched.is_empty());
+}
+
+/// G12: a THISANDFUTURE override shifts the later instances; an EXDATE matches the value before the shift.
+#[test]
+fn a_this_and_future_override_shifts_and_exdate_matches_before() {
+    check_fixture("i10-this-and-future");
+}
+
+/// G11: EXDATE and an override apply to RDATEs of an event with no RRULE.
+#[test]
+fn exdate_and_override_apply_to_rdates() {
+    check_fixture("i11-rdate-exceptions");
+}
+
+/// A text of overrides only: the master is the one with the earliest RECURRENCE-ID (not the first in the text); `start`
+/// is the smallest start; `recurrenceEnd` the largest end.
+#[test]
+fn a_text_of_overrides_only() {
+    check_fixture("i12-overrides-only");
+}
+
+/// An RDATE PERIOD gives its own end to `recurrenceEnd`.
+#[test]
+fn an_rdate_period_end_is_the_recurrence_end() {
+    check_fixture("i13-rdate-period");
+}
+
+/// A series with UNTIL and more starts than `maxSeriesInstances`: `recurrenceEnd` is the bound of UNTIL (in the zone of
+/// DTSTART) plus the instance length, not the end of the last walked instance; one `warn` line `dav_series_walk_cut`
+/// with no client text. The twin: the same text with the full walk gives the same value and no line.
+#[test]
+fn a_cut_until_series_keeps_an_upper_bound() {
+    let expected = json_of("i14-cut-until.json");
+    let max = usize_of(&expected["maxSeriesInstances"]);
+    let (log, ()) = ferrobase_testlog::capture(|| {
+        check("i14-cut-until.ics", &IndexCtx { calendar_tz: None, max_series_instances: max }, &expected["index"]);
+    });
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("dav_series_walk_cut")).collect();
+    let [line] = &lines[..] else { panic!("one line: {:?}", log.events) };
+    assert_eq!(line.level, tracing::Level::WARN);
+    let all: String = format!("{line:?}");
+    assert!(!all.contains("i14@example.test") && !all.contains("walked with"), "no client text: {all}");
+    let (log, ()) = ferrobase_testlog::capture(|| check("i14-cut-until.ics", &ctx(None), &expected["index"]));
+    assert!(log.events.iter().all(|event| event.field("event") != Some("dav_series_walk_cut")), "{:?}", log.events);
+    // A cut COUNT series has no bound: `recurrenceEnd` is null, as for a series with no end.
+    let mut count = json_of("i04-count.json");
+    count["recurrenceEnd"] = Value::Null;
+    check("i04-count.ics", &IndexCtx { calendar_tz: None, max_series_instances: 2 }, &count);
+}
+
+/// An override whose times do not read (a TZID that the text does not define and that names no zone) is 400
+/// `valid-calendar-data`, as the master would be. The twin: I5's override reads.
+#[test]
+fn a_bad_override_is_refused() {
+    let ical = calendar("i15-bad-override.ics");
+    let (zones, _) = resolve_zones(&ical);
+    let error = index_of(&ical, &zones, &ctx(None)).err().unwrap_or_else(|| panic!("the bad override passed"));
+    assert!(format!("{error:?}").contains("valid-calendar-data"), "{error:?}");
+    let ical = calendar("i05-late-override.ics");
+    let (zones, _) = resolve_zones(&ical);
+    assert!(index_of(&ical, &zones, &ctx(None)).is_ok());
 }
 
 /// Z3 (B3): a VTIMEZONE with a DST rule that no zone has is the fixed offset of its STANDARD observance, and its TZID
@@ -333,4 +437,23 @@ fn the_mark_is_stable_and_names_spec_keys() {
     assert!(mark_is_current(&mark, &mark));
     assert!(!mark_is_current("", &mark));
     assert!(!mark_is_current("", ""));
+}
+
+/// R2 (controller ruling): the mark reads `rrule` in the form of `calcard` (parse, then write), so a rule in another
+/// part order or case gives the same mark; a rule that does not parse stays as written. The twin: another rule changes
+/// the mark.
+#[test]
+fn the_mark_reads_the_rrule_in_one_form() {
+    let case = &json_of("r01-mark.json")["rrule"];
+    let text = |key: &str| case[key].as_str().unwrap_or_default().to_string();
+    assert_eq!(normalize_rrule(&text("written")), Some(text("canonical")));
+    assert_eq!(normalize_rrule(&text("canonical")), Some(text("canonical")));
+    assert_eq!(normalize_rrule(&text("unread")), None);
+    let mapped = mapped_of(&case["mapped"]);
+    let with = |rrule: String| values_of(&json!({ "uid": "r2@example.test", "rrule": rrule }));
+    let mark = mark_of(&with(text("canonical")), &mapped);
+    assert_eq!(mark_of(&with(text("written")), &mapped), mark);
+    assert!(canonical_json(&with(text("written")), &mapped).contains(&text("canonical")));
+    assert_ne!(mark_of(&with("FREQ=WEEKLY;COUNT=5;BYDAY=TU".to_string()), &mapped), mark);
+    assert!(canonical_json(&with(text("unread")), &mapped).contains(&text("unread")));
 }

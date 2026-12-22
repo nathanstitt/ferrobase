@@ -15,8 +15,8 @@ use calcard::icalendar::{
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
 use serde_json::{Value, json};
 
-use super::series::{invalid_data, local_starts, to_instant};
-use super::zones::{Zones, fixed_zone, resolve_zones};
+use super::series::{invalid_data, local_starts, local_until, to_instant};
+use super::zones::{Zones, fixed_zone};
 use crate::DavError;
 use crate::object::IndexValues;
 
@@ -180,9 +180,10 @@ impl Reader<'_> {
         let entry = component.property(&ICalendarProperty::RecurrenceId).ok_or_else(invalid_data)?;
         let rid = self.prop(component, &ICalendarProperty::RecurrenceId)?.ok_or_else(invalid_data)?;
         let this_and_future = entry.parameter(&ICalendarParameterName::Range).is_some();
-        let (start, end) = match self.base(component, todo) {
-            Ok(Some((start, length))) => (start.instant(), length.end(&start)),
-            _ => {
+        // A time of the override that does not read refuses the text, as one of the master does.
+        let (start, end) = match self.base(component, todo)? {
+            Some((start, length)) => (start.instant(), length.end(&start)),
+            None => {
                 let length = master.map_or(Length::Exact(0), |(_, length)| length);
                 (rid.instant(), length.end(&rid))
             }
@@ -191,16 +192,15 @@ impl Reader<'_> {
     }
 }
 
-/// The index of `ical`: the values of the master component (the one with no RECURRENCE-ID; for a text of overrides
-/// only, the earliest).
+/// The index of `ical` with its zones `zones` (`resolve_zones`, once for each PUT): the values of the master component
+/// (the one with no RECURRENCE-ID; for a text of overrides only, the one with the earliest RECURRENCE-ID).
 ///
 /// # Errors
 ///
-/// 400 `valid-calendar-data` for a text with no VEVENT or VTODO, no UID, a time that does not parse, a TZID with no
-/// zone, or an RRULE that does not parse.
-pub fn index_of(ical: &ICalendar, ctx: &IndexCtx) -> Result<CalIndex, DavError> {
-    let (zones, _) = resolve_zones(ical);
-    let reader = Reader { zones: &zones, floating: ctx.calendar_tz.map_or(Tz::UTC, Tz::Tz) };
+/// 400 `valid-calendar-data` for a text with no VEVENT or VTODO, no UID, a time (of the master or of an override) that
+/// does not parse, a TZID with no zone, or an RRULE that does not parse.
+pub fn index_of(ical: &ICalendar, zones: &Zones, ctx: &IndexCtx) -> Result<CalIndex, DavError> {
+    let reader = Reader { zones, floating: ctx.calendar_tz.map_or(Tz::UTC, Tz::Tz) };
     let items: Vec<&ICalendarComponent> = ical
         .components
         .iter()
@@ -288,6 +288,9 @@ impl Series<'_> {
 
         let mut originals: Vec<(i64, i64)> = Vec::new();
         let has_end = rrule.is_some_and(|rule| rule.until.is_some() || rule.count.is_some());
+        // The end of a series with an end whose walk is cut: for UNTIL, UNTIL in the zone of DTSTART plus the instance
+        // length (a bound, not the last instance); for COUNT, none (`null`, as a series with no end).
+        let mut cut_end: Option<Option<i64>> = None;
         match rrule {
             Some(rule) => {
                 // A series with no end needs only its first instance that no EXDATE or override takes.
@@ -295,6 +298,17 @@ impl Series<'_> {
                 let walk_end =
                     NaiveDate::from_ymd_opt(2100, 12, 31).and_then(|day| day.and_hms_opt(23, 59, 59)).ok_or_else(invalid_data)?;
                 let starts = local_starts(start.local, &rule.to_string(), &start.zone, walk_end, walk)?;
+                if starts.cut && has_end {
+                    tracing::warn!(
+                        event = "dav_series_walk_cut",
+                        walk,
+                        "a series has more instances than maxSeriesInstances: its recurrenceEnd is a bound"
+                    );
+                    cut_end = Some(match &rule.until {
+                        Some(until) => Some(length.end(&start.at(local_until(until, &start.zone)?))),
+                        None => None,
+                    });
+                }
                 for local in starts.starts {
                     let when = start.at(local);
                     originals.push((when.instant(), length.end(&when)));
@@ -320,7 +334,12 @@ impl Series<'_> {
         let candidates = || instances.iter().copied().chain(self.overrides.iter().map(|item| (item.start, item.end)));
         let first = candidates().min_by_key(|(at, _)| *at).unwrap_or((start.instant(), length.end(&start)));
         let recurring = rrule.is_some() || !rdates.is_empty() || !self.overrides.is_empty();
-        let recurrence_end = if !recurring || (rrule.is_some() && !has_end) { None } else { candidates().map(|(_, end)| end).max() };
+        let recurrence_end = match cut_end {
+            _ if !recurring || (rrule.is_some() && !has_end) => None,
+            Some(None) => None,
+            Some(Some(bound)) => candidates().map(|(_, end)| end).chain(Some(bound)).max(),
+            None => candidates().map(|(_, end)| end).max(),
+        };
         Ok((first.0, first.1, recurrence_end))
     }
 }
