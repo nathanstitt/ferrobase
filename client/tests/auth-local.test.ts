@@ -479,6 +479,37 @@ describe('a refresh that gives another user (G45)', () => {
         expect(await link.tokenFor('connect')).toBe(jwt('B', 'sB'))
     })
 
+    it('a fetch whose 401 renewal finds the session ended rejects with signed_out, not with the old 401 answer', async () => {
+        const { auth, bearersOf } = await signedInAsA({
+            tokenEndsSoon: false,
+            refreshed: () => json({ error: { code: 'session_ended', message: 'ended' } }, 401),
+            expired: jwt('A', 'sA'),
+        })
+        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out'
+        )
+        expect(bearersOf(API)).toEqual([`Bearer ${jwt('A', 'sA')}`])
+    })
+
+    it('a fetch whose 401 renewal is overtaken by a sign-out rejects with signed_out', async () => {
+        const held = deferred<Response>()
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA')),
+            '/api/auth/refresh': () => held.promise,
+            '/api/auth/sign-out': () => json({}),
+            [API]: () => json({ error: { code: 'token_expired', message: 'expired' } }, 401),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const call = auth.fetch(API, { method: 'POST', body: 'the body of A' })
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        const signingOut = auth.signOut()
+        held.resolve(json(answer('A', 'sA2')))
+        await signingOut
+        await expect(call).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
+        expect(fake.count(API)).toBe(1)
+    })
+
     it('positive control: a refresh of the same user lets the waiting fetch go on with the new token', async () => {
         const held = deferred<Response>()
         const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: true, refreshed: () => held.promise })

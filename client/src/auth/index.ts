@@ -219,7 +219,8 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     accessToken(): Promise<string | null>
     /**
      * `fetch` with the bearer of the session. A path that starts with `/` is on the server's URL. After `token_expired` it
-     * gets a new token and tries one time more. With no user signed in it rejects with `signed_out`. When a refresh while
+     * gets a new token and tries one time more; when it gets none (the session ended, or a sign-out came), it rejects with
+     * `signed_out`, not with the 401 answer. With no user signed in it rejects with `signed_out`. When a refresh while
      * it waits gives the session of another user (another tab signed in: the tabs share the refresh cookie), it rejects
      * with `other_user` and does not send the request with that user's token. The bearer routes of this object do the same.
      */
@@ -736,9 +737,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 return response
             }
             const next = await renew(began)
-            if (next !== null) return send(next)
-            if (userChangedAt > began) throw noToken(began)
-            return response
+            // No new token: the session ended, a sign-out came, or another user signed in. The 401 answer is of a session
+            // that is gone, so the call rejects with the cause.
+            if (next === null) throw noToken(began)
+            return send(next)
         },
         attach(connection) {
             attached = connection
