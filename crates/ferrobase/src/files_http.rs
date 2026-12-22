@@ -38,8 +38,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::file_settings::FileSettings;
 use crate::routes_http::{
-    RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac, read_only, refuse,
-    refused, streamed,
+    DrainLimits, RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac,
+    read_only, refuse, refused, streamed,
 };
 use crate::thumbs_http::ThumbWork;
 
@@ -52,12 +52,12 @@ const UPLOAD_CHUNKS: usize = 4;
 /// The longest time between two frames of an upload body, on the clock of the service.
 const IDLE: Duration = Duration::from_secs(30);
 
-/// The most bytes that the layer reads and drops after it refused an upload, so that the client reads the answer and not
-/// a reset.
-const DRAIN_BYTES: u64 = 2 * 1024 * 1024;
-
-/// The longest time of that read.
-const DRAIN_WAIT: Duration = Duration::from_secs(5);
+/// The read and drop of the rest of a refused upload, so that the client reads the answer and not a reset (G53). A
+/// browser reads no answer before it has sent its whole body, so a bound of bytes would reset each client whose body is
+/// far over the limit. The bounds are of time only, as the lingering close of nginx (`lingering_time`,
+/// `lingering_timeout`): 20 s in all, and 5 s with no frame. A slow client holds the connection at most 20 s, and the bytes
+/// are dropped as they come, so the drain holds no memory.
+const DRAIN: DrainLimits = DrainLimits { bytes: u64::MAX, wait: Duration::from_secs(20), idle: Duration::from_secs(5) };
 
 /// The name of a file whose upload has no `X-File-Name`.
 const DEFAULT_NAME: &str = "file";
@@ -225,15 +225,50 @@ impl Drop for TrimGuard {
     }
 }
 
-/// `POST /api/files`.
+/// The file routes: the upload `POST /api/files`, `POST /api/files/sign`, `GET /api/files/limits`, the download and the
+/// thumbnail.
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()
         .route("/api/files", post(upload))
         .route("/api/files/sign", post(sign))
+        .route("/api/files/limits", get(limits))
         .route("/api/files/{id}", get(download))
         .route("/api/files/{id}/thumb/{size}", get(crate::thumbs_http::thumb))
         .with_state(service)
         .layer(axum::middleware::map_response(crate::routes_http::finish))
+}
+
+/// `GET /api/files/limits` (G53): the upload limit, so that a client can refuse a large file before it sends it. A file
+/// id is a ULID, so the path never names a file. The limit is no secret, but only a signed-in caller reads it, as the
+/// other settings that a client reads (`/api/packages/help-values`).
+async fn limits(State(service): State<Arc<FileService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let response = limits_answer(&service, &parts, peer.ip()).await;
+    finish_unread(&service.clock, Some(body), response)
+}
+
+async fn limits_answer(service: &FileService, parts: &axum::http::request::Parts, peer: IpAddr) -> Response {
+    let headers = &parts.headers;
+    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+        return refused(&refusal);
+    }
+    if insecure_bearer(&service.plain_http, parts, peer) {
+        return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
+    }
+    let token = match bearer(headers) {
+        Err(refusal) => return *refusal,
+        Ok(None) => return refuse(401, "invalid_token", "sign in to read the upload limit"),
+        Ok(Some(token)) => token,
+    };
+    // The answer carries a setting: the token needs the scope `read`. An impersonation session may read it.
+    if let Err(refusal) = caller_with(service.caller.as_ref(), &token, ScopeNeed::Read).await {
+        return *refusal;
+    }
+    let bytes = service.max_upload_bytes;
+    let body = json!({ "maxUploadMb": bytes / (1024 * 1024), "maxUploadBytes": bytes });
+    let mut response = Response::new(Body::from(body.to_string()));
+    response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -248,7 +283,7 @@ async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
 pub(crate) fn finish_unread(clock: &Arc<dyn Clock>, body: Option<Body>, response: Response) -> Response {
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
-            drain_later_with(BodyStream::new(body), clock.clone(), DRAIN_BYTES, DRAIN_WAIT);
+            drain_later_with(BodyStream::new(body), clock.clone(), DRAIN);
             closing(response)
         }
         _ => response,
@@ -1009,7 +1044,7 @@ async fn pump(mut frames: BodyStream<Body>, pump: Pump) {
     loop {
         let next = tokio::select! {
             biased;
-            () = sender.closed() => return drain_with(frames, clock.as_ref(), DRAIN_BYTES, DRAIN_WAIT).await,
+            () = sender.closed() => return drain_with(frames, clock.as_ref(), DRAIN).await,
             next = before(clock.as_ref(), IDLE, frames.next()) => next,
         };
         let frame = match next {
@@ -1036,7 +1071,7 @@ async fn pump(mut frames: BodyStream<Body>, pump: Pump) {
         while !data.is_empty() {
             let chunk = data.split_to(data.len().min(CHUNK_BYTES));
             if sender.send(Ok(chunk)).await.is_err() {
-                return drain_with(frames, clock.as_ref(), DRAIN_BYTES, DRAIN_WAIT).await;
+                return drain_with(frames, clock.as_ref(), DRAIN).await;
             }
         }
     }
@@ -1079,5 +1114,64 @@ mod tests {
         assert_eq!(first.request_id("upload"), "upload-1");
         assert_eq!(second.request_id("upload"), "upload-1");
         assert_eq!(first.request_id("upload"), "upload-2");
+    }
+
+    /// A body that the test feeds, and the sender of its frames.
+    fn fed() -> (mpsc::Sender<Result<Bytes, io::Error>>, BodyStream<Body>) {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let frames = futures_util::stream::poll_fn(move |context| receiver.poll_recv(context));
+        (sender, BodyStream::new(Body::from_stream(frames)))
+    }
+
+    /// The time that passed on the paused clock is `limit`, up to the millisecond that the clock rounds to.
+    fn assert_took(start: tokio::time::Instant, limit: Duration) {
+        let took = start.elapsed();
+        assert!(took >= limit - Duration::from_millis(5) && took < limit + Duration::from_secs(1), "took {took:?}, the limit is {limit:?}");
+    }
+
+    /// G53: the drain of a refused upload whose client sends nothing more ends at the idle limit, not at the limit in all.
+    #[tokio::test(start_paused = true)]
+    async fn the_drain_of_a_quiet_client_ends_at_the_idle_limit() {
+        let (sender, frames) = fed();
+        let start = tokio::time::Instant::now();
+        drain_with(frames, &ferrobase_data::SystemClock, DRAIN).await;
+        assert_took(start, DRAIN.idle);
+        assert!(sender.is_closed(), "the body is dropped after the drain");
+    }
+
+    /// G53 (a security bound): a slow client that sends a frame just before each idle limit cannot hold the connection
+    /// past the limit in all.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_cannot_hold_the_drain_past_its_limit() {
+        let (sender, frames) = fed();
+        let start = tokio::time::Instant::now();
+        let client = ferrobase_log::spawn(async move {
+            loop {
+                tokio::time::sleep(DRAIN.idle - Duration::from_secs(1)).await;
+                if sender.send(Ok(Bytes::from_static(b"x"))).await.is_err() {
+                    return;
+                }
+            }
+        });
+        // The guard turns a drain with no bound in all into a failed assertion: the paused clock gets to it.
+        let ended = tokio::time::timeout(DRAIN.wait * 2, drain_with(frames, &ferrobase_data::SystemClock, DRAIN)).await;
+        assert!(ended.is_ok(), "the drain ends at its limit in all");
+        assert_took(start, DRAIN.wait);
+        client.await.unwrap();
+    }
+
+    /// G53: the drain has no bound of bytes, only bounds of time: a body far over the upload limit is read to its end.
+    #[tokio::test(start_paused = true)]
+    async fn the_drain_reads_a_large_body_to_its_end() {
+        let (sender, frames) = fed();
+        let start = tokio::time::Instant::now();
+        let drain = ferrobase_log::spawn(drain_with(frames, &ferrobase_data::SystemClock, DRAIN));
+        let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
+        for _ in 0..64 {
+            sender.send(Ok(chunk.clone())).await.unwrap_or_else(|_| panic!("the drain dropped the body before its end"));
+        }
+        drop(sender);
+        drain.await.unwrap();
+        assert!(start.elapsed() < DRAIN.idle, "the end of the body ended the drain, not a time limit");
     }
 }

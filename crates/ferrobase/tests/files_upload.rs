@@ -2,7 +2,8 @@
 //! the slots of uploads at one time, the name header, a body that is cut or idle, and the headers of each answer.
 //!
 //! The router is the file router of `ferrobase::files_http` over the auth service of a `TestAuth`; a request goes to it
-//! with `oneshot`. A held upload has a channel body that the test fills; time moves only on the test clock.
+//! with `oneshot`. A held upload has a channel body that the test fills; time moves only on the test clock. The cases of
+//! a refusal that the client must read after its whole body use a loopback socket (G53).
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. `HANG_GUARD` is a failure
 //! path only.
@@ -508,4 +509,101 @@ async fn a_storage_fault_is_500_with_a_request_id() {
 
     let (status, body) = scene.upload(&token, "a.txt", "text/plain", b"hello").await;
     assert_eq!(status, 200, "the twin: {body}");
+}
+
+/// The bytes of the body that a G53 client sends: far over the limit of the scene (1 MiB) and over the socket buffers of
+/// a loopback link, so that a server that stops reading part way resets the connection.
+const OVER: usize = 32 * 1024 * 1024;
+
+/// Serves the router of `scene` on a loopback port that the OS gives, and gives the port.
+async fn serve(scene: &Scene) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = scene.router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
+    ferrobase_log::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+/// Sends `head` and then `body` as a browser does (it reads no answer before the whole body is sent), then reads the
+/// connection to its end. Gives the status line, or the error of the write or the read (a reset connection).
+async fn send_whole(port: u16, head: &str, body: &[&[u8]]) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(head.as_bytes()).await.map_err(|error| format!("the write of the head failed: {error}"))?;
+    for part in body {
+        stream.write_all(part).await.map_err(|error| format!("the write of the body failed: {error}"))?;
+    }
+    let mut answer = Vec::new();
+    let read = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, stream.read_to_end(&mut answer)).await;
+    read.map_err(|_| "the server did not end the connection".to_string())?.map_err(|error| format!("the read failed: {error}"))?;
+    let text = String::from_utf8_lossy(&answer);
+    Ok(text.lines().next().unwrap_or_default().to_string())
+}
+
+/// G53: a client that sends its whole body over the limit before it reads reads the `413`, and not a reset: with a
+/// `Content-Length` (refused at once) and with a chunked body (refused when the stream passes the limit). Before the fix
+/// the server read and dropped at most 2 MiB of the rest, then closed with bytes unread.
+#[tokio::test]
+async fn a_client_that_sends_its_whole_body_over_the_limit_reads_the_413() {
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let port = serve(&scene).await;
+    let bytes = vec![b'x'; OVER];
+
+    let declared = format!(
+        "POST /api/files HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-File-Name: big.bin\r\nContent-Length: {OVER}\r\n\r\n"
+    );
+    let answer = send_whole(port, &declared, &[&bytes]).await;
+    assert!(answer.as_deref().is_ok_and(|status| status.starts_with("HTTP/1.1 413 ")), "with a Content-Length: {answer:?}");
+
+    let chunked = format!(
+        "POST /api/files HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-File-Name: big.bin\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    let size = format!("{:x}\r\n", 64 * 1024);
+    let chunk = [size.as_bytes(), &bytes[..64 * 1024], b"\r\n"].concat();
+    let mut body: Vec<&[u8]> = vec![&chunk; OVER / (64 * 1024)];
+    body.push(b"0\r\n\r\n");
+    let answer = send_whole(port, &chunked, &body).await;
+    assert!(answer.as_deref().is_ok_and(|status| status.starts_with("HTTP/1.1 413 ")), "with a chunked body: {answer:?}");
+
+    assert_eq!(scene.file_rows(), 0);
+}
+
+/// G53: a signed-in client reads the upload limit (`files.maxUploadMb`) at `GET /api/files/limits`, so that it can refuse
+/// a large file before it sends it. A caller with no bearer and an API token without `read` are refused; a token with
+/// `read` reads it.
+#[tokio::test]
+async fn a_signed_in_client_reads_the_upload_limit() {
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let get = |token: Option<&str>| {
+        let mut request = Request::builder().method("GET").uri("/api/files/limits");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::empty()).unwrap()
+    };
+
+    let (status, headers, bytes) = scene.send(get(Some(&token))).await;
+    assert_eq!(status, 200, "{:?}", json_of(&bytes));
+    assert_eq!(json_of(&bytes), json!({ "maxUploadMb": 1, "maxUploadBytes": LIMIT }));
+    assert_eq!(header(&headers, "content-type"), Some("application/json"));
+    assert_eq!(header(&headers, "cache-control"), Some("no-store"));
+    assert_safe_headers(status, &headers);
+
+    let (status, _, bytes) = scene.send(get(None)).await;
+    assert_eq!(status, 401);
+    assert_eq!(code(&json_of(&bytes)), "invalid_token");
+
+    let user = scene.auth.make_user("member").await;
+    let writer = scene.auth.api_token(&user, &["write"]).await;
+    let (status, _, bytes) = scene.send(get(Some(&writer))).await;
+    assert_eq!(status, 403);
+    assert_eq!(code(&json_of(&bytes)), "insufficient_scope");
+
+    let reader = scene.auth.api_token(&user, &["read"]).await;
+    let (status, _, bytes) = scene.send(get(Some(&reader))).await;
+    assert_eq!(status, 200, "the twin: a token with read: {:?}", json_of(&bytes));
 }

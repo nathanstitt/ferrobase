@@ -108,7 +108,7 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | A route of a package, `GET` or `HEAD` | `read` |
 | A route of a package, each other method | `read` and `write` (the route can write through `ctx.admin.db`) |
 | `POST /api/files` (the answer is the receipt of the upload) | `write` |
-| `POST /api/files/sign`, `GET /api/files/<id>`, a thumbnail | `read` |
+| `POST /api/files/sign`, `GET /api/files/<id>`, `GET /api/files/limits`, a thumbnail | `read` |
 | `GET /api/packages/help-values` | `read` |
 | `POST /api/push/devices` (the answer is the stored row) | `read` and `write` |
 | `GET /api/push/devices` | `read` |
@@ -3216,6 +3216,10 @@ The answer is `{"id", "size", "type", "name"}`. The server finds the type in the
 | 403 | `not_allowed` | The session is an impersonation session. An impersonation session cannot upload |
 
 An upload that does not end leaves no row and no blob.
+
+After a refusal, the server reads and drops the rest of the body, then closes the connection. So a client that sends its whole body before it reads (a browser does this) gets the answer, not a reset. This read stops after 20 seconds in all, or after 5 seconds with no data. When the body is still not finished then, the connection is reset.
+
+To refuse a large file before it is sent, read the limit with `GET /api/files/limits` (a bearer with the scope `read`). The answer is `{"maxUploadMb": 100, "maxUploadBytes": 104857600}`, with `Cache-Control: no-store`. A request with no bearer gets `401 invalid_token`. A file field can have a smaller `maxBytes`.
 
 ### Attach
 
