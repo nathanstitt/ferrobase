@@ -2,8 +2,12 @@
 //! and the root, takes the lock of the root, reaps leftover shards, opens the store, and serves the admin socket until
 //! SIGTERM or SIGINT; then it stops each shard. The hooks of the admin ops are the [`Lifecycle`] of the orgs (ruling
 //! 51). The HTTP front ([`Front`]) serves `router.http.bind`.
-use std::{io::Write as _, path::Path, sync::Arc};
+use std::{io::Write as _, path::Path, sync::Arc, time::Duration};
 
+use ferrobase_log::{
+    database::{DatabaseConfig, LogError},
+    layer::Delivery,
+};
 use ferrobase_sync::time::{SystemTimer, Timer};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
@@ -49,6 +53,9 @@ pub enum ServeError {
     /// The admin socket or a signal handler.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// The log database `<root>/control/db/logs.sqlite` (ruling 23).
+    #[error("the log database: {0}")]
+    Log(#[from] LogError),
     /// The SHA-256 of `router.ferrobaseBin` cannot be read (the shard key holds it, ruling 8).
     #[error("cannot read the SHA-256 of router.ferrobaseBin {}: {source}", .path.display())]
     Binary {
@@ -59,22 +66,45 @@ pub enum ServeError {
     },
 }
 
+/// The longest wait of the stop of the router for the requests in flight (ruling 19).
+pub const STOP_DRAIN: Duration = Duration::from_secs(10);
+
+/// The days that a line of the router's log database is kept (the default of the core, `log.keepDays`).
+pub const LOG_KEEP_DAYS: u32 = 14;
+
+/// The subscriber of `serve` (ruling 23): a stderr layer with the filter of `RUST_LOG` (default `info`), and the
+/// delivery layer of the log database, which [`run`] opens after the lock of the root. Call it once, before [`run`].
+#[must_use]
+pub fn init_log() -> Delivery {
+    use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
+    let (delivery, parts) = Delivery::new(Arc::new(ferrobase_data::SystemClock));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let stderr = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(false).with_filter(filter);
+    tracing_subscriber::registry().with(parts).with(stderr).init();
+    delivery
+}
+
 /// Runs the router of `root` until SIGTERM or SIGINT. The order of the start (checklist 7): the lock of the root, then
-/// the reap of leftover shards (in `Helper` mode the helper runs it before it answers `Hello`), then the bind of the
-/// admin socket and of the front, and the first accept. After the binds it writes one line to stdout:
-/// `{"event":"ready","adminSocket":"<path>","httpAddress":"<address of the front>","reaped":[<pid>…]}`. At the stop it
-/// stops the front and each shard, removes the socket
-/// file, and unlocks the root.
+/// the log database (when `log` is given), then the reap of leftover shards (in `Helper` mode the helper runs it before
+/// it answers `Hello`), then the bind of the admin socket and of the front, and the first accept. After the binds it
+/// writes one line to stdout:
+/// `{"event":"ready","adminSocket":"<path>","httpAddress":"<address of the front>","reaped":[<pid>…]}`. At the stop
+/// (ruling 19) it stops the accept of the front, waits up to [`STOP_DRAIN`] for the requests in flight, stops each
+/// shard, removes the socket file, ends the log writer, and unlocks the root.
 ///
 /// # Errors
 ///
 /// A [`ServeError`] of the start.
-pub async fn run(root: &Path) -> Result<(), ServeError> {
+pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let settings = RouterSettings::load(root)?;
     let mode = settings.check_uids(&HostSystem)?;
     let root = Root::check(root, mode)?;
     // Before the reap and before the bind, which removes the socket of an earlier router.
     let lock = RootLock::take(&root)?;
+    if let Some(delivery) = &log {
+        let config = DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: LOG_KEEP_DAYS };
+        delivery.open_database(&root.path().join("control"), config)?;
+    }
     let timer: Arc<dyn Timer> = Arc::new(SystemTimer);
     // The privileged steps (ruling 41): in `Helper` mode the start stops when the helper does not answer as root or its
     // `Hello` names another value (ruling 37).
@@ -129,9 +159,16 @@ pub async fn run(root: &Path) -> Result<(), ServeError> {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
+    tracing::info!("the router stops");
     front.stop();
+    let drained = front.drain(STOP_DRAIN).await;
+    tracing::info!(waited = drained.waited, cut = drained.cut, "the requests in flight ended; the shards stop");
     shards.stop_all(STOP_GRACE).await;
     std::fs::remove_file(&socket)?;
+    if let Some(delivery) = log {
+        // The writer ends before the lock of the root goes.
+        let _ = ferrobase_spawn::spawn_blocking(move || delivery.stop()).await;
+    }
     drop(lock);
     Ok(())
 }

@@ -1130,8 +1130,8 @@ async fn u12_an_answer_over_1_mib_is_an_error() {
     assert!(matches!(client.stats().await.unwrap_err(), ShardRefusal::BadAnswer(_)), "at the limit the answer is read");
 }
 
-/// U12: an org that the router does not know in `GET /shard/orgs` is ignored with one log line each (the twin: a
-/// known org stays).
+/// U12 (C1, checklist 18): `GET /shard/orgs` keeps only the orgs that the router has this shard hold: a text that is
+/// not an org name and a valid name of another org are each ignored with one log line (the twin: a known org stays).
 #[tokio::test]
 async fn u12_an_unknown_org_in_orgs_is_ignored_with_one_line() {
     let capture = ferrobase_testlog::Capturing::start();
@@ -1149,15 +1149,16 @@ async fn u12_an_unknown_org_in_orgs_is_ignored_with_one_line() {
         memory_mb: 0,
     };
     fake.state().extra_reports = vec![report("Not An Org"), report("b")];
-    let answer = client.orgs().await.unwrap();
+    let answer = client.orgs(|org| org == "a").await.unwrap();
     let names: Vec<&str> = answer.orgs.iter().map(|report| report.org.as_str()).collect();
-    assert_eq!(names, ["a", "b"], "a text that is not an org name is ignored");
-    assert_eq!(capture.named("a shard reports an org that the router does not know; the report is ignored").len(), 1);
-    let known = keep_known(answer, |org| org == "a");
-    assert_eq!(known.orgs.iter().map(|report| report.org.as_str()).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(names, ["a"], "only the org that the router has the shard hold stays");
     let lines = capture.named("a shard reports an org that the router does not know; the report is ignored");
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[1].field("org"), Some("b"));
+    let logged: Vec<Option<&str>> = lines.iter().map(|line| line.field("org")).collect();
+    assert_eq!(logged, [Some("<not an org name>"), Some("b")], "one line for each ignored report");
+    let all = client.orgs(|_| true).await.unwrap();
+    let names: Vec<&str> = all.orgs.iter().map(|report| report.org.as_str()).collect();
+    assert_eq!(names, ["a", "Not An Org", "b"], "the twin: a caller that knows each name keeps each report");
+    assert_eq!(keep_known(all, |org| org == "b").orgs.len(), 1);
 }
 
 /// U13 (checklist 42): a `RLIMIT_NOFILE` below 3 for each permitted connection gives one `warn` (the twin: at the

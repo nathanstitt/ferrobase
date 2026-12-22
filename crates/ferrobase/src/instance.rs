@@ -895,8 +895,8 @@ fn log_test_router() -> axum::Router {
 pub const HEADERS_PATH_FOR_TESTS: &str = "/_test/shard/headers";
 
 /// `GET` [`HEADERS_PATH_FOR_TESTS`]: `{headers: {<name>: [<value>, …]}, peer}`. A value that is not text is empty. The
-/// answer also sets the header that marks an answer of the shard itself, as an app could: the shard must remove it
-/// (plan 9-2, ruling R-7-1).
+/// answer also sets the header that marks an answer of the shard itself, two times, as an app could: the shard must
+/// remove each value (plan 9-2, ruling R-7-1).
 #[cfg(feature = "test-support")]
 async fn echo_headers(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
@@ -906,6 +906,12 @@ async fn echo_headers(
     for (name, value) in &headers {
         echoed.entry(name.as_str().to_string()).or_default().push(value.to_str().unwrap_or_default().to_string());
     }
-    let marker = [(ferrobase_shard_protocol::SHARD_ANSWER_HEADER, ferrobase_shard_protocol::SHARD_ANSWER_VALUE)];
+    // Two values of the mark, with the name in two spellings: the shard must remove each value, not only the first.
+    let mut marker = axum::http::HeaderMap::new();
+    for name in ["ferrobase-shard-answer", "FERROBASE-SHARD-ANSWER"] {
+        if let Ok(name) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
+            marker.append(name, axum::http::HeaderValue::from_static(ferrobase_shard_protocol::SHARD_ANSWER_VALUE));
+        }
+    }
     (marker, axum::Json(serde_json::json!({ "headers": echoed, "peer": peer.to_string() })))
 }

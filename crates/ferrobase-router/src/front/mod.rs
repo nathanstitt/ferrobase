@@ -84,6 +84,15 @@ const MISDIRECTED: &str = "misdirected";
 /// The code of a 503 of a shard whose org closes (`shard/http.rs`).
 const CLOSING: &str = "closing";
 
+/// The result of [`Front::drain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drained {
+    /// The requests in flight when the drain began.
+    pub waited: usize,
+    /// The requests still in flight when the grace ended: the stop cuts them.
+    pub cut: usize,
+}
+
 /// What the front shares.
 struct FrontInner {
     lifecycle: Lifecycle,
@@ -92,6 +101,25 @@ struct FrontInner {
     pool: Pool,
     caps: Caps,
     stop: watch::Sender<bool>,
+    /// The requests in flight to the shards: from the lookup to the end of the answer (or of a joined socket).
+    in_flight: Arc<watch::Sender<usize>>,
+}
+
+/// One request in flight ([`FrontInner::in_flight`]): its drop counts it down.
+struct InFlight(Arc<watch::Sender<usize>>);
+
+impl InFlight {
+    /// Counts one more request in flight in `count`.
+    fn new(count: &Arc<watch::Sender<usize>>) -> InFlight {
+        count.send_modify(|count| *count += 1);
+        InFlight(Arc::clone(count))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
 }
 
 /// The HTTP front. A clone shares it.
@@ -126,7 +154,8 @@ impl Front {
         let pool = Pool::new(settings.shards.pool_per_shard, Arc::clone(&timer));
         let caps = Caps::new(settings.http_max_connections, settings.http_max_per_address);
         let stop = watch::channel(false).0;
-        Front { inner: Arc::new(FrontInner { lifecycle, settings, timer, pool, caps, stop }) }
+        let in_flight = Arc::new(watch::channel(0).0);
+        Front { inner: Arc::new(FrontInner { lifecycle, settings, timer, pool, caps, stop, in_flight }) }
     }
 
     /// The pool of the connections to the shards.
@@ -154,9 +183,28 @@ impl Front {
         }
     }
 
-    /// Stops the accept and ends each joined socket (checklist 29).
+    /// Stops the accept and ends each joined socket (checklist 29). A request that comes after it on a kept connection
+    /// gets 503 with `Retry-After`. The requests in flight go on: [`Front::drain`] waits for them (ruling 19).
     pub fn stop(&self) {
         self.inner.stop.send_replace(true);
+    }
+
+    /// The drain of the stop of the router (ruling 19): waits until no request is in flight, at most `grace` on the
+    /// timer. Gives the count of requests in flight at the start, and the count still in flight at the end (cut).
+    pub async fn drain(&self, grace: Duration) -> Drained {
+        let mut count = self.inner.in_flight.subscribe();
+        let waited = *count.borrow_and_update();
+        let wait = self.inner.timer.sleep(grace);
+        tokio::select! {
+            // The sender lives in `self`.
+            _ = count.wait_for(|count| *count == 0) => {}
+            () = wait => {}
+        }
+        let cut = *self.inner.in_flight.borrow();
+        if cut > 0 {
+            tracing::warn!(cut, grace_ms = grace.as_millis(), "requests are in flight after the grace of the stop; the stop cuts them");
+        }
+        Drained { waited, cut }
     }
 
     /// Serves one connection of `peer` until it ends. Over a cap of checklist 26 it ends at once, with no byte read.
@@ -230,6 +278,10 @@ fn pass_on(parts: hyper::http::response::Parts, body: Inbound) -> Response {
 impl Conn {
     /// The answer to one request.
     async fn handle(self: Arc<Self>, request: Request) -> Response {
+        // After the stop no request starts: the drain waits only for the ones in flight (ruling 19).
+        if *self.front.inner.stop.borrow() {
+            return pages::unavailable(RETRY_AFTER);
+        }
         if !self.allowed {
             return pages::insecure_transport();
         }
@@ -262,7 +314,8 @@ impl Conn {
     async fn proxy(self: Arc<Self>, slug: &str, host: &str, request: Request) -> Response {
         let inner = &self.front.inner;
         let client = client_address(self.peer, request.headers(), &inner.settings.trusted_proxy);
-        let mut held: Vec<Held> = Vec::new();
+        // The count of the drain lives with the answer: each path that passes an answer on passes `held` with it.
+        let mut held: Vec<Held> = vec![Box::new(InFlight::new(&inner.in_flight))];
         if self.proxy {
             let Some(counted) = inner.caps.client(client) else { return pages::too_many_connections() };
             held.push(Box::new(counted));

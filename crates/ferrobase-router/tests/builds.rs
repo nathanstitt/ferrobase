@@ -463,7 +463,7 @@ async fn b5_other_grants_give_two_builds_and_both_open() {
     assert!(dirs.contains(first.as_str()) && dirs.contains(second.as_str()), "{dirs:?}");
     client.open(&open("acme", &first)).await.unwrap();
     client.open(&open("beta", &second)).await.unwrap();
-    let orgs: BTreeSet<String> = client.orgs().await.unwrap().orgs.into_iter().map(|report| report.org).collect();
+    let orgs: BTreeSet<String> = client.orgs(|_| true).await.unwrap().orgs.into_iter().map(|report| report.org).collect();
     assert_eq!(orgs, ["acme".to_string(), "beta".to_string()].into_iter().collect(), "both orgs open");
 }
 

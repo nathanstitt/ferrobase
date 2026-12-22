@@ -192,7 +192,7 @@ async fn send(root: &Path, op: AdminOp) -> ExitCode {
 /// Runs `command` for the root `root`.
 async fn run(root: &Path, command: Command) -> ExitCode {
     match command {
-        Command::Serve => match ferrobase_router::serve::run(root).await {
+        Command::Serve => match ferrobase_router::serve::run(root, Some(ferrobase_router::serve::init_log())).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("ferrobase-router: {error}");

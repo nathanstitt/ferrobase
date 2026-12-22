@@ -198,3 +198,28 @@ pub fn answer_headers(mut headers: HeaderMap, switching: bool) -> HeaderMap {
     }
     headers
 }
+
+#[cfg(test)]
+mod tests {
+    use hyper::{HeaderMap, header::HeaderValue};
+
+    use super::{SHARD_ANSWER, shard_answer};
+
+    /// A header map with the values `values` of the mark.
+    fn marked(values: &[&'static str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(SHARD_ANSWER, HeaderValue::from_static(value));
+        }
+        headers
+    }
+
+    /// C7 (ruling R-7-1): only exactly one value `1` is the mark of an answer of the shard itself.
+    #[test]
+    fn only_one_value_1_is_the_mark() {
+        assert!(!shard_answer(&marked(&[])), "no value");
+        assert!(shard_answer(&marked(&["1"])), "one value 1");
+        assert!(!shard_answer(&marked(&["1", "1"])), "two values 1");
+        assert!(!shard_answer(&marked(&["2"])), "one value 2");
+    }
+}

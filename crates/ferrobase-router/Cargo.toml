@@ -33,6 +33,8 @@ serde_json.workspace = true
 ferrobase-sync = { path = "../ferrobase-sync" }
 # `store.rs`: the one module that opens SQLite (`ferrobase_data::connection`, ruling 4), and the ULID of an org id.
 ferrobase-data = { path = "../ferrobase-data" }
+# `serve`: the router's own log goes to stderr and to its log database `<root>/control/db/logs.sqlite` (ruling 23).
+ferrobase-log = { path = "../ferrobase-log" }
 # `store.rs`: the writer thread and the blocking reads of the control store.
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 # `store.rs`: the random part of an org id.

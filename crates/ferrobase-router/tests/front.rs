@@ -1028,3 +1028,50 @@ async fn f19_answer_trailers_never_reach_the_client() {
     assert_eq!(collected.to_bytes(), "hello", "the twin: the data passes");
     driver.abort();
 }
+
+/// The drain of `front` with the grace of ruling 19, on its own task.
+fn spawn_drain(front: &Front) -> tokio::task::JoinHandle<ferrobase_router::front::Drained> {
+    let front = front.clone();
+    ferrobase_spawn::spawn(async move { front.drain(Duration::from_secs(10)).await })
+}
+
+/// C5 (ruling 19): the stop of the front drains. After `stop`, a request in flight ends whole and the drain waits for
+/// it; a new request gets 503 with `Retry-After`. The twin: a request that outlives the 10 s grace on the test clock
+/// is cut.
+#[tokio::test]
+async fn c5_the_stop_drains_the_requests_in_flight() {
+    let world = World::start().await;
+    world.ready("a", 1).await;
+    let served = world.front("", "").await;
+    assert_eq!(exchange(served.address, &get("a.example.test", "/", "")).await.status, 200, "the org is open");
+    let fake = &world.shard(0).await.fake;
+    let gate = Arc::new(Semaphore::new(0));
+    fake.state().http_gate = Some(Arc::clone(&gate));
+    let held = spawn_exchange(served.address, get("a.example.test", "/held", ""));
+    guarded(fake.http_requests_came(2)).await;
+    served.front.stop();
+    let drain = spawn_drain(&served.front);
+    gate.add_permits(1);
+    let answer = guarded(held).await.unwrap();
+    assert_eq!((answer.status, answer.echo().line), (200, "GET /held HTTP/1.1".to_string()), "the request in flight ends whole");
+    assert_eq!(guarded(drain).await.unwrap(), ferrobase_router::front::Drained { waited: 1, cut: 0 });
+    // A permit, so that a wrong pass of the late request ends too.
+    gate.add_permits(1);
+    let late = exchange_as(&served.front, "127.0.0.1:40000", &get("a.example.test", "/late", "")).await;
+    assert_eq!((late.status, late.header("retry-after")), (503, vec!["2"]), "a request after the stop");
+    assert_eq!(fake.state().http_requests.len(), 2, "the late request did not reach the shard");
+
+    let gate = Arc::new(Semaphore::new(0));
+    fake.state().http_gate = Some(Arc::clone(&gate));
+    let twin = world.front("", "").await;
+    let held = spawn_exchange(twin.address, get("a.example.test", "/held", ""));
+    guarded(fake.http_requests_came(3)).await;
+    twin.front.stop();
+    let waits = world.clock.waits();
+    let drain = spawn_drain(&twin.front);
+    guarded(world.clock.sleeping(waits + 1)).await;
+    world.clock.advance(Duration::from_secs(10));
+    assert_eq!(guarded(drain).await.unwrap(), ferrobase_router::front::Drained { waited: 1, cut: 1 }, "the twin: cut after the grace");
+    gate.add_permits(1);
+    assert_eq!(guarded(held).await.unwrap().status, 200);
+}

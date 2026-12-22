@@ -139,11 +139,19 @@ impl ShardHandle {
         self.ended.borrow().is_some() || self.ended.has_changed().is_err()
     }
 
-    /// Ends at the exit of the shard (checklist 6): a caller that waits for an answer of the shard waits for this too.
-    pub async fn ended(&self) -> ShardExit {
-        let mut ended = self.ended.clone();
-        let seen = ended.wait_for(Option::is_some).await.ok().and_then(|exit| exit.clone());
-        seen.unwrap_or_else(|| ShardExit {
+    /// The exit of the shard when it came. A watch whose sender went with no exit gives a lost exit, as
+    /// [`ShardHandle::ended`] does.
+    #[must_use]
+    pub fn exit(&self) -> Option<ShardExit> {
+        if let Some(exit) = self.ended.borrow().clone() {
+            return Some(exit);
+        }
+        self.ended.has_changed().is_err().then(|| self.lost_exit())
+    }
+
+    /// The exit of a shard whose watch ended with no exit.
+    fn lost_exit(&self) -> ShardExit {
+        ShardExit {
             name: self.name.clone(),
             key: self.key.clone(),
             generation: self.generation,
@@ -152,7 +160,14 @@ impl ShardHandle {
             crashed: true,
             lost: true,
             back_off: None,
-        })
+        }
+    }
+
+    /// Ends at the exit of the shard (checklist 6): a caller that waits for an answer of the shard waits for this too.
+    pub async fn ended(&self) -> ShardExit {
+        let mut ended = self.ended.clone();
+        let seen = ended.wait_for(Option::is_some).await.ok().and_then(|exit| exit.clone());
+        seen.unwrap_or_else(|| self.lost_exit())
     }
 }
 

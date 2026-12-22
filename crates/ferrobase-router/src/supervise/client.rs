@@ -149,14 +149,16 @@ impl ShardClient {
         Ok(())
     }
 
-    /// `GET /shard/orgs`. A report whose name is not the name of an org is logged and ignored ([`keep_known`]).
+    /// `GET /shard/orgs`, with only the reports of the orgs that `known` takes: the orgs that the router has this shard
+    /// hold (checklist 18). Each other report is logged and ignored ([`keep_known`]): a shard can name any text, also
+    /// an org of another shard.
     ///
     /// # Errors
     ///
     /// A [`ShardRefusal`].
-    pub async fn orgs(&self) -> Result<OrgsAnswer, ShardRefusal> {
+    pub async fn orgs(&self, known: impl Fn(&str) -> bool) -> Result<OrgsAnswer, ShardRefusal> {
         let answer = self.call(Call { method: Method::GET, path: ORGS_PATH, org: None, body: None, limit: Some(CALL_LIMIT) }).await?;
-        Ok(keep_known(answer, is_org_name))
+        Ok(keep_known(answer, known))
     }
 
     /// `GET /shard/stats`.

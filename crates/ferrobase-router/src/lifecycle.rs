@@ -53,7 +53,7 @@ use crate::{
     privileged::{PrivError, Privileged},
     settings::RouterSettings,
     store::{OrgRow, OrgStatus, Store},
-    supervise::{ShardHandle, ShardRefusal, Shards},
+    supervise::{ShardExit, ShardHandle, ShardRefusal, Shards},
     uids::{GiveTarget, Owner, Slot},
 };
 
@@ -200,6 +200,13 @@ pub enum LifeEvent {
         /// The generation of the picked shard.
         generation: u64,
     },
+    /// The end hook of the shard `generation` waits at the end gate for the org (a test seam of C4).
+    BeforeEnd {
+        /// The org.
+        slug: String,
+        /// The generation of the ended shard.
+        generation: u64,
+    },
     /// The org left its shard (a close, or the end of the shard), and its directory went back (or not).
     Released {
         /// The org.
@@ -308,6 +315,10 @@ struct Inner {
     /// directory goes to it (a test seam of I2).
     #[cfg(feature = "test-support")]
     give_gate: Mutex<Option<Arc<Semaphore>>>,
+    /// When set, the end hook of each org waits for one permit of this gate before it takes the org lock (a test seam
+    /// of C4).
+    #[cfg(feature = "test-support")]
+    end_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 /// The open and the close of the orgs of a router. A clone shares them.
@@ -360,6 +371,8 @@ impl Lifecycle {
             events: tokio::sync::broadcast::channel(4096).0,
             #[cfg(feature = "test-support")]
             give_gate: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            end_gate: Mutex::new(None),
         };
         let inner = Arc::new(inner);
         // A weak link: the placement lives in `Inner`, so a strong one would keep `Inner` alive for ever.
@@ -369,6 +382,8 @@ impl Lifecycle {
             for slug in orgs {
                 let (inner, handle) = (Arc::clone(&inner), handle.clone());
                 ferrobase_spawn::spawn(async move {
+                    #[cfg(feature = "test-support")]
+                    inner.wait_end_gate(&slug, handle.generation).await;
                     let entry = inner.entry(&slug);
                     let _org = entry.lock.lock().await;
                     inner.end_in_shard(&entry, &handle).await;
@@ -383,6 +398,13 @@ impl Lifecycle {
     #[cfg(feature = "test-support")]
     pub fn give_gate(&self, gate: Arc<Semaphore>) {
         *self.inner.give_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    /// Sets the end gate (a test seam of C4): the end hook of each org sends [`LifeEvent::BeforeEnd`], then waits for
+    /// one permit before it takes the org lock.
+    #[cfg(feature = "test-support")]
+    pub fn end_gate(&self, gate: Arc<Semaphore>) {
+        *self.inner.end_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
     }
 
     /// The events of the lifecycle (a test seam).
@@ -400,7 +422,8 @@ impl Lifecycle {
         let _ = waiting.wait_for(|count| *count >= n).await;
     }
 
-    /// The route state of the org `slug`.
+    /// The route state of the org `slug`. An open org whose shard ended is `Closing` until the end hook closes it (C4):
+    /// no reader gets the handle of an ended shard.
     #[must_use]
     pub fn route_state(&self, slug: &str) -> RouteState {
         let Some(entry) = self.inner.entries().get(slug).cloned() else { return RouteState::Closed };
@@ -408,6 +431,7 @@ impl Lifecycle {
         match &state.route {
             Route::Closed => RouteState::Closed,
             Route::Opening(_) => RouteState::Opening,
+            Route::Open(open) if open.handle.has_ended() => RouteState::Closing,
             Route::Open(open) => RouteState::Open(Box::new(open.handle.clone())),
             Route::Closing => RouteState::Closing,
             Route::Busy => RouteState::Busy,
@@ -625,14 +649,14 @@ impl Inner {
         if !self.placement.holds(slug, handle.generation) {
             return;
         }
-        let crashed_open = {
+        let ended_open = {
             let state = entry.state();
             match &state.route {
                 Route::Open(open) if open.handle.generation == handle.generation => Some(open.id.clone()),
                 _ => None,
             }
         };
-        if crashed_open.is_some() {
+        if ended_open.is_some() {
             tracing::warn!(org = %slug, shard = %handle.name, "the shard of an open org ended; the org is closed");
             entry.set(Route::Closed);
         } else {
@@ -640,8 +664,10 @@ impl Inner {
         }
         // A failed give back has its line and keeps the slot taken.
         let _ = self.release(slug, handle).await;
-        if let Some(id) = crashed_open {
-            self.event(&id, "crash", Some(&handle.name)).await;
+        if let Some(id) = ended_open {
+            // A stop of the router is no crash (C3).
+            let kind = handle.exit().as_ref().map_or("crash", end_kind);
+            self.event(&id, kind, Some(&handle.name)).await;
         }
     }
     fn entries(&self) -> MutexGuard<'_, HashMap<String, Arc<Entry>>> {
@@ -930,7 +956,7 @@ impl Inner {
     async fn free_holder(&self, slug: &str) -> Result<(), GetError> {
         let Some(holder) = self.placement.holder(slug) else { return Ok(()) };
         match self.close_in(slug, &holder).await {
-            Ok(()) => {
+            Ok(_) => {
                 // A failed give back has its line and keeps the slot taken; the org can still open elsewhere: the
                 // walk of the next give takes a directory of a uid of the range.
                 let _ = self.release(slug, &holder).await;
@@ -958,17 +984,50 @@ impl Inner {
         }
     }
 
-    /// `POST /shard/close` of `slug` in `handle`: `not_open` and the end of the shard are a close too.
-    async fn close_in(&self, slug: &str, handle: &ShardHandle) -> Result<(), ShardRefusal> {
+    /// Waits at the end gate when a test set one (a test seam of C4).
+    #[cfg(feature = "test-support")]
+    async fn wait_end_gate(&self, slug: &str, generation: u64) {
+        let gate = self.end_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(gate) = gate {
+            self.emit(|| LifeEvent::BeforeEnd { slug: slug.to_string(), generation });
+            // The test never closes the gate; a closed gate lets the hook go on.
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    /// `POST /shard/close` of `slug` in `handle`. The end of the shard is a close too. A `not_open` answer is a close
+    /// only when `GET /shard/orgs` of the shard does not name the org (C2): a shard can answer `not_open` for an org
+    /// that it still opens or closes.
+    async fn close_in(&self, slug: &str, handle: &ShardHandle) -> Result<Closed, ShardRefusal> {
         let client = handle.client(Arc::clone(&self.timer));
         let answer = tokio::select! {
             biased;
-            _ = handle.ended() => Ok(()),
+            exit = handle.ended() => return Ok(Closed::Ended(exit)),
             answer = client.close(slug, DRAIN) => answer,
         };
-        match answer {
-            Err(error) if error.code() != Some(NOT_OPEN) => Err(error),
-            _ => Ok(()),
+        let refusal = match answer {
+            Ok(()) => return Ok(Closed::Done),
+            Err(error) if error.code() == Some(NOT_OPEN) => error,
+            Err(error) => return Err(error),
+        };
+        let known = self.placement.orgs_of(handle.generation).unwrap_or_default();
+        let reports = tokio::select! {
+            biased;
+            exit = handle.ended() => return Ok(Closed::Ended(exit)),
+            reports = client.orgs(|org| known.contains(org)) => reports,
+        };
+        match reports {
+            Ok(reports) if !reports.orgs.iter().any(|report| report.org == slug) => Ok(Closed::Done),
+            Ok(_) => {
+                tracing::warn!(org = %slug, shard = %handle.name, "the shard answered not_open to a close but still names the org; it holds the org");
+                Err(refusal)
+            }
+            Err(error) => {
+                tracing::warn!(org = %slug, shard = %handle.name, error = %error, "the shard answered not_open to a close, and its orgs cannot be read; it holds the org");
+                Err(error)
+            }
         }
     }
 
@@ -993,7 +1052,7 @@ impl Inner {
         let Some(open) = open else {
             // No open route; a shard can hold the org after a close that failed.
             let Some(holder) = self.placement.holder(slug) else { return Ok(false) };
-            if let Err(error) = self.close_in(slug, &holder).await {
+            if let Err(error) = self.close_in(slug, &holder).await.map(|_| ()) {
                 self.placement.failed(slug);
                 return Err(CloseError::Shard(error));
             }
@@ -1002,8 +1061,12 @@ impl Inner {
         let closed = self.close_in(slug, &open.handle).await;
         entry.set(Route::Closed);
         match closed {
-            Ok(()) => {
-                self.event(&open.id, "close", Some(&open.handle.name)).await;
+            Ok(closed) => {
+                let kind = match &closed {
+                    Closed::Done => "close",
+                    Closed::Ended(exit) => end_kind(exit),
+                };
+                self.event(&open.id, kind, Some(&open.handle.name)).await;
                 self.closed(slug, &open.handle).await.map(|()| true)
             }
             Err(error) => {
@@ -1019,6 +1082,20 @@ impl Inner {
     async fn closed(&self, slug: &str, handle: &ShardHandle) -> Result<(), CloseError> {
         self.release(slug, handle).await.map_err(CloseError::GiveBack)
     }
+}
+
+/// How a close in a shard ended.
+enum Closed {
+    /// The shard closed the org, or showed that it does not hold it.
+    Done,
+    /// The shard ended first.
+    Ended(ShardExit),
+}
+
+/// The kind of the event of the end of an org in the shard of `exit`: `crash` when the shard ended by itself (ruling
+/// 18), else `close`.
+fn end_kind(exit: &ShardExit) -> &'static str {
+    if exit.crashed { "crash" } else { "close" }
 }
 
 /// What an open gives to [`Inner::set_open`].

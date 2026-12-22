@@ -305,6 +305,38 @@ async fn a1_the_cli_against_a_router_in_a_child() {
     child.kill().await.unwrap();
 }
 
+/// C8 (ruling 23): `serve` logs to stderr and to its log database `<root>/control/db/logs.sqlite`: the `warn` of the
+/// start with no `shards.cgroupRoot` reaches both. SIGTERM stops the router with the exit code 0 (ruling 19), and the
+/// line is in the database after the stop.
+#[tokio::test]
+async fn c8_serve_logs_to_stderr_and_to_its_log_database() {
+    let parent = private_dir();
+    let root = new_root(&parent);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+        .args(["serve", "--root"])
+        .arg(root.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::time::timeout(HANG_GUARD, tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line)).await.expect("a ready line").unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["event"], "ready", "{line}");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let output = tokio::time::timeout(HANG_GUARD, child.wait_with_output()).await.expect("the router stops").unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the stop ends with 0: {:?}: {stderr}", output.status);
+    assert!(stderr.contains("cgroups_off"), "the warn reaches stderr: {stderr}");
+    let file = ferrobase_log::database::log_file(&root.path().join("control"));
+    let query =
+        ferrobase_log::read::Query { min_level: tracing::Level::WARN, since: None, grep: Some("cgroups_off".to_string()), limit: 10 };
+    let (lines, _) = ferrobase_log::read::read(&file, &query, i64::MAX).unwrap();
+    assert_eq!(lines.len(), 1, "the warn reaches the log database once");
+}
+
 /// A2 (ruling 32, checklist 54): `allowed` takes the router's own uid and root, and refuses each other uid. The
 /// accept path uses it: a router whose own uid is another than the test's refuses the test (the connection closes with
 /// no answer); the twin, a router of the test's uid, answers.

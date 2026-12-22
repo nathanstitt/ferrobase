@@ -257,8 +257,9 @@ async fn the_header_is_removed_before_the_app() {
     assert_eq!(headers.get("x-other"), Some(&json!(["kept"])), "the twin: the route sees the other header: {echoed:?}");
     assert!(!headers.contains_key("ferrobase-org"), "the router of the org sees no org header: {echoed:?}");
     assert_eq!(echoed.body["peer"], "127.0.0.1:0", "{echoed:?}");
-    // The test route sets the mark of an answer of the shard itself, as an app could (ruling R-7-1).
-    assert!(echoed.shard_answer.is_empty(), "the shard removes the mark from an answer of the app: {echoed:?}");
+    // The test route sets two values of the mark of an answer of the shard itself, as an app could (ruling R-7-1):
+    // `ferrobase-shard-answer: 1` and `FERROBASE-SHARD-ANSWER: 1`. No value is left.
+    assert!(echoed.shard_answer.is_empty(), "the shard removes each value of the mark from an answer of the app: {echoed:?}");
     scene.stop().await;
 }
 

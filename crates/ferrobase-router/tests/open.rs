@@ -1150,3 +1150,78 @@ async fn m6_a_refused_close_backs_off() {
     world.clock.advance(BACK_OFF_FIRST);
     assert_eq!(world.get("a").await.unwrap().slug(), "a");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The carried items of Task 8 (C2-C4).
+
+/// The kinds of the events of the org `slug`, in order.
+async fn event_kinds(world: &World, slug: &str) -> Vec<String> {
+    let id = world.store.org_by_slug(slug).await.unwrap().unwrap().id;
+    world.store.events(&id).await.unwrap().into_iter().map(|event| event.kind).collect()
+}
+
+/// C2 (checklist 4): a `not_open` answer to a close does not prove that the shard does not hold the org. While
+/// `GET /shard/orgs` still names the org, the close is an error, the shard holds the org, and a request opens
+/// nothing. The twin: when the shard no longer names it, the same answer is a close, and the org opens.
+#[tokio::test]
+async fn c2_not_open_is_a_close_only_when_the_shard_does_not_name_the_org() {
+    let world = World::start(Mode::Direct, "cap = 3\n", false).await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    shard.fake.state().refuse.insert(CLOSE_PATH.to_string(), (404, "not_open".to_string()));
+    assert!(world.lifecycle.close("a").await.is_err(), "the shard still names the org: no close");
+    assert_eq!(world.get("a").await.unwrap_err(), GetError::Unavailable { retry_after: RETRY_AFTER });
+    assert_eq!(shard.fake.state().refused.get(CLOSE_PATH), Some(&2), "the request asked the holder to close it again");
+    assert_eq!(world.open_count(), 1, "no open while the shard can hold the org");
+    shard.fake.state().orgs.remove("a");
+    assert!(world.lifecycle.close("a").await.unwrap(), "the twin: the shard does not name the org: a close");
+    shard.fake.state().refuse.remove(CLOSE_PATH);
+    assert_eq!(world.get("a").await.unwrap().slug(), "a");
+    assert_eq!(world.open_count(), 2);
+}
+
+/// C3: a close that ends because its shard crashed records `crash`, not `close`. The twin: a close that the shard
+/// answers records `close`.
+#[tokio::test]
+async fn c3_a_close_on_a_crashed_shard_records_crash() {
+    let world = World::start(Mode::Direct, "cap = 3\n", false).await;
+    world.ready("a", "shared", 1).await;
+    world.ready("b", "shared", 2).await;
+    drop(world.get("a").await.unwrap());
+    drop(world.get("b").await.unwrap());
+    let shard = world.shard(0).await;
+    assert!(world.lifecycle.close("b").await.unwrap());
+    assert_eq!(event_kinds(&world, "b").await, ["open", "close"], "the twin");
+    shard.fake.state().close_gate = Some(Arc::new(Semaphore::new(0)));
+    let closing = {
+        let lifecycle = world.lifecycle.clone();
+        ferrobase_spawn::spawn(async move { lifecycle.close("a").await })
+    };
+    tokio::time::timeout(HANG_GUARD, shard.fake.closes_came(2)).await.expect("the close came");
+    kill(&shard).await;
+    assert!(joined(closing).await.unwrap(), "the end of the shard ends the close");
+    assert_eq!(event_kinds(&world, "a").await, ["open", "crash"]);
+}
+
+/// C4: while the end hook of an ended shard has not run, the route of its org is not `Open`. The twin: before the
+/// end, the route is `Open`; after the hook, `Closed`.
+#[tokio::test]
+async fn c4_an_ended_shard_gives_no_open_route() {
+    let world = World::start(Mode::Direct, "cap = 3\n", false).await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Open(_)), "the twin: before the end");
+    let gate = Arc::new(Semaphore::new(0));
+    world.lifecycle.end_gate(Arc::clone(&gate));
+    let mut events = world.lifecycle.events();
+    kill(&shard).await;
+    let before = life_event(&mut events, |event| matches!(event, LifeEvent::BeforeEnd { .. })).await;
+    assert_eq!(before, LifeEvent::BeforeEnd { slug: "a".into(), generation: shard.handle.generation });
+    let state = world.lifecycle.route_state("a");
+    assert!(!matches!(state, RouteState::Open(_)), "an ended shard gives no open route: {state:?}");
+    gate.add_permits(1);
+    assert_eq!(released(&mut events, &["a"]).await, BTreeSet::from([("a".to_string(), true)]));
+    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed));
+}
