@@ -62,6 +62,30 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Sessions:** an access token of 10 minutes (EdDSA) and a refresh token that changes at each use. A reuse of an old refresh token ends the session. A disable, a delete, a password reset and a sign-out end sessions at once, and the server closes their sockets with 4003.
 - **Other paths:** invites (by a manager or `create-user --invite`), first-run setup with a one-time token that `serve` writes to stderr when no superuser exists, personal API tokens with scopes, and impersonation of a user by a superuser, with a record of each write.
 - **Links to the native app:** set `auth.app.scheme` (such as `tinycld`) and `auth.app.link` (such as `tinycld://open/{page}?server={server}`) to open the link of a mail in the app. `{server}` is the public origin, form-urlencoded (`:` becomes `%3A`, `/` becomes `%2F`); the app decodes it one time. Each mail link (reset, verify, email change, invite) and the setup line then go to the page `/api/auth/open/<page>` of the server, with the token after `#`. The page shows "Open in the app" and, when `auth.urls.<kind>` is set, "Continue in the browser". Only a press of the user gives the token to the app scheme; a mail never holds a link of the app scheme. Set both keys or neither; the start fails on a web or system scheme (`https`, `javascript`, `intent`, `ms-…` and others).
+- **The `{page}` of `auth.app.link` is a key, not a path:** the server puts one of the fixed keys `reset`, `verify`, `email-change`, `invite` or `setup` in its place. The key is not a route of the app. The link handler of the app maps each key to its own route, and ignores a key that it does not know. The token is after `#`, as `token=<token>`. An example handler for `tinycld://open/{page}?server={server}`:
+
+  ```ts
+  // Each key that the server sends, and the route of this app for it.
+  const ROUTES: Record<string, string> = {
+      reset: '/auth/reset-password',
+      verify: '/auth/verify-email',
+      'email-change': '/auth/confirm-email',
+      invite: '/auth/accept-invite',
+      setup: '/setup',
+  }
+
+  // tinycld://open/reset?server=https%3A%2F%2Fmail.example.com#token=fb_reset_…
+  function linkTarget(url: string): { route: string; server: string; token: string } | null {
+      const link = new URL(url)
+      const route = ROUTES[link.pathname.replace(/^\//, '')]
+      const server = link.searchParams.get('server')
+      const token = new URLSearchParams(link.hash.slice(1)).get('token')
+      if (route === undefined || server === null || token === null) return null
+      return { route, server, token }
+  }
+  ```
+
+  `searchParams.get` decodes `{server}` one time. Before the app sends the token, make sure that `server` is a server that the user uses.
 - **Settings:** a flag (`--set <key>=<value>`), the process environment (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`), `<data>/.env`, and `"ferrobase": {"auth": {…}}` in the app's `package.json`, in that order (spec section 24). A secret (the master key, a client secret of a provider) never comes from `package.json` or from a command-line argument.
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
