@@ -117,6 +117,27 @@ pub async fn real_shard(dir: &Path) -> (tokio::process::Child, u32) {
     (child, pid)
 }
 
+/// Ends when the child `pid` of this process ended (D3): a `waitpid` on a thread, with [`HANG_GUARD`] as the failure
+/// bound only. `ECHILD` is an end too: the orphan reaper of tokio reaped it first. Call it after the end of the runtime
+/// that started the child, which must kill it.
+///
+/// [`HANG_GUARD`]: ferrobase_sync::test_support::HANG_GUARD
+pub fn wait_child_gone(pid: u32) {
+    let raw = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    ferrobase_spawn::spawn_thread(move || {
+        let _ = sender.send(nix::sys::wait::waitpid(raw, None));
+    });
+    let waited = receiver.recv_timeout(ferrobase_sync::test_support::HANG_GUARD).expect("the child ended");
+    assert!(matches!(waited, Ok(_) | Err(nix::errno::Errno::ECHILD)), "the wait of {pid}: {waited:?}");
+}
+
+/// True when the process group `pid` has no process (`killpg` with no signal gives `ESRCH`).
+pub fn group_gone(pid: u32) -> bool {
+    let raw = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+    nix::sys::signal::killpg(raw, None) == Err(nix::errno::Errno::ESRCH)
+}
+
 /// The env variable of an fd child ([`run_fd_child`]). The parent sets it on the `Command` of the child only.
 pub const FD_CHILD_ENV: &str = "FERROBASE_ROUTER_FD_CHILD";
 

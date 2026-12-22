@@ -43,7 +43,7 @@ use ferrobase_sync::{
 use serde_json::{Value, json};
 use tokio::{io::AsyncBufReadExt as _, sync::broadcast};
 
-use crate::common::{fake_bin, fd_child_runtime, ferrobase_bin, minimal_to_serve, private_dir, real_shard, run_fd_child};
+use crate::common::{fake_bin, fd_child_runtime, ferrobase_bin, minimal_to_serve, private_dir, real_shard, run_fd_child, wait_child_gone};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The harness.
@@ -1217,4 +1217,22 @@ async fn a_call_with_no_shard_is_unreachable() {
     let client = ShardClient::new(dir.path().join("config.sock"), Arc::new(TestClock::at(0)));
     assert!(matches!(client.stats().await.unwrap_err(), ShardRefusal::Unreachable(_)));
     let _ = Sig::Term;
+}
+
+/// U15 (D3, ruling 57, checklist 76): the end of the runtime with the router objects (a test that ends before
+/// `stop_all`, or a router that ends with no stop) kills each live shard, in both modes: the task of the child owns it.
+/// The `Shards` and the `Privileged` drop first, while the runtime runs; the fake shard would live for 300 s.
+#[test]
+fn u15_the_end_of_the_runtime_kills_a_live_shard() {
+    for mode in [Mode::Direct, Mode::Helper] {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let body = living();
+        let pid = runtime.block_on(async {
+            let world = World::start(Setup::new(mode, Some(&body))).await;
+            let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+            handle.pid
+        });
+        drop(runtime);
+        wait_child_gone(pid);
+    }
 }

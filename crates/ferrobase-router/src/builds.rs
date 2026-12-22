@@ -31,12 +31,45 @@ use crate::{
     forms::SpawnForm,
     lines::{ChildLine, Stream},
     org_files::{OrgFiles, OrgFilesContents, OrgFilesError, OrgFilesHash},
-    privileged::{Code, PrivError, Privileged},
+    privileged::{ChildId, Code, PrivError, Privileged},
     settings::RouterSettings,
     store::{OrgRow, Store, StoreError},
     supervise::Shards,
     uids::{GiveTarget, Owner, Slot},
 };
+
+/// The kill of a build whose run is cancelled (plan 9-2, D3; ruling 57): a caller that goes away (a dropped open or
+/// build request) drops the run before the exit of the child, and the drop sends `Kill` to the child's group. The drop
+/// of the handle alone gives only a stop (SIGTERM, then SIGKILL after [`crate::child::KILL_AFTER`]), and a build has no
+/// owner after its run. Drop cannot wait, so the kill goes out on a task of the runtime; with no runtime the task of
+/// the child itself kills it at its drop.
+struct KillOnCancel {
+    /// `None` after the exit of the child.
+    privileged: Option<Arc<Privileged>>,
+    /// The child.
+    id: ChildId,
+}
+
+impl KillOnCancel {
+    /// The child exited: no kill at the drop.
+    fn ended(&mut self) {
+        self.privileged = None;
+    }
+}
+
+impl Drop for KillOnCancel {
+    fn drop(&mut self) {
+        let Some(privileged) = self.privileged.take() else { return };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let id = self.id;
+        tracing::info!(child = id.0, "the run of a build is cancelled; the router kills the build");
+        ferrobase_spawn::spawn_on(&handle, async move {
+            if let Err(error) = privileged.signal(id, Sig::Kill).await {
+                tracing::info!(error = %error, "the kill of a cancelled build did not go out: it ended");
+            }
+        });
+    }
+}
 
 /// The time after `builds.seconds` (the build's own `--time-limit`) at which the router kills a build: the hard bound.
 pub const KILL_GRACE: Duration = Duration::from_secs(10);
@@ -413,6 +446,7 @@ impl Builds {
             limits,
         };
         let mut child = inner.privileged.spawn(form).await?;
+        let mut cancelled = KillOnCancel { privileged: Some(Arc::clone(&inner.privileged)), id: child.id };
         let mut kill = inner.timer.sleep(Duration::from_secs(builds.seconds).saturating_add(KILL_GRACE));
         self.event(BuildEvent::Running { slug: row.slug.clone() });
         let mut last = None;
@@ -425,7 +459,10 @@ impl Builds {
                     Some(_) => {}
                     None => lines_open = false,
                 },
-                exit = &mut child.exit => break exit.ok(),
+                exit = &mut child.exit => {
+                    cancelled.ended();
+                    break exit.ok();
+                }
                 () = &mut kill, if !killed => {
                     killed = true;
                     tracing::warn!(org = %row.slug, seconds = builds.seconds, "a build ran past its time limit; the router kills it");

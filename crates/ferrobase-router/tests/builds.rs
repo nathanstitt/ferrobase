@@ -20,6 +20,7 @@ use ferrobase_router::{
     build_key::{BuildKey, BuildName, MAX_SEAL_ENTRIES, MAX_SEAL_MB},
     builds::{BUILD_FAILED, BuildError, BuildEvent, Builds, KILL_GRACE},
     cgroup::Limits,
+    child::RunEvent,
     forms::SpawnForm,
     fsat,
     helper::{self, HelperConfig, checks::HelloFields, wire::Request},
@@ -43,7 +44,7 @@ use tokio::{
     sync::{broadcast, mpsc},
 };
 
-use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard, unlock_tree};
+use crate::common::{fake_bin, ferrobase_bin, group_gone, mode_of, private_dir, real_shard, unlock_tree, wait_child_gone};
 
 /// The first uid of the range of the in-process helper (`HelperConfig::for_test`).
 const UID_BASE: u32 = 3_999_100;
@@ -60,7 +61,8 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ferrobase/tests/f
 /// The fake `ferrobase build`: it reads `--out` and `--data`, takes the slug from the data directory, and then, with
 /// the files of the directory of gates `GATES`: writes a line into the FIFO `started-<slug>` when it exists, waits until
 /// the FIFO `<slug>` closes when it exists, fails with a code when `fail-<slug>` exists, and writes the inputs of
-/// `inputs-<slug>` (else `{"app":"one"}`) into its `build.json`.
+/// `inputs-<slug>` (else `{"app":"one"}`) into its `build.json`. It ignores SIGTERM when `ignore-term-<slug>` exists.
+/// Its line into `started-<slug>` holds its pid.
 const FAKE_BUILD: &str = r#"out=; data=
 while [ $# -gt 0 ]; do
     case "$1" in --out) out=$2; shift ;; --data) data=$2; shift ;; esac
@@ -68,7 +70,8 @@ while [ $# -gt 0 ]; do
 done
 org=${data%/data}; slug=${org##*/}
 gates=GATES
-if [ -p "$gates/started-$slug" ]; then echo started > "$gates/started-$slug"; fi
+if [ -f "$gates/ignore-term-$slug" ]; then trap '' TERM; fi
+if [ -p "$gates/started-$slug" ]; then echo "started $$" > "$gates/started-$slug"; fi
 if [ -p "$gates/$slug" ]; then read line < "$gates/$slug"; fi
 if [ -f "$gates/fail-$slug" ]; then echo '{"ok":false,"error":{"code":"compile_error"}}'; exit 1; fi
 inputs='{"app":"one"}'
@@ -119,6 +122,8 @@ struct World {
     events: broadcast::Receiver<BuildEvent>,
     requests: Option<mpsc::UnboundedReceiver<Request>>,
     helper: Option<tokio::task::JoinHandle<Result<(), helper::HelperError>>>,
+    /// The events of the children (of `Direct`, or of the in-process helper).
+    run_events: broadcast::Receiver<RunEvent>,
 }
 
 impl Drop for World {
@@ -184,13 +189,15 @@ impl World {
             setup.builds
         );
         let settings = Arc::new(RouterSettings::parse(root.clone(), &text).unwrap());
-        let (privileged, helper, requests) = match setup.mode {
+        let (privileged, helper, requests, run_events) = match setup.mode {
             Mode::Direct => {
                 std::fs::create_dir(&root).unwrap();
                 std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
                 private_file(&root.join("router.toml"), &text);
                 Root::check(&root, PrivMode::Direct).unwrap();
-                (Privileged::Direct(Direct::with(&root, &bin, setup.cgroup_root, Arc::clone(&timer)).unwrap()), None, None)
+                let direct = Direct::with(&root, &bin, setup.cgroup_root, Arc::clone(&timer)).unwrap();
+                let run_events = direct.events();
+                (Privileged::Direct(direct), None, None, run_events)
             }
             Mode::Helper => {
                 let mut config = HelperConfig::for_test(&root, &bin);
@@ -204,6 +211,7 @@ impl World {
                     requests = Some(receiver);
                 }
                 let mut events = config.events();
+                let run_events = config.events();
                 let task = ferrobase_spawn::spawn(helper::serve(config, Arc::clone(&timer)));
                 tokio::time::timeout(HANG_GUARD, async {
                     while events.recv().await.unwrap() != ferrobase_router::child::RunEvent::Serving {}
@@ -220,7 +228,7 @@ impl World {
                     cgroup_root: setup.cgroup_root.map(|path| path.to_string_lossy().into_owned()),
                 };
                 let client = HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
-                (Privileged::Helper(client), Some(task), requests)
+                (Privileged::Helper(client), Some(task), requests, run_events)
             }
         };
         private_file(&root.join("operator.env"), "FERROBASE_TEST_VALUE=1\n");
@@ -230,7 +238,22 @@ impl World {
         let builds =
             Builds::start(Arc::clone(&settings), Arc::clone(&privileged), shards.clone(), store.clone(), Arc::clone(&timer)).await.unwrap();
         let events = builds.events();
-        World { parent, root, gates, app, clock, timer, settings, privileged, shards, store, builds, events, requests, helper }
+        World { parent, root, gates, app, clock, timer, settings, privileged, shards, store, builds, events, requests, helper, run_events }
+    }
+
+    /// Ends when the child `pid` exited and what it left is gone ([`RunEvent::Exited`]).
+    async fn exited(&mut self, pid: u32) {
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                match self.run_events.recv().await {
+                    Ok(RunEvent::Exited { pid: exited }) if exited == pid => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("the events of the children closed"),
+                }
+            }
+        })
+        .await
+        .expect("the child exited");
     }
 
     /// Makes the org `slug` of the plan `basic`.
@@ -312,11 +335,12 @@ impl Gate {
 struct Started(tokio::io::BufReader<pipe::Receiver>);
 
 impl Started {
-    /// Ends when the fake build wrote its line: its child runs.
-    async fn wait(&mut self) {
+    /// Ends when the fake build wrote its line: its child runs. Gives its pid.
+    async fn wait(&mut self) -> u32 {
         let mut line = String::new();
         tokio::time::timeout(HANG_GUARD, self.0.read_line(&mut line)).await.expect("the build started").unwrap();
-        assert_eq!(line, "started\n");
+        let pid = line.strip_prefix("started ").and_then(|rest| rest.trim_end().parse().ok());
+        pid.unwrap_or_else(|| panic!("the line of a started build: {line:?}"))
     }
 }
 
@@ -952,4 +976,49 @@ async fn b13_a_restart_keeps_the_time_since_a_build_is_unnamed() {
     assert_eq!(builds.sweep(world.clock.now_ms()).await.unwrap(), vec![old], "keepDays after the first time it was unnamed");
     assert_eq!(world.build_dirs(), [new.to_string()].into_iter().collect(), "the named build stays");
     assert_eq!(world.store.unnamed_builds().await.unwrap(), std::collections::BTreeMap::new(), "no record of a deleted build");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D3: no child outlives its owner (ruling 57, checklist 76).
+
+/// B17: a build whose run is cancelled while it waits at its gate (its caller goes away) is killed at once, in both
+/// modes. The fake build ignores SIGTERM, so the stop of the dropped handle alone (SIGTERM, then SIGKILL after 15 s on
+/// the test clock, which does not move) does not end it: only the kill of the cancel does.
+#[tokio::test]
+async fn b17_a_cancelled_build_is_killed() {
+    for mode in [Mode::Direct, Mode::Helper] {
+        let mut world = World::start(Setup::new(mode)).await;
+        world.org("acme").await;
+        let _gate = world.gate("acme");
+        let mut started = world.started("acme");
+        std::fs::write(world.gates.join("ignore-term-acme"), "").unwrap();
+        let (builds, store, app) = (world.builds.clone(), world.store.clone(), world.app.clone());
+        let task = ferrobase_spawn::spawn(async move { build_of(&builds, &store, &app, "acme").await });
+        let pid = started.wait().await;
+        task.abort();
+        world.exited(pid).await;
+        assert!(group_gone(pid), "{mode:?}: the process group of the cancelled build is gone");
+    }
+}
+
+/// B18: the end of the runtime with the router objects (a test that ends or panics while a build waits at its gate, or
+/// a router that ends with no stop) kills the build, in both modes: the task of the child owns it. The test holds the
+/// gate open (no line, no end of the FIFO), so the build never ends by itself. This is how B7 left a build of `a2`
+/// behind when it failed while that build waited.
+#[test]
+fn b18_the_end_of_the_runtime_kills_a_live_build() {
+    for mode in [Mode::Direct, Mode::Helper] {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (pid, _gate) = runtime.block_on(async {
+            let world = World::start(Setup::new(mode)).await;
+            world.org("acme").await;
+            let gate = fifo(&world.gates.join("acme"));
+            let mut started = world.started("acme");
+            let (builds, store, app) = (world.builds.clone(), world.store.clone(), world.app.clone());
+            drop(ferrobase_spawn::spawn(async move { build_of(&builds, &store, &app, "acme").await }));
+            (started.wait().await, gate)
+        });
+        drop(runtime);
+        wait_child_gone(pid);
+    }
 }

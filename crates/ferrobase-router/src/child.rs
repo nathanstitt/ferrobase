@@ -416,6 +416,37 @@ fn send(pid: u32, sig: Sig, cgroup: Option<&Cgroup>) {
     }
 }
 
+/// The kill of a child that its task did not reap (plan 9-2, D3; ruling 57): the task of a child owns it, so a drop of
+/// that task before the wait (an abort, or the end of the runtime with the router objects) kills the process group of
+/// the child, and writes `cgroup.kill` of its cgroup, in a synchronous step. Before the wait the child is not reaped,
+/// so its pid, the id of its group, cannot go to another process (the latch of [`GroupWatch`] is for the time after
+/// the wait). A child that the task reaped is never signalled here.
+struct Unreaped {
+    /// The pid of the child: the id of its process group.
+    pid: u32,
+    /// Its cgroup, which the end of the child takes after the wait.
+    cgroup: Option<Cgroup>,
+    /// False after the wait.
+    armed: bool,
+}
+
+impl Unreaped {
+    /// The wait reaped the child: no kill at the drop. Gives the cgroup to the end of the child.
+    fn reaped(mut self) -> Option<Cgroup> {
+        self.armed = false;
+        self.cgroup.take()
+    }
+}
+
+impl Drop for Unreaped {
+    fn drop(&mut self) {
+        if self.armed {
+            tracing::warn!(pid = self.pid, "the task of a live child ended before its wait; the child is killed");
+            send(self.pid, Sig::Kill, self.cgroup.as_ref());
+        }
+    }
+}
+
 /// Starts the child of `spec`, in `cgroup` when given (the pid goes to `cgroup.procs` before this returns). `on_free`
 /// releases its slot and `on_exit` removes its table entry: this function calls each of them once on each path, also
 /// when it gives an error, and never before the end of what the child left (fix round 2, N4). `fault` is a test seam.
@@ -497,6 +528,8 @@ pub(crate) fn start(
     let (exit_tx, exit) = oneshot::channel();
     let (control, mut commands) = mpsc::unbounded_channel();
     let relay = ferrobase_spawn::spawn(lines::relay(stdout, stderr, lines_tx, Arc::clone(&timer)));
+    // Made out of the task and moved into it: a task that the runtime drops before its first poll kills the child too.
+    let unreaped = Unreaped { pid, cgroup, armed: true };
     ferrobase_spawn::spawn(async move {
         let mut kill_at: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = None;
         let mut listening = true;
@@ -505,11 +538,11 @@ pub(crate) fn start(
                 status = child.wait() => break status,
                 command = commands.recv(), if listening => match command {
                     Some(ChildCmd::Signal(sig, done)) => {
-                        send(pid, sig, cgroup.as_ref());
+                        send(pid, sig, unreaped.cgroup.as_ref());
                         let _ = done.send(true);
                     }
                     Some(ChildCmd::Stop) if kill_at.is_none() => {
-                        send(pid, Sig::Term, cgroup.as_ref());
+                        send(pid, Sig::Term, unreaped.cgroup.as_ref());
                         kill_at = Some(timer.sleep(KILL_AFTER));
                         let _ = events.send(RunEvent::Termed { pid });
                     }
@@ -517,11 +550,13 @@ pub(crate) fn start(
                     None => listening = false,
                 },
                 () = async { if let Some(wait) = kill_at.as_mut() { wait.await } else { std::future::pending().await } } => {
-                    send(pid, Sig::Kill, cgroup.as_ref());
+                    send(pid, Sig::Kill, unreaped.cgroup.as_ref());
                     kill_at = Some(Box::pin(std::future::pending()));
                 }
             }
         };
+        // After the wait (also one that failed: then it is not known if the pid is free) the guard never signals.
+        let cgroup = unreaped.reaped();
         // After the wait no signal of a request goes out any more; only the end of what the child left.
         drop(commands);
         let exit = match status {

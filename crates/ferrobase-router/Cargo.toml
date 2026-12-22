@@ -65,6 +65,8 @@ ferrobase-testlog = { path = "../ferrobase-testlog" }
 # `tests/admin.rs`: the `TestClock` of the request limit and `HANG_GUARD` (a dev-dependency only, ruling 54: it pulls in
 # `ferrobase-js`).
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+# `tests/common`: `waitpid` of a child that the end of a runtime must kill (D3).
+nix = { version = "=0.30.1", default-features = false, features = ["process"] }
 
 [[test]]
 name = "integration"
