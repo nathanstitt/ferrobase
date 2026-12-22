@@ -133,6 +133,44 @@ pub struct ApiTokenView {
     pub last_used_at: Option<i64>,
 }
 
+/// The answer of R55: the API token of the request and its user. It never holds the token text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenCurrent {
+    /// The user of the token.
+    pub user: TokenUser,
+    /// The token.
+    pub token: TokenInfo,
+}
+
+/// The user of [`TokenCurrent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUser {
+    /// The user id.
+    pub id: String,
+    /// The email; `None` for a user with no email.
+    pub email: Option<String>,
+}
+
+/// The token of [`TokenCurrent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenInfo {
+    /// The id.
+    pub id: String,
+    /// The name.
+    pub name: String,
+    /// The kind of the row: `personal`.
+    pub kind: String,
+    /// The scopes, in the order `read`, `write`, `admin`.
+    pub scopes: Vec<&'static str>,
+    /// When it was made, in milliseconds.
+    pub created_at: i64,
+    /// The end, in milliseconds; `None` for "never".
+    pub expires_at: Option<i64>,
+}
+
 /// Which tokens of a user a revoke ends.
 #[derive(Debug, Clone, Copy)]
 pub enum WhichToken<'a> {
@@ -156,6 +194,11 @@ fn invalid_scope(message: &str) -> AuthError {
 
 fn invalid_request(message: impl Into<String>) -> AuthError {
     AuthError::new("invalid_request", 400, message)
+}
+
+/// The token of the request ended (revoked or expired) after its check: R55 and R56 answer as the check would.
+fn token_ended() -> AuthError {
+    AuthError::new("invalid_token", 401, "the API token is not valid")
 }
 
 /// A new token id: 12 characters of `[a-z0-9]`, each from a random byte by rejection (a byte at or above 252 is drawn
@@ -432,6 +475,57 @@ impl Auth {
             self.sockets.end_api_token(id);
         }
         Ok(revoked.len())
+    }
+
+    /// R55: the API token of `caller` (its id is `caller.session`) and its user, when the token is live.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_token` (the token ended), `storage`.
+    pub fn api_token_current(&self, caller: &Caller) -> AuthResult<TokenCurrent> {
+        let (id, user, now) = (caller.session.clone(), caller.user.to_string(), self.timer.now_ms());
+        let found = self
+            .db
+            .auth_read(move |conn| {
+                conn.query_row(
+                    "SELECT t.id, t.name, t.kind, t.scopes, t.created_at, t.expires_at, u.id, u.email \
+                     FROM _api_tokens t JOIN users u ON u.id = t.user \
+                     WHERE t.id = ?1 AND t.user = ?2 AND t.kind = 'personal' AND t.revoked_at IS NULL \
+                     AND (t.expires_at IS NULL OR t.expires_at > ?3)",
+                    params![id, user, now],
+                    |row| {
+                        let scopes: String = row.get(3)?;
+                        Ok(TokenCurrent {
+                            user: TokenUser { id: row.get(6)?, email: row.get(7)? },
+                            token: TokenInfo {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                kind: row.get(2)?,
+                                scopes: scopes_of(&scopes).names(),
+                                created_at: row.get(4)?,
+                                expires_at: row.get(5)?,
+                            },
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(storage)?;
+        found.ok_or_else(token_ended)
+    }
+
+    /// R56: the revoke of the API token of `caller` only, with the event `api_token.revoked`; its sockets close with
+    /// 4003.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_token` (the token ended), `storage`.
+    pub fn api_token_revoke_current(&self, caller: &Caller) -> AuthResult<()> {
+        let actor = self.api_token_actor(caller)?.ok_or_else(token_ended)?;
+        if self.api_token_revoke(&caller.user, WhichToken::One(&caller.session), &actor)? == 0 {
+            return Err(token_ended());
+        }
+        Ok(())
     }
 
     /// R29 (spec 22): the live tokens of `user` (not revoked, not expired), in the order of their start. No secret.

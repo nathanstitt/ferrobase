@@ -54,6 +54,9 @@ pub enum ApiTokenUse {
     Read,
     /// An API token with the scope `admin` passes.
     Admin,
+    /// An API token with any scope passes; a session is refused by the route (R55, R56: the routes of the token
+    /// itself). App passwords, sessions and impersonation do not use it.
+    AnyScope,
 }
 
 /// One route of spec 12. The tests read [`ROUTES`] to cover each route.
@@ -90,7 +93,7 @@ impl RouteInfo {
 
 /// The check of an API token with `scopes` on the route `route` (an id of [`ROUTES`]; spec 12.7, 22): `not_allowed`
 /// where the route's `api_token` column is `No` (or for an unknown id), `insufficient_scope` when the token lacks the
-/// scope that the column names.
+/// scope that the column names. Each scope passes where the column is `AnyScope`.
 ///
 /// # Errors
 ///
@@ -101,6 +104,7 @@ pub(crate) fn api_token_allows(route: &str, scopes: ferrobase_sync::auth::Scopes
         ApiTokenUse::No => return Err(AuthError::new("not_allowed", 403, "an API token cannot call this route")),
         ApiTokenUse::Read => (scopes.read, "read"),
         ApiTokenUse::Admin => (scopes.admin, "admin"),
+        ApiTokenUse::AnyScope => return Ok(()),
     };
     if has {
         Ok(())
@@ -678,6 +682,28 @@ pub static ROUTES: &[RouteInfo] = &[
         impersonation: false,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
+    },
+    // R55 and R56 (remote-cli plan, rulings 15-17): an API token describes and revokes itself, with any scope. A
+    // session is refused (`not_allowed`): the routes are for API tokens only.
+    RouteInfo {
+        id: "R55",
+        method: Method::GET,
+        path: "/tokens/current",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::AnyScope,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R56",
+        method: Method::DELETE,
+        path: "/tokens/current",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::AnyScope,
+        step_up: StepUp::No,
     },
 ];
 

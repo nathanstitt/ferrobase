@@ -544,6 +544,8 @@ async fn odd_inputs_get_a_code() {
         ("R37", "POST".to_string(), "/oauth/exchange", RouteAuth::None, LimitClass::T),
         ("R38", "DELETE".to_string(), "/identities/{id}", RouteAuth::Step, LimitClass::G),
         ("R54", "POST".to_string(), "/app-passwords", RouteAuth::Step, LimitClass::G),
+        ("R55", "GET".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
+        ("R56", "DELETE".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }

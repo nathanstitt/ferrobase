@@ -1,6 +1,7 @@
 //! The API token routes of spec 12.5 (plan Task 28): R29 (`GET /tokens`), R30 (`POST /tokens`, with step-up), R31
 //! (`DELETE /tokens/{id}`) and R32 (`POST /tokens/revoke-all`). An API token calls none of them (spec 22: a token
-//! cannot make a token).
+//! cannot make a token). R55 (`GET /tokens/current`) and R56 (`DELETE /tokens/current`) are for an API token only: it
+//! describes and revokes itself, with any scope (remote-cli plan, rulings 15-17).
 use axum::{
     Json, Router,
     extract::{FromRequestParts, Path, State},
@@ -26,7 +27,31 @@ pub(crate) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/tokens", get(list).post(create))
         .route("/tokens/revoke-all", post(revoke_all))
+        .route("/tokens/current", get(current).delete(revoke_current))
         .route("/tokens/{id}", delete(revoke))
+}
+
+/// The caller of R55 or R56: an API token only. A session is `not_allowed` (remote-cli ruling 15).
+async fn token_caller(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<Caller> {
+    let caller = caller(state, bearer, route).await?;
+    if caller.scopes.is_none() {
+        return Err(AuthError::new("not_allowed", 403, "this route describes an API token"));
+    }
+    Ok(caller)
+}
+
+/// R55: the API token of the request and its user, with no secret.
+async fn current(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
+    let caller = token_caller(&state, &bearer, "R55").await?;
+    let current = state.auth.blocking(move |auth| auth.api_token_current(&caller)).await?;
+    Ok(Json(current).into_response())
+}
+
+/// R56: the revoke of the API token of the request. It names no id, so a token revokes only itself.
+async fn revoke_current(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
+    let caller = token_caller(&state, &bearer, "R56").await?;
+    state.auth.blocking(move |auth| auth.api_token_revoke_current(&caller)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// A token id of the path (`/tokens/{id}`): 12 characters of `[a-z0-9]`. Another text is `invalid_request`.

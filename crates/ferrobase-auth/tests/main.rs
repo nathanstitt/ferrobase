@@ -52,6 +52,7 @@ mod sign_in;
 mod socket;
 mod stepup;
 mod tls_store;
+mod token_current;
 mod totp;
 mod trim;
 mod whole;
