@@ -426,13 +426,15 @@ fn setup_invite_and_create_user_make_users_with_extra_fields() {
     assert_eq!(level_of(data.path(), "invited@example.test"), Some(1), "an invite");
 
     let fresh = ferrobase_testlog::private_tempdir();
-    let mut child = crate::common::serve_command(app.path(), fresh.path())
+    let child = crate::common::serve_command(app.path(), fresh.path())
         .args(settings)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("serve");
-    let (token, url) = setup_token(&mut child);
+    // The guard stops the server (SIGTERM) when the test ends, also on a failed assert.
+    let mut server = crate::common::Server { child, url: String::new() };
+    let (token, url) = setup_token(&mut server.child);
     let body = json!({"token": token, "id": test_id("owner"), "email": "owner@example.test", "name": "Owner", "password": PASSWORD});
     let answer = ureq::post(&format!("{url}/api/auth/setup")).set("Content-Type", "application/json").send_string(&body.to_string());
     let status = match answer {
@@ -442,6 +444,5 @@ fn setup_invite_and_create_user_make_users_with_extra_fields() {
     };
     assert_eq!(status, 200);
     assert_eq!(level_of(fresh.path(), "owner@example.test"), Some(1), "the first-owner setup");
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(server);
 }

@@ -510,8 +510,10 @@ pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Res
         let stdout = if json {
             document(&json!({"status": "ok"}))
         } else {
-            // The app is named only when it has a `users.ts` or a file, so that an app with neither has the text of before.
-            let named = |owner: &&PackageName| !owner.is_app() || app_has_files || !schema.app_user_fields().is_empty();
+            // The app is named when it was asked for, or when it has a `users.ts` or a file, so that an app with neither has
+            // the text of before.
+            let asked = package == Some(APP_PACKAGE);
+            let named = |owner: &&PackageName| !owner.is_app() || asked || app_has_files || !schema.app_user_fields().is_empty();
             let names: Vec<&str> = owners_checked.iter().filter(named).map(PackageName::as_str).collect();
             format!("the migrations match the schema: {}\n", if names.is_empty() { "no packages".to_string() } else { names.join(", ") })
         };

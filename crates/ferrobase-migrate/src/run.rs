@@ -1115,9 +1115,9 @@ fn builtin_core(packages: &[PackageMigrations]) -> Result<Option<Core>, RunError
 
 /// The lower-case column names of `users`; none when the table does not exist.
 fn users_columns_of(conn: &Connection) -> Result<BTreeSet<String>, RunError> {
-    conn.prepare(r#"PRAGMA table_info("users")"#)
+    conn.prepare("SELECT name FROM pragma_table_info(?1)")
         .and_then(|mut statement| {
-            statement.query_map([], |row| row.get::<_, String>(1)).and_then(|rows| {
+            statement.query_map([USERS_TABLE], |row| row.get::<_, String>(0)).and_then(|rows| {
                 rows.map(|name| name.map(|name| name.to_ascii_lowercase())).collect::<rusqlite::Result<BTreeSet<String>>>()
             })
         })
@@ -1243,9 +1243,9 @@ fn first_violation(
 ) -> Option<RunError> {
     // An app file adds and drops the extra fields of `users.ts`: it changes the table row of `users` and nothing else.
     if package.is_app() {
-        let other = changed
-            .iter()
-            .find(|(row, change)| !(*change == Change::Changed && !row.temp && row.kind == "table" && plain_name(&row.name) == "users"));
+        let other = changed.iter().find(|(row, change)| {
+            !(*change == Change::Changed && !row.temp && row.kind == "table" && plain_name(&row.name) == USERS_TABLE)
+        });
         return other.map(|(row, _)| RunError::AppFileRefused {
             file: file.to_string(),
             reason: format!("it changes the {} {}, not only the table users", row.kind, row.name),

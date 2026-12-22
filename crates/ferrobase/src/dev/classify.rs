@@ -728,6 +728,12 @@ mod tests {
         let got = classify(&layout(), &FileChange { path: path_of("Packages/notes/Schema.ts"), kind: ChangeKind::Update });
         let expected = if cfg!(target_os = "macos") { classes("server web style") } else { classes("web") };
         assert_eq!(got, expected);
+        let got = classify(&layout(), &FileChange { path: path_of("Users.ts"), kind: ChangeKind::Update });
+        let expected = if cfg!(target_os = "macos") { classes("server web") } else { classes("web") };
+        assert_eq!(got, expected);
+        let got = classify(&layout(), &FileChange { path: path_of("Migrations/0001_x.sql"), kind: ChangeKind::Create });
+        let expected = if cfg!(target_os = "macos") { classes("server") } else { classes("web") };
+        assert_eq!(got, expected);
     }
 
     /// A file of a linked package or of a companion root can be a module under its real path or under its path through the

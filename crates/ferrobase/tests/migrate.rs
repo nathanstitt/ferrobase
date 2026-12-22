@@ -1154,6 +1154,10 @@ fn listed_packages(status: &Value) -> Vec<String> {
 #[test]
 fn check_names_the_app_command_for_a_new_users_field() {
     let app = example_copy();
+    // Asked for by name, the app is named also when it has no `users.ts` and no file.
+    let empty = migrate("check", app.path(), &["--package", "app"]);
+    empty.assert_code(0);
+    assert_eq!(empty.stdout, "the migrations match the schema: app\n");
     write_users_ts(app.path(), NICKNAME);
     let checked = migrate("check", app.path(), &[]);
     checked.assert_code(1);
@@ -1203,6 +1207,20 @@ fn a_removed_users_field_needs_allow_drop() {
     assert!(down.contains(r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT"#), "{file}");
     migrate("check", app.path(), &[]).assert_code(0);
 
+    // Both files run on a real database; the down of the drop adds the column back with its old definition.
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let columns = users_columns(data.path());
+    assert!(columns.contains(&"title".to_string()) && !columns.contains(&"nickname".to_string()), "{columns:?}");
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "app", "--to", "0001_fields"]);
+    down.assert_code(0);
+    assert_eq!(down.stdout, "reversed app/0002_drop.sql\n");
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let nickname: String =
+        conn.query_row("SELECT type FROM pragma_table_info('users') WHERE name = 'nickname'", [], |row| row.get(0)).unwrap();
+    assert_eq!(nickname, "TEXT");
+    drop(conn);
+
     write_users_ts(
         app.path(),
         "import { int } from '@ferrobase/client/schema'\nexport default extendUsers({ fields: { title: int() }, fieldRules: { title: { read: () => and() } } })\n",
@@ -1226,14 +1244,19 @@ fn down_of_an_app_field_keeps_the_auth_triggers() {
         let names: Vec<String> = statement.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
         names.into_iter().filter(|name| ferrobase_auth::schema::PRIVATE_OBJECTS.contains(&name.as_str())).collect()
     };
+    // The private triggers on `users` are those whose names start with `users_`; each of them is there.
+    let mut expected: Vec<String> =
+        ferrobase_auth::schema::PRIVATE_OBJECTS.iter().filter(|name| name.starts_with("users_")).map(ToString::to_string).collect();
+    expected.sort();
+    assert!(!expected.is_empty());
     let before = triggers(data.path());
-    assert!(!before.is_empty(), "the server made the auth triggers on users");
+    assert_eq!(before, expected, "the server made each auth trigger on users");
     assert!(users_columns(data.path()).contains(&"nickname".to_string()));
 
     let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "app", "--to", "none"]);
     down.assert_code(0);
     assert_eq!(down.stdout, "reversed app/0001_nickname.sql\n");
-    assert_eq!(triggers(data.path()), before, "the auth triggers on users are kept");
+    assert_eq!(triggers(data.path()), expected, "the auth triggers on users are kept");
     let columns = users_columns(data.path());
     assert!(!columns.contains(&"nickname".to_string()) && columns.contains(&"role".to_string()), "{columns:?}");
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
