@@ -183,12 +183,23 @@ mod tests {
         assert!(!filled.contains(MANAGER_ROLES_MARKER), "{filled}");
     }
 
-    /// M2: the twin of M1 with no marker.
+    /// M1 with no manager roles (the print of `migrate.rs` fills so): the marker becomes an empty list.
+    #[test]
+    fn a_package_marker_is_filled_with_no_roles() {
+        let text = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}"#);
+        let filled = fill_package_manager_roles(&text, &[]).expect("the marker is in its place");
+        let expected = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":[]}}}]}"#);
+        assert_eq!(json(&filled), json(&expected));
+        assert!(filled.contains(r#""_in":[]"#), "{filled}");
+        assert!(!filled.contains(MANAGER_ROLES_MARKER), "{filled}");
+    }
+
+    /// M2: the twin of M1 with no marker. The text comes back byte for byte.
     #[test]
     fn no_marker_is_no_change() {
         let text = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":["owner"]}}}]}"#);
         let filled = fill_package_manager_roles(&text, &roles()).expect("a package schema with no marker is permitted");
-        assert_eq!(json(&filled), json(&text));
+        assert_eq!(filled, text);
     }
 
     /// M3.
