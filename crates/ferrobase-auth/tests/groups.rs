@@ -20,7 +20,7 @@ fn groups() -> CollectionName {
 }
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).expect("the core schema");
     schema.validate().expect("valid");
     schema
 }

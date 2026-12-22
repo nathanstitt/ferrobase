@@ -1821,6 +1821,7 @@ dependencies = [
  "anyhow",
  "arcstr",
  "ferrobase-build",
+ "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-react-compiler",
@@ -2258,7 +2259,6 @@ name = "ferrobase-spawn"
 version = "0.0.1"
 dependencies = [
  "ferrobase-testlog",
- "futures-util",
  "tokio",
  "tracing",
  "tracing-subscriber",

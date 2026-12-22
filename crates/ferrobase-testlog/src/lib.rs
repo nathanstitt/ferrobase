@@ -120,6 +120,7 @@ pub fn capture<T>(work: impl FnOnce() -> T) -> (Captured, T) {
 /// default of the thread that awaits, until `work` ends: so a task that `work` spawns on a current-thread runtime
 /// (`#[tokio::test]`) is captured too. On a multi-thread runtime only the threads that carry the context of the work
 /// are captured.
+#[expect(clippy::disallowed_methods, reason = "the default is set for the whole await")]
 pub async fn capture_async<T>(work: impl Future<Output = T>) -> (Captured, T) {
     let (log, dispatch) = new_capture();
     let result = {
@@ -169,6 +170,34 @@ impl Capturing {
     pub fn named(&self, name: &str) -> Vec<Event> {
         self.all().into_iter().filter(|event| event.is(name)).collect()
     }
+
+    /// The spans that the capture closes, also after the drop of the capture.
+    #[must_use]
+    pub fn closes(&self) -> Closes {
+        self.log.closes.clone()
+    }
+}
+
+/// The names of the spans that a capture closed (`on_close` of its registry), in the order of the closes.
+#[derive(Clone, Default)]
+pub struct Closes(Arc<Mutex<Vec<String>>>);
+
+impl Closes {
+    /// The names, sorted.
+    #[must_use]
+    pub fn sorted(&self) -> Vec<String> {
+        let mut names = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        names.sort();
+        names
+    }
+}
+
+/// A new capture that is the default of no thread: its dispatcher, and the spans that it closes. For a test of which
+/// dispatcher closes a span.
+#[must_use]
+pub fn closing() -> (Dispatch, Closes) {
+    let (log, dispatch) = new_capture();
+    (dispatch, log.closes.clone())
 }
 
 /// The name, the level and the fields of one span, which its events share.
@@ -198,6 +227,7 @@ struct Raw {
 struct Log {
     events: Mutex<Vec<Raw>>,
     spans: Mutex<Vec<SharedSpan>>,
+    closes: Closes,
 }
 
 impl Log {
@@ -282,6 +312,12 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
         let metadata = event.metadata();
         let raw = Raw { level: *metadata.level(), target: metadata.target().to_string(), message, fields, spans };
         self.0.events.lock().unwrap_or_else(PoisonError::into_inner).push(raw);
+    }
+
+    fn on_close(&self, id: Id, context: Context<'_, S>) {
+        if let Some(span) = context.span(&id) {
+            self.0.closes.0.lock().unwrap_or_else(PoisonError::into_inner).push(span.name().to_string());
+        }
     }
 }
 

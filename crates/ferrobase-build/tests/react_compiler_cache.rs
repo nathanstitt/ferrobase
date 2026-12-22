@@ -448,6 +448,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 19: the threads and the blocking tasks of the step start through the span helpers of `ferrobase_log` (plan 9-1,
     // Task 4b).
     (19, "bd4bbbb00877b4fcdbb5e104b77743a91246c4431c062a51b0a0c16bc3aa193f"),
+    // 20: the step reads `ferrobase` of package.json through the `AppKey` registry (fix G).
+    (20, "7f7c23e6b503171bca78e5c5dff874c32fa4709dc57f3ffea30a64b6276dfadb"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

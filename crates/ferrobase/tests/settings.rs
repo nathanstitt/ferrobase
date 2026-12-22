@@ -848,7 +848,10 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
     let (runs, hook_ran) = std::sync::mpsc::channel();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(HookRuns(std::sync::Mutex::new(runs))));
     // Each thread of the runtime (also its blocking threads, where the pool starts) logs to the layer of the test: the
-    // threads of the pool take the dispatcher of the thread that starts them.
+    // threads of the pool take the dispatcher of the thread that starts them. The test thread has it too, until after
+    // the runtime drops (declared first, dropped last): the spawn helpers carry the default of the test thread, and a
+    // span made under one default and closed under another is released through the wrong registry (fix I).
+    let _default = tracing::dispatcher::set_default(&dispatch);
     let thread_dispatch = dispatch.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

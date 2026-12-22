@@ -4,7 +4,7 @@
 
 import { describe, expectTypeOf, it } from 'vitest'
 import type { CollectionHandle, ExpandPath } from '../src/index.ts'
-import { collection, coreSchema, defineSchema, eq, type FieldMap, int, relation, text, user } from '../src/schema.ts'
+import { collection, defineSchema, eq, ferrobaseSchema, type FieldMap, int, relation, text, user } from '../src/schema.ts'
 import big from './fixtures/schema-50.ts'
 import links from './fixtures/schema-50-links.ts'
 
@@ -56,7 +56,7 @@ describe('CollectionHandle', () => {
         expectTypeOf<NameOf<Notes>>().toEqualTypeOf<'notes'>()
         expectTypeOf<NameOf<Comments>>().toEqualTypeOf<'comments'>()
         expectTypeOf<SchemaOf<Notes>>().toEqualTypeOf<typeof definitions>()
-        expectTypeOf<NameOf<typeof coreSchema.users>>().toEqualTypeOf<'users'>()
+        expectTypeOf<NameOf<typeof ferrobaseSchema.users>>().toEqualTypeOf<'users'>()
     })
 
     it('is still assignable to a CollectionHandle with no type arguments', () => {
@@ -119,9 +119,9 @@ describe('ExpandPath', () => {
     it('stops at a core collection: core has only its own relations and no back-relation into a package', () => {
         // `group_members.user` and `app_passwords.user` are relations inside core, so `users` has those
         // back-relations (and what is behind them).
-        expectTypeOf<'group_members_via_user'>().toExtend<ExpandPath<typeof coreSchema.users>>()
-        expectTypeOf<'app_passwords_via_user'>().toExtend<ExpandPath<typeof coreSchema.users>>()
-        expectTypeOf<'user'>().toExtend<ExpandPath<typeof coreSchema.app_passwords>>()
+        expectTypeOf<'group_members_via_user'>().toExtend<ExpandPath<typeof ferrobaseSchema.users>>()
+        expectTypeOf<'app_passwords_via_user'>().toExtend<ExpandPath<typeof ferrobaseSchema.users>>()
+        expectTypeOf<'user'>().toExtend<ExpandPath<typeof ferrobaseSchema.app_passwords>>()
         typeOnly(() => {
             // @ts-expect-error users is core: a back-relation from it cannot name a package collection
             paths(schema.notes, 'owner.notes_via_owner')

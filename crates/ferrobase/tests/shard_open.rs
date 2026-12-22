@@ -765,6 +765,27 @@ fn a_bad_setting_is_invalid_config_and_a_deep_new_data_directory_opens() {
     assert_eq!(shard.org_names(), ["acme"]);
 }
 
+/// Fix G: a mistake in the app's settings (an unknown key of `ferrobase` in package.json, which the auth load refuses)
+/// is `invalid_config` (400) with the key in the message, not `open_failed`. The twin: the shared app opens.
+#[test]
+fn an_unknown_package_json_key_is_invalid_config() {
+    let shard = ShardChild::start(&[]);
+    let app = example_copy();
+    let package_path = app.path().join("package.json");
+    let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&package_path).unwrap()).unwrap();
+    package["ferrobase"]["nope"] = json!(1);
+    std::fs::write(&package_path, package.to_string()).unwrap();
+    let acme = Org::new("acme");
+    let mut bad = acme.body();
+    bad["appDir"] = json!(app.path());
+    let (status, answer) = shard.request("POST", "/shard/open", Some(&bad));
+    assert_eq!((status, code_of(&answer)), (400, "invalid_config"), "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("ferrobase.nope"), "{answer}");
+    let (status, answer) = shard.open(&acme);
+    assert_eq!((status, answer), (200, json!({"opened": true})), "{}", shard.stderr.text());
+}
+
 /// `POST /shard/open` with the raw body `body`.
 fn raw_open(shard: &ShardChild, body: &str) -> (u16, Value) {
     let mut stream = UnixStream::connect(&shard.paths[0]).unwrap();

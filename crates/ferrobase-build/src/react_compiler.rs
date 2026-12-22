@@ -280,13 +280,12 @@ pub(crate) fn setting(app: &Path, option: ReactCompiler) -> Result<Setting, Buil
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let package: serde_json::Value = serde_json::from_str(&text).map_err(|error| config(&format!("not valid JSON: {error}")))?;
-            if let Some(ferrobase) = package.get("ferrobase") {
-                let ferrobase = ferrobase.as_object().ok_or_else(|| config("ferrobase must be an object"))?;
-                match ferrobase.get("reactCompiler") {
-                    None | Some(serde_json::Value::Bool(true)) => {}
-                    Some(serde_json::Value::Bool(false)) => return Ok(Setting::Off("off (package.json)")),
-                    Some(_) => return Err(config("ferrobase.reactCompiler must be true or false")),
-                }
+            match ferrobase_config::app_key(&package, ferrobase_config::AppKey::ReactCompiler)
+                .map_err(|_| config("ferrobase must be an object"))?
+            {
+                None | Some(serde_json::Value::Bool(true)) => {}
+                Some(serde_json::Value::Bool(false)) => return Ok(Setting::Off("off (package.json)")),
+                Some(_) => return Err(config("ferrobase.reactCompiler must be true or false")),
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -1204,21 +1204,16 @@ pub(crate) fn native_app_name(app: &Path) -> Result<(String, Option<Diagnostic>)
         .map_err(|error| BuildError::NativeAppName { reason: format!("cannot be read: {error}") })?;
     let package: serde_json::Value =
         serde_json::from_str(&text).map_err(|error| BuildError::NativeAppName { reason: format!("not valid JSON: {error}") })?;
-    let configured = match package.get("ferrobase") {
+    let configured = match ferrobase_config::app_key(&package, ferrobase_config::AppKey::NativeAppName)
+        .map_err(|_| BuildError::NativeAppName { reason: "ferrobase must be an object".into() })?
+    {
         None => None,
-        Some(config) => {
-            let config = config.as_object().ok_or_else(|| BuildError::NativeAppName { reason: "ferrobase must be an object".into() })?;
-            match config.get("nativeAppName") {
-                None => None,
-                Some(serde_json::Value::String(name)) if !name.is_empty() => Some(name.clone()),
-                Some(_) => {
-                    return Err(BuildError::NativeAppName {
-                        reason:
-                            "ferrobase.nativeAppName must be the app's native.app.name of vite.config.ts, a text of one or more characters"
-                                .into(),
-                    });
-                }
-            }
+        Some(serde_json::Value::String(name)) if !name.is_empty() => Some(name.clone()),
+        Some(_) => {
+            return Err(BuildError::NativeAppName {
+                reason: "ferrobase.nativeAppName must be the app's native.app.name of vite.config.ts, a text of one or more characters"
+                    .into(),
+            });
         }
     };
     if let Some(name) = configured {

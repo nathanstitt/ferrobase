@@ -63,7 +63,7 @@ const PRIVATE_DDL: &str = r#"
 "#;
 
 pub fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), APP).unwrap()).unwrap();
     schema
 }

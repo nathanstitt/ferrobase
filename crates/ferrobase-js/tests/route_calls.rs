@@ -498,6 +498,25 @@ routes.post('/tx/bound', async (request, ctx) => {{
     assert_eq!(body["caller"], json!({ "record": null }), "{body}");
 }
 
+/// Fix L, the table: while a `db.transaction` of the call is open, `ctx.db` and `ctx.admin.db` throw
+/// `unavailable_here` (use `tx`). The twin: after the transaction both read.
+#[test]
+fn db_table_ctx_db_and_admin_db_throw_while_a_transaction_is_open() {
+    let server = server(
+        "routes.get('/inside', async (request, ctx) => {
+    const code = async (view) => { try { return (await view.find('notes/notes', {})).length } catch (error) { return error.code } }
+    const inside = await ctx.admin.db.transaction(async (tx) => ({ db: await code(ctx.db), admin: await code(ctx.admin.db), tx: await code(tx) }))
+    return Response.json({ inside, after: { db: await code(ctx.db), admin: await code(ctx.admin.db) } })
+})",
+    );
+    server.insert("notes/notes", "n1", "bob's note", Some(&bob_id()));
+    let body = json_of(&server, server.route("GET", "/inside", Some(alice())), 200);
+    assert_eq!(
+        body,
+        json!({ "inside": { "db": "unavailable_here", "admin": "unavailable_here", "tx": 1 }, "after": { "db": 0, "admin": 1 } })
+    );
+}
+
 /// R18 (pre-flight B2): a token that cannot write.
 #[test]
 fn a_read_only_scope_refuses_a_write_of_ctx_db_and_passes_a_read() {

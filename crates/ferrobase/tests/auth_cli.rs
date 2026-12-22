@@ -298,6 +298,31 @@ fn cli_refuses_a_data_directory_with_a_cut_restore() {
     assert!(!data.path().join("db").exists(), "the refused command made the database directory");
 }
 
+/// The bytes of the database file and of its WAL (an empty WAL and none are the same state: a read-only open leaves an
+/// empty one).
+fn database_and_wal(data: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let wal = std::fs::read(data.join("db/data.sqlite-wal")).ok().filter(|bytes| !bytes.is_empty());
+    (std::fs::read(data.join("db/data.sqlite")).expect("the database"), wal)
+}
+
+/// A data directory that an older Ferrobase made (its built-in package was named `core`): an auth command with no server
+/// stops with `ledger_old_builtin_name` before the database opens, and no byte of the database changes.
+#[test]
+fn cli_refuses_an_old_data_directory_and_changes_nothing() {
+    let data = ferrobase_testlog::private_tempdir();
+    create(data.path(), "alice@example.test", "member");
+    let conn = ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .expect("the database");
+    conn.execute("UPDATE _migrations SET package = 'core' WHERE package = 'ferrobase'", []).expect("the old ledger");
+    drop(conn);
+    let before = database_and_wal(data.path());
+    let output = auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], "");
+    assert_ne!(output.status.code(), Some(0), "the command must fail");
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(text.contains("ledger_old_builtin_name"), "{text}");
+    assert!(database_and_wal(data.path()) == before, "the refused command changed the database");
+}
+
 /// Spec 26.3 (N7): `create-user` with the same values is success; other values are an error with no change.
 #[test]
 fn cli_create_user_is_idempotent() {

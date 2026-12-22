@@ -511,7 +511,7 @@ mod tests {
             let dir = self.root.join(number.to_string());
             Box::pin(async move {
                 std::fs::create_dir_all(&dir).unwrap();
-                let server = Bundle::single(ferrobase_data::PackageName::core(), "", None, number.to_string());
+                let server = Bundle::single(ferrobase_data::PackageName::builtin(), "", None, number.to_string());
                 Ok(Candidate {
                     build_id: number.to_string(),
                     client_build_id: String::new(),

@@ -26,7 +26,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{PackageName, Schema, connection, table_owner};
+use ferrobase_data::{BUILTIN_PACKAGE, PackageName, Schema, connection, table_owner};
 use ferrobase_js::PoolDataSteps;
 use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, SkipDataSteps, compare, down_in,
@@ -136,9 +136,9 @@ fn refuse_rust(name: &str, rust: &ferrobase_packages::rust_package::RustPackages
 }
 
 fn refuse_core(name: &str) -> anyhow::Result<()> {
-    if name == PackageName::core().as_str() {
+    if name == BUILTIN_PACKAGE {
         bail!(
-            "the migrations of the core package are embedded in the ferrobase binary and cannot be changed with this command; name a package of the app"
+            "the migrations of the built-in package {BUILTIN_PACKAGE} are embedded in the ferrobase binary and cannot be changed with this command; name a package of the app"
         );
     }
     Ok(())
@@ -529,7 +529,8 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
             for package in &packages {
                 all.push(migrations_of(package)?);
             }
-            let order = std::iter::once("core").chain(packages.iter().map(|package| package.name.as_str())).map(str::to_string).collect();
+            let order =
+                std::iter::once(BUILTIN_PACKAGE).chain(packages.iter().map(|package| package.name.as_str())).map(str::to_string).collect();
             (Some::<Vec<String>>(order), Vec::new())
         }
         Err(error) => {
@@ -629,6 +630,9 @@ async fn refuse_while_required(
     package: &Package,
     rust: &ferrobase_packages::rust_package::RustPackages,
 ) -> anyhow::Result<()> {
+    // A ledger of an older Ferrobase names its built-in package `core`: the loop below would read that as a package whose
+    // manifest is gone, and refuse with `package_required_by`. The one clear refusal comes first.
+    ferrobase_migrate::refuse_old_builtin_ledger(conn).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
     let has_ledger =
         conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_migrations')", [], |row| row.get::<_, bool>(0))?;
     if !has_ledger {
@@ -638,7 +642,7 @@ async fn refuse_while_required(
         .prepare("SELECT DISTINCT package FROM _migrations ORDER BY package")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    for name in applied.iter().filter(|name| name.as_str() != package.name.as_str() && name.as_str() != "core") {
+    for name in applied.iter().filter(|name| name.as_str() != package.name.as_str() && name.as_str() != BUILTIN_PACKAGE) {
         let manifest = match rust.find(name) {
             Some(found) => ferrobase_packages::rust::compile_rust(found.decl())?,
             None => match find_one_package(app, name).await {

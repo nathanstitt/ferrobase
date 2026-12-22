@@ -1129,7 +1129,7 @@ fn open_database_with(
     let managers = patch.flags.iter().rev().find(|(key, _)| key == "auth.managerRoles").map_or("", |(_, value)| value.as_str());
     let roles: Vec<String> = managers.split(',').map(str::trim).filter(|role| !role.is_empty()).map(|role| format!("\"{role}\"")).collect();
     let core = CORE_SCHEMA.replace("\"$managerRoles\"", &roles.join(","));
-    let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("the core schema");
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).expect("the core schema");
     // One app collection that each signed-in user writes, for the tests of the writes of a socket (the commit marks of
     // impersonation, spec 21): `demo/notes` with a text `title` and rules that allow each user. A patch can give the
     // schema of the package `demo` (or of the package that it names) instead.

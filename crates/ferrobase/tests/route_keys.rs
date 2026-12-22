@@ -70,7 +70,7 @@ struct Scene {
 
 impl Scene {
     async fn on(built: &Built, auth: TestAuth) -> Scene {
-        let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &built.schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
             write_runtimes: 2,

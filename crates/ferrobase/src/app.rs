@@ -579,7 +579,8 @@ fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Name
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
     let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
-    let Some(packages) = json.get("ferrobase").and_then(|ferrobase| ferrobase.get("packages")) else {
+    // A `ferrobase` that is not an object names no package here; the auth load of the start refuses it.
+    let Ok(Some(packages)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::Packages) else {
         return Ok(Named::default());
     };
     let refuse = |code: &'static str, package: &str, message: String| {
@@ -949,7 +950,7 @@ mod tests {
         assert_ne!(version(&none), version(&owners));
         assert_eq!(version(&owners), version(&again));
         // The hashed core text is the one with the roles filled in.
-        assert_eq!(owners.compiled, [("core".to_string(), compiled_schema(&managers).expect("filled"))]);
+        assert_eq!(owners.compiled, [("ferrobase".to_string(), compiled_schema(&managers).expect("filled"))]);
         assert!(!owners.compiled[0].1.contains(MANAGER_ROLES_MARKER));
     }
 

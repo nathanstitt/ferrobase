@@ -431,7 +431,7 @@ mod tests {
                 "search": {{ "fields": ["title", "body"], "analyzer": "words", "prefixIndex": true }}
             }} }} }}"#
         );
-        let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("core");
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).expect("core");
         schema.merge(Schema::from_compiled(&PackageName::parse("demo").expect("package"), &app).expect("app")).expect("merge");
         schema.validate().expect("valid");
         let index = schema.collections[&notes()].search.clone().expect("index");

@@ -21,7 +21,7 @@ fn package(text: &str, files: Vec<MigrationFile>) -> PackageMigrations {
 }
 
 fn empty_core() -> PackageMigrations {
-    PackageMigrations { package: PackageName::core(), files: Vec::new(), private_tables: None }
+    PackageMigrations { package: PackageName::builtin(), files: Vec::new(), private_tables: None }
 }
 
 fn open() -> Connection {
@@ -109,6 +109,24 @@ fn demo_applied() -> Connection {
     let mut conn = open();
     up(&mut conn, &[package("demo", vec![demo_one(), demo_two()])]).expect("up");
     conn
+}
+
+/// A ledger of an older Ferrobase (package rows, no row of the built-in `ferrobase`) and a built-in set with a file: the
+/// operation is refused with `ledger_old_builtin_name`, and the rollback leaves the ledger and the schema as they were.
+#[test]
+fn an_old_ledger_is_refused_with_a_built_in_set_that_has_files() {
+    let mut conn = demo_applied();
+    let before = fingerprint(&conn);
+    let builtin = PackageMigrations {
+        package: PackageName::builtin(),
+        files: vec![file("0001_init.sql", "CREATE TABLE builtin_marker (id TEXT PRIMARY KEY) STRICT;", Some("DROP TABLE builtin_marker;"))],
+        private_tables: None,
+    };
+    let ups = [package("demo", vec![demo_one(), demo_two()]), package("extra", vec![extra_one()])];
+    let work = OperationWork { downs: Vec::new(), uninstall: Vec::new(), ups: &ups, expected: ledger(&conn).expect("ledger") };
+    let error = run_operation(&mut conn, &work, &mut SkipDataSteps, &builtin, &mut |_| Ok(()), &mut |_| Ok(())).expect_err("refused");
+    assert_eq!(error.code(), "ledger_old_builtin_name", "{error}");
+    assert_eq!(fingerprint(&conn), before, "the rollback left the ledger and the schema as they were");
 }
 
 #[test]

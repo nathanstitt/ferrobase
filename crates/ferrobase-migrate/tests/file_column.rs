@@ -19,7 +19,7 @@ fn notes(fields: &str) -> Schema {
     let compiled = |package: &PackageName, body: &str| {
         Schema::from_compiled(package, &format!(r#"{{"formatVersion":6,"collections":{{{body}}}}}"#)).expect("schema")
     };
-    let mut schema = compiled(&PackageName::core(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
+    let mut schema = compiled(&PackageName::builtin(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     schema.merge(compiled(&package(), &format!(r#""notes":{{"fields":{{{fields}}},"indexes":[],{NO_RULES}}}"#))).expect("merge");
     schema.validate().expect("valid");
     schema

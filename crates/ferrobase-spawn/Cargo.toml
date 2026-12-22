@@ -12,8 +12,6 @@ description = "The spawn helpers: each task and thread that our code starts keep
 [dependencies]
 tracing.workspace = true
 tokio.workspace = true
-# `Either`: the future of `carry`, with or without a dispatch of the caller.
-futures-util.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

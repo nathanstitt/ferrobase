@@ -104,6 +104,22 @@ fn s3_the_keys_are_the_ones_of_the_fixture() {
     assert_eq!(table, expected, "the lines of fixtures/keys.txt are in key order");
 }
 
+/// Fix G: the layers read `package.json` only below a top key of the one list, so the section of each key that
+/// `package.json` may set is a key of the list.
+#[test]
+fn each_section_of_a_start_key_is_an_app_key() {
+    let listed: std::collections::BTreeSet<&str> = ferrobase_config::AppKey::ALL.iter().map(|key| key.name()).collect();
+    for registry in [serve_settings::registry().unwrap(), serve_settings::dev_registry().unwrap()] {
+        let sections: std::collections::BTreeSet<&str> = registry
+            .keys()
+            .filter(|info| info.place == ferrobase_config::Place::Start)
+            .filter_map(|info| info.key.split('.').next())
+            .collect();
+        let missing: Vec<&&str> = sections.difference(&listed).collect();
+        assert!(missing.is_empty(), "the sections {missing:?} are not keys of AppKey::ALL");
+    }
+}
+
 /// The keys of the S3 store resolve with their defaults; a `files.s3.*` key with the local store is noted.
 #[test]
 fn s13_the_keys_of_the_store() {

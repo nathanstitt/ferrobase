@@ -712,6 +712,9 @@ async fn plan_inner(
         let conn = super::record::read_only(data).map_err(internal)?.ok_or_else(|| {
             OpRefused::new("no_database", format!("the data directory {} has no database: start `ferrobase serve` once", data.display()))
         })?;
+        // A ledger of an older Ferrobase (its built-in package was named `core`) is refused in the plan: the operation row,
+        // the fetch, the build and the open of the run all come before the runner's own check.
+        ferrobase_migrate::refuse_old_builtin_ledger(&conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
         let rows = ferrobase_data::packages::rows_on(&conn).map_err(|error| internal(error.into()))?;
         let ledger = ferrobase_migrate::ledger(&conn).map_err(|error| OpRefused::new(error.code(), error.to_string()))?;
         Ok::<_, OpRefused>((rows, ledger))

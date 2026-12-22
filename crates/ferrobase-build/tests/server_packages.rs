@@ -252,7 +252,7 @@ async fn a_package_with_no_server_code_gets_an_empty_entry() {
 async fn a_package_name_that_breaks_the_grammar_is_refused_at_input() {
     let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX)]);
     let notes = dir.path().join("packages/notes");
-    for bad in ["Notes", "no tes", "notes/../x", "app", "core", "", "9notes", "a\"b"] {
+    for bad in ["Notes", "no tes", "notes/../x", "app", "ferrobase", "", "9notes", "a\"b"] {
         let input = ServerPackageInput {
             name: bad,
             dir: &notes,

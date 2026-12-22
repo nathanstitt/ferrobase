@@ -492,7 +492,7 @@ impl AuthScene {
         let schema_json = server_code::compiled_schema(app.path()).await;
         let patch = ferrobase_auth::test_support::SettingsPatch::default().app_package_schema("notes", &schema_json);
         let auth = ferrobase_auth::test_support::TestAuth::start(patch).await;
-        let core = Schema::from_compiled(&PackageName::core(), ferrobase_sync::test_support::CORE_SCHEMA);
+        let core = Schema::from_compiled(&PackageName::builtin(), ferrobase_sync::test_support::CORE_SCHEMA);
         let mut schema = core.unwrap_or_else(|error| panic!("the core schema: {error}"));
         let notes = PackageName::parse("notes").unwrap_or_else(|error| panic!("{error}"));
         let notes = Schema::from_compiled(&notes, &schema_json).unwrap_or_else(|error| panic!("the schema of notes: {error}"));

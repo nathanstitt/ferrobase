@@ -19,6 +19,13 @@
 //! scoped dispatch still sees the lines of the work that it starts. A caller that holds a scoped dispatch of its own
 //! therefore gives it to the work for the whole life of the work.
 //!
+//! The work, its span and its future are also dropped in that dispatch (fix I). When the last handle of a span drops,
+//! the registry of the span releases the parent of the span through the default dispatch of the thread, not through
+//! itself. A drop under another default sends that release to a dispatch that does not know the id (a panic, or an
+//! early close of an unrelated span with the same id), and the registry of the span never closes the parent.
+//! [`dispatched`] is the future wrapper for this; `tracing`'s `with_subscriber` sets the default only in `poll`, so the
+//! lint refuses it outside this crate.
+//!
 //! The crate is below every other crate of the workspace, so that each crate can use it; `ferrobase-log` exports the
 //! helpers again (`ferrobase_log::spawn`, …).
 //!
@@ -31,12 +38,12 @@ pub use file_lock::FileLock;
 
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::thread::{Scope, ScopedJoinHandle};
 
-use futures_util::future::Either;
 use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
-use tracing::instrument::WithSubscriber;
 use tracing::{Dispatch, Instrument, Span};
 
 /// The default dispatch of this thread, or none when no subscriber is set (the new work then keeps its own).
@@ -44,11 +51,17 @@ fn current() -> Option<Dispatch> {
     tracing::dispatcher::get_default(|dispatch| (!dispatch.is::<tracing::subscriber::NoSubscriber>()).then(|| dispatch.clone()))
 }
 
-/// Runs `work` in `span`, with `dispatch` as the default dispatch of this thread if one is given.
-fn within<T>(dispatch: Option<&Dispatch>, span: &Span, work: impl FnOnce() -> T) -> T {
+/// Runs `work` in `span`, with `dispatch` as the default dispatch of this thread if one is given. The span is dropped in
+/// that dispatch too: when it is the last handle, the registry releases the parent through the default of this thread.
+fn within<T>(dispatch: Option<&Dispatch>, span: Span, work: impl FnOnce() -> T) -> T {
+    let run = move || {
+        let result = span.in_scope(work);
+        drop(span);
+        result
+    };
     match dispatch {
-        Some(dispatch) => tracing::dispatcher::with_default(dispatch, || span.in_scope(work)),
-        None => span.in_scope(work),
+        Some(dispatch) => tracing::dispatcher::with_default(dispatch, run),
+        None => run(),
     }
 }
 
@@ -58,7 +71,46 @@ where
     F: FnOnce() -> R,
 {
     let (dispatch, span) = (current(), Span::current());
-    move || within(dispatch.as_ref(), &span, work)
+    move || within(dispatch.as_ref(), span, work)
+}
+
+/// A future that is polled and dropped with a dispatch as the default dispatch of its thread (see [`dispatched`]).
+#[derive(Debug)]
+#[must_use = "a future does nothing until it is polled"]
+pub struct Dispatched<F> {
+    dispatch: Option<Dispatch>,
+    /// `None` only in `Drop`, which takes the future to drop it in the dispatch.
+    future: Option<Pin<Box<F>>>,
+}
+
+/// `future` with `dispatch` as the default dispatch of the thread for each poll and for its drop (none: the future keeps
+/// the default of the thread that polls or drops it). `tracing`'s `WithDispatch` sets the default only in `poll`, so a
+/// future that a runtime drops outside its poll drops its spans under another default; the registry of a span then
+/// releases the parent of the span through that other dispatch, which does not know the id.
+pub fn dispatched<F: Future>(dispatch: Option<Dispatch>, future: F) -> Dispatched<F> {
+    Dispatched { dispatch, future: Some(Box::pin(future)) }
+}
+
+impl<F: Future> Future for Dispatched<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.get_mut();
+        // Only `Drop` takes the future, so a poll always finds it.
+        let Some(future) = this.future.as_mut() else { return Poll::Pending };
+        match &this.dispatch {
+            Some(dispatch) => tracing::dispatcher::with_default(dispatch, || future.as_mut().poll(cx)),
+            None => future.as_mut().poll(cx),
+        }
+    }
+}
+
+impl<F> Drop for Dispatched<F> {
+    fn drop(&mut self) {
+        if let (Some(dispatch), Some(future)) = (&self.dispatch, self.future.take()) {
+            tracing::dispatcher::with_default(dispatch, || drop(future));
+        }
+    }
 }
 
 /// `work` with the default dispatch of the caller and no span of the caller (the detached helpers).
@@ -74,14 +126,11 @@ where
 }
 
 /// `future` with the default dispatch of the caller and no span of the caller (the detached helpers).
-fn future_with_dispatch_only<F>(future: F) -> impl Future<Output = F::Output>
+fn future_with_dispatch_only<F>(future: F) -> Dispatched<F>
 where
     F: Future,
 {
-    match current() {
-        Some(dispatch) => Either::Left(future.with_subscriber(dispatch)),
-        None => Either::Right(future),
-    }
+    dispatched(current(), future)
 }
 
 /// `tokio::spawn` for a process-wide worker: the task gets the default dispatch of the caller but not its span, so its
@@ -116,11 +165,7 @@ pub fn carry<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    let future = future.instrument(Span::current());
-    match current() {
-        Some(dispatch) => Either::Left(future.with_subscriber(dispatch)),
-        None => Either::Right(future),
-    }
+    dispatched(current(), future.instrument(Span::current()))
 }
 
 /// `tokio::spawn` in the current span: each poll of `future`, and its drop, run in it, with the default dispatch of the
@@ -296,6 +341,47 @@ mod tests {
         ferrobase_testlog::keep_call_sites_open();
         let seen = Arc::new(Mutex::new(Vec::new()));
         (tracing::Dispatch::new(tracing_subscriber::registry().with(Keep(Arc::clone(&seen)))), seen)
+    }
+
+    /// Fix I: the thread holds the last handle of `inner`; when it closes `inner`, the registry releases `outer` through
+    /// the default of the thread that drops the handle. The thread has no default of its own here, so `outer` closes in
+    /// the dispatch of its maker only when the helper drops the span in that dispatch.
+    #[test]
+    fn a_thread_closes_the_parent_of_its_span_in_the_callers_dispatch() {
+        let (dispatch, closed) = ferrobase_testlog::closing();
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let thread = tracing::dispatcher::with_default(&dispatch, || {
+            let outer = tracing::info_span!("outer");
+            let inner = outer.in_scope(|| tracing::info_span!("inner"));
+            let thread = inner.in_scope(|| super::spawn_thread(move || receive.recv()));
+            drop(inner);
+            drop(outer);
+            thread
+        });
+        send.send(()).expect("the thread waits");
+        thread.join().expect("the thread ends").expect("a message");
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the caller closes the span and its parent");
+    }
+
+    /// Fix I: as the thread above, for a task: tokio drops a finished task outside its poll, under the default of the
+    /// thread that runs the runtime (none here).
+    #[test]
+    fn a_task_closes_the_parent_of_its_span_in_the_callers_dispatch() {
+        let (dispatch, closed) = ferrobase_testlog::closing();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
+        let _context = runtime.enter();
+        let (send, receive) = tokio::sync::oneshot::channel::<()>();
+        let task = tracing::dispatcher::with_default(&dispatch, || {
+            let outer = tracing::info_span!("outer");
+            let inner = outer.in_scope(|| tracing::info_span!("inner"));
+            let task = inner.in_scope(|| super::spawn(receive));
+            drop(inner);
+            drop(outer);
+            task
+        });
+        send.send(()).expect("the task waits");
+        runtime.block_on(task).expect("the task ends").expect("a message");
+        assert_eq!(closed.sorted(), ["inner", "outer"], "the dispatch of the caller closes the span and its parent");
     }
 
     #[test]

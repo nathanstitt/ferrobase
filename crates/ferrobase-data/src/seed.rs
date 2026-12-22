@@ -19,7 +19,10 @@ use rand_chacha::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{database::Clock, names::new_ulid};
+use crate::{
+    database::Clock,
+    names::{BUILTIN_PACKAGE, new_ulid},
+};
 
 /// `2026-01-01T00:00:00.000Z`: the time part of each id of a seed starts here (ruling 4).
 pub const SEED_EPOCH_MS: i64 = 1_767_225_600_000;
@@ -30,8 +33,8 @@ pub const SEED_LABEL: &str = "ferrobase-seed/1";
 /// The length of one day, for the midnight of `SeedStart::Today`.
 const DAY_MS: i64 = 86_400_000;
 
-/// The stream of the writer of a seeded database (a job id, a file id): `core` is a reserved package name.
-const WRITER_STREAM: &str = "core";
+/// The stream of the writer of a seeded database (a job id, a file id): the built-in name, which no package can have.
+const WRITER_STREAM: &str = BUILTIN_PACKAGE;
 
 /// The most bytes of a key of `seed_row_id`.
 const MAX_ROW_KEY_BYTES: usize = 200;
@@ -281,7 +284,7 @@ impl SeedSource {
         self.id_of(SEED_EPOCH_MS.saturating_add(ticks), stream)
     }
 
-    /// A ULID of the writer (a job, a file): no tick; the time `id_time_ms()`; 10 bytes of the stream `core`.
+    /// A ULID of the writer (a job, a file): no tick; the time `id_time_ms()`; 10 bytes of the stream `ferrobase`.
     #[must_use]
     pub fn writer_id(&self) -> String {
         self.id_of(self.clock.id_time_ms(), WRITER_STREAM)

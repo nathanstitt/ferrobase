@@ -14,7 +14,7 @@ import { KeyLedger } from '../src/key-ledger.ts'
 import { SubsetRows } from '../src/subset-rows.ts'
 import { registryOf } from '../src/registry.ts'
 import type { Condition } from '../src/wire.ts'
-import { coreSchema } from '../src/schema.ts'
+import { ferrobaseSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
 import { connectAs, mounted, nameOf, stderrLines, testId, untilChanged, waitFor } from './helpers.ts'
@@ -175,7 +175,7 @@ describe('expand on a fake socket', () => {
 
         it('follows a self link both ways and a link to the core users', () => {
             const s = setup()
-            createFerrobaseCollection({ connection: s.connection, collection: coreSchema.users })
+            createFerrobaseCollection({ connection: s.connection, collection: ferrobaseSchema.users })
             const schemaOf = (address: string) => registryOf(s.connection).target(address)?.definition
             const nodes = expandNodes(['parent.notes_via_parent', 'author.user'], { ...schema.notes.compiled, address: NOTES }, schemaOf)
             expect(nodes.map((node) => [node.path, node.collection, node.link.kind, node.link.field])).toEqual([
