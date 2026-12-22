@@ -1,0 +1,156 @@
+# The record audit log (registry `audit`)
+
+Status: design, 2026-12-22. Lane audit-core. Plan: `docs/plans/2026-12-22-audit-core.md`.
+
+This is the "audit" registry of the master spec (section 6, "Registries") and of the 3c spec (section 6.1: "The core has no audit log of records"). Each named registry comes with its core consumer; this file is that consumer.
+
+## 1. Goal
+
+- A package registers a collection that it owns, and the fields to record.
+- Each change of a record of a registered collection writes one audit row in the same transaction as the change.
+- A user reads the audit rows of a record while that user can read the record. A superuser reads all.
+- Clients read the rows through the normal sync (`sub`, aggregates; no `expand`, see 5.3) and server code reads them through the normal read API.
+- The first consumer is the mail package: the members of a shared mailbox see who read, flagged, moved, labelled or deleted each message, and when.
+
+## 2. Not in this part
+
+- An admin screen. Ferrobase has no admin UI. A superuser reads the rows through sync or server code. TinyCld ports its Settings > Audit Log screen onto this collection.
+- Events that are not record writes (TinyCld `audit.Log`: MFA, backups). The auth events of part 1c (`_auth_events`) keep that role.
+- Writes that bypass change capture: migrations, package install and uninstall, `with_writer` and `operation` closures. They are schema operations, not record changes.
+- An IP address or a user agent on a row. The auth events have them for sign-ins; a record change from a job has neither.
+
+## 3. Registration
+
+### 3.1 Rust packages
+
+`PackageDecl` gets `audit: &'static [AuditDecl]`:
+
+```rust
+pub struct AuditDecl {
+    /// The short name of a collection of this package.
+    pub collection: &'static str,
+    /// The fields to record. At least 1, at most 64.
+    pub fields: &'static [&'static str],
+    /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
+    /// user who can read the row that this field names (section 5.2). None: only a superuser reads them.
+    pub parent: Option<&'static str>,
+}
+```
+
+A Rust package cannot give registry entries today (3c-1 facts: entries come only from JS `registries.provide`), so the declaration is a field of the decl, as `registries` and `private_tables` are. `PackageDecl` has no `Default`; each full literal gets `audit: &[]` (list in the plan's File Map).
+
+### 3.2 JS packages
+
+The core declares its first product registry in the catalogue: `ferrobase.audit`, form `Data`, cardinality `Many`, `max_entries` 64. `max_entries` bounds the entries of the whole bundle (all JS packages together, `Registrations::add_registry`, `crates/ferrobase-js/src/table.rs:392`), not of one package.
+
+The first segment of a registry name is read as its owner package when a package of that name is installed (`check_registry`, `table.rs:599`), and a Rust package declares registries under its own name. So `audit` becomes a reserved package name (`RESERVED_PACKAGE_NAMES`, `crates/ferrobase-data/src/names.rs:126`). The new core table `audit` needs that too (`crates/ferrobase/tests/reserved_names.rs`).
+
+```ts
+registries.provide('ferrobase.audit', { collection: 'notes', fields: ['title', 'done'], parent: 'project' })
+```
+
+`App::catalogue()` adds the core decls before the decls of the Rust packages. The text "The core declares none" changes.
+
+### 3.3 Checks (both paths)
+
+A registration is refused, with the code `audit_registration` and the reason, when:
+
+- the collection is not a collection of the registering package (a built-in collection, such as `users`, cannot be registered);
+- the same collection is registered twice (by one package; a Rust package has no JS bundle, `compile_rust` sets `server: None`, so a Rust decl and a JS entry never name one package);
+- a field is not a field of the collection, is a system column (`id`, `_seq`, `_version`, `_doc`), or appears twice;
+- a field has a field read rule. A field with a read rule is the only hidden field of the data model (no field kind marks a secret; secrets are in private `_` tables, which are never collections). The audit row has one read rule for all its values, so it cannot keep a field rule;
+- `parent` is not a required relation field of the collection.
+
+A refused JS registration refuses the bundle at load, before a swap (as `registry_value` does). The value check of a `RegistryDecl` (`ValueCheck = fn(&Value)`) sees no schema and no package, so the schema checks run after the registration loop of `Registrations::check_with` (`table.rs:316`, beside `check_cron_jobs` at `table.rs:356`), which has the merged `Schema` and the package of each entry. A refused Rust decl stops the start: the checks run in `compile_rust` (`crates/ferrobase-packages/src/rust.rs:209`, beside `check_schema`).
+
+## 4. The rows
+
+### 4.1 The collection
+
+A built-in collection `audit` (migration `0007_audit.sql` of the built-in package, written by the migration generator from `client/src/schema.ts` `ferrobaseTables`, not by hand; it must not start with `_`, because `_` tables are not captured and not synced):
+
+| Field | Type | Contents |
+|---|---|---|
+| `id` | ULID | |
+| `at` | date (ms) | The time of the commit (the writer clock) |
+| `op` | enum `create`, `update`, `delete` | |
+| `collection` | text | The collection address, `<package>/<short>` |
+| `record` | text | The record id |
+| `parent` | text, null | The value of the `parent` field (the old value for a delete), when the registration has one |
+| `actor_kind` | enum `user`, `system`, `cli`, `job` | |
+| `actor` | text, null | The user id for `user`; null otherwise. A text field, not a relation: every relation has a foreign key (`OnDelete` is restrict, cascade or set null), so `actor` cannot be expanded. A client reads the `users` row by id |
+| `changes` | json | `{ "<field>": [old, new] }` for the registered fields that changed. Create: old is null. Delete: new is null, and each registered field with its last value |
+
+Indexes: `(collection, record, at)`, `(collection, parent, at)`, `(at)`.
+
+### 4.2 When a row is written
+
+- In `finish_batch` (`crates/ferrobase-data/src/database.rs:2835`), after `files::refs::settle` and before `stamp`. The `beforeCommit` hooks, `also` and the impersonation mark run in the callers before `finish_batch`, and the "no net change" exits too, so an audit row never makes a commit by itself. The row gets `_seq` from the same commit and reaches subscribers with it. All four commit paths go through `finish_batch`: record batches (`write_batch`, `database.rs:2767`), system and package writes (`system_batch`, `database.rs:3061`), JS transactions (`tx.rs:588`), and raw SQL (`run_sql_command`, `raw_sql.rs:1130`).
+- The rows come from the captured changes of the transaction (the preupdate hook). So raw SQL writes and cascades from foreign keys are recorded too. Before the commit, the capture gives `Capture::all`/`changes_of`, the private `merge`, and `record_changes` (`capture.rs:478`, which drops raw-SQL changes and so cannot be used); `to_changes` runs only in `publish` after the commit. A new `capture::audit_changes` (merge of one table with no `by_record` filter, rows converted with `to_row`) gives the pre-commit view. The audit inserts run under `Capture::raw_mark`, so no hook sees them as record changes.
+- One row per record per commit: several changes of one record in one transaction merge (old of the first, new of the last). A create and a delete of one record in one transaction write no row.
+- An update that changes no registered field writes no row. A batch with no net change writes no row.
+- A value of more than 1 KiB of JSON is stored as `{"_truncated": <bytes>}`.
+
+### 4.3 The actor
+
+- `Origin` (`crates/ferrobase-data/src/session.rs:25`) gets `kind: ActorKind`. A write with a caller (sync, RPC, routes, channels, and hooks under them) is `user` with the caller's id (`Origin::caller`).
+- Jobs and cron: `job` (`crates/ferrobase-js/src/jobs.rs:714`, `cron.rs:262`). Everything else (system and package writes, after hooks `after.rs:215`, seeds `pool.rs:1390`): `system`.
+- The control socket: `cli`. Its ops (`ferrobase_auth::control::dispatch`, `crates/ferrobase-auth/src/control.rs:536`, with `Actor::Cli`) write through `Database::system_write`/`system_write_checked` (`database.rs:6953`), and `system_batch` makes `plain_origin(None)` (`database.rs:3117`). So `cli` needs an actor kind on `WriterCommand::System` and on each auth op that writes. Owner question 5 of the plan. An admin HTTP op of a superuser (`Actor::User`) writes through the same path and is `system`.
+- An impersonated write records the target user, as all other users see it (1c spec: impersonation writes look like the target's). The real actor stays in `_impersonation_commits`, which has the same commit sequence number.
+- A deleted user: the row keeps the id. A client that finds no `users` row for the id shows "Deleted user", never "System" (`actor_kind` tells the two apart). No name is copied into the row, so a deleted user's name is not kept.
+
+### 4.4 Guards
+
+Only the audit writer, the trim and the uninstall write `audit`. A client write, a record write of server code with full authority (`apply`, `database.rs:2123`), a raw SQL write of `audit` (`writable`, `raw_sql.rs:384`; the peer check lets each core table through, `owner_of` is `None`), and a statement of a Rust package (`PackageScope::judge_table`, `package_scope.rs:97`, which reaches "the tables of core") are refused (`audit_read_only`).
+
+The schema check refuses, in a package schema: a relation field into `audit`, and an `_exists` (or `_through`) on `audit`. A rule of a registered collection that reads `audit` would make the compile of `_auditTarget` recurse.
+
+## 5. Read access
+
+### 5.1 The rule
+
+The read rule of `audit` is a new rule node, `{"_auditTarget": {}}`, allowed only on the built-in collection `audit`. The server compiles it from the current registrations to:
+
+- the user is a superuser: an `_exists` on `users` with `id = _user.id` and `superuser = true`. The data `User` (`scalar.rs:291`) has `id`, `role` and `session` only, and `UserValue` has `Id` and `Role` only; `users.superuser` is a schema field. So the branch is the existing `_exists` node, and `users` is a dependency of `audit`; or
+- for a registered collection `c`: `collection = c` and the record exists and passes the read rule of `c`; or
+- for a registered collection `c` with a `parent` field into `p`: `collection = c`, the record does not exist, and the parent row exists and passes the read rule of `p`.
+
+A collection that is no longer registered has no branch: only a superuser reads its rows.
+
+The compile of a target rule: the private `RowRule::sql` (`rule_sql.rs`) takes a `Columns`; a crate-visible variant with `Columns::Alias("t")` puts the target rule in `EXISTS (SELECT 1 FROM "<target table>" AS t WHERE t."id" = r."record" AND <rule>)`. The `_exists` (and mail-2's `_through`) parts of the target rule take aliases `o0`, `o1`, ... inside the subquery, so they do not meet `r` or `t`. A target rule that does not compile (`compiles` is false) gives `(0)` for its branch.
+
+### 5.2 Deleted records
+
+The read rule of a record runs on its stored row. A deleted record has none, so its rows fall back to the parent rule. With no parent, only a superuser reads them. For mail `states`, the parent is the mailbox: the members read who deleted a message.
+
+The parent branch gives all rows of the deleted record, with their values, to each reader of the parent. When the record's rule is narrower than the parent's (a private note in a shared project; fbtest `shared` with parent `group_id` into `user_groups`, which each non-guest reads), a deleted record's history becomes readable by users who never could read the record. Owner question 4 of the plan.
+
+### 5.3 Subscriptions and aggregates
+
+- The rule reads other tables, so `audit` is a dependent collection: a subscription is queried again after each commit that changes one of its tables, holds at most 10 000 rows, and resumes with a snapshot. These are the existing rules for `exists`.
+- A subscription or an aggregate on `audit` must have `collection` `_eq` a value in its `where` (`audit_collection_required`; `subscribe`, `crates/ferrobase-sync/src/server.rs:3698`, after the filter parse; `aggregate`, `server.rs:4033`).
+- Today the dependents are per collection, not per subscription: `Schema::dependents_of` (`schema.rs:1459`) reads `RowRule::dependencies`, and `requery_for`/`commit_scope_in` (`server.rs:4653`) requery every subscription of an affected collection. With no new code, a commit of any registered collection, parent, rule table or `users` requeries every `audit` subscription in full. To narrow it to the named collection, its parent and the tables of their rules, `requery_for` must read the `collection _eq` value of the subscription. This is new work (Task 6).
+- `audit` has no relation field, so no `expand` starts at `audit`, and the schema check refuses a relation into `audit` (4.4).
+- A client shows "Read by Alice at 10:02" with a sub on `audit` where `collection` is the states collection and `record` `_in` the ids it shows, ordered by `at`. A count of reads is an aggregate with the same `where`.
+
+## 6. Retention
+
+- `audit.keepDays`: default 180, from 1 to 3650.
+- `audit.maxPerRecord`: default 1000, from 10 to 100 000. The trim keeps the newest rows of a record.
+- A core timer (`ferrobase_sync::time::every`, `crates/ferrobase-sync/src/time.rs:128`; model: the auth timers, `crates/ferrobase-auth/src/trim.rs:236`) runs the trim every hour. Each step deletes at most 1000 rows in one `Database::system_write` with the DELETE in `also`, so a trim never holds the writer long. The deletes are captured, so subscribers drop the rows and each deleted row leaves a tombstone. The writer's own trim (`WriterCommand::Trim`, `database.rs:4738`) is not captured and is not used.
+
+## 7. Package removal
+
+`uninstall_on` (`crates/ferrobase-data/src/uninstall.rs:216`) deletes the `audit` rows of each collection of the package (`collection = <address>`, as it does for `_tombstones` at `uninstall.rs:256`), in the uninstall transaction. `owned_on` (`uninstall.rs:137`) counts them in `Owned::core_rows`. The uninstall runs with the capture off, so the deletes reach no subscriber as changes.
+
+## 8. Cost
+
+Measured on brokkr in Task 10 of the plan: the time of one update of a registered collection with and without the registration. The result is written here.
+
+## 9. Security rules
+
+- No path but the core writes `audit` (4.4).
+- No field with a read rule is ever recorded (3.3).
+- The read rule fails closed: an unknown collection, a deleted record with no parent, and a collection that is no longer registered give no access except to a superuser.
+- Access is decided by the current rule, not by the rule at the time of the change. A user who joins a mailbox reads the history from before the join; a user who leaves reads none of it.
+- Members of a shared mailbox read each other's read times. This is the feature.
