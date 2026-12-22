@@ -252,12 +252,62 @@ fn the_principal_collection_serves_the_reports() {
 
 /// An edit for [`DavApp::start_edited`]: the seed of `drive` also makes 101 users named `Member 001` to `Member 101`.
 fn many_members(app: &Path) {
+    let members = "    for (let n = 1; n <= 101; n++) {\n        const name = `Member ${String(n).padStart(3, '0')}`\n        await ctx.users.create({ email: `member${n}@example.test`, name, role: 'member', password: 'seed-password' })\n    }\n";
+    add_to_drive_seed(app, members);
+}
+
+/// Puts `code` in the seed of `drive` of the copy `app`, after the three seeded users.
+fn add_to_drive_seed(app: &Path, code: &str) {
     let file = app.join("packages/drive/seed.ts");
     let text = std::fs::read_to_string(&file).unwrap();
     let from = "    const documents = ctx.id('documents')";
     assert!(text.contains(from), "the drive seed changed");
-    let members = "    for (let n = 1; n <= 101; n++) {\n        const name = `Member ${String(n).padStart(3, '0')}`\n        await ctx.users.create({ email: `member${n}@example.test`, name, role: 'member', password: 'seed-password' })\n    }\n";
-    std::fs::write(&file, text.replace(from, &format!("{members}{from}"))).unwrap();
+    std::fs::write(&file, text.replace(from, &format!("{code}{from}"))).unwrap();
+}
+
+/// An edit for [`DavApp::start_edited`]: the seed of `drive` also makes the user `John Smith`.
+fn john_smith(app: &Path) {
+    add_to_drive_seed(
+        app,
+        "    await ctx.users.create({ email: 'john@example.test', name: 'John Smith', role: 'member', password: 'seed-password' })\n",
+    );
+}
+
+/// XP10 (fix round 2): `CS:first-name` and `CS:last-name` with `starts-with` or `equals` match each word of the name,
+/// so `Smi` finds `John Smith`; `displayname` matches the whole name, so `Smi` does not start it.
+#[test]
+fn name_parts_match_each_word() {
+    let dav = DavApp::start_edited(john_smith, &[]);
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let starts = r#" match-type="starts-with""#;
+    let equals = r#" match-type="equals""#;
+    let answer = report(&client, &principal(ann), &search("anyof", &[("<CS:last-name/>", starts, "smi")]));
+    let hrefs: Vec<String> = found(&answer).into_keys().collect();
+    assert_eq!(hrefs.len(), 1, "{}", shown(&answer));
+    let john = &hrefs[0];
+    assert!(block_of(&answer, john).contains("<D:displayname>John Smith</D:displayname>"), "{}", shown(&answer));
+    let first = report(&client, &principal(ann), &search("anyof", &[("<CS:first-name/>", equals, "JOHN")]));
+    assert_eq!(found(&first).into_keys().collect::<Vec<_>>(), vec![john.clone()], "{}", shown(&first));
+    assert_none_found(&report(&client, &principal(ann), &search("anyof", &[("<D:displayname/>", starts, "smi")])));
+    assert_none_found(&report(&client, &principal(ann), &search("anyof", &[("<CS:last-name/>", equals, "smit")])));
+}
+
+/// XP11 (`MAX_EXPAND_HREFS`): 101 hrefs to expand is 507; 100 is served.
+#[test]
+fn expand_property_has_an_href_limit() {
+    let dav = DavApp::start();
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let body = |count: usize| {
+        let one = r#"<D:property name="current-user-principal"><D:property name="displayname"/></D:property>"#;
+        format!(r#"<?xml version="1.0" encoding="utf-8"?><D:expand-property xmlns:D="DAV:">{}</D:expand-property>"#, one.repeat(count))
+    };
+    let most = report(&client, &principal(ann), &body(100));
+    assert_eq!(most.status, 207, "{}", shown(&most));
+    assert_eq!(most.xml().matches("<D:displayname>Ann</D:displayname>").count(), 100, "{}", shown(&most));
+    let over = report(&client, &principal(ann), &body(101));
+    assert_eq!(over.status, 507, "{}", shown(&over));
 }
 
 /// XP5 (RFC 3744 9.4, S9): 101 users match: the answer has 100 of them and one 507 for the request URI.

@@ -382,19 +382,29 @@ fn searches_of(root: &Element, searchable: &[Column], all_of: bool) -> Result<Se
     Ok(Searches { list, all_of, impossible })
 }
 
+/// True when the value of `searched` in `row` matches `text`. The schema has one name field, so `CS:first-name` and
+/// `CS:last-name` with `starts-with` or `equals` match each word of the name (`Smi` finds `John Smith`); each other
+/// property and match type compares the whole value.
+fn value_matches(searched: Searched, text: &TextMatch, row: &Row) -> bool {
+    let Some(value) = searched.value(row) else { return false };
+    let by_word = matches!(searched, Searched::FirstName | Searched::LastName)
+        && matches!(text.match_type, MatchType::StartsWith | MatchType::Equals);
+    if by_word { value.split_whitespace().any(|word| text_matches(text, word)) } else { text_matches(text, &value) }
+}
+
 /// True when `row` matches `searches`: each of them (`allof`) or one of them (`anyof`). A search matches when one of
 /// its properties matches its text.
 fn row_matches(row: &Row, searches: &Searches) -> bool {
-    let one =
-        |search: &Search| search.props.iter().any(|searched| searched.value(row).is_some_and(|value| text_matches(&search.text, &value)));
+    let one = |search: &Search| search.props.iter().any(|searched| value_matches(*searched, &search.text, row));
     if searches.impossible {
         return false;
     }
     if searches.all_of { searches.list.iter().all(one) } else { searches.list.iter().any(one) }
 }
 
-/// The propstats of the user `row` for `names`: the searchable properties (each only when the asker reads its column),
-/// `calendar-home-set` and `principal-URL` as hrefs; 404 for each other name.
+/// The propstats of the user `row` for `names`: the searchable properties (each only when the asker reads its column;
+/// `CS:first-name` and `CS:last-name` give the full name, because the schema has one name field), `calendar-home-set`
+/// and `principal-URL` as hrefs; 404 for each other name.
 fn user_propstats(target: &Target<'_>, id: &str, row: &Row, names: &[PropName]) -> Vec<PropStat> {
     let (mut found, mut missing) = (Vec::new(), Vec::new());
     for name in names {
