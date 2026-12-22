@@ -311,6 +311,17 @@ fn the_root_has_its_modes_and_owner() {
     let linked_root = parent.path().join("linked");
     std::os::unix::fs::symlink(&root, &linked_root).unwrap();
     assert!(matches!(Root::check(&linked_root, PrivMode::Direct), Err(RootError::Link(path)) if path == linked_root));
+    // `lstat` of `<link>/` and `<link>/.` follows the link: a root that is not in normal form is refused, also when
+    // it is no link; the plain normal path passes.
+    let text = linked_root.to_str().unwrap();
+    let real = root.to_str().unwrap();
+    for form in [format!("{text}/"), format!("{text}/."), format!("{real}/"), format!("{real}/."), format!("{real}/../root")] {
+        let form = PathBuf::from(form);
+        assert!(matches!(Root::check(&form, PrivMode::Direct), Err(RootError::NotNormal(path)) if path == form), "{}", form.display());
+    }
+    let doubled = PathBuf::from(real.replacen("/root", "//root", 1));
+    assert!(matches!(Root::check(&doubled, PrivMode::Direct), Err(RootError::NotNormal(_))), "{}", doubled.display());
+    Root::check(&root, PrivMode::Direct).unwrap();
     std::fs::rename(root.join("router.toml"), parent.path().join("router.toml")).unwrap();
     std::os::unix::fs::symlink(parent.path().join("router.toml"), root.join("router.toml")).unwrap();
     assert!(matches!(Root::check(&root, PrivMode::Direct), Err(RootError::Link(_))));

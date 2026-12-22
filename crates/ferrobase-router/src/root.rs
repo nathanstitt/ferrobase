@@ -10,7 +10,7 @@ use std::{
     fs::{self, DirBuilder, Permissions},
     io,
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::settings::PrivMode;
@@ -147,6 +147,9 @@ pub enum RootError {
     /// The root is not an absolute path.
     #[error("the root {0} is not an absolute path")]
     NotAbsolute(PathBuf),
+    /// The root is not in normal form: a trailing `/`, a `.`, a `..` or a double `/`.
+    #[error("the root {0} is not in normal form: write it with no trailing /, no . or .. and no //")]
+    NotNormal(PathBuf),
     /// The root is too long for the longest socket path (ruling 3).
     #[error(
         "the root {path} has {len} bytes; its longest socket path (<root>/run/<shard>/<generation>/config.sock) must fit {MAX_SOCKET_PATH} bytes, so the root can have at most {MAX_ROOT} bytes"
@@ -241,6 +244,13 @@ impl Root {
 fn check_with(path: &Path, mode: PrivMode, uids: Uids) -> Result<Root, RootError> {
     if !path.is_absolute() {
         return Err(RootError::NotAbsolute(path.to_path_buf()));
+    }
+    // `lstat` of `<link>/` or `<link>/.` follows the link, so the link check of the root holds only for a path in
+    // normal form: the same bytes as its own rebuild from its components, and no `.` or `..`.
+    let rebuilt: PathBuf = path.components().collect();
+    let dots = path.components().any(|part| matches!(part, Component::CurDir | Component::ParentDir));
+    if dots || rebuilt.as_os_str() != path.as_os_str() {
+        return Err(RootError::NotNormal(path.to_path_buf()));
     }
     let len = path.as_os_str().len();
     if len > MAX_ROOT {

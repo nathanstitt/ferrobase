@@ -21,9 +21,11 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
 
-/// The output of `cargo metadata --no-deps`: the packages of the workspace with their declared dependencies. A
-/// package of a registry cannot depend on a crate of this workspace, so the declared dependencies between the members
-/// hold each path to the router and to the core.
+/// The output of `cargo metadata --no-deps`: the members of the workspace (`crates/*`) with their declared
+/// dependencies. A package of a registry cannot depend on a crate of this workspace, so the graph holds each path
+/// between the members. Limit: a path package outside the members (`vendor/*`, `third-party/*`, the `[patch]`
+/// packages) is not in the list, so a path to the router or the core through such a package is not seen; today none
+/// of them depends on a member.
 fn metadata() -> Value {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)

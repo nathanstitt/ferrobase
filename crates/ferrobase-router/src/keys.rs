@@ -108,8 +108,9 @@ const REFUSED_KEYS: &[&str] = &[
 const PERMITTED_SHARD_KEY: &str = "fetch.allowCidr";
 
 /// True when a plan cannot set `key` (ruling 7): a key of level `Shard` (except `fetch.allowCidr`), a key of place
-/// `Secret` (a secret goes only through `operator.env`), and each key of the families and the list of ruling 7. A key
-/// that the core does not have is not refused here; [`KEYS`] finds it.
+/// `Secret` (a secret goes only through `operator.env`), and each key of the families and the list of ruling 7. The
+/// family match also refuses a name of a family that the core does not have (`http.nothing`); a name outside the
+/// families that the core does not have is not refused here, and the check of [`KEYS`] finds it.
 #[must_use]
 pub fn refused(key: &str) -> bool {
     let of_registry = KEYS
