@@ -132,7 +132,13 @@ describe('a connection of one user while another user signs in', () => {
         respond('sign-in', answer(200, SESSION))
         await signedInA
         const { sockets, factory } = socketFactory()
-        const made = connect({ url: 'ws://auth.test/ws', auth, webSocketFactory: factory })
+        const reported: string[] = []
+        const made = connect({
+            url: 'ws://auth.test/ws',
+            auth,
+            webSocketFactory: factory,
+            onProtocolError: (error) => reported.push(error.code),
+        })
         await settle(() => sockets.length > 0)
         expect(sockets.length).toBe(1)
         const first = sockets[0]
@@ -149,6 +155,8 @@ describe('a connection of one user while another user signs in', () => {
         expect(sockets.length).toBe(1)
         const hellos = sockets.flatMap((socket) => socket.sent.map((text) => JSON.parse(text) as { t: string; token?: string }))
         expect(hellos.filter((frame) => frame.t === 'hello').map((frame) => frame.token)).toEqual([SESSION.accessToken])
+        // The connection of U1 stopped at the sign-in of U2.
+        expect(reported).toEqual(['other_user'])
         made.close()
     })
 })
