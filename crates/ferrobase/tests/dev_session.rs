@@ -1387,6 +1387,33 @@ async fn dev_seed_at_the_start() {
     assert!(emails.contains(&"zed@example.test".to_string()) && emails.contains(&"ann@example.test".to_string()), "{emails:?}");
 }
 
+/// Ruling 15: the in-place run of `dev --seed` takes the clock and the offset of its own start. The first start restores a
+/// snapshot made at 2026-03-15 with offset 60; the second start, on the same directory, has a later day and another offset,
+/// and its in-place run rewrites the dated rows of `n1`.
+#[tokio::test]
+async fn dev_seed_in_place_takes_the_clock_of_the_start() {
+    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_MARCH_15_PLUS_60, dates_of, db_of};
+
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let clocked = |day: &'static str, offset: &'static str| {
+        move |options: &mut ferrobase::dev::session::SessionOptions| {
+            options.seed = Some(Some("test".to_string()));
+            options.settings.auth.set.push(("seed.clock".to_string(), day.to_string()));
+            options.settings.auth.set.push(("seed.utcOffsetMinutes".to_string(), offset.to_string()));
+        }
+    };
+    let dirs = Harness::start_on(&app, &data, vec![dir], clocked("2026-03-15", "60")).await.stop().await;
+    let db = db_of(&data);
+    let (due, start, anchor, first) = dates_of(&db);
+    assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"), "the snapshot");
+
+    let _dirs = Harness::start_on(&app, &data, dirs, clocked("2026-04-02", "-300")).await.stop().await;
+    let (due, start, anchor, second) = dates_of(&db);
+    // Three months before April 2026 is January 2026, day 1.
+    assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_MINUS_300, "2026-01-01", "2026-04-02"), "the in-place run");
+    assert!(second > first, "a new version: {first} then {second}");
+}
+
 /// Fix round 1, item 9: a seed that fails in the in-place run of `dev --seed` fails the start, and the backend stops: the
 /// process holds the lock of the data directory no more. The test counts the holders in this process
 /// (`BackendThreads::lock_holders`).

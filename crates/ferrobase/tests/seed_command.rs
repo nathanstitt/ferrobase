@@ -646,11 +646,11 @@ mod clock_inputs {
 /// The seed dates of `n1` (plan seed dates, Task 4) through `ferrobase seed`.
 mod dates {
     use super::*;
-    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_MARCH_15_PLUS_60, dates_of, with_seed_clock};
+    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_APRIL_2_PLUS_60, DUE_MARCH_15_PLUS_60, dates_of, with_seed_clock};
 
-    /// The direct path takes the clock and the offset of its own environment. Then, while a server holds the directory, the
-    /// command goes through the op `seed.run`, which takes the clock and the offset of the server's start, not of the
-    /// command's environment (ruling 19).
+    /// The direct path, fresh and then in place, takes the clock and the offset of its own environment (ruling 15). Then,
+    /// while a server holds the directory, the command goes through the op `seed.run`, which takes the clock and the offset
+    /// of the server's start, not of the command's environment (ruling 19).
     #[test]
     fn the_op_takes_the_clock_of_the_server() {
         let app = fixture_app();
@@ -660,12 +660,20 @@ mod dates {
         let (due, start, anchor, first) = dates_of(&db);
         assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"));
 
+        // The direct run in place, on the seeded directory, with the later day of its own environment.
+        let report = report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-04-02", "60")));
+        assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
+        let (due, start, anchor, in_place) = dates_of(&db);
+        // Three months before April 2026 is January 2026, day 1.
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_PLUS_60, "2026-01-01", "2026-04-02"), "the direct run in place");
+        assert!(in_place > first, "a new version: {first} then {in_place}");
+
         let _server = start_command(with_seed_clock(&mut serve_command(app.path(), data.path()), "2026-04-02", "-300"));
         let report = report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
-        assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
+        assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(3), Some("done")), "{report}");
         let (due, start, anchor, second) = dates_of(&db);
         // Three months before April 2026 is January 2026, day 1.
         assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_MINUS_300, "2026-01-01", "2026-04-02"), "the clock of the server");
-        assert!(second > first, "a new version: {first} then {second}");
+        assert!(second > in_place, "a new version: {in_place} then {second}");
     }
 }
