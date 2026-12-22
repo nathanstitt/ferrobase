@@ -296,14 +296,71 @@ async fn app_without_reanimated_builds_with_no_worklets_pass() {
 }
 
 #[tokio::test]
-async fn app_with_worklets_gets_the_worklets_pass_for_app_code_only() {
+async fn app_with_worklets_gets_the_worklets_pass_for_app_and_package_code() {
     let (_work, app) = app();
     add_worklet_code(&app);
     add_worklets_package(&app, "0.5.1");
     let code = bundle(&app, &options(Platform::Android)).await.unwrap();
-    assert_eq!(code.matches("__workletHash").count(), 1, "only the app's worklet is workletized");
-    // The worklet's code is in its init data; the package's worklet stays as written.
-    assert!(code.contains("function otherWorklet()"));
+    let other = code.find("otherWorklet").and_then(|at| code.get(at.saturating_sub(200)..(at + 400).min(code.len()))).unwrap_or("");
+    // The example's own packages ship worklets too (`one`'s warm state, `react-native-nitro-modules`), so the
+    // bundle has more than these two: the test names the two that it adds.
+    let factories: Vec<&str> = code.lines().filter(|line| line.contains("Factory([_worklet_")).map(str::trim).collect();
+    for factory in ["appWorklet_workletTsx1Factory(", "otherWorklet_other_indexJs1Factory("] {
+        assert!(code.contains(factory), "{factory} is not in the bundle:\n{factories:#?}\n{other}");
+    }
+    // G43: the package's worklet does not stay as written (before G43 the bundle had
+    // `function otherWorklet() {\n        "worklet";\n        return "MARKER_OTHER_WORKLET";`), in either quote style.
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    for quote in ['"', '\''] {
+        assert!(!compact.contains(&format!("functionotherWorklet(){{{quote}worklet{quote}")), "{other}");
+    }
+}
+
+/// The names of the worklet factories in `code` (`<name>Factory(`) whose name starts with `prefix`.
+fn factories<'a>(code: &'a str, prefix: &str) -> Vec<&'a str> {
+    code.match_indices(prefix)
+        .filter_map(|(at, _)| {
+            let rest = &code[at..];
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))?;
+            let name = &rest[..end];
+            (name.ends_with("Factory") && rest[end..].starts_with('(')).then_some(name)
+        })
+        .collect()
+}
+
+/// G43: a package whose worklet is a gesture callback with no `'worklet'` directive (an auto-worklet position:
+/// `Gesture.Pan().onUpdate(...)`) gets the worklets pass.
+#[tokio::test]
+async fn a_package_worklet_on_a_gesture_chain_gets_the_pass() {
+    let (_work, app) = app();
+    add_worklets_package(&app, "0.5.1");
+    add_package(
+        &app,
+        "react-native-gesture-handler-stub",
+        &[
+            ("package.json", "{\"name\": \"react-native-gesture-handler-stub\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export const Gesture = { Pan: () => ({ onUpdate: (f) => f }) }\n"),
+        ],
+    );
+    add_package(
+        &app,
+        "gesturelib",
+        &[
+            ("package.json", "{\"name\": \"gesturelib\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            (
+                "index.js",
+                "import { Gesture } from 'react-native-gesture-handler-stub'\nexport const pan = () => Gesture.Pan().onUpdate((e) => { globalThis.MARKER_PAN = e })\n",
+            ),
+        ],
+    );
+    let without = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    std::fs::write(app.join("app/pan.tsx"), "import { pan } from 'gesturelib'\n\nexport default function Pan() { return String(pan()) }\n")
+        .unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    assert!(code.contains("MARKER_PAN"), "the package is not in the bundle");
+    let pan = code.find("MARKER_PAN").and_then(|at| code.get(at.saturating_sub(400)..(at + 400).min(code.len()))).unwrap_or("");
+    assert_eq!(code.matches("__workletHash").count(), without.matches("__workletHash").count() + 1, "{pan}");
+    assert_eq!(factories(&code, "gesturelib_indexJs"), ["gesturelib_indexJs1Factory"], "{pan}");
 }
 
 /// A hoisted layout: `react-native-worklets` is in the `node_modules` of a directory above the app (a
@@ -315,7 +372,7 @@ async fn worklets_package_in_a_directory_above_the_app_gets_the_worklets_pass() 
     add_worklets_package(work.path(), "0.5.1");
     assert!(!app.join("node_modules/react-native-worklets").exists());
     let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
-    assert_eq!(code.matches("__workletHash").count(), 1, "the app's worklet is workletized");
+    assert_eq!(factories(&code, "appWorklet_"), ["appWorklet_workletTsx1Factory"], "the app's worklet is workletized");
 }
 
 /// Reanimated's code needs the worklets transform. With no `react-native-worklets` in the app's
@@ -378,8 +435,11 @@ async fn the_installed_worklets_version_reaches_the_transform() {
         )
         .unwrap();
         let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
-        assert_eq!(code.matches("__workletHash").count(), 1, "{version}: the worklet is workletized");
-        assert_eq!(code.contains("__closure"), has_closure, "{version}");
+        assert_eq!(factories(&code, "boundWorklet_"), ["boundWorklet_boundTsx1Factory"], "{version}: the worklet is workletized");
+        // The packages of the example ship worklets too: only the text of this worklet is read.
+        let bound = code.split("function boundWorklet_boundTsx1Factory(").nth(1).unwrap_or("");
+        let bound = &bound[..bound.find("function Bound(").unwrap_or(bound.len())];
+        assert_eq!(bound.contains("__closure"), has_closure, "{version}: {bound}");
     }
 }
 
@@ -398,9 +458,22 @@ async fn malformed_worklets_package_file_fails_with_its_name() {
     }
 }
 
-/// A file that gets the Flow strip gets no worklets pass, also in an app with the worklets package.
+/// The text of `code` from `width` bytes before each `marker` to `width` bytes after it (the native chunk has no module
+/// comments, so a test finds a small module by a marker of its own).
+fn around<'a>(code: &'a str, marker: &str, width: usize) -> Vec<&'a str> {
+    code.match_indices(marker)
+        .map(|(at, _)| {
+            let start = (at.saturating_sub(width)..=at).find(|i| code.is_char_boundary(*i)).unwrap_or(at);
+            let end = (at + width).min(code.len());
+            let end = (end..=code.len()).find(|i| code.is_char_boundary(*i)).unwrap_or(code.len());
+            &code[start..end]
+        })
+        .collect()
+}
+
+/// A Flow file that is not a spec gets the Flow strip, then the worklets pass (as One).
 #[tokio::test]
-async fn flow_file_gets_no_worklets_pass() {
+async fn flow_file_gets_the_strip_then_the_worklets_pass() {
     let (_work, app) = app();
     add_worklet_code(&app);
     add_worklets_package(&app, "0.5.1");
@@ -416,10 +489,29 @@ async fn flow_file_gets_no_worklets_pass() {
     )
     .unwrap();
     let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
-    // The Flow file is in the bundle with its types removed and as written; only the app's TypeScript
-    // worklet (`add_worklet_code`) is workletized, so the worklets pass did run in this build.
-    assert!(code.contains("function flowWorklet(x)"), "the Flow file is not in the bundle as written");
-    assert_eq!(code.matches("__workletHash").count(), 1, "only the TypeScript worklet is workletized");
+    let flow = around(&code, "MARKER_FLOW_WORKLET", 400);
+    assert!(!flow.is_empty(), "the Flow file is not in the bundle");
+    assert_eq!(factories(&code, "flowWorklet_"), ["flowWorklet_flowWorkletJs1Factory"], "{flow:#?}");
+    for types in ["x: number", "): string"] {
+        assert!(flow.iter().all(|text| !text.contains(types)), "{types} stays in {flow:#?}");
+    }
+}
+
+/// A Flow spec gets the codegen and the strip, and no worklets pass (One returns a spec unchanged), also when its text
+/// names a worklet.
+#[tokio::test]
+async fn flow_spec_gets_no_worklets_pass() {
+    let (_work, app) = app();
+    add_unmarked_flow_spec(&app);
+    let spec = app.join("node_modules/foo/src/specs/FooSwitchNativeComponent.js");
+    let text = std::fs::read_to_string(&spec).unwrap();
+    std::fs::write(&spec, format!("// The UI thread runs no 'worklet' of this file.\n{text}")).unwrap();
+    add_worklets_package(&app, "0.5.1");
+    let code = bundle(&app, &options(Platform::Android)).await.unwrap();
+    let spec = around(&code, "uiViewClassName: \"FooSwitch\"", 400);
+    assert_eq!(spec.len(), 1, "no view config for FooSwitch");
+    assert!(!spec[0].contains("__workletHash"), "{}", spec[0]);
+    assert!(factories(&code, "foo_").is_empty(), "{}", spec[0]);
 }
 
 /// A stand-in package `foo` whose entry is a typed `.js` spec with no `@flow` comment, and a route
@@ -458,7 +550,7 @@ async fn typed_js_spec_without_flow_comment_builds_in_an_app_with_worklets() {
     let code = bundle(&app, &options(Platform::Android)).await.unwrap();
     assert!(code.contains("uiViewClassName: \"FooSwitch\""), "no view config for FooSwitch");
     // The worklets pass ran in this build.
-    assert_eq!(code.matches("__workletHash").count(), 1);
+    assert_eq!(factories(&code, "appWorklet_"), ["appWorklet_workletTsx1Factory"]);
 }
 
 /// As in the web build: an import inside a `data:` module (a virtual importer) is refused, so it cannot reach a file
@@ -734,6 +826,14 @@ async fn fixture_bundle_builds_for_each_platform() {
         assert_eq!(read, u64::try_from(own).unwrap(), "{name}: {report:?}");
 
         let code = bundle(&app, &options(platform)).await.unwrap();
+        // G43: RNGH's own worklets are worklets in the bundle, as the pan gesture's `changeEventCalculator`
+        // (src/handlers/gestures/panGesture.ts).
+        let calculator = "changeEventCalculator_reactNativeGestureHandler_panGestureTs1";
+        assert!(
+            [".__workletHash", "Factory("].iter().any(|after| code.contains(&format!("{calculator}{after}"))),
+            "{name}: {calculator} is not a worklet: {:?}",
+            factories(&code, "changeEventCalculator_")
+        );
         // The worklet of app/second.tsx: the compiled component (a memo cache) passes the worklet's factory to
         // useAnimatedStyle in place, with its closure.
         let second = code.split("function Second() {").nth(1).expect("the component Second");
@@ -785,6 +885,8 @@ async fn fixture_bundle_builds_for_each_platform() {
         for npm in ["RNCSafeAreaProvider", "RNCSafeAreaView"] {
             assert!(!code.contains(npm), "{name}: the bundle has {npm} of the npm package");
         }
+        // G43: the pan box of the gesture screen, whose callbacks run on the UI runtime (e2e-native/maestro/gesture.yaml).
+        assert!(code.contains("\"pan-box\""), "{name}: the pan box of the gesture screen is not in the bundle");
         // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
         assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
         // Task 19: the fixture uses `@ferrobase/client/updates`, and the core of the client module is in the bundle.

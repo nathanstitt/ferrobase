@@ -1228,7 +1228,7 @@
         {
             "kind": "compiled",
             "function": [
-                29,
+                35,
                 1
             ],
             "name": "TapBox",
@@ -1237,7 +1237,16 @@
         {
             "kind": "compiled",
             "function": [
-                45,
+                51,
+                1
+            ],
+            "name": "PanBox",
+            "memoSlots": 9
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                65,
                 16
             ],
             "name": "GestureScreen",

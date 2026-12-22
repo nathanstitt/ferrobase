@@ -4,9 +4,15 @@ import { c as _c } from "react/compiler-runtime";
 // the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
 // dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
 // tap shows `tap:<n>`.
+// The pan box (G43): its pan gesture has no `runOnJS(true)`, so gesture-handler runs its callbacks on the UI runtime,
+// and its own event code there (the event `callback` and `runWorklet` of useAnimatedGesture.ts) must be worklets.
+// That is so only when the build runs the worklets transform on node_modules; without it the pan throws on the
+// device ("Called 'callback'"). The tap box uses
+// `runOnJS(true)`, so its callbacks run on the JS thread and it does not find this fault. Each pan shows `pan:<n>`.
 import { Component, type ReactNode, useState } from 'react';
 import { Text, View } from 'react-native';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
+import { runOnJS } from 'react-native-reanimated';
 class Probe extends Component<{
   name: string;
   children: ReactNode;
@@ -84,6 +90,62 @@ function TapBox() {
 function _temp(n) {
   return n + 1;
 }
+function PanBox() {
+  const $ = _c(9);
+  const [pans, setPans] = useState(0);
+  let t0;
+  if ($[0] !== pans) {
+    t0 = Gesture.Pan().onEnd(() => {
+      runOnJS(setPans)(pans + 1);
+    });
+    $[0] = pans;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  const pan = t0;
+  let t1;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      width: 160,
+      height: 160,
+      backgroundColor: "purple",
+      justifyContent: "center"
+    };
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  let t2;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = {
+      color: "white",
+      textAlign: "center"
+    };
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  const t3 = `pan:${pans}`;
+  let t4;
+  if ($[4] !== t3) {
+    t4 = <View testID="pan-box" style={t1}><Text testID="gesture-pans" style={t2}>{t3}</Text></View>;
+    $[4] = t3;
+    $[5] = t4;
+  } else {
+    t4 = $[5];
+  }
+  let t5;
+  if ($[6] !== pan || $[7] !== t4) {
+    t5 = <GestureDetector gesture={pan}>{t4}</GestureDetector>;
+    $[6] = pan;
+    $[7] = t4;
+    $[8] = t5;
+  } else {
+    t5 = $[8];
+  }
+  return t5;
+}
 export default function GestureScreen() {
   const $ = _c(2);
   let t0;
@@ -99,7 +161,7 @@ export default function GestureScreen() {
   }
   let t1;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <GestureHandlerRootView nativeID="MARKER_GESTURE" style={t0}><Probe name="gesture"><TapBox /></Probe></GestureHandlerRootView>;
+    t1 = <GestureHandlerRootView nativeID="MARKER_GESTURE" style={t0}><Probe name="gesture"><TapBox /><PanBox /></Probe></GestureHandlerRootView>;
     $[1] = t1;
   } else {
     t1 = $[1];
