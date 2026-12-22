@@ -68,16 +68,19 @@ async function startIn(record: Started, command: 'serve' | 'dev', port: number) 
     // The server prints one JSON line when it listens.
     await new Promise<void>((resolve, reject) => {
         server.once('exit', (code) => reject(new Error(`ferrobase ${command} exited with ${code}:\n${log}`)))
+        // A spawn that fails (no binary) gives `error` and no `exit`.
+        server.once('error', (error) => reject(new Error(`ferrobase ${command} did not start: ${error.message}`)))
         createInterface({ input: server.stdout! }).on('line', (line) => {
             if (line.includes('"event":"ready"')) resolve()
         })
     })
 }
 
-/** Stops the process of `record` if it runs, and removes its dirs. */
+/** Stops the process of `record` if it runs, and removes its dirs. A child with no `pid` never started, so it gives no
+ * `exit` to wait for. */
 async function stop(record: Started) {
     const child = record.child
-    if (child && child.exitCode === null && child.signalCode === null) {
+    if (child && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
         const exited = new Promise((resolve) => child.once('exit', resolve))
         child.kill('SIGTERM')
         await exited
