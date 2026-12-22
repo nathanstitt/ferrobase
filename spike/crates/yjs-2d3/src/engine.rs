@@ -383,15 +383,34 @@ impl<const LIMITS: bool> Engine for Octo<LIMITS> {
         Ok(doc)
     }
 
+    /// y-octo decodes the whole update before it integrates, but an error during the integration keeps what it
+    /// integrated before (its `apply_update` doc). So on an error this decodes the update again with the same limits:
+    /// when it decodes, the error came from the integration, and the document is poisoned (each later call gives
+    /// `document_poisoned`; the room drops it and loads again from the store, which never got the update). A refused
+    /// decode changed nothing, and the document stays usable. The success path does no extra work.
     fn apply(&self, update: &[u8]) -> Result<(), EngineError> {
-        self.run(EngineError::InvalidUpdate, |doc| {
+        let applied = self.run(EngineError::InvalidUpdate, |doc| {
             if LIMITS {
                 doc.apply_update_from_binary_v1_with_origin_and_limits(update, None::<y_octo::Origin>, &octo_limits())
                     .map_err(|_| EngineError::InvalidUpdate)
             } else {
                 doc.apply_update_from_binary_v1(update).map_err(|_| EngineError::InvalidUpdate)
             }
-        })
+        });
+        if applied.is_err() && !self.poisoned.load(Ordering::Acquire) {
+            let decodes = guarded(EngineError::InvalidUpdate, || {
+                let decoded = if LIMITS {
+                    y_octo::Update::decode_v1_with_limits(update, &octo_limits()).is_ok()
+                } else {
+                    y_octo::Update::decode_v1(update).is_ok()
+                };
+                Ok(decoded)
+            });
+            if decodes != Ok(false) {
+                self.poisoned.store(true, Ordering::Release);
+            }
+        }
+        applied
     }
 
     fn encode_state(&self) -> Result<Vec<u8>, EngineError> {

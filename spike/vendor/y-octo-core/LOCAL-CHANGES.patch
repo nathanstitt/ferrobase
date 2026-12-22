@@ -1,0 +1,103 @@
+diff --git a/src/decoder_v1.rs b/src/decoder_v1.rs
+index 9d68b02a..fd7aa6b9 100644
+--- a/src/decoder_v1.rs
++++ b/src/decoder_v1.rs
+@@ -6,7 +6,7 @@ use crate::{
+     order_range::ClockRange,
+     state_vector::StateVectorCore,
+     utf16::{is_valid_utf8, utf16_len},
+-    varint::{decode_var_i32_with_sign, decode_var_u64},
++    varint::{decode_var_i53_with_sign, decode_var_u64}, // ferrobase spike patch (a)
+ };
+
+ const MIN_CLIENT_BYTES: u64 = 3;
+@@ -304,11 +304,11 @@ fn read_var_u64_at(input: &[u8], pos: usize) -> Result<(u64, usize), CodecError>
+ }
+
+ #[inline]
+-fn read_var_i32_with_sign_at(input: &[u8], pos: usize) -> Result<((i32, bool), usize), CodecError> {
++fn read_var_i53_with_sign_at(input: &[u8], pos: usize) -> Result<((i64, bool), usize), CodecError> { // ferrobase spike patch (a)
+     if pos > input.len() {
+         return Err(CodecError::UnexpectedEof);
+     }
+-    let (val, used) = decode_var_i32_with_sign(&input[pos..])?;
++    let (val, used) = decode_var_i53_with_sign(&input[pos..])?; // ferrobase spike patch (a)
+     if used > input.len() - pos {
+         return Err(CodecError::UnexpectedEof);
+     }
+@@ -327,12 +327,12 @@ fn read_var_u64_sink<S: V1Sink>(input: &[u8], pos: usize, sink: &mut S) -> Resul
+ }
+
+ #[inline]
+-fn read_var_i32_with_sign_sink<S: V1Sink>(
++fn read_var_i53_with_sign_sink<S: V1Sink>( // ferrobase spike patch (a)
+     input: &[u8],
+     pos: usize,
+     sink: &mut S,
+-) -> Result<((i32, bool), usize), CodecError> {
+-    match read_var_i32_with_sign_at(input, pos) {
++) -> Result<((i64, bool), usize), CodecError> { // ferrobase spike patch (a)
++    match read_var_i53_with_sign_at(input, pos) { // ferrobase spike patch (a)
+         Ok(v) => Ok(v),
+         Err(e) => {
+             let rem = if pos <= input.len() { input.len() - pos } else { 0 };
+@@ -720,11 +720,13 @@ fn decode_any_scalar<S: V1Sink>(input: &[u8], tag: u8, cur: usize, sink: &mut S)
+         sink.on_any_null()?;
+         Ok(cur)
+     } else if tag == 2 {
+-        let ((val, negative), p) = read_var_i32_with_sign_sink(input, cur, sink)?;
++        let ((val, negative), p) = read_var_i53_with_sign_sink(input, cur, sink)?; // ferrobase spike patch (a)
+         if val == 0 && negative {
+             sink.on_any_f32_bits(0x8000_0000u32)?;
+-        } else {
+-            sink.on_any_i32(val)?;
++        } else if let Ok(small) = i32::try_from(val) { // ferrobase spike patch (a)
++            sink.on_any_i32(small)?; // ferrobase spike patch (a)
++        } else { // ferrobase spike patch (a): a wider integer is a float64, exact up to 53 bits (Yjs keeps a number)
++            sink.on_any_f64_bits((val as f64).to_bits())?; // ferrobase spike patch (a)
+         }
+         Ok(p)
+     } else if tag == 3 {
+diff --git a/src/varint.rs b/src/varint.rs
+index 9380e55b..7a7632af 100644
+--- a/src/varint.rs
++++ b/src/varint.rs
+@@ -102,6 +102,38 @@ pub fn decode_var_i32_with_sign(input: &[u8]) -> Result<((i32, bool), usize), Co
+     Ok(((val, is_negative), i))
+ }
+
++// ferrobase spike patch (a): lib0 `readVarInt` reads the safe integer range of JavaScript (53 bits), and the tinycld
++// Go server writes a millisecond time (41 bits) as an `Any` varInt. Same form as `decode_var_i32_with_sign`.
++/// Decodes a lib0 signed varint of at most 53 bits of magnitude, together with its sign bit.
++pub fn decode_var_i53_with_sign(input: &[u8]) -> Result<((i64, bool), usize), CodecError> {
++    if input.is_empty() {
++        return Err(CodecError::UnexpectedEof);
++    }
++    let first = input[0];
++    let is_negative = (first & 0x40) != 0;
++    let mut num = (first & 0x3f) as u64;
++    let mut curr = first;
++    let mut i = 1usize;
++    let mut shift = 6u32;
++    while (curr & 0x80) != 0 {
++        if shift >= 53 {
++            return Err(CodecError::VarintOverflow);
++        }
++        if i >= input.len() {
++            return Err(CodecError::UnexpectedEof);
++        }
++        curr = input[i];
++        num |= ((curr & 0x7f) as u64) << shift;
++        shift += 7;
++        i += 1;
++    }
++    if num > (1u64 << 53) - 1 {
++        return Err(CodecError::VarintOverflow);
++    }
++    let val = if is_negative { -(num as i64) } else { num as i64 };
++    Ok(((val, is_negative), i))
++}
++
+ /// Decodes a lib0 signed 32-bit varint.
+ pub fn decode_var_i32(input: &[u8]) -> Result<(i32, usize), CodecError> {
+     let ((val, _), len) = decode_var_i32_with_sign(input)?;

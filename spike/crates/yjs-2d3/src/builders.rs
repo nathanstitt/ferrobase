@@ -59,6 +59,68 @@ pub fn item_update(client: u64, content_ref: u8, count: u64, content: &[u8]) -> 
     out
 }
 
+/// The largest update that a caller passes to a decode (docs/specs/2026-12-17-sync-2d-design.md: 262,144 bytes).
+pub const UPDATE_LIMIT: usize = 262_144;
+
+/// A lib0 v1 update that decodes but cannot integrate in full: client 2 has an item whose parent is the item (1, 0),
+/// and client 1 has that item, a `null` at `m.k` (a value, not a type, so it cannot be a parent). The clients are
+/// written in the order of Yjs (the higher client first). An engine that integrates client 1 before it finds the bad
+/// parent of client 2 has changed the document when it gives the error.
+pub fn bad_parent_update() -> Vec<u8> {
+    let mut out = Vec::new();
+    var_uint(2, &mut out); // two clients
+    var_uint(1, &mut out); // client 2: one block
+    var_uint(2, &mut out);
+    var_uint(0, &mut out); // clock
+    out.push(8 | 0x20); // a list of `Any`, no origin, a parent key
+    var_uint(0, &mut out); // the parent is an item, by id
+    var_uint(1, &mut out);
+    var_uint(0, &mut out);
+    var_string("x", &mut out);
+    var_uint(1, &mut out);
+    out.push(126);
+    var_uint(1, &mut out); // client 1: one block
+    var_uint(1, &mut out);
+    var_uint(0, &mut out);
+    out.push(8 | 0x20);
+    var_uint(1, &mut out); // the parent is a root, by name
+    var_string("m", &mut out);
+    var_string("k", &mut out);
+    var_uint(1, &mut out);
+    out.push(126);
+    var_uint(0, &mut out); // the delete set: no client
+    out
+}
+
+/// A lib0 v1 update that decodes but whose last item cannot integrate: client 3 puts a `null` in the root array `b`,
+/// client 1 a `null` in the root array `a`, and client 2 an item whose left origin is the item of client 1 and whose
+/// right origin is the item of client 3: its two neighbours lie in two different lists. Client 2 needs both, so an
+/// engine integrates clients 3 and 1 first; when it then refuses client 2, the first two items may stay.
+pub fn split_origins_update() -> Vec<u8> {
+    let mut out = Vec::new();
+    var_uint(3, &mut out); // three clients, the higher first
+    for (client, root) in [(3, "b"), (2, ""), (1, "a")] {
+        var_uint(1, &mut out); // one block
+        var_uint(client, &mut out);
+        var_uint(0, &mut out); // clock
+        if root.is_empty() {
+            out.push(8 | 0x80 | 0x40); // a list of `Any`, a left and a right origin
+            var_uint(1, &mut out);
+            var_uint(0, &mut out);
+            var_uint(3, &mut out);
+            var_uint(0, &mut out);
+        } else {
+            out.push(8); // a list of `Any`, no origin, no parent key
+            var_uint(1, &mut out); // the parent is a root, by name
+            var_string(root, &mut out);
+        }
+        var_uint(1, &mut out);
+        out.push(126);
+    }
+    var_uint(0, &mut out); // the delete set: no client
+    out
+}
+
 /// An `Any` value of `depth` nested arrays, each with one element, around a `null`.
 pub fn nested_arrays(depth: usize) -> Vec<u8> {
     let mut value = Vec::with_capacity(depth * 2 + 1);
@@ -139,6 +201,20 @@ pub fn k11_case(name: &str) -> Option<Vec<u8>> {
             any.push(126);
             item_update(5, 8, 1, &any)
         }
+        // 128 nested maps of 2^26 entries (the depth limit), each with one entry, around a string that fills the
+        // update to the size limit of the spec (262,144 bytes): each level may reserve for the bytes that remain, and
+        // all levels hold their reservation at the same time.
+        "any_nested_maps_128x2_26_at_size_limit" => {
+            for _ in 0..128 {
+                any.push(118);
+                var_uint(1 << 26, &mut any);
+                var_string("a", &mut any);
+            }
+            let frame = item_update(5, 8, 1, &any).len() + 4;
+            any.push(119);
+            var_string(&"x".repeat(UPDATE_LIMIT.checked_sub(frame)?), &mut any);
+            item_update(5, 8, 1, &any)
+        }
         // The item content: a list of 2^31 `Any` values, with no value.
         "content_any_2_31" => item_update(5, 8, 1 << 31, &[]),
         // The item content: a list of 2^30 JSON strings, with no string.
@@ -173,10 +249,11 @@ pub fn k11_case(name: &str) -> Option<Vec<u8>> {
 }
 
 /// The K11 cases with a huge count, in the order of the task 1 report, then the twin.
-pub const K11_CASES: [&str; 8] = [
+pub const K11_CASES: [&str; 9] = [
     "any_map_2_26",
     "any_array_2_31",
     "any_nested_maps_4x2_26",
+    "any_nested_maps_128x2_26_at_size_limit",
     "content_any_2_31",
     "content_json_2_30",
     "update_clients_2_26",

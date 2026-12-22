@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::builders::{K11_CASES, awareness_update, decode_state_vector, item_update, var_int};
+use crate::builders::{K11_CASES, awareness_update, bad_parent_update, decode_state_vector, item_update, split_origins_update, var_int};
 use crate::canon::canonical;
 use crate::child::peak_kib;
 use crate::engine::{Engine, EngineError, OctoLimited, RootKind, SERVER_CLIENT_ID, Yrs};
@@ -357,6 +357,74 @@ fn any_int_2_40<E: Engine>() -> Check {
     same(eng(doc.map_text_of("m"), "read")?, "{\"k\":1099511627776}".to_string(), "map m")
 }
 
+/// The label of the float32 row.
+const ANY_F32_2_40: &str = "an `Any` float32 of 2^40 (tag 124: JavaScript Yjs writes 2^40 so) in a map value reads back";
+
+/// An `Any` float32 of 2^40 in a map value: Yjs `writeAny` writes an integer above 31 bits as a float32 when that is
+/// exact (2^40 is), so a JavaScript client sends this. The read of the map must give the number exactly.
+fn any_f32_2_40<E: Engine>() -> Check {
+    let mut content = vec![124];
+    content.extend_from_slice(&1_099_511_627_776_f32.to_be_bytes());
+    let update = item_update(7, 8, 1, &content);
+    let doc = E::new_server_doc();
+    eng(doc.apply(&update), "apply")?;
+    same(eng(doc.map_text_of("m"), "read")?, "{\"k\":1099511627776}".to_string(), "map m")
+}
+
+/// The label of the partial-apply row.
+const PARTIAL_APPLY: &str =
+    "an update whose item has a value (not a type) as its parent: applied in full as Yjs does, or refused with no partial change";
+
+/// An update that decodes, with two clients: client 1 puts a `null` at `m.k`; client 2 has an item whose parent is that
+/// value. JavaScript Yjs 13.6.33 applies it with no error (`Item.getMissing` gives the item no parent type, so it is
+/// kept as GC) and reads `{"k":null}`. An engine may refuse it, but then it must not keep a part of it: after the
+/// error the state is the state before, or the document refuses each later call (`document_poisoned`: the room drops
+/// it and loads again from the store, spec 11.2 step 7).
+fn partial_apply<E: Engine>() -> Check {
+    refused_with_no_part::<E>("partial-apply", &bad_parent_update(), Some(("m", "{\"k\":null}")))
+}
+
+/// The label of the split-origins row.
+const SPLIT_ORIGINS: &str =
+    "an update whose last item has its two origins in two different lists: refused with no partial change (or applied)";
+
+/// An update that decodes, whose last item (client 2) has its left origin in the root array `a` and its right origin
+/// in the root array `b`. An engine may refuse it; then it must not keep the items of clients 1 and 3, which it
+/// integrates first. An apply with no error passes (the row is about a partial apply, not about the result).
+fn split_origins<E: Engine>() -> Check {
+    refused_with_no_part::<E>("split-origins", &split_origins_update(), None)
+}
+
+/// Applies `update` to a new server document. `Ok` passes when `read` is `None`, or when the map root `read.0` reads
+/// `read.1`. `invalid_update` passes when the state after is the state before, or when the document refuses each
+/// later call (`document_poisoned`). Prints which branch it took (no content).
+fn refused_with_no_part<E: Engine>(name: &str, update: &[u8], read: Option<(&str, &str)>) -> Check {
+    let server = E::new_server_doc();
+    let before = eng(server.encode_state(), "encode before")?;
+    match server.apply(update) {
+        Ok(()) => {
+            println!("{name} {}: applied with no error", E::NAME);
+            match read {
+                Some((root, want)) => same(eng(server.map_text_of(root), "read")?, want.to_string(), "applied with no error: the map"),
+                None => Ok(()),
+            }
+        }
+        Err(EngineError::InvalidUpdate) => match server.encode_state() {
+            Err(EngineError::Poisoned) => {
+                println!("{name} {}: refused; the document is poisoned", E::NAME);
+                Ok(())
+            }
+            Ok(after) if after == before => {
+                println!("{name} {}: refused; the state is the state before", E::NAME);
+                Ok(())
+            }
+            Ok(_) => Err("refused (invalid_update), but the document keeps a part of the update".to_string()),
+            Err(e) => Err(format!("refused, then encode: {}", e.code())),
+        },
+        Err(e) => Err(format!("apply: {}", e.code())),
+    }
+}
+
 /// Cross-engine: peers of both engines edit the same text offline, exchange diffs, and converge; two servers (one
 /// of each engine) get the updates in different orders and give the same text and state vector; each server's
 /// full state loads in the other engine.
@@ -647,6 +715,12 @@ fn cause_of(label: &str, verdict: &str) -> Option<&'static str> {
         Some(
             "y-octo reads an `Any` varInt (tag 125) as i32 (y-octo any.rs:179, y-octo-core varint.rs:73): a 41-bit value, as the tinycld Go server writes a millisecond time, is `invalid_update` (S5 row 3)",
         )
+    } else if label.contains(ANY_F32_2_40) {
+        Some(
+            "y-octo's `Serialize` of `Any::Float32` writes the shortest float32 text, so a large float32 (2^40 as Yjs writes it) reads back rounded through serde (the encoded bytes keep the value)",
+        )
+    } else if label.contains(PARTIAL_APPLY) || label.contains(SPLIT_ORIGINS) {
+        Some("an update that decodes but fails during integration: refused, and a part of it stays in the document")
     } else if verdict.contains("V2 bytes") {
         Some("V2 bytes apply as V1 with no error (kept as pending), not refused")
     } else {
@@ -691,13 +765,18 @@ pub fn run(options: &Options) -> ExitCode {
             not_pass.push((label.to_string(), result.to_string()));
         }
     };
-    let _ = writeln!(out, "# S7 engines: yrs (vendored 0.28.2 + local changes) and y-octo 0.5.0\n");
+    let _ = writeln!(
+        out,
+        "# S7 engines: yrs (vendored 0.28.2 + local changes 1-4) and y-octo 0.5.0 (spike copy with patches (a) and (b), \
+         spike/vendor/README.md)\n"
+    );
     let _ = writeln!(
         out,
         "Made by `cargo run --release --manifest-path spike/Cargo.toml -p yjs-2d3 -- engines` ({} build, {}). \
-         Each row is `pass`, `FAIL: <reason>` or `not run`.\n",
+         Each row is `pass`, `FAIL: <reason>` or `not run`. Commit: {}.\n",
         if cfg!(debug_assertions) { "debug" } else { "release" },
-        std::env::consts::OS
+        std::env::consts::OS,
+        crate::report::commit()
     );
 
     // K1-K10.
@@ -938,6 +1017,12 @@ pub fn run(options: &Options) -> ExitCode {
     }
     rows.push([ANY_INT_2_40.to_string(), "yrs".to_string(), outcome(any_int_2_40::<Yrs>)]);
     rows.push([ANY_INT_2_40.to_string(), "octo".to_string(), outcome(any_int_2_40::<OctoLimited>)]);
+    rows.push([ANY_F32_2_40.to_string(), "yrs".to_string(), outcome(any_f32_2_40::<Yrs>)]);
+    rows.push([ANY_F32_2_40.to_string(), "octo".to_string(), outcome(any_f32_2_40::<OctoLimited>)]);
+    rows.push([PARTIAL_APPLY.to_string(), "yrs".to_string(), outcome(partial_apply::<Yrs>)]);
+    rows.push([PARTIAL_APPLY.to_string(), "octo".to_string(), outcome(partial_apply::<OctoLimited>)]);
+    rows.push([SPLIT_ORIGINS.to_string(), "yrs".to_string(), outcome(split_origins::<Yrs>)]);
+    rows.push([SPLIT_ORIGINS.to_string(), "octo".to_string(), outcome(split_origins::<OctoLimited>)]);
     match unframe(&std::fs::read(fixtures_dir().join("boards.awareness")).unwrap_or_default()) {
         Ok(frames) => {
             rows.push([

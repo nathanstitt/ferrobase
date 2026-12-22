@@ -6633,8 +6633,6 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 [[package]]
 name = "y-octo"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6e65bb1a48f544378944b7a4733e263c3e8425c4f76297e68a9b7f4370a7643"
 dependencies = [
  "ahash 0.8.12",
  "arbitrary",
@@ -6657,8 +6655,6 @@ dependencies = [
 [[package]]
 name = "y-octo-core"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f33df5bbde25f7e99f2fee94a7e94b5207f3837485a8562655368d24437d1da"
 
 [[package]]
 name = "yansi"

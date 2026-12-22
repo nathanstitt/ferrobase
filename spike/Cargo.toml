@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
 members = ["crates/spike-build", "crates/fingerprint", "crates/yjs-2d3"]
+# The patched copies of y-octo (vendor/README.md) are path dependencies, not members.
+exclude = ["vendor"]
 
 [profile.release]
 debug = false
+
+# The yjs-2d3 spike runs y-octo with two local patches, for the spike only (vendor/README.md).
+[patch.crates-io]
+y-octo = { path = "vendor/y-octo" }
+y-octo-core = { path = "vendor/y-octo-core" }

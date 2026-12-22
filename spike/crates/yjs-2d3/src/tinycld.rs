@@ -830,7 +830,11 @@ fn is_pending(load: &Load) -> bool {
 
 fn report(copy: &CopyReport, rows: Option<&[RowResult]>, scratch_deleted: bool) -> String {
     let mut out = String::new();
-    out.push_str("# S5: the tinycld checkpoints in yrs 0.28.2 and y-octo 0.5.0\n\n");
+    out.push_str(
+        "# S5: the tinycld checkpoints in yrs 0.28.2 (local changes 1-4) and y-octo 0.5.0 (spike copy with patches (a) \
+         and (b), spike/vendor/README.md)\n\n",
+    );
+    let _ = writeln!(out, "Commit: {}.\n", crate::report::commit());
     out.push_str(
         "Written by `yjs-2d3 s5` from a plain copy of the local tinycld development database (`realtime_doc_checkpoints`). \
          Only ordinals, kinds, sizes, epochs, booleans, counts, our own codes and the fixed root names of Text and \
