@@ -510,16 +510,27 @@ pub(crate) async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl F
 /// loses the answer that the server sent (the lingering close of nginx).
 async fn drain(frames: BodyStream<Body>, service: &RouteService) {
     let settings = &service.settings;
-    drain_with(frames, service.clock.as_ref(), settings.drain_bytes, settings.drain_wait).await;
+    // A route body is small (1 MiB): its drain has no idle limit of its own, only its bounds of bytes and of time.
+    let limits = DrainLimits { bytes: settings.drain_bytes, wait: settings.drain_wait, idle: settings.drain_wait };
+    drain_with(frames, service.clock.as_ref(), limits).await;
+}
+
+/// The bounds of a drain: it ends at the first of `bytes` read, `wait` in all, and `idle` with no frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DrainLimits {
+    pub bytes: u64,
+    pub wait: Duration,
+    pub idle: Duration,
 }
 
 /// [`drain`] with its limits given: the file routes use it with no route service.
-pub(crate) async fn drain_with(mut frames: BodyStream<Body>, clock: &dyn Clock, bytes: u64, wait: Duration) {
+pub(crate) async fn drain_with(mut frames: BodyStream<Body>, clock: &dyn Clock, limits: DrainLimits) {
+    let DrainLimits { bytes, wait, idle } = limits;
     let reading = async {
         let mut seen = 0_u64;
         while seen < bytes {
-            match frames.next().await {
-                Some(Ok(frame)) => seen += frame.data_ref().map_or(0, |data| data.len() as u64),
+            match before(clock, idle, frames.next()).await {
+                Some(Some(Ok(frame))) => seen = seen.saturating_add(frame.data_ref().map_or(0, |data| data.len() as u64)),
                 _ => break,
             }
         }
@@ -534,8 +545,8 @@ fn drain_later(service: &Arc<RouteService>, frames: BodyStream<Body>) {
 }
 
 /// [`drain_later`] with the clock and the limits given: the file routes use it with no route service.
-pub(crate) fn drain_later_with(frames: BodyStream<Body>, clock: Arc<dyn Clock>, bytes: u64, wait: Duration) {
-    ferrobase_log::spawn(async move { drain_with(frames, clock.as_ref(), bytes, wait).await });
+pub(crate) fn drain_later_with(frames: BodyStream<Body>, clock: Arc<dyn Clock>, limits: DrainLimits) {
+    ferrobase_log::spawn(async move { drain_with(frames, clock.as_ref(), limits).await });
 }
 
 /// The bytes of one body that wait for a place: counted in the total of the service until the call has its answer.
