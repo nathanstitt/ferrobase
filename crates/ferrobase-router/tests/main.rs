@@ -7,6 +7,7 @@ mod builds;
 mod common;
 mod front;
 mod helper;
+mod idle;
 mod open;
 mod org_files;
 mod outside_core;

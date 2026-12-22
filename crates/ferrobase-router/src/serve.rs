@@ -15,7 +15,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::{
     admin::{self, ADMIN_SOCKET, Admin},
     builds::{BuildError, Builds},
-    front::Front,
+    front::{Drained, Front},
+    idle::Idle,
     lifecycle::Lifecycle,
     lock::{LockError, RootLock},
     place::{Placement, binary_key},
@@ -72,6 +73,19 @@ pub const STOP_DRAIN: Duration = Duration::from_secs(10);
 /// The days that a line of the router's log database is kept (the default of the core, `log.keepDays`).
 pub const LOG_KEEP_DAYS: u32 = 14;
 
+/// The stop of the router (ruling 19): the front accepts no more requests and waits up to [`STOP_DRAIN`] for the ones
+/// in flight; each shard gets SIGTERM (it closes its orgs with their drain), and SIGKILL after [`STOP_GRACE`]; then it
+/// waits until each org that a shard held was released and its directory went back. After it no pid file of a shard
+/// is left, so the next start reaps nothing (K5).
+pub async fn stop(front: &Front, shards: &Shards, placement: &Placement) -> Drained {
+    front.stop();
+    let drained = front.drain(STOP_DRAIN).await;
+    tracing::info!(waited = drained.waited, cut = drained.cut, "the requests in flight ended; the shards stop");
+    shards.stop_all(STOP_GRACE).await;
+    placement.wait_empty().await;
+    drained
+}
+
 /// The subscriber of `serve` (ruling 23): a stderr layer with the filter of `RUST_LOG` (default `info`), and the
 /// delivery layer of the log database, which [`run`] opens after the lock of the root. Call it once, before [`run`].
 #[must_use]
@@ -125,12 +139,18 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let lifecycle = Lifecycle::new(
         Arc::clone(&settings),
         store.clone(),
-        placement,
+        placement.clone(),
         builds,
         Arc::clone(&privileged),
         shards.clone(),
         Arc::clone(&timer),
     );
+    // Before any open: a crash can have left an org directory with a uid of the range (ruling 40, K6).
+    let given = lifecycle.give_back_all().await?;
+    tracing::info!(given, "the org directories went back to the router's uid");
+    let _recovery = lifecycle.start_recovery();
+    let idle = Idle::new(lifecycle.clone(), placement.clone(), shards.clone(), store.clone(), Arc::clone(&settings), Arc::clone(&timer));
+    let sweep = idle.start().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     let front = Front::new(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer));
     // The close of suspend and delete and the rebuild of `org plan --now` run under the org lock (ruling 51).
     let admin = Admin::start(store, &settings, Arc::new(lifecycle), Arc::clone(&timer)).await?;
@@ -160,10 +180,9 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
         _ = interrupt.recv() => {}
     }
     tracing::info!("the router stops");
-    front.stop();
-    let drained = front.drain(STOP_DRAIN).await;
-    tracing::info!(waited = drained.waited, cut = drained.cut, "the requests in flight ended; the shards stop");
-    shards.stop_all(STOP_GRACE).await;
+    // No park and no stop of an empty shard runs during the stop.
+    drop(sweep);
+    stop(&front, &shards, &placement).await;
     std::fs::remove_file(&socket)?;
     if let Some(delivery) = log {
         // The writer ends before the lock of the root goes.

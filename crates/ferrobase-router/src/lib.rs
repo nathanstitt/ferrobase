@@ -16,6 +16,7 @@ pub mod forms;
 pub mod front;
 pub mod fsat;
 pub mod helper;
+pub mod idle;
 pub mod keys;
 pub mod lifecycle;
 pub mod lines;

@@ -14,8 +14,8 @@ use ferrobase_shard_protocol::{READY_EVENT, Ready};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    BACK_OFF_FIRST, BACK_OFF_MOST, BUSY_REST, CRASH_WINDOW, Inner, Live, MAX_NUMBER, READY_WAIT, ShardExit, ShardHandle, ShardKey,
-    SuperviseError, lock, logs, socket_paths,
+    BACK_OFF_FIRST, BACK_OFF_MOST, BUSY_REST, CRASH_WINDOW, Inner, Live, LostShard, MAX_NUMBER, READY_WAIT, ShardExit, ShardHandle,
+    ShardKey, SuperviseError, lock, logs, socket_paths,
 };
 use crate::{
     child::{ChildExit, Sig},
@@ -441,7 +441,10 @@ async fn finish(inner: &Inner, name: &str, exit: Option<ChildExit>) {
     if exit.is_some() {
         release(inner, name, generation, &paths, slot).await;
     } else {
+        // The root helper is lost (ruling 40): its directories go back after the next `Hello`
+        // ([`super::Shards::recover_lost`]); until then the slot stays taken.
         tracing::error!(shard = %name, "the connection of a shard to the root helper ended with no exit; its slot stays taken");
+        lock(&inner.state).lost.push(LostShard { name: name.to_string(), generation, slot });
     }
     let ended = ShardExit { name: name.to_string(), key, generation, code, signal, crashed, lost: exit.is_none(), back_off };
     let sender = lock(&inner.state).live.remove(name).map(|live| live.ended);
@@ -452,6 +455,13 @@ async fn finish(inner: &Inner, name: &str, exit: Option<ChildExit>) {
     inner.emptied.notify_waiters();
 }
 
+/// The end steps of a shard that ended with no exit, after the next `Hello` of the root helper (ruling 40): its
+/// directories go back and its slot is free, as at [`finish`] with an exit.
+pub(super) async fn recover(inner: &Inner, lost: &LostShard) {
+    let paths = Paths::of(&inner.root, &lost.name, lost.generation);
+    release(inner, &lost.name, lost.generation, &paths, lost.slot).await;
+}
+
 /// Gives the directories of an ended shard back and deletes them with its pid file, then frees its slot (checklist 8).
 /// The give of the generation directory removes the sockets that a crashed shard left (ruling R-4-1). A directory that
 /// cannot be given back stays (the reap of the next start removes the generation directory) and keeps the slot taken.
@@ -460,7 +470,14 @@ async fn release(inner: &Inner, name: &str, generation: u64, paths: &Paths, slot
         delete(Some(&paths.run), Some(&paths.dirs), Some(&paths.pid_file)).await;
         return;
     };
-    let run_back = inner.privileged.give(GiveTarget::RunDir(name.to_string(), generation), Owner::Router).await;
+    // After the loss of the root helper, the reap of the new helper can have removed the generation directory: then
+    // nothing of it is left with the slot's uid.
+    let removed = matches!(std::fs::symlink_metadata(&paths.run), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    let run_back = if removed {
+        Ok(())
+    } else {
+        inner.privileged.give(GiveTarget::RunDir(name.to_string(), generation), Owner::Router).await.map(|_| ())
+    };
     if let Err(error) = &run_back {
         tracing::error!(shard = %name, slot = slot.0, error = %error, "the socket directory of an ended shard cannot be given back; the slot stays taken");
     } else {

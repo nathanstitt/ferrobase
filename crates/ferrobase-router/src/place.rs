@@ -124,6 +124,8 @@ struct Inner {
     starts: Mutex<HashMap<ShardKey, Arc<tokio::sync::Mutex<()>>>>,
     /// The hook of the end of a shard.
     on_end: Mutex<Option<EndHook>>,
+    /// Woken when a shard leaves the table.
+    removed: tokio::sync::Notify,
 }
 
 impl State {
@@ -189,8 +191,55 @@ impl Placement {
             state: Mutex::new(State::default()),
             starts: Mutex::new(HashMap::new()),
             on_end: Mutex::new(None),
+            removed: tokio::sync::Notify::new(),
         };
         Placement { inner: Arc::new(inner) }
+    }
+
+    /// Each shard of the table that runs (its end did not begin), with the orgs that it holds, by generation.
+    #[must_use]
+    pub fn running(&self) -> Vec<(ShardHandle, BTreeSet<String>)> {
+        lock(&self.inner.state)
+            .live
+            .values()
+            .filter(|placed| !placed.ending && !placed.handle.has_ended())
+            .map(|placed| (placed.handle.clone(), placed.orgs.clone()))
+            .collect()
+    }
+
+    /// The shard `generation` when it runs and holds no org: it leaves the table, so no org goes there again, and the
+    /// caller stops it (the stop of an empty shard, ruling 15). `None` when an org came first.
+    #[must_use]
+    pub fn take_empty(&self, generation: u64) -> Option<ShardHandle> {
+        let placed = {
+            let mut state = lock(&self.inner.state);
+            let empty = state.live.get(&generation).is_some_and(|placed| !placed.ending && placed.orgs.is_empty());
+            if !empty {
+                return None;
+            }
+            let placed = state.live.remove(&generation)?;
+            for excluded in state.excluded.values_mut() {
+                excluded.remove(&generation);
+            }
+            state.excluded.retain(|_, excluded| !excluded.is_empty());
+            placed
+        };
+        self.inner.removed.notify_waiters();
+        Some(placed.handle)
+    }
+
+    /// Ends when the table holds no shard: each shard ended, and each org that one held was released (the stop of the
+    /// router, ruling 19).
+    pub async fn wait_empty(&self) {
+        loop {
+            let removed = self.inner.removed.notified();
+            tokio::pin!(removed);
+            removed.as_mut().enable();
+            if lock(&self.inner.state).live.is_empty() {
+                return;
+            }
+            removed.await;
+        }
     }
 
     /// Sets the hook of the end of a shard (the lifecycle sets it once).
@@ -343,13 +392,16 @@ impl Placement {
 
     /// The shard `generation` no longer holds the org `slug` (its close ended, or its open failed with no effect).
     pub fn release(&self, slug: &str, generation: u64) {
-        let mut state = lock(&self.inner.state);
-        if let Some(placed) = state.live.get_mut(&generation)
-            && placed.orgs.contains(slug)
         {
-            placed.full = false;
+            let mut state = lock(&self.inner.state);
+            if let Some(placed) = state.live.get_mut(&generation)
+                && placed.orgs.contains(slug)
+            {
+                placed.full = false;
+            }
+            state.drop_org(slug, generation);
         }
-        state.drop_org(slug, generation);
+        self.inner.removed.notify_waiters();
     }
 
     /// The shard `generation` answered `shard_full` or `memory_full` to the open of `slug`: it does not hold the org,
@@ -371,17 +423,22 @@ impl Placement {
             excluded.remove(&generation);
         }
         state.excluded.retain(|_, excluded| !excluded.is_empty());
+        drop(state);
+        self.inner.removed.notify_waiters();
         Some(placed.handle)
     }
 
     /// The shard `generation` ended or ends before the directory of `slug` went to it: it does not hold the org, and
     /// no org goes there any more.
     pub fn gone(&self, slug: &str, generation: u64) {
-        let mut state = lock(&self.inner.state);
-        if let Some(placed) = state.live.get_mut(&generation) {
-            placed.ending = true;
+        {
+            let mut state = lock(&self.inner.state);
+            if let Some(placed) = state.live.get_mut(&generation) {
+                placed.ending = true;
+            }
+            state.drop_org(slug, generation);
         }
-        state.drop_org(slug, generation);
+        self.inner.removed.notify_waiters();
     }
 
     /// The shard `generation` answered `open_failed` to the open of `slug` (it quarantines the org): it does not hold the
@@ -394,6 +451,7 @@ impl Placement {
             }
             state.drop_org(slug, generation);
         }
+        self.inner.removed.notify_waiters();
         self.failed(slug);
     }
 
@@ -433,6 +491,7 @@ impl Placement {
         };
         let (handle, orgs) = held;
         if orgs.is_empty() {
+            self.inner.removed.notify_waiters();
             return;
         }
         let hook = lock(&self.inner.on_end).clone();

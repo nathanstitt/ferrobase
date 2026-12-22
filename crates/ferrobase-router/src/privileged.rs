@@ -289,7 +289,37 @@ impl Privileged {
     pub async fn reap(&self) -> Result<Vec<u32>, PrivError> {
         match self {
             Privileged::Direct(direct) => Ok(direct.engine.reap().await),
-            Privileged::Helper(client) => Ok(client.reaped.clone()),
+            Privileged::Helper(client) => Ok(client.reaped()),
+        }
+    }
+
+    /// True from the loss of the root helper to its next `Hello` (ruling 40); never in `Direct` mode.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        match self {
+            Privileged::Direct(_) => false,
+            Privileged::Helper(client) => client.is_lost(),
+        }
+    }
+
+    /// The mark of the loss of the root helper ([`HelperClient::lost`]); `None` in `Direct` mode, which has no helper.
+    #[must_use]
+    pub fn lost(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        match self {
+            Privileged::Direct(_) => None,
+            Privileged::Helper(client) => Some(client.lost()),
+        }
+    }
+
+    /// Connects to the root helper again after its loss ([`HelperClient::reconnect`]); in `Direct` mode, nothing.
+    ///
+    /// # Errors
+    ///
+    /// A [`PrivError`] of the connect or of the `Hello`.
+    pub async fn reconnect(&self) -> Result<Vec<u32>, PrivError> {
+        match self {
+            Privileged::Direct(_) => Ok(Vec::new()),
+            Privileged::Helper(client) => client.reconnect().await,
         }
     }
 }
@@ -380,19 +410,29 @@ impl Direct {
     }
 }
 
-/// The router's client of the root helper (rulings 36 and 37): the control connection of its session, and a new
-/// connection for each child.
+/// The router's client of the root helper (rulings 36, 37 and 40): the control connection of its session, and a new
+/// connection for each child. When the helper is lost (a connection ends with no answer, or a child connection ends
+/// with no `Exited`), the client is marked lost until [`HelperClient::reconnect`] gets a new `Hello`.
 pub struct HelperClient {
     root: PathBuf,
-    control: Arc<Mutex<UnixStream>>,
-    session: u64,
-    reaped: Vec<u32>,
+    want: HelloFields,
     expect: Expect,
+    /// The session of the last `Hello`.
+    session: std::sync::Mutex<Session>,
+    /// True from the loss of the helper to the next `Hello` (ruling 40).
+    lost: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// One session of the helper: its control connection, its id and the pids that its `Hello` reaped.
+struct Session {
+    control: Arc<Mutex<UnixStream>>,
+    id: u64,
+    reaped: Vec<u32>,
 }
 
 impl std::fmt::Debug for HelperClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HelperClient").field("root", &self.root).field("session", &self.session).finish_non_exhaustive()
+        f.debug_struct("HelperClient").field("root", &self.root).field("session", &self.session()).finish_non_exhaustive()
     }
 }
 
@@ -427,56 +467,136 @@ impl HelperClient {
 
     /// The connect with the owners `expect`.
     async fn connect_with(root: &Path, want: &HelloFields, expect: Expect) -> Result<HelperClient, PrivError> {
-        let mut stream = open_stream(root, expect).await?;
-        wire::write_frame(&mut stream, &Request::Hello {}, MAX_ROUTER_FRAME).await.map_err(lost)?;
-        let answer = read_answer(&mut stream).await?;
-        let Answer::Hello { session, uid_base, uid_range, router_uid, router_gid, binary_sha256, cgroup_root, reaped } = answer else {
-            return Err(unexpected(&answer));
-        };
-        let got = HelloFields { uid_base, uid_range, router_uid, router_gid, binary_sha256, cgroup_root };
-        if let Some(field) = hello_mismatch(want, &got) {
-            return Err(PrivError::HelloMismatch(field));
-        }
-        Ok(HelperClient { root: root.to_path_buf(), control: Arc::new(Mutex::new(stream)), session, reaped, expect })
+        let session = hello(root, want, expect).await?;
+        Ok(HelperClient {
+            root: root.to_path_buf(),
+            want: want.clone(),
+            expect,
+            session: std::sync::Mutex::new(session),
+            lost: Arc::new(tokio::sync::watch::channel(false).0),
+        })
     }
 
-    /// The session id of the `Hello`.
+    /// The current session.
+    fn current(&self) -> std::sync::MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The session id of the last `Hello`.
     #[must_use]
     pub fn session(&self) -> u64 {
-        self.session
+        self.current().id
+    }
+
+    /// The pids that the last `Hello` reaped.
+    #[must_use]
+    pub fn reaped(&self) -> Vec<u32> {
+        self.current().reaped.clone()
+    }
+
+    /// True from the loss of the helper to the next `Hello` (ruling 40).
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        *self.lost.borrow()
+    }
+
+    /// The mark of the loss of the helper: true from the loss to the next `Hello`.
+    #[must_use]
+    pub fn lost(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.lost.subscribe()
+    }
+
+    /// Connects again after the loss of the helper (ruling 40): the old control connection closes (so a helper that
+    /// still lives ends the old session and stops its children), then a new `Hello`, whose six fields must match.
+    /// The helper answers it only after each child of the old session exited and its reap ran. Gives the pids that
+    /// the reap killed.
+    ///
+    /// # Errors
+    ///
+    /// As [`HelperClient::connect`]; the client stays lost.
+    pub async fn reconnect(&self) -> Result<Vec<u32>, PrivError> {
+        let old = Arc::clone(&self.current().control);
+        {
+            // An exchange in flight holds the lock until its answer or its error.
+            let mut stream = old.lock().await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut *stream).await;
+        }
+        let session = hello(&self.root, &self.want, self.expect).await?;
+        let reaped = session.reaped.clone();
+        tracing::info!(session = session.id, reaped = reaped.len(), "the router connected to the root helper again");
+        *self.current() = session;
+        self.lost.send_replace(false);
+        Ok(reaped)
+    }
+
+    /// Marks the helper lost, with one `error` line at the first mark.
+    fn mark_lost(lost: &tokio::sync::watch::Sender<bool>, why: &str) {
+        if !lost.send_replace(true) {
+            tracing::error!(why, "the root helper is lost; no org opens until it answers a new Hello");
+        }
     }
 
     /// One request on the control connection, and its answer. The exchange runs on its own task, so a caller that
-    /// goes away does not cut a frame in two.
+    /// goes away does not cut a frame in two. An error of the connection marks the helper lost.
     async fn request(&self, request: Request) -> Result<Answer, PrivError> {
-        let control = Arc::clone(&self.control);
+        let control = Arc::clone(&self.current().control);
         let exchange = ferrobase_spawn::spawn(async move {
             let mut stream = control.lock().await;
             wire::write_frame(&mut *stream, &request, MAX_ROUTER_FRAME).await.map_err(lost)?;
             read_answer(&mut stream).await
         });
-        exchange.await.unwrap_or_else(|error| Err(PrivError::Lost(error.to_string())))
+        let answer = exchange.await.unwrap_or_else(|error| Err(PrivError::Lost(error.to_string())));
+        if let Err(PrivError::Lost(why)) = &answer {
+            HelperClient::mark_lost(&self.lost, why);
+        }
+        answer
     }
 
     /// Starts a child over a new connection: `Spawn`, then `Spawned`, then the `Line`, `Dropped` and `Exited` frames on
-    /// the handle. A drop of the handle closes the connection, and the helper stops the child.
+    /// the handle. A drop of the handle closes the connection, and the helper stops the child. A lost helper starts no
+    /// child.
     async fn spawn(&self, form: SpawnForm) -> Result<ChildHandle, PrivError> {
+        if self.is_lost() {
+            return Err(PrivError::Lost("the root helper is lost".to_string()));
+        }
+        let session = self.session();
         let mut stream = open_stream(&self.root, self.expect).await?;
-        wire::write_frame(&mut stream, &Request::Spawn { session: self.session, form }, MAX_ROUTER_FRAME).await.map_err(lost)?;
+        wire::write_frame(&mut stream, &Request::Spawn { session, form }, MAX_ROUTER_FRAME).await.map_err(lost)?;
         let (child, pid) = match read_answer(&mut stream).await? {
             Answer::Spawned { child, pid } => (child, pid),
             other => return Err(unexpected(&other)),
         };
         let (lines_tx, lines) = mpsc::channel(crate::child::LINE_ROOM);
         let (exit_tx, exit) = oneshot::channel();
-        ferrobase_spawn::spawn(relay_child(stream, lines_tx, exit_tx));
+        ferrobase_spawn::spawn(relay_child(stream, lines_tx, exit_tx, Arc::clone(&self.lost)));
         Ok(ChildHandle { id: ChildId(child), pid, lines, exit })
     }
 }
 
+/// A connection to the helper of `root` and its `Hello`, whose six fields must be those of `want` (ruling 37).
+async fn hello(root: &Path, want: &HelloFields, expect: Expect) -> Result<Session, PrivError> {
+    let mut stream = open_stream(root, expect).await?;
+    wire::write_frame(&mut stream, &Request::Hello {}, MAX_ROUTER_FRAME).await.map_err(lost)?;
+    let answer = read_answer(&mut stream).await?;
+    let Answer::Hello { session, uid_base, uid_range, router_uid, router_gid, binary_sha256, cgroup_root, reaped } = answer else {
+        return Err(unexpected(&answer));
+    };
+    let got = HelloFields { uid_base, uid_range, router_uid, router_gid, binary_sha256, cgroup_root };
+    if let Some(field) = hello_mismatch(want, &got) {
+        return Err(PrivError::HelloMismatch(field));
+    }
+    Ok(Session { control: Arc::new(Mutex::new(stream)), id: session, reaped })
+}
+
 /// Reads the frames of a child connection into the handle, until `Exited`, the end of the connection, or the drop of
-/// the handle (which closes the connection).
-async fn relay_child(mut stream: UnixStream, lines: mpsc::Sender<ChildLine>, mut exit: oneshot::Sender<ChildExit>) {
+/// the handle (which closes the connection). A connection that ends with no `Exited` marks the helper lost before the
+/// exit sender drops (ruling 40): the end of the shard then sees the loss.
+async fn relay_child(
+    mut stream: UnixStream,
+    lines: mpsc::Sender<ChildLine>,
+    mut exit: oneshot::Sender<ChildExit>,
+    helper_lost: Arc<tokio::sync::watch::Sender<bool>>,
+) {
     loop {
         let answer = tokio::select! {
             answer = read_answer(&mut stream) => answer,
@@ -493,7 +613,14 @@ async fn relay_child(mut stream: UnixStream, lines: mpsc::Sender<ChildLine>, mut
                 let _ = exit.send(ChildExit { code, signal });
                 return;
             }
-            Ok(_) | Err(_) => return,
+            Ok(other) => {
+                HelperClient::mark_lost(&helper_lost, &format!("a child connection got an answer of another kind: {}", other.name()));
+                return;
+            }
+            Err(error) => {
+                HelperClient::mark_lost(&helper_lost, &format!("a child connection ended with no exit: {error}"));
+                return;
+            }
         }
     }
 }

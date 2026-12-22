@@ -86,9 +86,14 @@ pub struct HelperConfig {
     seams: Seams,
 }
 
-/// The test seams of a helper: a fault for each start, a gate of each seal, and a recorder of each request.
+/// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, and a stop.
 #[cfg(feature = "test-support")]
-type Seams = (Option<crate::child::StartFault>, Option<Arc<tokio::sync::Semaphore>>, Option<tokio::sync::mpsc::UnboundedSender<Request>>);
+type Seams = (
+    Option<crate::child::StartFault>,
+    Option<Arc<tokio::sync::Semaphore>>,
+    Option<tokio::sync::mpsc::UnboundedSender<Request>>,
+    Option<tokio::sync::watch::Receiver<bool>>,
+);
 
 impl std::fmt::Debug for HelperConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -114,7 +119,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None, None),
+            seams: (None, None, None, None),
         }
     }
 
@@ -134,7 +139,17 @@ impl HelperConfig {
             ferrobase_bin: ferrobase_bin.to_path_buf(),
             cgroup_root: None,
         };
-        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None) }
+        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None) }
+    }
+
+    /// This config with a stop (a test seam of the loss of the helper, ruling 40): when `stop` becomes true, the accept
+    /// loop and each connection end at once, as at the death of the helper: no `Exited`, no end of the session, and
+    /// the children live on (the test kills them, as `KillMode=control-group` does).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_stop(mut self, stop: tokio::sync::watch::Receiver<bool>) -> HelperConfig {
+        self.seams.3 = Some(stop);
+        self
     }
 
     /// This config with the cgroup root `cgroup_root` (a test gives a plain directory).
@@ -263,6 +278,22 @@ struct Helper {
     /// The recorder of the requests (a test seam).
     #[cfg(feature = "test-support")]
     requests: Option<tokio::sync::mpsc::UnboundedSender<Request>>,
+    /// The stop of [`HelperConfig::with_stop`] (a test seam).
+    #[cfg(feature = "test-support")]
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+/// Ends when a test stops the helper ([`HelperConfig::with_stop`]); in production it never ends.
+async fn stopped(helper: &Helper) {
+    #[cfg(feature = "test-support")]
+    if let Some(mut stop) = helper.stop.clone()
+        && stop.wait_for(|stop| *stop).await.is_ok()
+    {
+        return;
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = helper;
+    std::future::pending::<()>().await;
 }
 
 /// The lock of the sessions.
@@ -335,6 +366,8 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
         sessions: Mutex::new(Sessions { reaped, ..Sessions::default() }),
         #[cfg(feature = "test-support")]
         requests: seams.2,
+        #[cfg(feature = "test-support")]
+        stop: seams.3,
     });
     let listener = bind(&helper)?;
     tracing::info!(root = %helper.flags.root.display(), "the root helper serves helper.sock");
@@ -425,7 +458,11 @@ async fn accept_loop(listener: UnixListener, helper: Arc<Helper>) {
     let most = usize::try_from(helper.flags.uid_range).unwrap_or(usize::MAX).saturating_add(2);
     let places = Arc::new(Semaphore::new(most));
     loop {
-        let stream = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = stopped(&helper) => return,
+        };
+        let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(error) => {
                 tracing::warn!(error = %error, "helper.sock cannot accept a connection; it tries again");
@@ -448,7 +485,14 @@ async fn accept_loop(listener: UnixListener, helper: Arc<Helper>) {
             tracing::warn!(peer_uid = peer, "helper.sock refuses a peer that is not the router's uid");
             continue;
         }
-        ferrobase_spawn::spawn(serve_connection(stream, Arc::clone(&helper), place));
+        let served = Arc::clone(&helper);
+        ferrobase_spawn::spawn(async move {
+            let watched = Arc::clone(&served);
+            tokio::select! {
+                () = serve_connection(stream, served, place) => {}
+                () = stopped(&watched) => {}
+            }
+        });
     }
 }
 

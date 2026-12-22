@@ -254,6 +254,13 @@ impl Slots {
         slot.0 < self.count && !self.held.contains_key(&slot.0)
     }
 
+    /// The state of `slot`: `None` when it is free, else whether its child runs and the count of directories that it
+    /// holds.
+    #[must_use]
+    pub fn hold(&self, slot: Slot) -> Option<(bool, u32)> {
+        self.held.get(&slot.0).map(|hold| (hold.running, hold.lent))
+    }
+
     /// Frees `slot` when its child ended and it holds no directory.
     fn free_if_done(&mut self, slot: Slot) {
         if self.held.get(&slot.0).is_some_and(|hold| !hold.running && hold.lent == 0) {

@@ -214,6 +214,48 @@ pub enum LifeEvent {
         /// True when the directory went back to the router's uid.
         given_back: bool,
     },
+    /// An open of the org passed the checks of the root helper and of the directory, and now reads its row.
+    OpenStarts {
+        /// The org.
+        slug: String,
+    },
+    /// The root helper is lost: the router waits `delay` on its timer, then connects again (ruling 40).
+    HelperWait {
+        /// The wait before the next connect.
+        delay: Duration,
+    },
+    /// The router connected to the root helper again, gave the directories back, and opens orgs again.
+    Recovered,
+}
+
+/// The first wait before a connect to a lost root helper (ruling 40).
+pub const RECONNECT_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait before a connect to a lost root helper (ruling 40).
+pub const RECONNECT_MOST: Duration = Duration::from_secs(30);
+
+/// Which open route a close closes.
+#[derive(Debug, Clone, Copy)]
+enum Only {
+    /// Each open route, also with requests in flight.
+    Any,
+    /// A route with no request in flight.
+    NoRequests,
+    /// An idle route of the shard `generation`: no request in flight, and no request since `before_ms` (ruling 15).
+    Idle { generation: u64, before_ms: i64 },
+}
+
+impl Only {
+    /// True when the close takes the open route `open` of `state`; the caller holds the lock of the state.
+    fn takes(self, open: &OpenOrg, state: &EntryState) -> bool {
+        match self {
+            Only::Any => true,
+            Only::NoRequests => state.requests == 0,
+            Only::Idle { generation, before_ms } => {
+                open.handle.generation == generation && state.requests == 0 && state.last_request_ms <= before_ms
+            }
+        }
+    }
 }
 
 /// The route of an org, inside the lifecycle.
@@ -237,6 +279,8 @@ struct EntryState {
     failed: Option<(u64, GetError)>,
     /// The requests in flight.
     requests: usize,
+    /// The time of the start of the last request on the router's timer, in ms (the idle close, ruling 15).
+    last_request_ms: i64,
 }
 
 /// One org of the lifecycle.
@@ -309,6 +353,11 @@ struct Inner {
     opens: Arc<Semaphore>,
     /// The requests that wait for an open, in all.
     waiting: AtomicUsize,
+    /// The orgs whose directory can still have a uid of the range (a lost shard held it, or a give back failed), with
+    /// the slot that holds it: each goes back to the router's uid before its next open (ruling 40).
+    pending: Mutex<std::collections::BTreeMap<String, Option<Slot>>>,
+    /// True from the loss of the root helper to the end of its recovery: no org opens (ruling 40).
+    recovering: std::sync::atomic::AtomicBool,
     #[cfg(feature = "test-support")]
     events: tokio::sync::broadcast::Sender<LifeEvent>,
     /// When set, each try of an open waits for one permit of this gate after its shard was picked and before the
@@ -367,6 +416,8 @@ impl Lifecycle {
             entries: Mutex::new(HashMap::new()),
             opens,
             waiting: AtomicUsize::new(0),
+            pending: Mutex::new(std::collections::BTreeMap::new()),
+            recovering: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             events: tokio::sync::broadcast::channel(4096).0,
             #[cfg(feature = "test-support")]
@@ -470,6 +521,7 @@ impl Lifecycle {
                     Route::Open(open) if !open.handle.has_ended() => {
                         let open = Arc::clone(open);
                         state.requests += 1;
+                        state.last_request_ms = self.inner.timer.now_ms();
                         return Ok(OrgRequest { entry: Arc::clone(&entry), open });
                     }
                     // The shard ended: the end hook closes the org under its lock, then the request opens it again.
@@ -541,17 +593,17 @@ impl Lifecycle {
     ///
     /// A [`CloseError`].
     pub async fn close(&self, slug: &str) -> Result<bool, CloseError> {
-        self.close_on_task(slug, false).await
+        self.close_on_task(slug, Only::Any).await
     }
 
     /// The close of `slug` on its own task, under the org lock: the caller waits for it, and a caller that goes away
     /// does not stop it half way (I1).
-    async fn close_on_task(&self, slug: &str, idle_only: bool) -> Result<bool, CloseError> {
+    async fn close_on_task(&self, slug: &str, only: Only) -> Result<bool, CloseError> {
         let (inner, slug) = (Arc::clone(&self.inner), slug.to_string());
         let task = ferrobase_spawn::spawn(async move {
             let entry = inner.entry(&slug);
             let _org = entry.lock.lock().await;
-            inner.close_locked(&entry, idle_only).await
+            inner.close_locked(&entry, only).await
         });
         task.await.map_err(|error| CloseError::Stopped(error.to_string()))?
     }
@@ -563,7 +615,55 @@ impl Lifecycle {
     ///
     /// A [`CloseError`].
     pub async fn park(&self, slug: &str) -> Result<bool, CloseError> {
-        self.close_on_task(slug, true).await
+        self.close_on_task(slug, Only::NoRequests).await
+    }
+
+    /// The idle close of the org `slug` (ruling 15), as [`Lifecycle::park`], only when the org is open in the shard
+    /// `generation` and no request started at or after `before_ms` on the router's timer. The checks run under the
+    /// lock of the state of the org, in the step that begins the close: a request that comes after the read of the
+    /// shard's report keeps the org open (K7). True when it closed. The event is `park`.
+    ///
+    /// # Errors
+    ///
+    /// A [`CloseError`].
+    pub async fn park_idle(&self, slug: &str, generation: u64, before_ms: i64) -> Result<bool, CloseError> {
+        self.close_on_task(slug, Only::Idle { generation, before_ms }).await
+    }
+
+    /// Gives the directory of each org of the store back to the router's uid (ruling 40, K6): at the start, before
+    /// any open, a crash can have left one with a uid of the range. An org whose give fails has one `error` line, and
+    /// its next open tries the give again first (it does not open before the give). Gives the count of the orgs given
+    /// back.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot read its orgs.
+    pub async fn give_back_all(&self) -> Result<usize, crate::store::StoreError> {
+        let rows = self.inner.store.orgs().await?;
+        let mut given = 0;
+        for row in rows.iter().filter(|row| !row.purged) {
+            let entry = self.inner.entry(&row.slug);
+            let _org = entry.lock.lock().await;
+            if !self.inner.org_dir(&row.slug).exists() {
+                continue;
+            }
+            if self.inner.give_pending(&row.slug, None).await.is_ok() {
+                given += 1;
+            }
+        }
+        Ok(given)
+    }
+
+    /// Starts the task that recovers from the loss of the root helper (ruling 40); `None` in `Direct` mode. The loss
+    /// stops each open (`get` gives [`GetError::Unavailable`]); the task connects again after [`RECONNECT_FIRST`],
+    /// doubled after each failure up to [`RECONNECT_MOST`], on the router's timer. After the new `Hello` the
+    /// directories of the lost shards and of their orgs go back to the router's uid, and then the orgs open again. The
+    /// drop of the guard stops the task.
+    #[must_use]
+    pub fn start_recovery(&self) -> Option<Recovery> {
+        let lost = self.inner.privileged.lost()?;
+        let inner = Arc::clone(&self.inner);
+        Some(Recovery(ferrobase_spawn::spawn(recover(inner, lost))))
     }
 
     /// The hook of `org plan --now` (ruling 7), on its own task (I1): under the org lock it closes the org, builds it
@@ -594,6 +694,52 @@ impl AdminHooks for Lifecycle {
     }
 }
 
+/// The task of [`Lifecycle::start_recovery`]; its drop stops the task.
+#[derive(Debug)]
+pub struct Recovery(tokio::task::JoinHandle<()>);
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The recovery from each loss of the root helper (ruling 40).
+async fn recover(inner: Arc<Inner>, mut lost: watch::Receiver<bool>) {
+    loop {
+        // The sender lives in the client of the helper, which lives as long as `inner`.
+        if lost.wait_for(|lost| *lost).await.is_err() {
+            return;
+        }
+        inner.recovering.store(true, Ordering::SeqCst);
+        let mut delay = RECONNECT_FIRST;
+        loop {
+            // The wait is on the timer before the event goes out: a test that sees the event can move the clock.
+            let wait = inner.timer.sleep(delay);
+            inner.emit(|| LifeEvent::HelperWait { delay });
+            wait.await;
+            match inner.privileged.reconnect().await {
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(error = %error, retry_ms = delay.saturating_mul(2).min(RECONNECT_MOST).as_millis(), "the root helper does not answer a new Hello; the router tries again");
+                    delay = delay.saturating_mul(2).min(RECONNECT_MOST);
+                }
+            }
+        }
+        inner.shards.recover_lost().await;
+        let pending: Vec<(String, Option<Slot>)> = inner.pending().iter().map(|(slug, slot)| (slug.clone(), *slot)).collect();
+        for (slug, slot) in pending {
+            let entry = inner.entry(&slug);
+            let _org = entry.lock.lock().await;
+            // A failure has its line; the next open of the org tries again first.
+            let _ = inner.give_pending(&slug, slot).await;
+        }
+        inner.recovering.store(false, Ordering::SeqCst);
+        tracing::info!("the router recovered from the loss of the root helper; orgs open again");
+        inner.emit(|| LifeEvent::Recovered);
+    }
+}
+
 /// The task of one open attempt (checklist 3): it runs to its end also when each caller went away.
 async fn run_open(inner: Arc<Inner>, entry: Arc<Entry>, attempt: u64) {
     let _org = entry.lock.lock().await;
@@ -612,7 +758,7 @@ impl Inner {
     async fn plan_now(self: &Arc<Self>, slug: &str) -> Result<(), HookError> {
         let entry = self.entry(slug);
         let _org = entry.lock.lock().await;
-        self.close_locked(&entry, false).await.map_err(|error| HookError(error.to_string()))?;
+        self.close_locked(&entry, Only::Any).await.map_err(|error| HookError(error.to_string()))?;
         entry.set(Route::Busy);
         let built = async {
             let row = self
@@ -656,22 +802,65 @@ impl Inner {
                 _ => None,
             }
         };
+        let exit = handle.exit();
+        if exit.as_ref().is_some_and(|exit| exit.lost) {
+            // The root helper is lost (ruling 40): the directory stays with the slot's uid until the recovery gives
+            // it back, and the slot stays taken. The mark comes before the route changes, and the next open gives the
+            // directory back first when the recovery ran before this hook.
+            self.pending().insert(slug.to_string(), handle.slot);
+        }
         if ended_open.is_some() {
             tracing::warn!(org = %slug, shard = %handle.name, "the shard of an open org ended; the org is closed");
             entry.set(Route::Closed);
         } else {
             tracing::warn!(org = %slug, shard = %handle.name, "a shard that still held the org ended; its directory goes back");
         }
-        // A failed give back has its line and keeps the slot taken.
-        let _ = self.release(slug, handle).await;
+        if self.pending().contains_key(slug) {
+            self.placement.release(slug, handle.generation);
+            self.emit(|| LifeEvent::Released { slug: slug.to_string(), given_back: false });
+        } else {
+            // A failed give back has its line and keeps the slot taken.
+            let _ = self.release(slug, handle).await;
+        }
         if let Some(id) = ended_open {
             // A stop of the router is no crash (C3).
-            let kind = handle.exit().as_ref().map_or("crash", end_kind);
+            let kind = exit.as_ref().map_or("crash", end_kind);
             self.event(&id, kind, Some(&handle.name)).await;
         }
     }
+
     fn entries(&self) -> MutexGuard<'_, HashMap<String, Arc<Entry>>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The orgs whose directory goes back before their next open.
+    fn pending(&self) -> MutexGuard<'_, std::collections::BTreeMap<String, Option<Slot>>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// True while the root helper is lost or its recovery runs: no org opens (ruling 40).
+    fn halted(&self) -> bool {
+        self.privileged.is_lost() || self.recovering.load(Ordering::SeqCst)
+    }
+
+    /// Gives the directory of `slug` back to the router's uid; after it the slot that held it (the one recorded for
+    /// the org, else `slot`) no longer holds it. The caller holds the org lock. A failure has one `error` line, and the
+    /// org stays pending: its next open tries the give again first.
+    async fn give_pending(&self, slug: &str, slot: Option<Slot>) -> Result<(), PrivError> {
+        match self.privileged.give(GiveTarget::Org(slug.to_string()), Owner::Router).await {
+            Ok(_) => {
+                let held = self.pending().remove(slug).flatten().or(slot);
+                if let Some(slot) = held {
+                    self.shards.job_slot_returned(slot);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                tracing::error!(org = %slug, error = %error, "the directory of the org cannot be given back to the router; the org does not open until it is");
+                self.pending().entry(slug.to_string()).or_insert(slot);
+                Err(error)
+            }
+        }
     }
 
     /// The entry of `slug`, made when absent.
@@ -681,7 +870,7 @@ impl Inner {
             Arc::new(Entry {
                 slug: slug.to_string(),
                 lock: tokio::sync::Mutex::new(()),
-                state: Mutex::new(EntryState { route: Route::Closed, attempt: 0, failed: None, requests: 0 }),
+                state: Mutex::new(EntryState { route: Route::Closed, attempt: 0, failed: None, requests: 0, last_request_ms: i64::MIN }),
                 changed: watch::channel(0).0,
                 waiting: watch::channel(0).0,
             })
@@ -733,6 +922,15 @@ impl Inner {
     /// The open of the org of `entry`; the caller holds the org lock.
     async fn open_locked(&self, entry: &Entry) -> Result<OpenParts, GetError> {
         let slug = entry.slug.as_str();
+        if self.halted() {
+            tracing::info!(org = %slug, "the root helper is lost or recovers; the org does not open now");
+            return Err(unavailable());
+        }
+        let pending = self.pending().get(slug).copied();
+        if let Some(slot) = pending {
+            self.give_pending(slug, slot).await.map_err(|_| unavailable())?;
+        }
+        self.emit(|| LifeEvent::OpenStarts { slug: slug.to_string() });
         let row = match self.store.org_by_slug(slug).await {
             Ok(Some(row)) if routable(&row) => row,
             Ok(_) => return Err(GetError::Unknown),
@@ -1033,18 +1231,20 @@ impl Inner {
 
     /// The close of the org of `entry`; the caller holds the org lock. With `idle_only`, an org with a request in flight
     /// stays open. True when an org closed.
-    async fn close_locked(&self, entry: &Entry, idle_only: bool) -> Result<bool, CloseError> {
+    async fn close_locked(&self, entry: &Entry, only: Only) -> Result<bool, CloseError> {
         let slug = entry.slug.as_str();
         let open = {
             let mut guard = entry.state();
             let state = &mut *guard;
             match &state.route {
-                Route::Open(open) if !(idle_only && state.requests > 0) => {
+                Route::Open(open) if only.takes(open, state) => {
                     let open = Arc::clone(open);
                     state.route = Route::Closing;
                     Some(open)
                 }
                 Route::Open(_) => return Ok(false),
+                // An idle close closes only an open route.
+                _ if matches!(only, Only::Idle { .. }) => return Ok(false),
                 _ => None,
             }
         };
@@ -1062,9 +1262,10 @@ impl Inner {
         entry.set(Route::Closed);
         match closed {
             Ok(closed) => {
-                let kind = match &closed {
-                    Closed::Done => "close",
-                    Closed::Ended(exit) => end_kind(exit),
+                let kind = match (&closed, only) {
+                    (Closed::Done, Only::Idle { .. }) => "park",
+                    (Closed::Done, _) => "close",
+                    (Closed::Ended(exit), _) => end_kind(exit),
                 };
                 self.event(&open.id, kind, Some(&open.handle.name)).await;
                 self.closed(slug, &open.handle).await.map(|()| true)

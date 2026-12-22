@@ -295,6 +295,17 @@ struct State {
     closed: bool,
     /// True after the grace of [`Shards::stop_all`]: a start in flight kills its child after the spawn.
     killing: bool,
+    /// The shards that ended with no exit (the loss of the root helper, ruling 40): their directories and their slots
+    /// wait for [`Shards::recover_lost`].
+    lost: Vec<LostShard>,
+}
+
+/// A shard that ended with no exit.
+#[derive(Debug, Clone)]
+struct LostShard {
+    name: String,
+    generation: u64,
+    slot: Option<Slot>,
 }
 
 /// A test seam: the next start waits before its gives until the test opens it.
@@ -434,6 +445,7 @@ impl Shards {
             backing_off: HashMap::new(),
             closed: false,
             killing: false,
+            lost: Vec::new(),
         };
         let inner = Inner {
             privileged,
@@ -606,6 +618,25 @@ impl Shards {
             }
             notified.await;
         }
+    }
+
+    /// The end steps of each shard that ended with no exit (ruling 40), after a new `Hello` of the root helper: its
+    /// directories go back to the router's uid and are deleted, and its slot is free. A step that fails has its line
+    /// and keeps the slot taken, as at the end of a shard with an exit.
+    pub async fn recover_lost(&self) {
+        let lost = std::mem::take(&mut lock(&self.inner.state).lost);
+        for shard in &lost {
+            tracing::info!(shard = %shard.name, "the directories of a shard that the lost root helper ran go back");
+            child::recover(&self.inner, shard).await;
+        }
+    }
+
+    /// The state of the slot `slot` (a test seam): `None` when it is free, else whether its child runs and the count of
+    /// directories that it holds.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn slot_hold(&self, slot: Slot) -> Option<(bool, u32)> {
+        lock(&self.inner.state).slots.as_ref().and_then(|slots| slots.hold(slot))
     }
 
     /// Takes a free uid slot for a build or a package job (ruling 26: the jobs and the shards share the one range):
