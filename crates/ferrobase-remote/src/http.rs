@@ -1,0 +1,512 @@
+//! The HTTP client of `ferrobase remote` (spec 2h "Transport", "One credential, one origin", "Secrets"; rulings 8
+//! and 24).
+//!
+//! - [`Origin::parse`] refuses, before any connection, a URL that is not an origin (`usage`) and plain `http` to a
+//!   host that is not `localhost` or a loopback IP (`insecure_url`).
+//! - Each request goes to the origin of the client and a path; the client follows no redirect (`redirect_refused`)
+//!   and uses no proxy, so the credential goes to that origin only.
+//! - A read and a keyed write are tried again after a connect failure, a cut answer, 429 and 503, at most
+//!   [`MAX_TRIES`] times; a request of [`RequestKind::Once`] is never sent again. The decisions are the pure functions
+//!   [`should_retry`] and [`wait_of`].
+//! - The credential is in a [`Credential`] (erased on drop). `Debug` of [`Client`] and the `--verbose` line never show
+//!   it, and no error holds it.
+
+use std::{
+    fmt,
+    io::Write,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use reqwest::{
+    Method, Url,
+    header::{self, HeaderMap, HeaderValue},
+    redirect,
+};
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::{error::RemoteError, exit::Exit, output::terminal_safe, store::Credential};
+
+/// The most tries of one request (the first try included).
+pub const MAX_TRIES: u32 = 3;
+
+/// The longest wait before a new try, also when `Retry-After` asks for more.
+pub const MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// The wait before a new try when the answer gives no `Retry-After` in seconds, or when there was no answer.
+pub const DEFAULT_WAIT: Duration = Duration::from_secs(1);
+
+/// The largest body of an answer that the client reads into memory (16 MiB). A file download streams.
+pub const MAX_TEXT_BODY: usize = 16 * 1024 * 1024;
+
+/// The `User-Agent` of each request.
+pub const USER_AGENT: &str = concat!("ferrobase-remote/", env!("CARGO_PKG_VERSION"));
+
+/// The header of the request id of an answer.
+pub const REQUEST_ID: &str = "x-request-id";
+
+/// The longest time to open a connection (a production bound; no test waits for it).
+const CONNECT_BOUND: Duration = Duration::from_secs(10);
+
+/// The longest time with no bytes from the server while an answer is read (a production bound; no test waits for it).
+const READ_BOUND: Duration = Duration::from_secs(120);
+
+/// The origin of a server: `https://host[:port]`, or `http://` for a loopback host only. A credential goes only to the
+/// origin of its context.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The URL with the path `/` and no query, fragment or user info.
+    url: Url,
+    /// The text of the origin with no `/` at the end, such as `https://example.com:8443`.
+    text: String,
+}
+
+/// The `usage` error of a URL that is not an origin. The message never repeats the URL: it can hold a password.
+fn not_an_origin(what: &str) -> RemoteError {
+    RemoteError::usage(format!("the server URL {what}")).with_hint("give the origin of the server only, such as https://example.com")
+}
+
+impl Origin {
+    /// Parses the URL of a server and applies the transport rule.
+    ///
+    /// # Errors
+    ///
+    /// `usage` (exit 2) for a URL that does not parse, a scheme other than `http` and `https`, user info, a path other
+    /// than `/`, a query or a fragment; `insecure_url` (exit 2) for `http` to a host that is not `localhost` or a
+    /// literal loopback IP. No connection is made.
+    pub fn parse(text: &str) -> Result<Origin, RemoteError> {
+        let url = Url::parse(text).map_err(|_| not_an_origin("does not parse"))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(not_an_origin("has a user name or a password"));
+        }
+        if !matches!(url.path(), "" | "/") {
+            return Err(not_an_origin("has a path"));
+        }
+        if url.query().is_some() {
+            return Err(not_an_origin("has a query"));
+        }
+        if url.fragment().is_some() {
+            return Err(not_an_origin("has a fragment"));
+        }
+        let Some(host) = url.host_str().filter(|host| !host.is_empty()) else {
+            return Err(not_an_origin("has no host"));
+        };
+        match url.scheme() {
+            "https" => {}
+            "http" if is_loopback(host) => {}
+            "http" => {
+                return Err(RemoteError::new(
+                    "insecure_url",
+                    "the client sends a credential over plain http only to localhost or a loopback address",
+                    Exit::Usage,
+                )
+                .with_hint("use https"));
+            }
+            _ => return Err(not_an_origin("is not http or https")),
+        }
+        let text = url.origin().ascii_serialization();
+        Ok(Origin { url, text })
+    }
+
+    /// The text of the origin, such as `https://example.com:8443`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The URL of `path` on this origin.
+    ///
+    /// # Errors
+    ///
+    /// `usage` when `path` does not start with `/`, starts with `//`, or gives a URL of another origin.
+    pub fn url_of(&self, path: &str) -> Result<Url, RemoteError> {
+        let refused = || RemoteError::usage("a request path starts with one `/`, such as /api/my-route");
+        if !path.starts_with('/') || path.starts_with("//") {
+            return Err(refused());
+        }
+        let url = Url::parse(&format!("{}{path}", self.text)).map_err(|_| refused())?;
+        if url.origin() != self.url.origin() {
+            return Err(refused());
+        }
+        Ok(url)
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl fmt::Debug for Origin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Origin({})", self.text)
+    }
+}
+
+/// `true` for the host `localhost` and a literal loopback IP (`host` as [`Url::host_str`] gives it: an IPv6 address in
+/// brackets). An IPv4 address in an IPv6 form is not loopback here.
+fn is_loopback(host: &str) -> bool {
+    let bare = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// What a second send of a request can do, which sets the retry rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestKind {
+    /// A read: sent again after a connect failure, a cut answer, 429 and 503. A cut on the last try is `network`.
+    Read,
+    /// A write with an `Idempotency-Key`: the server gives the stored answer for a repeat, so it is sent again as a
+    /// read. A cut on the last try is `unknown_outcome`.
+    Keyed,
+    /// A call or a route other than `GET`/`HEAD`: never sent again. A cut is `unknown_outcome`.
+    Once,
+}
+
+/// The result of one try of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// An answer with this HTTP status came.
+    Status(u16),
+    /// No connection was made, so the request was not sent.
+    Connect,
+    /// The request was sent and no full answer came.
+    Cut,
+}
+
+impl Outcome {
+    /// The error of a try with no answer for a request of `kind`: `network` (exit 8) when the request was not sent or
+    /// is a read; `unknown_outcome` (exit 9) when a write or a call was sent. `None` for an answer.
+    #[must_use]
+    pub fn error(&self, kind: RequestKind) -> Option<RemoteError> {
+        match (self, kind) {
+            (Outcome::Status(_), _) => None,
+            (Outcome::Connect, _) => Some(RemoteError::network("the client could not connect to the server")),
+            (Outcome::Cut, RequestKind::Read) => Some(RemoteError::network("the connection ended before the full answer came")),
+            (Outcome::Cut, RequestKind::Keyed | RequestKind::Once) => Some(
+                RemoteError::unknown_outcome("the connection ended after the request was sent; the change may or may not be done")
+                    .with_hint("read the data again to see if the change is done"),
+            ),
+        }
+    }
+}
+
+/// `true` when a request of `kind` is sent again after the try number `tries` (1 for the first) gave `outcome`: a read
+/// or a keyed write after a connect failure, a cut answer, 429 or 503, for at most [`MAX_TRIES`] tries in all.
+#[must_use]
+pub fn should_retry(kind: RequestKind, outcome: &Outcome, tries: u32) -> bool {
+    if tries >= MAX_TRIES || kind == RequestKind::Once {
+        return false;
+    }
+    matches!(outcome, Outcome::Connect | Outcome::Cut | Outcome::Status(429 | 503))
+}
+
+/// The wait before the next try after an answer with `headers`: `Retry-After` in seconds, at most [`MAX_WAIT`]; else
+/// (no header, an HTTP date, text that does not parse) [`DEFAULT_WAIT`].
+#[must_use]
+pub fn wait_of(headers: &HeaderMap) -> Duration {
+    let seconds = headers.get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()).and_then(|text| text.trim().parse::<u64>().ok());
+    seconds.map_or(DEFAULT_WAIT, |seconds| Duration::from_secs(seconds).min(MAX_WAIT))
+}
+
+/// A shared writer for the `--verbose` lines (the stderr of the command).
+pub type Verbose = Arc<Mutex<dyn Write + Send>>;
+
+/// The settings of a [`Client`].
+pub struct ClientOptions {
+    /// The origin of each request.
+    pub origin: Origin,
+    /// The credential, sent as `Authorization: Bearer` on each request; `None` for a request that signs in.
+    pub credential: Option<Credential>,
+    /// Where `--verbose` writes one line for each try: method, path, status, request id and milliseconds.
+    pub verbose: Option<Verbose>,
+}
+
+/// The HTTP client of one context: one origin and one credential.
+pub struct Client {
+    origin: Origin,
+    credential: Option<Credential>,
+    verbose: Option<Verbose>,
+    http: reqwest::Client,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Client")
+            .field("origin", &self.origin.text)
+            .field("signed_in", &self.credential.is_some())
+            .field("verbose", &self.verbose.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A full answer with a success status.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    /// The HTTP status (2xx).
+    pub status: u16,
+    /// The headers of the answer.
+    pub headers: HeaderMap,
+    /// The `X-Request-Id` of the answer.
+    pub request_id: Option<String>,
+    /// The JSON body; `Value::Null` for an empty body.
+    pub body: Value,
+}
+
+/// The body of a request.
+#[derive(Clone, Debug)]
+pub enum RequestBody {
+    /// These bytes, with this `Content-Type`.
+    Bytes(Vec<u8>, &'static str),
+    /// The bytes of this file, streamed with its length, with this `Content-Type`; the file is opened again for each
+    /// try.
+    File(PathBuf, &'static str),
+}
+
+/// The end of the read of an answer body.
+enum ReadFail {
+    /// The connection ended before the full body came.
+    Cut,
+    /// The body is larger than [`MAX_TEXT_BODY`].
+    TooLarge,
+}
+
+impl Client {
+    /// A client for `options`: rustls with the roots of the system and HTTP/1.1 only, no redirect, no proxy, no
+    /// retry of `reqwest` (the client has its own), and the user agent [`USER_AGENT`].
+    ///
+    /// # Errors
+    ///
+    /// `usage` when the credential cannot be an HTTP header value; `network` when the TLS settings cannot be made.
+    pub fn new(options: ClientOptions) -> Result<Client, RemoteError> {
+        if let Some(credential) = &options.credential {
+            bearer(credential)?;
+        }
+        let tls = ferrobase_client_tls::ring_tls(
+            reqwest::Client::builder(),
+            &ferrobase_client_tls::Roots::System,
+            ferrobase_client_tls::Alpn::Http1,
+        )
+        .map_err(|_| RemoteError::network("the client could not make its TLS settings"))?;
+        let http = tls
+            .redirect(redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .http1_only()
+            .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_BOUND)
+            .read_timeout(READ_BOUND)
+            .build()
+            .map_err(|_| RemoteError::network("the client could not make its HTTP client"))?;
+        Ok(Client { origin: options.origin, credential: options.credential, verbose: options.verbose, http })
+    }
+
+    /// The origin of each request of this client.
+    #[must_use]
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// Sends `method` to `path` on the origin with the JSON `body` and the extra `headers`, tries again as `kind`
+    /// allows, and reads the JSON answer (at most [`MAX_TEXT_BODY`]).
+    ///
+    /// # Errors
+    ///
+    /// `usage` for a path that is not a path; `redirect_refused` for a 3xx answer; the server's error for an error
+    /// answer (`{"error": {code, message, field?, reason?}}`, `field` and `reason` in the hint), `invalid_answer` for an
+    /// error answer with no error document and for a success answer that is not JSON; `network` and
+    /// `unknown_outcome` when no answer came (see [`Outcome::error`]).
+    pub async fn json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        kind: RequestKind,
+        headers: HeaderMap,
+    ) -> Result<Answer, RemoteError> {
+        let body = match body {
+            Some(value) => Some(RequestBody::Bytes(
+                serde_json::to_vec(&value).map_err(|_| RemoteError::usage("the request body is not JSON"))?,
+                "application/json",
+            )),
+            None => None,
+        };
+        self.send(method, path, body.as_ref(), kind, headers).await
+    }
+
+    /// As [`Client::json`], with a body that can stream: the bytes of a file go to the server as they are read, with
+    /// the length of the file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::json`]; `usage` when the file cannot be opened.
+    pub async fn stream_body(
+        &self,
+        method: Method,
+        path: &str,
+        body: &RequestBody,
+        kind: RequestKind,
+        headers: HeaderMap,
+    ) -> Result<Answer, RemoteError> {
+        self.send(method, path, Some(body), kind, headers).await
+    }
+
+    /// Sends the request until an answer comes or the retry rule stops, and makes the result.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&RequestBody>,
+        kind: RequestKind,
+        headers: HeaderMap,
+    ) -> Result<Answer, RemoteError> {
+        let url = self.origin.url_of(path)?;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let started = Instant::now();
+            let mut request = self.http.request(method.clone(), url.clone()).headers(headers.clone());
+            request = request.header(header::ACCEPT, "application/json");
+            if let Some(credential) = &self.credential {
+                request = request.header(header::AUTHORIZATION, bearer(credential)?);
+            }
+            if let Some(body) = body {
+                request = with_body(request, body).await?;
+            }
+            let (outcome, answer) = match request.send().await {
+                Ok(mut response) => {
+                    let status = response.status().as_u16();
+                    let headers = response.headers().clone();
+                    match read_body(&mut response).await {
+                        Ok(bytes) => (Outcome::Status(status), Some((headers, Ok(bytes)))),
+                        Err(ReadFail::Cut) => (Outcome::Cut, None),
+                        Err(ReadFail::TooLarge) => (Outcome::Status(status), Some((headers, Err(status)))),
+                    }
+                }
+                Err(error) if error.is_connect() => (Outcome::Connect, None),
+                Err(_) => (Outcome::Cut, None),
+            };
+            let request_id = answer.as_ref().and_then(|(headers, _)| request_id_of(headers));
+            self.trace(&method, path, &outcome, request_id.as_deref(), started.elapsed());
+            if should_retry(kind, &outcome, tries) {
+                let wait = answer.as_ref().map_or(DEFAULT_WAIT, |(headers, _)| wait_of(headers));
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return match (answer, outcome.error(kind)) {
+                (_, Some(error)) => Err(error),
+                (Some((headers, Ok(bytes))), None) => finish(status_of(outcome), headers, request_id, &bytes),
+                (Some((_, Err(status))), None) => Err(too_large(status, request_id)),
+                (None, None) => Err(RemoteError::network("no answer came")),
+            };
+        }
+    }
+
+    /// Writes the `--verbose` line of one try. It never holds a header.
+    fn trace(&self, method: &Method, path: &str, outcome: &Outcome, request_id: Option<&str>, elapsed: Duration) {
+        let Some(verbose) = &self.verbose else {
+            return;
+        };
+        let status = match outcome {
+            Outcome::Status(status) => status.to_string(),
+            Outcome::Connect => "no-connection".to_owned(),
+            Outcome::Cut => "cut".to_owned(),
+        };
+        let line = format!("{method} {path} {status} {} {}ms", request_id.unwrap_or("-"), elapsed.as_millis());
+        let mut writer = verbose.lock().unwrap_or_else(PoisonError::into_inner);
+        // A stderr that refuses the line does not change the result of the request.
+        let _ = writeln!(writer, "{}", terminal_safe(&line)).and_then(|()| writer.flush());
+    }
+}
+
+/// The `Authorization` value of `credential`, marked sensitive so that no `Debug` of `reqwest` shows it.
+fn bearer(credential: &Credential) -> Result<HeaderValue, RemoteError> {
+    let text = Zeroizing::new(format!("Bearer {}", credential.expose()));
+    let mut value =
+        HeaderValue::from_str(&text).map_err(|_| RemoteError::usage("the credential has characters that an HTTP header cannot hold"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// `request` with `body`.
+async fn with_body(request: reqwest::RequestBuilder, body: &RequestBody) -> Result<reqwest::RequestBuilder, RemoteError> {
+    Ok(match body {
+        RequestBody::Bytes(bytes, content_type) => request.header(header::CONTENT_TYPE, *content_type).body(bytes.clone()),
+        RequestBody::File(path, content_type) => {
+            let opened = |_| RemoteError::usage(format!("the file {} cannot be read", terminal_safe(&path.display().to_string())));
+            let file = tokio::fs::File::open(path).await.map_err(opened)?;
+            let length = file.metadata().await.map_err(opened)?.len();
+            request.header(header::CONTENT_LENGTH, length).header(header::CONTENT_TYPE, *content_type).body(file)
+        }
+    })
+}
+
+/// The body of `response`, at most [`MAX_TEXT_BODY`] bytes.
+async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, ReadFail> {
+    if response.content_length().is_some_and(|length| length > u64::try_from(MAX_TEXT_BODY).unwrap_or(u64::MAX)) {
+        return Err(ReadFail::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ReadFail::Cut)? {
+        if bytes.len() + chunk.len() > MAX_TEXT_BODY {
+            return Err(ReadFail::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// The `X-Request-Id` of `headers`, when it is text.
+fn request_id_of(headers: &HeaderMap) -> Option<String> {
+    headers.get(REQUEST_ID).and_then(|value| value.to_str().ok()).map(str::to_owned)
+}
+
+/// The status of an outcome with an answer.
+fn status_of(outcome: Outcome) -> u16 {
+    match outcome {
+        Outcome::Status(status) => status,
+        Outcome::Connect | Outcome::Cut => 0,
+    }
+}
+
+/// The `invalid_answer` error of a body larger than [`MAX_TEXT_BODY`].
+fn too_large(status: u16, request_id: Option<String>) -> RemoteError {
+    let mut error = RemoteError::new("invalid_answer", "the answer is larger than 16 MiB", Exit::Failure);
+    error.status = Some(status);
+    error.request_id = request_id;
+    error
+}
+
+/// The result of a full answer: the JSON body of a success; else the error of the status and the body.
+fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, bytes: &[u8]) -> Result<Answer, RemoteError> {
+    if (300..400).contains(&status) {
+        let mut error = RemoteError::new("redirect_refused", format!("the server answered {status} with a redirect"), Exit::Failure)
+            .with_hint("the client follows no redirect; give the URL of the server itself");
+        error.status = Some(status);
+        error.request_id = request_id;
+        return Err(error);
+    }
+    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { serde_json::from_slice::<Value>(bytes) };
+    if (200..300).contains(&status) {
+        return match parsed {
+            Ok(body) => Ok(Answer { status, headers, request_id, body }),
+            Err(_) => {
+                let mut error =
+                    RemoteError::new("invalid_answer", format!("the server answered {status} with a body that is not JSON"), Exit::Failure);
+                error.status = Some(status);
+                error.request_id = request_id;
+                Err(error)
+            }
+        };
+    }
+    let body = parsed.unwrap_or(Value::Null);
+    let error = RemoteError::from_answer(status, &body, request_id);
+    let detail =
+        |key: &str| body.get("error").and_then(|error| error.get(key)).and_then(Value::as_str).map(|text| format!("{key}: {text}"));
+    let hint: Vec<String> = ["field", "reason"].into_iter().filter_map(detail).collect();
+    Err(if hint.is_empty() { error } else { error.with_hint(hint.join("; ")) })
+}

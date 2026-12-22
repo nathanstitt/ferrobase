@@ -6,11 +6,13 @@
 //! stdout holds the result only, `--json` gives exactly one JSON document (also for a usage error), and the exit code
 //! is one of [`Exit`].
 
+pub mod body;
 pub mod cli;
 pub mod contexts;
 pub mod env;
 pub mod error;
 pub mod exit;
+pub mod http;
 pub mod ids;
 pub mod io;
 pub mod output;

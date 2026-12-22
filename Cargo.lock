@@ -2454,11 +2454,13 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "data-encoding",
+ "ferrobase-client-tls",
  "ferrobase-spawn",
  "getrandom 0.4.3",
  "keyring",
  "libc",
  "nix 0.30.1",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

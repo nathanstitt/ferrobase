@@ -29,6 +29,11 @@ keyring.workspace = true
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 # `O_NOFOLLOW` of the private files.
 libc.workspace = true
+# The HTTP client (Task 7): rustls with the roots of the system (ruling 12, fact M27).
+reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
+# The wait of `Retry-After` and the file of a streamed body.
+tokio.workspace = true
 
 # The owner check of the private files (`geteuid`, safe).
 [target.'cfg(unix)'.dependencies]
