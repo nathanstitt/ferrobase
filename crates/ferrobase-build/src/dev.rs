@@ -797,7 +797,7 @@ impl Core {
         // The updates are kept, and one full build reads the graph again from the entry: an importer of the deleted
         // module resolves the module that took its place, or fails as in production, and the deleted module leaves the
         // module table. A closed engine runs nothing; the task then has no output, which is its error.
-        if self.engine.trigger_full_build().is_ok() {
+        if self.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
@@ -808,6 +808,13 @@ impl Core {
     fn new_generation(&self) {
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.prune(&mut lock(&self.chunks));
+    }
+
+    /// Starts a full build of the engine. Its scan resolves each import again, so the roots of the one-copy backstop
+    /// start empty; a partial scan keeps them (`OneCopyRoots::clear_roots`).
+    fn trigger_full_build(&self) -> rolldown_error::BuildResult<()> {
+        self.state.one_copy.clear_roots();
+        self.engine.trigger_full_build()
     }
 
     /// The start of a turn: what an earlier call left behind is dropped. A call whose future was dropped (a page that
@@ -872,7 +879,7 @@ impl Core {
         self.begin().await;
         self.new_generation();
         *lock(&self.state.routes) = state;
-        self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
+        self.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
         let mut task = self.take_task().await;
@@ -909,8 +916,8 @@ impl Core {
                 return Err(LazyError::Failed(errors));
             }
         };
-        // A lazy compile runs no `build_end`, and the build that the engine queued after it starts the one-copy backstop
-        // empty: the files that the compile recorded are judged now, from the hold. The route then leaves the build, as
+        // A lazy compile runs no `build_end`, and the build that the engine queued after it starts the files of the
+        // one-copy backstop empty: the files that the compile recorded are judged now, from the hold. The route then leaves the build, as
         // after a failed build with it (below).
         if let Err(error) = one_copy.report() {
             let _ = self.engine.ensure_latest_bundle_output().await;
@@ -1123,7 +1130,7 @@ impl Core {
     async fn drop_route(&self, id: &str) {
         self.settle(Some(id)).await;
         // A closed engine runs nothing; the next call gives the error.
-        if self.engine.trigger_full_build().is_ok() {
+        if self.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;

@@ -628,28 +628,20 @@ impl Plugin for OneEntryPlugin {
     }
 
     /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build. The
-    /// one-copy backstop starts empty at each scan (Rolldown runs `build_start` for a partial scan too, which can then
-    /// miss a split that a full build stops), so that it holds no file of a package as it was before a change.
+    /// files of the one-copy backstop start empty at each scan (Rolldown runs `build_start` for a partial scan too), so
+    /// that it holds no file of a package as it was before a change. Its roots live on (`OneCopyRoots::clear_roots`).
     async fn build_start(&self, _ctx: &PluginContext, _args: &rolldown::plugin::HookBuildStartArgs<'_>) -> HookNoopReturn {
         if let Some(entries) = &self.alias_entries {
             entries.clear_cache();
         }
-        self.one_copy.clear();
+        self.one_copy.clear_files();
         Ok(())
     }
 
-    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`). The one-copy
-    /// backstop starts empty only for a change of a `package.json` (when Rolldown's dev engine also clears its resolver
-    /// cache). This is for the roots, which `check` judges at once: the HMR stage of the task resolves the changed
-    /// modules and the importers of a deleted one again, and a package whose root moved (a new version) would be a false
-    /// second root that stops the stage. The files do not need it: `check` only records them, and the rebuild of the
-    /// task empties them in `build_start` before they are judged.
-    async fn watch_change(&self, _ctx: &PluginContext, path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
+    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`).
+    async fn watch_change(&self, _ctx: &PluginContext, _path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
         if let Some(entries) = &self.alias_entries {
             entries.clear_cache();
-        }
-        if Path::new(path).file_name().is_some_and(|name| name == "package.json") {
-            self.one_copy.clear();
         }
         Ok(())
     }

@@ -604,11 +604,18 @@ impl Core {
             pending.output = None;
             pending.hmr_error.is_some()
         };
-        if !hmr_failed && self.engine.trigger_full_build().is_ok() {
+        if !hmr_failed && self.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
             self.settle().await;
         }
         self.take_task().await
+    }
+
+    /// Starts a full build of the engine. Its scan resolves each import again, so the roots of the one-copy backstop
+    /// start empty; a partial scan keeps them (`OneCopyRoots::clear_roots`).
+    fn trigger_full_build(&self) -> rolldown_error::BuildResult<()> {
+        self.findings.one_copy.clear_roots();
+        self.engine.trigger_full_build()
     }
 
     /// The start of a turn: what a call whose future was dropped left behind (a running build, its results, the plugin's
@@ -643,7 +650,7 @@ impl Core {
         if let Some(entry) = entry {
             *lock(&self.entry) = entry;
         }
-        self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
+        self.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle().await;
         let mut task = self.take_task().await;

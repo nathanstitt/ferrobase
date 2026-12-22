@@ -198,12 +198,18 @@ struct OneCopyState {
 }
 
 impl OneCopyRoots {
-    /// Forgets each root and each file, under the one lock: a full build of a dev session resolves each import again,
-    /// so a package that changed in the session (a new entry file) is no second copy of what it was. The first clear
-    /// in a [`OneCopyHold`] keeps the files for it.
-    pub(crate) fn clear(&self) {
+    /// Forgets each root, for a full build of a dev session, which resolves each import again. A partial scan keeps them:
+    /// it resolves only the changed and new modules, and a new copy that it meets is judged against the roots of the
+    /// session (a package root does not move while an engine lives: an install changes the app's `package.json` or lock
+    /// file, which starts new engines).
+    pub(crate) fn clear_roots(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clear();
+    }
+
+    /// Forgets each file, at the start of each scan (full or partial), so that a package that changed in the session (a
+    /// new entry file) is no second file of what it was. The first clear in a [`OneCopyHold`] keeps the files for it.
+    pub(crate) fn clear_files(&self) {
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.roots.clear();
         let files = std::mem::take(&mut state.files);
         if let Some(kept @ None) = &mut state.held {
             *kept = Some(files);
@@ -265,7 +271,7 @@ impl OneCopyRoots {
 
     /// Holds the files that a lazy compile of a dev session records until [`OneCopyHold::report`] judges them. The
     /// compile queues a rebuild before its caller can judge them, and that rebuild's `build_start` can run first: while
-    /// the hold lives, the first [`OneCopyRoots::clear`] keeps the files it forgets for the hold.
+    /// the hold lives, the first [`OneCopyRoots::clear_files`] keeps the files it forgets for the hold.
     pub(crate) fn hold(&self) -> OneCopyHold<'_> {
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.held = Some(None);
@@ -778,14 +784,14 @@ mod tests {
         let hold = roots.hold();
         roots.check(&app, &importer("app/a.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
         roots.check(&app, &importer("app/b.tsx"), &origin, "@tanstack/db", &file("dist/cjs.cjs")).unwrap();
-        roots.clear();
+        roots.clear_files();
         roots.check(&app, &importer("app/c.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
         let text = hold.report().map_or_else(|error| error.to_string(), |()| "no error".to_string());
         let want = "node_modules/@tanstack/db/dist/cjs.cjs (imported by app/b.tsx) and node_modules/@tanstack/db/dist/esm.js";
         assert!(text.contains(want), "{text}");
         assert!(!text.contains("app/c.tsx"), "{text}");
         // With the hold gone, a clear forgets each file, and a new hold starts from what the build records after it.
-        roots.clear();
+        roots.clear_files();
         roots.report().unwrap();
         let hold = roots.hold();
         roots.check(&app, &importer("app/c.tsx"), &origin, "@tanstack/db", &file("dist/esm.js")).unwrap();
