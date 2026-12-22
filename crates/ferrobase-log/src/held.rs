@@ -68,6 +68,11 @@ pub fn passes(meta: &Metadata<'_>) -> bool {
 /// `tracing-subscriber` reads `None` as "no limit". `Layered` takes the higher of the two hints, so the hint of the
 /// layers under it at each moment still counts: a delivery that opens later at a lower level raises the level as before,
 /// and the hold hides no record that they ask for. A subscriber whose hint is `None` gives `None` here too.
+///
+/// Precondition: no hint of the layers under it goes from `Some` to `None` after the build. `Layered` would then take
+/// `max(Some(x), None)`, which is `Some(x)`, and cap the level at `x`. Each subscriber that we build keeps the kind of
+/// its hint (EnvFilter, the route filter and the delivery filter always give `Some`; a filter with no hint gives `None`
+/// from the start).
 #[derive(Debug, Clone, Copy)]
 pub struct Hold {
     hint: Option<LevelFilter>,

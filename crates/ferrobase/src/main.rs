@@ -1455,7 +1455,7 @@ impl Command {
 /// is given back for the settings.
 ///
 /// No `RUST_LOG` lifts the hold (`ferrobase_log::held`): only the targets of Ferrobase log at `trace`. Each target of
-/// a dependency is held above `debug`, `lettre` above `info`, and `rustls` above `error`, because their lower lines
+/// a dependency writes `debug` at most, `lettre` `info` at most, and `rustls` `error` at most, because their lower lines
 /// can hold bytes of a connection (a frame, a request, a host name, an SMTP command). The bridge of the `log` crate
 /// asks with the real target, so the hold applies to its records too.
 fn init_tracing(default: &str, format: ferrobase::LogFormat, deliver: bool) -> Option<ferrobase_log::layer::Delivery> {
@@ -2263,7 +2263,7 @@ mod tests {
                 None,
             );
             assert_eq!(off.max_level_hint(), Some(want), "{given}, no delivery");
-            let (_delivery, parts) = delivery();
+            let (delivery, parts) = delivery();
             let with = subscriber_of(
                 tracing_subscriber::EnvFilter::new(given),
                 ferrobase::LogFormat::Text,
@@ -2272,6 +2272,12 @@ mod tests {
                 Some(parts),
             );
             assert_eq!(with.max_level_hint(), Some(want), "{given}, delivery off");
+            // The other way: a delivery that opens after the build raises the hint (its spans pass at each level), and
+            // the hint that the hold took at the build does not keep it low.
+            let data = data_dir();
+            delivery.open_database(data.path(), database(LevelFilter::INFO)).expect("the log database opens");
+            assert_eq!(with.max_level_hint(), Some(LevelFilter::TRACE), "{given}, delivery on");
+            delivery.stop();
         }
     }
 
