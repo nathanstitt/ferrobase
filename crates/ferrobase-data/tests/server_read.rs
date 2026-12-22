@@ -523,7 +523,7 @@ fn wide_notes(db: &Database) {
 /// named. Twin: a bound of all the bytes gives all the rows and no stop.
 #[test]
 fn find_within_stops_before_the_byte_bound() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     wide_notes(&db);
     let [w1, w2, w3] = ["w1", "w2", "w3"].map(|name| bytes_of(&db, name));
@@ -539,7 +539,7 @@ fn find_within_stops_before_the_byte_bound() {
 /// Y2: a row alone above the bound gives no row and a stop that names it.
 #[test]
 fn a_row_alone_above_the_bound_is_named() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     wide_notes(&db);
     let w1 = bytes_of(&db, "w1");
@@ -554,7 +554,7 @@ fn a_row_alone_above_the_bound_is_named() {
 /// Y3: a read that stops at `limit` has no byte stop.
 #[test]
 fn the_limit_is_not_a_byte_stop() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     wide_notes(&db);
     let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 2, bound(u64::MAX)).unwrap();
@@ -565,7 +565,7 @@ fn the_limit_is_not_a_byte_stop() {
 /// Y4: the measure is of stored bytes, not of characters: a `title` of 500 `é` counts 1,000.
 #[test]
 fn the_bytes_are_stored_bytes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let title = "é".repeat(500);
     assert_eq!(title.len(), 1_000);
@@ -585,7 +585,7 @@ fn the_bytes_are_stored_bytes() {
 /// field that the field read rule hides is counted (the bound is the bytes of the full rows) but not returned.
 #[test]
 fn find_within_keeps_the_rules() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let wide = "b".repeat(1_000);
     write(
@@ -611,7 +611,7 @@ fn find_within_keeps_the_rules() {
 /// Y8: a `limit` of 0 or above `MAX_FIND_ROWS` is `invalid_order`; twin: 1 and `MAX_FIND_ROWS` pass.
 #[test]
 fn a_limit_out_of_range_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     wide_notes(&db);
     for limit in [0, MAX_FIND_ROWS + 1] {
