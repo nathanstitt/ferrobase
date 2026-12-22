@@ -265,6 +265,22 @@ fn without_prebuilt_the_build_is_private_and_outside_the_data_directory() {
     assert!(left.is_empty(), "the data and the build directories are removed: {left:?}");
 }
 
+/// As `serve` with no `--prebuilt`: the one build of `test-server` writes the generated types of the server code first,
+/// so an app whose `ferrobase-fields.ts` is missing (its server code imports it) starts, and the file is written again.
+#[test]
+fn without_prebuilt_the_generated_types_are_written_before_the_build() {
+    const FIELDS: &str = "packages/notes/server/ferrobase-fields.ts";
+    let app = common::example_copy();
+    std::fs::remove_file(app.path().join(FIELDS)).unwrap();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut command = ferrobase(&["test-server", "--app", app.path().to_str().unwrap()]);
+    command.env("TMPDIR", tmp.path()).stderr(Stdio::inherit());
+    let mut server = ready_server(command);
+    assert!(app.path().join(FIELDS).is_file(), "the field references are written again");
+    let status = server.end_stdin();
+    assert!(status.success(), "{status}");
+}
+
 /// Ruling 1c and the durability item: a stop that comes during the one build (here a SIGTERM while the hook holds the
 /// evaluation of a schema in the build) stops the build in order (`build_stopped`: its task ended before the build
 /// directory was removed), and the exit is in order with no directory left.
@@ -307,7 +323,10 @@ fn a_stop_during_the_build_stops_it_in_order_and_removes_the_build_directory() {
     seen.extend(lines.iter());
     let log = seen.join("\n");
     assert!(status.success(), "{status}\n{log}");
-    assert!(log.contains("build_stopped"), "the stop waited for the end of the build:\n{log}");
+    assert!(
+        log.lines().any(|line| line.contains("build_stopped") && line.contains("interrupted")),
+        "the stop waited for the end of the build, which the interrupt stopped:\n{log}"
+    );
     let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     assert!(left.is_empty(), "the data and the build directories are removed: {left:?}\n{log}");
 }

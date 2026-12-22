@@ -164,6 +164,8 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let served = serve_bound(Bound { app: &args.app, data: data.path(), web: &web, settings }, tcp, stop, ready).await;
     // The database closed in order before `serve_bound` returned: nothing writes in the directories now.
     let removed = data.close().context("cannot remove the temporary data directory of the test server");
+    // A quiet leak remains after a stop during the build, as for `ferrobase build`: a blocking React Compiler cache
+    // worker that runs past `UNWIND_GRACE` is not waited for, and can make `<build>/cache/...` again after this removal.
     let removed = removed.and(web.close().context("cannot remove the build directory of the test server"));
     match (served, removed) {
         (Err(error), removed) => {
@@ -305,9 +307,11 @@ async fn serve_bound(
 }
 
 /// The one web build of a test server with no `--prebuilt` (ruling 1c), by the code path of `ferrobase build`, into
-/// `<dir>/web` with its React Compiler cache in `<dir>/cache`. The output has no schema-version define, which the test
-/// server does not check (F9). As `ferrobase build`, it checks the generated types of the server code and writes none.
-/// `interrupt` stops it in order: when this returns, no step of the build runs or writes in `dir`.
+/// `<dir>/web` with its React Compiler cache in `<dir>/cache`. As `serve` with no `--prebuilt`, the generated types of the
+/// server code are written first (a step of the build, so the interrupt stops it too); a write that fails is a warning,
+/// unless the server code then needs the field module (`server_fields_stale`, with the command to run). The output has no
+/// schema-version define, which the test server does not check (F9). `interrupt` stops it in order: when this returns,
+/// the task of the build has ended and its staging directory is deleted.
 async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command::Interrupt) -> anyhow::Result<PathBuf> {
     let out = dir.join("web");
     let args = crate::build_command::BuildArgs {
@@ -323,7 +327,7 @@ async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command:
         cache: Some(dir.join("cache")),
         runtime_load_limit: None,
     };
-    match crate::build_command::build_with(&args, Some(interrupt)).await {
+    match crate::build_command::build_with(&args, Some(interrupt), crate::build_command::TypesFirst::Write).await {
         Ok(report) => {
             for warning in &report.warnings {
                 tracing::warn!(code = %warning.code, "{}", warning.message);
@@ -331,8 +335,10 @@ async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command:
             Ok(out)
         }
         Err(failure) => {
+            // The code of the first error leads (`interrupted` for a stop), as the first word of a refusal.
+            let code = failure.errors.first().map_or("build_failed", |error| error.code.as_str()).to_string();
             let text = crate::build_command::render_failure(false, &failure).stderr;
-            anyhow::bail!("build_failed: the web build of the test server failed\n{}", text.trim_end())
+            anyhow::bail!("{code}: the web build of the test server failed\n{}", text.trim_end())
         }
     }
 }

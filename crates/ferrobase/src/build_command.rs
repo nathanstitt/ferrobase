@@ -357,22 +357,33 @@ const UNWIND_GRACE: Duration = Duration::from_secs(1);
 ///
 /// Any error of the steps, or a limit that was passed.
 pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
-    build_with(args, None).await
+    build_with(args, None, TypesFirst::Check).await
+}
+
+/// What a build does with the generated types of the server code (`ferrobase-env.d.ts`, `ferrobase-fields.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypesFirst {
+    /// `ferrobase build`: it checks them and writes nothing in the app.
+    Check,
+    /// `test-server` with no `--prebuilt`, as `serve` before its own build: it writes the files that are not current
+    /// first. A write that fails is a warning, unless the server code then needs the field module.
+    Write,
 }
 
 /// [`build`], which `interrupt` also stops as a limit does (the code `interrupted`): the steps end and the staging
-/// directory is deleted before it returns, and the output is as it was.
+/// directory is deleted before it returns, and the output is as it was. `types` says whether the generated types are
+/// written first; the write is a step of the build, so the interrupt stops it too.
 ///
 /// # Errors
 ///
 /// As [`build`], and `interrupted` when `interrupt` fires first.
-pub(crate) async fn build_with(args: &BuildArgs, interrupt: Option<Interrupt>) -> Result<BuildReport, BuildFailure> {
+pub(crate) async fn build_with(args: &BuildArgs, interrupt: Option<Interrupt>, types: TypesFirst) -> Result<BuildReport, BuildFailure> {
     let started = std::time::Instant::now();
     let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: args.max_memory_mb, interrupt };
     let step: Step = Arc::new(Mutex::new("loading the app"));
     let cancel = Cancel::new();
     let watch = CompileWatch::default();
-    let task = steps(args.clone(), step.clone(), cancel.clone(), watch.clone());
+    let task = steps(args.clone(), step.clone(), cancel.clone(), watch.clone(), types);
     let output = run_limited(limits, &step, &cancel, &watch, task).await?;
     Ok(BuildReport {
         out: args.out.clone(),
@@ -507,7 +518,13 @@ pub(crate) async fn run_limited<T: Send + 'static>(
 }
 
 /// The steps: the schemas, the server code, the web app.
-async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch) -> Result<ferrobase_build::WebOutput, BuildFailure> {
+async fn steps(
+    args: BuildArgs,
+    step: Step,
+    cancel: Cancel,
+    watch: CompileWatch,
+    types: TypesFirst,
+) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
     // With `--data`, the lock of the data directory is held to the end of the steps: no server starts on it, and no
     // operation changes its set, while the set is built.
@@ -525,13 +542,23 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     };
     // The app argument of the bundles: `serve` gives the directory of the loaded app, so a build of `--data` does too.
     let app_argument = if args.data.is_some() { app.dir.clone() } else { args.app.clone() };
-    // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
+    // `TypesFirst::Write` (`test-server`, as `serve`): the generated files are written first, before they are read below.
+    let written = (types == TypesFirst::Write).then(|| crate::types_command::write_types_for_serve(&app));
+    let not_written = match &written {
+        Some(crate::types_command::ServeTypes::NotWritten(error)) => Some(error),
+        Some(crate::types_command::ServeTypes::NoServerCode | crate::types_command::ServeTypes::Current) | None => None,
+    };
+    let types_note = |failure: BuildFailure| match not_written {
+        Some(error) => types_not_written(error, &app.dir, failure),
+        None => failure,
+    };
+    // With `TypesFirst::Check`, the build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).
     let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let server_bundle = check_server_code(&app, &fields_modules, &app_argument, args.runtime_load_limit).await?;
+    let server_bundle = check_server_code(&app, &fields_modules, &app_argument, args.runtime_load_limit).await.map_err(&types_note)?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
     // holds no template) does not change (plan 1e-3, ruling 5).
     crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
@@ -561,8 +588,15 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     if let Some(loaded) = &loaded {
         data_options(&mut options, &app, loaded)?;
     }
-    let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
+    let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options)
+        .await
+        .map_err(|failed| types_note(BuildFailure::of(failed)))?;
     output.warnings.extend(stale_types);
+    // The same state passes `serve` with a warning: the build did not need the files.
+    if let Some(error) = not_written {
+        let command = crate::types_command::types_command_line(&app.dir);
+        tracing::warn!("the generated types of the server code could not be written ({error:#}); run `{command}`");
+    }
     // The lock of the data directory goes after the output is in place.
     drop(loaded);
     Ok(output)
@@ -686,6 +720,20 @@ async fn check_server_code(
 
 /// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic
 /// with `fallback_code` and the whole chain as the message.
+/// The failure of a build whose write of the generated types failed (`TypesFirst::Write`): when the server code needs the
+/// field module that was not written (`server_fields_stale`), the error says why and what to run, as `serve` says it
+/// (`needs_fields_module`). Another failure stays as it is.
+fn types_not_written(error: &anyhow::Error, app: &std::path::Path, failure: BuildFailure) -> BuildFailure {
+    if !failure.errors.iter().any(|diagnostic| diagnostic.code == "server_fields_stale") {
+        return failure;
+    }
+    let command = crate::types_command::types_command_line(app);
+    let message = format!(
+        "the generated types of the server code could not be written ({error:#}), and the server code imports a ferrobase-fields.ts of a package, which is not current. Run `{command}` on a copy of the app that can be written, or serve a build of it with --prebuilt <dir>"
+    );
+    BuildFailure { errors: vec![Diagnostic::new("server_fields_stale", message)], ..failure }
+}
+
 fn failure_of(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
     match error.chain().find_map(|cause| cause.downcast_ref::<BuildError>()) {
         Some(build_error) => BuildFailure { errors: build_error.diagnostics(), ..BuildFailure::default() },
