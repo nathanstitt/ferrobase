@@ -3,5 +3,6 @@
 mod decl;
 mod dns;
 mod listeners;
+mod parse;
 mod rules;
 mod schema;

@@ -41,6 +41,10 @@ ferrobase-listen = { path = "../ferrobase-listen" }
 axum.workspace = true
 # The resolver of `HickoryDns` (spec 12.6).
 hickory-resolver.workspace = true
+# The parse of a message into its index and part list (spec 10.2).
+mail-parser.workspace = true
+# The JSON form of a part list entry (spec 10.2).
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -59,6 +63,8 @@ zeroize.workspace = true
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The body of a file that the harness stores (tests/rules.rs).
 bytes.workspace = true
+# The thread with the default 2 MiB stack of the deep nesting test (tests/parse.rs).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 
 [[test]]
 name = "integration"

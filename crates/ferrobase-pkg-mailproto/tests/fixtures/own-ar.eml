@@ -1,0 +1,13 @@
+Authentication-Results: mx.example.test; spf=pass smtp.mailfrom=example.test
+Received: from relay.example.test by mx.example.test; Tue, 15 Dec 2026 12:20:00 +0000
+Authentication-Results: other.test; dkim=pass header.d=example.test
+authentication-results:
+	(a comment) MX.Example.Test 1;
+	dkim=fail header.d=example.test
+Message-ID: <own-ar-1@example.test>
+Date: Tue, 15 Dec 2026 12:20:00 +0000
+From: Ann Example <ann@example.test>
+To: bob@example.test
+Subject: Our results are removed
+
+Authentication-Results: mx.example.test; this line is in the body and stays

@@ -7,6 +7,7 @@ pub mod dns;
 pub mod model;
 pub mod registries;
 pub mod settings;
+pub mod store;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 #[cfg(feature = "test-support")]

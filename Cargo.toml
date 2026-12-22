@@ -81,6 +81,9 @@ tempfile = "3"
 # The DNS resolver of the mailproto package (spec 12.6): ring only, no aws-lc-rs and no openssl; `system-config` reads the
 # system resolvers when `dns.servers` is empty; `dnssec-ring` validates TLSA answers for DANE.
 hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config", "dnssec-ring"] }
+# The MIME parser of the mailproto package (spec 10.2, owner decision 9). `full_encoding` decodes the legacy charsets
+# (Shift_JIS, ISO-2022-JP, …) that the default leaves out.
+mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
 # The document converter of `ferrobase-convert`, from its git source at one commit. Only `ferrobase-convert` and the
 # tests of `ferrobase` name these crates. When a `deny.toml` is added, it must list the source in `[sources] allow-git`.
 omnidoc = { git = "https://github.com/nathanstitt/omnidoc", rev = "95d2972411061d3ce15209ec3fba8be15a0b155b" }
