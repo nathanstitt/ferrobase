@@ -6,6 +6,7 @@
 //! 2. A peer that is not loopback and not in `router.http.trustedProxy` gets 403 `insecure_transport` for each request,
 //!    before any other step (ruling 13).
 //! 3. Each request head is read a second time below hyper ([`scan`]): `Content-Length` with `Transfer-Encoding` is 400.
+//!    `CONNECT` is 405: the front never tunnels.
 //! 4. The org comes only from `Host` ([`host`]): a bad, double or missing host is 400; a host outside the base domain is
 //!    421; `www` redirects to the apex with 308; the apex follows `router.apexRedirect` (307) or gets a fixed page; a
 //!    reserved name gets the one 404.
@@ -14,8 +15,9 @@
 //!    30 s; the open goes on (ruling 12).
 //! 6. The proxy sends the request to the HTTP socket of the org's shard over a pooled connection ([`pool`]), with the
 //!    headers of ruling 14 ([`headers`]) and a body that streams ([`body`]). An upgrade is joined both ways with a fixed
-//!    buffer. A 421 `misdirected` or a 503 `closing` of the shard makes one more lookup when the request can be sent
-//!    again; else the answer is 503.
+//!    buffer. A 421 `misdirected` or a 503 `closing` that the shard marks as its own (ruling R-7-1) makes one more
+//!    lookup when the request can be sent again; else the answer is 503. An unmarked 421 or 503 is the app's: it
+//!    passes on.
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{body::Body, extract::Request, response::Response};
@@ -52,7 +54,7 @@ pub use pages::NOT_FOUND_PAGE;
 
 use body::{Held, Inbound, Shared};
 use caps::{Caps, Counted};
-use headers::{Forwarding, answer_headers, canonical, client_address, request_headers, trusted, wants_upgrade};
+use headers::{Forwarding, answer_headers, canonical, client_address, request_headers, shard_answer, trusted, wants_upgrade};
 use host::{request_host, route};
 use pool::{Pool, PoolKey, Pooled};
 use scan::{Scan, ScanIo, Verdict};
@@ -194,7 +196,9 @@ fn scheme_text(scheme: Scheme) -> &'static str {
     }
 }
 
-/// Reads at most [`PEEK_BYTES`] of `body` (a whole frame at a time). Gives the bytes and true when the body ended.
+/// Reads frames of `body` until it ends or [`PEEK_BYTES`] came, whichever is first: the reads stop there. Gives the
+/// bytes (the last frame whole, so they can be more than [`PEEK_BYTES`]; the client gets them all first, as the prefix)
+/// and true when the body ended.
 async fn peek(body: &mut Incoming) -> Result<(Bytes, bool), hyper::Error> {
     let mut bytes = BytesMut::new();
     while bytes.len() < PEEK_BYTES {
@@ -206,10 +210,12 @@ async fn peek(body: &mut Incoming) -> Result<(Bytes, bool), hyper::Error> {
     Ok((bytes.freeze(), body.is_end_stream()))
 }
 
-/// The code of an error answer of a shard in the first [`PEEK_BYTES`] of `bytes`.
-fn code_of(bytes: &[u8]) -> Option<String> {
-    let head = &bytes[..bytes.len().min(PEEK_BYTES)];
-    let answer: ferrobase_shard_protocol::ErrorAnswer = serde_json::from_slice(head).ok()?;
+/// The code of an error answer of a shard: only a whole body of at most [`PEEK_BYTES`] can be one.
+fn code_of(bytes: &[u8], ended: bool) -> Option<String> {
+    if !ended || bytes.len() > PEEK_BYTES {
+        return None;
+    }
+    let answer: ferrobase_shard_protocol::ErrorAnswer = serde_json::from_slice(bytes).ok()?;
     Some(answer.error.code)
 }
 
@@ -229,6 +235,9 @@ impl Conn {
         }
         if self.scan.next() != Verdict::Clean {
             return pages::bad_request();
+        }
+        if request.method() == hyper::Method::CONNECT {
+            return pages::method_not_allowed();
         }
         let Ok(host) = request_host(request.headers(), request.uri()) else { return pages::bad_request() };
         let settings = &self.front.inner.settings;
@@ -295,7 +304,10 @@ impl Conn {
                 }
             };
             let status = response.status();
+            // Only an answer that the shard marks as its own can make one more lookup: an app could send the same
+            // status and code (ruling R-7-1).
             let expected = match status {
+                _ if !shard_answer(response.headers()) => None,
                 StatusCode::MISDIRECTED_REQUEST => Some(MISDIRECTED),
                 StatusCode::SERVICE_UNAVAILABLE => Some(CLOSING),
                 _ => None,
@@ -303,9 +315,12 @@ impl Conn {
             if let Some(expected) = expected {
                 let (answer, mut body) = response.into_parts();
                 let Ok((prefix, ended)) = peek(&mut body).await else { return pages::bad_gateway() };
-                if code_of(&prefix).as_deref() != Some(expected) {
+                if code_of(&prefix, ended).as_deref() != Some(expected) {
                     held.push(Box::new(org));
-                    return pass_on(answer, Inbound::new(Some(prefix), body, ended, Some((inner.pool.clone(), pooled)), held));
+                    return pass_on(
+                        answer,
+                        Inbound::new(Some(prefix), body, ended, Some((inner.pool.clone(), pooled)), held, shared.sent()),
+                    );
                 }
                 // The org is not (or no longer) in that shard: wait for the end of its close and look it up again once.
                 drop((org, pooled, body));
@@ -334,7 +349,7 @@ impl Conn {
             }
             held.push(Box::new(org));
             let (answer, body) = response.into_parts();
-            return pass_on(answer, Inbound::new(None, body, false, Some((inner.pool.clone(), pooled)), held));
+            return pass_on(answer, Inbound::new(None, body, false, Some((inner.pool.clone(), pooled)), held, shared.sent()));
         }
     }
 }

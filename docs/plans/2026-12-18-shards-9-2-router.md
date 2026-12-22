@@ -144,7 +144,7 @@ Each item names the task that covers it. Prep items 1-44 are kept, changed for t
 25. The router never connects to an org's `control.sock`; each org control op goes through the shard's `POST /org/control` with its closed op list (rulings 30, 42). (Task 3a S4, S5; Task 9 G1)
 
 **Limits on size, time and count**
-26. Front: head 30 s, progress and linger from `ferrobase_tls::public_serve::Limits` (`head`, `progress`, `linger`, `public_serve.rs:28-35`); a cap on open connections in total and for each address (a trusted proxy is not one client). (Task 7 F15)
+26. Front: head 30 s, progress and linger from `ferrobase_tls::public_serve::Limits` (`head`, `progress`, `linger`, `public_serve.rs:28-35`); a cap on open connections in total and for each address (a trusted proxy is not one client): `router.http.maxConnections` (default 10 000) and `router.http.maxConnectionsPerAddress` (default 256, at most `maxConnections`; an IPv6 address counts for its /64). (Task 7 F15, F17)
 27. Opens, shard starts, builds and waiting requests: ruling 11 and ruling 10; builds and package jobs share `builds.concurrency` (ruling 55); shards in total: `shards.max`. (Task 5 B7, Task 6 P11)
 28. Pool: `shards.poolPerShard` connections; an idle connection closes after 20 s. (Task 7 F16)
 29. Joined WebSockets: a fixed buffer each way; when one side ends, the other ends; the stop of the router ends them. (Task 7 F6)
@@ -501,7 +501,7 @@ impl Shards { pub async fn start(&self, key: &ShardKey, cap: usize) -> Result<Sh
   NoNewPrivileges=yes
   Restart=on-failure
   ```
-  The README says that the cgroup root must be a child cgroup of the helper's unit (a process may not stay in a cgroup that has children with controllers: the helper itself stays in its unit's root cgroup, so the implementer checks on brokkr whether the helper must move itself to `<unit>/helper` first, and writes the README from that result). In "Auth": the op `user.password_reset_link`.
+  The README says that the cgroup root must be a child cgroup of the helper's unit (a process may not stay in a cgroup that has children with controllers: the helper itself stays in its unit's root cgroup, so the implementer checks on brokkr whether the helper must move itself to `<unit>/helper` first, and writes the README from that result). In "Auth": the op `user.password_reset_link`. The front (Task 7): the keys `router.http.maxConnections` (default 10 000, the open connections of the front in all) and `router.http.maxConnectionsPerAddress` (default 256, at most `maxConnections`; an IPv6 address counts for its /64); the ranges of `router.http.trustedProxy` (no IPv4 range wider than /8, no IPv6 range wider than /16, ruling R-7-2); and this note: "a TLS proxy on loopback must be listed in trustedProxy".
 - [ ] **Step 2:** `web/src/lib/nav.ts`: the entry `the-router` (ruling 34).
 - [ ] **Step 3:** `docs/specs/2026-11-30-ferrobase-design.md` row 9: "9-2 built".
 - [ ] **Step 4:** The answers of B4-B7 below their items.

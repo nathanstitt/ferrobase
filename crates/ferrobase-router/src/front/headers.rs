@@ -30,6 +30,18 @@ const X_FORWARDED: &str = "x-forwarded-";
 /// The name of the org header of a shard ([`ferrobase_shard_protocol::ORG_HEADER`], in lower case).
 pub const ORG: HeaderName = HeaderName::from_static("ferrobase-org");
 
+/// The name of the mark of an answer of the shard itself ([`ferrobase_shard_protocol::SHARD_ANSWER_HEADER`], in lower
+/// case; ruling R-7-1).
+pub const SHARD_ANSWER: HeaderName = HeaderName::from_static("ferrobase-shard-answer");
+
+/// True when `headers` has the mark of an answer of the shard itself, with its one value (ruling R-7-1).
+#[must_use]
+pub fn shard_answer(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(SHARD_ANSWER).iter();
+    let first = values.next().is_some_and(|value| value.as_bytes() == ferrobase_shard_protocol::SHARD_ANSWER_VALUE.as_bytes());
+    first && values.next().is_none()
+}
+
 /// The name of `X-Forwarded-For`.
 pub const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
@@ -173,12 +185,13 @@ pub fn request_headers(mut headers: HeaderMap, forwarding: &Forwarding<'_>) -> H
 }
 
 /// The headers of an answer of a shard that the client gets (ruling 14): the names that `Connection` lists, each
-/// hop-by-hop header and each `Ferrobase-Org` go. For a switch of protocols (101) the router sets `Connection:
-/// upgrade` and the shard's `Upgrade`.
+/// hop-by-hop header, each `Ferrobase-Org` and each `Ferrobase-Shard-Answer` (ruling R-7-1) go. For a switch of
+/// protocols (101) the router sets `Connection: upgrade` and the shard's `Upgrade`.
 #[must_use]
 pub fn answer_headers(mut headers: HeaderMap, switching: bool) -> HeaderMap {
     let kept_upgrade = remove_hop_by_hop(&mut headers, switching);
     headers.remove(ORG);
+    headers.remove(SHARD_ANSWER);
     if let Some(value) = kept_upgrade {
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(UPGRADE, value);

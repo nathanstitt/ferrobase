@@ -45,6 +45,12 @@ pub const DEFAULT_HTTP_MAX_CONNECTIONS: usize = 10_000;
 /// The default of `router.http.maxConnectionsPerAddress`: the most open connections of one client address.
 pub const DEFAULT_HTTP_MAX_PER_ADDRESS: usize = 256;
 
+/// The shortest prefix of an IPv4 range of `router.http.trustedProxy` (ruling R-7-2).
+pub const MIN_TRUSTED_PREFIX_V4: u8 = 8;
+
+/// The shortest prefix of an IPv6 range of `router.http.trustedProxy` (ruling R-7-2).
+pub const MIN_TRUSTED_PREFIX_V6: u8 = 16;
+
 /// The default of `shards.poolPerShard`: the most idle connections to the HTTP socket of one shard (ruling 14).
 pub const DEFAULT_POOL_PER_SHARD: usize = 32;
 
@@ -420,6 +426,18 @@ impl RouterSettings {
             .collect::<Result<BTreeMap<_, _>, SettingsError>>()?;
         let shards = shards_settings(file.shards)?;
         let builds = builds_settings(file.builds, &shards)?;
+        let http_max_connections =
+            positive("router.http.maxConnections", router.http.max_connections.unwrap_or(DEFAULT_HTTP_MAX_CONNECTIONS))?;
+        let http_max_per_address = positive(
+            "router.http.maxConnectionsPerAddress",
+            router.http.max_connections_per_address.unwrap_or(DEFAULT_HTTP_MAX_PER_ADDRESS),
+        )?;
+        if http_max_per_address > http_max_connections {
+            return Err(SettingsError::BadValue {
+                key: "router.http.maxConnectionsPerAddress".to_string(),
+                reason: format!("it must be at most router.http.maxConnections ({http_max_connections})"),
+            });
+        }
         Ok(RouterSettings {
             root,
             base_domain: router.base_domain,
@@ -427,14 +445,8 @@ impl RouterSettings {
             public_port: router.public_port,
             http_bind: router.http.bind,
             trusted_proxy,
-            http_max_connections: positive(
-                "router.http.maxConnections",
-                router.http.max_connections.unwrap_or(DEFAULT_HTTP_MAX_CONNECTIONS),
-            )?,
-            http_max_per_address: positive(
-                "router.http.maxConnectionsPerAddress",
-                router.http.max_connections_per_address.unwrap_or(DEFAULT_HTTP_MAX_PER_ADDRESS),
-            )?,
+            http_max_connections,
+            http_max_per_address,
             apex_redirect: router.apex_redirect,
             plans,
             shards,
@@ -780,8 +792,14 @@ fn check_domain(domain: &str) -> Result<(), SettingsError> {
 fn parse_range(text: &str) -> Result<IpNet, SettingsError> {
     let bad = |reason: String| SettingsError::BadValue { key: "router.http.trustedProxy".to_string(), reason };
     let range: IpNet = text.parse().map_err(|_| bad(format!("{text} is not a CIDR range")))?;
-    if range.prefix_len() == 0 {
-        return Err(bad(format!("{text} holds each address")));
+    // Ruling R-7-2: a range shorter than these is refused, so that no list can hold each address (two halves, for
+    // example). A trusted proxy is a host or a small network of the operator.
+    let shortest = match range {
+        IpNet::V4(_) => MIN_TRUSTED_PREFIX_V4,
+        IpNet::V6(_) => MIN_TRUSTED_PREFIX_V6,
+    };
+    if range.prefix_len() < shortest {
+        return Err(bad(format!("{text} is wider than /{shortest}")));
     }
     Ok(range)
 }

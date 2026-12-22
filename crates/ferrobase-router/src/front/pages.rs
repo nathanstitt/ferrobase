@@ -77,6 +77,14 @@ pub fn bad_request() -> Response {
     closing(error(StatusCode::BAD_REQUEST, "bad_request", "the request is not valid"))
 }
 
+/// 405 `method_not_allowed`: `CONNECT`, which the front never tunnels. The connection closes.
+#[must_use]
+pub fn method_not_allowed() -> Response {
+    let mut response = closing(error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "this method is not allowed"));
+    response.headers_mut().insert(hyper::header::ALLOW, HeaderValue::from_static("GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"));
+    response
+}
+
 /// 421 `unknown_host`: a host outside the base domain (ruling 13).
 #[must_use]
 pub fn unknown_host() -> Response {

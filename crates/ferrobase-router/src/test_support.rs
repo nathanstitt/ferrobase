@@ -77,8 +77,12 @@ pub struct HttpScript {
     pub status: u16,
     /// The body.
     pub body: String,
-    /// When true, the fake reads the whole request body before it answers.
+    /// When true, the fake reads the whole request body before it answers. When false, it answers first and reads the
+    /// body after the answer on its own task, as the linger of a shard does, so the connection stays open.
     pub read_body: bool,
+    /// When true, the answer has the header that marks an answer of the shard itself (ruling R-7-1); when false, it is
+    /// an answer of the app.
+    pub shard_answer: bool,
 }
 
 /// The counts of what came, for a test that waits for one.
@@ -477,10 +481,22 @@ async fn http_answer(mut request: Request<Incoming>, shared: Arc<Shared>) -> Res
     shared.came.send_modify(|came| came.http_requests += 1);
     pass(gate).await;
     if let Some(script) = script {
+        let body = request.into_body();
         if script.read_body {
-            let _ = request.into_body().collect().await;
+            let _ = body.collect().await;
+        } else {
+            ferrobase_spawn::spawn(async move {
+                let _ = body.collect().await;
+            });
         }
-        return Ok(http_response(script.status, full_body(script.body)));
+        let mut response = http_response(script.status, full_body(script.body));
+        if script.shard_answer {
+            response.headers_mut().insert(
+                ferrobase_shard_protocol::SHARD_ANSWER_HEADER,
+                hyper::header::HeaderValue::from_static(ferrobase_shard_protocol::SHARD_ANSWER_VALUE),
+            );
+        }
+        return Ok(response);
     }
     if request.headers().contains_key(hyper::header::UPGRADE) {
         let upgrade = hyper::upgrade::on(&mut request);

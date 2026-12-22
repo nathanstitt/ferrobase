@@ -8,6 +8,9 @@
 //! proxy [`TRUSTED_PROXY`], so its auth layer reads the client address from `X-Forwarded-For`, which the supervisor
 //! always sets.
 //!
+//! The shard marks its own 421 and 503 with [`SHARD_ANSWER_HEADER`], and removes that header from each answer of an
+//! app, so the router can tell them apart (plan 9-2, ruling R-7-1).
+//!
 //! A connection can carry the requests of more than one org: each request goes to the org of its own header, never to
 //! the org of an earlier request of the connection. After the upgrade of a WebSocket, the connection carries the frames
 //! of that org only.
@@ -31,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
     OrgApp, Shard, ShardCode,
-    protocol::{ErrorAnswer, ErrorBody, ORG_HEADER},
+    protocol::{ErrorAnswer, ErrorBody, ORG_HEADER, SHARD_ANSWER_HEADER, SHARD_ANSWER_VALUE},
     slot::Served,
 };
 
@@ -85,16 +88,18 @@ async fn dispatch(shard: &Shard, upgraded: &OnceLock<Weak<OrgApp>>, mut request:
             path = request.uri().path(),
             "a request of the HTTP socket names no open org"
         );
-        return misdirected();
+        return marked(misdirected());
     };
     // The request has the peer `PEER` already (`serve_connection`).
     request.headers_mut().remove(ORG_HEADER);
     let started = Instant::now();
     // The refusal of a closing org (503 `closing`) is no request of the org: it moves no counter (ruling 21).
-    let response = match app.serve_admitted(request).await {
+    let mut response = match app.serve_admitted(request).await {
         Served::Admitted(response) => response,
-        Served::Refused(refused) => return refused,
+        Served::Refused(refused) => return marked(refused),
     };
+    // Only the shard marks its own answers: an app cannot (plan 9-2, ruling R-7-1).
+    response.headers_mut().remove(SHARD_ANSWER_HEADER);
     app.note_activity();
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         // After the upgrade the connection carries no more requests: each byte that comes is a frame of this org. A
@@ -103,6 +108,13 @@ async fn dispatch(shard: &Shard, upgraded: &OnceLock<Weak<OrgApp>>, mut request:
     } else {
         app.note_request(started.elapsed());
     }
+    response
+}
+
+/// `response` with the mark of an answer of the shard itself ([`SHARD_ANSWER_HEADER`]): the router sends a request
+/// again only after a marked 421 `misdirected` or 503 `closing` (plan 9-2, ruling R-7-1).
+fn marked(mut response: Response) -> Response {
+    response.headers_mut().insert(SHARD_ANSWER_HEADER, axum::http::HeaderValue::from_static(SHARD_ANSWER_VALUE));
     response
 }
 

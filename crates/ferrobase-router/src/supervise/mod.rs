@@ -340,11 +340,13 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 /// True, with one `warn`, when the soft limit `soft` of open descriptors is lower than [`FILES_PER_CONNECTION`] for each
-/// connection that the settings permit (checklist 42): the pooled connections to the shards (`shards.max` ×
-/// `shards.poolPerShard`), each with its client.
+/// connection that the settings permit (checklist 42): the connections of the front (`router.http.maxConnections`) and
+/// the pooled connections to the shards (`shards.max` × `shards.poolPerShard`). The math saturates.
 #[must_use]
-pub fn check_nofile(soft: u64, shards: &ShardsSettings) -> bool {
-    let connections = u64::try_from(shards.max.saturating_mul(shards.pool_per_shard)).unwrap_or(u64::MAX);
+pub fn check_nofile(soft: u64, settings: &RouterSettings) -> bool {
+    let shards = &settings.shards;
+    let pooled = shards.max.saturating_mul(shards.pool_per_shard);
+    let connections = u64::try_from(settings.http_max_connections.saturating_add(pooled)).unwrap_or(u64::MAX);
     let need = connections.saturating_mul(FILES_PER_CONNECTION);
     let low = soft < need;
     if low {
@@ -405,7 +407,7 @@ impl Shards {
         check_socket_paths(&settings.root)?;
         let limits = cgroup_limits(&settings.shards, helper_mode)?;
         if let Some(soft) = soft_nofile() {
-            let _ = check_nofile(soft, &settings.shards);
+            let _ = check_nofile(soft, settings);
         }
         let slots = helper_mode.then(|| Slots::new(settings.shards.uid_range.unwrap_or(0)));
         let next_generation = u64::try_from(timer.now_ms()).unwrap_or(0).max(1);

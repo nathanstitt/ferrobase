@@ -1160,17 +1160,26 @@ async fn u12_an_unknown_org_in_orgs_is_ignored_with_one_line() {
     assert_eq!(lines[1].field("org"), Some("b"));
 }
 
-/// U13: a `RLIMIT_NOFILE` below 3 for each permitted connection gives one `warn` (the twin: at the need, none).
+/// U13 (checklist 42): a `RLIMIT_NOFILE` below 3 for each permitted connection gives one `warn` (the twin: at the
+/// need, none). The permitted connections are the connections of the front (`router.http.maxConnections`) and the
+/// pooled connections to the shards (`shards.max` × `shards.poolPerShard`).
 #[test]
 fn u13_a_low_nofile_limit_warns_once() {
-    let settings =
-        RouterSettings::parse(PathBuf::from("/srv/router"), &settings_text(Path::new("/bin/f"), "", "max = 4\npoolPerShard = 10")).unwrap();
-    let (captured, low) = ferrobase_testlog::capture(|| check_nofile(119, &settings.shards));
+    let text = "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"/bin/f\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\
+maxConnections = 20\nmaxConnectionsPerAddress = 5\n\n[shards]\ncap = 3\nmax = 4\npoolPerShard = 10\n";
+    let settings = RouterSettings::parse(PathBuf::from("/srv/router"), text).unwrap();
+    // (20 + 4 × 10) × 3 = 180.
+    let (captured, low) = ferrobase_testlog::capture(|| check_nofile(179, &settings));
     assert!(low);
     assert_eq!(captured.events_named("nofile_low").len(), 1);
-    let (captured, low) = ferrobase_testlog::capture(|| check_nofile(120, &settings.shards));
-    assert!(!low);
+    let (captured, low) = ferrobase_testlog::capture(|| check_nofile(180, &settings));
+    assert!(!low, "the twin: exactly at the budget");
     assert!(captured.events_named("nofile_low").is_empty());
+    let defaults =
+        RouterSettings::parse(PathBuf::from("/srv/router"), &settings_text(Path::new("/bin/f"), "", "max = 4\npoolPerShard = 10")).unwrap();
+    // The default cap of the front: (10 000 + 40) × 3.
+    assert!(ferrobase_testlog::capture(|| check_nofile(30_119, &defaults)).1);
+    assert!(!ferrobase_testlog::capture(|| check_nofile(30_120, &defaults)).1);
 }
 
 /// U14: `control` sends a `ControlBody` to `POST /org/control` and gives its answer; a refusal comes back with its

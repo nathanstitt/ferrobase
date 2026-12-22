@@ -1,4 +1,4 @@
-//! The HTTP front (plan 9-2, Task 7: F1-F16; rulings 12, 13, 14; checklist 10-14, 19-21, 26, 28, 29).
+//! The HTTP front (plan 9-2, Task 7: F1-F19; rulings 12, 13, 14, R-7-1, R-7-2; checklist 10-14, 19-21, 26, 28, 29).
 //!
 //! The front runs in the test's process over the `Lifecycle` of `Privileged::Direct`, on a `TestClock`. Each shard is a
 //! fake `ferrobase` (a shell script that writes the ready line and lives); after its ready line the hook of
@@ -9,7 +9,8 @@
 //! picks (a peer that is not loopback, with no network).
 //!
 //! Test rules: no sleep, no poll, no fixed port; `HANG_GUARD` is a failure path only. The waits of 3 s, 30 s and 20 s
-//! run on the test clock. Each refusal has a twin that passes.
+//! run on the test clock. The head and idle limits of F17 run on tokio's clock, which F17 pauses. Each refusal has a
+//! twin that passes.
 use std::{
     net::SocketAddr,
     os::unix::fs::PermissionsExt as _,
@@ -21,7 +22,7 @@ use std::{
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
     builds::Builds,
-    front::{Front, NOT_FOUND_PAGE, pages::STARTING_PAGE},
+    front::{Front, NOT_FOUND_PAGE, body::Inbound, caps::Caps, pages::STARTING_PAGE},
     lifecycle::{Lifecycle, RouteState},
     org_files::OrgFiles,
     place::Placement,
@@ -618,9 +619,11 @@ fn shard_error(code: &str) -> String {
     format!("{{\"error\":{{\"code\":\"{code}\",\"message\":\"of the fake shard\"}}}}")
 }
 
-/// F10: a 421 `misdirected` or a 503 `closing` with no request body makes one more lookup (the second send gets the
-/// echo); with a body that the shard read, the answer is 503 `Retry-After: 2` and nothing is sent again; an app's own
-/// 421 and 503 pass on.
+/// F10: a 421 `misdirected` or a 503 `closing` that the shard marks as its own (ruling R-7-1) with no request body makes
+/// one more lookup (the second send gets the echo), and only one: two in a row give 503. A body that the shard did not
+/// read and that the client did not send yet goes with the second send. With a body that the shard read, the answer is
+/// 503 `Retry-After: 2` and nothing is sent again. An app's own 421 and 503 pass on with no retry, also one with the
+/// code `misdirected` and no mark; the mark never reaches the client.
 #[tokio::test]
 async fn f10_a_misdirected_answer_makes_one_more_lookup() {
     let world = World::start().await;
@@ -628,30 +631,55 @@ async fn f10_a_misdirected_answer_makes_one_more_lookup() {
     let served = world.front("", "").await;
     assert_eq!(exchange(served.address, &get("a.example.test", "/", "")).await.status, 200);
     let fake = &world.shard(0).await.fake;
-    let script = |status: u16, body: String, read_body: bool| HttpScript { status, body, read_body };
+    let script = |status: u16, body: String, read_body: bool, shard_answer: bool| HttpScript { status, body, read_body, shard_answer };
     let count = || fake.state().http_requests.len();
 
     for (status, code) in [(421, "misdirected"), (503, "closing")] {
         let before = count();
-        fake.state().http_next.push_back(script(status, shard_error(code), false));
+        fake.state().http_next.push_back(script(status, shard_error(code), false, true));
         let echo = exchange(served.address, &get("a.example.test", "/again", "")).await.echo();
         assert_eq!(echo.line, "GET /again HTTP/1.1", "{code}");
         assert_eq!(count(), before + 2, "{code}: one more send");
     }
 
     let before = count();
-    fake.state().http_next.push_back(script(421, shard_error("misdirected"), true));
+    for _ in 0..2 {
+        fake.state().http_next.push_back(script(421, shard_error("misdirected"), false, true));
+    }
+    let answer = exchange(served.address, &get("a.example.test", "/twice", "")).await;
+    assert_eq!((answer.status, answer.code(), answer.header("retry-after")), (503, "unavailable".to_string(), vec!["2"]));
+    assert_eq!(count(), before + 2, "one more lookup only");
+
+    let before = count();
+    fake.state().http_next.push_back(script(421, shard_error("misdirected"), false, true));
+    let mut late = TcpStream::connect(served.address).await.unwrap();
+    late.write_all(b"POST /late HTTP/1.1\r\nHost: a.example.test\r\nContent-Length: 5\r\nConnection: close\r\n\r\n").await.unwrap();
+    guarded(fake.http_requests_came(before + 2)).await;
+    late.write_all(b"hello").await.unwrap();
+    let echo = Answer::parse(exchange_on(late, b"").await).echo();
+    assert_eq!((echo.line.as_str(), echo.body.as_str()), ("POST /late HTTP/1.1", "hello"), "the body goes with the second send");
+    assert_eq!(count(), before + 2);
+
+    let before = count();
+    fake.state().http_next.push_back(script(421, shard_error("misdirected"), true, true));
     let post = b"POST /body HTTP/1.1\r\nHost: a.example.test\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
     let answer = exchange(served.address, post).await;
     assert_eq!((answer.status, answer.header("retry-after")), (503, vec!["2"]));
     assert_eq!(count(), before + 1, "a body that was read is not sent again");
 
-    for (status, body) in [(421, shard_error("app_own")), (503, "busy".to_string()), (421, "x".repeat(5000))] {
+    for (status, body, marked) in [
+        (421, shard_error("misdirected"), false),
+        (503, shard_error("closing"), false),
+        (421, shard_error("app_own"), true),
+        (503, "busy".to_string(), false),
+        (421, "x".repeat(5000), true),
+    ] {
         let before = count();
-        fake.state().http_next.push_back(script(status, body.clone(), false));
+        fake.state().http_next.push_back(script(status, body.clone(), false, marked));
         let answer = exchange(served.address, &get("a.example.test", "/", "")).await;
+        assert!(answer.header("ferrobase-shard-answer").is_empty(), "the mark does not reach the client: {:?}", answer.headers);
         assert_eq!((answer.status, answer.body), (status, body.into_bytes()), "an app's own answer passes on");
-        assert_eq!(count(), before + 1);
+        assert_eq!(count(), before + 1, "no retry");
     }
 }
 
@@ -677,10 +705,14 @@ async fn f11_a_peer_that_is_not_trusted_gets_403() {
     let echo = exchange_as(&plain.front, "127.0.0.1:40000", &get("a.example.test", "/", "")).await.echo();
     assert_eq!(echo.values("ferrobase-org"), ["a"]);
 
-    for range in ["0.0.0.0/0", "::/0"] {
-        assert!(world.settings_with("", &format!("trustedProxy = [\"{range}\"]")).is_err(), "{range}");
+    // Ruling R-7-2: a range shorter than /8 (IPv4) or /16 (IPv6) is a start error, so a list cannot hold each address
+    // in two halves.
+    for list in
+        ["\"0.0.0.0/0\"", "\"::/0\"", "\"0.0.0.0/1\", \"128.0.0.0/1\"", "\"::/1\", \"8000::/1\"", "\"10.0.0.0/7\"", "\"2001:db8::/15\""]
+    {
+        assert!(world.settings_with("", &format!("trustedProxy = [{list}]")).is_err(), "{list}");
     }
-    assert!(world.settings_with("", "trustedProxy = [\"10.0.0.0/8\"]").is_ok());
+    assert!(world.settings_with("", "trustedProxy = [\"10.0.0.0/8\", \"2001:db8::/16\"]").is_ok(), "the twin: /8 and /16");
 }
 
 /// F12: two `Host` headers, none, a bad one, and an absolute URI whose authority differs from `Host` are 400 and reach
@@ -736,6 +768,31 @@ async fn f13_a_cut_connection_is_not_used_again() {
     let echo = exchange(served.address, &get("b.example.test", "/next", "")).await.echo();
     assert_eq!((echo.line.as_str(), echo.values("ferrobase-org")), ("GET /next HTTP/1.1", vec!["b"]));
     assert_eq!(fake.http_connections().0, 2, "the cut connection was not used again");
+}
+
+/// F13 twin: a connection whose request body was not all sent when the answer ended is not used again. The shard
+/// answers before it reads the body; the client sends part of a `Content-Length` body, and the rest only after the
+/// request of org `b` started. The request of `b` is served on a new connection.
+#[tokio::test]
+async fn f13_a_connection_with_a_request_body_in_flight_is_not_used_again() {
+    let world = World::start().await;
+    world.ready("a", 1).await;
+    world.ready("b", 2).await;
+    let served = world.front("", "").await;
+    assert_eq!(exchange(served.address, &get("a.example.test", "/", "")).await.status, 200);
+    let fake = &world.shard(0).await.fake;
+    fake.state().http_next.push_back(HttpScript { status: 200, body: "early".into(), read_body: false, shard_answer: false });
+    let mut early = TcpStream::connect(served.address).await.unwrap();
+    early.write_all(b"POST /early HTTP/1.1\r\nHost: a.example.test\r\nContent-Length: 100\r\n\r\n0123456789").await.unwrap();
+    let head = read_head(&mut early).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(read_exact(&mut early, 5).await, b"early");
+    let (accepts, _) = fake.http_connections();
+    let next = spawn_exchange(served.address, get("b.example.test", "/next", ""));
+    early.write_all(&[b'x'; 90]).await.unwrap();
+    let echo = guarded(next).await.unwrap().echo();
+    assert_eq!((echo.line.as_str(), echo.values("ferrobase-org")), ("GET /next HTTP/1.1", vec!["b"]));
+    assert_eq!(fake.http_connections().0, accepts + 1, "the connection with a body in flight was not used again");
 }
 
 /// F14: `Content-Length` with `Transfer-Encoding`, in each order, is 400 and reaches no shard; the twins (each
@@ -796,7 +853,7 @@ async fn f15_connection_caps() {
     let (other, _keep_other) = connect_as(&per_address.front, "127.0.0.3:1").await;
     assert_eq!((first, second, other), (true, false, true), "one connection for each address");
 
-    let total = world.front("", "maxConnections = 2").await;
+    let total = world.front("", "maxConnections = 2\nmaxConnectionsPerAddress = 2").await;
     let (first, _keep_first) = connect_as(&total.front, "127.0.0.2:1").await;
     let (second, _keep_second) = connect_as(&total.front, "127.0.0.3:1").await;
     let (third, _keep_third) = connect_as(&total.front, "127.0.0.4:1").await;
@@ -831,6 +888,31 @@ async fn f15_connection_caps() {
     fake.state().http_gate = None;
     let again = exchange_as(&proxy.front, "198.51.100.9:5", &get("a.example.test", "/", "X-Forwarded-For: 203.0.113.1\r\n")).await;
     assert_eq!(again.status, 200, "the count of an address goes down at the end of its request");
+
+    let refused = world.settings_with("", "maxConnections = 2\nmaxConnectionsPerAddress = 3");
+    assert!(refused.is_err(), "the cap of one address is at most the total cap");
+    assert!(world.settings_with("", "maxConnections = 2\nmaxConnectionsPerAddress = 2").is_ok(), "the twin: equal");
+}
+
+/// F15 for IPv6: the cap of one address counts each /64 as one address, for a direct peer and for a client of a trusted
+/// proxy (twin: another /64 has its own count).
+#[test]
+fn f15_an_ipv6_address_counts_by_its_64() {
+    let caps = Caps::new(10, 1);
+    let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+    let first = caps.connection(ip("2001:db8::1"), true);
+    assert!(first.is_some());
+    assert!(caps.connection(ip("2001:db8::ffff:2"), true).is_none(), "the same /64");
+    let other = caps.connection(ip("2001:db8:0:1::1"), true);
+    assert!(other.is_some(), "the twin: another /64");
+    let client = caps.client(ip("2001:db8:0:2::1"));
+    assert!(client.is_some());
+    assert!(caps.client(ip("2001:db8:0:2::9")).is_none(), "a client of a proxy: the same /64");
+    drop(first);
+    assert!(caps.connection(ip("2001:db8::7"), true).is_some(), "the count goes down at the drop");
+    let v4 = caps.connection(ip("192.0.2.1"), true);
+    assert!(v4.is_some() && caps.connection(ip("192.0.2.2"), true).is_some(), "an IPv4 address counts alone");
+    drop((other, client, v4));
 }
 
 /// Sends `n` requests of org `a` at once to the front at `address`, while the shard holds each at its HTTP gate, and
@@ -872,4 +954,77 @@ async fn f16_the_pool_holds_at_most_its_cap_and_closes_idle_connections() {
     assert_eq!(fake.http_connections().0, 35, "after 20 s idle, a new connection");
     // The two connections over the cap of the two waves, and each of the 32 idle ones.
     guarded(fake.http_closed_came(34)).await;
+}
+
+/// Reads `stream` to its end, and gives the time on tokio's clock from `start` to the end. The clock is paused: while
+/// the test waits, tokio moves it to the next timer, so the end comes at the time of the front's limit, not before.
+async fn ended_after(stream: &mut (impl AsyncRead + Unpin), start: tokio::time::Instant) -> Duration {
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest).await;
+    start.elapsed()
+}
+
+/// F17 (checklist 26): a connection with a part of a head is still open at 29 s and closed at 30 s; an idle keep-alive
+/// connection after one whole exchange is still open at 29 s and closed at 30 s. The limits run on tokio's clock,
+/// which the test pauses.
+#[tokio::test(start_paused = true)]
+async fn f17_a_partial_head_and_an_idle_connection_close_at_30_s() {
+    let world = World::start().await;
+    let served = world.front("", "").await;
+    let window = Duration::from_secs(29)..=Duration::from_secs(30);
+
+    let (mut partial, server) = tokio::io::duplex(1 << 16);
+    let start = tokio::time::Instant::now();
+    ferrobase_spawn::spawn(served.front.clone().connection(server, "127.0.0.1:40000".parse().unwrap()));
+    partial.write_all(b"GET / HTTP/1.1\r\nHost: www.exa").await.unwrap();
+    let ended = ended_after(&mut partial, start).await;
+    assert!(ended > *window.start() && ended <= *window.end(), "a part of a head is cut at 30 s, not before: {ended:?}");
+
+    let (mut idle, server) = tokio::io::duplex(1 << 16);
+    ferrobase_spawn::spawn(served.front.clone().connection(server, "127.0.0.1:40001".parse().unwrap()));
+    idle.write_all(b"GET / HTTP/1.1\r\nHost: www.example.test\r\n\r\n").await.unwrap();
+    let head = read_head(&mut idle).await;
+    assert!(head.starts_with("HTTP/1.1 308") && head.to_ascii_lowercase().contains("content-length: 0"), "{head}");
+    let start = tokio::time::Instant::now();
+    let ended = ended_after(&mut idle, start).await;
+    assert!(ended > *window.start() && ended <= *window.end(), "an idle connection is closed at 30 s, not before: {ended:?}");
+}
+
+/// F18: `CONNECT` gets 405 before any lookup (no shard starts); the twin, a `GET` of the same org, is served.
+#[tokio::test]
+async fn f18_connect_is_405_before_any_lookup() {
+    let world = World::start().await;
+    world.ready("a", 1).await;
+    let served = world.front("", "").await;
+    let request = b"CONNECT a.example.test:443 HTTP/1.1\r\nHost: a.example.test:443\r\nConnection: close\r\n\r\n";
+    let answer = exchange(served.address, request).await;
+    assert_eq!((answer.status, answer.code()), (405, "method_not_allowed".to_string()));
+    assert_eq!(world.started(), 0, "no lookup and no open");
+    assert_eq!(exchange(served.address, &get("a.example.test", "/", "")).await.status, 200, "the twin");
+}
+
+/// F19: the trailers of an answer of a shard never reach the client (a trailer could carry `Ferrobase-Org` or a
+/// hop-by-hop name); the data passes. The shard here is raw bytes on an in-memory stream, as a shard on hyper sends no
+/// trailers to a client that did not ask for them.
+#[tokio::test]
+async fn f19_answer_trailers_never_reach_the_client() {
+    let (client_side, mut shard_side) = tokio::io::duplex(1 << 16);
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake::<_, http_body_util::Empty<bytes::Bytes>>(hyper_util::rt::TokioIo::new(client_side))
+            .await
+            .unwrap();
+    let driver = ferrobase_spawn::spawn(connection);
+    let request = hyper::Request::builder().uri("/").header("host", "a.example.test").body(http_body_util::Empty::new()).unwrap();
+    let answer = ferrobase_spawn::spawn(async move { sender.send_request(request).await });
+    read_head(&mut shard_side).await;
+    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: Ferrobase-Org, X-T\r\n\r\n\
+5\r\nhello\r\n0\r\nFerrobase-Org: x\r\nX-T: 1\r\n\r\n";
+    shard_side.write_all(raw).await.unwrap();
+    let response = guarded(answer).await.unwrap().unwrap();
+    let sent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let body = Inbound::new(None, response.into_body(), false, None, Vec::new(), sent);
+    let collected = guarded(http_body_util::BodyExt::collect(body)).await.unwrap();
+    assert!(collected.trailers().is_none(), "no trailer passes: {:?}", collected.trailers());
+    assert_eq!(collected.to_bytes(), "hello", "the twin: the data passes");
+    driver.abort();
 }

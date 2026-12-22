@@ -51,6 +51,14 @@ pub const MAX_DRAIN_MS: u64 = 60_000;
 /// config socket.
 pub const ORG_HEADER: &str = "Ferrobase-Org";
 
+/// The header that marks an answer of the HTTP socket that the shard gave itself, not the app of an org: 421
+/// `misdirected` and 503 `closing` (plan 9-2, ruling R-7-1). The shard removes it from each answer of an app, so an app
+/// cannot set it. The router sends a request again only after a marked answer, and never passes the header on.
+pub const SHARD_ANSWER_HEADER: &str = "Ferrobase-Shard-Answer";
+
+/// The value of [`SHARD_ANSWER_HEADER`].
+pub const SHARD_ANSWER_VALUE: &str = "1";
+
 /// The first word of the first line of a connection on the listener socket (ruling 19).
 pub const PREAMBLE_WORD: &str = "FERROBASE-ORG";
 

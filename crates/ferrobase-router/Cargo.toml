@@ -72,6 +72,8 @@ ferrobase-testlog = { path = "../ferrobase-testlog" }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `tests/common`: `waitpid` of a child that the end of a runtime must kill (D3).
 nix = { version = "=0.30.1", default-features = false, features = ["process"] }
+# `tests/front.rs` F17: the head and idle limits of the front run on tokio's clock, which the test pauses.
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "integration"

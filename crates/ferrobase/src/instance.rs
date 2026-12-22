@@ -894,15 +894,18 @@ fn log_test_router() -> axum::Router {
 #[cfg(feature = "test-support")]
 pub const HEADERS_PATH_FOR_TESTS: &str = "/_test/shard/headers";
 
-/// `GET` [`HEADERS_PATH_FOR_TESTS`]: `{headers: {<name>: [<value>, …]}, peer}`. A value that is not text is empty.
+/// `GET` [`HEADERS_PATH_FOR_TESTS`]: `{headers: {<name>: [<value>, …]}, peer}`. A value that is not text is empty. The
+/// answer also sets the header that marks an answer of the shard itself, as an app could: the shard must remove it
+/// (plan 9-2, ruling R-7-1).
 #[cfg(feature = "test-support")]
 async fn echo_headers(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
-) -> axum::Json<serde_json::Value> {
+) -> impl axum::response::IntoResponse {
     let mut echoed: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for (name, value) in &headers {
         echoed.entry(name.as_str().to_string()).or_default().push(value.to_str().unwrap_or_default().to_string());
     }
-    axum::Json(serde_json::json!({ "headers": echoed, "peer": peer.to_string() }))
+    let marker = [(ferrobase_shard_protocol::SHARD_ANSWER_HEADER, ferrobase_shard_protocol::SHARD_ANSWER_VALUE)];
+    (marker, axum::Json(serde_json::json!({ "headers": echoed, "peer": peer.to_string() })))
 }
