@@ -8,8 +8,9 @@
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
 #   e2e-native/run.sh ios ota                  the OTA updates against `ferrobase serve` (lib/ota.sh; alone)
 # Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages
-# safe-area (q6 = the 13 uniwind steps; safe-area = One's <Stack> and <Tabs> with One's copy of the safe area
-# package; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
+# safe-area live (q6 = the 13 uniwind steps; safe-area = One's <Stack> and <Tabs> with One's copy of the safe area
+# package; live = a live query of @tanstack/react-db with the app's @tanstack/db through a tsconfig alias; memo =
+# the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
 # op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
 # writes with no server, then a start of the app with the runner's server; packages = the nav entry, the help topic
 # and the route of the fixture's package notes). The flow ota must be the only flow of its
@@ -115,7 +116,7 @@ source "$HERE/lib/record.sh"
 # flow is one more check. Then the number of steps and checks of a whole run of all flows.
 expected_checks() {
     case "$1" in
-        smoke | native-views | gesture | deep-link | q6-dark | q6-portrait) echo 5 ;;
+        smoke | native-views | gesture | deep-link | live | q6-dark | q6-portrait) echo 5 ;;
         sqlite | sqlite-again | safe-area) echo 6 ;;
         queue-write) echo 8 ;;
         queue-read) echo 9 ;;
@@ -129,12 +130,12 @@ expected_checks() {
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages safe-area)
-EXPECTED_STEPS_ALL=30
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages safe-area live)
+EXPECTED_STEPS_ALL=31
 # 10 checks before the device (ota patch --check, bytecode, native.json, warnings, React Compiler on, the build with
-# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 243 of the
-# 30 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=258
+# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 249 of the
+# 31 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=264
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -743,6 +744,7 @@ run_flow() {
         # HOST: the host of the server address that the build inlines (lib/server-url.ts), which the help topic shows.
         packages) step packages packages 1 "HOST=$HOST_LOOPBACK:$QUEUE_PORT" -- ;;
         safe-area) step safe-area safe-area 1 -- 'line:^\[fixture\] safe-area same=true$' 'noline:RNCSafeArea' ;;
+        live) step live live 1 -- 'noline:^\[fixture-live\] err' ;;
         *) record FAIL "unknown flow '$1' (${ALL_FLOWS[*]}; ota alone)" ;;
     esac
 }
