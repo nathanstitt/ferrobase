@@ -1,0 +1,26 @@
+Received: from relay.example.test (relay.example.test [192.0.2.10])
+	by mx.example.test; Tue, 15 Dec 2026 10:30:05 +0000
+Received: from client.example.test by relay.example.test; Tue, 15 Dec 2026 10:30:01 +0000
+Message-ID: <plain-1@example.test>
+In-Reply-To: <r25@example.test>
+References: <r01@example.test> <r02@example.test> <r03@example.test> <r04@example.test>
+ <r05@example.test> <r06@example.test> <r07@example.test> <r08@example.test>
+ <r09@example.test> <r10@example.test> <r11@example.test> <r12@example.test>
+ <r13@example.test> <r14@example.test> <r15@example.test> <r16@example.test>
+ <r17@example.test> <r18@example.test> <r19@example.test> <r20@example.test>
+ <r21@example.test> <r22@example.test> <r23@example.test> <r24@example.test>
+ <r25@example.test>
+Date: Tue, 15 Dec 2026 10:30:00 +0000
+From: Ann Example <Ann@Example.test>
+Reply-To: replies@example.test
+To: Bob Example <bob@example.test>, carol@example.test
+Cc: "Dan, the Reviewer" <Dan@example.test>
+Subject: =?UTF-8?Q?Re:_Caf=C3=A9_meeting?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hello Bob,
+
+The meeting is at the cafe   at ten.
+See you there.

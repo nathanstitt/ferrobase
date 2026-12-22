@@ -127,6 +127,7 @@ pub const DECL: PackageDecl = PackageDecl {
     required: &[],
     listeners: &[],
     top_level_paths: &["/dav", "/.well-known/caldav", "/.well-known/carddav"],
+    exact_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,

@@ -53,7 +53,14 @@ export type RuleTree =
     | { or: RuleTree[] }
     | { not: RuleTree }
     | { isNull: RuleTree }
-    | { exists: { collection: string; where: [RuleTree, RuleTree][] } }
+    | { exists: { collection: string; where: [RuleTree, RuleTree][]; through?: ThroughTree } }
+
+/**
+ * The join step of an `exists` (ruling 49 of plan mail-2): the pairs of the join collection `collection`. The first part
+ * of a pair is `{ other }`, a field of the join collection. The second part is an operand of a pair of `exists`, or
+ * `{ other }`, a field of the collection of the `exists`.
+ */
+export type ThroughTree = { collection: string; where: [RuleTree, RuleTree][] }
 
 /**
  * What a rule or a filter can do with a field, by its type: `ordered` fields (text, int, real, date, id) take every
@@ -759,15 +766,42 @@ function sideOf(node: unknown, rule: boolean): Side {
     throw new Error(NOT_VALID)
 }
 
-/** `{"_exists": {"_collection": name, "_on": {other field: operand}}}`, the pairs in the order of the rule. */
+/**
+ * `{"_exists": {"_collection": name, "_on": {other field: operand}}}`, the pairs in the order of the rule, and with a
+ * join step `"_through": {"_collection": name, "_on": {join field: {"_other": other field} | operand}}`.
+ */
 function writeExists(body: unknown): Json {
-    const { collection, where } = existsParts(body)
+    const { collection, where, through } = existsParts(body)
+    const on = writePairs(where, 'an exists', 'other collection', false)
+    if (through === undefined) {
+        return { _exists: { _collection: collection, _on: on } }
+    }
+    const step = existsParts(through, false)
+    const stepOn = writePairs(step.where, 'a join step of an exists', 'join collection', true)
+    if (!Object.values(stepOn).some((value) => typeof value === 'object' && value !== null && '_other' in value)) {
+        throw new Error(NO_OTHER_PAIR)
+    }
+    return { _exists: { _collection: collection, _on: on, _through: { _collection: step.collection, _on: stepOn } } }
+}
+
+const NO_OTHER_PAIR = 'a join step of an exists needs a pair with a field of the other collection'
+
+/**
+ * The `_on` object of `where`: each pair is `{ other }` first. `other` permits `{ other }` as the second part (a pair of a
+ * join step), written `{"_other": name}`.
+ */
+function writePairs(where: unknown[], owner: string, collection: string, other: boolean): Record<string, unknown> {
     const on: Record<string, unknown> = {}
     for (const item of where) {
         const pair = twoOf(item)
         const name = otherName(pair[0])
         if (Object.hasOwn(on, name)) {
-            throw new Error(`an exists names the field "${name}" of the other collection twice`)
+            throw new Error(`${owner} names the field "${name}" of the ${collection} twice`)
+        }
+        const [key] = nodeOf(pair[1])
+        if (other && key === 'other') {
+            on[name] = { _other: otherName(pair[1]) }
+            continue
         }
         const side = sideOf(pair[1], false)
         if (side.kind === 'value' && side.literal === null) {
@@ -775,24 +809,32 @@ function writeExists(body: unknown): Json {
         }
         on[name] = sideJson(side)
     }
-    return { _exists: { _collection: collection, _on: on } }
+    return on
 }
 
-/** The body of `exists`: an object with exactly `collection` (text, not empty) and `where` (1 to 8 pairs). */
-function existsParts(body: unknown): { collection: string; where: unknown[] } {
-    if (typeof body !== 'object' || body === null || Array.isArray(body) || Object.keys(body).length !== 2) {
+/**
+ * The body of `exists`: an object with `collection` (text, not empty) and `where` (1 to 8 pairs), and, when `step` is
+ * true, an optional `through` (the body of the join step, which has no `through`).
+ */
+function existsParts(body: unknown, step = true): { collection: string; where: unknown[]; through: unknown } {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
         throw new Error(NOT_VALID)
     }
-    const { collection, where: list } = body as Record<string, unknown>
+    const keys = Object.keys(body)
+    const allowed = step ? ['collection', 'where', 'through'] : ['collection', 'where']
+    if (!keys.includes('collection') || !keys.includes('where') || keys.some((key) => !allowed.includes(key))) {
+        throw new Error(NOT_VALID)
+    }
+    const { collection, where: list, through } = body as Record<string, unknown>
     if (typeof collection !== 'string' || collection === '') {
         throw new Error(NOT_VALID)
     }
-    const pairs = `an exists takes 1 to ${MAX_PAIRS} pairs`
+    const pairs = step ? `an exists takes 1 to ${MAX_PAIRS} pairs` : `a join step of an exists takes 1 to ${MAX_PAIRS} pairs`
     const where = listOf(list, MAX_PAIRS, pairs)
     if (where.length < 1) {
         throw new Error(pairs)
     }
-    return { collection, where }
+    return { collection, where, through }
 }
 
 /** The first part of a pair: `{ other }` with a field name. */

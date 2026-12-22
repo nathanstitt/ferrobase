@@ -137,6 +137,14 @@ jobs:
                   retention-days: 1
                   compression-level: 0
                   if-no-files-found: error
+            # The generator of e2e/generated-app.spec.ts (the test build above builds the examples too), for the job e2e,
+            # which has no Rust toolchain.
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: generate-app-${{ matrix.os }}
+                  path: target/debug/examples/generate_app
+                  retention-days: 1
+                  if-no-files-found: error
     # The format and lint checks, clippy, and the doc tests. It reads the cache of rust-build (the dependencies of the
     # test build) and saves none.
     rust-lint:
@@ -686,30 +694,50 @@ jobs:
               working-directory: example
             - run: tools/dav-conformance/litmus.sh ./target/release/ferrobase
     e2e:
-        needs: release
+        needs: [release, rust-build]
         strategy:
             fail-fast: false
             matrix:
                 os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         runs-on: ${{ matrix.os }}
+        # On Linux the job runs in the Playwright image: it has the browsers and their system packages, so no step
+        # downloads them (an apt download of 222 MB from a slow mirror stopped a run at the 10 minutes of its step). The
+        # tag is the Playwright version of e2e/pnpm-lock.yaml; the first step checks it. macOS has no containers.
+        container: ${{ startsWith(matrix.os, 'ubuntu') && 'mcr.microsoft.com/playwright:v1.65.1-noble' || '' }}
         timeout-minutes: 45
+        env:
+            # The generator of generated-app.spec.ts, from rust-build: the job has no Rust toolchain.
+            FERROBASE_E2E_GENERATE_APP: target/generate-app/generate_app
         steps:
             - uses: actions/checkout@v4
-            # generated-app.spec.ts builds the generator with `cargo run`, which links with mold on Linux.
-            - uses: taiki-e/install-action@v2.91.6
-              if: runner.os == 'Linux'
-              with:
-                  tool: mold@3.0.0
+            - name: The Playwright image has the version of the lock file
+              run: |
+                  lock="$(sed -n 's/^  playwright@\([0-9.]*\):$/\1/p' e2e/pnpm-lock.yaml | sort -u)"
+                  image="$(sed -n 's|.*mcr\.microsoft\.com/playwright:v\([0-9.]*\)-noble.*|\1|p' .github/workflows/ci.yml | sort -u)"
+                  echo "lock file: $lock; image: $image"
+                  if [ -z "$lock" ] || [ "$lock" != "$image" ]; then
+                      echo "error: set the tag of the Playwright image in ci.yml to the version of e2e/pnpm-lock.yaml" >&2
+                      exit 1
+                  fi
+            # The image runs as root, but the runner sets HOME to /github/home, which the user of the runner owns; Firefox
+            # refuses to start as root with a HOME that root does not own.
+            - if: runner.os == 'Linux'
+              run: echo "HOME=/root" >> "$GITHUB_ENV"
             - uses: actions/download-artifact@v4
               with:
                   name: ferrobase-${{ matrix.os }}
                   path: target/release
+            - uses: actions/download-artifact@v4
+              with:
+                  name: generate-app-${{ matrix.os }}
+                  path: target/generate-app
+            # The image has no shasum (a part of perl); sha256sum reads the same file.
             - name: Check the downloaded binary
               working-directory: target/release
               run: |
                   ls -l
-                  shasum -a 256 -c ferrobase.sha256
-                  chmod +x ferrobase
+                  if [ "$RUNNER_OS" = Linux ]; then sha256sum -c ferrobase.sha256; else shasum -a 256 -c ferrobase.sha256; fi
+                  chmod +x ferrobase ../generate-app/generate_app
                   ./ferrobase --version
             - uses: pnpm/action-setup@v4
               with:
@@ -727,26 +755,16 @@ jobs:
             # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
-            # The browsers are cached by the lock file of e2e (it pins the Playwright version, and so the browser
-            # builds): a slow download of the browsers stopped a run at the 10 minutes of the step below. With a
-            # cache hit, the install only adds the system packages. Only a run on main saves it (see the top of this file).
-            - uses: actions/cache/restore@v4.3.0
-              id: playwright-cache
-              with:
-                  path: ~/.cache/ms-playwright
-                  key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
-            # `--with-deps` installs the system packages with apt.
-            - uses: ./.github/actions/apt-fail-fast
+            # Real react-native-web, Reanimated, worklets and gesture-handler for e2e/worklets.spec.ts (its fixture links
+            # this node_modules).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
+            # macOS only (Linux has the image). Firefox and WebKit for the storage tests (playwright.storage.config.ts).
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
-            # Firefox and WebKit for the storage tests (playwright.storage.config.ts).
-            - run: pnpm exec playwright install --with-deps chromium firefox webkit
+            - run: pnpm exec playwright install chromium firefox webkit
+              if: runner.os == 'macOS'
               working-directory: e2e
               timeout-minutes: 10
-            - uses: actions/cache/save@v4.3.0
-              if: steps.playwright-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-              with:
-                  path: ~/.cache/ms-playwright
-                  key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
             # Each spec of e2e/ runs, `server-code.spec.ts` (the hooks and the job of the example app) among them.
             - run: pnpm exec playwright test
               working-directory: e2e

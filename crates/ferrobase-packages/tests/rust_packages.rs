@@ -44,6 +44,7 @@ const DEMO: PackageDecl = PackageDecl {
     required: &[],
     listeners: &[],
     top_level_paths: &[],
+    exact_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,

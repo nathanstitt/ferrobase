@@ -549,7 +549,7 @@ fn clipped(text: &str) -> String {
 /// items are lines.
 fn merge_item(current: Option<&str>, item: &str, item_key: ItemKey) -> Zeroizing<String> {
     let host = line_key(item, item_key);
-    let mut lines: Vec<&str> = current.map(|text| text.split('\n').collect()).unwrap_or_default();
+    let mut lines: Vec<&str> = current.map_or_default(|text| text.split('\n').collect());
     match lines.iter().position(|line| line_key(line, item_key) == host) {
         Some(at) => lines[at] = item,
         None => lines.push(item),

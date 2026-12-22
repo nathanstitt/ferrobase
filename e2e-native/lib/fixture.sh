@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # fixture.sh — the files of the fixture that run-dev.sh edits, and the restore of them from git. Sourced.
 #
 # The runner edits these files in place and puts them back when it ends. A `kill -9` skips that, and the next run would

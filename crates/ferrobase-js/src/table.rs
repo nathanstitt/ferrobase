@@ -365,7 +365,7 @@ impl Registrations {
         // The grants come after the definitions, so that a refused definition names its own fault first.
         let mut in_order: Vec<&ListenerEntry> = table.listeners.values().collect();
         in_order.sort_by_key(|entry| entry.index);
-        let position = |index: usize| table.all.get(index).map(|registration| registration.position.clone()).unwrap_or_default();
+        let position = |index: usize| table.all.get(index).map_or_default(|registration| registration.position.clone());
         check_grants(in_order.into_iter(), grants, position)?;
         Ok(table)
     }
@@ -396,7 +396,7 @@ impl Registrations {
         let Some(entries) = self.registries.get(crate::audit::AUDIT_REGISTRY) else { return Ok(()) };
         let mut set = schema.audit().declared();
         for entry in entries {
-            let position = self.all.get(entry.index).map(|registration| registration.position.clone()).unwrap_or_default();
+            let position = self.all.get(entry.index).map_or_default(|registration| registration.position.clone());
             let refused = |reason: String| {
                 let message =
                     format!("registries.provide: the entry of the registry `{}` is refused: {reason}", crate::audit::AUDIT_REGISTRY);

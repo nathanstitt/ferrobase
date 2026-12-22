@@ -68,9 +68,15 @@ pub(crate) async fn compiled_schemas_with_files(
                 };
                 (evaluate(app, package, &file, read).await?, format!("the schema {file}"))
             }
-            // The schema of a Rust package is compiled into the binary (ruling 4).
+            // The schema of a Rust package is compiled into the binary (ruling 4); the server fills its manager
+            // marker as the core's (ruling 41 of plan mail-2).
             (None, Some(rust)) => match rust.decl().schema {
-                Some(json) => (json.to_string(), format!("the schema of the Rust package {}", package.name)),
+                Some(json) => {
+                    let file = format!("the schema of the Rust package {}", package.name);
+                    let filled = crate::core_package::fill_package_manager_roles(json, manager_roles)
+                        .with_context(|| format!("{file} is not valid"))?;
+                    (filled, file)
+                }
                 None => continue,
             },
             (None, None) => continue,

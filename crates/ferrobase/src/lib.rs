@@ -87,6 +87,7 @@ pub mod tls_http;
 pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
+pub mod utc_zone;
 
 use std::{
     collections::BTreeMap,
@@ -1273,6 +1274,9 @@ struct Started {
     ota: Option<Arc<ota::OtaService>>,
     /// The `updates` of the ready line (`ready_updates`), when the server serves updates.
     updates: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The start of the seed clock in ms when this start seeded (`test-server` of an app that a package seeds), for the
+    /// `seed` of the ready line.
+    seed_start_ms: Option<i64>,
     /// The auth service of the database (1c): the hub checks each `hello` token with it.
     auth: Arc<Auth>,
     /// The files service: the file routes and the hourly trim use it.
@@ -1283,6 +1287,9 @@ struct Started {
     push: Arc<push_service::PushService>,
     /// The convert service: the one of the process, kept for the stop.
     convert: Arc<ferrobase_convert::service::Convert>,
+    /// The org gate of the backend (ruling 24 of plan mail-2), which the Rust packages of the start hold; the test
+    /// routes of `test-support` hold it too.
+    convert_background: ferrobase_convert::service::BackgroundGate,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1608,10 +1615,12 @@ async fn start(
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
+    let mut seed_start_ms = None;
     if let Some(on) = &settings.seed_on_start
         && seed_snapshot::has_seed(&inputs.app)
     {
         seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts).await?;
+        seed_start_ms = Some(on.start_ms);
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
@@ -1740,6 +1749,7 @@ async fn start(
         push,
         // `serve` holds the one convert service of the process itself (`convert`).
         convert: _,
+        convert_background,
         rust: _,
         js_listeners: _,
         rust_functions,
@@ -1945,6 +1955,7 @@ async fn start(
             channels: rust_channels,
             publisher: channels.clone(),
             convert: convert.clone(),
+            convert_background: convert_background.clone(),
             supervised: supervisor.clone(),
         })
         .await?;
@@ -2133,11 +2144,13 @@ async fn start(
         reloader,
         ota,
         updates,
+        seed_start_ms,
         auth,
         files,
         mailer,
         push,
         convert,
+        convert_background,
         backup,
         control,
         tls,

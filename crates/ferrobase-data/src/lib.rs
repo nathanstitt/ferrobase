@@ -95,7 +95,7 @@ pub use raw_sql::{
 };
 pub use read_only::{READ_ONLY_MESSAGE, READ_ONLY_RETRY_AFTER_SECONDS, ReadOnly};
 pub use route_codes::{MAX_CODE_TRIES, Redeemed, mac_eq};
-pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
+pub use rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, Through, ThroughOperand, UserValue};
 #[cfg(any(test, feature = "test-support"))]
 pub use scalar::test_user;
 pub use scalar::{

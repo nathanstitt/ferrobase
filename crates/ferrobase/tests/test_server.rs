@@ -754,11 +754,51 @@ fn the_session_route_takes_an_email_only() {
     server.end_stdin();
 }
 
+/// T5: the ready line of a start that seeds has `seed.day` and `seed.startMs`: the day of `seed.clock` and its noon in UTC.
+/// With no `seed.clock` it is the fixed start, `2026-01-01` at midnight.
+#[test]
+fn the_ready_line_has_the_day_of_the_seed() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let stderr = Stdio::from(std::fs::File::create(logs.path().join("day.log")).unwrap());
+    let mut day = start_test_server_with(app.path(), seeded_web(), tmp.path(), &[("FERROBASE_SEED_CLOCK", "2026-03-15")], &[], stderr);
+    assert_eq!(day.ready["seed"], json!({ "day": "2026-03-15", "startMs": 1_773_576_000_000_i64 }), "{}", day.ready);
+    day.end_stdin();
+    let mut fixed = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("fixed.log"));
+    assert_eq!(fixed.ready["seed"], json!({ "day": "2026-01-01", "startMs": 1_767_225_600_000_i64 }), "{}", fixed.ready);
+    fixed.end_stdin();
+}
+
+/// T5b: the other input of `seed.clock` of `test-server` (it has no `--set`, no configuration file and no `.env`, as its data
+/// directory is new): `ferrobase.seed.clock` of the app's `package.json`.
+#[test]
+fn the_package_json_gives_the_day_of_the_seed() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    common::seed::set_package_clock(app.path(), common::seed::CLOCK_DAY);
+    let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("package.log"));
+    let want = json!({ "day": common::seed::CLOCK_DAY, "startMs": common::seed::CLOCK_DAY_NOON_MS });
+    assert_eq!(server.ready["seed"], want, "{}", server.ready);
+    server.end_stdin();
+}
+
+/// T6: a `seed.clock` that is no day stops the start: the exit status is not 0 and stderr names the key.
+#[test]
+fn a_bad_day_stops_the_start() {
+    let (app, tmp) = (fixture_app(), ferrobase_testlog::private_tempdir());
+    let mut command = ferrobase(&["test-server", "--app", app.path().to_str().unwrap(), "--prebuilt", seeded_web().to_str().unwrap()]);
+    command.env("TMPDIR", tmp.path()).env("FERROBASE_SEED_CLOCK", "2026-02-30").stdin(Stdio::null());
+    let output = exit_output(&mut command);
+    assert!(!output.status.success(), "{:?}", output.status);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("seed.clock") && stderr.contains("invalid_config"), "{stderr}");
+}
+
 /// T4: an app with no seed writes no cache, and `/_test/session` of an email that no user has answers 404 `not_found`.
+/// Its ready line has no `seed`.
 #[test]
 fn no_seed_no_cache() {
     let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
+    assert!(server.ready.get("seed").is_none(), "{}", server.ready);
     let (status, answer) = session_of(&server, "nobody@example.test");
     assert_eq!(status, 404, "{answer}");
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");

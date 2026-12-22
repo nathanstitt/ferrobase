@@ -1,14 +1,14 @@
 import { c as _c } from "react/compiler-runtime";
 import { Text, View } from 'react-native';
-export default function SafeAreaTabsSecond() {
+export default function SafeAreaTabsFirst() {
   const $ = _c(1);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={{
+    t0 = <View nativeID="MARKER_SAFE_AREA_TABS" style={{
       flex: 1,
       alignItems: "center",
       justifyContent: "center"
-    }}><Text testID="safe-area-tabs-second">tabs:second</Text></View>;
+    }}><Text testID="safe-area-tabs">tabs:ok</Text></View>;
     $[0] = t0;
   } else {
     t0 = $[0];

@@ -4788,7 +4788,7 @@ fn writer_loop(
                                 let message = panic_message(payload);
                                 tracing::error!(panic = %message, "the swap of an operation panicked");
                                 // Both causes go back: the caller must know that the swap did not complete.
-                                let before = raised.err().map(|error| format!("{error}; ")).unwrap_or_default();
+                                let before = raised.err().map_or_default(|error| format!("{error}; "));
                                 Err(WriterError::Panicked(format!("{before}the swap panicked: {message}")))
                             }
                         }
@@ -6591,7 +6591,8 @@ impl Database {
     /// of `scope` pushed around it, then the mark with the run `run`. A row that exists and that (package, `env`) does not own is
     /// refused with `seed_row_not_seeded` and the transaction rolls back, so a row that a user made, or that another package or
     /// environment seeded, is never written; a crash leaves no row with no mark. The check and the mark are static
-    /// statements on `_seeded`. After `work`, the row `id` must exist. A put that leaves the values of the row as they
+    /// statements on `_seeded`. After `work`, the row `id` must exist; each `file` field that `work` set to a new file id
+    /// gets its reference, with the checks of a record write except the owner check. A put that leaves the values of the row as they
     /// were changes only the mark: no new version, no new number and no commit event (the T5 ruling, as for `ctx.put`).
     /// Blocking: call it on a blocking thread.
     ///
@@ -6630,7 +6631,8 @@ impl Database {
                 return Err(WriteError::UnknownCollection(name));
             };
             // The engine's own read of the row; the layer of the scope is not pushed yet, so it judges only `work`.
-            let exists = read_row(tx, &name, spec, &id)?.is_some();
+            let old = read_row(tx, &name, spec, &id)?;
+            let exists = old.is_some();
             let owned = crate::seeded::owned_on(tx, &package, &env, &name.to_string(), id.as_str()).map_err(write_storage)?;
             if exists && !owned {
                 return Err(WriteError::SeedPut {
@@ -6640,12 +6642,17 @@ impl Database {
             }
             let value = scope.write_in(tx, |tx| work(tx, exists))?;
             // The mark names the row `id`: a work that left no such row (it wrote another id, or nothing) is refused.
-            if read_row(tx, &name, spec, &id)?.is_none() {
+            let Some(new) = read_row(tx, &name, spec, &id)? else {
                 return Err(WriteError::SeedPut {
                     code: "seed_put_no_row",
                     message: format!("the work of the seed put of {name} wrote no row with the id {id}"),
                 });
-            }
+            };
+            // A `file` field that `work` set gets its reference as a record write gives it (plan mail-2, ruling 32): the
+            // statements of `work` cannot write `_file_refs`, and the commit refuses a file field with no reference. The
+            // authority is full (the seed is a job of the operator), so the owner of the file is not checked; the other
+            // checks of the attach run (the file exists, no row holds it, the size and the type of the field).
+            crate::files::refs::attach_new(tx, &Authority::Full, &name, spec, &new, old.as_ref())?;
             crate::seeded::mark_on(tx, &package, &env, &name.to_string(), id.as_str(), run).map_err(write_storage)?;
             Ok(value)
         })?;
@@ -9346,6 +9353,49 @@ mod tests {
                     "{field}, {count} values: {plan:?}"
                 );
             }
+        }
+    }
+
+    /// The plan of a read with an equality and an `in` of text literals (plan mail-2, Task 15): the `in` is SQL's `IN`,
+    /// so the search uses both fields of the unique index (a, b). An OR of guarded equalities cannot: SQLite then searches
+    /// the index of the equality alone (b, c), which can hold many more rows than the list.
+    #[test]
+    fn an_in_of_text_literals_searches_a_composite_index_with_the_other_equality() {
+        const SCHEMA: &str = r#"{"formatVersion":6,"collections":{
+            "items":{"fields":{
+                "a":{"type":"text","required":true},"b":{"type":"text","required":true},"c":{"type":"text","required":true}},
+                "indexes":[{"fields":["a","b"],"unique":true},{"fields":["b","c"],"unique":false}],
+                "rules":{"read":{}}}}}"#;
+        const DDL: &str = r#"CREATE TABLE "pl_items" ("id" TEXT PRIMARY KEY, "a" TEXT NOT NULL, "b" TEXT NOT NULL, "c" TEXT NOT NULL,
+                "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE UNIQUE INDEX "ix_pl_items:a,b" ON "pl_items" ("a", "b");
+            CREATE INDEX "ix_pl_items:b,c" ON "pl_items" ("b", "c");"#;
+        let dir = ferrobase_testlog::private_tempdir();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("pl").unwrap(), SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(DDL)).unwrap().unwrap();
+        let rows = CollectionName::parse("pl/items").unwrap();
+        let text_of = |value: &str| Box::new(Expr::Value(Scalar::Text(value.to_string())));
+        for count in [100, 2, 1] {
+            let values: Vec<Scalar> = (0..count).map(|index| Scalar::Text(format!("v{index}"))).collect();
+            let filter = Expr::And(vec![
+                Expr::Eq(Box::new(Expr::Field("b".into())), text_of("x")),
+                Expr::In(Box::new(Expr::Field("a".into())), values.clone()),
+            ]);
+            let schema = db.schema();
+            let condition =
+                condition_in(&schema, &schema.collections[&rows], &Authority::Full, &rows, Some(&filter), CheckedOrder::ID).unwrap();
+            let (text, params) = select_statement(&condition, Some(10)).unwrap();
+            let plan = db
+                .with_reader(|conn| {
+                    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                    let rows =
+                        statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+                })
+                .unwrap();
+            assert_eq!(plan.first().map(String::as_str), Some("SEARCH r USING INDEX ix_pl_items:a,b (a=? AND b=?)"), "{count}: {plan:?}");
+            assert!(params.ends_with(&[values, vec![Scalar::Int(10)]].concat()), "one bound value for each literal: {params:?}");
         }
     }
 

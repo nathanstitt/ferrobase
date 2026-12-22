@@ -35,6 +35,7 @@ fn kind(error: &DataError) -> &'static str {
         DataError::Storage(_) => "storage",
         DataError::ReadOnly => "read_only",
         DataError::UnknownActor => "unknown_actor",
+        DataError::Scope => "scope",
     }
 }
 
@@ -43,7 +44,7 @@ fn kind(error: &DataError) -> &'static str {
 fn refused(error: &DataError) -> Response {
     let status = match error {
         DataError::NotFound => StatusCode::NOT_FOUND,
-        DataError::Rule | DataError::Hook { .. } | DataError::Address { .. } => StatusCode::FORBIDDEN,
+        DataError::Rule | DataError::Hook { .. } | DataError::Address { .. } | DataError::Scope => StatusCode::FORBIDDEN,
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
         DataError::Validation { .. } | DataError::UnknownActor => StatusCode::BAD_REQUEST,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,

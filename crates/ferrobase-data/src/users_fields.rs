@@ -112,8 +112,7 @@ fn extra_fields(core: &Value, extension: &str) -> Result<Vec<(String, Value)>, S
     let declared: Vec<(String, Value)> = value
         .pointer("/collections/users/fields")
         .and_then(Value::as_object)
-        .map(|fields| fields.iter().map(|(name, field)| (name.clone(), field.clone())).collect())
-        .unwrap_or_default();
+        .map_or_default(|fields| fields.iter().map(|(name, field)| (name.clone(), field.clone())).collect());
     let Some((first, _)) = declared.first() else {
         return Err(refused(None, "extendUsers declares no field; remove users.ts or declare a field"));
     };
@@ -132,8 +131,7 @@ fn extra_fields(core: &Value, extension: &str) -> Result<Vec<(String, Value)>, S
     let builtin: BTreeSet<&str> = core
         .pointer("/collections/users/fields")
         .and_then(Value::as_object)
-        .map(|fields| fields.keys().map(String::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|fields| fields.keys().map(String::as_str).collect());
     if let Some((name, _)) = declared.iter().find(|(name, _)| name == "id" || builtin.contains(name.as_str())) {
         return Err(refused(Some(name), "the name is a built-in field of users; give the extra field another name"));
     }

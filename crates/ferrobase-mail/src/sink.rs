@@ -500,7 +500,7 @@ impl Session {
         if !self.greeted || self.auth.is_some() {
             return self.say("503 bad sequence").await;
         }
-        let mechanism = words.first().map(|word| word.to_ascii_uppercase()).unwrap_or_default();
+        let mechanism = words.first().map_or_default(|word| word.to_ascii_uppercase());
         let initial = words.get(1).map(|word| (*word).to_owned());
         let given = match mechanism.as_str() {
             "PLAIN" => self.plain_credentials(initial).await?,

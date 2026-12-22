@@ -1,7 +1,7 @@
 //! The SWC passes of the native build: the view-config codegen (the work of
 //! `@react-native/babel-plugin-codegen`), the Flow strip (React Native ships Flow source), the
-//! Reanimated worklets transform, and the lowering of block scoping (Hermes gives a loop one binding
-//! for all its turns).
+//! Reanimated worklets transform, and the lowering for Hermes: async functions and generators (Hermes has
+//! no async generators) and block scoping (Hermes gives a loop one binding for all its turns).
 //!
 //! Each pass parses the text, runs its transform and prints the result. SWC reports through a
 //! thread-local handler; here it prints nothing, and the first error that it records fails the pass
@@ -521,7 +521,7 @@ pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
 /// A [`BuildError::NativeTransform`] with the step `worklets` when `code` does not parse or the
 /// transform reports an error.
 pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
-    worklets_with(id, code, plugin_version, false).map(|stepped| stepped.code)
+    worklets_with(id, code, plugin_version, false, false).map(|stepped| stepped.code)
 }
 
 /// [`worklets`] and its map.
@@ -530,16 +530,26 @@ pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<Str
 ///
 /// As [`worklets`].
 pub(crate) fn worklets_mapped(id: &str, code: &str, plugin_version: &str) -> Result<Stepped, BuildError> {
-    worklets_with(id, code, plugin_version, true)
+    worklets_with(id, code, plugin_version, true, false)
 }
 
-fn worklets_with(id: &str, code: &str, plugin_version: &str, maps: bool) -> Result<Stepped, BuildError> {
+/// [`worklets`] for the web build, with its map when `maps`: the plugin's web option `omit_native_only_data` leaves
+/// out each worklet's init data (its code text), which only the native runtime reads. The closure and the hash stay.
+///
+/// # Errors
+///
+/// As [`worklets`].
+pub(crate) fn web_worklets(id: &str, code: &str, plugin_version: &str, maps: bool) -> Result<Stepped, BuildError> {
+    worklets_with(id, code, plugin_version, maps, true)
+}
+
+fn worklets_with(id: &str, code: &str, plugin_version: &str, maps: bool, web: bool) -> Result<Stepped, BuildError> {
     use swc_react_native_worklets::{CommonOptions, Options, WorkletsOptions};
     let (syntax, is_ts) = worklets_syntax(id);
     // Release mode leaves out the source location and the version; with no bundle mode and no relative
     // locations the transform reads no working directory and writes no file.
     let options = Options::Worklets(WorkletsOptions {
-        common: CommonOptions { filename: Some(id.to_string()), is_release: true, ..Default::default() },
+        common: CommonOptions { filename: Some(id.to_string()), is_release: true, omit_native_only_data: web, ..Default::default() },
         plugin_version: plugin_version.to_string(),
         ..Default::default()
     });
@@ -697,7 +707,9 @@ const RUNTIME_IMPORT_PREFIX: &str = "/@vite/lazy?id=";
 ///   package is sloppy code (Review 7). The text is read with no error that only strict mode gives;
 /// - top-level `await` is an error: the function of the module scope is not `async`. In a patch, Rolldown gives the
 ///   factory of a module with a top-level `await` as an `async` function, and that factory is the error;
-/// - block scoping is lowered, as [`lower_block_scoping`] does.
+/// - async functions and generators, and block scoping, are lowered, as [`lower_block_scoping`] does
+///   ([`hermes_lowering`]). The helpers that the lowering uses are put once at the start of the script: of a chunk
+///   before the prelude, and of each patch that uses one (it defines them again with the same text).
 ///
 /// # Errors
 ///
@@ -709,8 +721,8 @@ pub(crate) fn hermes_dev_text(code: &str, kind: HermesText) -> Result<String, Bu
     hermes_dev_text_with(code, kind, false).map(|stepped| stepped.code)
 }
 
-/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering of block scoping are one SWC pass, so its map
-/// covers the removed exports, the rewrites and the module scope).
+/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering for Hermes are one SWC pass, so its map covers
+/// the removed exports, the rewrites, the module scope and the lowered code; the helpers have no source position).
 ///
 /// # Errors
 ///
@@ -725,7 +737,7 @@ pub(crate) fn hermes_dev_text_mapped(code: &str, kind: HermesText) -> Result<Ste
 ///
 /// # Errors
 ///
-/// The errors of [`hermes_dev_text`], but an error of the lowering of block scoping or of the printer.
+/// The errors of [`hermes_dev_text`], but an error of the lowering for Hermes or of the printer.
 pub(crate) fn hermes_dev_check(code: &str, kind: HermesText) -> Result<(), BuildError> {
     transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, false, |_, program| {
         checked_body(program, kind, Mark::new())?;
@@ -763,7 +775,8 @@ fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Step
         let unresolved = Mark::new();
         let mut body = checked_body(program, kind, unresolved)?;
         let mut script = Program::Script(Script { body: std::mem::take(&mut body), ..Script::default() });
-        swc_ecma_transforms_compat::es2015::block_scoping(unresolved).process(&mut script);
+        hermes_lowering(unresolved).process(&mut script);
+        inject_helpers(unresolved).process(&mut script);
         hygiene().process(&mut script);
         fixer(None).process(&mut script);
         *program = script;
@@ -1012,16 +1025,36 @@ impl VisitMut for HermesSyntax {
     }
 }
 
-/// Lowers `let` and `const` to `var`, with a function for each loop turn where a closure captures the
-/// binding. Hermes gives a loop one binding, so a closure made in a loop would read the last value.
+/// Lowers async generators (functions and methods) and every async function to generators that SWC's helpers wrap.
+/// Hermes has no async generators (hermesc: "async generators are unsupported"); Metro's preset lowers them and all
+/// async functions (`@react-native/babel-preset`, `src/configs/main.js`, lines 192-197). The async functions must go
+/// too: SWC's lowering of async generators alone leaves an async arrow inside one with the generator's `yield`.
+/// `unresolved` is the mark of the global names.
+fn async_lowering(unresolved: Mark) -> impl Pass {
+    let mut options = swc_ecma_transformer::Options::default();
+    options.unresolved_ctxt = SyntaxContext::empty().apply_mark(unresolved);
+    options.env.es2017.async_to_generator = true;
+    options.env.es2017.async_generator_functions = true;
+    swc_ecma_transformer::hook_pass(swc_ecma_transformer::transform_hook(options))
+}
+
+/// The lowering for Hermes: async functions and generators, then block scoping. The caller injects the helpers once,
+/// after it.
+fn hermes_lowering(unresolved: Mark) -> impl Pass {
+    (async_lowering(unresolved), swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
+}
+
+/// The lowering for Hermes ([`hermes_lowering`]), with the helpers it uses at the start of the script.
+///
+/// It lowers async generators (Hermes has none) and async functions (as Metro's preset does), and it lowers `let` and
+/// `const` to `var`, with a function for each loop turn where a closure captures the binding (Hermes gives a loop one
+/// binding, so a closure made in a loop would read the last value).
 ///
 /// # Errors
 ///
 /// A [`BuildError::NativeTransform`] with the step `block-scoping` when `code` does not parse.
 pub(crate) fn lower_block_scoping(code: &str, minify: bool) -> Result<String, BuildError> {
-    run(BLOCK_SCOPING, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), minify, |_, unresolved, _| {
-        Box::new(swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
-    })
+    run(BLOCK_SCOPING, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), minify, |_, unresolved, _| Box::new(hermes_lowering(unresolved)))
 }
 
 #[cfg(test)]

@@ -22,7 +22,9 @@ use ferrobase_data::{
     Clock, Database, DbError, Durability, NewJob, Options, Origin, PackageName, Schema, SystemClock,
     files::{FileLimits, FileUrlKey, Files, PutFile},
     is_ulid,
-    seed::{SEED_EPOCH_MS, SeedClock, SeedRealTimers, SeedSource, SeedStart, seed_row_id, seed_user_id, stream_seed},
+    seed::{
+        SEED_EPOCH_MS, SeedClock, SeedRealTimers, SeedSource, SeedStart, day_of_text, day_text, seed_row_id, seed_user_id, stream_seed,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -152,16 +154,61 @@ async fn the_machinery_does_not_tick() {
     tokio::time::timeout(HANG_GUARD, sleep).await.expect("the jump ends the sleep that it reaches");
 }
 
-/// D4: `today` moves `Date`, not the ids.
+/// D4: `today` moves `Date`, not the ids. It starts at UTC noon of the UTC day of the system time, from just after its
+/// midnight to just before the next one.
 #[test]
 fn today_moves_dates_and_not_ids() {
     let midnight = 1_798_934_400_000;
-    assert_eq!(SeedStart::Today.start_ms(1_799_000_123_456), midnight);
+    let noon = 1_798_977_600_000;
+    assert_eq!(SeedStart::Today.start_ms(1_799_000_123_456), noon);
+    assert_eq!(SeedStart::Today.start_ms(midnight), noon);
+    assert_eq!(SeedStart::Today.start_ms(midnight + 1), noon);
+    assert_eq!(SeedStart::Today.start_ms(midnight + 86_400_000 - 1), noon);
+    assert_eq!(SeedStart::Today.start_ms(midnight + 86_400_000), noon + 86_400_000);
     assert_eq!(SeedStart::Fixed.start_ms(1_799_000_123_456), SEED_EPOCH_MS);
-    let source = SeedSource::new(midnight, "test");
-    assert_eq!(source.clock().tick(), midnight + 1);
+    let source = SeedSource::new(noon, "test");
+    assert_eq!(source.clock().tick(), noon + 1);
     assert!(source.new_id("demo").starts_with("01KDVDNA02"));
     assert_eq!(source.clock().id_time_ms(), SEED_EPOCH_MS + 2);
+}
+
+/// D4b: a day (`seed.clock = 2026-03-15`) starts at UTC noon of that day, whatever the system time; its text is the UTC day
+/// of a time.
+#[test]
+fn a_day_starts_at_its_noon() {
+    let noon = 1_773_576_000_000; // 2026-03-15T12:00:00.000Z
+    let day = day_of_text("2026-03-15").unwrap();
+    assert_eq!(SeedStart::Day(day).start_ms(0), noon);
+    assert_eq!(SeedStart::Day(day).start_ms(1_799_000_123_456), noon, "the system time does not move a day");
+    assert_eq!(SeedStart::Day(day_of_text("1970-01-01").unwrap()).start_ms(0), 43_200_000);
+    assert_eq!(SeedStart::Day(day_of_text("2024-02-29").unwrap()).start_ms(0), 1_709_208_000_000);
+    assert_eq!(SeedStart::Day(day_of_text("2024-03-01").unwrap()).start_ms(0), 1_709_208_000_000 + 86_400_000);
+    assert_eq!(day_text(noon), "2026-03-15");
+    assert_eq!(day_text(noon - 43_200_000), "2026-03-15", "midnight is the same day");
+    assert_eq!(day_text(noon + 43_199_999), "2026-03-15");
+    assert_eq!(day_text(SEED_EPOCH_MS), "2026-01-01");
+    assert_eq!(day_text(1_709_208_000_000), "2024-02-29");
+    assert_eq!(day_text(0), "1970-01-01");
+    for text in [
+        "2026-13-01",
+        "2026-02-30",
+        "2025-02-29",
+        "1900-02-29",
+        "15-03-2026",
+        "2026-3-15",
+        "2026-03-15T00:00",
+        "noon",
+        "",
+        "1969-12-31",
+        "+026-03-15",
+        "2026-00-10",
+        "2026-01-00",
+        "２026-03-15",
+    ] {
+        assert_eq!(day_of_text(text), None, "{text}");
+    }
+    assert!(day_of_text("2000-02-29").is_some(), "2000 is a leap year");
+    assert!(day_of_text("9999-12-31").is_some());
 }
 
 /// D5: the ids that do not depend on the order.

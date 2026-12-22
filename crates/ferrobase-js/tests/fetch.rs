@@ -274,7 +274,7 @@ async fn handle(State(site): State<Arc<Site>>, request: Request<Body>) -> Respon
                 .unwrap()
         }
         ["redirect", status] => {
-            let to = query.iter().find(|(key, _)| key == "to").map(|(_, value)| value.clone()).unwrap_or_default();
+            let to = query.iter().find(|(key, _)| key == "to").map_or_default(|(_, value)| value.clone());
             // The upload ends before the redirect goes out: an answer that comes while the client still sends the body can
             // end the connection under the request, which then fails with a network error instead of the redirect.
             let _ = axum::body::to_bytes(body, usize::MAX).await;

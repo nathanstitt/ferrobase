@@ -4,18 +4,19 @@
 #
 # Device: FERROBASE_E2E_IOS_DEVICE (a name or a UDID), default "iPhone 17 Pro Max" of the newest iOS runtime.
 
+# The values below that only the runners read (run.sh, run-dev.sh, trust-check.sh) are exported: they are the
+# interface of this file, and a check of this file alone (shellcheck) sees that they are used outside it.
 BINARY="$HERE/bin/Fixture-release.app"
-RECORD="$BINARY.record"
 # The debug binary (build-binaries.sh ios debug): no embedded bundle; it loads its bundle from the dev server.
-DEBUG_BINARY="$HERE/bin/Fixture-debug.app"
+export DEBUG_BINARY="$HERE/bin/Fixture-debug.app"
 IOS_DEVICE_NAME="${FERROBASE_E2E_IOS_DEVICE:-iPhone 17 Pro Max}"
 # iOS has no log line for the end of the app: the runner asks whether the app's process still runs (app_pid).
-APP_END_PATTERN=
+export APP_END_PATTERN=
 # A fatal error of the app (the log has only the app's process and the runner's markers).
-APP_FATAL='FATAL'
+export APP_FATAL='FATAL'
 # The host's loopback as the app reaches it (the sync and update servers of run.sh): the simulator shares the host's
 # network.
-HOST_LOOPBACK=127.0.0.1
+export HOST_LOOPBACK=127.0.0.1
 
 platform_tools() {
     command -v xcrun > /dev/null || fail_setup "xcrun not found: install Xcode"

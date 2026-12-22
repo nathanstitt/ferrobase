@@ -73,17 +73,7 @@ pub fn compiled_schema_with_users(manager_roles: &[String], extension: Option<&s
 /// Text that is not JSON; no marker at all; or a marker in another place (a default, a list of a field or of
 /// `_user.id`, a list with other items, a key). Each of these stops the start.
 pub fn fill_manager_roles(text: &str, manager_roles: &[String]) -> Result<String, SchemaError> {
-    let mut json: Value = serde_json::from_str(text).map_err(SchemaError::Parse)?;
-    let filled = fill(&mut json, manager_roles);
-    if let Some(path) = marker_at(&json, &mut Vec::new()) {
-        let message = format!(
-            "the marker \"{MANAGER_ROLES_MARKER}\" is at {}; it is allowed only as the one item of {{\"_user\": {{\"role\": {{\"_in\": [..]}}}}}}",
-            path.join(".")
-        );
-        let collection = path.iter().skip_while(|part| *part != "collections").nth(1).cloned().unwrap_or_else(|| "users".into());
-        let field = path.iter().skip_while(|part| *part != "fields").nth(1).cloned();
-        return Err(SchemaError::Invalid { collection, field, message });
-    }
+    let (json, filled) = fill_strict(text, manager_roles, "users")?;
     if filled == 0 {
         return Err(SchemaError::Invalid {
             collection: "users".into(),
@@ -92,6 +82,39 @@ pub fn fill_manager_roles(text: &str, manager_roles: &[String]) -> Result<String
         });
     }
     serde_json::to_string(&json).map_err(SchemaError::Parse)
+}
+
+/// `text` (a compiled package schema) with each `{"_user": {"role": {"_in": ["$managerRoles"]}}}` filled with
+/// `manager_roles`, as [`fill_manager_roles`] fills the core schema (ruling 41 of plan mail-2). A text with no
+/// marker is given back unchanged; a marker in another place is an error.
+///
+/// # Errors
+///
+/// Text that is not JSON, or a marker in another place than the one item of `_user.role._in`. Each stops the start.
+pub fn fill_package_manager_roles(text: &str, manager_roles: &[String]) -> Result<String, SchemaError> {
+    let (json, filled) = fill_strict(text, manager_roles, "(no collection)")?;
+    if filled == 0 {
+        // No marker: the text stays byte for byte as the package gives it, so its schema version does not change.
+        return Ok(text.to_string());
+    }
+    serde_json::to_string(&json).map_err(SchemaError::Parse)
+}
+
+/// `text` parsed, with each marker in its place filled with `roles`, and the count of the lists filled.
+/// `fallback` is the collection that an error names when the marker is out of a collection.
+fn fill_strict(text: &str, roles: &[String], fallback: &str) -> Result<(Value, usize), SchemaError> {
+    let mut json: Value = serde_json::from_str(text).map_err(SchemaError::Parse)?;
+    let filled = fill(&mut json, roles);
+    if let Some(path) = marker_at(&json, &mut Vec::new()) {
+        let message = format!(
+            "the marker \"{MANAGER_ROLES_MARKER}\" is at {}; it is allowed only as the one item of {{\"_user\": {{\"role\": {{\"_in\": [..]}}}}}}",
+            path.join(".")
+        );
+        let collection = path.iter().skip_while(|part| *part != "collections").nth(1).cloned().unwrap_or_else(|| fallback.into());
+        let field = path.iter().skip_while(|part| *part != "fields").nth(1).cloned();
+        return Err(SchemaError::Invalid { collection, field, message });
+    }
+    Ok((json, filled))
 }
 
 /// Replaces each list `_user.role._in` that is exactly `[marker]` by `roles`; the count of the lists replaced.
@@ -172,5 +195,67 @@ pub fn migrations() -> PackageMigrations {
         package: PackageName::builtin(),
         files: MIGRATIONS.iter().map(|(name, text)| MigrationFile::new(*name, *text)).collect(),
         private_tables: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The fill of the manager marker in a Rust package schema (ruling 58 of plan mail-2). Task 3 R5 is the proof on
+    //! the mail schema from end to end.
+    use super::*;
+
+    /// A compiled package schema with `read` as the read rule of its one collection.
+    fn package_schema(read: &str) -> String {
+        format!(
+            r#"{{"formatVersion":6,"collections":{{"notes":{{"fields":{{"label":{{"type":"text","required":false}}}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+        )
+    }
+
+    fn roles() -> Vec<String> {
+        vec!["owner".into(), "admin".into()]
+    }
+
+    fn json(text: &str) -> Value {
+        serde_json::from_str(text).expect("the text is JSON")
+    }
+
+    /// M1.
+    #[test]
+    fn a_package_marker_is_filled() {
+        let text = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}"#);
+        let filled = fill_package_manager_roles(&text, &roles()).expect("the marker is in its place");
+        let expected = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":["owner","admin"]}}}]}"#);
+        assert_eq!(json(&filled), json(&expected));
+        assert!(!filled.contains(MANAGER_ROLES_MARKER), "{filled}");
+    }
+
+    /// M1 with no manager roles (the print of `migrate.rs` fills so): the marker becomes an empty list.
+    #[test]
+    fn a_package_marker_is_filled_with_no_roles() {
+        let text = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}"#);
+        let filled = fill_package_manager_roles(&text, &[]).expect("the marker is in its place");
+        let expected = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":[]}}}]}"#);
+        assert_eq!(json(&filled), json(&expected));
+        assert!(filled.contains(r#""_in":[]"#), "{filled}");
+        assert!(!filled.contains(MANAGER_ROLES_MARKER), "{filled}");
+    }
+
+    /// M2: the twin of M1 with no marker. The text comes back byte for byte.
+    #[test]
+    fn no_marker_is_no_change() {
+        let text = package_schema(r#"{"_or":[{"label":{"_eq":"public"}},{"_user":{"role":{"_in":["owner"]}}}]}"#);
+        let filled = fill_package_manager_roles(&text, &roles()).expect("a package schema with no marker is permitted");
+        assert_eq!(filled, text);
+    }
+
+    /// M3.
+    #[test]
+    fn a_marker_elsewhere_is_refused() {
+        let text = package_schema(r#"{"label":{"_eq":"$managerRoles"}}"#);
+        let error = fill_package_manager_roles(&text, &roles()).expect_err("a marker as a literal of _eq is refused");
+        let SchemaError::Invalid { collection, message, .. } = &error else { panic!("not Invalid: {error}") };
+        assert_eq!(collection, "notes");
+        assert!(message.contains("collections.notes.rules.read.label._eq"), "{message}");
+        assert!(message.contains(MANAGER_ROLES_MARKER), "{message}");
     }
 }
