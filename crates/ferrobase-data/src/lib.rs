@@ -104,7 +104,7 @@ pub use search::{
     MAX_SNIPPET_TOKENS, MAX_SNIPPETS, MIN_PREFIX_CHARS, SEARCH_OPS_INTERVAL, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery,
     SearchSpec, SearchSql, SnippetSpec, Term, engine, index_is_intact, indexed_tables, read_text, rebuild_index,
 };
-pub use server_read::MAX_FIND_ROWS;
+pub use server_read::{ByteStop, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,
     Operation, Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,

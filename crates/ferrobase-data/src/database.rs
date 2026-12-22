@@ -38,6 +38,7 @@ use crate::{
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
     seed::SeedSource,
+    server_read::{ByteStop, RowsWithin},
     session::{
         DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
         write_error,
@@ -4781,6 +4782,78 @@ pub(crate) fn select_rows(
     Ok(out)
 }
 
+/// The rows of the condition, as `select_rows` with `limit`, while the sum of their stored bytes (`stored_bytes`) is
+/// at most `max_bytes`. Each row is measured on its raw columns before it is copied: the first row that does not fit is
+/// not copied, and the stop names its id and its bytes. The rows are not projected.
+pub(crate) fn select_rows_within(
+    conn: &Connection,
+    name: &CollectionName,
+    condition: &Condition<'_>,
+    limit: usize,
+    max_bytes: std::num::NonZeroU64,
+) -> Result<RowsWithin, QueryError> {
+    let (text, params) = select_statement(condition, Some(limit))?;
+    let columns = condition.definition.fields.len() + 1;
+    let id_column = condition
+        .definition
+        .fields
+        .keys()
+        .position(|field| field == "id")
+        .ok_or_else(|| QueryError::Internal(format!("collection \"{name}\" has no id field")))?;
+    let (mut rows, mut stop, mut sum) = (Vec::new(), None, 0_u64);
+    each_row_measured(
+        conn,
+        name,
+        condition.definition,
+        &text,
+        &params,
+        |raw| {
+            let bytes = stored_bytes(raw, columns)?;
+            match sum.checked_add(bytes) {
+                Some(next) if next <= max_bytes.get() => {
+                    sum = next;
+                    Ok(true)
+                }
+                _ => {
+                    stop = Some(ByteStop { next: raw_row_id(raw, id_column)?, next_bytes: bytes });
+                    Ok(false)
+                }
+            }
+        },
+        |row| {
+            rows.push(row);
+            Ok(())
+        },
+    )?;
+    Ok(RowsWithin { rows, stop })
+}
+
+/// The stored bytes of the first `columns` columns of a raw row: the byte length of a TEXT or a BLOB, 8 for an INTEGER
+/// or a REAL, 0 for NULL. It reads each `ValueRef`, so it copies no value.
+fn stored_bytes(raw: &rusqlite::Row<'_>, columns: usize) -> Result<u64, QueryError> {
+    use rusqlite::types::ValueRef;
+    let mut sum = 0_u64;
+    for index in 0..columns {
+        let bytes = match raw.get_ref(index).map_err(storage)? {
+            ValueRef::Null => 0,
+            ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        };
+        sum = sum.saturating_add(bytes);
+    }
+    Ok(sum)
+}
+
+/// The id of a raw row, read from its `id` column.
+fn raw_row_id(raw: &rusqlite::Row<'_>, index: usize) -> Result<RowId, QueryError> {
+    match raw.get_ref(index).map_err(storage)? {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map(RowId::from).map_err(|cause| QueryError::Storage(format!("a stored id is not UTF-8: {cause}")))
+        }
+        _ => Err(QueryError::Storage("a stored id is not text".into())),
+    }
+}
+
 /// Runs a statement whose columns are the fields of `collection` (in field order), then `_version`, and
 /// gives each row to `each` in the statement's order. An error of `each` stops the read and is the result.
 fn each_row(
@@ -4789,11 +4862,29 @@ fn each_row(
     collection: &Collection,
     text: &str,
     params: &[Scalar],
+    each: impl FnMut(Row) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    each_row_measured(conn, name, collection, text, params, |_| Ok(true), each)
+}
+
+/// `each_row` with a measure step: `measure` reads the raw columns of each row before the row is copied. When it gives
+/// `false`, the read stops before that row and the row is not copied. An error of `measure` or `each` stops the read and
+/// is the result.
+fn each_row_measured(
+    conn: &Connection,
+    name: &CollectionName,
+    collection: &Collection,
+    text: &str,
+    params: &[Scalar],
+    mut measure: impl FnMut(&rusqlite::Row<'_>) -> Result<bool, QueryError>,
     mut each: impl FnMut(Row) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     let mut statement = conn.prepare(text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     while let Some(raw) = rows.next().map_err(storage)? {
+        if !measure(raw)? {
+            break;
+        }
         let mut row = Row::new();
         for (index, (field, spec)) in collection.fields.iter().enumerate() {
             let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
@@ -9115,5 +9206,52 @@ mod tests {
         let refused = db.query_expanded(&member(), &notes, None, None, &backwards, ExpandLimits::default()).unwrap_err();
         assert!(matches!(refused, QueryError::Internal(_)), "{refused:?}");
         assert_eq!(refused.code(), "storage");
+    }
+
+    /// Y6 (plan dav-3, fact B4): the read of `find_records_within` with the filter `and(eq(parent, P), eq(uid, U))`, as a
+    /// user, searches the index on (parent, uid) and never scans the table. The statement is the one that `find_on` and
+    /// `find_on_within` run (`condition_in`, `select_statement` with `LIMIT ?`). Ruling O1 (a) of plan dav-3: as in the
+    /// other EXPLAIN tests of this module, the test puts `EXPLAIN QUERY PLAN` before the SQL text that the core made, with
+    /// `format!`; that is test code only, and each value stays bound.
+    #[test]
+    fn an_and_of_two_eq_uses_the_two_column_index() {
+        const SCHEMA: &str = r#"{"formatVersion":6,"collections":{"objs":{
+            "fields":{
+                "owner":{"type":"text","required":true},
+                "parent":{"type":"text","required":true},
+                "uid":{"type":"text","required":true},
+                "body":{"type":"text","required":false}},
+            "indexes":[{"fields":["parent","uid"],"unique":true}],
+            "rules":{"read":{"owner":{"_eq":{"_user":"id"}}}}}}}"#;
+        const DDL: &str = r#"CREATE TABLE "demo_objs" ("id" TEXT PRIMARY KEY, "body" TEXT, "owner" TEXT NOT NULL, "parent" TEXT NOT NULL,
+                "uid" TEXT NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE UNIQUE INDEX "ix_demo_objs:parent,uid" ON "demo_objs" ("parent", "uid");"#;
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(DDL)).unwrap().unwrap();
+        let name = CollectionName::parse("demo/objs").unwrap();
+        let schema = db.schema();
+        let definition = Database::definition(&schema, &name).unwrap();
+        let filter = serde_json::json!({ "_and": [{ "parent": { "_eq": crate::test_id("cal1") } }, { "uid": { "_eq": "event-1" } }] });
+        let filter = crate::condition_from_str(&filter.to_string()).unwrap();
+        definition.check_filter_for(&filter, &as_member()).unwrap();
+        let condition = condition_in(&schema, definition, &as_member(), &name, Some(&filter), CheckedOrder::ID).unwrap();
+        let (text, params) = select_statement(&condition, Some(50)).unwrap();
+        assert!(text.ends_with(r#"ORDER BY r."id" COLLATE BINARY ASC LIMIT ?"#), "{text}");
+        assert!(params.contains(&Scalar::Text("event-1".into())), "the uid is a bound value: {params:?}");
+        let plan = db
+            .with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap();
+        assert!(!plan.is_empty());
+        assert!(
+            plan.iter().any(|step| step.starts_with(r#"SEARCH r USING INDEX ix_demo_objs:parent,uid (parent=? AND uid=?)"#)),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|step| step == "SCAN r" || step.starts_with("SCAN r ")), "{plan:?}");
     }
 }

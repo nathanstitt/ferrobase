@@ -3,13 +3,16 @@
 //! code path of the read rule (spec section 10.2): the rule is in the SQL `WHERE` of the one statement, so
 //! a row that the rule refuses is never read, never counted toward a limit, and never matched by a filter.
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 
 use rusqlite::Connection;
 
 use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
-    database::{Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows},
+    database::{
+        Condition, Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows, select_rows_within,
+    },
     expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
     expr::Expr,
     names::{CollectionName, RowId},
@@ -158,6 +161,25 @@ fn definition<'a>(schema: &'a Schema, collection: &CollectionName) -> Result<&'a
 /// `QueryError::TooManyRows`; a `limit` is 1 to this number.
 pub const MAX_FIND_ROWS: usize = 10_000;
 
+/// The rows of one read with a byte bound, and the first row that the bound left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowsWithin {
+    /// The rows, in the order of the read, projected for the authority.
+    pub rows: Vec<Row>,
+    /// `Some` when the read stopped before the next row because of the byte bound; `None` when it stopped at the end of
+    /// the rows or at `limit`.
+    pub stop: Option<ByteStop>,
+}
+
+/// The first row that the byte bound left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteStop {
+    /// Its id. A read in id order continues with `id >= next`.
+    pub next: RowId,
+    /// Its stored bytes. Above `max_bytes`, the row alone is larger than the bound.
+    pub next_bytes: u64,
+}
+
 /// The row `id` of `collection` as `authority` sees it, on `conn` (a reader's transaction, or the open
 /// transaction of the writer). `None` when there is no such row, or when the read rule refuses it for the
 /// user. A row is projected for the user (`project_row`).
@@ -195,6 +217,26 @@ pub(crate) fn find_on(
     order: &[OrderTerm],
     limit: Option<usize>,
 ) -> Result<Vec<Row>, QueryError> {
+    let (definition, condition) = find_condition(schema, authority, collection, filter, order, limit)?;
+    // With no limit, one row more than the most tells a full result from one that is too large.
+    let rows = select_rows(conn, collection, &condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
+    if limit.is_none() && rows.len() > MAX_FIND_ROWS {
+        tracing::debug!(collection = %collection, limit = MAX_FIND_ROWS, "a read of server code has too many rows");
+        return Err(QueryError::TooManyRows { limit: MAX_FIND_ROWS });
+    }
+    Ok(projected(definition, authority, rows))
+}
+
+/// The checks of `find_on` and its condition: the filter (`check_filter_for`), the order (1 to 3 terms, `checked_order`)
+/// and the range of `limit`, then the condition with the read rule of `authority`.
+fn find_condition<'a>(
+    schema: &'a Schema,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    order: &[OrderTerm],
+    limit: Option<usize>,
+) -> Result<(&'a Collection, Condition<'a>), QueryError> {
     let definition = definition(schema, collection)?;
     if let Some(filter) = filter {
         definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
@@ -208,13 +250,29 @@ pub(crate) fn find_on(
         return Err(QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS }));
     }
     let condition = condition_in(schema, definition, authority, collection, filter, order)?;
-    // With no limit, one row more than the most tells a full result from one that is too large.
-    let rows = select_rows(conn, collection, &condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
-    if limit.is_none() && rows.len() > MAX_FIND_ROWS {
-        tracing::debug!(collection = %collection, limit = MAX_FIND_ROWS, "a read of server code has too many rows");
-        return Err(QueryError::TooManyRows { limit: MAX_FIND_ROWS });
-    }
-    Ok(projected(definition, authority, rows))
+    Ok((definition, condition))
+}
+
+/// `find_on` with a byte bound: the rows in order while the sum of their stored bytes is at most `max_bytes`, at most
+/// `limit` rows. The read rule is in the SQL, so a row that the rule refuses is never read, measured or named. A row is
+/// measured on its stored columns (also a column that a field read rule then hides) before it is copied; the rows are
+/// then projected for `authority`.
+///
+/// # Errors
+///
+/// As `find_on` with a `limit`: a `limit` of 0 or above [`MAX_FIND_ROWS`] is `invalid_order`.
+pub(crate) fn find_on_within(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    order: &[OrderTerm],
+    (limit, max_bytes): (usize, NonZeroU64),
+) -> Result<RowsWithin, QueryError> {
+    let (definition, condition) = find_condition(schema, authority, collection, filter, order, Some(limit))?;
+    let RowsWithin { rows, stop } = select_rows_within(conn, collection, &condition, limit, max_bytes)?;
+    Ok(RowsWithin { rows: projected(definition, authority, rows), stop })
 }
 
 impl Database {
@@ -243,6 +301,26 @@ impl Database {
     ) -> Result<Vec<Row>, QueryError> {
         let schema = self.schema();
         self.with_reader(|conn| find_on(conn, &schema, authority, collection, filter, order, limit))
+    }
+
+    /// `find_records` with a byte bound: the rows in order while the sum of their stored bytes is at most `max_bytes`,
+    /// at most `limit` rows (1 to `MAX_FIND_ROWS`). A row is measured before it is copied, so the read never holds more
+    /// than `max_bytes` of row data.
+    ///
+    /// # Errors
+    ///
+    /// As `find_on` with a `limit`.
+    pub fn find_records_within(
+        &self,
+        authority: &Authority,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        limit: usize,
+        max_bytes: NonZeroU64,
+    ) -> Result<RowsWithin, QueryError> {
+        let schema = self.schema();
+        self.with_reader(|conn| find_on_within(conn, &schema, authority, collection, filter, order, (limit, max_bytes)))
     }
 
     /// `find_records` with the related records of `plan`: each record has the key `expand`, with the related records by
