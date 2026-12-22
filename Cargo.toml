@@ -73,6 +73,10 @@ quick-xml = { path = "vendor/quick-xml", default-features = false }
 # Not `random`: the server gives each client id itself. `session` (no dependency) only so that y-octo builds with no
 # rustc warning: with no feature, two of its items are dead code, and `CARGO_BUILD_WARNINGS=deny` (CI) fails the build.
 y-octo = { path = "vendor/y-octo", default-features = false, features = ["session"] }
+# The hasher of y-octo's maps of client ids and keys (both from the wire). y-octo asks only for `compile-time-rng` (a
+# seed fixed in the binary); `runtime-rng` seeds each process from the OS, and ahash then takes that seed. ferrobase-yjs
+# asks for it itself, so the seed does not depend on another crate of the build (vendor/y-octo/VENDORED.md, "ahash").
+ahash = { version = "0.8.12", default-features = false, features = ["std", "runtime-rng"] }
 # Versions and ranges of npm's syntax, for the packages (part 4a-1).
 nodejs-semver = "=8.0.1"
 serde = { version = "1", features = ["derive"] }

@@ -310,12 +310,18 @@ fn k12_case(name: &str) -> Vec<u8> {
     match name {
         // 8 nested maps that declare 2^26 entries each (over `max_collection_entries`), in 64 MiB.
         "nested_maps_8_false_counts_64_mib" => nested_maps_8(1 << 26, TRANSFER_BYTES),
-        // An `Any` array of `null`s, one over `max_collection_entries`.
-        "any_array_nulls_over_entries" => any_array_nulls(PRODUCTION_READ_LIMITS.max_collection_entries + 1),
+        // An `Any` array of `null`s, one entry over `max_collection_entries`. y-octo counts the entries of the whole
+        // update: the struct count (1), the content count of the item (1) and the array's `null`s.
+        "any_array_nulls_over_entries" => any_array_nulls(PRODUCTION_READ_LIMITS.max_collection_entries - 1),
         // A chain of items, one over `max_structs`.
         "struct_chain_over_structs" => struct_chain(usize_u64(PRODUCTION_READ_LIMITS.max_structs) + 1),
         // The twin: the honest content of 64 MiB (8 nested maps of 1 entry each, and the string).
         "twin_nested_maps_8_honest_64_mib" => nested_maps_8(1, TRANSFER_BYTES),
+        // The twin at the limit: exactly `max_collection_entries` entries (the struct count, the content count and the
+        // `null`s, as above).
+        "twin_any_array_nulls_at_entries" => any_array_nulls(PRODUCTION_READ_LIMITS.max_collection_entries - 2),
+        // The twin at the limit: a chain of exactly `max_structs` items.
+        "twin_struct_chain_at_structs" => struct_chain(usize_u64(PRODUCTION_READ_LIMITS.max_structs)),
         other => panic!("no case {other}"),
     }
 }
@@ -323,9 +329,23 @@ fn k12_case(name: &str) -> Vec<u8> {
 /// The K12 cases that must be refused.
 const K12_CASES: [&str; 3] = ["nested_maps_8_false_counts_64_mib", "any_array_nulls_over_entries", "struct_chain_over_structs"];
 
+/// The K12 twins that must apply.
+const K12_TWINS: [&str; 3] = ["twin_nested_maps_8_honest_64_mib", "twin_any_array_nulls_at_entries", "twin_struct_chain_at_structs"];
+
+/// The bound of the growth of a twin that applies.
+///
+/// - The honest 64 MiB twin: 3 × 64 MiB. It holds its 64 MiB string once in the document (measured on Linux,
+///   2026-12-22: 65 MiB of growth); a copy more than twice of the content fails.
+/// - The twins at a limit: 512 MiB, below the 2 GiB of a probe. Each struct is an item in the document: the chain of
+///   1,000,000 structs (7 MB of input) grew 380 MiB (measured on Linux, 2026-12-22), so `max_structs` is also the
+///   bound of the memory of one apply.
+fn twin_growth_limit_kib(name: &str) -> u64 {
+    if name == "twin_nested_maps_8_honest_64_mib" { 3 * PEAK_LIMIT_KIB } else { 512 * 1024 }
+}
+
 /// The body of a K12 child: applies the case and prints its result and the growth of the peak (the input is in memory
-/// before the measure). A case over a limit must be `InvalidUpdate` with a growth below the limit; the twin must
-/// apply (its content is 64 MiB, so its growth is not bounded by this rule).
+/// before the measure). A case over a limit must be `InvalidUpdate` with a growth below 64 MiB; a twin must apply with
+/// a growth below [`twin_growth_limit_kib`].
 fn k12_body(name: &str) {
     let update = k12_case(name);
     let doc = YDoc::new();
@@ -336,14 +356,15 @@ fn k12_body(name: &str) {
     println!("k12 case={name} bytes={} result={result:?} peak_kib_before={before} peak_kib={peak} growth_kib={growth}", update.len());
     if name.starts_with("twin") {
         assert!(result.is_ok(), "{result:?}");
+        assert!(growth < twin_growth_limit_kib(name), "growth {growth} KiB");
     } else {
         assert!(matches!(result, Err(DocError::InvalidUpdate)), "{result:?}");
         assert!(growth < PEAK_LIMIT_KIB, "growth {growth} KiB");
     }
 }
 
-/// K12: an input over a read limit is `InvalidUpdate`, and the memory of the child grows less than 64 MiB; the twin
-/// applies.
+/// K12: an input over a read limit is `InvalidUpdate`, and the memory of the child grows less than 64 MiB; each twin
+/// (the honest content, and an input at exactly each limit) applies with a bounded growth.
 #[test]
 fn an_input_over_a_read_limit_costs_no_memory() {
     if let Ok(name) = std::env::var(K11_CASE) {
@@ -352,7 +373,7 @@ fn an_input_over_a_read_limit_costs_no_memory() {
     }
     let failed: Vec<String> = K12_CASES
         .iter()
-        .chain(["twin_nested_maps_8_honest_64_mib"].iter())
+        .chain(K12_TWINS.iter())
         .filter_map(|name| {
             let (passed, text) = in_child("an_input_over_a_read_limit_costs_no_memory", name);
             (!passed).then(|| format!("{name}:\n{text}"))

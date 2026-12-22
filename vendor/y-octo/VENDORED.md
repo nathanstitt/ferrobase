@@ -44,7 +44,8 @@ git apply --directory=vendor/y-octo vendor/y-octo/LOCAL-CHANGES.patch
 ```
 
 The directory is a member of the vendor workspace (`vendor/Cargo.toml`), and the root `Cargo.toml` names it in
-`[workspace.dependencies]` as `y-octo = { path = "vendor/y-octo", default-features = false }`. Its dependency
+`[workspace.dependencies]` as `y-octo = { path = "vendor/y-octo", default-features = false, features = ["session"] }`
+(the next section gives why). Its dependency
 `y-octo-core = "0.2.0"` gets `vendor/y-octo-core` through `[patch.crates-io]` of the root `Cargo.toml`. The
 published manifest has `autotests = false`, `exclude = ["tests/oracle/**/*"]` and eight `[[bench]]` targets; no
 build of this repository runs its tests or benches.
@@ -62,6 +63,33 @@ dependency); the root entry has `default-features = false, features = ["session"
   `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets` (CI) failed with "`y-octo` (lib) generated 2
   warnings". With `session` on, the build has no warning. The other way, a `[lints.rust] warnings = "allow"` table
   in this copy's `Cargo.toml`, is a local change that the owner has not approved.
+
+## ahash
+
+y-octo keys its maps of client ids and of map keys, which come from the wire, with `ahash::RandomState`
+(`src/doc/hasher.rs`, `src/doc/read/mod.rs`), so that a peer cannot pick values that collide. Two facts of this copy:
+
+- **The seed.** y-octo's `Cargo.toml` asks for ahash with `default-features = false` and `std`, `compile-time-rng`
+  only: a seed made at build time and fixed in the binary. With `runtime-rng`, ahash takes its seed from the OS once
+  for each process, and this choice comes first (ahash 0.8.12 `src/random_state.rs:68`, before the
+  `compile-time-rng` branch at line 81). The `random` feature of y-octo, which is off, is what turns `runtime-rng` on.
+  So `ferrobase-yjs` asks for ahash itself, with `std` and `runtime-rng` (the root `[workspace.dependencies]` entry
+  `ahash`), and the seed does not depend on another crate of the build (before, `runtime-rng` came only by feature
+  unification from another crate of the workspace). The check (run 2026-12-22, it shows `runtime-rng` from
+  `ferrobase-yjs`):
+
+  ```sh
+  cargo tree --offline -p ferrobase-yjs -e features -i ahash
+  ```
+
+- **The version.** y-octo asks for `ahash = ">=0.8.0, <0.8.13"`. Cargo keeps one version of ahash 0.8 for the whole
+  workspace, so this bound takes the workspace down from 0.8.15 to 0.8.12 (`Cargo.lock`), also for the other crates
+  that use ahash 0.8. ahash 0.8.13 to 0.8.15 change the hash rounds of the AES hasher (`src/aes_hash.rs`) and of
+  the fallback hasher (`src/fallback_hash.rs`, the one that a build with no `aes` target feature uses, as the Linux
+  build does): in 0.8.15 a difference in one block of the input cannot be cancelled by the next block, and the
+  fallback hasher of 0.8.12 makes long inputs that are mostly zeros collide (the comment of `combine` in 0.8.15).
+  That is a hardening against hash flooding (many keys with one hash). Accepted for now (controller, 2026-12-22); a
+  patch (e) that widens the bound is an owner item. Do not widen the bound without it.
 
 ## Local changes
 

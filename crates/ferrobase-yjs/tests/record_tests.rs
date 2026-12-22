@@ -498,7 +498,9 @@ fn restore_prototype_converges_on_two_peers() {
     edit(&b, |t| t.insert(5, "X"));
 
     let restore = restore_prototype(&ok(server.encode_state()), &version, &["t"]);
-    ok(server.apply(&restore));
+    // The restore is the room's own edit, with the server's client id: it goes through the server-edit path
+    // (ruling 31); the client path refuses new blocks of the server's id.
+    ok(server.apply_server_edit(&restore));
     apply(&a, &ok(server.encode_diff(&state_vector_of(&a))));
 
     // `b` reconnects.

@@ -7,5 +7,7 @@
 mod doc;
 mod limits;
 
-pub use doc::{DocError, MAX_STATE_BYTES, SERVER_CLIENT_ID, YDoc, decode_update, merge_updates};
+pub use doc::{
+    DocError, MAX_STATE_BYTES, SERVER_CLIENT_ID, YDoc, decode_update, decode_update_with_limits, merge_updates, merge_updates_with_limits,
+};
 pub use limits::{INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, ReadLimits};

@@ -2399,6 +2399,7 @@ dependencies = [
 name = "ferrobase-yjs"
 version = "0.0.1"
 dependencies = [
+ "ahash 0.8.12",
  "ferrobase-testlog",
  "nix 0.30.1",
  "serde_json",

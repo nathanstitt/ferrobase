@@ -11,6 +11,9 @@ publish = false
 [dependencies]
 # The Yjs document of the server: the vendored copy of y-octo 0.5.0 (vendor/y-octo/VENDORED.md).
 y-octo.workspace = true
+# Turns on `runtime-rng` for the ahash of y-octo (a seed from the OS for each process, not one fixed in the binary).
+# No code of this crate calls ahash.
+ahash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

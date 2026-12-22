@@ -1,10 +1,14 @@
 //! The engine of `ferrobase-yjs`: the approved read limits (N1), no change (c) or (d) in the vendored y-octo (N2, N3;
 //! plan ruling 26), the integration step budget and the poison after an integration error (K13, K14; ruling 27), and
-//! V2 bytes (K15).
-use ferrobase_yjs::{DocError, INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, YDoc, decode_update, merge_updates};
-use y_octo::{Any, StateVector};
+//! V2 bytes (K15), the server's client id on the client path (ruling 31), a diff from inside a struct, and the
+//! `_with_limits` forms of the decode and the merge.
+use ferrobase_yjs::{
+    DocError, INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_CLIENT_ID, YDoc, decode_update, decode_update_with_limits,
+    merge_updates, merge_updates_with_limits,
+};
+use y_octo::{Any, StateVector, Value};
 
-use crate::record_tests::{contains, edit, item_update, ok, peer, text_of_state, value_of, var_int, var_string, var_uint};
+use crate::record_tests::{apply, contains, edit, item_update, ok, peer, text_of, text_of_state, value_of, var_int, var_string, var_uint};
 
 /// N1: each field of `PRODUCTION_READ_LIMITS` is the owner's value (2026-12-22), and the step budget is 32 steps for
 /// each struct.
@@ -154,4 +158,103 @@ fn v2_bytes_are_invalid_update() {
     let twin = ok(YDoc::load(Some(HELLO_V1), &[]));
     assert!(!ok(twin.has_pending()));
     assert_eq!(text_of_state(&ok(twin.encode_state())), "hello");
+}
+
+/// One update of client `client`, written byte by byte: one item at clock 0 in the root `root`, with no origin and no
+/// parent key, of content kind `content_ref` (4: a string, 8: a list of `Any`) and the content bytes `content`.
+fn root_item(client: u64, root: &str, content_ref: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    var_uint(1, &mut out); // one client
+    var_uint(1, &mut out); // one block
+    var_uint(client, &mut out);
+    var_uint(0, &mut out); // clock
+    out.push(content_ref);
+    var_uint(1, &mut out); // the parent is a root, by name
+    var_string(root, &mut out);
+    out.extend_from_slice(content);
+    var_uint(0, &mut out); // the delete set: no client
+    out
+}
+
+/// A string item of client `client` in the text root `t`.
+fn string_item(client: u64, text: &str) -> Vec<u8> {
+    let mut content = Vec::new();
+    var_string(text, &mut content);
+    root_item(client, "t", 4, &content)
+}
+
+/// An `Any` list item of client 7 in the array root `a`: the integers `1..=n`.
+fn any_list_item(n: i64) -> Vec<u8> {
+    let mut content = Vec::new();
+    var_uint(n.unsigned_abs(), &mut content);
+    for value in 1..=n {
+        content.push(125);
+        var_int(value, &mut content);
+    }
+    root_item(7, "a", 8, &content)
+}
+
+/// Ruling 31 (c): a client update that moves the clock of the server's client id (a new block of the server's id) is
+/// `InvalidUpdate`, and the document is poisoned. Twins: the same block of another client applies, and a client echo of
+/// server blocks that the document holds already (a duplicate, as K3) applies with no poison.
+#[test]
+fn a_client_block_of_the_server_id_is_invalid_update() {
+    let doc = YDoc::new();
+    assert!(matches!(doc.apply(&string_item(SERVER_CLIENT_ID, "x")), Err(DocError::InvalidUpdate)));
+    assert!(matches!(doc.has_pending(), Err(DocError::Poisoned)));
+
+    let other = YDoc::new();
+    ok(other.apply(&string_item(7, "x")));
+    assert_eq!(text_of_state(&ok(other.encode_state())), "x");
+
+    let held = string_item(SERVER_CLIENT_ID, "x");
+    let loaded = ok(YDoc::load(Some(&held), &[]));
+    ok(loaded.apply(&held));
+    assert_eq!(text_of_state(&ok(loaded.encode_state())), "x");
+}
+
+/// A diff for a state vector whose clock falls inside one struct: the struct of a multi-character string (`hello`,
+/// clocks 0 to 4) and the struct of an `Any` list (5 values, clocks 0 to 4), each with the clock 2 of client 7 in the
+/// state vector. The diff starts at clock 2, as the rest of the struct with its left origin (7, 1), and a peer that
+/// holds clocks 0 and 1 gets the whole content from it.
+#[test]
+fn a_diff_from_inside_a_struct_starts_at_the_clock() {
+    let state_vector = [1, 7, 2];
+
+    let doc = YDoc::new();
+    ok(doc.apply(&string_item(7, "hello")));
+    let diff = ok(doc.encode_diff(&state_vector));
+    // One client, one struct, client 7, clock 2; a string (4) with a left origin (0x80): (7, 1).
+    assert!(diff.starts_with(&[1, 1, 7, 2, 4 | 0x80, 7, 1]), "{diff:?}");
+    let holder = peer(9);
+    apply(&holder, &string_item(7, "he"));
+    apply(&holder, &diff);
+    assert_eq!(text_of(&holder), "hello");
+
+    let doc = YDoc::new();
+    ok(doc.apply(&any_list_item(5)));
+    let diff = ok(doc.encode_diff(&state_vector));
+    // As above, a list of `Any` (8) with 3 values.
+    assert!(diff.starts_with(&[1, 1, 7, 2, 8 | 0x80, 7, 1, 3]), "{diff:?}");
+    let holder = peer(9);
+    apply(&holder, &any_list_item(2));
+    apply(&holder, &diff);
+    let array = holder.get_or_create_array("a").unwrap_or_else(|e| panic!("{e}"));
+    let values: Vec<Option<Value>> = (0..array.len()).map(|index| array.get(index)).collect();
+    let expected: Vec<Option<Value>> = (1..=5).map(|n| Some(Value::Any(Any::Integer(n)))).collect();
+    assert_eq!(values, expected);
+}
+
+/// The `_with_limits` forms use the limits that they get. y-octo counts `max_collection_entries` over the whole
+/// update: the struct count (1) and the 5 values of the `Any` list make 6 entries, over a limit of 5 and in a limit of
+/// 6, for the decode and for the merge.
+#[test]
+fn decode_and_merge_use_the_given_limits() {
+    let update = any_list_item(5);
+    let small = ReadLimits { max_collection_entries: 5, ..PRODUCTION_READ_LIMITS };
+    let enough = ReadLimits { max_collection_entries: 6, ..PRODUCTION_READ_LIMITS };
+    assert!(matches!(decode_update_with_limits(&update, &small), Err(DocError::InvalidUpdate)));
+    assert!(matches!(merge_updates_with_limits(&[&update], &small), Err(DocError::InvalidUpdate)));
+    assert!(decode_update_with_limits(&update, &enough).is_ok());
+    assert!(merge_updates_with_limits(&[&update], &enough).is_ok());
 }
