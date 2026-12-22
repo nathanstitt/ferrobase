@@ -29,7 +29,8 @@ fn iso_now() -> String {
 }
 
 fn asset_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok).map(|e| e.into_path()).filter(|p| p.is_file()).collect();
+    let mut files: Vec<PathBuf> =
+        walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok).map(|e| e.into_path()).filter(|p| p.is_file()).collect();
     files.sort();
     files
 }
@@ -65,7 +66,10 @@ pub fn publish(out_root: &Path, update: &Update) -> anyhow::Result<String> {
     // an id in UUID form, made from the content hash and the time
     let seed = Sha256::digest(format!("{launch_hash}{}", iso_now()).as_bytes());
     let hex: String = seed.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    let id = update.id.map(String::from).unwrap_or_else(|| format!("{}-{}-4{}-a{}-{}", &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32]));
+    let id = update
+        .id
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}-{}-4{}-a{}-{}", &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32]));
     let manifest = serde_json::json!({
         "id": id,
         "createdAt": update.created_at.map(String::from).unwrap_or_else(iso_now),

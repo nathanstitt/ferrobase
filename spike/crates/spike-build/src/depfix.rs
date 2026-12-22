@@ -69,11 +69,7 @@ pub fn apply(id: &str, code: &str) -> Option<String> {
     if std::env::var("SPIKE_CODEGEN_TRACE").is_ok() && id.ends_with("/react-native/Libraries/Utilities/codegenNativeComponent.js") {
         let anchor = "): HostComponent<Props> {\n";
         assert!(code.contains(anchor), "codegen trace: anchor not found in {id}");
-        return Some(code.replacen(
-            anchor,
-            &format!("{anchor}  console.error('[spike-codegen-fallback] ' + componentName);\n"),
-            1,
-        ));
+        return Some(code.replacen(anchor, &format!("{anchor}  console.error('[spike-codegen-fallback] ' + componentName);\n"), 1));
     }
     if enabled("rnw-batched-updates") && id.ends_with("/node_modules/react-native-web/dist/index.js") {
         // builtInDepPatches.ts:32-41 (web only)

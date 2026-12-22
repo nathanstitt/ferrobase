@@ -1,12 +1,15 @@
 //! Q5 probe: run uniwind's own native compile pipeline (TypeScript source) in QuickJS, with no Node.
 //! Rolldown bundles it with shims for the Node modules; Rust supplies file reads, the CSS parse
 //! (lightningcss crate) and the class-name scan.
-use std::{borrow::Cow, path::{Path, PathBuf}};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use rolldown::{
     plugin::{
-        HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-        HookResolveIdReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext, __inner::Pluginable,
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
+        HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
     },
     Bundler, BundlerOptions, InputItem, OutputFormat, Platform, ResolveOptions,
 };
@@ -80,11 +83,8 @@ async fn bundle(app: &Path) -> anyhow::Result<String> {
 /// It applies `.gitignore`, as Tailwind's own scanner does.
 pub fn scan(app: &Path) -> String {
     use tailwindcss_oxide::{PublicSourceEntry, Scanner};
-    let mut scanner = Scanner::new(vec![PublicSourceEntry {
-        base: app.display().to_string(),
-        pattern: "**/*".to_string(),
-        negated: false,
-    }]);
+    let mut scanner =
+        Scanner::new(vec![PublicSourceEntry { base: app.display().to_string(), pattern: "**/*".to_string(), negated: false }]);
     serde_json::to_string(&scanner.scan()).unwrap_or_else(|_| "[]".into())
 }
 
@@ -117,7 +117,9 @@ pub async fn run(app: &Path, platform: &str, css_entry: &str) -> anyhow::Result<
         globals.set("__scan", rquickjs::Function::new(ctx.clone(), move || scan(&scan_dir))?)?;
         globals.set(
             "__parseCss",
-            rquickjs::Function::new(ctx.clone(), |code: String| parse_css(&code).unwrap_or_else(|e| format!("{{\"error\":{:?}}}", e.to_string())))?,
+            rquickjs::Function::new(ctx.clone(), |code: String| {
+                parse_css(&code).unwrap_or_else(|e| format!("{{\"error\":{:?}}}", e.to_string()))
+            })?,
         )?;
         let modules = app_dir.join("node_modules");
         globals.set(

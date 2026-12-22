@@ -141,7 +141,12 @@ pub fn run(root: &Path, cache: &Path, report: Option<&Path>) -> anyhow::Result<(
     });
     println!("{summary}");
     if let Some(report) = report {
-        std::fs::write(report, serde_json::to_string_pretty(&serde_json::json!({ "summary": summary, "compiled": compiled_files, "unchangedTsx": unchanged_files, "problems": problems }))?)?;
+        std::fs::write(
+            report,
+            serde_json::to_string_pretty(
+                &serde_json::json!({ "summary": summary, "compiled": compiled_files, "unchangedTsx": unchanged_files, "problems": problems }),
+            )?,
+        )?;
     }
     Ok(())
 }

@@ -1,16 +1,16 @@
 mod bundle_id;
 mod compiler_bench;
+mod depfix;
 mod dev;
 mod hermes;
 mod native;
-mod depfix;
 mod publish;
 mod serve;
 mod swcx;
 mod tailwind_probe;
 mod tailwind_rust_probe;
-mod uniwind_probe;
 mod uniwind_native;
+mod uniwind_probe;
 mod web;
 
 use std::path::PathBuf;
@@ -45,7 +45,8 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            native::build(&app, &platform, &out, !flag("--no-minify"), !flag("--no-lower-loops"), css_module, flag("--react-compiler")).await
+            native::build(&app, &platform, &out, !flag("--no-minify"), !flag("--no-lower-loops"), css_module, flag("--react-compiler"))
+                .await
         }
         Some("codegen") => {
             // Q1 (spike 2): `codegen --in <spec> [--reprint]`. Without --reprint: runs swc_react_native_codegen.
