@@ -1,13 +1,14 @@
 //! The state of one start of the package (spec 7.4): the context, the settings, the DNS resolver, the extraction queue
 //! and the tasks of the instance. No `static` holds a state: each start (each org of a shard) has its own instance.
 //!
-//! The tasks of this part: one start pass. It gives each member of each mailbox the state rows of the mailbox and takes
-//! them from each user who is not a member (spec 15.5), then computes each user's thread summaries again (spec 15.4).
-//! The follow of the changes is Task 8b; until then a change of the membership reaches the rows at the next start.
+//! The tasks of this part: one start pass and the hourly reconcile. The start pass runs the reconciler first (spec 11.3),
+//! then gives each member of each mailbox the state rows of the mailbox and takes them from each user who is not a
+//! member (spec 15.5), then computes each user's thread summaries again (spec 15.4). The follow of the changes is Task
+//! 8b; until then a change of the membership reaches the rows at the next start.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use ferrobase_data::Expr;
 use ferrobase_packages::package_data::{DataError, PackageData};
 use ferrobase_packages::rust_package::{PackageContext, PackageError};
 use tokio::sync::{mpsc, watch};
@@ -16,7 +17,8 @@ use tokio::task::JoinHandle;
 use crate::backfill::backfill_until;
 use crate::dns::{Dns, dns_of};
 use crate::ids::ClockIds;
-use crate::rows::{MAILBOXES, USERS, field, find_all, text};
+use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
+use crate::rows::{MAILBOXES, USERS, every_row, find_all, text};
 use crate::settings::MailSettings;
 use crate::threads::thread_states_of_user;
 
@@ -40,17 +42,21 @@ pub struct MailInstance {
     stop: watch::Sender<bool>,
     /// The number of start passes that ended (with or without an error, not stopped).
     passes: watch::Sender<u64>,
+    /// The run state of the reconciler: one run at a time (security T9).
+    pub(crate) reconcile: ReconcileGate,
 }
+
+/// The time between two hourly runs of the reconciler, on the database clock (ruling 29).
+const HOUR_MS: i64 = 3_600_000;
+
+/// The most time between two reads of the database clock by the hourly task: a clock that a test moves is seen after
+/// this time at most.
+const CLOCK_CHECK: Duration = Duration::from_secs(60);
 
 impl std::fmt::Debug for MailInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MailInstance").finish_non_exhaustive()
     }
-}
-
-/// Every row: no row has a null id.
-fn every_row() -> Expr {
-    Expr::Not(Box::new(Expr::IsNull(field("id"))))
 }
 
 impl MailInstance {
@@ -68,6 +74,7 @@ impl MailInstance {
             extract_jobs: Mutex::new(Some(extract_jobs)),
             stop,
             passes,
+            reconcile: ReconcileGate::default(),
         })
     }
 
@@ -100,7 +107,37 @@ impl MailInstance {
         self.stop.send_replace(false);
         let instance = Arc::clone(self);
         let stop = self.stop.subscribe();
-        vec![ferrobase_spawn::spawn(instance.start_pass(stop))]
+        let hourly = Arc::clone(self).hourly(self.stop.subscribe());
+        vec![ferrobase_spawn::spawn(instance.start_pass(stop)), ferrobase_spawn::spawn(hourly)]
+    }
+
+    /// The run state of the reconciler (feature `test-support`): a test sets its hook and waits on its requests.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn reconcile_gate(&self) -> &ReconcileGate {
+        &self.reconcile
+    }
+
+    /// The hourly reconcile (ruling 29): a run each hour of the database clock, until the stop.
+    async fn hourly(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let clock = self.cx.clock();
+        let mut due = clock.now_ms().saturating_add(HOUR_MS);
+        loop {
+            let left = u64::try_from(due.saturating_sub(clock.now_ms())).unwrap_or(0);
+            let wait = Duration::from_millis(left).min(CLOCK_CHECK);
+            tokio::select! {
+                // A closed watch is a stop too: the instance that holds the sender is gone.
+                _ = stop.wait_for(|stopped| *stopped) => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            if clock.now_ms() < due {
+                continue;
+            }
+            if let Err(error) = reconcile(&self, ReconcileReason::Hourly).await {
+                tracing::warn!(event = "mail_reconcile_failed", code = error.code, "the hourly reconcile failed");
+            }
+            due = clock.now_ms().saturating_add(HOUR_MS);
+        }
     }
 
     /// Stops each task of the instance. A task in a pass stops after its current batch.
@@ -128,8 +165,11 @@ impl MailInstance {
         self.full_pass(&|| *stop.borrow(), hook)
     }
 
-    /// The start pass on a blocking thread, then the wait for the stop.
+    /// The start reconcile, then the start pass on a blocking thread, then the wait for the stop.
     async fn start_pass(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        if let Err(error) = reconcile(&self, ReconcileReason::Start).await {
+            tracing::warn!(event = "mail_reconcile_failed", code = error.code, "the start reconcile failed");
+        }
         let instance = Arc::clone(&self);
         let stopped = stop.clone();
         let pass = ferrobase_spawn::spawn_blocking(move || instance.full_pass(&|| *stopped.borrow(), &mut |_| {}));

@@ -7,6 +7,8 @@ pub(crate) const DOMAINS: &str = "mailproto/domains";
 pub(crate) const MAILBOXES: &str = "mailproto/mailboxes";
 pub(crate) const MEMBERS: &str = "mailproto/members";
 pub(crate) const ADDRESSES: &str = "mailproto/addresses";
+pub(crate) const DOMAIN_GROUPS: &str = "mailproto/domain_groups";
+pub(crate) const PROFILES: &str = "mailproto/profiles";
 pub(crate) const FOLDERS: &str = "mailproto/folders";
 pub(crate) const THREADS: &str = "mailproto/threads";
 pub(crate) const MESSAGES: &str = "mailproto/messages";
@@ -44,6 +46,11 @@ pub(crate) fn int(row: &Row, name: &str) -> Option<i64> {
         Some(Value::Int(value)) => Some(*value),
         _ => None,
     }
+}
+
+/// Every row: no row has a null id.
+pub(crate) fn every_row() -> Expr {
+    Expr::Not(Box::new(Expr::IsNull(field("id"))))
 }
 
 /// The order by id, the order of the pages.

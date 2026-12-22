@@ -1,0 +1,264 @@
+//! The harness of the tests of the mail package `mailproto` in a server (plan mail-2, ruling 34): `ferrobase-test serve`
+//! of a minimal app that names `mailproto`, with the settings of the package, the binds of its listeners and a file of
+//! the test network (`FERROBASE_TEST_MAILPROTO_NET`). The users are made with `ferrobase auth create-user`; a session is
+//! an access token of `ferrobase auth token`. Later plans add helpers here.
+//!
+//! Each wait is on a line, an answer or the exit of the process; `HANG_GUARD` is a failure, not a wait. Each bind uses
+//! port 0.
+#![allow(dead_code, reason = "each test file that uses the harness uses a part of it, and later tasks use more of it")]
+use std::{
+    io::{BufRead as _, BufReader, Read as _},
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::Stdio,
+    thread::JoinHandle,
+};
+
+use ferrobase_data::test_id;
+use serde_json::{Value, json};
+
+use super::common::{EXAMPLE, PUBLIC_URL, Server, auth_json, ferrobase_test};
+
+/// The roles of the server, and its manager roles (`auth.managerRoles`).
+const ROLES: &str = "admin,member,guest";
+const MANAGER_ROLES: &str = "admin";
+
+/// The options of [`MailServer::start`].
+#[derive(Debug, Clone)]
+pub struct MailServerOptions {
+    /// The app names `mailproto` in its `package.json`.
+    pub name_mailproto: bool,
+    /// The app has its own JS package `mail` with a screen below `/mail/` (`routes/inbox.tsx`, ruling 60).
+    pub app_mail_package: bool,
+    /// The two required keys (`hostname`, `outbound`) have a value: the package is active.
+    pub active: bool,
+    /// The values of `listeners.bind` (for example `mailproto.imaps=127.0.0.1:0/plain`).
+    pub binds: Vec<String>,
+    /// More env variables of the server (`FERROBASE_PKG_MAILPROTO_<KEY>`).
+    pub env: Vec<(String, String)>,
+    /// The JSON of the test network file (`{"dns": …, "connect": …}`); `None` sets no file.
+    pub net: Option<Value>,
+}
+
+impl Default for MailServerOptions {
+    fn default() -> MailServerOptions {
+        MailServerOptions { name_mailproto: true, app_mail_package: false, active: true, binds: Vec::new(), env: Vec::new(), net: None }
+    }
+}
+
+/// A session of a user: its access token.
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// The access token.
+    pub token: String,
+}
+
+impl Session {
+    /// The value of the `Authorization` header.
+    pub fn bearer(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+}
+
+/// One HTTP answer.
+#[derive(Debug)]
+pub struct Answer {
+    /// The status.
+    pub status: u16,
+    /// The `Content-Type`.
+    pub content_type: String,
+    /// The body.
+    pub body: String,
+}
+
+impl Answer {
+    /// The body as JSON.
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|error| panic!("{error}: {}", self.body))
+    }
+}
+
+/// A running server of the mail package.
+pub struct MailServer {
+    server: Option<Server>,
+    ready: Value,
+    log: Option<JoinHandle<String>>,
+    _app: tempfile::TempDir,
+    data: tempfile::TempDir,
+}
+
+/// A temporary directory with mode 0700.
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// The app of `options`: a `package.json` (with `mailproto` when the options name it), the dependencies of the example,
+/// and the JS package `mail` when the options ask for it.
+fn mail_app(options: &MailServerOptions) -> tempfile::TempDir {
+    let app = private_dir();
+    let packages: Vec<&str> = if options.name_mailproto { vec!["mailproto"] } else { Vec::new() };
+    std::fs::write(app.path().join("package.json"), json!({"ferrobase": {"packages": packages}}).to_string()).unwrap();
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    if options.app_mail_package {
+        let dir = app.path().join("packages/mail");
+        std::fs::create_dir_all(dir.join("routes")).unwrap();
+        std::fs::write(
+            dir.join("manifest.ts"),
+            "export default { name: 'mail', version: '1.0.0', description: 'The mail screens of the app', peerVersions: { ferrobase: '*' } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("routes/inbox.tsx"),
+            "import { Text } from 'react-native'\n\nexport default function Inbox() {\n    return <Text>Inbox</Text>\n}\n",
+        )
+        .unwrap();
+    }
+    app
+}
+
+impl MailServer {
+    /// Starts `ferrobase-test serve` of the app of `options` and waits for its ready line.
+    pub fn start(options: MailServerOptions) -> MailServer {
+        let app = mail_app(&options);
+        let data = private_dir();
+        let mut command = ferrobase_test(&[
+            "serve",
+            "--app",
+            app.path().to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--port",
+            "0",
+            "--public-url",
+            PUBLIC_URL,
+            "--set",
+            &format!("auth.roles={ROLES}"),
+            "--set",
+            &format!("auth.managerRoles={MANAGER_ROLES}"),
+        ]);
+        for bind in &options.binds {
+            command.args(["--set", &format!("listeners.bind={bind}")]);
+        }
+        command.env("RUST_LOG", "ferrobase=info");
+        if options.active {
+            command.env("FERROBASE_PKG_MAILPROTO_HOSTNAME", "mx.example.test").env("FERROBASE_PKG_MAILPROTO_OUTBOUND", "direct");
+        }
+        for (name, value) in &options.env {
+            command.env(name, value);
+        }
+        if let Some(net) = &options.net {
+            let file = app.path().join("testnet.json");
+            std::fs::write(&file, net.to_string()).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            command.env("FERROBASE_TEST_MAILPROTO_NET", &file);
+        }
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let log = ferrobase_log::spawn_thread(move || {
+            let mut text = String::new();
+            stderr.read_to_string(&mut text).unwrap();
+            text
+        });
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+            drop(child.kill());
+            panic!("no ready line: {line:?}\nstderr of the server:\n{}", log.join().unwrap());
+        };
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let url = ready["url"].as_str().unwrap().to_owned();
+        MailServer { server: Some(Server { child, url }), ready, log: Some(log), _app: app, data }
+    }
+
+    /// The URL of the server.
+    pub fn url(&self) -> &str {
+        self.server.as_ref().map(|server| server.url.as_str()).unwrap()
+    }
+
+    /// The port of the bound listener `mailproto.<listener>`.
+    pub fn port(&self, listener: &str) -> u16 {
+        let port = self.ready["listeners"][format!("mailproto.{listener}")].as_u64();
+        u16::try_from(port.unwrap_or_else(|| panic!("no listener {listener} in {}", self.ready))).unwrap()
+    }
+
+    /// Makes the user with the test id of `name`, the email `<name>@example.test` and `role`; gives its id.
+    pub fn make_user(&self, name: &str, role: &str) -> String {
+        let id = test_id(name);
+        let email = format!("{name}@example.test");
+        let created = auth_json(
+            self.data.path(),
+            &["create-user", "--id", &id, "--email", &email, "--role", role, "--password-stdin"],
+            "a long password of a test user\n",
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        id
+    }
+
+    /// A new session of the user `user` (an id of [`MailServer::make_user`]).
+    pub fn sign_in(&self, user: &str) -> Session {
+        let answer = auth_json(self.data.path(), &["token", "--user", user], "");
+        assert_eq!(answer["ok"], true, "{answer}");
+        Session { token: answer["result"]["accessToken"].as_str().unwrap().to_string() }
+    }
+
+    /// A new API token of the user of `session` with `scopes` (`read`, `write`).
+    pub fn api_token(&self, session: &Session, scopes: &[&str]) -> Session {
+        let body = json!({"name": "a mail client", "scopes": scopes, "expiresInDays": 30});
+        let answer = self.call(
+            "POST",
+            "/api/auth/tokens",
+            &[("Authorization", &session.bearer()), ("Content-Type", "application/json")],
+            &body.to_string(),
+        );
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        Session { token: answer.json()["token"].as_str().unwrap_or_else(|| panic!("no token: {}", answer.body)).to_string() }
+    }
+
+    /// Moves the clock of the server to `ms` (the test clock of `ferrobase-test`, which never moves back).
+    pub fn set_clock(&self, ms: i64) {
+        let now = self.advance(0);
+        assert!(ms >= now, "the clock never moves back: {ms} < {now}");
+        assert_eq!(self.advance(ms - now), ms);
+    }
+
+    /// `POST /api/auth/_test/clock` with `advance_ms`; gives the new time.
+    fn advance(&self, advance_ms: i64) -> i64 {
+        let body = json!({"advanceMs": advance_ms}).to_string();
+        let answer = self.call("POST", "/api/auth/_test/clock", &[("Content-Type", "application/json")], &body);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        answer.json()["now"].as_i64().unwrap()
+    }
+
+    /// `method path` with `headers` and `body`.
+    pub fn call(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
+        let mut request = ureq::request(method, &format!("{}{path}", self.url()));
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        let response = match request.send_string(body) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("{method} {path}: {error}"),
+        };
+        let status = response.status();
+        let content_type = response.header("content-type").unwrap_or("").to_string();
+        Answer { status, content_type, body: response.into_string().unwrap() }
+    }
+
+    /// Stops the server in order, and gives its whole log.
+    pub fn stop(mut self) -> String {
+        drop(self.server.take());
+        self.log.take().map_or_default(|log| log.join().unwrap())
+    }
+}
+
+impl Drop for MailServer {
+    fn drop(&mut self) {
+        drop(self.server.take());
+        if let Some(log) = self.log.take() {
+            drop(log.join());
+        }
+    }
+}

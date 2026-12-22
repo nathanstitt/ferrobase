@@ -192,6 +192,30 @@ impl MailHarness {
         id
     }
 
+    /// As [`MailHarness::make_user`], with the `email` and the `username` of the user. Those columns of `users` are written
+    /// in the auth scope, as the auth service writes them.
+    ///
+    /// # Panics
+    /// When the write fails: this is a test helper.
+    pub fn make_user_with(&self, name: &str, role: &str, email: Option<&str>, username: Option<&str>) -> String {
+        let id = ferrobase_data::test_id(name);
+        let optional = |value: Option<&str>| value.map_or(Value::Null, |value| Value::Text(value.to_string()));
+        let row: Row = [
+            ("id", Value::Text(id.clone())),
+            ("name", Value::Text(name.into())),
+            ("role", Value::Text(role.into())),
+            ("email", optional(email)),
+            ("username", optional(username)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+        let users = CollectionName::parse("users").expect("the users collection");
+        self.database().system_write(vec![Op::Insert { collection: users, row }], |_| Ok(())).expect("the user is written");
+        self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), role.into());
+        id
+    }
+
     /// A data handle of `user` (an id of [`MailHarness::make_user`]), as server code that acts as the user: the rules,
     /// the field rules and the guards apply.
     ///

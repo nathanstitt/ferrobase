@@ -1,7 +1,8 @@
-//! The mail package `mailproto` in a server (plan mail-2, Task 2): with no `hostname` it is inactive (its routes answer
-//! 503 `package_inactive` and it binds no listener); a bad value stops the start and names the key; an active package
-//! serves each bound listener with a placeholder that writes its close text and closes. The servers are
-//! `ferrobase-test serve` of a minimal app that names `mailproto`.
+//! The mail package `mailproto` in a server (plan mail-2, Tasks 2 and 9): with no `hostname` it is inactive (its routes
+//! answer 503 `package_inactive` and it binds no listener); a bad value stops the start and names the key; an active
+//! package serves each bound listener with a placeholder that writes its close text and closes; the reconcile route is
+//! for managers; a declared top-level path hides only itself. The servers are `ferrobase-test serve` of a minimal app
+//! that names `mailproto` (the Task 9 tests use the harness `MailServer`).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. A test waits on the ready line, on a socket read and
 //! on the exit of the process. Each bind uses port 0.
@@ -16,6 +17,7 @@ use std::{
     thread::JoinHandle,
 };
 
+use crate::mailproto_server::{self, MailServer, MailServerOptions};
 use common::{EXAMPLE, PUBLIC_URL, Server, exit_output, ferrobase_test};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
@@ -153,4 +155,79 @@ fn a_placeholder_listener_closes() {
     assert_eq!(text, "* BYE not yet served\r\n");
     let log = logged.stop();
     assert!(log.lines().any(|line| line.contains("listener_bound") && line.contains("mailproto.imaps")), "{log}");
+}
+
+const RECONCILE: &str = "/api/mailproto/reconcile";
+
+/// The status and the error code of `POST /api/mailproto/reconcile` with `authorization` (none for `None`).
+fn reconcile_refusal(server: &MailServer, authorization: Option<&str>) -> (u16, Value) {
+    let headers: Vec<(&str, &str)> = authorization.map(|value| ("Authorization", value)).into_iter().collect();
+    let answer = server.call("POST", RECONCILE, &headers, "");
+    (answer.status, answer.json()["error"]["code"].clone())
+}
+
+/// C6 (security T9, ruling 48): `POST /api/mailproto/reconcile` checks the bearer, then the manager role. A manager gets
+/// 200 with the counts of the run (the two users get their profiles and personal mailboxes); a member gets 403
+/// `forbidden`; no bearer is 401 `unauthenticated`; an API token of the manager with `read` only is 403
+/// `insufficient_scope` (the route writes), and the twin with `write` gets 200.
+#[test]
+fn the_route_is_for_managers() {
+    let server = MailServer::start(MailServerOptions::default());
+    let manager = server.make_user("mgr", "admin");
+    let member = server.make_user("mem", "member");
+    let manager_session = server.sign_in(&manager);
+    let answer = server.call("POST", RECONCILE, &[("Authorization", &manager_session.bearer())], "");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let expected = json!({"profiles": 2, "mailboxes": 2, "added": 0, "removed": 0, "moved": 0, "counters": 0});
+    assert_eq!(answer.json(), expected);
+
+    let member_session = server.sign_in(&member);
+    assert_eq!(reconcile_refusal(&server, Some(&member_session.bearer())), (403, json!("forbidden")));
+    assert_eq!(reconcile_refusal(&server, None), (401, json!("unauthenticated")));
+    assert_eq!(reconcile_refusal(&server, Some("Bearer x")), (401, json!("invalid_token")));
+    let read = server.api_token(&manager_session, &["read"]);
+    assert_eq!(reconcile_refusal(&server, Some(&read.bearer())), (403, json!("insufficient_scope")));
+    let write = server.api_token(&manager_session, &["write"]);
+    let answer = server.call("POST", RECONCILE, &[("Authorization", &write.bearer())], "");
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(answer.json()["profiles"], 0, "the profiles exist already");
+    drop(server.stop());
+}
+
+/// The answer of `GET path` as a browser asks for a page.
+fn page(server: &MailServer, path: &str) -> mailproto_server::Answer {
+    server.call("GET", path, &[("Accept", "text/html")], "")
+}
+
+/// C8 (ruling 62, security T9): an app that names `mailproto` and has its own JS package `mail` with screens below
+/// `/mail/`: `GET /mail/config-v1.1.xml` gives the JSON `mailproto_not_served` of the package (also each declared path),
+/// `GET /mail/inbox` gives the app (its HTML). The twin: without `mailproto` named, `/mail/config-v1.1.xml` gives the app.
+#[test]
+fn an_exact_path_hides_only_itself() {
+    let server = MailServer::start(MailServerOptions { app_mail_package: true, ..MailServerOptions::default() });
+    for path in [
+        "/mail/config-v1.1.xml",
+        "/.well-known/autoconfig/mail/config-v1.1.xml",
+        "/.well-known/mta-sts.txt",
+        "/autodiscover/autodiscover.xml",
+        "/Autodiscover/Autodiscover.xml",
+    ] {
+        let answer = page(&server, path);
+        let code = serde_json::from_str::<Value>(&answer.body).ok().map(|body| body["error"]["code"].clone());
+        assert_eq!((answer.status, code), (404, Some(json!("mailproto_not_served"))), "{path}: {answer:?}");
+    }
+    let inbox = page(&server, "/mail/inbox");
+    assert_eq!(inbox.status, 200, "{}", inbox.body);
+    assert!(inbox.content_type.starts_with("text/html"), "{}", inbox.content_type);
+    let near = page(&server, "/mail/config-v1.1.xmlx");
+    assert!(!near.body.contains("mailproto_not_served"), "a longer name is not the path: {}", near.body);
+    drop(server.stop());
+
+    let server = MailServer::start(MailServerOptions { name_mailproto: false, app_mail_package: true, ..MailServerOptions::default() });
+    let answer = page(&server, "/mail/config-v1.1.xml");
+    assert!(!answer.body.contains("mailproto_not_served"), "{}", answer.body);
+    assert_eq!(answer.status, page(&server, "/mail/other.xml").status, "the app answers the path as another file of it");
+    let inbox = page(&server, "/mail/inbox");
+    assert!(inbox.status == 200 && inbox.content_type.starts_with("text/html"), "{inbox:?}");
+    drop(server.stop());
 }

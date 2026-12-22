@@ -6,11 +6,13 @@
 pub mod backfill;
 pub mod dns;
 pub mod folders;
+pub mod http;
 pub mod ids;
 pub mod instance;
 pub mod members;
 pub mod model;
 pub mod quota;
+pub mod reconcile;
 pub mod registries;
 pub mod route;
 mod rows;
@@ -283,15 +285,16 @@ impl RustPackage for Mail {
         &DECL
     }
 
-    /// No route yet (Task 9 adds them). It makes the instance of `cx`, which `start` gets. When the settings do not parse
-    /// it makes none: the start then gives the error.
+    /// The routes of [`http::routes`] on the instance of `cx`, which `start` gets. When the settings do not parse it makes
+    /// no instance and no route: the start then gives the error.
     fn router(&self, cx: &Arc<PackageContext>) -> Router {
         let instance = MailInstance::of_context(cx);
         if let Err(error) = &instance {
             tracing::debug!(event = "mail_router_no_instance", code = error.code, "the router made no instance");
         }
+        let routes = instance.as_ref().map_or_else(|_| Router::new(), |instance| http::routes(Arc::clone(instance)));
         *self.made.lock().unwrap_or_else(PoisonError::into_inner) = instance.ok();
-        Router::new()
+        routes
     }
 
     /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves each bound listener with the

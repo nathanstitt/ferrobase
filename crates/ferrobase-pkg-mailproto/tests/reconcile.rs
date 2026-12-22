@@ -1,0 +1,449 @@
+//! Profiles, coverage and the reconciler (plan mail-2, Task 9; spec 11.3, 20.4; rulings 10, 11, 28 and 29; security T9).
+//!
+//! Each test starts a `MailHarness` with the fixture of this file, written with `system()`:
+//! - the users `ann` (admin, a manager; `ann.lee@corp.test`), `bob` (`bob@corp.test`), `bob2` (`Bob@x.test`, whose local
+//!   part is bob's) and `eve` (a guest);
+//! - the core group `team` with bob;
+//! - the domains `a.test` (coverage `everyone`), `b.test` (`groups`, with `team`) and `c.test` (`manual`).
+//!
+//! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD`, on a failure path only. Each
+//! "refused" case has a twin that passes.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, test_id};
+use ferrobase_packages::package_data::PackageData;
+use ferrobase_pkg_mailproto::MailInstance;
+use ferrobase_pkg_mailproto::MailSettings;
+use ferrobase_pkg_mailproto::model::SpecialFolder;
+use ferrobase_pkg_mailproto::reconcile::{MAX_NAME_SUFFIX, NoFreeName, ReconcileCount, ReconcileReason, email_name, reconcile};
+use ferrobase_pkg_mailproto::route::{Recipient, resolve};
+use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
+use ferrobase_pkg_mailproto::test_support::MailHarness;
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+const DOMAINS: &str = "mailproto/domains";
+const DOMAIN_GROUPS: &str = "mailproto/domain_groups";
+const MAILBOXES: &str = "mailproto/mailboxes";
+const MEMBERS: &str = "mailproto/members";
+const ADDRESSES: &str = "mailproto/addresses";
+const PROFILES: &str = "mailproto/profiles";
+const FOLDERS: &str = "mailproto/folders";
+const THREADS: &str = "mailproto/threads";
+const MESSAGES: &str = "mailproto/messages";
+
+const T0: i64 = 1_800_000_000_000;
+const LIMIT: u64 = 26_214_400;
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+fn row(fields: &[(&str, Value)]) -> Row {
+    fields.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+}
+
+fn eq(name: &str, value: &str) -> Expr {
+    Expr::Eq(Box::new(Expr::Field(name.into())), Box::new(Expr::Value(Scalar::Text(value.into()))))
+}
+
+fn every_row() -> Expr {
+    Expr::Not(Box::new(Expr::IsNull(Box::new(Expr::Field("id".into())))))
+}
+
+fn text_of<'a>(row: &'a Row, name: &str) -> &'a str {
+    match row.get(name) {
+        Some(Value::Text(value)) => value,
+        other => panic!("{name} is a text: {other:?}"),
+    }
+}
+
+fn int_of(row: &Row, name: &str) -> i64 {
+    match row.get(name) {
+        Some(Value::Int(value)) => *value,
+        other => panic!("{name} is an integer: {other:?}"),
+    }
+}
+
+/// The ids of the fixture.
+struct Fx {
+    h: MailHarness,
+    inst: Arc<MailInstance>,
+    settings: MailSettings,
+    ann: String,
+    bob: String,
+    bob2: String,
+    eve: String,
+    a: String,
+    b: String,
+    c: String,
+    team: String,
+    /// The `group_members` row of bob in `team`.
+    team_bob: String,
+}
+
+impl Fx {
+    fn system(&self) -> PackageData {
+        self.h.system()
+    }
+
+    fn insert(&self, collection: &str, fields: &[(&str, Value)]) {
+        self.system().insert(collection, row(fields)).unwrap_or_else(|error| panic!("the fixture row of {collection}: {error}"));
+    }
+
+    fn core_write(&self, op: Op) {
+        self.h.database().write_as(&Authority::Full, vec![op]).expect("the core write");
+    }
+
+    fn rows(&self, collection: &str, filter: Expr) -> Vec<Row> {
+        self.system().find(collection, Some(&filter), &[], None).expect("the rows")
+    }
+
+    async fn run(&self, reason: ReconcileReason) -> ReconcileCount {
+        reconcile(&self.inst, reason).await.expect("the run")
+    }
+
+    /// The email name of each profile, by user.
+    fn email_names(&self) -> BTreeMap<String, String> {
+        self.rows(PROFILES, every_row())
+            .iter()
+            .map(|row| (text_of(row, "user").to_string(), text_of(row, "email_name").to_string()))
+            .collect()
+    }
+
+    /// The personal mailbox of `user`.
+    fn personal(&self, user: &str) -> String {
+        let rows = self.rows(MAILBOXES, Expr::And(vec![eq("kind", "personal"), eq("owner", user)]));
+        assert_eq!(rows.len(), 1, "one personal mailbox of {user}: {rows:?}");
+        text_of(&rows[0], "id").to_string()
+    }
+
+    /// Each address as (local part, domain id, mailbox id, source).
+    fn addresses(&self) -> BTreeSet<(String, String, String, String)> {
+        self.rows(ADDRESSES, every_row())
+            .iter()
+            .map(|row| {
+                let mailbox = text_of(row, "mailbox").to_string();
+                (text_of(row, "local_part").to_string(), text_of(row, "domain").to_string(), mailbox, text_of(row, "source").to_string())
+            })
+            .collect()
+    }
+
+    /// The `rule` addresses as (local part, domain id, mailbox id).
+    fn rule_addresses(&self) -> BTreeSet<(String, String, String)> {
+        self.addresses()
+            .into_iter()
+            .filter(|(_, _, _, source)| source == "rule")
+            .map(|(local, domain, mailbox, _)| (local, domain, mailbox))
+            .collect()
+    }
+
+    fn remove_bob_from_team(&self) {
+        let collection = CollectionName::parse("group_members").expect("a core collection");
+        self.core_write(Op::Delete { collection, id: self.team_bob.clone().into() });
+    }
+}
+
+async fn fixture() -> Fx {
+    let h = MailHarness::start(&[]).await;
+    h.clock().set(T0);
+    let inst = MailInstance::of_context(h.cx()).expect("an instance");
+    let settings = MailSettings::from_context(h.cx()).expect("the settings");
+    let fx = Fx {
+        ann: h.make_user_with("ann", "admin", Some("ann.lee@corp.test"), None),
+        bob: h.make_user_with("bob", "member", Some("bob@corp.test"), None),
+        bob2: h.make_user_with("bob2", "member", Some("Bob@x.test"), None),
+        eve: h.make_user_with("eve", "guest", Some("eve@corp.test"), None),
+        h,
+        inst,
+        settings,
+        a: test_id("dom-a"),
+        b: test_id("dom-b"),
+        c: test_id("dom-c"),
+        team: test_id("team"),
+        team_bob: test_id("team-bob"),
+    };
+    for (id, name, coverage) in [(&fx.a, "a.test", "everyone"), (&fx.b, "b.test", "groups"), (&fx.c, "c.test", "manual")] {
+        fx.insert(DOMAINS, &[("id", text(id)), ("name", text(name)), ("status", text("active")), ("coverage", text(coverage))]);
+    }
+    let groups = CollectionName::parse("user_groups").expect("a core collection");
+    fx.core_write(Op::Insert { collection: groups, row: row(&[("id", text(&fx.team)), ("name", text("team"))]) });
+    let members = CollectionName::parse("group_members").expect("a core collection");
+    let member = row(&[("id", text(&fx.team_bob)), ("group_id", text(&fx.team)), ("user", text(&fx.bob))]);
+    fx.core_write(Op::Insert { collection: members, row: member });
+    fx.insert(DOMAIN_GROUPS, &[("id", text(&test_id("b-team"))), ("domain", text(&fx.b)), ("group_id", text(&fx.team))]);
+    fx
+}
+
+/// C1: after `reconcile(Start)` ann, bob and bob2 have profiles (`ann.lee`, `bob`, `bob2`: bob2's local part is bob's,
+/// so it gets the next suffix), personal mailboxes with an `owner` member row and the six special folders; the guest eve
+/// has none. A second run makes nothing.
+#[tokio::test]
+async fn profiles_and_mailboxes() {
+    let fx = fixture().await;
+    let count = fx.run(ReconcileReason::Start).await;
+    assert_eq!((count.profiles, count.mailboxes), (3, 3), "{count:?}");
+    let expected: BTreeMap<String, String> = [(&fx.ann, "ann.lee"), (&fx.bob, "bob"), (&fx.bob2, "bob2")]
+        .into_iter()
+        .map(|(user, name)| (user.clone(), name.to_string()))
+        .collect();
+    assert_eq!(fx.email_names(), expected);
+    for user in [&fx.ann, &fx.bob, &fx.bob2] {
+        let mailbox = fx.personal(user);
+        let profile = fx.rows(PROFILES, eq("user", user));
+        assert_eq!(text_of(&profile[0], "inbox"), mailbox, "the inbox of the profile is the personal mailbox");
+        let owners = fx.rows(MEMBERS, Expr::And(vec![eq("mailbox", &mailbox), eq("user", user), eq("role", "owner")]));
+        assert_eq!(owners.len(), 1, "the owner row of {user}");
+        let specials: BTreeSet<String> = fx
+            .rows(FOLDERS, Expr::And(vec![eq("mailbox", &mailbox), eq("user", user)]))
+            .iter()
+            .filter_map(|row| match row.get("special") {
+                Some(Value::Text(special)) => Some(special.clone()),
+                _ => None,
+            })
+            .collect();
+        let all: BTreeSet<String> = SpecialFolder::ALL.iter().map(|special| special.as_str().to_string()).collect();
+        assert!(!all.is_empty());
+        assert_eq!(specials, all, "the six special folders of {user}");
+    }
+    assert!(fx.rows(PROFILES, eq("user", &fx.eve)).is_empty(), "a guest gets no profile");
+    assert!(fx.rows(MAILBOXES, eq("owner", &fx.eve)).is_empty(), "a guest gets no mailbox");
+
+    let again = fx.run(ReconcileReason::Hourly).await;
+    assert_eq!((again.profiles, again.mailboxes, again.added, again.removed, again.moved), (0, 0, 0, 0, 0), "{again:?}");
+}
+
+/// C2: the coverage gives `ann.lee@a.test`, `bob@a.test`, `bob2@a.test` and `bob@b.test` (`rule`), nothing on `c.test`
+/// and nothing for the guest. A stale `rule` row is removed; a `manual` row is never removed (the twin of the removal).
+/// Bob out of `team` loses `bob@b.test` at the next run.
+#[tokio::test]
+async fn coverage() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let (ann_box, bob_box, bob2_box) = (fx.personal(&fx.ann), fx.personal(&fx.bob), fx.personal(&fx.bob2));
+    let expected: BTreeSet<(String, String, String)> =
+        [("ann.lee", &fx.a, &ann_box), ("bob", &fx.a, &bob_box), ("bob2", &fx.a, &bob2_box), ("bob", &fx.b, &bob_box)]
+            .into_iter()
+            .map(|(local, domain, mailbox)| (local.to_string(), domain.clone(), mailbox.clone()))
+            .collect();
+    assert_eq!(fx.rule_addresses(), expected);
+
+    // A manual row on the manual domain, a manual row on a covered domain, and a stale rule row on the manual domain.
+    fx.insert(
+        ADDRESSES,
+        &[("id", text(&test_id("info-c"))), ("local_part", text("info")), ("domain", text(&fx.c)), ("mailbox", text(&ann_box))],
+    );
+    fx.insert(
+        ADDRESSES,
+        &[("id", text(&test_id("sales-a"))), ("local_part", text("sales")), ("domain", text(&fx.a)), ("mailbox", text(&bob_box))],
+    );
+    let stale = [
+        ("id", text(&test_id("old-c"))),
+        ("local_part", text("old")),
+        ("domain", text(&fx.c)),
+        ("mailbox", text(&ann_box)),
+        ("source", text("rule")),
+    ];
+    fx.insert(ADDRESSES, &stale);
+    fx.remove_bob_from_team();
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!((count.added, count.removed, count.moved), (0, 2, 0), "{count:?}");
+    let mut after = expected.clone();
+    after.remove(&("bob".to_string(), fx.b.clone(), bob_box.clone()));
+    assert_eq!(fx.rule_addresses(), after, "bob@b.test and the stale row are removed");
+    let manual: BTreeSet<String> =
+        fx.addresses().into_iter().filter(|(_, _, _, source)| source == "manual").map(|(local, _, _, _)| local).collect();
+    assert_eq!(manual, BTreeSet::from(["info".to_string(), "sales".to_string()]), "a manual row is never removed");
+}
+
+/// C3: a manager sets bob's `email_name` to `robert`: `robert@a.test` and `robert@b.test` are `rule` rows of bob's
+/// mailbox, and `bob@a.test` and `bob@b.test` stay as `manual` rows of the same mailbox; mail to both names reaches bob.
+#[tokio::test]
+async fn an_email_name_change_keeps_the_old_address() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let bob_box = fx.personal(&fx.bob);
+    let profile = fx.rows(PROFILES, eq("user", &fx.bob)).remove(0);
+    fx.h.as_user(&fx.ann)
+        .update(PROFILES, text_of(&profile, "id"), row(&[("email_name", text("robert"))]), Some(int_of(&profile, "_version")))
+        .expect("a manager sets the email name");
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!((count.added, count.moved, count.removed), (2, 2, 0), "{count:?}");
+    let addresses = fx.addresses();
+    for domain in [&fx.a, &fx.b] {
+        assert!(addresses.contains(&("robert".to_string(), domain.clone(), bob_box.clone(), "rule".to_string())), "{addresses:?}");
+        assert!(addresses.contains(&("bob".to_string(), domain.clone(), bob_box.clone(), "manual".to_string())), "{addresses:?}");
+    }
+    for address in ["robert@a.test", "bob@a.test", "Robert@B.test", "bob@b.test"] {
+        match resolve(&fx.system(), &fx.settings, address) {
+            Ok(Recipient::Mailbox { mailbox, .. }) => assert_eq!(mailbox, bob_box, "{address}"),
+            other => panic!("{address}: {other:?}"),
+        }
+    }
+    let again = fx.run(ReconcileReason::Hourly).await;
+    assert_eq!((again.added, again.moved, again.removed), (0, 0, 0), "a second run changes nothing: {again:?}");
+}
+
+/// C3b: a generated name that another row already holds (here a manual address of a shared mailbox) gets the next free
+/// suffix; the twin is a name that no row holds.
+#[tokio::test]
+async fn a_taken_name_gets_the_next_suffix() {
+    let fx = fixture().await;
+    let help = test_id("box-help");
+    fx.insert(MAILBOXES, &[("id", text(&help)), ("kind", text("shared")), ("name", text("help"))]);
+    fx.insert(
+        ADDRESSES,
+        &[("id", text(&test_id("carl-a"))), ("local_part", text("carl")), ("domain", text(&fx.a)), ("mailbox", text(&help))],
+    );
+    let carl = fx.h.make_user_with("carl", "member", Some("carl@corp.test"), None);
+    let dora = fx.h.make_user_with("dora", "member", None, Some("Dora_P"));
+    let post = fx.h.make_user_with("post", "member", Some("postmaster@corp.test"), None);
+    fx.run(ReconcileReason::Start).await;
+    let names = fx.email_names();
+    assert_eq!(names.get(&carl).map(String::as_str), Some("carl2"), "carl is taken by an address");
+    assert_eq!(names.get(&dora).map(String::as_str), Some("dora_p"), "the twin: a free name, from the username");
+    assert_eq!(names.get(&post).map(String::as_str), Some("postmaster2"), "a role name is never an email name");
+    let carl_a = fx.rows(ADDRESSES, Expr::And(vec![eq("local_part", "carl"), eq("domain", &fx.a)]));
+    assert_eq!(text_of(&carl_a[0], "mailbox"), help, "the manual row keeps its mailbox");
+}
+
+/// C3c (security T9, the bound of the suffix search): when each name up to the last suffix is taken, `email_name` gives
+/// `NoFreeName`; the twin: the last suffix free gives it.
+#[test]
+fn the_suffix_search_has_an_end() {
+    assert_eq!(email_name(Some("x@corp.test"), None, &|_| true), Err(NoFreeName));
+    let last = format!("x{MAX_NAME_SUFFIX}");
+    assert_eq!(email_name(Some("x@corp.test"), None, &|name| name != last), Ok(last.clone()));
+    assert_eq!(email_name(Some("A.B+c@x.test"), None, &|_| false), Ok("a.bc".to_string()));
+    assert_eq!(email_name(Some("ñ@x.test"), Some("zed"), &|_| false), Ok("zed".to_string()), "an all non-ASCII local part");
+    assert_eq!(email_name(None, None, &|_| false), Ok("user".to_string()));
+}
+
+/// C4: `used_bytes` and `message_count` set wrong with `system()` are computed again by `reconcile(Route)` as the sum
+/// of the sizes and the count of the messages; another reason does not change them (the twin).
+#[tokio::test]
+async fn counters_are_repaired() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let bob_box = fx.personal(&fx.bob);
+    let thread = test_id("t-bob");
+    fx.insert(THREADS, &[("id", text(&thread)), ("mailbox", text(&bob_box))]);
+    let files = fx.h.cx().files().expect("the files service");
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(b"Subject: x\r\n\r\nbody\r\n")), LIMIT).await.expect("the blob");
+    for (number, size) in [(1, 100), (2, 50)] {
+        let copy = if number == 1 { blob.clone() } else { files.duplicate(&blob).expect("a copy of the blob") };
+        let fields = [
+            ("id", text(&test_id(&format!("m{number}")))),
+            ("mailbox", text(&bob_box)),
+            ("thread", text(&thread)),
+            ("raw", text(&copy.id)),
+            ("direction", text("in")),
+            ("received_at", Value::Int(T0)),
+            ("size", Value::Int(size)),
+        ];
+        fx.insert(MESSAGES, &fields);
+    }
+    let mailbox = fx.system().get(MAILBOXES, &bob_box).expect("the read").expect("the mailbox");
+    fx.system()
+        .update(
+            MAILBOXES,
+            &bob_box,
+            row(&[("used_bytes", Value::Int(7)), ("message_count", Value::Int(9))]),
+            Some(int_of(&mailbox, "_version")),
+        )
+        .expect("a wrong counter");
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!(count.counters, 0, "{count:?}");
+    let mailbox = fx.system().get(MAILBOXES, &bob_box).expect("the read").expect("the mailbox");
+    assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (7, 9), "the twin: no repair");
+
+    let count = fx.run(ReconcileReason::Route).await;
+    assert_eq!(count.counters, 1, "{count:?}");
+    let mailbox = fx.system().get(MAILBOXES, &bob_box).expect("the read").expect("the mailbox");
+    assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (150, 2));
+}
+
+/// C5 (ruling 10): the delete of the only owner user of a shared mailbox removes the owner row (cascade); the run writes
+/// one `warn` line `mail_shared_no_owner` with the id of the mailbox and no address. The twin: before the delete there is
+/// no such line.
+#[tokio::test]
+async fn a_shared_mailbox_with_no_owner_is_logged() {
+    let fx = fixture().await;
+    let dan = fx.h.make_user_with("dan", "member", Some("dan@corp.test"), None);
+    let support = test_id("box-support");
+    fx.insert(MAILBOXES, &[("id", text(&support)), ("kind", text("shared")), ("name", text("support"))]);
+    fx.insert(
+        MEMBERS,
+        &[("id", text(&test_id("own-support"))), ("mailbox", text(&support)), ("user", text(&dan)), ("role", text("owner"))],
+    );
+    fx.insert(
+        ADDRESSES,
+        &[("id", text(&test_id("sup-a"))), ("local_part", text("support")), ("domain", text(&fx.a)), ("mailbox", text(&support))],
+    );
+
+    let (log, count) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Start)).await;
+    assert_eq!(count.profiles, 4, "{count:?}");
+    assert!(log.events.iter().all(|event| event.field("event") != Some("mail_shared_no_owner")), "the twin: an owner");
+
+    let users = CollectionName::parse("users").expect("the users collection");
+    fx.core_write(Op::Delete { collection: users, id: dan.clone().into() });
+    assert!(fx.rows(MEMBERS, eq("mailbox", &support)).is_empty(), "the cascade removed the owner row");
+    let (log, _) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Hourly)).await;
+    assert!(!log.events.is_empty(), "the capture holds the events of the run");
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_shared_no_owner")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", log.events);
+    assert_eq!(lines[0].level, tracing::Level::WARN);
+    assert_eq!(lines[0].field("id"), Some(support.as_str()));
+    for event in &log.events {
+        let all = format!("{} {:?}", event.message, event.fields);
+        assert!(!all.contains('@') && !all.contains("support@") && !all.contains("corp.test"), "no address in a line: {all}");
+    }
+}
+
+/// C7 (security T9): one run at a time. The first run is held by the test hook; two more calls come during it. Each
+/// call returns after one more run, and the runs are 2, not 3. The twin: a call after the runs gets a run of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_run_at_a_time() {
+    let fx = fixture().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let hook_runs = Arc::clone(&runs);
+    fx.inst.reconcile_gate().set_hook(Arc::new(move || {
+        if hook_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = started.send(());
+            // A failure path only: the test sends the release.
+            let held = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+            assert!(held.is_ok(), "the release of the first run");
+        }
+    }));
+    let mut requests = fx.inst.reconcile_gate().requests();
+    let first = ferrobase_spawn::spawn({
+        let inst = Arc::clone(&fx.inst);
+        async move { reconcile(&inst, ReconcileReason::Start).await }
+    });
+    tokio::time::timeout(HANG_GUARD, started_rx.recv()).await.expect("the first run starts").expect("the hook");
+    let more: Vec<_> = (0..2)
+        .map(|_| {
+            let inst = Arc::clone(&fx.inst);
+            ferrobase_spawn::spawn(async move { reconcile(&inst, ReconcileReason::Changes).await })
+        })
+        .collect();
+    tokio::time::timeout(HANG_GUARD, requests.wait_for(|count| *count >= 3)).await.expect("the two calls are made").expect("the watch");
+    release.send(()).expect("the release");
+    let first = tokio::time::timeout(HANG_GUARD, first).await.expect("the first call ends").expect("no panic").expect("the run");
+    assert_eq!(first.profiles, 3, "{first:?}");
+    for call in more {
+        let count = tokio::time::timeout(HANG_GUARD, call).await.expect("the call ends").expect("no panic").expect("the run");
+        assert_eq!(count.profiles, 0, "a run after the first one: {count:?}");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the two calls during the first run share one more run");
+
+    fx.run(ReconcileReason::Hourly).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "the twin: a call after the runs gets its own run");
+}

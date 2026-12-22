@@ -6,6 +6,7 @@ mod dns;
 mod instance;
 mod listeners;
 mod parse;
+mod reconcile;
 mod route;
 mod rules;
 mod schema;
