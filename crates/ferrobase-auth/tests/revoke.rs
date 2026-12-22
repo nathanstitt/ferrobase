@@ -693,6 +693,7 @@ async fn frame_across_the_end(
     auth.hub().until("a frame at the gate", |hub| hub.frames_at_handle() == 1).await;
     end_one(auth, &signed.session).await;
     drop(gate);
+    auth.hub().until("the frame left the gate", |hub| hub.frames_at_handle() == 0).await;
     frames_until_close(client).await
 }
 
@@ -737,13 +738,14 @@ async fn a_queued_write_taken_before_revoke_returns_is_refused() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     auth.hub().until("the sub at the gate", |hub| hub.frames_at_handle() == 1).await;
     drop(gate);
-    // The write takes the guard only when the `sub` has left the gate.
+    auth.hub().until("the sub left the gate", |hub| hub.frames_at_handle() == 0).await;
     let gate = auth.hub().hold_frame_handles().await;
     client.send(note_write("w1", "after")).await;
     auth.hub().until("the write at the socket's gate", |hub| hub.frames_at_handle() == 1).await;
     drop(gate);
     // The busy connection queues the write when it leaves the gate; the queue's gate holds it when the `sub` has its
     // answer.
+    auth.hub().until("the write left the socket's gate", |hub| hub.frames_at_handle() == 0).await;
     let gate = auth.hub().hold_frame_handles().await;
     drop(permits);
     let snapshot = client.next().await;
@@ -751,6 +753,7 @@ async fn a_queued_write_taken_before_revoke_returns_is_refused() {
     auth.hub().until("the queued write at the gate", |hub| hub.frames_at_handle() == 1).await;
     end_one(&auth, &signed.session).await;
     drop(gate);
+    auth.hub().until("the queued write left the gate", |hub| hub.frames_at_handle() == 0).await;
     assert_eq!(frames_until_close(&mut client).await, (Vec::new(), Some(4003)), "the frames before the close, and its code");
     assert_eq!(notes_of(&auth, "after"), 0, "the write committed after the end");
 }

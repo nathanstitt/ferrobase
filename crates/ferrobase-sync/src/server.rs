@@ -458,7 +458,7 @@ struct Feed {
     /// True once the hub has taken the connection out of its index (a revoke, a raise, `Hub::close_all`, a connection
     /// that fell behind, the end of the task). `Index::remove` sets it under the lock of the index, so a task that reads
     /// it after the call that dropped it returned sees the drop. The task reads it before it handles each client frame
-    /// and each queued item, and before it sends (`HubEnd::now`, `serve`).
+    /// and each queued item, before it sends (`HubEnd::now`, `serve`), and before it publishes (`Connection::publish_now`).
     dropped: Arc<AtomicBool>,
     /// The user of the connection, for the index.
     user: UserId,
@@ -2303,6 +2303,8 @@ pub(crate) struct Connection {
     pub(crate) session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
     new_commits: Option<FeedReceiver>,
+    /// `Feed::dropped` of the feed that the task loop took from `new_commits` (the same `hello` as its `closed`).
+    dropped: Option<Arc<AtomicBool>>,
     /// The channel of the hub's commits for this connection, after `hello`.
     commits: Option<mpsc::Receiver<Arc<Commit>>>,
     /// The commits that came while a pending query (of a `sub`, an `agg` or a `keys`) waited for its permit or
@@ -3159,6 +3161,12 @@ impl Connection {
     /// Publishes `data` from the subscription `id`, whose checks passed: `from` is the user of the connection (spec 9.2
     /// step 3), and the subscription itself does not get it.
     fn publish_now(&self, id: &str, data: serde_json::Value) {
+        // A connection that the hub dropped publishes nothing: the `chpub` frames that waited for a function rule's
+        // decision (handled in a later turn) would else reach the other subscribers after the revoke returned. They are
+        // discarded; the next turn closes with the hub's code.
+        if self.dropped.as_deref().is_some_and(|dropped| dropped.load(Ordering::SeqCst)) {
+            return;
+        }
         let (Some(session), Some(subscription)) = (self.session.as_ref(), self.channel_subs.get(id)) else { return };
         let from = Some(session.user.id.as_str().to_string());
         self.hub.publish(&subscription.channel, subscription.key.as_deref(), data, from, Some((self.id, id.to_string())));
@@ -5332,6 +5340,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         hub,
         session: None,
         new_commits: None,
+        dropped: None,
         commits: None,
         queued: VecDeque::new(),
         pending: None,
@@ -5355,8 +5364,6 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         began,
     };
     let mut closed = None;
-    // `Feed::dropped`, from the same `hello` as `closed`.
-    let mut dropped: Option<Arc<AtomicBool>> = None;
     // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
     let mut stop = connection.hub.stop.subscribe();
     // `Hub::recheck_channel_defs`; a change before this point is not one for this connection (it has no subscription).
@@ -5371,7 +5378,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
     loop {
         // An end of the hub that came during the last turn (while an arm of the select below ran, or after the select had
         // polled its first arms) closes now, before the queued work: no queued commit or frame is handled after it.
-        if let Some(end) = HubEnd::now(&stop, &generation_closes, dropped.as_deref(), &mut closed, &connection.hub.connections) {
+        if let Some(end) = HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections) {
             end.close(&mut socket, &mut connection, commit_buffer).await;
             break;
         }
@@ -5395,7 +5402,9 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         } else if let Some(frame) = connection.next_queued_frame() {
             #[cfg(feature = "test-support")]
             wait_at_frame(&connection.hub).await;
-            if let Some(end) = HubEnd::now(&stop, &generation_closes, dropped.as_deref(), &mut closed, &connection.hub.connections) {
+            if let Some(end) =
+                HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
+            {
                 end.close(&mut socket, &mut connection, commit_buffer).await;
                 break;
             }
@@ -5485,14 +5494,15 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
+                let client_frame = matches!(frame, Some(Ok(Message::Text(_) | Message::Binary(_))));
                 #[cfg(feature = "test-support")]
-                if matches!(frame, Some(Ok(Message::Text(_) | Message::Binary(_)))) {
+                if client_frame {
                     wait_at_frame(&connection.hub).await;
                 }
                 // The biased select polled the arms of the hub first, and they were pending; an end that came after
                 // that poll (a revoke that returned while this frame was read) must still refuse the frame.
-                if matches!(frame, Some(Ok(Message::Text(_) | Message::Binary(_))))
-                    && let Some(end) = HubEnd::now(&stop, &generation_closes, dropped.as_deref(), &mut closed, &connection.hub.connections)
+                if client_frame
+                    && let Some(end) = HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
                 {
                     end.close(&mut socket, &mut connection, commit_buffer).await;
                     break;
@@ -5573,7 +5583,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         if let Some(feed) = connection.new_commits.take() {
             connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
-            dropped = Some(feed.dropped);
+            connection.dropped = Some(feed.dropped);
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes
@@ -5581,7 +5591,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         // out before the close.
         let sent = tokio::select! {
             biased;
-            sent = send_all(&mut socket, outgoing, limits.idle_timeout, dropped.as_deref()) => sent,
+            sent = send_all(&mut socket, outgoing, limits.idle_timeout, connection.dropped.as_deref()) => sent,
             (code, reason) = hub_stopped(&mut stop) => {
                 close(&mut socket, &mut connection, code, reason).await;
                 break;
