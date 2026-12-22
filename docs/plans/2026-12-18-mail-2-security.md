@@ -9,7 +9,8 @@ Part of each implementer brief of `docs/plans/2026-12-18-mail-2.md`. Each task r
 - [ ] T6: `ensure_special` after a unique conflict reads the winner's rows; no second set. Test T7.
 - [ ] T7: the duplicate check, the thread lookup and the mailbox read are all inside the retry loop. Else two copies make two threads or two rows. Tests S3, S4.
 - [ ] T7: the counters are written only with the `_version` of the mailbox that the loop read. No read-modify-write without a version. Test S4 (mutation: no version check).
-- [ ] T8a: `backfill_mailbox` reads the membership again before each batch; a member removed during a run gets no new `states` row. Test I5.
+- [ ] T-S5: the sweep reads the writers of the mailbox again just before each delete (a member through a group counts), and `delete_draft` refuses a row that is not a draft or has another `_version`. An author who is a writer again before the delete keeps the draft. Tests `sweep::an_author_who_is_back_before_the_delete_keeps_the_draft`, `sweep::an_author_who_is_a_member_by_a_group_keeps_the_draft`, `sweep::the_sweep_delete_refuses_a_changed_row`.
+- [ ] S3: the thread task ignores a state delete, so each path that deletes a state row writes its summary in the same transaction. Test `follow::a_state_delete_needs_no_full_pass`.
 - [ ] T9: one reconcile at a time; a request during a run sets a flag for one more run. Test C7.
 - [ ] T10: two first reads of `/html` leave one attached cache file. Test H6.
 - [ ] T11a: a background call never waits; the org gate and the background pool are apart from the foreground pool. Tests CV4, CV5.
@@ -47,10 +48,21 @@ Part of each implementer brief of `docs/plans/2026-12-18-mail-2.md`. Each task r
 - [ ] T10: a `cid` link names a part of the same message only. Test H3.
 - [ ] T12: `mailproto.extract` gets the bytes of one part, its type, name and size. No address. Test E3 (review of the input).
 - [ ] T13: the route `_test/deliver` is under `cfg(feature = "test-support")` and loopback only (review; Q1 uses it).
+- [ ] T-S2a: each `exists` pair of the mailproto schema has one side that cannot be null. Test `rules::each_exists_pair_has_a_side_that_is_not_null` (walks the parsed rules).
+- [ ] S2: a guest with a `members` row reads no message, state, folder or thread summary and writes nothing; a `reader` reads and writes nothing; a member who leaves reads no state. Tests SS3, SS4, SS11, SG1, SR-leave.
+- [ ] S2: a draft is private to its author (`messages.read`, `states.read`), keeps its folder, and a shared row never moves into `drafts` or out of its mailbox. Tests SS5, SS6, SS7. Privacy is decided from `direction` or `states.user`, never from the `draft` flag (F6, review).
+- [ ] S2, S3: `states.user = messages.sent_by` exactly when `direction = 'draft'`; a draft needs its author and the `drafts` folder. Tests DS4, DS6.
+- [ ] T-S5: the sweep deletes only drafts (asserted by `direction`), and each draft whose author is not a writer (left, a `reader`, a guest) or has no author. Tests `sweep::the_sweep_deletes_only_drafts`, FS3, FS3b, `sweep::a_draft_with_no_author_is_deleted`. Only a Start or an Hourly run sweeps: `sweep::only_a_start_or_an_hourly_run_sweeps`.
+- [ ] S5: a guest with a `members` row makes no identity. Test `rules::a_guest_member_makes_no_identity`.
+- [ ] S8: another member and a guest get the 404 of a missing message on `/parts`, `/raw` and `/html` of a draft, with the CSP and `nosniff`, and no blob is opened; search finds no word of another member's draft. Tests HS1 (`http::a_draft_and_a_guest_member_read_nothing`, `mailproto_reads::a_draft_and_a_guest_member_read_nothing`), HS2 (`mailproto_search::a_draft_and_a_guest_member_find_nothing`), HS3.
+- [ ] S8: the test route option `direction=draft` is test-support only; another value is 400 `mail_bad_direction` (review).
+- [ ] S3, S5: no client deletes a message (no client delete rule on `messages`) until a user delete has a real actor (spec 34, open item). Test F5 (b) `rules::a_client_writes_no_summary_and_deletes_no_message`.
 
 ## Limits on size, time and count
 
 - [ ] T1e: an `exists` with a join counts 2; at most 8 in a rule; at most 8 pairs in `_on` and in `_through._on`. Tests J0, J3.
+- [ ] T-S2b: each rule of the mailproto schema is at most 8 `exists`, with the exact cost table of S2 (`states.update` and `folders.update` at 8). Test `rules::each_rule_is_at_most_8_exists`.
+- [ ] S5: the sweep reads drafts in pages through the index `messages(direction, id)` (review).
 - [ ] T4: DNS answers have a limit on records and a time limit (the resolver's). Test N1 (fake), review of `HickoryDns`.
 - [ ] T5: message size before the parse; `max_parts` set on the parser; depth; header block; text bytes; no panic on any offset (checked add, `get(range)`). Tests P2, P5, P6, P7.
 - [ ] T5: `Subject` 1,000 characters, ids 998, `to_text`/`cc_text` 4,000, the last 20 references, `keywords` 32. Test P1.
@@ -66,7 +78,8 @@ Part of each implementer brief of `docs/plans/2026-12-18-mail-2.md`. Each task r
 
 ## Durability across restarts
 
-- [ ] T3: `0001_mail.sql` does not change after the merge (review at each later task).
+- [ ] T3: `0001_mail.sql` does not change after the merge (review at each later task). The shared-state tasks S2 and S5 changed it before the merge (no release; owner decision 2026-12-22).
+- [ ] S3: a delete by one member deletes the message for each member and frees `used_bytes` at once, with the summary in the same transaction. Test DS5 (`deliver::a_delete_removes_the_message_for_each_member_and_frees_the_quota`; QS1).
 - [ ] T7: message, states, counters, thread and `extra` rows in one transaction (`batch_also`). Test S10.
 - [ ] T7: `_mailproto_after_commit.user` is `''` for none, so a repeat is ignored. Test S10.
 - [ ] T7: a blob whose copy did not commit stays unattached, and the files trim removes it. Tests S5, S11.
