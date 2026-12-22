@@ -14,10 +14,12 @@ appId: ${APP_ID}
 - assertVisible: "ok:refresh"
 - assertVisible: "ok:safearea"
 - assertVisible: "ok:screens"
-# G41: the lists render (a typed class field of VirtualizedList with no value must not be defined).
+# G41: the lists render their cells (a class field of VirtualizedList with no value must not be defined).
 - assertVisible: "ok:flatlist"
 - assertVisible: "ok:sectionlist"
 - assertVisible: "row:a"
+- assertVisible: "section:s"
+- assertVisible: "row:b"
 - assertVisible: "ok:modal"
 - assertVisible: "ok:modal-open"
 - assertVisible: "modal:onShow"
