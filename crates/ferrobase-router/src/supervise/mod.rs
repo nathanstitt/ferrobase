@@ -133,6 +133,12 @@ impl ShardHandle {
         ShardClient::new(self.config.clone(), timer)
     }
 
+    /// True when the exit of the shard came (then [`ShardHandle::ended`] is ready).
+    #[must_use]
+    pub fn has_ended(&self) -> bool {
+        self.ended.borrow().is_some() || self.ended.has_changed().is_err()
+    }
+
     /// Ends at the exit of the shard (checklist 6): a caller that waits for an answer of the shard waits for this too.
     pub async fn ended(&self) -> ShardExit {
         let mut ended = self.ended.clone();
@@ -207,6 +213,9 @@ pub enum SuperviseError {
     /// [`Shards::stop_all`] ran: no shard starts after it, and a start that was in flight is stopped.
     #[error("the router stops its shards; no shard starts")]
     Stopping,
+    /// The shard of a handle ended, ends now, or is stopping: no directory goes to its slot.
+    #[error("the shard {0} ended or stops; nothing goes to its slot")]
+    Gone(String),
 }
 
 /// The longest path of a Unix socket, in bytes, with no NUL (`sun_path` is 104 bytes on macOS and 108 on Linux).
@@ -252,6 +261,9 @@ struct Live {
     child: Option<ChildId>,
     /// True after the router asked it to stop: its exit is no crash.
     stopping: bool,
+    /// True from the start of the end steps of the shard (its exit came): its slot can be free before its entry goes,
+    /// so no directory may go to the slot any more (checklist 8).
+    ending: bool,
     /// The exit, for each [`ShardHandle::ended`].
     ended: watch::Sender<Option<ShardExit>>,
 }
@@ -301,7 +313,14 @@ struct Inner {
     /// True after `stop_all` set `killing` (a test seam).
     #[cfg(feature = "test-support")]
     killing_set: watch::Sender<bool>,
+    /// The hook that each start calls after a good ready line (a test seam): a test binds a `FakeShard` there.
+    #[cfg(feature = "test-support")]
+    on_ready: Mutex<Option<ReadyHook>>,
 }
+
+/// The hook of [`Shards::on_ready`] (a test seam).
+#[cfg(feature = "test-support")]
+pub type ReadyHook = Arc<dyn Fn(&ShardHandle) + Send + Sync>;
 
 /// The shard processes of one router.
 #[derive(Clone)]
@@ -418,6 +437,8 @@ impl Shards {
             gate: Mutex::new(None),
             #[cfg(feature = "test-support")]
             killing_set: watch::channel(false).0,
+            #[cfg(feature = "test-support")]
+            on_ready: Mutex::new(None),
         };
         Ok(Shards { inner: Arc::new(inner) })
     }
@@ -448,6 +469,13 @@ impl Shards {
         self.inner.killing_set.subscribe()
     }
 
+    /// Sets the hook that each later start calls after a good ready line, before it gives the handle (a test seam): a
+    /// test binds a `FakeShard` on the socket paths of the handle there.
+    #[cfg(feature = "test-support")]
+    pub fn on_ready(&self, hook: ReadyHook) {
+        *self.inner.on_ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
     /// Holds the next start before its gives (a test seam): the first receiver ends when the start waits there, and a
     /// send (or a drop) of the sender lets it go on.
     #[cfg(feature = "test-support")]
@@ -467,6 +495,23 @@ impl Shards {
     /// shard is then killed).
     pub async fn start(&self, key: &ShardKey, cap: usize) -> Result<ShardHandle, SuperviseError> {
         child::start(&self.inner, key, cap).await
+    }
+
+    /// Stops the shard of `handle` with SIGTERM: its end gives its directories back and frees its slot. A shard of
+    /// another generation, or one that ended, is left as it is.
+    pub async fn stop(&self, handle: &ShardHandle) {
+        let child = {
+            let mut state = lock(&self.inner.state);
+            state.live.get_mut(&handle.name).filter(|live| live.generation == handle.generation).and_then(|live| {
+                live.stopping = true;
+                live.child
+            })
+        };
+        if let Some(child) = child
+            && let Err(error) = self.inner.privileged.signal(child, crate::child::Sig::Term).await
+        {
+            tracing::info!(shard = %handle.name, error = %error, "the SIGTERM of a stop did not go out: the shard ended");
+        }
     }
 
     /// Stops each shard (ruling 19): SIGTERM through [`Privileged::signal`], then SIGKILL to each shard that lives after
@@ -537,6 +582,27 @@ impl Shards {
             Some(slots) => slots.take(now).map(Some).ok_or(SuperviseError::NoSlot),
             None => Ok(None),
         }
+    }
+
+    /// Records that a directory goes to the slot of the shard `handle` ([`Slots::lend`]): call it before the give. Under
+    /// the lock of the table it checks that the shard of `handle` (its name and its generation) still runs and does not
+    /// stop or end; so a directory never goes to a slot that is free, or that a newer shard took (checklist 8).
+    ///
+    /// # Errors
+    ///
+    /// [`SuperviseError::Gone`]: nothing was lent, and the directory must not be given.
+    pub fn lend_slot(&self, handle: &ShardHandle) -> Result<(), SuperviseError> {
+        let mut guard = lock(&self.inner.state);
+        let state = &mut *guard;
+        let running =
+            state.live.get(&handle.name).is_some_and(|live| live.generation == handle.generation && !live.stopping && !live.ending);
+        if !running || handle.has_ended() {
+            return Err(SuperviseError::Gone(handle.name.clone()));
+        }
+        if let (Some(slot), Some(slots)) = (handle.slot, state.slots.as_mut()) {
+            slots.lend(slot);
+        }
+        Ok(())
     }
 
     /// Records that a directory goes to the job slot `slot` ([`Slots::lend`]): call it before the give.

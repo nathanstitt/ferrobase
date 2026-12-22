@@ -19,7 +19,7 @@ use ferrobase_sync::test_support::{HANG_GUARD, TestClock};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::common::{MINIMAL, private_dir};
+use crate::common::{minimal_to_serve, private_dir};
 
 /// The plans of the test settings.
 const PLANS: &str = "[plans.small]\nshared = true\n[plans.large]\nshared = false\n";
@@ -76,12 +76,12 @@ impl Drop for Fixture {
     }
 }
 
-/// A checked root of the test in `parent` (`Direct` mode) with `router.toml` = [`MINIMAL`] and [`PLANS`].
+/// A checked root of the test in `parent` (`Direct` mode) with `router.toml` = `minimal_to_serve()` and [`PLANS`].
 fn new_root(parent: &tempfile::TempDir) -> Root {
     let root = parent.path().join("root");
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(root.join("router.toml"), format!("{MINIMAL}\n{PLANS}")).unwrap();
+    std::fs::write(root.join("router.toml"), format!("{}\n{PLANS}", minimal_to_serve())).unwrap();
     std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
     Root::check(&root, PrivMode::Direct).unwrap()
 }

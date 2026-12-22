@@ -87,7 +87,9 @@ fn reserve(inner: &Inner, key: &ShardKey) -> Result<Reserved, SuperviseError> {
     let generation = state.next_generation;
     state.next_generation = generation.saturating_add(1);
     let (sender, ended) = watch::channel(None);
-    state.live.insert(name.clone(), Live { key: key.clone(), generation, slot, child: None, stopping: false, ended: sender });
+    state
+        .live
+        .insert(name.clone(), Live { key: key.clone(), generation, slot, child: None, stopping: false, ending: false, ended: sender });
     Ok(Reserved { name, generation, slot, ended })
 }
 
@@ -338,7 +340,16 @@ pub(super) async fn start(inner: &std::sync::Arc<Inner>, key: &ShardKey, cap: us
         Err(source) => Some(SuperviseError::Dirs { name: name.clone(), path: paths.pid_file.clone(), source }),
         Ok(()) => wait_ready(inner, &handle, ready_rx).await.err(),
     };
-    let Some(failure) = failure else { return Ok(handle) };
+    let Some(failure) = failure else {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = inner.on_ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            if let Some(hook) = hook {
+                hook(&handle);
+            }
+        }
+        return Ok(handle);
+    };
     if !matches!(failure, SuperviseError::Ended(_)) {
         if let Err(error) = inner.privileged.signal(child, Sig::Kill).await {
             tracing::info!(shard = %name, error = %error, "the kill of a shard with no good ready line did not go out: it ended");
@@ -413,9 +424,11 @@ fn record_crash(inner: &Inner, key: &ShardKey) -> Duration {
 /// The end of a shard: the directories go back and are deleted, the slot is freed, the entry goes, and the exit goes
 /// out. With no exit (the connection to the helper ended, ruling 40) the slot stays taken and the directories stay.
 async fn finish(inner: &Inner, name: &str, exit: Option<ChildExit>) {
-    let Some((key, generation, slot, stopping)) =
-        lock(&inner.state).live.get(name).map(|live| (live.key.clone(), live.generation, live.slot, live.stopping))
-    else {
+    // From here no directory goes to the slot ([`super::Shards::lend_slot`]): the release below can free it.
+    let Some((key, generation, slot, stopping)) = lock(&inner.state).live.get_mut(name).map(|live| {
+        live.ending = true;
+        (live.key.clone(), live.generation, live.slot, live.stopping)
+    }) else {
         return;
     };
     let paths = Paths::of(&inner.root, name, generation);

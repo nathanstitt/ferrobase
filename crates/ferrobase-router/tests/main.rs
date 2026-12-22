@@ -6,6 +6,7 @@ mod builds;
 // The helpers that the test files share.
 mod common;
 mod helper;
+mod open;
 mod org_files;
 mod outside_core;
 mod root_harness;

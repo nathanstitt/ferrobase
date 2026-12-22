@@ -1,0 +1,1029 @@
+//! The open and the close of each org (plan 9-2, rulings 11, 26, 51; checklist 1-4, 8, 16, 23, 27, 33, 47, 55).
+//!
+//! Each org has one lock (the org lock, checklist 1): the open, the close, the park, the plan change and each change of
+//! owner of its directory run under it. It nests inside the admin lock of the slug (the hooks of [`AdminHooks`] take it
+//! there), and no path that holds an org lock waits for an admin lock or for the lock of another org. The route state
+//! of an org and its count of requests in flight are behind a short lock of their own, which is taken under the org
+//! lock for each change of the state: a close sees the count of the requests that went out, and a request that comes
+//! later waits for the close (checklist 2).
+//!
+//! The first request of an org starts the open on its own task (checklist 3): each later request waits for that open,
+//! and the open goes on when the first caller goes away. A failed open wakes each waiter with its error, and the next
+//! request tries again. The open, in order:
+//!
+//! 1. The org must be `active`, not hidden and not purged; else it is [`GetError::Unknown`].
+//! 2. Its build must be valid: the org row names a build key, and the hash of the org files is the hash of that build.
+//!    A request never starts a build (checklist 55): else the org is [`GetError::Unavailable`].
+//! 3. A shard that still holds the org after a close that failed must close it first (checklist 4).
+//! 4. The router writes `set.json` and `operator.env` (no env source, or a source with a wrong mode: no open and one
+//!    `error` line, checklist 47).
+//! 5. It waits for one of the `shards.maxOpens` places (checklist 27).
+//! 6. [`Placement::shard_for`] gives the shard; the directory of the org goes to the shard's uid
+//!    (`Privileged::give(Org(slug), Slot(s))`, ruling 26; a failed give: no open and one `error` line).
+//! 7. `POST /shard/open`. `shard_full` or `memory_full` moves to the next shard; `open_failed` excludes the shard for
+//!    the org; each failure counts for the back-off of the org (checklist 33).
+//!
+//! After a close (and after the end of the shard) the directory goes back to the router's uid (`give(Org(slug),
+//! Router)`), and only then is the slot free of it (checklist 8). At the end of a shard, each org that the table still
+//! has it hold goes back so, under its own org lock: an open org, an open with no answer, and a close that the shard
+//! refused.
+//!
+//! The close, the park and the plan change run on their own task, and the caller waits for it: a caller that goes away
+//! (an admin client that disconnects) does not stop them half way.
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use ferrobase_shard_protocol::OpenBody;
+use ferrobase_sync::time::Timer;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+use crate::{
+    admin::{AdminHooks, HookError, HookFuture},
+    build_key::BuildKey,
+    builds::{BuildInUse, Builds},
+    org_files::{ENV_FILE, OrgFiles, OrgFilesContents, OrgFilesError, runtime_dir},
+    place::{PlaceError, Placement},
+    privileged::{PrivError, Privileged},
+    settings::RouterSettings,
+    store::{OrgRow, OrgStatus, Store},
+    supervise::{ShardHandle, ShardRefusal, Shards},
+    uids::{GiveTarget, Owner, Slot},
+};
+
+/// The drain of a close (ruling 15): the time that the shard gives the requests of the org to end.
+pub const DRAIN: Duration = Duration::from_secs(10);
+
+/// The `Retry-After` of a request that cannot be served now (ruling 11).
+pub const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+/// The most requests that wait for the open of one org (ruling 11).
+pub const MAX_WAITING_PER_ORG: usize = 100;
+
+/// The most requests that wait for an open in all (ruling 11).
+pub const MAX_WAITING: usize = 1000;
+
+/// The codes of an open that move the org to another shard.
+const FULL_CODES: [&str; 2] = ["shard_full", "memory_full"];
+
+/// The code of an open that excludes the shard for the org (the shard quarantines it).
+const OPEN_FAILED: &str = "open_failed";
+
+/// The code of an open of an org that the shard holds open already.
+const ALREADY_OPEN: &str = "already_open";
+
+/// The code of a close of an org that the shard does not hold.
+const NOT_OPEN: &str = "not_open";
+
+/// Why a request does not reach an open org.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GetError {
+    /// No such org, or it is not `active`, or it is hidden: the front gives the one 404.
+    #[error("no such org")]
+    Unknown,
+    /// The org cannot open now: the front gives 503 with `Retry-After`.
+    #[error("the org cannot open now; try again in {retry_after:?}")]
+    Unavailable {
+        /// The time after which a new try can pass.
+        retry_after: Duration,
+    },
+    /// The open goes on after the wait of the caller ([`Lifecycle::get_within`]).
+    #[error("the org is starting")]
+    Starting,
+}
+
+/// The unavailable answer with [`RETRY_AFTER`].
+fn unavailable() -> GetError {
+    GetError::Unavailable { retry_after: RETRY_AFTER }
+}
+
+/// The route state of an org, as other parts read it.
+#[derive(Debug, Clone)]
+pub enum RouteState {
+    /// No shard serves the org.
+    Closed,
+    /// The open runs.
+    Opening,
+    /// The shard serves the org (boxed: the other states hold no data).
+    Open(Box<ShardHandle>),
+    /// The close runs.
+    Closing,
+    /// The org moves to another host (part 9-3).
+    Moving,
+    /// An operation changes the org (a plan change with `--now`).
+    Busy,
+}
+
+/// An error of a close.
+#[derive(Debug, thiserror::Error)]
+pub enum CloseError {
+    /// The shard did not close the org: it holds the org until a later close or its end.
+    #[error("the shard did not close the org: {0}")]
+    Shard(ShardRefusal),
+    /// The org closed, but its directory cannot be given back to the router's uid: the slot stays taken.
+    #[error("the directory of the org cannot be given back: {0}")]
+    GiveBack(PrivError),
+    /// The task of the close stopped before its end (the router stops).
+    #[error("the close stopped: {0}")]
+    Stopped(String),
+}
+
+/// An open org: its shard and the use of its build. A clone of the `Arc` lives in each request in flight.
+pub struct OpenOrg {
+    slug: String,
+    id: String,
+    handle: ShardHandle,
+    _build: BuildInUse,
+}
+
+impl std::fmt::Debug for OpenOrg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenOrg").field("slug", &self.slug).field("shard", &self.handle.name).finish_non_exhaustive()
+    }
+}
+
+impl OpenOrg {
+    /// The slug of the org.
+    #[must_use]
+    pub fn slug(&self) -> &str {
+        &self.slug
+    }
+
+    /// The shard that serves the org.
+    #[must_use]
+    pub fn shard(&self) -> &ShardHandle {
+        &self.handle
+    }
+}
+
+/// A request in flight to an open org (checklist 2): the count of the org went up under the lock of its state before
+/// [`Lifecycle::get`] gave it, and goes down at its drop.
+#[derive(Debug)]
+pub struct OrgRequest {
+    entry: Arc<Entry>,
+    open: Arc<OpenOrg>,
+}
+
+impl std::ops::Deref for OrgRequest {
+    type Target = OpenOrg;
+
+    fn deref(&self) -> &OpenOrg {
+        &self.open
+    }
+}
+
+impl Drop for OrgRequest {
+    fn drop(&mut self) {
+        let mut state = self.entry.state();
+        state.requests = state.requests.saturating_sub(1);
+    }
+}
+
+/// An event of the lifecycle, for the tests: only a build with the feature `test-support` sends them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifeEvent {
+    /// The open of the org waits for one of the `shards.maxOpens` places.
+    WaitingForPlace {
+        /// The org.
+        slug: String,
+    },
+    /// A try of the open of the org picked the shard `generation` and waits at the give gate.
+    BeforeGive {
+        /// The org.
+        slug: String,
+        /// The generation of the picked shard.
+        generation: u64,
+    },
+    /// The org left its shard (a close, or the end of the shard), and its directory went back (or not).
+    Released {
+        /// The org.
+        slug: String,
+        /// True when the directory went back to the router's uid.
+        given_back: bool,
+    },
+}
+
+/// The route of an org, inside the lifecycle.
+#[derive(Debug)]
+enum Route {
+    Closed,
+    /// The open of this attempt waits for the org lock or runs.
+    Opening(u64),
+    Open(Arc<OpenOrg>),
+    Closing,
+    Busy,
+}
+
+/// The state of an org behind its short lock.
+#[derive(Debug)]
+struct EntryState {
+    route: Route,
+    /// The number of the last open attempt.
+    attempt: u64,
+    /// The error of the last failed attempt: each waiter of that attempt gets it.
+    failed: Option<(u64, GetError)>,
+    /// The requests in flight.
+    requests: usize,
+}
+
+/// One org of the lifecycle.
+#[derive(Debug)]
+struct Entry {
+    slug: String,
+    /// The org lock.
+    lock: tokio::sync::Mutex<()>,
+    state: Mutex<EntryState>,
+    /// A new value after each change of the route.
+    changed: watch::Sender<u64>,
+    /// The requests that wait for this org.
+    waiting: watch::Sender<usize>,
+}
+
+impl Entry {
+    fn state(&self) -> MutexGuard<'_, EntryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the route, and wakes each waiter.
+    fn set(&self, route: Route) {
+        self.state().route = route;
+        self.changed.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Sets the route `Closed` after the failed attempt `attempt`, and wakes each waiter with `error`.
+    fn fail(&self, attempt: u64, error: GetError) {
+        {
+            let mut state = self.state();
+            state.route = Route::Closed;
+            state.failed = Some((attempt, error));
+        }
+        self.changed.send_modify(|count| *count = count.wrapping_add(1));
+    }
+}
+
+/// The place of a waiting request: its drop gives the place back.
+struct WaitPlace {
+    inner: Arc<Inner>,
+    entry: Arc<Entry>,
+}
+
+impl Drop for WaitPlace {
+    fn drop(&mut self) {
+        self.entry.waiting.send_modify(|count| *count = count.saturating_sub(1));
+        self.inner.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The result of one try of an open in one shard.
+enum Tried {
+    Opened,
+    /// The shard was full, or ended before the directory went to it: the next shard.
+    Next,
+    Failed(GetError),
+}
+
+/// What the lifecycle shares.
+struct Inner {
+    settings: Arc<RouterSettings>,
+    store: Store,
+    placement: Placement,
+    builds: Builds,
+    privileged: Arc<Privileged>,
+    shards: Shards,
+    timer: Arc<dyn Timer>,
+    entries: Mutex<HashMap<String, Arc<Entry>>>,
+    /// The places of the opens (`shards.maxOpens`).
+    opens: Arc<Semaphore>,
+    /// The requests that wait for an open, in all.
+    waiting: AtomicUsize,
+    #[cfg(feature = "test-support")]
+    events: tokio::sync::broadcast::Sender<LifeEvent>,
+    /// When set, each try of an open waits for one permit of this gate after its shard was picked and before the
+    /// directory goes to it (a test seam of I2).
+    #[cfg(feature = "test-support")]
+    give_gate: Mutex<Option<Arc<Semaphore>>>,
+}
+
+/// The open and the close of the orgs of a router. A clone shares them.
+#[derive(Clone)]
+pub struct Lifecycle {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Lifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lifecycle").finish_non_exhaustive()
+    }
+}
+
+/// True when a request may reach the org of `row`: `active`, not hidden, not purged (ruling 13).
+fn routable(row: &OrgRow) -> bool {
+    row.status == OrgStatus::Active && !row.hidden && !row.purged
+}
+
+/// The code of a refusal of a shard.
+fn code_of(answer: &Result<(), ShardRefusal>) -> Option<&str> {
+    answer.as_ref().err().and_then(ShardRefusal::code)
+}
+
+impl Lifecycle {
+    /// The lifecycle of the orgs of the router of `settings`.
+    #[must_use]
+    pub fn new(
+        settings: Arc<RouterSettings>,
+        store: Store,
+        placement: Placement,
+        builds: Builds,
+        privileged: Arc<Privileged>,
+        shards: Shards,
+        timer: Arc<dyn Timer>,
+    ) -> Lifecycle {
+        let opens = Arc::new(Semaphore::new(settings.shards.max_opens));
+        let inner = Inner {
+            settings,
+            store,
+            placement,
+            builds,
+            privileged,
+            shards,
+            timer,
+            entries: Mutex::new(HashMap::new()),
+            opens,
+            waiting: AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
+            events: tokio::sync::broadcast::channel(4096).0,
+            #[cfg(feature = "test-support")]
+            give_gate: Mutex::new(None),
+        };
+        let inner = Arc::new(inner);
+        // A weak link: the placement lives in `Inner`, so a strong one would keep `Inner` alive for ever.
+        let weak = Arc::downgrade(&inner);
+        inner.placement.on_shard_end(Arc::new(move |handle: ShardHandle, orgs: Vec<String>| {
+            let Some(inner) = weak.upgrade() else { return };
+            for slug in orgs {
+                let (inner, handle) = (Arc::clone(&inner), handle.clone());
+                ferrobase_spawn::spawn(async move {
+                    let entry = inner.entry(&slug);
+                    let _org = entry.lock.lock().await;
+                    inner.end_in_shard(&entry, &handle).await;
+                });
+            }
+        }));
+        Lifecycle { inner }
+    }
+
+    /// Sets the give gate (a test seam of I2): each try of an open sends [`LifeEvent::BeforeGive`] after its shard was
+    /// picked, then waits for one permit before the directory goes to the shard.
+    #[cfg(feature = "test-support")]
+    pub fn give_gate(&self, gate: Arc<Semaphore>) {
+        *self.inner.give_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    /// The events of the lifecycle (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn events(&self) -> tokio::sync::broadcast::Receiver<LifeEvent> {
+        self.inner.events.subscribe()
+    }
+
+    /// Ends when at least `n` requests wait for the org `slug` (a test seam).
+    #[cfg(feature = "test-support")]
+    pub async fn waiting(&self, slug: &str, n: usize) {
+        let mut waiting = self.inner.entry(slug).waiting.subscribe();
+        // The entry lives as long as the lifecycle.
+        let _ = waiting.wait_for(|count| *count >= n).await;
+    }
+
+    /// The route state of the org `slug`.
+    #[must_use]
+    pub fn route_state(&self, slug: &str) -> RouteState {
+        let Some(entry) = self.inner.entries().get(slug).cloned() else { return RouteState::Closed };
+        let state = entry.state();
+        match &state.route {
+            Route::Closed => RouteState::Closed,
+            Route::Opening(_) => RouteState::Opening,
+            Route::Open(open) => RouteState::Open(Box::new(open.handle.clone())),
+            Route::Closing => RouteState::Closing,
+            Route::Busy => RouteState::Busy,
+        }
+    }
+
+    /// The open org `slug` for one request, after its open when it is closed (ruling 11). The wait has no bound; a
+    /// caller that goes away does not stop the open.
+    ///
+    /// # Errors
+    ///
+    /// [`GetError::Unknown`] for an org that is not `active`, is hidden or does not exist; [`GetError::Unavailable`]
+    /// when the open failed, cannot run now, or too many requests wait.
+    pub async fn get(&self, slug: &str) -> Result<OrgRequest, GetError> {
+        let row = match self.inner.store.org_by_slug(slug).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(GetError::Unknown),
+            Err(error) => {
+                tracing::error!(org = %slug, error = %error, "the store cannot read an org for a request");
+                return Err(unavailable());
+            }
+        };
+        if !routable(&row) {
+            return Err(GetError::Unknown);
+        }
+        let entry = self.inner.entry(slug);
+        let mut changed = entry.changed.subscribe();
+        let mut place: Option<WaitPlace> = None;
+        let mut seen: Option<u64> = None;
+        loop {
+            changed.borrow_and_update();
+            let start = {
+                let mut guard = entry.state();
+                let state = &mut *guard;
+                match &state.route {
+                    Route::Open(open) if !open.handle.has_ended() => {
+                        let open = Arc::clone(open);
+                        state.requests += 1;
+                        return Ok(OrgRequest { entry: Arc::clone(&entry), open });
+                    }
+                    // The shard ended: the end hook closes the org under its lock, then the request opens it again.
+                    Route::Open(_) => {
+                        if place.is_none() {
+                            place.replace(self.inner.wait_place(&entry)?);
+                        }
+                        None
+                    }
+                    Route::Busy => return Err(unavailable()),
+                    Route::Closed => {
+                        if let (Some(seen), Some((attempt, error))) = (seen, &state.failed)
+                            && *attempt == seen
+                        {
+                            return Err(error.clone());
+                        }
+                        if place.is_none() {
+                            place.replace(self.inner.wait_place(&entry)?);
+                        }
+                        state.attempt = state.attempt.wrapping_add(1);
+                        let attempt = state.attempt;
+                        state.route = Route::Opening(attempt);
+                        seen = Some(attempt);
+                        Some(attempt)
+                    }
+                    Route::Opening(attempt) => {
+                        seen = Some(*attempt);
+                        if place.is_none() {
+                            place.replace(self.inner.wait_place(&entry)?);
+                        }
+                        None
+                    }
+                    Route::Closing => {
+                        if place.is_none() {
+                            place.replace(self.inner.wait_place(&entry)?);
+                        }
+                        None
+                    }
+                }
+            };
+            if let Some(attempt) = start {
+                ferrobase_spawn::spawn(run_open(Arc::clone(&self.inner), Arc::clone(&entry), attempt));
+            }
+            if changed.changed().await.is_err() {
+                return Err(unavailable());
+            }
+        }
+    }
+
+    /// [`Lifecycle::get`] that waits at most `wait` on the router's timer: then it gives [`GetError::Starting`], and the
+    /// open goes on (ruling 12).
+    ///
+    /// # Errors
+    ///
+    /// As [`Lifecycle::get`], and [`GetError::Starting`].
+    pub async fn get_within(&self, slug: &str, wait: Duration) -> Result<OrgRequest, GetError> {
+        let bound = self.inner.timer.sleep(wait);
+        tokio::select! {
+            biased;
+            got = self.get(slug) => got,
+            () = bound => Err(GetError::Starting),
+        }
+    }
+
+    /// Closes the org `slug` with the drain [`DRAIN`], also when requests are in flight, and gives its directory back
+    /// to the router's uid. True when an org was closed.
+    ///
+    /// # Errors
+    ///
+    /// A [`CloseError`].
+    pub async fn close(&self, slug: &str) -> Result<bool, CloseError> {
+        self.close_on_task(slug, false).await
+    }
+
+    /// The close of `slug` on its own task, under the org lock: the caller waits for it, and a caller that goes away
+    /// does not stop it half way (I1).
+    async fn close_on_task(&self, slug: &str, idle_only: bool) -> Result<bool, CloseError> {
+        let (inner, slug) = (Arc::clone(&self.inner), slug.to_string());
+        let task = ferrobase_spawn::spawn(async move {
+            let entry = inner.entry(&slug);
+            let _org = entry.lock.lock().await;
+            inner.close_locked(&entry, idle_only).await
+        });
+        task.await.map_err(|error| CloseError::Stopped(error.to_string()))?
+    }
+
+    /// Closes the org `slug` as [`Lifecycle::close`] does, only when no request is in flight: the count is read under
+    /// the org lock (checklist 2). True when it closed.
+    ///
+    /// # Errors
+    ///
+    /// A [`CloseError`].
+    pub async fn park(&self, slug: &str) -> Result<bool, CloseError> {
+        self.close_on_task(slug, true).await
+    }
+
+    /// The hook of `org plan --now` (ruling 7), on its own task (I1): under the org lock it closes the org, builds it
+    /// with its new plan, and opens it. While it builds, a request gets [`GetError::Unavailable`].
+    async fn plan_now(&self, org: &OrgRow) -> Result<(), HookError> {
+        let (inner, slug) = (Arc::clone(&self.inner), org.slug.clone());
+        let task = ferrobase_spawn::spawn(async move { inner.plan_now(&slug).await });
+        task.await.map_err(|error| HookError(format!("the plan change stopped: {error}")))?
+    }
+}
+
+impl AdminHooks for Lifecycle {
+    fn on_suspend<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        Box::pin(async move { self.close(&org.slug).await.map(|_| ()).map_err(|error| HookError(error.to_string())) })
+    }
+
+    fn on_delete<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        Box::pin(async move { self.close(&org.slug).await.map(|_| ()).map_err(|error| HookError(error.to_string())) })
+    }
+
+    fn on_purge<'a>(&'a self, _org: &'a OrgRow) -> HookFuture<'a> {
+        // Task 9 deletes the directory; an archived org is closed already (its delete closed it).
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        Box::pin(self.plan_now(org))
+    }
+}
+
+/// The task of one open attempt (checklist 3): it runs to its end also when each caller went away.
+async fn run_open(inner: Arc<Inner>, entry: Arc<Entry>, attempt: u64) {
+    let _org = entry.lock.lock().await;
+    // A hook that held the org lock can have changed the route (a plan change opens the org itself).
+    if !matches!(entry.state().route, Route::Opening(current) if current == attempt) {
+        return;
+    }
+    match inner.open_locked(&entry).await {
+        Ok(open) => inner.set_open(&entry, open),
+        Err(error) => entry.fail(attempt, error),
+    }
+}
+
+impl Inner {
+    /// The plan change of `slug` (see [`Lifecycle`]'s hook `on_plan_now`).
+    async fn plan_now(self: &Arc<Self>, slug: &str) -> Result<(), HookError> {
+        let entry = self.entry(slug);
+        let _org = entry.lock.lock().await;
+        self.close_locked(&entry, false).await.map_err(|error| HookError(error.to_string()))?;
+        entry.set(Route::Busy);
+        let built = async {
+            let row = self
+                .store
+                .org_by_slug(slug)
+                .await
+                .map_err(|error| HookError(error.to_string()))?
+                .ok_or_else(|| HookError("the org has no row".to_string()))?;
+            let app_dir = self.settings.app_dirs.get(&row.app).ok_or_else(|| HookError(format!("router.toml has no app {}", row.app)))?;
+            self.builds.build_for(&row, app_dir).await.map_err(|error| HookError(format!("the build failed: {}", error.code())))
+        }
+        .await;
+        let opened = match built {
+            Ok(_) => self.open_locked(&entry).await.map_err(|error| HookError(format!("the open failed: {error}"))),
+            Err(error) => Err(error),
+        };
+        match opened {
+            Ok(open) => {
+                self.set_open(&entry, open);
+                Ok(())
+            }
+            Err(error) => {
+                entry.set(Route::Closed);
+                Err(error)
+            }
+        }
+    }
+
+    /// The shard `handle` ended while the table had it hold the org of `entry`; the caller holds the org lock. An open
+    /// route of that shard becomes `Closed`, the directory goes back to the router's uid, and the table drops the org
+    /// (I3). A path that released the org first (a close, a failed open) leaves nothing to do here.
+    async fn end_in_shard(&self, entry: &Entry, handle: &ShardHandle) {
+        let slug = entry.slug.as_str();
+        if !self.placement.holds(slug, handle.generation) {
+            return;
+        }
+        let crashed_open = {
+            let state = entry.state();
+            match &state.route {
+                Route::Open(open) if open.handle.generation == handle.generation => Some(open.id.clone()),
+                _ => None,
+            }
+        };
+        if crashed_open.is_some() {
+            tracing::warn!(org = %slug, shard = %handle.name, "the shard of an open org ended; the org is closed");
+            entry.set(Route::Closed);
+        } else {
+            tracing::warn!(org = %slug, shard = %handle.name, "a shard that still held the org ended; its directory goes back");
+        }
+        // A failed give back has its line and keeps the slot taken.
+        let _ = self.release(slug, handle).await;
+        if let Some(id) = crashed_open {
+            self.event(&id, "crash", Some(&handle.name)).await;
+        }
+    }
+    fn entries(&self) -> MutexGuard<'_, HashMap<String, Arc<Entry>>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The entry of `slug`, made when absent.
+    fn entry(&self, slug: &str) -> Arc<Entry> {
+        let mut entries = self.entries();
+        let entry = entries.entry(slug.to_string()).or_insert_with(|| {
+            Arc::new(Entry {
+                slug: slug.to_string(),
+                lock: tokio::sync::Mutex::new(()),
+                state: Mutex::new(EntryState { route: Route::Closed, attempt: 0, failed: None, requests: 0 }),
+                changed: watch::channel(0).0,
+                waiting: watch::channel(0).0,
+            })
+        });
+        Arc::clone(entry)
+    }
+
+    /// A place for a request that waits for `entry` (ruling 11): at most [`MAX_WAITING_PER_ORG`] for one org and
+    /// [`MAX_WAITING`] in all.
+    fn wait_place(self: &Arc<Self>, entry: &Arc<Entry>) -> Result<WaitPlace, GetError> {
+        if *entry.waiting.borrow() >= MAX_WAITING_PER_ORG {
+            return Err(unavailable());
+        }
+        let taken = self.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| (count < MAX_WAITING).then_some(count + 1));
+        if taken.is_err() {
+            return Err(unavailable());
+        }
+        entry.waiting.send_modify(|count| *count += 1);
+        Ok(WaitPlace { inner: Arc::clone(self), entry: Arc::clone(entry) })
+    }
+
+    /// Sends a test event (none in production).
+    fn emit(&self, event: impl FnOnce() -> LifeEvent) {
+        #[cfg(feature = "test-support")]
+        let _ = self.events.send(event());
+        #[cfg(not(feature = "test-support"))]
+        let _ = event;
+    }
+
+    /// Records an event of the org `id` in the store; a failure is one `warn` line.
+    async fn event(&self, id: &str, kind: &str, detail: Option<&str>) {
+        if let Err(error) = self.store.add_event(id, kind, self.timer.now_ms(), detail).await {
+            tracing::warn!(kind, error = %error, "an event of an org cannot be recorded");
+        }
+    }
+
+    /// Sets the route of `entry` to `open`. The end of its shard reaches [`Inner::end_in_shard`] through the end hook of
+    /// the placement, which holds the org until its close.
+    fn set_open(&self, entry: &Entry, open: OpenParts) {
+        let OpenParts { id, handle, build } = open;
+        let open = Arc::new(OpenOrg { slug: entry.slug.clone(), id, handle, _build: build });
+        {
+            let mut state = entry.state();
+            state.failed = None;
+        }
+        entry.set(Route::Open(open));
+    }
+
+    /// The open of the org of `entry`; the caller holds the org lock.
+    async fn open_locked(&self, entry: &Entry) -> Result<OpenParts, GetError> {
+        let slug = entry.slug.as_str();
+        let row = match self.store.org_by_slug(slug).await {
+            Ok(Some(row)) if routable(&row) => row,
+            Ok(_) => return Err(GetError::Unknown),
+            Err(error) => {
+                tracing::error!(org = %slug, error = %error, "the store cannot read an org for its open");
+                return Err(unavailable());
+            }
+        };
+        let (Some(plan), Some(app_dir)) = (self.settings.plans.get(&row.plan), self.settings.app_dirs.get(&row.app)) else {
+            tracing::error!(org = %slug, plan = %row.plan, app = %row.app, "router.toml has no plan or no app of the org; it does not open");
+            return Err(unavailable());
+        };
+        let Some(key) = row.build_key.as_deref().and_then(BuildKey::parse) else {
+            tracing::warn!(org = %slug, "the org has no valid build; a request does not start one, so it does not open");
+            return Err(unavailable());
+        };
+        // A back-off also stops the close of a shard that refused it (M6): no new close with its drain at each request.
+        if let Some(left) = self.placement.backing_off(slug) {
+            tracing::info!(org = %slug, retry_after_ms = left.as_millis(), "the org backs off; it does not open now");
+            return Err(GetError::Unavailable { retry_after: left.max(Duration::from_secs(1)) });
+        }
+        self.free_holder(slug).await?;
+        let contents = self.write_files(&row, plan.clone()).await?;
+        let _place = self.open_place(slug).await;
+        let build = self.builds.in_use(&key).map_err(|error| {
+            tracing::warn!(org = %slug, build = %key, error = %error, "the build of the org is deleted now; it does not open");
+            unavailable()
+        })?;
+        let body = OpenBody {
+            org: slug.to_string(),
+            app_dir: app_dir.clone(),
+            data: self.org_dir(slug).join("data"),
+            prebuilt: self.settings.root.join("builds").join(key.as_str()),
+            set: contents.set,
+            env_file: runtime_dir(&self.settings.root, slug).join(ENV_FILE),
+        };
+        // Each `full` answer marks one more shard full; a new shard counts against `shards.max`, so the tries end.
+        for _ in 0..=self.settings.shards.max {
+            let handle = self.placement.shard_for(&row, plan).await.map_err(|error| self.place_error(slug, &error))?;
+            match self.try_open(&handle, &body).await {
+                Tried::Opened => {
+                    self.placement.opened(slug);
+                    self.event(&row.id, "open", Some(&handle.name)).await;
+                    return Ok(OpenParts { id: row.id, handle, build });
+                }
+                Tried::Next => {}
+                Tried::Failed(error) => return Err(error),
+            }
+        }
+        tracing::error!(org = %slug, "each shard that the org tried was full or ended; it does not open");
+        Err(unavailable())
+    }
+
+    /// The directory `orgs/<slug>/`.
+    fn org_dir(&self, slug: &str) -> PathBuf {
+        self.settings.root.join("orgs").join(slug)
+    }
+
+    /// Checks that the build of the org has the hash of its org files, then writes the files only when the files on
+    /// disk differ (M5): an outside request writes nothing to the disk when nothing changed, and a stale build writes
+    /// nothing.
+    async fn write_files(&self, row: &OrgRow, plan: crate::settings::PlanSettings) -> Result<OrgFilesContents, GetError> {
+        let (owned, settings) = (row.clone(), Arc::clone(&self.settings));
+        let expected = row.inputs_hash.clone();
+        let written = ferrobase_spawn::spawn_blocking(move || -> Result<Option<OrgFilesContents>, OrgFilesError> {
+            let contents = OrgFiles::contents(&owned, &plan, &settings)?;
+            if expected.as_deref() != Some(OrgFiles::hash_contents(&contents).0.as_str()) {
+                return Ok(None);
+            }
+            OrgFiles::write_if_changed(&owned, &settings, &contents)?;
+            Ok(Some(contents))
+        })
+        .await;
+        match written {
+            Ok(Ok(Some(contents))) => Ok(contents),
+            Ok(Ok(None)) => {
+                tracing::warn!(org = %row.slug, "the build of the org is older than its org files; a request does not start a build, so it does not open");
+                Err(unavailable())
+            }
+            Ok(Err(error)) => {
+                tracing::error!(org = %row.slug, error = %error, "the org files cannot be written; the org does not open");
+                Err(unavailable())
+            }
+            Err(error) => {
+                tracing::error!(org = %row.slug, error = %error, "the write of the org files stopped; the org does not open");
+                Err(unavailable())
+            }
+        }
+    }
+
+    /// One of the `shards.maxOpens` places (checklist 27).
+    async fn open_place(&self, slug: &str) -> Option<OwnedSemaphorePermit> {
+        if let Ok(permit) = Arc::clone(&self.opens).try_acquire_owned() {
+            return Some(permit);
+        }
+        self.emit(|| LifeEvent::WaitingForPlace { slug: slug.to_string() });
+        // The semaphore is never closed.
+        Arc::clone(&self.opens).acquire_owned().await.ok()
+    }
+
+    /// The answer of a request for an error of the placement of `slug`.
+    fn place_error(&self, slug: &str, error: &PlaceError) -> GetError {
+        match error {
+            PlaceError::BackOff { retry_after } => {
+                tracing::info!(org = %slug, retry_after_ms = retry_after.as_millis(), "the org backs off; it does not open now");
+                GetError::Unavailable { retry_after: (*retry_after).max(Duration::from_secs(1)) }
+            }
+            other => {
+                tracing::error!(org = %slug, error = %other, "the org has no shard; it does not open");
+                unavailable()
+            }
+        }
+    }
+
+    /// Gives the directory of `slug` to the shard `handle` and opens the org there.
+    async fn try_open(&self, handle: &ShardHandle, body: &OpenBody) -> Tried {
+        let slug = body.org.as_str();
+        let generation = handle.generation;
+        #[cfg(feature = "test-support")]
+        self.wait_give_gate(slug, generation).await;
+        // The lend checks, under the lock of the table of the shards, that this shard still runs: a slot whose shard
+        // ended can be free or a newer shard's, and the directory must never go to it (I2).
+        if let Err(error) = self.shards.lend_slot(handle) {
+            tracing::info!(org = %slug, shard = %handle.name, error = %error, "the shard ended before the org went to it; the org tries another shard");
+            self.placement.gone(slug, generation);
+            return Tried::Next;
+        }
+        if let Err(error) = self.privileged.give(GiveTarget::Org(slug.to_string()), handle.slot.map_or(Owner::Router, Slot::owner)).await {
+            let back = self.give_back(slug, handle.slot).await;
+            tracing::error!(org = %slug, shard = %handle.name, error = %error, given_back = back.is_ok(), "the directory of the org cannot be given to its shard; the org does not open");
+            self.placement.release(slug, generation);
+            self.placement.failed(slug);
+            return Tried::Failed(unavailable());
+        }
+        let client = handle.client(Arc::clone(&self.timer));
+        let answer = tokio::select! {
+            biased;
+            _ = handle.ended() => None,
+            answer = client.open(body) => Some(answer),
+        };
+        let Some(answer) = answer else {
+            tracing::warn!(org = %slug, shard = %handle.name, "the shard ended while the org opened");
+            self.leave(slug, handle).await;
+            self.placement.failed(slug);
+            return Tried::Failed(unavailable());
+        };
+        match code_of(&answer) {
+            None if answer.is_ok() => Tried::Opened,
+            Some(ALREADY_OPEN) => Tried::Opened,
+            // A shard of a plan that does not share can be full too (its memory): then a new shard of its own (M1).
+            Some(code) if FULL_CODES.contains(&code) => {
+                tracing::info!(org = %slug, shard = %handle.name, code, "the shard is full; the org tries another shard");
+                // A failure has its line; the slot stays taken.
+                let _ = self.give_back_logged(slug, handle).await;
+                // A full shard of its own that holds no org is of no use: its stop frees its slot.
+                if let Some(unused) = self.placement.full(slug, generation) {
+                    self.shards.stop(&unused).await;
+                }
+                Tried::Next
+            }
+            Some(OPEN_FAILED) => {
+                tracing::error!(org = %slug, shard = %handle.name, "the shard did not open the org (open_failed); that shard is excluded for the org");
+                // A failure has its line; the slot stays taken.
+                let _ = self.give_back_logged(slug, handle).await;
+                self.placement.open_failed(slug, generation);
+                Tried::Failed(unavailable())
+            }
+            Some(code) => {
+                tracing::error!(org = %slug, shard = %handle.name, code, "the shard refused the open of the org");
+                self.leave(slug, handle).await;
+                self.placement.failed(slug);
+                Tried::Failed(unavailable())
+            }
+            None => {
+                // No answer: the open can still succeed in the shard, so the shard holds the org (and its directory)
+                // until a close or its end says otherwise (checklist 4).
+                let error = answer.as_ref().err().map(ToString::to_string).unwrap_or_default();
+                tracing::error!(org = %slug, shard = %handle.name, error = %error, "the open of the org has no answer; the shard holds the org until a close");
+                self.placement.failed(slug);
+                Tried::Failed(unavailable())
+            }
+        }
+    }
+
+    /// The org `slug` left the shard `handle` (with no event): its directory goes back, and the table drops it.
+    async fn leave(&self, slug: &str, handle: &ShardHandle) {
+        // A failure has its line; the slot stays taken.
+        let _ = self.give_back_logged(slug, handle).await;
+        self.placement.release(slug, handle.generation);
+    }
+
+    /// Gives the directory of `slug` back from `handle`, with one `error` line when it fails.
+    async fn give_back_logged(&self, slug: &str, handle: &ShardHandle) -> Result<(), PrivError> {
+        let back = self.give_back(slug, handle.slot).await;
+        if let Err(error) = &back {
+            tracing::error!(org = %slug, shard = %handle.name, error = %error, "the directory of the org cannot be given back to the router; the slot stays taken");
+        }
+        back
+    }
+
+    /// Gives the directory of `slug` back to the router's uid; after it the slot no longer holds it (checklist 8). A
+    /// failure keeps the slot taken.
+    async fn give_back(&self, slug: &str, slot: Option<Slot>) -> Result<(), PrivError> {
+        self.privileged.give(GiveTarget::Org(slug.to_string()), Owner::Router).await?;
+        if let Some(slot) = slot {
+            self.shards.job_slot_returned(slot);
+        }
+        Ok(())
+    }
+
+    /// The org left the shard `handle`: its directory goes back, the table drops it, and a test event goes out.
+    async fn release(&self, slug: &str, handle: &ShardHandle) -> Result<(), PrivError> {
+        let back = self.give_back_logged(slug, handle).await;
+        self.placement.release(slug, handle.generation);
+        let given_back = back.is_ok();
+        self.emit(|| LifeEvent::Released { slug: slug.to_string(), given_back });
+        back
+    }
+
+    /// Closes the org of `entry` in a shard that holds it with no open route (a close or an open that had no answer).
+    async fn free_holder(&self, slug: &str) -> Result<(), GetError> {
+        let Some(holder) = self.placement.holder(slug) else { return Ok(()) };
+        match self.close_in(slug, &holder).await {
+            Ok(()) => {
+                // A failed give back has its line and keeps the slot taken; the org can still open elsewhere: the
+                // walk of the next give takes a directory of a uid of the range.
+                let _ = self.release(slug, &holder).await;
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(org = %slug, shard = %holder.name, error = %error, "a shard still holds the org and did not close it; the org does not open in another shard");
+                // A refused close counts as a failure: the org backs off, so each request does not send a new close (M6).
+                self.placement.failed(slug);
+                Err(unavailable())
+            }
+        }
+    }
+
+    /// Waits at the give gate when a test set one (a test seam of I2).
+    #[cfg(feature = "test-support")]
+    async fn wait_give_gate(&self, slug: &str, generation: u64) {
+        let gate = self.give_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(gate) = gate {
+            self.emit(|| LifeEvent::BeforeGive { slug: slug.to_string(), generation });
+            // The test never closes the gate; a closed gate lets the try go on.
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    /// `POST /shard/close` of `slug` in `handle`: `not_open` and the end of the shard are a close too.
+    async fn close_in(&self, slug: &str, handle: &ShardHandle) -> Result<(), ShardRefusal> {
+        let client = handle.client(Arc::clone(&self.timer));
+        let answer = tokio::select! {
+            biased;
+            _ = handle.ended() => Ok(()),
+            answer = client.close(slug, DRAIN) => answer,
+        };
+        match answer {
+            Err(error) if error.code() != Some(NOT_OPEN) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// The close of the org of `entry`; the caller holds the org lock. With `idle_only`, an org with a request in flight
+    /// stays open. True when an org closed.
+    async fn close_locked(&self, entry: &Entry, idle_only: bool) -> Result<bool, CloseError> {
+        let slug = entry.slug.as_str();
+        let open = {
+            let mut guard = entry.state();
+            let state = &mut *guard;
+            match &state.route {
+                Route::Open(open) if !(idle_only && state.requests > 0) => {
+                    let open = Arc::clone(open);
+                    state.route = Route::Closing;
+                    Some(open)
+                }
+                Route::Open(_) => return Ok(false),
+                _ => None,
+            }
+        };
+        entry.changed.send_modify(|count| *count = count.wrapping_add(1));
+        let Some(open) = open else {
+            // No open route; a shard can hold the org after a close that failed.
+            let Some(holder) = self.placement.holder(slug) else { return Ok(false) };
+            if let Err(error) = self.close_in(slug, &holder).await {
+                self.placement.failed(slug);
+                return Err(CloseError::Shard(error));
+            }
+            return self.closed(slug, &holder).await.map(|()| true);
+        };
+        let closed = self.close_in(slug, &open.handle).await;
+        entry.set(Route::Closed);
+        match closed {
+            Ok(()) => {
+                self.event(&open.id, "close", Some(&open.handle.name)).await;
+                self.closed(slug, &open.handle).await.map(|()| true)
+            }
+            Err(error) => {
+                tracing::error!(org = %slug, shard = %open.handle.name, error = %error, "the shard did not close the org; it holds the org until a later close or its end");
+                // A refused close counts as a failure of the org (M6).
+                self.placement.failed(slug);
+                Err(CloseError::Shard(error))
+            }
+        }
+    }
+
+    /// After a close in `handle`: the directory goes back and the table drops the org.
+    async fn closed(&self, slug: &str, handle: &ShardHandle) -> Result<(), CloseError> {
+        self.release(slug, handle).await.map_err(CloseError::GiveBack)
+    }
+}
+
+/// What an open gives to [`Inner::set_open`].
+struct OpenParts {
+    id: String,
+    handle: ShardHandle,
+    build: BuildInUse,
+}

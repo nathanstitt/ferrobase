@@ -44,9 +44,11 @@ use tokio::{
 };
 
 use crate::{
-    common::{MINIMAL, copy_bin, ferrobase_bin, private_dir, private_dir_in},
+    common::{MINIMAL, copy_bin, fake_bin, ferrobase_bin, private_dir, private_dir_in},
     helper::{Conn, code},
-    root_harness::{PROXY_ENV, PROXY_READY, PROXY_TEST, SHARDS_ENV, SHARDS_TEST},
+    root_harness::{
+        FAKE_SHARD_ENV, FAKE_SHARD_TEST, LIFECYCLE_ENV, LIFECYCLE_TEST, PROXY_ENV, PROXY_READY, PROXY_TEST, SHARDS_ENV, SHARDS_TEST,
+    },
 };
 
 /// The uid that the router of RU5 compares its peers with: no passwd entry is needed.
@@ -161,8 +163,19 @@ fn limits() -> Option<Limits> {
 }
 
 impl RootHelper {
-    /// Starts the helper and waits until it serves.
+    /// Starts the helper with a copy of the workspace's `ferrobase` and waits until it serves.
     async fn start() -> RootHelper {
+        RootHelper::start_with(|bin_dir| {
+            let bin = bin_dir.join("ferrobase");
+            copy_bin(&ferrobase_bin(), &bin, "755");
+            bin
+        })
+        .await
+    }
+
+    /// Starts the helper with the binary that `install` puts into the directory of root `bin/` (mode 0755), and waits
+    /// until it serves.
+    async fn start_with(install: impl FnOnce(&Path) -> PathBuf) -> RootHelper {
         assert_eq!(nix::unistd::geteuid().as_raw(), 0, "the root tests run as root");
         let parent = private_dir_in(Path::new("/run"));
         // The uids of the range and the router's uid go through this directory to the binary and the root.
@@ -170,8 +183,7 @@ impl RootHelper {
         let bin_dir = parent.path().join("bin");
         std::fs::create_dir(&bin_dir).unwrap();
         std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bin = bin_dir.join("ferrobase");
-        copy_bin(&ferrobase_bin(), &bin, "755");
+        let bin = install(&bin_dir);
         let root = parent.path().join("root");
         let cgroup = test_cgroup(parent.path());
         let args = HelperArgs {
@@ -615,4 +627,159 @@ async fn ru4_a_give_during_a_swap_changes_no_file_outside_the_tree() {
     chown(&outside.join("f"), ROUTER_UID, ROUTER_GID);
     let given = control.ask(json!({"op": "give", "target": GiveTarget::Org("c".into()), "to": Owner::Slot(1)})).await;
     assert_eq!(given["answer"], "given", "{given}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The open and the close of `Lifecycle` with a real helper (Task 6: RU2, RU3).
+
+/// The fake `ferrobase` of RU2 and RU3 (`shard` only): it starts the fake shard child of `tests/root_harness.rs` (the
+/// test binary `EXE`) with the slot's uid, waits until it bound the three sockets, then writes the ready line and waits
+/// for the child. The helper starts it with no `PATH`, so each program has its full path.
+const FAKE_SHARD: &str = r#"fifo="$3.bound"
+/usr/bin/mkfifo -m 600 "$fifo" || exit 1
+FAKE_ENV="$3
+$5
+$7
+$fifo" "EXE" --exact FAKE_TEST --ignored --nocapture --test-threads 1 >/dev/null 2>&1 </dev/null &
+read line < "$fifo"
+/usr/bin/rm -f "$fifo"
+printf '{"event":"ready","configSocket":"%s","httpSocket":"%s","listenSocket":"%s"}\n' "$3" "$5" "$7"
+wait"#;
+
+/// The lifecycle child of RU2 and RU3 with the router's uid, and the lines of its stdout.
+struct LifecycleChild {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl LifecycleChild {
+    /// Starts the helper with the fake `ferrobase` of [`FAKE_SHARD`], writes `router.toml` and `operator.env` (files of
+    /// the router's uid, 0600), makes `orgs/<slug>/data/x` of the router's uid for each slug of `orgs`, and starts the
+    /// lifecycle child.
+    async fn start(orgs: &[&str]) -> (RootHelper, LifecycleChild) {
+        let world = RootHelper::start_with(|bin_dir| {
+            let exe = bin_dir.join("tests");
+            copy_bin(&std::env::current_exe().unwrap(), &exe, "755");
+            let body = FAKE_SHARD
+                .replace("FAKE_ENV", FAKE_SHARD_ENV)
+                .replace("FAKE_TEST", FAKE_SHARD_TEST)
+                .replace("EXE", &exe.display().to_string());
+            let bin = fake_bin(bin_dir, "ferrobase", &body);
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        })
+        .await;
+        let app = world.parent.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = format!(
+            "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[apps]\none = \"{}\"\n\n[plans.solo]\nshared = false\n\n[shards]\ncap = 3\nuidBase = {RANGE_UID}\nuidRange = {RANGE_COUNT}\ncgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 100\n",
+            world.parent.path().join("bin/ferrobase").display(),
+            app.display(),
+            world.cgroup.display()
+        );
+        for (name, content) in [("router.toml", text.as_str()), ("operator.env", "FERROBASE_TEST_VALUE=1\n")] {
+            let path = world.root.join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            chown(&path, ROUTER_UID, ROUTER_GID);
+        }
+        for slug in orgs {
+            let data = world.root.join(format!("orgs/{slug}/data"));
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("x"), "x").unwrap();
+            for (path, _, _) in owners(&world.root.join(format!("orgs/{slug}"))) {
+                chown(&path, ROUTER_UID, ROUTER_GID);
+                let mode = if path.is_dir() { 0o700 } else { 0o600 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", LIFECYCLE_TEST, "--ignored", "--nocapture", "--test-threads", "1"])
+            .env(LIFECYCLE_ENV, format!("{}\n{text}", world.root.display()))
+            .uid(ROUTER_UID)
+            .gid(ROUTER_GID)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        (world, LifecycleChild { child, stdin, lines })
+    }
+
+    /// Sends the command `line` and reads its JSON answer (the test harness of the child writes other lines too).
+    async fn ask(&mut self, line: &str) -> Value {
+        self.stdin.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                let line = self.lines.next_line().await.unwrap().expect("the lifecycle child answers");
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    return value;
+                }
+            }
+        })
+        .await
+        .expect("the lifecycle child answered")
+    }
+
+    /// Opens the org `slug`: the uid of the slot of its shard.
+    async fn open(&mut self, slug: &str) -> u32 {
+        let opened = self.ask(&format!("get {slug}")).await;
+        RANGE_UID + u32::try_from(opened["slot"].as_u64().unwrap_or_else(|| panic!("a slot: {opened}"))).unwrap()
+    }
+}
+
+/// Runs `/bin/sh -c script` with the uid and gid `uid`: the output.
+async fn shell_as(uid: u32, script: &str) -> std::process::Output {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", script]).uid(uid).gid(uid).stdin(std::process::Stdio::null());
+    let output = tokio::process::Command::from(command).kill_on_drop(true).output();
+    tokio::time::timeout(HANG_GUARD, output).await.expect("the shell ended").unwrap()
+}
+
+/// RU2 (ruling 26, checklist 23; the twin: P10 of `tests/open.rs`): `Lifecycle` with the router's uid and a real
+/// helper as root gives the org directory to the shard's uid for the open, and back to the router's uid at the close.
+#[tokio::test]
+#[ignore = "needs root: see the header of tests/root_uid.rs"]
+async fn ru2_the_org_directory_belongs_to_the_shard_uid_while_open() {
+    let (world, mut child) = LifecycleChild::start(&["a"]).await;
+    let org = world.root.join("orgs/a");
+    assert_eq!(child.ask("make a solo 1").await["made"], "a");
+    let slot_uid = child.open("a").await;
+    let found = owners(&org);
+    assert!(found.len() >= 3, "orgs/a, data and data/x: {found:?}");
+    for (path, uid, gid) in found {
+        assert_eq!((uid, gid), (slot_uid, slot_uid), "{}", path.display());
+    }
+    assert_eq!(child.ask("close a").await["closed"], true);
+    for (path, uid, gid) in owners(&org) {
+        assert_eq!((uid, gid), (ROUTER_UID, ROUTER_GID), "{}", path.display());
+    }
+    child.child.kill().await.unwrap();
+}
+
+/// RU3 (checklist 24; the twin: Z4 of `tests/settings.rs` for the modes): with orgs `a` and `b` open in two shards (a
+/// plan that does not share), the uid of the shard of `a` cannot read the data of `b`, and cannot list `builds/`,
+/// `orgs/` or `run/`. The twin: it reads and lists the data of its own org.
+#[tokio::test]
+#[ignore = "needs root: see the header of tests/root_uid.rs"]
+async fn ru3_a_shard_uid_cannot_read_another_org() {
+    let (world, mut child) = LifecycleChild::start(&["a", "b"]).await;
+    assert_eq!(child.ask("make a solo 1").await["made"], "a");
+    assert_eq!(child.ask("make b solo 2").await["made"], "b");
+    let uid_a = child.open("a").await;
+    let uid_b = child.open("b").await;
+    assert_ne!(uid_a, uid_b, "two shards, two slots");
+    let root = world.root.display().to_string();
+    for script in [format!("cat {root}/orgs/b/data/x"), format!("ls {root}/builds"), format!("ls {root}/orgs"), format!("ls {root}/run")] {
+        let refused = shell_as(uid_a, &script).await;
+        assert!(!refused.status.success(), "{script}: {refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Permission denied"), "{script}: {refused:?}");
+    }
+    let own = shell_as(uid_a, &format!("cat {root}/orgs/a/data/x && ls {root}/orgs/a/data")).await;
+    assert!(own.status.success(), "{own:?}");
+    assert_eq!(String::from_utf8_lossy(&own.stdout), "xx\n");
+    child.child.kill().await.unwrap();
 }

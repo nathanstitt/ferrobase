@@ -270,6 +270,39 @@ impl OrgFiles {
         OrgFiles::contents(row, plan, settings).map(|contents| hash_of(&contents))
     }
 
+    /// The hash of the org files with the content `contents`.
+    #[must_use]
+    pub fn hash_contents(contents: &OrgFilesContents) -> OrgFilesHash {
+        hash_of(contents)
+    }
+
+    /// Writes the org files of `row` with the content `contents` as [`OrgFiles::write`] does, only when the files on
+    /// disk are not those files: each directory is a directory (no link), and each file is a regular file of the
+    /// router's uid with mode 0600 and the same bytes. An open of an org that nothing changed writes nothing. True when
+    /// it wrote.
+    ///
+    /// # Errors
+    ///
+    /// An [`OrgFilesError`] of the write.
+    pub fn write_if_changed(row: &OrgRow, settings: &RouterSettings, contents: &OrgFilesContents) -> Result<bool, OrgFilesError> {
+        let org = settings.root.join("orgs").join(&row.slug);
+        let runtime = runtime_dir(&settings.root, &row.slug);
+        let dirs = [org.clone(), runtime.clone(), org.join("tmp"), org.join("data")];
+        let set = set_text(&contents.set);
+        let same = dirs.iter().all(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+            && same_file(&runtime.join(SET_FILE), set.as_bytes())
+            && same_file(&runtime.join(ENV_FILE), contents.env.as_bytes());
+        if same {
+            return Ok(false);
+        }
+        for dir in &dirs {
+            private_dir(dir)?;
+        }
+        write_atomic(&runtime.join(SET_FILE), set.as_bytes(), None)?;
+        write_atomic(&runtime.join(ENV_FILE), contents.env.as_bytes(), None)?;
+        Ok(true)
+    }
+
     /// Writes `orgs/<slug>/runtime/set.json` and `orgs/<slug>/runtime/operator.env` (0600; a temp file in the same
     /// directory, fsync, rename, fsync of the directory), and makes `orgs/<slug>/`, `runtime/`, `tmp/` and `data/` (0700)
     /// when they are absent. Gives the hash of the files.
@@ -408,6 +441,21 @@ fn write_atomic(path: &Path, bytes: &[u8], fault: Option<WriteFault>) -> Result<
     }
     temp.persist(path).map_err(|error| bad(error.error))?;
     std::fs::File::open(dir).and_then(|handle| handle.sync_all()).map_err(bad)
+}
+
+/// True when `path` is a regular file of the router's uid, mode 0600, with the bytes `bytes` (no link is followed; a
+/// FIFO does not block the open). Any other case, an error included, is false: the caller writes the file then.
+fn same_file(path: &Path, bytes: &[u8]) -> bool {
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+    let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(flags.bits()).open(path) else { return false };
+    let Ok(meta) = file.metadata() else { return false };
+    let Ok(length) = u64::try_from(bytes.len()) else { return false };
+    if !meta.is_file() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o7777 != 0o600 || meta.len() != length {
+        return false;
+    }
+    let mut found = Vec::with_capacity(bytes.len());
+    // `take` bounds the read by the length that was checked: a file that grows is not read past it.
+    file.take(length.saturating_add(1)).read_to_end(&mut found).is_ok_and(|_| found == bytes)
 }
 
 /// The `FERROBASE_*` values of the env source `path` (the rules of the core's env file: not a link, a regular file,

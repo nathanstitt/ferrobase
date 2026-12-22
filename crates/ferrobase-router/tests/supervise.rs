@@ -43,7 +43,7 @@ use ferrobase_sync::{
 use serde_json::{Value, json};
 use tokio::{io::AsyncBufReadExt as _, sync::broadcast};
 
-use crate::common::{MINIMAL, fake_bin, ferrobase_bin, private_dir, real_shard};
+use crate::common::{fake_bin, ferrobase_bin, minimal_to_serve, private_dir, real_shard};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The harness.
@@ -639,12 +639,12 @@ async fn u5_a_held_start_with_no_stop_completes() {
 // ---------------------------------------------------------------------------------------------------------------------
 // U6, U8, U9 the router's start: the lock, the reap, the accept.
 
-/// A root of a router child in `parent`: `router.toml` = [`MINIMAL`], checked in `Direct` mode.
+/// A root of a router child in `parent`: `router.toml` = `minimal_to_serve()`, checked in `Direct` mode.
 fn router_root(parent: &Path) -> Root {
     let root = parent.join("root");
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(root.join("router.toml"), MINIMAL).unwrap();
+    std::fs::write(root.join("router.toml"), minimal_to_serve()).unwrap();
     std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
     Root::check(&root, PrivMode::Direct).unwrap()
 }

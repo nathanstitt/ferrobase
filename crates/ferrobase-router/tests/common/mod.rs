@@ -85,6 +85,12 @@ ferrobaseBin = "/usr/local/bin/ferrobase"
 bind = "127.0.0.1:0"
 "#;
 
+/// [`MINIMAL`] for a router that starts (`ferrobase-router serve`): its start reads the SHA-256 of `router.ferrobaseBin`
+/// (ruling 8), so the binary is a file that exists (`/bin/sh`; the test starts no shard with it).
+pub fn minimal_to_serve() -> String {
+    MINIMAL.replace("/usr/local/bin/ferrobase", "/bin/sh")
+}
+
 /// A real `ferrobase shard` with its sockets in `dir` (0700), and its pid after the ready line.
 pub async fn real_shard(dir: &Path) -> (tokio::process::Child, u32) {
     use tokio::io::AsyncBufReadExt as _;

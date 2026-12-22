@@ -1,6 +1,7 @@
 //! `ferrobase-router serve --root <dir>` (plan 9-2): the start of the router. This part reads and checks the settings
 //! and the root, takes the lock of the root, reaps leftover shards, opens the store, and serves the admin socket until
-//! SIGTERM or SIGINT; then it stops each shard. The later tasks add the front and the hooks of the admin ops.
+//! SIGTERM or SIGINT; then it stops each shard. The hooks of the admin ops are the [`Lifecycle`] of the orgs (ruling
+//! 51). The later tasks add the front.
 use std::{io::Write as _, path::Path, sync::Arc};
 
 use ferrobase_sync::time::{SystemTimer, Timer};
@@ -8,9 +9,12 @@ use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{
-    admin::{self, ADMIN_SOCKET, Admin, NoHooks},
+    admin::{self, ADMIN_SOCKET, Admin},
+    builds::{BuildError, Builds},
+    lifecycle::Lifecycle,
     lock::{LockError, RootLock},
-    privileged::{PrivError, Privileged},
+    place::{Placement, binary_key},
+    privileged::{PrivError, Privileged, sha256_file},
     root::{Root, RootError},
     settings::{HostSystem, RouterSettings, SettingsError},
     store::{Store, StoreError},
@@ -38,9 +42,20 @@ pub enum ServeError {
     /// The start checks of the shards (the cgroup settings).
     #[error(transparent)]
     Shards(#[from] SuperviseError),
+    /// The start clean-up of the builds.
+    #[error(transparent)]
+    Builds(#[from] BuildError),
     /// The admin socket or a signal handler.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// The SHA-256 of `router.ferrobaseBin` cannot be read (the shard key holds it, ruling 8).
+    #[error("cannot read the SHA-256 of router.ferrobaseBin {}: {source}", .path.display())]
+    Binary {
+        /// The path of the binary.
+        path: std::path::PathBuf,
+        /// The error of the read.
+        source: std::io::Error,
+    },
 }
 
 /// Runs the router of `root` until SIGTERM or SIGINT. The order of the start (checklist 7): the lock of the root, then
@@ -68,7 +83,24 @@ pub async fn run(root: &Path) -> Result<(), ServeError> {
     }
     let shards = Shards::new(&settings, Arc::clone(&privileged), Arc::clone(&timer))?;
     let store = Store::open(&root)?;
-    let admin = Admin::start(store, &settings, Arc::new(NoHooks), Arc::clone(&timer)).await?;
+    // The shard key holds the hash of the binary as the router reads it at its start (ruling 8).
+    let binary_error = |source: std::io::Error| ServeError::Binary { path: settings.ferrobase_bin.clone(), source };
+    let hex = sha256_file(&settings.ferrobase_bin).map_err(binary_error)?;
+    let binary = binary_key(&hex).ok_or_else(|| binary_error(std::io::Error::other("the hash is not 64 lower hex digits")))?;
+    let settings = Arc::new(settings);
+    let builds = Builds::start(Arc::clone(&settings), Arc::clone(&privileged), shards.clone(), store.clone(), Arc::clone(&timer)).await?;
+    let placement = Placement::new(&settings, shards.clone(), binary, Arc::clone(&timer));
+    let lifecycle = Lifecycle::new(
+        Arc::clone(&settings),
+        store.clone(),
+        placement,
+        builds,
+        Arc::clone(&privileged),
+        shards.clone(),
+        Arc::clone(&timer),
+    );
+    // The close of suspend and delete and the rebuild of `org plan --now` run under the org lock (ruling 51).
+    let admin = Admin::start(store, &settings, Arc::new(lifecycle), Arc::clone(&timer)).await?;
     for slug in admin.resume_purges() {
         tracing::warn!(slug = %slug, "the purge of this org was cut by a restart; it goes on");
     }
