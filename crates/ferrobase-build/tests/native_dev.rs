@@ -474,6 +474,41 @@ async fn an_asset_of_a_changed_module_is_in_the_output() {
     dev.close().await.unwrap();
 }
 
+/// The asset registration of `assets/<name>.<type>` in `code`, with no white space (one registration only).
+fn registration(code: &str, name: &str) -> String {
+    let calls: Vec<String> = code
+        .split("registerAsset(")
+        .skip(1)
+        .map(|call| call[..call.find("})").unwrap_or(call.len())].split_whitespace().collect())
+        .filter(|call: &String| call.contains(&format!("name:\"{name}\",")) && call.contains("httpServerLocation:\"/assets/assets\","))
+        .collect();
+    assert_eq!(calls.len(), 1, "the asset {name} is not registered once: {calls:?}");
+    calls[0].clone()
+}
+
+/// Plan nb-g40, R12: a deleted scale file of a used asset makes the module of the asset again, so the next build
+/// registers the scales that are left.
+#[tokio::test]
+async fn an_asset_module_is_made_again_when_one_of_its_scale_files_is_deleted() {
+    let app = App::new();
+    for (from, to) in [("pixel.png", "scaled.png"), ("pixel@2x.png", "scaled@2x.png"), ("pixel@3x.png", "scaled@3x.png")] {
+        std::fs::copy(app.root.join("assets").join(from), app.root.join("assets").join(to)).unwrap();
+    }
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let changed =
+        app.write("app/index.tsx", format!("import scaled from '../assets/scaled.png'\n{home}\nexport const scaledAsset = scaled\n"));
+    let task = dev.change(&[update(changed)]).await;
+    let before = registration(&output(Platform::Ios, &task).chunk, "scaled");
+    assert!(before.contains("scales:[1,2,3],"), "{before}");
+    let deleted = app.root.join("assets/scaled@3x.png");
+    std::fs::remove_file(&deleted).unwrap();
+    let task = dev.change(&[change(deleted, ChangeKind::Delete)]).await;
+    let after = registration(&output(Platform::Ios, &task).chunk, "scaled");
+    assert!(after.contains("scales:[1,2],"), "{after}");
+    dev.close().await.unwrap();
+}
+
 /// The lib modules of the missing-export tests: `lib/y.ts` lacks `nope`; `lib/a.ts` imports it; the home page uses
 /// `lib/a.ts`.
 fn with_a_missing_export(app: &App) {

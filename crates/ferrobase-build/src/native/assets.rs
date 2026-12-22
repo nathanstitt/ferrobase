@@ -359,6 +359,25 @@ pub(crate) fn scaled_file(target: &Path) -> Option<PathBuf> {
     RESOLUTIONS.iter().map(|scale| target.with_file_name(format!("{stem}@{scale}x.{ext}"))).find(|path| path.is_file())
 }
 
+/// The files whose create, edit or delete can change the module of `asset` for `platform`, for the watch of the
+/// module in dev: each file of the asset, and each name that Metro's `assetResolutions` gives (`RESOLUTIONS` and the
+/// plain name, each with and without the platform), also when no such file exists, so that a new scale file makes the
+/// module again (plan nb-g40, R12).
+pub(crate) fn watch_files(asset: &NativeAsset, platform: Platform) -> Vec<PathBuf> {
+    let mut files = asset.files.clone();
+    let Some(dir) = asset.files.first().and_then(|file| file.parent()) else { return files };
+    let (name, kind) = (&asset.name, &asset.kind);
+    for platform_part in [String::new(), format!(".{}", platform.as_str())] {
+        files.push(dir.join(format!("{name}{platform_part}.{kind}")));
+        for scale in RESOLUTIONS {
+            files.push(dir.join(format!("{name}@{scale}x{platform_part}.{kind}")));
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
 /// The module of the asset `file` (an import's resolved path) for `platform`, and the asset.
 ///
 /// # Errors
@@ -644,6 +663,29 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan nb-g40, R12: the watch of an asset module names each file of the asset and each scale name that Metro
+    /// looks for, also an absent one, with and without the platform.
+    #[test]
+    fn the_watch_files_of_an_asset_are_its_files_and_each_scale_name() {
+        let asset = NativeAsset {
+            dir: "assets".into(),
+            name: "pixel".into(),
+            kind: "png".into(),
+            scales: vec![1.0, 2.5],
+            files: vec![PathBuf::from("/app/assets/pixel.png"), PathBuf::from("/app/assets/pixel@2.5x.png")],
+            shown: Vec::new(),
+        };
+        let found: std::collections::BTreeSet<PathBuf> = watch_files(&asset, Platform::Ios).into_iter().collect();
+        let mut expected: std::collections::BTreeSet<PathBuf> = asset.files.iter().cloned().collect();
+        for platform in ["", ".ios"] {
+            expected.insert(PathBuf::from(format!("/app/assets/pixel{platform}.png")));
+            for scale in ["1", "1.5", "2", "3", "4"] {
+                expected.insert(PathBuf::from(format!("/app/assets/pixel@{scale}x{platform}.png")));
+            }
+        }
+        assert_eq!(found, expected);
+    }
 
     /// A dev server serves each registered scale at the URL that React Native's `AssetSourceResolver` asks for, on
     /// both platforms: `/assets/<dir>/<name>@<scale>x.<type>`.

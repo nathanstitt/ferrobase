@@ -585,7 +585,8 @@ impl Core {
         self.begin().await;
         let deletes_a_module = changes
             .iter()
-            .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
+            .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some())
+            || self.deletes_a_watched_file(changes).await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle().await;
         if !deletes_a_module {
@@ -606,6 +607,27 @@ impl Core {
             self.settle().await;
         }
         self.take_task().await
+    }
+
+    /// Whether `changes` delete a file that a module of the last build watches (a scale file of an asset, plan nb-g40
+    /// R12). The HMR stage makes the module again, but the build after it scans the deleted path as an entry, as it does
+    /// a deleted module, so the same full build follows.
+    async fn deletes_a_watched_file(&self, changes: &[FileChange]) -> bool {
+        let deleted: Vec<&Path> =
+            changes.iter().filter(|change| change.kind == ChangeKind::Delete).map(|change| change.path.as_path()).collect();
+        if deleted.is_empty() {
+            return false;
+        }
+        let bundler = self.engine.bundler();
+        let bundler = bundler.lock().await;
+        let Some(handle) = &bundler.last_bundle_handle else { return false };
+        // The rule of Rolldown's HMR stage (`compute_hmr_update_for_file_changes`): a module watches a changed path when
+        // one of its transform dependencies is the path or a directory above it. They are kept across incremental builds.
+        handle
+            .plugin_driver()
+            .transform_dependencies
+            .iter()
+            .any(|entry| deleted.iter().any(|path| path.ancestors().any(|ancestor| entry.value().contains(ancestor))))
     }
 
     /// The start of a turn: what a call whose future was dropped left behind (a running build, its results, the plugin's

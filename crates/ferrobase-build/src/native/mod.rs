@@ -806,6 +806,13 @@ impl Plugin for NativePlugin {
         if is_native_asset_extension(&ext) {
             return match assets::asset_module(&self.app, Path::new(file), self.platform) {
                 Ok((code, asset)) => {
+                    // The scale files are read here, not loaded as modules: in dev, a watch of each one (also an
+                    // absent one) makes this module again when a batch names it (plan nb-g40, R12).
+                    if matches!(self.mode, NativeMode::Dev { .. }) {
+                        for watched in assets::watch_files(&asset, self.platform) {
+                            ctx.add_watch_file(&watched.to_string_lossy());
+                        }
+                    }
                     self.assets.lock().unwrap_or_else(PoisonError::into_inner).push((args.id.to_string(), asset));
                     Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }))
                 }
