@@ -125,6 +125,42 @@ async fn setup_once() {
     assert!(!all.contains(secret), "the log output holds the secret part of the setup token");
 }
 
+/// R21 from the client `client`, behind the trusted proxy 127.0.0.1 (`X-Forwarded-For`).
+async fn setup_from(auth: &TestAuth, client: &str, body: &Value) -> Reply {
+    auth.http().with_header("X-Forwarded-For", client).post("/api/auth/setup", body).await
+}
+
+/// The lock of class S is for one client address (owner ruling, 2026-12-22): 5 wrong tokens from one address lock that
+/// address (also for the right token), and another address can still make the first superuser. A stranger cannot keep
+/// setup closed for the whole server. An IPv6 client is counted by its /64.
+#[tokio::test]
+async fn the_setup_lock_is_per_client_address() {
+    let auth = TestAuth::start(tinycld().set("http.trustedProxy", "127.0.0.1/32")).await;
+    let token = auth.setup_token().expect("a setup token while no superuser exists");
+    // 4 wrong tokens from one address of a /64 and 1 from another address of the same /64: one counter.
+    for wrong in 0..4 {
+        let reply = setup_from(&auth, "2001:db8:1:2::10", &body(&format!("fb_setup_wrong{wrong}"), "mallory")).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "wrong token {wrong}: {reply:?}");
+    }
+    let fifth = setup_from(&auth, "2001:db8:1:2::99", &body("fb_setup_wrong4", "mallory")).await;
+    assert_eq!((fifth.status, code(&fifth).as_str()), (400, "invalid_token"), "{fifth:?}");
+    let locked = setup_from(&auth, "2001:db8:1:2::10", &body(&token, "mallory")).await;
+    assert_eq!((locked.status, code(&locked).as_str()), (429, "rate_limited"), "the locked /64, also with the right token: {locked:?}");
+    assert_eq!(auth.events().iter().filter(|event| event.event == "setup.locked").count(), 1);
+    // 5 wrong tokens from an IPv4 address lock that address too.
+    for wrong in 0..5 {
+        let reply = setup_from(&auth, "203.0.113.5", &body(&format!("fb_setup_wrong{wrong}"), "mallory")).await;
+        assert_eq!(reply.status, 400, "wrong token {wrong}: {reply:?}");
+    }
+    let locked = setup_from(&auth, "203.0.113.5", &body(&token, "mallory")).await;
+    assert_eq!(locked.status, 429, "{locked:?}");
+    assert!(superusers(&auth).is_empty());
+    // The operator, from another address, makes the first superuser while both locks hold.
+    let owner = setup_from(&auth, "198.51.100.7", &body(&token, "owner")).await;
+    assert_eq!(owner.status, 200, "another address is not locked: {owner:?}");
+    assert_eq!(superusers(&auth).len(), 1);
+}
+
 /// Spec 28 `setup_token_changes_at_restart`: each start makes a new token; the token of the start before is
 /// `invalid_token`, the new one passes.
 #[tokio::test]

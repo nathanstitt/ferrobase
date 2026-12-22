@@ -1,6 +1,6 @@
 //! The routes of spec 12.3 for invites and setup: R19 (`POST /invite/inspect`), R20 (`POST /invite/accept`) and R21
-//! (`POST /setup`). R19 and R20 count a wrong token in class T by the client address; R21 counts it in class S for the
-//! whole server (inside [`Auth::setup`](crate::service::Auth)).
+//! (`POST /setup`). R19 and R20 count a wrong token in class T by the client address; R21 counts it in class S, also by
+//! the client address (inside [`Auth::setup`](crate::service::Auth)).
 use axum::{
     Json, Router,
     extract::State,
