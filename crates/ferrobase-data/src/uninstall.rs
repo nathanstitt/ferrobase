@@ -203,7 +203,9 @@ pub fn file_blobs_on(conn: &Connection, file_fields: &[(CollectionName, String)]
 /// package still references. The `_migrations` rows go with the downs. A secret goes by its key range, so the key of
 /// another package whose name starts with this name stays. The departures and the horizons of the package's collections
 /// go (plan dav-1b, ruling 20), and each live watch of the package on another collection ends; the writer reads its
-/// watch set again after the closure that runs this.
+/// watch set again after the closure that runs this. Last, the sequence number moves up by 1 and the horizon and each
+/// horizon of `_horizons` rise to it (`raise_unstamped`), so a cursor from before the uninstall gets a full read; the
+/// caller holds the transaction, so the raise commits with the deletes or not at all.
 ///
 /// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open); a real server has
 /// them, as its core migrations run before any operation. Without them the call fails with the error of SQLite.
@@ -262,6 +264,10 @@ pub fn uninstall_on(
     report.deleted.insert("_tombstones".into(), tombstones);
     report.deleted.insert("_departures".into(), departures);
     report.deleted.insert("_horizons".into(), horizons);
+    // The deletes above are of `_` tables, which the change capture does not count, and they drop the tombstones of the
+    // package: the closure path would not raise. A cursor from before the uninstall must get a full read (a reinstall
+    // reads the same collections), so the number and the horizon move here, in the migration transaction.
+    crate::database::raise_unstamped(conn)?;
     Ok(report)
 }
 

@@ -967,13 +967,21 @@ fn database_id(conn: &Connection) -> i64 {
     conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).expect("id")
 }
 
+/// A connection with the bookkeeping of a server database that the runner writes: the id, the number and the horizon in
+/// `_meta`, and `_horizons` (a down raises the number and each horizon).
 fn with_meta() -> Connection {
     let conn = open();
     conn.execute_batch(
-        "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT; INSERT INTO _meta VALUES ('database_id', 7);",
+        "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
+         INSERT INTO _meta VALUES ('database_id', 7), ('seq', 3), ('horizon', 0);
+         CREATE TABLE _horizons (collection TEXT PRIMARY KEY, seq INTEGER NOT NULL) STRICT;",
     )
     .expect("meta");
     conn
+}
+
+fn meta(conn: &Connection, key: &str) -> i64 {
+    conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0)).expect("meta")
 }
 
 fn data_step_packages() -> Vec<PackageMigrations> {
@@ -991,8 +999,10 @@ fn a_data_step_changes_the_database_id_in_the_migration_transaction() {
     ferrobase_migrate::up_with(&mut conn, &packages, &mut SqlStep(None)).expect("up");
     let after_up = database_id(&conn);
     assert_ne!(after_up, 7, "a data step ran: the id changed");
+    assert_eq!((meta(&conn, "seq"), meta(&conn, "horizon")), (3, 0), "an up moves neither the number nor the horizon");
     ferrobase_migrate::down_with(&mut conn, &packages[1], Some("0001_init.sql"), &mut SqlStep(None)).expect("down");
     assert_ne!(database_id(&conn), after_up, "the down of a data step changes the id too");
+    assert_eq!((meta(&conn, "seq"), meta(&conn, "horizon")), (4, 4), "a down moves the number and the horizon");
 
     // The step leaves a row that breaks a foreign key: the commit check fails after the id was written, and the whole
     // transaction (ledger, rows and id) rolls back.

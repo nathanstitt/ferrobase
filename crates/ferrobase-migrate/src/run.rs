@@ -1260,6 +1260,8 @@ fn run_files(
     in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
         run_items(conn, work, core_tables, run, steps)?;
+        // A file that runs down (`down`): the raise is inside the migration transaction, not after its commit.
+        raise_after_downs(conn, work.iter().any(|item| !item.up))?;
         replace_id_after_steps(conn, work.iter().any(|item| item.data_step.is_some()))
     })
 }
@@ -1364,6 +1366,28 @@ fn replace_id_after_steps(conn: &Connection, ran_step: bool) -> Result<(), RunEr
     }
     let (old, new) = ferrobase_data::replace_database_id_in(conn).map_err(RunError::DatabaseId)?;
     tracing::info!(event = "database_id_replaced", old, new, "a data step ran: clients take new snapshots");
+    Ok(())
+}
+
+/// A down step can lose data with no row change that the writer counts (SQLite calls no change hook for `DROP TABLE` or
+/// `ALTER TABLE ... DROP COLUMN`), and its rows get no tombstone: no client can get the loss as a delta. So after the
+/// downs the sequence number moves up by 1 and the horizon follows it (`ferrobase_data::raise_unstamped`), in the same
+/// migration transaction, and each cursor from before the downs gets a full read. A connection with no `_meta` table is
+/// skipped, as in [`replace_id_after_steps`]. `ran_down` is true when a down ran.
+fn raise_after_downs(conn: &Connection, ran_down: bool) -> Result<(), RunError> {
+    if !ran_down {
+        return Ok(());
+    }
+    let has_meta = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_meta'", [], |_| Ok(()))
+        .optional()
+        .map_err(step("look for the _meta table"))?
+        .is_some();
+    if !has_meta {
+        return Ok(());
+    }
+    let seq = ferrobase_data::raise_unstamped(conn).map_err(step("raise the number and the horizon after the downs"))?;
+    tracing::info!(event = "horizon_raised", seq, "a down ran: each cursor from before it reads in full");
     Ok(())
 }
 
@@ -1637,6 +1661,7 @@ pub fn run_operation(
             BTreeSet::new()
         };
         run_items(conn, &planned.downs, &core_tables, &planned.run, steps)?;
+        raise_after_downs(conn, !planned.downs.is_empty())?;
         for package in &work.uninstall {
             let names = leftover_objects(conn, package)?;
             if !names.is_empty() {

@@ -545,3 +545,66 @@ fn a_bad_section_gives_the_file_error() {
     let error = down_losses("DROP TABLE demo_old\n").expect_err("no semicolon");
     assert!(matches!(error, FileError::NoSemicolon { line: 1 }), "{error:?}");
 }
+
+/// The `_meta` number and horizon of a database file.
+fn seq_and_horizon(conn: &Connection) -> (i64, i64) {
+    let read = |key: &str| conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0)).expect("meta");
+    (read("seq"), read("horizon"))
+}
+
+/// Fix A: a down step that changes no row (a `DROP COLUMN`, for which SQLite calls no change hook) still loses data
+/// that no client can get as a delta, so the operation moves the number up by 1 and the horizon follows it. The twin:
+/// an operation with only ups and no data step leaves both as they were.
+#[test]
+fn a_down_raises_the_number_and_the_horizon() {
+    use ferrobase_data::{Authority, Database, Op, Options, Schema, Value};
+    let schema_json = r#"{"formatVersion":6,"collections":{
+        "notes":{"fields":{"body":{"type":"text","required":false},"pinned":{"type":"int","required":false}},"indexes":[],
+            "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
+    let schema = Schema::from_compiled(&name("demo"), schema_json).expect("schema");
+    let init = "CREATE TABLE demo_notes (id TEXT PRIMARY KEY NOT NULL, body TEXT, \"_version\" INTEGER NOT NULL DEFAULT 1, \
+                \"_seq\" INTEGER NOT NULL DEFAULT 0) STRICT;";
+    let files = || {
+        vec![
+            file("0001_init.sql", init, Some("DROP TABLE demo_notes;")),
+            file(
+                "0002_pinned.sql",
+                "ALTER TABLE demo_notes ADD COLUMN pinned INTEGER;",
+                Some("ALTER TABLE demo_notes DROP COLUMN pinned;"),
+            ),
+        ]
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("mode");
+    let data = dir.path().join("data");
+    let s = {
+        let db = Database::open(&data, schema, Options::default()).expect("open");
+        let migrations = vec![package("demo", files())];
+        db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
+        let row = [("id".to_string(), Value::Text(ferrobase_data::test_id("n1")))].into_iter().collect();
+        db.write_as(
+            &Authority::Full,
+            vec![Op::Insert { collection: ferrobase_data::CollectionName::parse("demo/notes").expect("name"), row }],
+        )
+        .expect("write")
+    };
+    let s = i64::try_from(s).expect("seq");
+    let mut conn = ferrobase_data::connection::open(ferrobase_data::database_file(&data)).expect("open the file");
+    // Twin: ups only, no data step.
+    let more =
+        file("0003_more.sql", "ALTER TABLE demo_notes ADD COLUMN extra_text TEXT;", Some("ALTER TABLE demo_notes DROP COLUMN extra_text;"));
+    let mut with_more = files();
+    with_more.push(more);
+    operate(&mut conn, Vec::new(), Vec::new(), &[package("demo", with_more)]).expect("ups");
+    assert_eq!(seq_and_horizon(&conn), (s, 0), "ups with no data step move neither");
+    // The down of 0003 and of 0002: no row changes, and the number and the horizon move.
+    operate(
+        &mut conn,
+        vec![down_of("demo", &["0003_more", "0002_pinned"], false)],
+        Vec::new(),
+        &[package("demo", vec![files().remove(0)])],
+    )
+    .expect("downs");
+    assert_eq!(columns(&conn, "demo_notes"), ["id", "body", "_version", "_seq"]);
+    assert_eq!(seq_and_horizon(&conn), (s + 1, s + 1));
+}
