@@ -214,12 +214,13 @@ fn p1b_a_count_follows_the_read_rule_and_the_address_check() {
     let fx = open();
     let cx = crm_context(&fx);
     let owner = |user: &User| Scalar::Text(user.id.as_str().to_string());
-    let alice_counts = cx.as_user(alice()).unwrap().count_by("crm/deals", None, "owner", 10).unwrap();
+    let alice_counts = cx.as_user(alice()).unwrap().count_by("crm/deals", None, "owner", None, 10).unwrap();
     assert_eq!(alice_counts, [(owner(&alice()), 1)], "bob's deal is hidden from alice");
     let system = cx.system().unwrap();
     // A test id keeps the order of its name.
-    assert_eq!(system.count_by("crm/deals", None, "owner", 10).unwrap(), [(owner(&alice()), 1), (owner(&bob()), 1)]);
-    assert_eq!(system.count_by("other/things", None, "owner", 10).err(), Some(address("other/things")));
+    assert_eq!(system.count_by("crm/deals", None, "owner", None, 10).unwrap(), [(owner(&alice()), 1), (owner(&bob()), 1)]);
+    assert_eq!(system.count_by("crm/deals", None, "owner", Some(&owner(&alice())), 10).unwrap(), [(owner(&bob()), 1)], "after alice");
+    assert_eq!(system.count_by("other/things", None, "owner", None, 10).err(), Some(address("other/things")));
 }
 
 #[test]

@@ -458,6 +458,45 @@ async fn a_backfilled_row_has_the_folder_of_its_message() {
     assert_eq!(folder_of(&fx.dan, "draft"), None, "another member does not get the draft");
 }
 
+/// I6b: a member who has the row of each message that every member gets, and lacks only the row of its own draft, gets
+/// that row: its count on the other messages is full, so only the draft tells that it must read its rows.
+#[tokio::test]
+async fn a_writer_who_lacks_only_its_draft_row_gets_it() {
+    let fx = fixture().await;
+    let files = fx.h.cx().files().expect("the files service");
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(b"Subject: x\r\n\r\nbody\r\n")), LIMIT).await.expect("the blob");
+    let thread = test_id("t-draft");
+    let mut ops =
+        vec![DataOp::Insert { collection: THREADS.to_string(), row: row(&[("id", text(&thread)), ("mailbox", text(&fx.support))]) }];
+    for (number, (name, direction)) in [("in1", "in"), ("in2", "in"), ("draft", "draft")].into_iter().enumerate() {
+        let copy = if number == 0 { blob.clone() } else { files.duplicate(&blob).expect("a copy of the blob") };
+        let mut fields = vec![
+            ("id", text(&test_id(name))),
+            ("mailbox", text(&fx.support)),
+            ("thread", text(&thread)),
+            ("raw", text(&copy.id)),
+            ("direction", text(direction)),
+            ("received_at", Value::Int(T0)),
+            ("size", Value::Int(1)),
+        ];
+        if direction == "draft" {
+            fields.push(("sent_by", text(&fx.ann)));
+        }
+        ops.push(DataOp::Insert { collection: MESSAGES.to_string(), row: row(&fields) });
+    }
+    fx.system().batch(ops).expect("the messages");
+    assert_eq!(backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill").added, 3);
+
+    let draft_row = fx.rows(STATES, Expr::And(vec![eq("user", &fx.ann), eq("message", &test_id("draft"))]));
+    assert_eq!(draft_row.len(), 1);
+    fx.system().delete(STATES, text_of(&draft_row[0], "id"), None).expect("the delete of the draft row");
+    assert_eq!(fx.state_count(&fx.ann), 2, "ann has each in row and lacks only her draft row");
+
+    let count = backfill_mailbox(&fx.system(), &fx.ids, &fx.support).expect("the backfill");
+    assert_eq!(count, BackfillCount { added: 1, removed: 0, batches: 1 }, "the draft row comes back");
+    assert_eq!(fx.rows(STATES, Expr::And(vec![eq("user", &fx.ann), eq("message", &test_id("draft"))])).len(), 1);
+}
+
 /// I7: the full recompute of a user reads the user's rows in pages (1,200 state rows, more than one page) and gives each
 /// thread its summary; a stopped recompute writes nothing (twin).
 #[tokio::test]

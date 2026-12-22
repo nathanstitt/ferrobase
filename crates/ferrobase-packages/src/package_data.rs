@@ -497,15 +497,23 @@ impl PackageData {
     }
 
     /// The number of rows of `collection` that match `filter`, for each value of `field`, as the handle may read them: the
-    /// first `limit` groups (1 to `ferrobase_data::MAX_GROUPS`, clamped) in key order. Read the next groups with a filter
-    /// `field > the last key`. No row is decoded: the count is one statement. A field with a read rule is refused.
+    /// first `limit` groups (1 to `ferrobase_data::MAX_GROUPS`, clamped) in key order (null first). Give the last key of a
+    /// page as `after` to read the next groups (also after the null group). No row is decoded: the count is one statement.
+    /// A field with a read rule is refused.
     ///
     /// # Errors
     /// `Address`, `Validation` (also a bad filter, an unknown field or a field with a read rule), `Busy` (a stopped read),
     /// `Storage`.
-    pub fn count_by(&self, collection: &str, filter: Option<&Expr>, field: &str, limit: usize) -> Result<Vec<(Scalar, u64)>, DataError> {
+    pub fn count_by(
+        &self,
+        collection: &str,
+        filter: Option<&Expr>,
+        field: &str,
+        after: Option<&Scalar>,
+        limit: usize,
+    ) -> Result<Vec<(Scalar, u64)>, DataError> {
         let collection = self.reach.address(collection)?;
-        self.database().count_groups(&self.authority, &collection, filter, field, limit).map_err(query_error)
+        self.database().count_groups(&self.authority, &collection, filter, field, after, limit).map_err(query_error)
     }
 
     /// Inserts `row`, which holds its `id`; gives the stored row.

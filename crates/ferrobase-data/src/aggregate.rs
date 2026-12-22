@@ -343,27 +343,30 @@ impl CheckedAggregate<'_> {
     ///
     /// ```sql
     /// SELECT <group columns>, <measures> FROM <source> WHERE <condition>
-    /// [GROUP BY <group columns> ORDER BY <each group column> [COLLATE BINARY] ASC NULLS FIRST] LIMIT ?
+    /// [GROUP BY <each group column> [COLLATE BINARY]
+    ///  ORDER BY <each group column> [COLLATE BINARY] ASC NULLS FIRST] LIMIT ?
     /// ```
     ///
-    /// A text kind orders with `COLLATE BINARY`. With no group field there is no `GROUP BY`, and SQLite
-    /// gives exactly one row.
+    /// A text kind groups and orders with `COLLATE BINARY`: a column of another collation (`NOCASE`) would join
+    /// "a" and "A" into one group with either key, as a comparison of a filter never does. With no group field
+    /// there is no `GROUP BY`, and SQLite gives exactly one row.
     pub(crate) fn statement(self, source: &str, condition: &str) -> String {
         let groups: Vec<String> = self.query.group_by.iter().map(|name| column(name)).collect();
-        let mut select = groups.clone();
+        let mut select = groups;
         select.extend(self.query.measures.iter().map(|measure| self.measure_sql(measure)));
         let mut text = format!("SELECT {} FROM {source} WHERE {condition}", select.join(", "));
-        if !groups.is_empty() {
-            let order: Vec<String> = self
+        if !self.query.group_by.is_empty() {
+            let keys: Vec<String> = self
                 .query
                 .group_by
                 .iter()
                 .map(|name| {
                     let collate = if kind(self.collection, name).is_some_and(text_kind) { " COLLATE BINARY" } else { "" };
-                    format!("{}{collate} ASC NULLS FIRST", column(name))
+                    format!("{}{collate}", column(name))
                 })
                 .collect();
-            text.push_str(&format!(" GROUP BY {} ORDER BY {}", groups.join(", "), order.join(", ")));
+            let order: Vec<String> = keys.iter().map(|key| format!("{key} ASC NULLS FIRST")).collect();
+            text.push_str(&format!(" GROUP BY {} ORDER BY {}", keys.join(", "), order.join(", ")));
         }
         text.push_str(" LIMIT ?");
         text
@@ -544,7 +547,7 @@ mod tests {
         assert_eq!(
             checked.statement("\"demo_things\" AS r", "(1) AND (1)"),
             "SELECT r.\"t\", r.\"n\", COUNT(*) FROM \"demo_things\" AS r WHERE (1) AND (1) \
-             GROUP BY r.\"t\", r.\"n\" ORDER BY r.\"t\" COLLATE BINARY ASC NULLS FIRST, r.\"n\" ASC NULLS FIRST LIMIT ?"
+             GROUP BY r.\"t\" COLLATE BINARY, r.\"n\" ORDER BY r.\"t\" COLLATE BINARY ASC NULLS FIRST, r.\"n\" ASC NULLS FIRST LIMIT ?"
         );
     }
 
@@ -565,7 +568,7 @@ mod tests {
         assert_eq!(
             statement,
             format!(
-                "SELECT r.\"t\", SUM(r.\"n\") FROM {} WHERE {condition} GROUP BY r.\"t\" ORDER BY r.\"t\" COLLATE BINARY ASC NULLS FIRST LIMIT ?",
+                "SELECT r.\"t\", SUM(r.\"n\") FROM {} WHERE {condition} GROUP BY r.\"t\" COLLATE BINARY ORDER BY r.\"t\" COLLATE BINARY ASC NULLS FIRST LIMIT ?",
                 sql.source
             )
         );

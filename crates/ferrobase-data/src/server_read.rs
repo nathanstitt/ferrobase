@@ -334,8 +334,9 @@ impl Database {
     }
 
     /// The number of rows of `collection` that `authority` may read and that match `filter`, for each value of `field`: the
-    /// first `limit` groups (1 to [`MAX_GROUPS`](crate::aggregate::MAX_GROUPS), clamped) in key order (null first, text by bytes), each with its count.
-    /// A caller reads the next groups with a filter `field > the last key`.
+    /// first `limit` groups (1 to [`MAX_GROUPS`](crate::aggregate::MAX_GROUPS), clamped) in key order (null first, text
+    /// by bytes), each with its count. With `after` (the last key of the page before), the groups after that key: after
+    /// the null group they start at the first value that is not null.
     ///
     /// The checks are those of `aggregate_records` with `field` as its one group field and one `count` of rows: with a
     /// user, the read rule is in the one statement, so a row that the rule hides is never counted; a field with a read
@@ -343,19 +344,30 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// As `query_aggregate`, but never `TooManyGroups`.
+    /// As `query_aggregate`, but never `TooManyGroups`; an `after` value that the field cannot compare is
+    /// `invalid_expression`.
     pub fn count_groups(
         &self,
         authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         field: &str,
+        after: Option<&Scalar>,
         limit: usize,
     ) -> Result<Vec<(Scalar, u64)>, QueryError> {
         let schema = self.schema();
         let Some((name, _)) = definition(&schema, collection)?.fields.get_key_value(field) else {
             return Err(QueryError::InvalidAggregate(AggregateError::UnknownField { field: field.to_string() }));
         };
+        let column = || Box::new(Expr::Field(name.clone()));
+        // The null group comes first, and `> null` matches no row: the page after it starts at the first value.
+        let bound = match after {
+            None => None,
+            Some(Scalar::Null) => Some(Expr::Not(Box::new(Expr::IsNull(column())))),
+            Some(last) => Some(Expr::Gt(column(), Box::new(Expr::Value(last.clone())))),
+        };
+        let paged = bound.map(|bound| Expr::And(filter.cloned().into_iter().chain([bound]).collect()));
+        let filter = paged.as_ref().or(filter);
         let measure = Measure { function: AggregateFn::Count, field: None, name: COUNT_MEASURE.to_string() };
         let query = AggregateQuery { group_by: vec![name.clone()], measures: vec![measure] };
         let snapshot = self.with_reader(|conn| aggregate_groups_on(conn, &schema, authority, collection, filter, &query, Some(limit)))?;

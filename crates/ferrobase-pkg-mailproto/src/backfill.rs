@@ -200,14 +200,17 @@ impl<'a> Work<'a> {
             }
         }
         let all_ids: Vec<String> = messages.iter().map(|message| message.id.clone()).collect();
+        let strangers: Vec<String> = strangers.into_iter().collect();
         let mut removes: Vec<Row> = Vec::new();
-        'strangers: for user in &strangers {
-            for chunk in all_ids.chunks(IN_CHUNK) {
+        // One read for each chunk of messages and each chunk of strangers: the rows of the strangers only.
+        'chunks: for chunk in all_ids.chunks(IN_CHUNK) {
+            for users in strangers.chunks(IN_CHUNK) {
                 let room = ROWS_PER_BATCH.saturating_sub(removes.len());
                 if room == 0 {
-                    break 'strangers;
+                    break 'chunks;
                 }
-                let rows = data.find(STATES, Some(&member_filter(user, chunk)), &by_id(), Some(room))?;
+                let filter = Expr::And(vec![in_list("message", chunk), in_list("user", users)]);
+                let rows = data.find(STATES, Some(&filter), &by_id(), Some(room))?;
                 reads.scanned += rows.len();
                 removes.extend(rows.into_iter().filter(|state| text(state, "id").is_some() && text(state, "thread").is_some()));
             }
@@ -248,19 +251,19 @@ impl<'a> Work<'a> {
 /// The number of state rows of each user for the messages `ids` (at most [`IN_CHUNK`]): `each` gets each user and its
 /// count. The database counts (one statement for each [`MAX_GROUPS`] users, in user order): no row is decoded.
 fn count_users(data: &PackageData, ids: &[String], each: &mut dyn FnMut(&str, usize)) -> Result<(), DataError> {
-    let mut after: Option<String> = None;
+    let filter = in_list("message", ids);
+    let mut after: Option<Scalar> = None;
     loop {
-        let mut filter = vec![in_list("message", ids)];
-        filter.extend(after.take().map(|last| Expr::Gt(field("user"), Box::new(Expr::Value(Scalar::Text(last))))));
-        let groups = data.count_by(STATES, Some(&Expr::And(filter)), "user", MAX_GROUPS)?;
+        let groups = data.count_by(STATES, Some(&filter), "user", after.as_ref(), MAX_GROUPS)?;
         let full = groups.len() == MAX_GROUPS;
         for (key, count) in groups {
-            // The field is required: no row has a null user.
-            let Scalar::Text(user) = key else { continue };
-            each(&user, usize::try_from(count).unwrap_or(usize::MAX));
-            after = Some(user);
+            // The field is required: no row has a null user, and a null group is no user.
+            if let Scalar::Text(user) = &key {
+                each(user, usize::try_from(count).unwrap_or(usize::MAX));
+            }
+            after = Some(key);
         }
-        if !full || after.is_none() {
+        if !full {
             return Ok(());
         }
     }
