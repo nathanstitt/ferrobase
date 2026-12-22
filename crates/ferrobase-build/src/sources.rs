@@ -189,6 +189,14 @@ struct OneCopyState {
 }
 
 impl OneCopyRoots {
+    /// Forgets each root and each file, under the one lock: a full build of a dev session resolves each import again,
+    /// so a package that changed in the session (a new entry file) is no second copy of what it was.
+    pub(crate) fn clear(&self) {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.roots.clear();
+        state.files.clear();
+    }
+
     /// Records the root of the package that `specifier` of `importer` resolved to (`resolved`, a module id), when the
     /// package is one of [`ONE_COPY_PACKAGES`], and the file of the entry `specifier`. `origin` is the importer from
     /// which the build resolved it.

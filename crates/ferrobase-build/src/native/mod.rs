@@ -645,18 +645,27 @@ impl Plugin for NativePlugin {
         "ferrobase:one-entry-native".into()
     }
 
-    /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build.
+    /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build. The
+    /// one-copy backstop starts empty at each scan (Rolldown runs `build_start` for a partial scan too, which can then
+    /// miss a split that a full build stops), so that it holds no file of a package as it was before a change.
     async fn build_start(&self, _ctx: &PluginContext, _args: &rolldown::plugin::HookBuildStartArgs<'_>) -> HookNoopReturn {
         if let Some(entries) = &self.alias_entries {
             entries.clear_cache();
         }
+        self.one_copy.clear();
         Ok(())
     }
 
-    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`).
-    async fn watch_change(&self, _ctx: &PluginContext, _path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
+    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`). The one-copy
+    /// backstop starts empty only for a change of a `package.json` (when Rolldown's dev engine also clears its resolver
+    /// cache): the HMR stage of that task resolves the changed modules and the importers of a deleted one with the new
+    /// entry file, and a file kept from before the change would be a false second file that stops the task.
+    async fn watch_change(&self, _ctx: &PluginContext, path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
         if let Some(entries) = &self.alias_entries {
             entries.clear_cache();
+        }
+        if Path::new(path).file_name().is_some_and(|name| name == "package.json") {
+            self.one_copy.clear();
         }
         Ok(())
     }

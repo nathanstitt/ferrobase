@@ -946,14 +946,23 @@ async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import
 }
 
 /// A stand-in `@tanstack/db` with the layout of the real one: `main` is `dist/cjs/index.cjs`, `module` and the `import`
-/// condition are `dist/esm/index.js`.
-fn dual_tanstack_db(root: &Path) {
+/// condition are `dist/esm/index.js`. With `require_first`, the `exports` map has `require` before `import`: the web
+/// conditions have `import` for each kind of import (`resolve::WEB_CONDITIONS`), so only that order gives a
+/// `require()` on the web the CommonJS file.
+fn dual_tanstack_db(root: &Path, require_first: bool) {
     let db = root.join("node_modules/@tanstack/db");
+    let conditions = if require_first {
+        "\"require\": \"./dist/cjs/index.cjs\", \"import\": \"./dist/esm/index.js\""
+    } else {
+        "\"import\": \"./dist/esm/index.js\", \"require\": \"./dist/cjs/index.cjs\""
+    };
     write(
         &db,
         "package.json",
-        "{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \"module\": \"dist/esm/index.js\", \
-         \"exports\": {\".\": {\"import\": \"./dist/esm/index.js\", \"require\": \"./dist/cjs/index.cjs\"}}}",
+        &format!(
+            "{{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \"module\": \"dist/esm/index.js\", \
+             \"exports\": {{\".\": {{{conditions}}}}}}}"
+        ),
     );
     write(&db, "dist/esm/index.js", "export const marker = 'MARKER_DB_ESM'\n");
     write(&db, "dist/cjs/index.cjs", "module.exports = { marker: 'MARKER_DB_CJS' }\n");
@@ -962,7 +971,7 @@ fn dual_tanstack_db(root: &Path) {
 /// G47, R3: the backstop compares the files of each entry of a one-copy package. Two files of `@tanstack/db` stop the
 /// build with `client_package_two_copies`, which names both files and both importers: (a) a tsconfig alias to the
 /// package's CommonJS file next to a bare import (the `import` file), (b) a `require()` and an `import` of the dual
-/// package (native only: on the web both kinds get the ESM file, so that build has one file and passes). Twin: the
+/// package (on the web with `require` before `import` in its `exports`, the only order that splits there). Twin: the
 /// same apps with neither the alias nor the `require()` build.
 #[tokio::test]
 async fn two_files_of_one_copy_package_stop_the_build() {
@@ -976,7 +985,7 @@ async fn two_files_of_one_copy_package_stop_the_build() {
                 let fixture = alias_app(mode, alias, "@tanstack/db", "@tanstack/react-db");
                 let root = &fixture.root;
                 if matches!(mode, Mode::Web | Mode::DevWeb) {
-                    dual_tanstack_db(root);
+                    dual_tanstack_db(root, shape == 'b');
                 }
                 bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
                 if user == "fx-cjs-user" {
@@ -998,12 +1007,7 @@ async fn two_files_of_one_copy_package_stop_the_build() {
                 let errors = match result {
                     Ok(text) => {
                         let markers: Vec<&str> = ["MARKER_DB_ESM", "MARKER_DB_CJS"].into_iter().filter(|m| text.contains(m)).collect();
-                        // On the web the `require()` gets the ESM file too: the web conditions have `import` for each kind
-                        // of import (`resolve::WEB_CONDITIONS`), so the build has one file, and it is right to build it.
-                        let web = matches!(mode, Mode::Web | Mode::DevWeb);
-                        if !(web && shape == 'b' && markers == ["MARKER_DB_ESM"]) {
-                            took_two.push((mode, shape, markers));
-                        }
+                        took_two.push((mode, shape, markers));
                         continue;
                     }
                     Err(errors) => errors,
@@ -1056,4 +1060,48 @@ async fn a_dev_build_takes_the_new_exports_file_of_an_aliased_package() {
     dev.close().await.unwrap();
     result.unwrap_or_else(|errors| panic!("the build after the rename failed: {errors:#?}"));
     assert!(text.contains("MARKER_UI_B"), "the build after the rename did not take the new exports file");
+}
+
+/// G47, in a dev session: the one-copy backstop follows a change of a one-copy package. The dual stand-in `@tanstack/db`
+/// renames its `import` file between two builds; the next build takes the new file with no `client_package_two_copies`
+/// (a file map kept from the first build would hold the old file as a second file of the entry).
+#[tokio::test]
+async fn a_dev_build_takes_the_new_entry_file_of_a_one_copy_package() {
+    let fixture = alias_app(Mode::DevNative, "", "@tanstack/db", "@tanstack/react-db");
+    let root = &fixture.root;
+    // `alias_app` made `node_modules/@tanstack` a directory of links: the stand-in replaces the link, not the fixture.
+    std::fs::remove_file(root.join("node_modules/@tanstack/db")).unwrap();
+    dual_tanstack_db(root, false);
+    bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    assert!(text.contains("MARKER_DB_ESM"), "the first build did not take the import file");
+    let db = root.join("node_modules/@tanstack/db");
+    write(&db, "dist/esm/next.js", "export const marker = 'MARKER_DB_NEXT'\n");
+    write(
+        &db,
+        "package.json",
+        "{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \
+         \"exports\": {\".\": {\"import\": \"./dist/esm/next.js\", \"require\": \"./dist/cjs/index.cjs\"}}}",
+    );
+    std::fs::remove_file(db.join("dist/esm/index.js")).unwrap();
+    write(
+        root,
+        "app/index.tsx",
+        "import * as dep from '@tanstack/db'\nimport { marker } from '@tanstack/react-db'\n\
+         export default function Page() { return JSON.stringify([dep, marker, 2]) }\n",
+    );
+    let changes = [
+        FileChange { path: db.join("dist/esm/next.js"), kind: ChangeKind::Create },
+        FileChange { path: db.join("package.json"), kind: ChangeKind::Update },
+        FileChange { path: db.join("dist/esm/index.js"), kind: ChangeKind::Delete },
+        FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+    ];
+    let task = dev.change(&changes).await;
+    let result = task.build.map(|_| ());
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    dev.close().await.unwrap();
+    result.unwrap_or_else(|errors| panic!("the build after the rename failed: {errors:#?}"));
+    assert!(text.contains("MARKER_DB_NEXT"), "the build after the rename did not take the new import file");
 }
