@@ -507,7 +507,9 @@ fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Res
     // The WAL frames after a commit, at most one sample each 10 ms (about 13,000 in an S4 run, a small memory cost).
     if let Ok(mut frames) = WAL_FRAMES.lock() {
         let now = Instant::now();
-        if frames.last().is_none_or(|(at, _)| now.duration_since(*at) >= std::time::Duration::from_millis(10)) {
+        // Never past the capacity that `watch_wal` reserved: a push must not reallocate inside a timed commit.
+        let room = frames.len() < frames.capacity();
+        if room && frames.last().is_none_or(|(at, _)| now.duration_since(*at) >= std::time::Duration::from_millis(10)) {
             frames.push((now, pages));
         }
     }
@@ -524,13 +526,18 @@ fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Res
 }
 
 /// Puts [`wal_hook`] on the writer connection (through `with_writer`, before the load), with the
-/// `wal_autocheckpoint` that the connection has; clears the events of an earlier run. Gives that value.
-pub fn watch_wal(db: &Database) -> Result<i32, String> {
+/// `wal_autocheckpoint` that the connection has; clears the events of an earlier run. Gives that value. `run` is the
+/// length of the load: the frame samples (one each 10 ms) are reserved for it now, so no push inside a timed commit
+/// reallocates.
+pub fn watch_wal(db: &Database, run: std::time::Duration) -> Result<i32, String> {
     if let Ok(mut events) = WAL_CHECKPOINTS.lock() {
         events.clear();
     }
     if let Ok(mut frames) = WAL_FRAMES.lock() {
         frames.clear();
+        // The setup before the window and the stop after it run commits too: 30 s more than the run.
+        let samples = usize::try_from((run + std::time::Duration::from_secs(30)).as_millis() / 10).unwrap_or(usize::MAX);
+        frames.reserve(samples);
     }
     WAL_COMMITS.store(0, Ordering::Relaxed);
     WAL_LARGEST_PAGES.store(0, Ordering::Relaxed);

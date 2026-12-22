@@ -116,8 +116,9 @@ fn case(name: &str) -> Vec<u8> {
 /// whose reservation is a `HashMap` (sites 1, 3, 7, 8: the map writes its control bytes at the reservation). A `Vec`
 /// reservation (sites 2, 4, 5, 6) is not written, so neither macOS nor Linux counts it in the resident memory: those
 /// cases check the result only, and the mutation check of the Task 4b fix report shows that they stay green without
-/// their cap. Counting the requested bytes needs a counting `#[global_allocator]`, which is `unsafe` code (an
-/// `unsafe impl GlobalAlloc`) and is forbidden in this workspace without the owner's approval.
+/// their cap: those four sites rest on code reading only, an open proof gap for the owner. Counting the requested
+/// bytes needs a counting `#[global_allocator]`, which is `unsafe` code (an `unsafe impl GlobalAlloc`) and is
+/// forbidden in this workspace without the owner's approval.
 const CASES: [&str; 10] = [
     "update_clients_2_26",                    // site 1
     "update_blocks_2_31",                     // site 2

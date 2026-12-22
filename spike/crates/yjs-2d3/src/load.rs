@@ -792,7 +792,7 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         }
         None => None,
     };
-    let autocheckpoint = store::watch_wal(&db)?;
+    let autocheckpoint = store::watch_wal(&db, config.warm + config.window)?;
     let writer = YjsWriter::start(db.clone())?;
     // A log for the big room, so that its compaction prunes rows.
     if let Some(big) = &big {

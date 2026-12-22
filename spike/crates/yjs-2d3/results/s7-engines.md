@@ -199,6 +199,10 @@ never types a root of the server document.
 6. The spike's `Octo` re-checks a failed apply with the public decoder; y-octo's apply uses the same decoder with
    another sink (`decode_batch_v1_with_limits`, not public). A production wrapper must close that gap (a public batch
    decode, or a poison on every error after the size check).
+7. Four sites of yrs change 4 (2: the blocks of a client; 4: an `Any` array; 5: the JSON content; 6: the `Any`
+   content) are `Vec` reservations. K11 measures resident memory, which does not count an unwritten reservation, so
+   with one of these caps removed K11 stays green. These four sites rest on code reading only: an open proof gap. A
+   test needs a counting global allocator, which is `unsafe` code; no `unsafe` is allowed without the owner's approval.
 
 ## Update format of tinycld (read from source, no V2)
 

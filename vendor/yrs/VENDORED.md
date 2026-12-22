@@ -129,8 +129,9 @@ needs a new approval.
 - Tests: K11 `a_huge_count_is_invalid_update` (10 cases, each `invalid_update` with a child peak below 64 MiB) and its
   twin `a_normal_count_applies`, in `crates/ferrobase-yjs/tests/k11.rs`. The peak rule proves the `HashMap` sites
   (1, 3, 7, 8): with its cap removed, each one's case goes over 64 MiB. It does not prove the `Vec` sites (2, 4, 5,
-  6): with their caps removed, their cases stay green, because the reservation is never written. A check of those
-  needs a counting global allocator, which is `unsafe` code and waits for the owner's approval.
+  6): with their caps removed, their cases stay green, because the reservation is never written. Those four sites rest
+  on code reading only: an open proof gap for the owner. A test of them needs a counting global allocator, which is
+  `unsafe` code, and no `unsafe` is allowed without the owner's approval.
 
 ### At an upgrade
 
