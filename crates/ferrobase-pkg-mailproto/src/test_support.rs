@@ -18,7 +18,9 @@ use ferrobase_data::seed::SeedSource;
 use ferrobase_data::{
     Authority, CollectionName, Database, DbError, NoServerCode, Op, PackageAccess, PackageName, Peers, Row, ServerCode, User, UserId, Value,
 };
-use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed};
+use ferrobase_js::seed::{
+    SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
+};
 use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
@@ -368,7 +370,9 @@ impl MailHarness {
             private_tables: DECL.private_tables.iter().map(|table| table.to_ascii_lowercase()).collect(),
             access,
         };
-        let info = SeedRunInfo { env: SeedEnv::parse(env).expect("the environment"), run };
+        // The anchor of a run with no `seed.utcOffsetMinutes`: the UTC day of the start.
+        let clock = SeedClockInfo { day: ferrobase_data::seed::day_text(start_ms), utc_offset_minutes: 0 };
+        let info = SeedRunInfo { env: SeedEnv::parse(env).expect("the environment"), run, clock };
         let source = Arc::new(SeedSource::new(start_ms, env));
         let (cx, end) =
             SeedContext::new(package, PackageDb::new(database.clone(), scope), database, info, source, Arc::new(NoSeedServices));
