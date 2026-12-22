@@ -481,6 +481,8 @@ pub fn set_synchronous_full(db: &Database) -> Result<i64, String> {
 /// One WAL checkpoint that the commit of the writer connection ran (S4).
 #[derive(Debug, Clone, Copy)]
 pub struct WalCheckpoint {
+    /// The commit that asked for it (the same as `started` for a checkpoint in the commit).
+    pub asked: Instant,
     pub started: Instant,
     pub took: std::time::Duration,
     /// The frames in the WAL after the commit that started it.
@@ -517,12 +519,105 @@ fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Res
     if limit > 0 && pages >= limit {
         let started = Instant::now();
         let result = wal.checkpoint_v2(rusqlite::hooks::CheckpointMode::PASSIVE).ok();
-        let event = WalCheckpoint { started, took: started.elapsed(), pages, result };
+        let event = WalCheckpoint { asked: started, started, took: started.elapsed(), pages, result };
         if let Ok(mut events) = WAL_CHECKPOINTS.lock() {
             events.push(event);
         }
     }
+    // Task 4h: the commit only asks the checkpoint task; `try_send` never waits, and a full channel means that a
+    // request is already there.
+    if let Ok(signal) = CHECKPOINT_SIGNAL.lock()
+        && let Some((frames, sender)) = signal.as_ref()
+        && pages >= *frames
+    {
+        let _ = sender.try_send((Instant::now(), pages));
+    }
     Ok(())
+}
+
+/// Task 4h: the request channel from [`wal_hook`] to the checkpoint task, with the frames at which a commit asks.
+/// `rusqlite`'s WAL hook takes a `fn` pointer with no data, so the hook can reach the task only through a static, as
+/// the other WAL records above; one process runs one load at a time. Production code (Task 6) cannot copy this.
+type Request = (Instant, i32);
+static CHECKPOINT_SIGNAL: std::sync::Mutex<Option<(i32, std::sync::mpsc::SyncSender<Request>)>> = std::sync::Mutex::new(None);
+
+/// `PRAGMA wal_autocheckpoint = 0` on the writer connection, read back in the same closure (Task 4h). Run it before
+/// [`watch_wal`]: the pragma replaces a WAL hook of the connection with SQLite's own (or with none).
+pub fn autocheckpoint_off(db: &Database) -> Result<i32, String> {
+    db.with_writer(|conn| -> rusqlite::Result<i32> {
+        conn.execute_batch("PRAGMA wal_autocheckpoint = 0")?;
+        conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+    })
+    .map_err(|e| format!("writer: {e}"))?
+    .map_err(|e| format!("wal_autocheckpoint: {e}"))
+}
+
+/// `PRAGMA wal_autocheckpoint` of the writer connection. SQLite gives 0 while a WAL hook of our own is on the connection
+/// ([`watch_wal`]), whatever was set before.
+pub fn autocheckpoint(db: &Database) -> Result<i32, String> {
+    db.with_writer(|conn| conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i32>(0)))
+        .map_err(|e| format!("writer: {e}"))?
+        .map_err(|e| format!("read wal_autocheckpoint: {e}"))
+}
+
+/// `PRAGMA page_size` of the database (a WAL frame is a page and 24 bytes).
+pub fn page_size(db: &Database) -> Result<u64, String> {
+    db.with_writer(|conn| conn.query_row("PRAGMA page_size", [], |r| r.get::<_, u64>(0)))
+        .map_err(|e| format!("writer: {e}"))?
+        .map_err(|e| format!("read page_size: {e}"))
+}
+
+/// Task 4h: the checkpoint task. Its own connection to the database runs `PRAGMA wal_checkpoint(PASSIVE)` after a
+/// commit of the writer that leaves at least `frames` frames in the WAL ([`wal_hook`] asks). A PASSIVE checkpoint
+/// takes no write lock and calls no busy handler, so the writer never waits for it; at most one runs at a time.
+pub struct CheckpointTask {
+    handle: std::thread::JoinHandle<Vec<WalCheckpoint>>,
+}
+
+impl CheckpointTask {
+    pub fn start(file: &std::path::Path, frames: i32) -> Result<CheckpointTask, String> {
+        let conn = ferrobase_data::connection::open(file).map_err(|e| format!("open the checkpoint connection: {e}"))?;
+        let (sender, requests) = std::sync::mpsc::sync_channel::<Request>(1);
+        *CHECKPOINT_SIGNAL.lock().map_err(|_| "the checkpoint signal is poisoned")? = Some((frames, sender));
+        let handle = ferrobase_spawn::thread("s4-checkpoint")
+            .spawn(move || {
+                let mut events = Vec::new();
+                // The channel ends when `stop` drops the sender.
+                while let Ok((asked, pages)) = requests.recv() {
+                    let started = Instant::now();
+                    let result = conn
+                        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                            Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?, r.get::<_, i32>(2)?))
+                        })
+                        .ok()
+                        .filter(|(busy, _, _)| *busy == 0)
+                        .map(|(_, log, done)| (log, done));
+                    events.push(WalCheckpoint { asked, started, took: started.elapsed(), pages, result });
+                    // A request that came while this checkpoint ran is old: the next commit asks again when the WAL
+                    // still has the frames.
+                    while requests.try_recv().is_ok() {}
+                }
+                events
+            })
+            .map_err(|e| format!("start the checkpoint task: {}", e.kind()));
+        match handle {
+            Ok(handle) => Ok(CheckpointTask { handle }),
+            Err(e) => {
+                if let Ok(mut signal) = CHECKPOINT_SIGNAL.lock() {
+                    *signal = None;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Stops the requests, waits for a checkpoint that runs, and gives each checkpoint of the task.
+    pub fn stop(self) -> Result<Vec<WalCheckpoint>, String> {
+        if let Ok(mut signal) = CHECKPOINT_SIGNAL.lock() {
+            *signal = None;
+        }
+        self.handle.join().map_err(|_| "the checkpoint task panicked".to_string())
+    }
 }
 
 /// Puts [`wal_hook`] on the writer connection (through `with_writer`, before the load), with the

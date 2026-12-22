@@ -149,6 +149,21 @@ pub fn require_idle_below(part: &str, max_load: f64) -> Result<(), String> {
     Err("busy".into())
 }
 
+/// The start gate of a timed run, with or without `YJS_2D3_REQUIRE_IDLE` (Task 4h, review of Task 4g): no other build
+/// process and a 1-minute load average of at most `max_load`. An unknown load average does not start the run.
+pub fn require_start(part: &str, max_load: f64) -> Result<(), String> {
+    let now = sample();
+    if now.other_builds() > 0 {
+        println!("busy: {part} did not start: other build processes run: {:?} (load average {:?})", now.builds, now.load1);
+        return Err("busy".into());
+    }
+    if now.load1.is_some_and(|l| l <= max_load) {
+        return Ok(());
+    }
+    println!("busy: {part} did not start: load average {:?} is over {max_load:.1} (or unknown)", now.load1);
+    Err("busy".into())
+}
+
 /// The record of one timed run.
 #[derive(Clone, Debug, Default)]
 pub struct Record {

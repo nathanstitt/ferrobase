@@ -68,6 +68,8 @@ pub struct Timeline<'a> {
     pub rows: &'a [RowWrite],
     pub wal_events: &'a WalEvents,
     pub autocheckpoint: i32,
+    /// Who ran the checkpoints of `wal_events` (S4: the commits of the writer; Task 4h: the checkpoint task too).
+    pub checkpointer: &'a str,
     pub compaction: Option<CompactionTimes>,
     pub wal: &'a [(Instant, u64)],
     pub samples: &'a [Sample],
@@ -210,7 +212,8 @@ impl Timeline<'_> {
         let busy = checkpoints.iter().filter(|c| c.result.is_none()).count();
         let _ = writeln!(
             out,
-            "  - WAL (hook on the writer connection, the same work as SQLite's auto-checkpoint at {} frames): {} commits seen, largest WAL {} frames; {} checkpoints in all, {} in the window ({}), {busy} gave an error.",
+            "  - WAL ({}, at {} frames): {} commits seen, largest WAL {} frames; {} checkpoints in all, {} in the window ({}), {busy} gave an error or busy.",
+            self.checkpointer,
             self.autocheckpoint,
             self.wal_events.commits,
             self.wal_events.largest_pages,

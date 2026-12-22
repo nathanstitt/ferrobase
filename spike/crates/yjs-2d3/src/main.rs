@@ -13,17 +13,21 @@
 //!   yjs-2d3 s3-slices octo-prod --round <1|2|3>         (Task 4g: S3 with the import in smaller slices; one round)
 //!   yjs-2d3 s3-slices octo-prod --smoke                  (one short round that proves the code paths; not a result)
 //!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>] [--smoke]      (S4: mixed load on the writer, with the stall analysis)
+//!   yjs-2d3 s4-checkpoint octo-prod --run <1|2|3>        (Task 4h: S4 with a controlled WAL checkpoint; both arms)
+//!   yjs-2d3 s4-checkpoint octo-prod --smoke              (one short run of both arms that proves the code paths)
 //!   yjs-2d3 s6 <yrs|octo> [--smoke]                      (S6: synchronous=NORMAL against FULL)
-//!   yjs-2d3 report <s1|s2|s3|s3-slices|s4|s6>            (joins the part files into results/<spike>.md)
+//!   yjs-2d3 report <s1|s2|s3|s3-slices|s4|s4-checkpoint|s6>   (joins the part files into results/<spike>.md)
 //!
 //! `--smoke`: short windows that only prove that the code paths work; no part file is written.
 //! `YJS_2D3_REQUIRE_IDLE=1`: a timed part (s3, s3-slices, s4, s6) prints `busy` and stops when another build process
-//! runs; s3-slices also when the load average is over 12.0 at its start.
+//! runs; s3-slices also when the load average is over 12.0 at its start. A timed s4-checkpoint run always has that gate
+//! (with or without the variable), and is refused on a machine that is not Linux.
 #![forbid(unsafe_code)]
 mod apifit;
 mod backup;
 mod builders;
 mod canon;
+mod checkpoint;
 mod checks;
 mod child;
 mod client;
@@ -48,7 +52,8 @@ fn usage() -> ExitCode {
         "usage: yjs-2d3 engines [--node-modules <dir>] [--node <path>] [--out <file>] | yjs-2d3 child <engine> <case> | yjs-2d3 s5 <pb_data> [--out <file>]\n\
          | yjs-2d3 s1 <append|compact|apply|version|notified|compact-split> | yjs-2d3 s2 | yjs-2d3 s3 <yrs|octo> [--round <n>] [--smoke]\n\
          | yjs-2d3 s3-slices octo-prod (--round <n> | --smoke)\n\
-         | yjs-2d3 s4 <yrs|octo> [--run <n>] [--smoke] | yjs-2d3 s6 <yrs|octo> [--smoke] | yjs-2d3 report <s1|s2|s3|s3-slices|s4|s6>"
+         | yjs-2d3 s4 <yrs|octo> [--run <n>] [--smoke] | yjs-2d3 s4-checkpoint octo-prod (--run <n> | --smoke)\n\
+         | yjs-2d3 s6 <yrs|octo> [--smoke] | yjs-2d3 report <s1|s2|s3|s3-slices|s4|s4-checkpoint|s6>"
     );
     ExitCode::from(2)
 }
@@ -67,7 +72,9 @@ fn runs_of(args: &[String], flag: &str) -> Option<Vec<u32>> {
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `--smoke` (s3, s4, s6): short windows that prove the code paths work; no part file.
-    if matches!(args.first().map(String::as_str), Some("s3" | "s3-slices" | "s4" | "s6")) && args.iter().any(|a| a == "--smoke") {
+    if matches!(args.first().map(String::as_str), Some("s3" | "s3-slices" | "s4" | "s4-checkpoint" | "s6"))
+        && args.iter().any(|a| a == "--smoke")
+    {
         args.retain(|a| a != "--smoke");
         report::set_smoke();
     }
@@ -132,6 +139,11 @@ fn main() -> ExitCode {
         },
         Some("s4") => match (arg(1), runs_of(&args, "--run")) {
             (Some(engine), Some(runs)) => load::run_s4(engine, &runs),
+            _ => usage(),
+        },
+        // Task 4h: each timed run is its own process with one run of each arm, so a timed run names one run.
+        Some("s4-checkpoint") => match (arg(1), runs_of(&args, "--run")) {
+            (Some(engine), Some(runs)) if runs.len() == 1 => checkpoint::run(engine, runs[0]),
             _ => usage(),
         },
         Some("s6") => match arg(1) {

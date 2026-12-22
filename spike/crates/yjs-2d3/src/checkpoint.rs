@@ -1,0 +1,338 @@
+//! Task 4h (ruling 30): S4 again, with a controlled WAL checkpoint, on y-octo with the production limits (`octo-prod`).
+//!
+//! The workload and the stall analysis are S4's (`load.rs`, `stalls.rs`): 100 rooms typing, row writes each 5 ms,
+//! search writes each 20 ms, one compaction of the 17 MB room at 60 s; 10 s warm-up, 120 s measured.
+//!
+//! Two arms:
+//! - control: SQLite's auto-checkpoint of 1,000 frames in the commit of the one writer, as S4;
+//! - controlled: the writer connection has `PRAGMA wal_autocheckpoint = 0` (read back before and after the load), so
+//!   no commit of the writer runs a checkpoint; a checkpoint task with its own connection runs
+//!   `PRAGMA wal_checkpoint(PASSIVE)` after a commit that leaves at least 1,000 frames in the WAL (the WAL hook gives
+//!   the count and asks with a `try_send`, which never waits). A PASSIVE checkpoint takes no write lock, so the writer
+//!   never waits for it.
+//!
+//! One run (`--run n`) is one process with one run of each arm. The arm order turns with the run (run 1 control first,
+//! run 2 controlled first, run 3 control first), because a warm process helps the later arm. A timed run is refused on
+//! a machine that is not Linux, and starts only with no other build and a load average of at most 12.0.
+use std::process::ExitCode;
+use std::time::Duration;
+
+use crate::engine::{Engine, OctoProd};
+use crate::load::{
+    BATCH_INTERVAL, CONTROLLED_FRAMES, LoadConfig, LoadRun, ROOMS, ROW_INTERVAL, SEARCH_INTERVAL, WORKBOOK_CELLS, describe, finish,
+    load_run, part_name, workbook_state,
+};
+use crate::machine_load;
+use crate::report::{self, mib, ms};
+use crate::room::RoomEngine;
+use crate::scratch::Scratch;
+
+/// The largest 1-minute load average at the start of a timed run (Task 4g rules, ruling 6).
+const START_LOAD_MAX: f64 = 12.0;
+/// The WAL ceiling of `ferrobase-data` (the stop round, fact B1; also `journal_size_limit`).
+const CEILING: u64 = ferrobase_data::DEFAULT_WAL_CEILING;
+/// The prefix of the line that gives the numbers of one arm of one run to `report s4-checkpoint`:
+/// `S4CPRUN\t<machine>\t<engine>\t<arm>\t<run>\t<position in the run>\t<p50>\t<p99>\t<max>\t<commit p99>\t
+/// <WAL file max bytes>\t<WAL max bytes by frames>\t<checkpoints>\t<valid>\t<failed checks>` (microseconds; valid 0 or
+/// 1).
+const CP_RUN: &str = "S4CPRUN\t";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arm {
+    Control,
+    Controlled,
+}
+
+impl Arm {
+    fn name(self) -> &'static str {
+        match self {
+            Arm::Control => "control",
+            Arm::Controlled => "controlled",
+        }
+    }
+}
+
+/// The arms of run `run`, in order: run 2 starts with the controlled arm, runs 1 and 3 with the control.
+fn order(run: u32) -> [Arm; 2] {
+    if run.is_multiple_of(2) { [Arm::Controlled, Arm::Control] } else { [Arm::Control, Arm::Controlled] }
+}
+
+/// The stop round of the WAL ceiling (fact B1) in one run, from the WAL file size: `WalCeiling::after_commit` starts
+/// a round only after a commit that finds the file above the ceiling.
+fn stop_round(wal_max: u64) -> String {
+    if wal_max <= CEILING {
+        format!(
+            "no stop round could start: the WAL file stayed at or below the ceiling (largest {} <= {}), so no commit, Yjs-only or not, started one",
+            mib(wal_max),
+            mib(CEILING)
+        )
+    } else {
+        format!(
+            "the WAL file went above the ceiling (largest {} > {}): a commit with a sequence (a row write) can have started a round; a Yjs-only commit does not call `after_commit` (B1, read in the code), which the spike does not observe",
+            mib(wal_max),
+            mib(CEILING)
+        )
+    }
+}
+
+fn arm_text(arm: Arm, position: usize, run: &LoadRun) -> String {
+    let mut text = describe(&format!("{} (position {position} of the run)", arm.name()), run);
+    for (when, value) in &run.autocheckpoint {
+        text.push_str(&format!("- PRAGMA wal_autocheckpoint of the writer, {when}: {value}\n"));
+    }
+    text.push_str(&format!(
+        "- Checkpoints: {} by the writer's commits, {} by the checkpoint task. Largest WAL after a commit: {} frames, {} ({} bytes; the ceiling is {}). Largest WAL file: {}.\n",
+        run.writer_checkpoints,
+        run.task_checkpoints,
+        run.wal_frames_max,
+        mib(run.wal_frames_bytes),
+        run.wal_frames_bytes,
+        mib(CEILING),
+        mib(run.wal_max)
+    ));
+    text.push_str(&format!("- Stop round of the WAL ceiling (fact B1): {}\n", stop_round(run.wal_max)));
+    text.push_str(&format!("- The checkpoints (s from the window start), {} in all:\n", run.writer_checkpoints + run.task_checkpoints));
+    for line in &run.checkpoint_lines {
+        text.push_str(&format!("  - {line}\n"));
+    }
+    text.push('\n');
+    text
+}
+
+fn s4_checkpoint<E: RoomEngine>(run: u32) -> Result<(), String> {
+    let part = part_name(E::NAME, "run", &[run]);
+    if !report::smoke() {
+        if report::machine_kind() != "linux" {
+            return Err(format!("refused: a timed run of s4-checkpoint {part} runs only on Linux (use --smoke here)"));
+        }
+        machine_load::require_start(&format!("s4-checkpoint {part}"), START_LOAD_MAX)?;
+    }
+    let scratch = Scratch::new(&format!("s4-checkpoint-{part}"))?;
+    let mut text = report::part_header("S4 checkpoint", &part, scratch.path());
+    let big = workbook_state(WORKBOOK_CELLS);
+    let (warm, window) =
+        (report::window(Duration::from_secs(10), Duration::from_secs(1)), report::window(Duration::from_secs(120), Duration::from_secs(4)));
+    let arms = order(run);
+    text.push_str(&format!(
+        "Engine {} (the production `ReadLimits`). {ROOMS} rooms typing ({BATCH_INTERVAL:?} per batch per room), rows each {ROW_INTERVAL:?}, search rows each {SEARCH_INTERVAL:?}, 17 MB room {} bytes, {warm:?} warm-up, {window:?} measured. Latency from the arrival at the queue to the commit return. The controlled arm: a PASSIVE checkpoint on the task's own connection after a commit that leaves at least {CONTROLLED_FRAMES} frames.\n\nArm order of this run: {} then {}.\n\n",
+        E::NAME,
+        big.len(),
+        arms[0].name(),
+        arms[1].name()
+    ));
+    let mut tail = String::new();
+    for (index, arm) in arms.into_iter().enumerate() {
+        let dir = scratch.fresh(&format!("{}-{run}", arm.name()))?.join("db");
+        let config = LoadConfig { warm, window, rows: true, big: Some(big.clone()), full: false, controlled: arm == Arm::Controlled };
+        let result = load_run::<E>(&dir, &config)?;
+        text.push_str(&arm_text(arm, index + 1, &result));
+        let failed = result.checks.len() + result.errors.len() + usize::from(result.appends.count == 0);
+        let valid = result.record.not_valid().is_none() && report::machine_kind() == "linux";
+        let numbers = format!(
+            "run {run}: p50 {} / p99 {} / max {} (commit p99 {}); WAL file max {}, by frames {}{}",
+            ms(result.appends.p50),
+            ms(result.appends.p99),
+            ms(result.appends.max),
+            ms(result.commits.p99),
+            mib(result.wal_max),
+            mib(result.wal_frames_bytes),
+            result.cut.as_ref().map_or_else(String::new, |cut| format!("; LOAD ENDED EARLY: {cut}"))
+        );
+        let value = if failed > 0 {
+            format!("FAIL (checks or errors: {failed}); {numbers}")
+        } else if !valid {
+            format!("not valid (not Linux, or R5); numbers, information only: {numbers}")
+        } else {
+            machine_load::gate(&[&result.record], &numbers, &numbers)
+        };
+        tail.push_str(&format!(
+            "{CP_RUN}{}\t{}\t{}\t{run}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{failed}\n",
+            report::machine_kind(),
+            E::NAME,
+            arm.name(),
+            index + 1,
+            result.appends.p50,
+            result.appends.p99,
+            result.appends.max,
+            result.commits.p99,
+            result.wal_max,
+            result.wal_frames_bytes,
+            result.writer_checkpoints + result.task_checkpoints,
+            u8::from(valid)
+        ));
+        tail.push_str(&report::verdict(
+            &format!("S4 checkpoint, arm {}: p50 / p99 / max append latency per run", arm.name()),
+            E::NAME,
+            &value,
+        ));
+    }
+    // The rows over all the runs of all the parts are made by `yjs-2d3 report s4-checkpoint`.
+    text.push_str(&tail);
+    report::write_part("s4-checkpoint", &part, &text)?;
+    Ok(())
+}
+
+pub fn run(engine: &str, run: u32) -> ExitCode {
+    // Ruling 30: y-octo with the production limits only; yrs does not run.
+    let result = if engine == OctoProd::NAME {
+        s4_checkpoint::<OctoProd>(run)
+    } else {
+        Err(format!("unknown engine {engine}: s4-checkpoint runs only {}", OctoProd::NAME))
+    };
+    finish("s4-checkpoint", result)
+}
+
+pub const INTRO: &str = "# S4 with a controlled WAL checkpoint (plan Task 4h, ruling 30; spec 20 row S4)\n\nThe workload and the stall analysis are S4's (100 rooms typing, row writes each 5 ms, search writes each 20 ms, one compaction of a 17 MB room at 60 s; 10 s warm-up, 120 s measured), on y-octo with the production limits (`octo-prod`). Two arms: the control (SQLite's auto-checkpoint of 1,000 frames in the commit of the one writer, as S4) and the controlled checkpoint (the writer connection has `PRAGMA wal_autocheckpoint = 0`, read back before and after the load; a checkpoint task with its own connection runs `PRAGMA wal_checkpoint(PASSIVE)` after a commit that leaves at least 1,000 frames in the WAL, asked by the WAL hook with a send that never waits).\n\nEach run is one process with one run of each arm; the arm order turns (run 1 control first, run 2 controlled first, run 3 control first). A timed run is refused on a machine that is not Linux and starts only with no other build and a load average of at most 12.0; R5 marks a run not valid when another build runs or the load average goes over half the cores.\n\nNotes:\n- SQLite reports `wal_autocheckpoint` as 0 while a WAL hook of our own is on the connection. The read-back before the load is the value that the pragma set; the read-back after the load is 0 in both arms. The proof that the writer ran no checkpoint in the controlled arm is the count of checkpoints that its commits ran (a check: it must be 0).\n- The WAL file size is a high-water mark (`journal_size_limit` = 256 MiB). The largest WAL by frames (the hook, after each commit) shows whether the checkpoints keep up.\n- The stop round of the WAL ceiling (fact B1) starts only after a commit that finds the WAL file above the ceiling. The spike reads it from the WAL size; it does not see the round itself.\n- A run ends its load early when the WAL file passes 1 GiB (four times the ceiling; a probe stays under 2 GiB of disk); its part says so, and its WAL row fails.\n- More than 3,000 checkpoints in a run are listed as one line per second and the 20 longest.\n- No bound for the max exists yet: the controller sets it from these numbers (plan Task 4h, Step 5).\n- The channel from the WAL hook to the checkpoint task is a static, because `rusqlite`'s WAL hook takes a `fn` pointer with no data; production code (Task 6) needs another way.";
+
+/// The rows over all the parts (`S4CPRUN` lines): for each arm the latencies, the WAL and the row S4 rule of today
+/// (p99 <= 100 ms, WAL < 256 MiB); for each engine the WAL of the controlled arm against the control, and the stop
+/// round. A row gives a verdict only when runs 1, 2 and 3 of the arm are each there once and valid; a failed check
+/// makes it FAIL.
+pub fn overall(texts: &[String]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    /// Arm -> the numbers of each line.
+    type Arms = BTreeMap<String, Vec<Vec<u64>>>;
+    // (machine, engine) -> the arms.
+    let mut groups: BTreeMap<(String, String), Arms> = BTreeMap::new();
+    for line in texts.iter().flat_map(|t| t.lines()) {
+        let Some(rest) = line.strip_prefix(CP_RUN) else { continue };
+        let fields: Vec<&str> = rest.split('\t').collect();
+        let numbers: Option<Vec<u64>> = fields.iter().skip(3).map(|f| f.parse().ok()).collect();
+        if let (Some(machine), Some(engine), Some(arm), Some(numbers)) = (fields.first(), fields.get(1), fields.get(2), numbers)
+            && numbers.len() == 11
+        {
+            groups.entry(((*machine).to_string(), (*engine).to_string())).or_default().entry((*arm).to_string()).or_default().push(numbers);
+        }
+    }
+    let mut rows = Vec::new();
+    for ((machine, engine), arms) in groups {
+        // [run, position, p50, p99, max, commit p99, WAL file, WAL frames bytes, checkpoints, valid, checks]
+        // The WAL file size: the value that the stop round reads, and the S4 rule of today.
+        let wal_of = |runs: &[Vec<u64>]| runs.iter().map(|r| r[6]).max().unwrap_or(0);
+        let frames_of = |runs: &[Vec<u64>]| runs.iter().map(|r| r[7]).max().unwrap_or(0);
+        let mut complete_all = true;
+        let mut checks_all = 0;
+        for (arm, runs) in &arms {
+            let mut ids: Vec<u64> = runs.iter().map(|r| r[0]).collect();
+            ids.sort_unstable();
+            let ids_text = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let invalid = runs.iter().filter(|r| r[9] == 0).count();
+            let checks: u64 = runs.iter().map(|r| r[10]).sum();
+            checks_all += checks;
+            let range = |i: usize| {
+                let (low, high) = (runs.iter().map(|r| r[i]).min().unwrap_or(0), runs.iter().map(|r| r[i]).max().unwrap_or(0));
+                format!("{} to {}", ms(low), ms(high))
+            };
+            let p99 = runs.iter().map(|r| r[3]).max().unwrap_or(0);
+            let wal = wal_of(runs);
+            let numbers = format!(
+                "runs {ids_text}: p50 {}; p99 {} (worst {}); max {}; commit p99 {}; WAL max {} (by frames {}); checkpoints per run {}",
+                range(2),
+                range(3),
+                ms(p99),
+                range(4),
+                range(5),
+                mib(wal),
+                mib(frames_of(runs)),
+                runs.iter().map(|r| r[8].to_string()).collect::<Vec<_>>().join(", ")
+            );
+            let verdict = if p99 <= 100_000 && wal < CEILING {
+                format!("pass ({numbers}; p99 <= 100 ms, WAL < 256 MiB; the max has no bound yet)")
+            } else {
+                format!("FAIL ({numbers})")
+            };
+            let complete = ids == [1, 2, 3];
+            complete_all &= complete && invalid == 0;
+            let value = if checks > 0 {
+                format!("FAIL (failed checks or errors: {checks}); {numbers}")
+            } else if !complete {
+                format!("no data (incomplete: need 1,2,3 once each, have {ids_text}); numbers, information only: {numbers}")
+            } else if invalid > 0 {
+                format!("not valid (not Linux, or R5: {invalid} of {} runs); numbers, information only: {numbers}", runs.len())
+            } else {
+                verdict
+            };
+            rows.push(format!(
+                "VERDICT\tS4 checkpoint, arm {arm}: p50 / p99 / max, commit p99, WAL ({machine}, all parts)\t{engine}\t{value}"
+            ));
+        }
+        let (Some(control), Some(controlled)) = (arms.get("control"), arms.get("controlled")) else {
+            rows.push(format!("VERDICT\tS4 checkpoint: WAL of the controlled arm against the control ({machine}, all parts)\t{engine}\tno data (an arm has no run)"));
+            continue;
+        };
+        let (base, own) = (frames_of(control), frames_of(controlled));
+        let grew = format!(
+            "{}: largest WAL by frames, controlled {} against control {}; WAL file max, controlled {} against control {}",
+            if own > base { "grew more than in the control" } else { "did not grow more than in the control" },
+            mib(own),
+            mib(base),
+            mib(wal_of(controlled)),
+            mib(wal_of(control))
+        );
+        let gate = |text: String| {
+            if checks_all > 0 {
+                format!("FAIL (failed checks or errors: {checks_all}); {text}")
+            } else if !complete_all {
+                format!("no data or not valid (each arm needs valid runs 1,2,3); information only: {text}")
+            } else {
+                text
+            }
+        };
+        rows.push(format!(
+            "VERDICT\tS4 checkpoint: WAL of the controlled arm against the control ({machine}, all parts)\t{engine}\t{}",
+            gate(grew)
+        ));
+        let rounds: Vec<String> = [("control", control), ("controlled", controlled)]
+            .iter()
+            .map(|(arm, runs)| format!("{arm}: {}", stop_round(wal_of(runs))))
+            .collect();
+        rows.push(format!(
+            "VERDICT\tS4 checkpoint: a Yjs-only commit started the stop round of the WAL ceiling (fact B1) ({machine}, all parts)\t{engine}\t{}",
+            gate(rounds.join("; "))
+        ));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arm, order, overall};
+
+    fn line(arm: &str, run: u32, p99: u64, wal_frames: u64, valid: u8, checks: u64) -> String {
+        format!("x\nS4CPRUN\tlinux\tocto-prod\t{arm}\t{run}\t1\t3000\t{p99}\t300000\t2000\t20000000\t{wal_frames}\t40\t{valid}\t{checks}\n")
+    }
+
+    #[test]
+    fn the_arm_order_turns_with_the_run() {
+        assert_eq!(order(1), [Arm::Control, Arm::Controlled]);
+        assert_eq!(order(2), [Arm::Controlled, Arm::Control]);
+        assert_eq!(order(3), [Arm::Control, Arm::Controlled]);
+    }
+
+    #[test]
+    fn overall_gives_each_arm_and_compares_the_wal() {
+        let texts: Vec<String> = [1, 2, 3]
+            .iter()
+            .flat_map(|&r| [line("control", r, 40_000, 4_000_000, 1, 0), line("controlled", r, 30_000, 9_000_000, 1, 0)])
+            .collect();
+        let rows = overall(&texts);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[0].contains("arm control:") && rows[0].contains("\tocto-prod\tpass"), "{rows:?}");
+        assert!(rows[1].contains("arm controlled:") && rows[1].contains("\tocto-prod\tpass"), "{rows:?}");
+        assert!(rows[2].contains("\tgrew more than in the control"), "{rows:?}");
+        assert!(rows[3].contains("no stop round could start"), "{rows:?}");
+    }
+
+    #[test]
+    fn incomplete_invalid_and_failed_runs_give_no_pass() {
+        let one = overall(&[line("control", 1, 40_000, 4_000_000, 1, 0)]);
+        assert!(one[0].contains("no data (incomplete"), "{one:?}");
+        assert!(one[1].contains("no data (an arm has no run)"), "{one:?}");
+        let invalid = overall(&[1, 2, 3].map(|r| line("control", r, 40_000, 4_000_000, u8::from(r != 3), 0)));
+        assert!(invalid[0].contains("not valid (not Linux, or R5: 1 of 3 runs)"), "{invalid:?}");
+        let failed = overall(&[line("controlled", 1, 40_000, 4_000_000, 1, 2)]);
+        assert!(failed[0].contains("FAIL (failed checks or errors: 2)"), "{failed:?}");
+        let slow = overall(&[1, 2, 3].map(|r| line("controlled", r, 140_000, 4_000_000, 1, 0)));
+        assert!(slow[0].contains("\tFAIL (runs 1,2,3"), "{slow:?}");
+    }
+}

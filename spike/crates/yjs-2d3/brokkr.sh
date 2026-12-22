@@ -6,6 +6,12 @@
 #   spike/crates/yjs-2d3/brokkr.sh <worktree> s4 <yrs|octo> --run <1|2|3>
 #   spike/crates/yjs-2d3/brokkr.sh <worktree> s6 <yrs|octo>
 #   spike/crates/yjs-2d3/brokkr.sh <worktree> s3-slices octo-prod [--round <1|2|3>]
+#   spike/crates/yjs-2d3/brokkr.sh <worktree> s4-checkpoint octo-prod [--run <1|2|3>]
+#
+# - s4-checkpoint (Task 4h): with no --run, runs 1, 2 and 3 in one call, each in a new process; one run is a run of
+#   each arm (control and controlled, the order turns with the run), about 5 min, so the call (six runs) takes about
+#   15 min after the build. Each run starts only with no other build and a load average of at most 12.0 (`busy`
+#   otherwise; the runs after it do not run). The parts are results/parts/s4-checkpoint-linux-octo-prod-run-<n>.md.
 #
 # - s3-slices (Task 4g): with no --round, rounds 1, 2 and 3 in one call, each in a new process (its own baseline);
 #   one round is a baseline run and three import runs (control, 1 MiB, 256 KiB), about 5 min. A round starts only
@@ -31,22 +37,28 @@
 #   spike/crates/yjs-2d3/results/parts/<spike>-linux-<part>.md, then run `yjs-2d3 report <spike>` on the Mac.
 set -euo pipefail
 if [ $# -lt 3 ]; then
-    echo "usage: brokkr.sh <worktree> <s3|s4|s6> <yrs|octo> [--round <n> | --run <n>] | <worktree> s3-slices octo-prod [--round <n>]" >&2
+    echo "usage: brokkr.sh <worktree> <s3|s4|s6> <yrs|octo> [--round <n> | --run <n>] | <worktree> s3-slices octo-prod [--round <n>] | <worktree> s4-checkpoint octo-prod [--run <n>]" >&2
     exit 2
 fi
 wt="${1%/}"
 shift
 case "$1" in
-    s3 | s4 | s6 | s3-slices) ;;
+    s3 | s4 | s6 | s3-slices | s4-checkpoint) ;;
     *)
-        echo "brokkr.sh: only s3, s3-slices, s4 and s6 are timed parts" >&2
+        echo "brokkr.sh: only s3, s3-slices, s4, s4-checkpoint and s6 are timed parts" >&2
         exit 2
         ;;
 esac
-# The rounds that run one after the other, each in a new process (s3-slices with no --round); empty: one command.
+# The rounds (runs) that run one after the other, each in a new process (s3-slices with no --round, s4-checkpoint with
+# no --run); empty: one command.
 rounds=""
+flag=--round
 if [ "$1" = s3-slices ] && [ $# -eq 2 ]; then
     rounds="1 2 3"
+fi
+if [ "$1" = s4-checkpoint ] && [ $# -eq 2 ]; then
+    rounds="1 2 3"
+    flag=--run
 fi
 if [ -n "$(git -C "$wt" status --porcelain)" ]; then
     echo "brokkr.sh: refused: $wt has uncommitted or untracked files (buri-run copies the working tree; commit first)" >&2
@@ -54,11 +66,11 @@ if [ -n "$(git -C "$wt" status --porcelain)" ]; then
 fi
 head="$(git -C "$wt" rev-parse HEAD)"
 exec /Users/nas/code/vendor/bin/buri-run "$wt" -- env YJS_2D3_COMMIT="$head" YJS_2D3_REQUIRE_IDLE=1 \
-    YJS_2D3_SCRATCH=/srv/ferrobase/scratch YJS_2D3_ROUNDS="$rounds" sh -c 'mkdir -p "$YJS_2D3_SCRATCH" &&
+    YJS_2D3_SCRATCH=/srv/ferrobase/scratch YJS_2D3_ROUNDS="$rounds" YJS_2D3_FLAG="$flag" sh -c 'mkdir -p "$YJS_2D3_SCRATCH" &&
         cargo build -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 || exit $?
         if [ -z "$YJS_2D3_ROUNDS" ]; then
             exec cargo run -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 -- "$@"
         fi
         for round in $YJS_2D3_ROUNDS; do
-            cargo run -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 -- "$@" --round "$round" || exit $?
+            cargo run -q --release --offline --manifest-path spike/Cargo.toml -p yjs-2d3 -- "$@" "$YJS_2D3_FLAG" "$round" || exit $?
         done' sh "$@"

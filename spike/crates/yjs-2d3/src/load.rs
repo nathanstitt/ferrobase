@@ -120,13 +120,24 @@ pub(crate) fn typing<E: Engine>(
     measure_from: Instant,
     end: Instant,
 ) -> Typed {
+    typing_until(room, writer, client, (start, measure_from, end), &AtomicBool::new(false))
+}
+
+/// [`typing`], which also ends when `cut` is set (Task 4h: the WAL went past [`WAL_CUT`]).
+fn typing_until<E: Engine>(
+    room: &Room<E>,
+    writer: &mpsc::Sender<Job>,
+    client: u64,
+    (start, measure_from, end): (Instant, Instant, Instant),
+    cut: &AtomicBool,
+) -> Typed {
     let doc = MapClient::new(client);
     let mut out = Typed::default();
     let key = format!("t{client}");
     let mut n = 0_u64;
     loop {
         let tick = start + BATCH_INTERVAL * u32::try_from(n).unwrap_or(u32::MAX);
-        if tick >= end {
+        if tick >= end || cut.load(Ordering::Acquire) {
             return out;
         }
         n += 1;
@@ -616,9 +627,9 @@ fn overall(spike: &str, texts: &[String]) -> Vec<String> {
 // ---------------------------------------------------------------------------------------------------------------
 // S4 and S6
 
-const ROOMS: usize = 100;
-const ROW_INTERVAL: Duration = Duration::from_millis(5);
-const SEARCH_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const ROOMS: usize = 100;
+pub(crate) const ROW_INTERVAL: Duration = Duration::from_millis(5);
+pub(crate) const SEARCH_INTERVAL: Duration = Duration::from_millis(20);
 const BIG_DOC: &str = "01JZSPIKES4BIG000000000001";
 
 /// The schema of S4: core `users`; package `spike` with `items` (title, body) and `notes` (title, body) with a search
@@ -692,9 +703,9 @@ fn row_writer(
     collection: &CollectionName,
     interval: Duration,
     body_words: usize,
-    first_id: u64,
+    (first_id, search): (u64, bool),
     window: Window,
-    search: bool,
+    cut: &AtomicBool,
 ) -> RowsOut {
     let Window { start, measure_from, end } = window;
     let user = User::server(UserId::from("01JZSPIKEUSER0000000000001"), "member".to_string());
@@ -702,7 +713,7 @@ fn row_writer(
     let mut n = 0_u64;
     loop {
         let tick = start + interval * u32::try_from(n).unwrap_or(u32::MAX);
-        if tick >= end {
+        if tick >= end || cut.load(Ordering::Acquire) {
             return RowsOut { latencies, sent, row_bytes, errors, writes };
         }
         n += 1;
@@ -732,28 +743,35 @@ fn row_writer(
     }
 }
 
-struct LoadConfig {
-    warm: Duration,
-    window: Duration,
-    rows: bool,
-    big: Option<Vec<u8>>,
-    full: bool,
+pub(crate) struct LoadConfig {
+    pub(crate) warm: Duration,
+    pub(crate) window: Duration,
+    pub(crate) rows: bool,
+    pub(crate) big: Option<Vec<u8>>,
+    pub(crate) full: bool,
+    /// Task 4h: the writer's auto-checkpoint off, and a checkpoint task with its own connection.
+    pub(crate) controlled: bool,
 }
 
-struct LoadRun {
+/// Task 4h: the checkpoint task runs a PASSIVE checkpoint after a commit that leaves at least this many WAL frames
+/// (SQLite's default `wal_autocheckpoint`, which the control arm keeps).
+pub(crate) const CONTROLLED_FRAMES: i32 = 1000;
+
+pub(crate) struct LoadRun {
     /// From the arrival at the queue to the commit return.
-    appends: Stats,
+    pub(crate) appends: Stats,
     /// From the scheduled tick.
     appends_tick: Stats,
     /// The time of each writer append transaction.
-    commits: Stats,
-    record: Record,
+    pub(crate) commits: Stats,
+    pub(crate) record: Record,
     sent: u64,
     update_bytes: u64,
-    errors: Vec<String>,
+    pub(crate) errors: Vec<String>,
     rows: Option<(Stats, u64, usize)>,
     search: Option<(Stats, u64, usize)>,
-    wal_max: u64,
+    /// The largest WAL file size of the samples each second (a high-water mark).
+    pub(crate) wal_max: u64,
     wal_samples: Vec<u64>,
     /// The stall analysis (`stalls.rs`).
     stalls: String,
@@ -761,10 +779,80 @@ struct LoadRun {
     compaction: Option<String>,
     writer: WriterStats,
     synchronous: Vec<(String, i64)>,
-    checks: Vec<String>,
+    pub(crate) checks: Vec<String>,
+    /// `PRAGMA wal_autocheckpoint` of the writer connection, with when it was read.
+    pub(crate) autocheckpoint: Vec<(String, i32)>,
+    /// The checkpoints that the writer's commits ran, and those of the checkpoint task (Task 4h).
+    pub(crate) writer_checkpoints: usize,
+    pub(crate) task_checkpoints: usize,
+    /// Each checkpoint: its time from the window start, its time, its frames, its result.
+    pub(crate) checkpoint_lines: Vec<String>,
+    /// The largest WAL after a commit (the hook), in frames and in bytes (32 + frames x (page size + 24)).
+    pub(crate) wal_frames_max: u64,
+    pub(crate) wal_frames_bytes: u64,
+    /// Set when the WAL file passed [`WAL_CUT`] and the load ended early.
+    pub(crate) cut: Option<String>,
 }
 
-fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, String> {
+/// The WAL file size at which a load run ends early (Task 4h): a controlled checkpoint whose WAL is never reset must
+/// not fill the disk. Four times the ceiling, below the 2 GiB limit of a probe.
+pub(crate) const WAL_CUT: u64 = 1024 * 1024 * 1024;
+/// Up to this many checkpoints in a run are listed one by one; above it, one line per second and the longest.
+const LIST_ALL: usize = 3000;
+const LIST_LONGEST: usize = 20;
+
+/// Seconds from `origin` (negative before it).
+fn seconds_from(origin: Instant, t: Instant) -> f64 {
+    match t.checked_duration_since(origin) {
+        Some(d) => d.as_secs_f64(),
+        None => -origin.duration_since(t).as_secs_f64(),
+    }
+}
+
+/// The checkpoints of a run: each one when there are at most [`LIST_ALL`]; else one line per second (count, frames at
+/// the ask, total and longest time, results that were not complete) and the [`LIST_LONGEST`] longest one by one.
+fn checkpoint_listing(origin: Instant, by_commit: &[store::WalCheckpoint], by_task: &[store::WalCheckpoint]) -> Vec<String> {
+    let mut all: Vec<(&store::WalCheckpoint, bool)> =
+        by_commit.iter().map(|c| (c, false)).chain(by_task.iter().map(|c| (c, true))).collect();
+    all.sort_by_key(|(c, _)| c.started);
+    if all.len() <= LIST_ALL {
+        return all.iter().map(|(c, task)| checkpoint_line(origin, c, *task)).collect();
+    }
+    let mut lines = vec![format!("{} checkpoints, more than {LIST_ALL}: one line per second, then the {LIST_LONGEST} longest", all.len())];
+    let mut seconds: std::collections::BTreeMap<i64, Vec<&store::WalCheckpoint>> = std::collections::BTreeMap::new();
+    for (c, _) in &all {
+        seconds.entry(seconds_from(origin, c.started).floor() as i64).or_default().push(c);
+    }
+    for (second, list) in seconds {
+        let took: Vec<u64> = list.iter().map(|c| micros(c.took)).collect();
+        let short = list.iter().filter(|c| c.result.is_none_or(|(log, done)| done < log)).count();
+        lines.push(format!(
+            "second {second}: {} checkpoints, frames at the ask {} to {}, total {}, longest {}, {short} busy, failed or not complete",
+            list.len(),
+            list.iter().map(|c| c.pages).min().unwrap_or(0),
+            list.iter().map(|c| c.pages).max().unwrap_or(0),
+            ms(took.iter().sum()),
+            ms(took.iter().copied().max().unwrap_or(0))
+        ));
+    }
+    all.sort_by_key(|(c, _)| std::cmp::Reverse(c.took));
+    lines.extend(all.iter().take(LIST_LONGEST).map(|(c, task)| format!("longest: {}", checkpoint_line(origin, c, *task))));
+    lines
+}
+
+/// One line for a checkpoint, from the start of the measured window.
+fn checkpoint_line(origin: Instant, c: &store::WalCheckpoint, by_task: bool) -> String {
+    let at = format!("{:.3} s", seconds_from(origin, c.started));
+    let result = c.result.map_or("error or busy".into(), |(log, done)| format!("log {log}, checkpointed {done}"));
+    let lag = if by_task {
+        format!(", {} after the commit that asked", ms_of(c.started.saturating_duration_since(c.asked)))
+    } else {
+        String::new()
+    };
+    format!("{at}: {} by the {}, {} frames at the ask{lag}; {result}", ms_of(c.took), if by_task { "task" } else { "commit" }, c.pages)
+}
+
+pub(crate) fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, String> {
     let schema = s4_schema()?;
     let db = open_spike_db(dir, schema.clone())?;
     make_tables(&db, &schema)?;
@@ -792,7 +880,18 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         }
         None => None,
     };
+    let page_size = store::page_size(&db)?;
+    let mut autocheckpoint_reads = Vec::new();
+    if config.controlled {
+        // Before `watch_wal`: the pragma replaces a WAL hook of the connection.
+        autocheckpoint_reads
+            .push(("set to 0, read back in the same closure, before the load".to_string(), store::autocheckpoint_off(&db)?));
+    } else {
+        autocheckpoint_reads.push(("before the load".to_string(), store::autocheckpoint(&db)?));
+    }
     let autocheckpoint = store::watch_wal(&db, config.warm + config.window)?;
+    let checkpoint_task =
+        if config.controlled { Some(store::CheckpointTask::start(&dir.join("data.sqlite"), CONTROLLED_FRAMES)?) } else { None };
     let writer = YjsWriter::start(db.clone())?;
     // A log for the big room, so that its compaction prunes rows.
     if let Some(big) = &big {
@@ -805,14 +904,16 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
     let start = Instant::now() + Duration::from_millis(200);
     let measure_from = start + config.warm;
     let end = measure_from + config.window;
+    // Set by the WAL sampler when the WAL file passes `WAL_CUT`: the typing and row writes end early.
+    let cut = Arc::new(AtomicBool::new(false));
     let mut typists = Vec::new();
     for (i, room) in rooms.iter().enumerate() {
-        let (room, sender) = (room.clone(), writer.sender());
+        let (room, sender, cut) = (room.clone(), writer.sender(), cut.clone());
         let offset = BATCH_INTERVAL * u32::try_from(i).unwrap_or(0) / u32::try_from(ROOMS).unwrap_or(1);
         typists.push(
             ferrobase_spawn::thread("s4-typing")
                 .stack_size(256 * 1024)
-                .spawn(move || typing(&room, &sender, 2000 + i as u64, start + offset, measure_from, end))
+                .spawn(move || typing_until(&room, &sender, 2000 + i as u64, (start + offset, measure_from, end), &cut))
                 .map_err(|e| format!("start a typing task: {}", e.kind()))?,
         );
     }
@@ -823,27 +924,32 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         for (collection, interval, body, first, search) in
             [(items, ROW_INTERVAL, 40, 0, false), (notes, SEARCH_INTERVAL, 160, 1_000_000_000, true)]
         {
-            let db = db.clone();
+            let (db, cut) = (db.clone(), cut.clone());
             writers.push(
                 ferrobase_spawn::thread("s4-rows")
-                    .spawn(move || row_writer(&db, &collection, interval, body, first, Window { start, measure_from, end }, search))
+                    .spawn(move || row_writer(&db, &collection, interval, body, (first, search), Window { start, measure_from, end }, &cut))
                     .map_err(|e| format!("start a row writer: {}", e.kind()))?,
             );
         }
     }
-    // The WAL size each second.
+    // The WAL size each second; past `WAL_CUT` it ends the load (Task 4h: a WAL that the checkpoints do not reset).
     let stop = Arc::new(AtomicBool::new(false));
     let wal_path: PathBuf = dir.join("data.sqlite-wal");
     let wal_sampler = {
-        let stop = stop.clone();
+        let (stop, cut) = (stop.clone(), cut.clone());
         ferrobase_spawn::thread("s4-wal")
             .spawn(move || {
-                let mut samples = Vec::new();
+                let (mut samples, mut cut_at) = (Vec::new(), None);
                 while !stop.load(Ordering::Acquire) {
-                    samples.push((Instant::now(), std::fs::metadata(&wal_path).map_or(0, |m| m.len())));
+                    let (now, bytes) = (Instant::now(), std::fs::metadata(&wal_path).map_or(0, |m| m.len()));
+                    samples.push((now, bytes));
+                    if bytes > WAL_CUT && cut_at.is_none() {
+                        cut_at = Some((now, bytes));
+                        cut.store(true, Ordering::Release);
+                    }
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                samples
+                (samples, cut_at)
             })
             .map_err(|e| format!("start the WAL sampler: {}", e.kind()))?
     };
@@ -924,10 +1030,36 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         None => (None, None),
     };
     stop.store(true, Ordering::Release);
-    let wal_samples = wal_sampler.join().map_err(|_| "the WAL sampler panicked")?;
+    let (wal_samples, cut_at) = wal_sampler.join().map_err(|_| "the WAL sampler panicked")?;
+    let cut_line = cut_at.map(|(at, bytes)| {
+        let from = at.checked_duration_since(measure_from).map_or_else(
+            || format!("-{:.1} s", measure_from.duration_since(at).as_secs_f64()),
+            |d| format!("{:.1} s", d.as_secs_f64()),
+        );
+        format!(
+            "the WAL file passed {} at {from} from the window start ({}): the typing and row writes ended there, so the measured window is shorter",
+            mib(WAL_CUT),
+            mib(bytes)
+        )
+    });
     let record = sampler.stop()?;
     let writer_stats = writer.stop()?;
-    let wal_events = store::wal_events();
+    let task_events = match checkpoint_task {
+        Some(task) => task.stop()?,
+        None => Vec::new(),
+    };
+    let mut wal_events = store::wal_events();
+    let writer_checkpoints = wal_events.checkpoints.len();
+    let task_checkpoints = task_events.len();
+    let checkpoint_lines = checkpoint_listing(measure_from, &wal_events.checkpoints, &task_events);
+    wal_events.checkpoints.extend(task_events);
+    wal_events.checkpoints.sort_by_key(|c| c.started);
+    let wal_frames_max = wal_events.largest_pages;
+    let checkpointer = if config.controlled {
+        "the checkpoint task on its own connection, PASSIVE, asked by the writer's WAL hook; the writer's auto-checkpoint is off"
+    } else {
+        "hook on the writer connection, the same work as SQLite's auto-checkpoint"
+    };
     let stall_text = Timeline {
         origin: measure_from,
         transactions: &writer_stats.log,
@@ -935,14 +1067,25 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         lock_waits: &Stats::of(&lock_waits),
         rows: &row_writes,
         wal_events: &wal_events,
-        autocheckpoint,
+        autocheckpoint: if config.controlled { CONTROLLED_FRAMES } else { autocheckpoint },
+        checkpointer,
         compaction: compaction_times,
         wal: &wal_samples,
         samples: &record.samples,
     }
     .text();
     synchronous.push(("after the load".to_string(), store::synchronous(&db)?));
+    autocheckpoint_reads
+        .push(("after the load (SQLite gives 0 while the spike's WAL hook is on the connection)".to_string(), store::autocheckpoint(&db)?));
     let mut checks = Vec::new();
+    if config.controlled {
+        if autocheckpoint_reads.iter().any(|(_, v)| *v != 0) {
+            checks.push(format!("wal_autocheckpoint is not 0: {autocheckpoint_reads:?}"));
+        }
+        if writer_checkpoints > 0 {
+            checks.push(format!("the writer's commits ran {writer_checkpoints} checkpoints with the auto-checkpoint off"));
+        }
+    }
     for room in &rooms {
         let state = store::read_document(&db, &room.id)?.ok_or("no data: a room's document row is gone")?;
         checks.extend(state.problems());
@@ -977,10 +1120,17 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         writer: writer_stats,
         synchronous,
         checks,
+        autocheckpoint: autocheckpoint_reads,
+        writer_checkpoints,
+        task_checkpoints,
+        checkpoint_lines,
+        wal_frames_max,
+        wal_frames_bytes: 32 + wal_frames_max * (page_size + 24),
+        cut: cut_line,
     })
 }
 
-fn describe(label: &str, run: &LoadRun) -> String {
+pub(crate) fn describe(label: &str, run: &LoadRun) -> String {
     let mut text = format!("#### {label}\n\n");
     let mean_update = run.update_bytes.checked_div(run.sent).unwrap_or(0);
     text.push_str(&format!(
@@ -1017,6 +1167,9 @@ fn describe(label: &str, run: &LoadRun) -> String {
     }
     let samples: Vec<String> = run.wal_samples.iter().map(|b| format!("{:.1}", *b as f64 / 1_048_576.0)).collect();
     text.push_str(&format!("- WAL largest {} ; each second (MiB): {}\n", mib(run.wal_max), samples.join(" ")));
+    if let Some(cut) = &run.cut {
+        text.push_str(&format!("- LOAD ENDED EARLY: {cut}\n"));
+    }
     for (label, value) in &run.rss {
         text.push_str(&format!("- Resident memory, {label}: {value}\n"));
     }
@@ -1046,7 +1199,7 @@ fn s4<E: RoomEngine>(runs: &[u32]) -> Result<(), String> {
         "100 rooms typing ({BATCH_INTERVAL:?} per batch per room), rows each {ROW_INTERVAL:?}, search rows each {SEARCH_INTERVAL:?}, 17 MB room {} bytes, {warm:?} warm-up, {window:?} measured. Latency from the arrival at the queue to the commit return.\n\n",
         big.len()
     ));
-    let config = LoadConfig { warm, window, rows: true, big: Some(big), full: false };
+    let config = LoadConfig { warm, window, rows: true, big: Some(big), full: false, controlled: false };
     let (mut worst_p99, mut wal_max, mut failed, mut records) = (0_u64, 0_u64, Vec::new(), Vec::new());
     for run in runs {
         let dir = scratch.fresh(&format!("run-{run}"))?.join("db");
@@ -1124,7 +1277,7 @@ fn s6<E: RoomEngine>() -> Result<(), String> {
         for with_full in [false, true] {
             let label = format!("{} round {round}", if with_full { "FULL" } else { "NORMAL" });
             let dir = scratch.fresh(&format!("{}-{round}", if with_full { "full" } else { "normal" }))?.join("db");
-            let config = LoadConfig { warm, window, rows: false, big: None, full: with_full };
+            let config = LoadConfig { warm, window, rows: false, big: None, full: with_full, controlled: false };
             let run = load_run::<E>(&dir, &config)?;
             text.push_str(&describe(&label, &run));
             let want = if with_full { 2 } else { 1 };
@@ -1214,6 +1367,7 @@ pub fn report(spike: &str) -> ExitCode {
             "# S4: writer latency under mixed load (spec section 20, row S4)\n\nPass when: p99 append latency <= 100 ms; the WAL size stays under the ceiling of `database.rs` (256 MiB).\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its rows give no pass or fail. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also measured the latency from the scheduled tick, not from the arrival. Their numbers are information only. The valid numbers come from the Linux machine.\n\nNotes:\n- The WAL samples are the file size. With `journal_size_limit` = 256 MiB the file does not get smaller, so the samples are a high-water mark: they show the ceiling, not whether the checkpoints keep up.\n- The WAL never comes near the ceiling here, so S4 does not test that a Yjs-only commit does not start the stop round (checklist row 20): not tested.\n- The resident memory: the 100 rooms hold empty documents, so \"100 rooms\" does not measure risk 7 for large documents; only the one 17 MB room shows the size of a large room. \"database open, 0 rooms\" is a clean value in each Linux run (each run is its own process, `--run n`), but only in run 1 of a Mac `runs-123` part (runs 2 and 3 are in the same process).\n- The typing batch is about 200 bytes from the commit after 4d390595 (189 bytes before).\n- From Task 4c each Linux part is one run of one engine (`--run n`), run in turn; the row \"S4 worst p99 ... (linux, all parts)\" is made by `yjs-2d3 report s4` from the `S4RUN` lines. Each run has a stall analysis: the phases of each writer transaction, the WAL checkpoints (timed by a WAL hook that does SQLite's own auto-checkpoint), the compaction, the largest stalls with what ran then, and /proc/pressure each second.\n- The Linux parts of 2026-12-22 ran at commit 113375df with the patched engines (yrs with local changes 1-4, y-octo with spike patches (a) and (b)). The unpatched Linux parts of 2026-12-21 (commit 11de8418, the engines in blocks, no stall analysis) stay in `parts/` as `unpatched-*.md`; `report` does not read them."
         }
         "s3-slices" => crate::slices::INTRO,
+        "s4-checkpoint" => crate::checkpoint::INTRO,
         "s6" => {
             "# S6: the cost of synchronous=FULL on the append path (spec section 20, row S6)\n\nPass when: a number for the owner; no change unless the owner decides. On macOS SQLite `FULL` uses `fsync`, which does not flush the disk cache: the Mac number is not the cost of power-loss safety. The ratio is computed from the time of each writer transaction (the commit), and also from the append latency from the arrival.\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its row gives no ratio. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also had only the latency from the scheduled tick, which hides the commit time under the late wake-up of the threads. They give no usable ratio. The valid numbers come from the Linux machine."
         }
@@ -1225,6 +1379,7 @@ pub fn report(spike: &str) -> ExitCode {
     let summarize = |texts: &[String]| match spike {
         "s3" | "s4" => overall(spike, texts),
         "s3-slices" => crate::slices::overall(texts),
+        "s4-checkpoint" => crate::checkpoint::overall(texts),
         _ => Vec::new(),
     };
     match report::assemble(spike, intro, summarize) {
