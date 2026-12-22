@@ -168,6 +168,7 @@ jobs:
             - run: tools/check-lint-table.sh
             # Each temporary directory, of production and test code, is made with mode 0700, never with the umask.
             - run: tools/check-private-tempdir.sh
+            - run: tools/check-private-tempdir-test.sh
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
             - run: cargo clippy --workspace --all-targets
               env:

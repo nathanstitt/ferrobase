@@ -478,6 +478,43 @@ fn the_copies_of_ended_processes_are_removed() {
     assert!(parent.path().join("not-a-process").exists());
 }
 
+/// The parent and the process directory of the shared session: a missing one is made with mode 0700, and an existing
+/// one of this user with a wider mode is set back to 0700 (`DirBuilder::mode` does not change an existing directory).
+#[test]
+fn a_shared_session_directory_is_private_also_when_it_exists() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = ferrobase_testlog::private_tempdir();
+    let uid = dev::own_uid();
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let missing = root.path().join("missing");
+    dev::private_dir_of(&missing, uid);
+    assert_eq!(mode(&missing), 0o700);
+    let wide = root.path().join("wide");
+    std::fs::create_dir(&wide).unwrap();
+    std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dev::private_dir_of(&wide, uid);
+    assert_eq!(mode(&wide), 0o700);
+}
+
+/// A link in the place of the shared directory stops the test: the copy would go where the link points.
+#[test]
+#[should_panic(expected = "is not a directory")]
+fn a_link_in_the_place_of_a_shared_session_directory_stops_the_test() {
+    let root = ferrobase_testlog::private_tempdir();
+    let target = ferrobase_testlog::private_tempdir();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(target.path(), &link).unwrap();
+    dev::private_dir_of(&link, dev::own_uid());
+}
+
+/// A directory of another user id in the place of the shared directory stops the test.
+#[test]
+#[should_panic(expected = "belongs to another user")]
+fn a_directory_of_another_user_stops_the_test() {
+    let root = ferrobase_testlog::private_tempdir();
+    dev::private_dir_of(root.path(), dev::own_uid().wrapping_add(1));
+}
+
 /// Spec 17: the session serves no native map. A map holds the source of the app, so the bundle's map and a patch's map
 /// are kept in memory for `/symbolicate` only.
 #[tokio::test]
