@@ -893,6 +893,22 @@ async fn a_draft_writes_no_summary() {
     assert_eq!((int_of(&summaries[0], "total"), int_of(&summaries[0], "unread")), (1, 1), "the draft is in no summary");
 }
 
+/// S3/S4 review item 2: a draft does not take part in the thread lookup. A received message M has the Message-ID X, and
+/// a newer draft has the same Message-ID X. A reply with `In-Reply-To: X` joins the thread of M. The subject of the reply
+/// has no prefix, so the subject step cannot find the thread: only the lookup of X can.
+#[tokio::test]
+async fn a_draft_with_the_same_message_id_does_not_take_a_reply() {
+    let fx = fixture().await;
+    let received = fx.copy(&message("x@x", "Plan", None, &[], "the plan"), &inbox(&fx.ann_box), &meta("t1", T0)).await.expect("M");
+    let thread = fx.thread_of(&received);
+    let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    let draft = message("x@x", "My notes", None, &[], "a draft with the same id");
+    fx.copy(&draft, &drafts, &draft_meta("t2", &fx.ann, T0 + 1)).await.expect("the newer draft");
+    let reply = message("r@x", "Answer", Some("x@x"), &[], "the answer");
+    let outcome = fx.copy(&reply, &inbox(&fx.ann_box), &meta("t3", T0 + 2)).await.expect("the reply");
+    assert_eq!(fx.thread_of(&outcome), thread, "the reply joins the thread of M, not a new thread");
+}
+
 /// DS4: a draft with no author, a draft that is not in Drafts and a copy in Drafts that is not a draft are refused, and
 /// write nothing (the twin of each is DS2 and DS1).
 #[tokio::test]
