@@ -1,8 +1,8 @@
-//! The six special folders of a user in a mailbox (ruling 7 of the plan).
+//! The six special folders of a mailbox (ruling 7 of the plan). Each member of the mailbox sees the same folders.
 //!
 //! Only the server writes a special folder (the field rule of `special`), so the caller gives a `system()` handle. Two
-//! callers can make the folders of one (user, mailbox) at one time: the unique index (`user`, `mailbox`, `special`) lets
-//! one set in, and the other caller reads that set.
+//! callers can make the folders of one mailbox at one time: the unique index (`mailbox`, `special`) lets one set in, and
+//! the other caller reads that set.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ use crate::ids::RowIds;
 use crate::model::SpecialFolder;
 use crate::rows::{FOLDERS, eq, field, find_all, text};
 
-/// The ids of the six special folders of a user in a mailbox.
+/// The ids of the six special folders of a mailbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecialIds {
     /// The inbox.
@@ -30,7 +30,7 @@ pub struct SpecialIds {
     pub trash: String,
 }
 
-/// The most names that one special tries when a folder of the user holds its name: `Junk`, then `Junk 2` to `Junk 8`.
+/// The most names that one special tries when a folder of the mailbox holds its name: `Junk`, then `Junk 2` to `Junk 8`.
 const NAME_TRIES: usize = 8;
 
 /// The name of a new special folder.
@@ -45,12 +45,12 @@ pub(crate) fn name_of(special: SpecialFolder) -> &'static str {
     }
 }
 
-/// The special folders of `user` in `mailbox` that exist, by special.
+/// The special folders of a mailbox that exist, by special.
 type Found = BTreeMap<&'static str, String>;
 
-/// The special folders of `user` in `mailbox` that exist.
-fn read_special(data: &PackageData, user: &str, mailbox: &str) -> Result<Found, DataError> {
-    let filter = Expr::And(vec![eq("user", user), eq("mailbox", mailbox), Expr::Not(Box::new(Expr::IsNull(field("special"))))]);
+/// The special folders of `mailbox` that exist.
+fn read_special(data: &PackageData, mailbox: &str) -> Result<Found, DataError> {
+    let filter = Expr::And(vec![eq("mailbox", mailbox), Expr::Not(Box::new(Expr::IsNull(field("special"))))]);
     let mut found = Found::new();
     for row in find_all(data, FOLDERS, filter)? {
         if let (Some(special), Some(id)) = (text(&row, "special").and_then(SpecialFolder::parse), text(&row, "id")) {
@@ -74,15 +74,14 @@ fn complete(found: &Found) -> Option<SpecialIds> {
 }
 
 /// The insert of the special folder `special` with the name `name`, with an id of `ids`.
-fn insert(ids: &dyn RowIds, user: &str, mailbox: &str, special: SpecialFolder, name: &str) -> Result<DataOp, DataError> {
-    Ok(DataOp::Insert { collection: FOLDERS.to_string(), row: special_folder_row(&ids.new_id()?, user, mailbox, special, name) })
+fn insert(ids: &dyn RowIds, mailbox: &str, special: SpecialFolder, name: &str) -> Result<DataOp, DataError> {
+    Ok(DataOp::Insert { collection: FOLDERS.to_string(), row: special_folder_row(&ids.new_id()?, mailbox, special, name) })
 }
 
-/// The row `id` of the special folder `special` of `user` in `mailbox`, with the name `name`. The seed makes it too.
-pub(crate) fn special_folder_row(id: &str, user: &str, mailbox: &str, special: SpecialFolder, name: &str) -> Row {
+/// The row `id` of the special folder `special` of `mailbox`, with the name `name`. The seed makes it too.
+pub(crate) fn special_folder_row(id: &str, mailbox: &str, special: SpecialFolder, name: &str) -> Row {
     [
         ("id", Value::Text(id.to_string())),
-        ("user", Value::Text(user.to_string())),
         ("mailbox", Value::Text(mailbox.to_string())),
         ("name", Value::Text(name.to_string())),
         ("special", Value::Text(special.as_str().to_string())),
@@ -97,8 +96,8 @@ fn missing(found: &Found) -> Vec<SpecialFolder> {
     SpecialFolder::ALL.iter().copied().filter(|special| !found.contains_key(special.as_str())).collect()
 }
 
-/// A write that a unique index refused is not an error here: another caller made the folder, or a folder of the user holds
-/// the name. The caller reads again.
+/// A write that a unique index refused is not an error here: another caller made the folder, or a folder of the mailbox
+/// holds the name. The caller reads again.
 fn conflict_is_fine(written: Result<Vec<Row>, DataError>) -> Result<(), DataError> {
     match written {
         Ok(_) | Err(DataError::Conflict) => Ok(()),
@@ -106,15 +105,15 @@ fn conflict_is_fine(written: Result<Vec<Row>, DataError>) -> Result<(), DataErro
     }
 }
 
-/// The six special folders of `user` in `mailbox`; it makes the ones that do not exist. Two calls give the same ids, also
-/// at one time: the loser of a race reads the winner's rows. A new row gets its id from `ids`: [`crate::ids::ClockIds`]
-/// of the package clock, or the `SeedContext` in a seed run. Blocking.
+/// The six special folders of `mailbox`; it makes the ones that do not exist. Two calls give the same ids, also at one
+/// time: the loser of a race reads the winner's rows. A new row gets its id from `ids`: [`crate::ids::ClockIds`] of the
+/// package clock, or the `SeedContext` in a seed run. Blocking.
 ///
 /// # Errors
 /// The read and write errors of `data`, the errors of `ids`; `Conflict` when a special cannot get a free name.
-pub fn ensure_special(data: &PackageData, ids: &dyn RowIds, user: &str, mailbox: &str) -> Result<SpecialIds, DataError> {
-    let found = read_special(data, user, mailbox)?;
-    make_missing(data, ids, user, mailbox, &found)
+pub fn ensure_special(data: &PackageData, ids: &dyn RowIds, mailbox: &str) -> Result<SpecialIds, DataError> {
+    let found = read_special(data, mailbox)?;
+    make_missing(data, ids, mailbox, &found)
 }
 
 /// [`ensure_special`] as the loser of a race runs it (feature `test-support`): its first read saw no folder, and another
@@ -123,24 +122,24 @@ pub fn ensure_special(data: &PackageData, ids: &dyn RowIds, user: &str, mailbox:
 /// # Errors
 /// As [`ensure_special`].
 #[cfg(feature = "test-support")]
-pub fn ensure_special_after_stale_read(data: &PackageData, ids: &dyn RowIds, user: &str, mailbox: &str) -> Result<SpecialIds, DataError> {
-    make_missing(data, ids, user, mailbox, &Found::new())
+pub fn ensure_special_after_stale_read(data: &PackageData, ids: &dyn RowIds, mailbox: &str) -> Result<SpecialIds, DataError> {
+    make_missing(data, ids, mailbox, &Found::new())
 }
 
 /// Makes the specials that `found` does not have: all in one batch first; after a refusal, the rows that exist are read
 /// again, and each special that is still missing gets the first free name.
-fn make_missing(data: &PackageData, ids: &dyn RowIds, user: &str, mailbox: &str, found: &Found) -> Result<SpecialIds, DataError> {
+fn make_missing(data: &PackageData, ids: &dyn RowIds, mailbox: &str, found: &Found) -> Result<SpecialIds, DataError> {
     if let Some(done) = complete(found) {
         return Ok(done);
     }
-    let insert = |special: SpecialFolder, name: &str| insert(ids, user, mailbox, special, name);
+    let insert = |special: SpecialFolder, name: &str| insert(ids, mailbox, special, name);
     let ops = missing(found).into_iter().map(|special| insert(special, name_of(special))).collect::<Result<_, _>>()?;
     conflict_is_fine(data.batch(ops))?;
-    let mut found = read_special(data, user, mailbox)?;
+    let mut found = read_special(data, mailbox)?;
     for special in missing(&found) {
         for name in (1..=NAME_TRIES).map(|try_number| numbered(name_of(special), try_number)) {
             conflict_is_fine(data.batch(vec![insert(special, &name)?]))?;
-            found = read_special(data, user, mailbox)?;
+            found = read_special(data, mailbox)?;
             if found.contains_key(special.as_str()) {
                 break;
             }

@@ -122,7 +122,7 @@ impl Fx {
         let target = CopyTarget {
             mailbox: self.bob_box.clone(),
             delivered_to: None,
-            users: vec![StateTarget { user: self.bob.clone(), folder: SpecialFolder::Inbox, seen: false, flagged: false }],
+            state: StateTarget { folder: SpecialFolder::Inbox, seen: false, flagged: false },
         };
         let meta = CopyMeta {
             id,

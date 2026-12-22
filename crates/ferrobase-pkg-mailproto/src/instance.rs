@@ -50,7 +50,7 @@ pub struct MailInstance {
     /// A test seam (feature `test-support`): it runs before each batch of a task of the follow.
     #[cfg(feature = "test-support")]
     batch_hook: Mutex<Option<BatchHook>>,
-    /// A test seam (feature `test-support`): the summaries of a full pass fail for each user for which it gives `true`.
+    /// A test seam (feature `test-support`): the summaries of a full pass fail for each mailbox for which it gives `true`.
     #[cfg(feature = "test-support")]
     threads_fault: Mutex<Option<ThreadsFault>>,
     /// What the extraction task did (Task 12).
@@ -73,7 +73,8 @@ pub struct MailInstance {
 #[cfg(feature = "test-support")]
 pub type BatchHook = Arc<dyn Fn(FollowTask, &ChangeBatch) + Send + Sync>;
 
-/// The test seam of the full thread pass: it gets the id of a user, and `true` makes the summaries of that user fail.
+/// The test seam of the full thread pass: it gets the id of a mailbox, and `true` makes the summaries of that mailbox
+/// fail.
 /// It writes nothing, so it does not change the horizon of the database.
 #[cfg(feature = "test-support")]
 pub type ThreadsFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -291,16 +292,16 @@ impl MailInstance {
         *self.threads_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
     }
 
-    /// Whether the test seam makes the summaries of `user` in a full pass fail (feature `test-support`; else `false`).
-    pub(crate) fn threads_fault(&self, user: &str) -> bool {
+    /// Whether the test seam makes the summaries of `mailbox` in a full pass fail (feature `test-support`; else `false`).
+    pub(crate) fn threads_fault(&self, mailbox: &str) -> bool {
         #[cfg(feature = "test-support")]
         {
             let fault = self.threads_fault.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            fault.is_some_and(|fault| fault(user))
+            fault.is_some_and(|fault| fault(mailbox))
         }
         #[cfg(not(feature = "test-support"))]
         {
-            let _ = user;
+            let _ = mailbox;
             false
         }
     }

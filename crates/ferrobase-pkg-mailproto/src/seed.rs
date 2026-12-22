@@ -437,7 +437,7 @@ impl Plan {
         for special in SpecialFolder::ALL.iter().copied() {
             let found = world.folders.get(&(user.to_string(), mailbox.to_string(), special.as_str().to_string()));
             let (id, ours) = slot(cx, &format!("folder:{user}:{mailbox}:{}", special.as_str()), found)?;
-            self.put(&FOLDERS, special_folder_row(&id, user, mailbox, special, name_of(special)), ours);
+            self.put(&FOLDERS, special_folder_row(&id, mailbox, special, name_of(special)), ours);
             ids.insert(special.as_str(), id);
         }
         Ok(ids)
@@ -619,8 +619,9 @@ fn messages(
     let mut by_message_id = BTreeMap::new();
     let mut message_rows = Vec::new();
     let mut state_rows = Vec::new();
-    let mut summaries: BTreeMap<(String, String), Summary> = BTreeMap::new();
-    let target = CopyTarget { mailbox: mailbox.to_string(), delivered_to, users: Vec::new() };
+    let mut summaries: BTreeMap<String, Summary> = BTreeMap::new();
+    let state = StateTarget { folder: SpecialFolder::Inbox, seen: false, flagged: false };
+    let target = CopyTarget { mailbox: mailbox.to_string(), delivered_to, state };
     for (index, message) in stored.iter().enumerate() {
         let parsed = &message.parsed;
         // The time comes from the fixture, never from the seed clock: a second run then writes the same values.
@@ -652,14 +653,16 @@ fn messages(
             received_at,
             quota: QuotaMode::Grace,
         };
-        message_rows.push(message_row(&message.blob, parsed, &target, &meta, &thread_id).map_err(|error| failed(&error))?);
-        for (user, inbox) in inboxes {
+        message_rows.push(message_row(&message.blob, parsed, &target, &meta, Some(&thread_id)).map_err(|error| failed(&error))?);
+        // Task S7 gives the seed one set of folders for each mailbox; until then the first inbox holds the shared row.
+        if let Some(inbox) = inboxes.values().next() {
             // A fixed pattern of flags, so that the app shows read, unread and flagged mail.
-            let state = StateTarget { user: user.clone(), folder: SpecialFolder::Inbox, seen: index % 3 == 0, flagged: index % 4 == 1 };
-            let id = keyed(cx, &format!("state:{}:{user}", message.name))?;
-            let fields = StateFields { id: &id, message: &message.id, mailbox, thread: &thread_id, folder: inbox, received_at };
+            let state = StateTarget { folder: SpecialFolder::Inbox, seen: index % 3 == 0, flagged: index % 4 == 1 };
+            let id = keyed(cx, &format!("state:{}", message.name))?;
+            let fields =
+                StateFields { id: &id, message: &message.id, author: None, mailbox, thread: Some(&thread_id), folder: inbox, received_at };
             state_rows.push(state_row(fields, &state));
-            summaries.entry((thread_id.clone(), user.clone())).or_default().add(state.seen, state.flagged, Some(received_at), inbox);
+            summaries.entry(thread_id.clone()).or_default().add(state.seen, state.flagged, Some(received_at), inbox);
         }
     }
     let specials: BTreeMap<String, SpecialFolder> = inboxes.values().map(|inbox| (inbox.clone(), SpecialFolder::Inbox)).collect();
@@ -672,9 +675,9 @@ fn messages(
     for row in state_rows {
         plan.put(&STATES, row, true);
     }
-    for ((thread, user), summary) in &summaries {
-        let id = keyed(cx, &format!("thread-state:{thread}:{user}"))?;
-        plan.put(&THREAD_STATES, thread_state_row(&id, (thread, user, mailbox), summary, &specials), true);
+    for (thread, summary) in &summaries {
+        let id = keyed(cx, &format!("thread-state:{thread}"))?;
+        plan.put(&THREAD_STATES, thread_state_row(&id, (thread, mailbox), summary, &specials), true);
     }
     Ok(())
 }

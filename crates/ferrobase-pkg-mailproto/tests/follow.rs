@@ -155,9 +155,9 @@ impl Fx {
         cursor_get(self.h.cx().db(), task.cursor_name()).expect("the cursor read")
     }
 
-    /// The summary of bob in `thread`, if any.
+    /// The summary of `thread` (shared: bob reads it), if any.
     fn bob_summary(&self, thread: &str) -> Option<Row> {
-        self.rows(THREAD_STATES, Expr::And(vec![eq("user", &self.bob), eq("thread", thread)])).into_iter().next()
+        self.rows(THREAD_STATES, eq("thread", thread)).into_iter().next()
     }
 
     /// Delivers one unread inbound copy `name` with `subject` to `support` for bob.
@@ -174,7 +174,7 @@ impl Fx {
         let target = CopyTarget {
             mailbox: self.support.clone(),
             delivered_to: None,
-            users: vec![StateTarget { user: self.bob.clone(), folder: SpecialFolder::Inbox, seen: false, flagged: false }],
+            state: StateTarget { folder: SpecialFolder::Inbox, seen: false, flagged: false },
         };
         let raw = format!("Message-ID: <{name}@x.test>\r\nSubject: {subject}\r\n\r\n{body}\r\n");
         let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from(raw.clone().into_bytes())), LIMIT).await.expect("the blob");
@@ -191,9 +191,9 @@ impl Fx {
             quota: QuotaMode::Grace,
         };
         let outcome = store_copy(store, &blob, &parse_message(raw.as_bytes(), &LIMITS), &target, &meta, &[]).expect("the copy");
-        let CopyOutcome::Stored { message, thread } = outcome else { panic!("a stored copy: {outcome:?}") };
-        let states = self.rows(STATES, Expr::And(vec![eq("user", &self.bob), eq("message", &message)]));
-        assert_eq!(states.len(), 1, "bob's state row");
+        let CopyOutcome::Stored { message, thread: Some(thread) } = outcome else { panic!("a stored copy: {outcome:?}") };
+        let states = self.rows(STATES, eq("message", &message));
+        assert_eq!(states.len(), 1, "the one shared state row");
         Delivered { thread, bob_state: text_of(&states[0], "id").to_string() }
     }
 
@@ -489,7 +489,7 @@ async fn an_unstamped_write_is_not_missed() {
 }
 
 /// F8 (fix round 2, item 1; security T8b): bob's state row of `m1` is deleted, so the thread task does a full pass. The
-/// pass fails for bob one time (the test seam writes nothing, so the horizon stays). The pass writes no cursor: the
+/// pass fails for `support` one time (the test seam writes nothing, so the horizon stays). The pass writes no cursor: the
 /// stored cursor is not past the delete, and bob keeps the summary of the deleted row. The next event gives a full pass
 /// again, and the summary is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -501,8 +501,8 @@ async fn a_failed_pass_writes_no_cursor() {
     assert!(fx.bob_summary(&one.thread).is_some(), "bob has the summary of m1");
 
     let armed = Arc::new(AtomicBool::new(true));
-    let (flag, bob) = (Arc::clone(&armed), fx.bob.clone());
-    started.inst.set_threads_fault(Arc::new(move |user| user == bob && flag.swap(false, Ordering::SeqCst)));
+    let (flag, support) = (Arc::clone(&armed), fx.support.clone());
+    started.inst.set_threads_fault(Arc::new(move |mailbox| mailbox == support && flag.swap(false, Ordering::SeqCst)));
     let before = *started.inst.follow_counts().borrow();
     let horizon = fx.h.database().horizon().expect("the horizon");
     let below = fx.h.database().seq().expect("the sequence number");
@@ -525,7 +525,7 @@ async fn a_failed_pass_writes_no_cursor() {
     started.stop().await;
 }
 
-/// F8b (fix round 3): the summaries of bob fail at each pass. Bob's state row of `m1` is deleted, and the thread task is
+/// F8b (fix round 3): the summaries of `support` fail at each pass. Bob's state row of `m1` is deleted, and the thread task is
 /// held at that batch while more events wait. After the release, one full pass covers each waiting event: the failed
 /// passes are 2 (the batch of the delete, then one for the rest), not one for each event. With the fault gone, the next
 /// event gives a full pass, and the summary of the deleted row is gone.
@@ -545,8 +545,8 @@ async fn waiting_events_share_one_full_pass() {
     started.wait_cursor(FollowTask::Threads, toggle(true)).await;
 
     let faulty = Arc::new(AtomicBool::new(true));
-    let (flag, bob) = (Arc::clone(&faulty), fx.bob.clone());
-    started.inst.set_threads_fault(Arc::new(move |user| user == bob && flag.load(Ordering::SeqCst)));
+    let (flag, support) = (Arc::clone(&faulty), fx.support.clone());
+    started.inst.set_threads_fault(Arc::new(move |mailbox| mailbox == support && flag.load(Ordering::SeqCst)));
     let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
     let (release, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));

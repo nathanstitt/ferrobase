@@ -1,7 +1,7 @@
 //! The follow of the changes (spec 15.4; plan mail-2 rulings 5, 29 and 45): one follower task reads `follow()` and
 //! gives each batch to the tasks that use it, and each of those tasks keeps its durable cursor in `_mailproto_cursors`.
 //!
-//! - The thread task computes again the summary of each (user, thread) of a changed `states` row (spec 15.4).
+//! - The thread task computes again the summary of each thread of a changed `states` row (spec 15.4).
 //! - The reconcile task runs the reconciler after a change of `domains`, `domain_groups`, `addresses`, `user_groups` or
 //!   `group_members` (ruling 29).
 //!
@@ -30,8 +30,8 @@ use tokio::sync::{broadcast, watch};
 use crate::ids::ClockIds;
 use crate::instance::MailInstance;
 use crate::reconcile::{ReconcileReason, reconcile};
-use crate::rows::{DOMAIN_GROUPS, DOMAINS, GROUP_MEMBERS, STATES, USERS, every_row, find_all, text};
-use crate::threads::{thread_states_for, thread_states_of_user};
+use crate::rows::{DOMAIN_GROUPS, DOMAINS, GROUP_MEMBERS, MAILBOXES, STATES, every_row, find_all, text};
+use crate::threads::{thread_states_for, thread_states_of_mailbox};
 
 /// The most events that wait for the slowest task of the follow, and the most batches that wait for a receiver of
 /// [`MailInstance::changes`]. A task that falls behind more than this does a full pass, so a small ring loses no change.
@@ -121,7 +121,7 @@ pub struct TaskCounts {
     pub full_passes: u64,
     /// The cursor that the task wrote last (0: none yet).
     pub cursor: u64,
-    /// The steps of the task that failed (a full pass with a failed user, a failed batch). A failed step
+    /// The steps of the task that failed (a full pass with a failed mailbox, a failed batch). A failed step
     /// writes no cursor, and the next event of the task does a full pass.
     pub failures: u64,
     /// The times that the task fell behind more than [`EVENTS`] events (`Lagged`): each gives a full pass.
@@ -134,9 +134,9 @@ pub struct TaskCounts {
 /// How a full pass of the summaries ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassEnd {
-    /// Each user is done.
+    /// Each mailbox is done.
     Clean,
-    /// The pass visited each user, and one or more failed (each failure is logged with its id).
+    /// The pass visited each mailbox, and one or more failed (each failure is logged with its id).
     Failed,
     /// The stop ended the pass.
     Stopped,
@@ -325,7 +325,7 @@ fn ids_of(data: &PackageData, collection: &str) -> Result<Vec<String>, DataError
     Ok(find_all(data, collection, every_row())?.iter().filter_map(|row| text(row, "id")).map(str::to_string).collect())
 }
 
-/// How a pass ended, from the stop and from whether a user failed.
+/// How a pass ended, from the stop and from whether a mailbox failed.
 fn pass_end(stopped: bool, failed: bool) -> PassEnd {
     match (stopped, failed) {
         (true, _) => PassEnd::Stopped,
@@ -334,8 +334,8 @@ fn pass_end(stopped: bool, failed: bool) -> PassEnd {
     }
 }
 
-/// Blocking. The summaries of each user, computed again (spec 15.4). A failure of one user is logged with its id, and the
-/// pass goes on with the next: the end is then [`PassEnd::Failed`].
+/// Blocking. The summaries of each mailbox, computed again (spec 15.4). A failure of one mailbox is logged with its id,
+/// and the pass goes on with the next: the end is then [`PassEnd::Failed`].
 fn threads_pass(inst: &MailInstance, stopped: &dyn Fn() -> bool) -> Result<PassEnd, DataError> {
     // A system() handle: the summaries are derived from the state rows, which the rules of `states` already let in. The
     // caller is the package itself, so no user rule can apply.
@@ -345,14 +345,15 @@ fn threads_pass(inst: &MailInstance, stopped: &dyn Fn() -> bool) -> Result<PassE
     };
     let ids = ClockIds::new(inst.cx.clock());
     let mut failed = false;
-    for user in ids_of(&data, USERS)? {
+    for mailbox in ids_of(&data, MAILBOXES)? {
         if stopped() {
             return Ok(PassEnd::Stopped);
         }
-        let run = if inst.threads_fault(&user) { Err(DataError::Stale) } else { thread_states_of_user(&data, &ids, &user, stopped) };
+        let run =
+            if inst.threads_fault(&mailbox) { Err(DataError::Stale) } else { thread_states_of_mailbox(&data, &ids, &mailbox, stopped) };
         if let Err(error) = run {
             failed = true;
-            tracing::warn!(event = "mail_threads_failed", code = error.code(), id = user.as_str(), "the summaries of a user failed");
+            tracing::warn!(event = "mail_threads_failed", code = error.code(), id = mailbox.as_str(), "the summaries of a mailbox failed");
         }
     }
     Ok(pass_end(stopped(), failed))
@@ -372,7 +373,7 @@ enum Step {
 }
 
 /// Blocking. The full pass of `task` (not the reconciler): the newest number first, then the pass, then the cursor. A
-/// pass in which a user failed writes no cursor: the caller then sets the task dirty, and the next event does the full
+/// pass in which a mailbox failed writes no cursor: the caller then sets the task dirty, and the next event does the full
 /// pass again (security T8b).
 fn full_pass_blocking(inst: &MailInstance, task: FollowTask, stopped: &dyn Fn() -> bool) -> Result<Step, Failed> {
     let mark = newest(inst)?;
@@ -389,25 +390,25 @@ fn full_pass_blocking(inst: &MailInstance, task: FollowTask, stopped: &dyn Fn() 
     Ok(Step::Done { cursor: mark, full: true })
 }
 
-/// Blocking. One batch of the thread task: the summary of each (user, thread) of a changed `states` row, computed again;
-/// a deleted state row starts a full pass (ruling 45). Then the cursor.
+/// Blocking. One batch of the thread task: the summary of each thread of a changed `states` row, computed again (a draft
+/// has no thread and changes no summary); a deleted state row starts a full pass (ruling 45). Then the cursor.
 fn threads_batch(inst: &MailInstance, batch: &ChangeBatch, after: u64, stopped: &dyn Fn() -> bool) -> Result<Step, Failed> {
-    let mut pairs = BTreeSet::new();
+    let mut threads = BTreeSet::new();
     for change in changes_in(batch, after, &[STATES]) {
         let Some(row) = &change.row else {
-            // Ruling 45: a delete gives no old row, so its (user, thread) is not known.
+            // Ruling 45: a delete gives no old row, so its thread is not known.
             return full_pass_blocking(inst, FollowTask::Threads, stopped);
         };
-        if let (Some(user), Some(thread)) = (text(row, "user"), text(row, "thread")) {
-            pairs.insert((user.to_string(), thread.to_string()));
+        if let Some(thread) = text(row, "thread") {
+            threads.insert(thread.to_string());
         }
     }
-    if !pairs.is_empty() {
+    if !threads.is_empty() {
         // A system() handle: the summaries are derived from the state rows, which the rules of `states` already let in.
         // The caller is the package itself, so no user rule can apply.
         let Some(data) = inst.cx.system() else { return Err(Failed("no_data".to_string())) };
-        let pairs: Vec<(String, String)> = pairs.into_iter().collect();
-        thread_states_for(&data, &ClockIds::new(inst.cx.clock()), &pairs, stopped)?;
+        let threads: Vec<String> = threads.into_iter().collect();
+        thread_states_for(&data, &ClockIds::new(inst.cx.clock()), &threads, stopped)?;
     }
     if stopped() {
         return Ok(Step::Stopped);

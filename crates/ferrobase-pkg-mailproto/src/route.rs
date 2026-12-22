@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ferrobase_data::{Expr, Row, Value};
 use ferrobase_packages::package_data::{DataError, PackageData};
 
-use crate::members::{group_users, mailbox_users};
+use crate::members::group_users;
 use crate::model::{SpecialFolder, Verdict};
 use crate::rows::{ADDRESSES, DOMAINS, MAILBOXES, eq, find_all, find_in, text};
 use crate::settings::MailSettings;
@@ -166,10 +166,10 @@ pub fn resolve(data: &PackageData, settings: &MailSettings, address: &str) -> Re
 }
 
 /// The copies of one message (spec 11.2): one for each mailbox that the recipients reach, in the order of the first
-/// recipient that reaches it, with `delivered_to` the address row of that recipient; a state target for each user of
-/// the mailbox, one for each user. A group gives the personal mailbox of each member that has one; `Admins` gives the
-/// personal mailbox of each user of `admins` that has one, with no `delivered_to` (ruling 30). The state targets are
-/// unread and not flagged, in the junk folder for a `Junk` verdict, else in the inbox. Blocking.
+/// recipient that reaches it, with `delivered_to` the address row of that recipient, and one shared state target. A
+/// group gives the personal mailbox of each member that has one; `Admins` gives the personal mailbox of each user of
+/// `admins` that has one, with no `delivered_to` (ruling 30). The state target is unread and not flagged, in the junk
+/// folder for a `Junk` verdict, else in the inbox. Blocking.
 ///
 /// # Errors
 /// `Lookup` when a read fails.
@@ -201,15 +201,6 @@ pub fn targets(
         }
     }
     let folder = if verdict == Verdict::Junk { SpecialFolder::Junk } else { SpecialFolder::Inbox };
-    reached
-        .into_iter()
-        .map(|(mailbox, delivered_to)| {
-            let users = mailbox_users(data, &mailbox)
-                .map_err(|error| lookup(&error))?
-                .into_iter()
-                .map(|(user, _)| StateTarget { user, folder, seen: false, flagged: false })
-                .collect();
-            Ok(CopyTarget { mailbox, delivered_to, users })
-        })
-        .collect()
+    let state = StateTarget { folder, seen: false, flagged: false };
+    Ok(reached.into_iter().map(|(mailbox, delivered_to)| CopyTarget { mailbox, delivered_to, state }).collect())
 }

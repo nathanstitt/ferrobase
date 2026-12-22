@@ -202,9 +202,9 @@ async fn fixture() -> Fx {
     fx
 }
 
-/// The state targets of `users` in `folder`, unread and not flagged.
-fn states(users: &[&String], folder: SpecialFolder) -> Vec<StateTarget> {
-    users.iter().map(|user| StateTarget { user: (*user).clone(), folder, seen: false, flagged: false }).collect()
+/// The shared state target in `folder`, unread and not flagged.
+fn state(folder: SpecialFolder) -> StateTarget {
+    StateTarget { folder, seen: false, flagged: false }
 }
 
 /// T1: an exact row in any case, a sub-address at the first separator, the catch-all, an unknown address, and a domain
@@ -250,7 +250,7 @@ async fn postmaster_and_abuse() {
     let admins = fx.admins().await;
     assert_eq!(admins, vec![fx.ann.clone()], "ann is the one manager");
     let copies = targets(&fx.system(), &admins, &fx.recipients(&["postmaster@example.test"]), Verdict::Accept).expect("the targets");
-    let expected = CopyTarget { mailbox: fx.ann_box.clone(), delivered_to: None, users: states(&[&fx.ann], SpecialFolder::Inbox) };
+    let expected = CopyTarget { mailbox: fx.ann_box.clone(), delivered_to: None, state: state(SpecialFolder::Inbox) };
     assert_eq!(copies, vec![expected]);
 
     let row = test_id("a-postmaster");
@@ -316,8 +316,8 @@ async fn groups_fan_out() {
     assert_eq!(fx.resolve("team+x@example.test"), Ok(team));
     let copies = targets(&fx.system(), &[], &fx.recipients(&["team@example.test"]), Verdict::Accept).expect("the targets");
     let expected = vec![
-        CopyTarget { mailbox: fx.bob_box.clone(), delivered_to: Some(fx.a_team.clone()), users: states(&[&fx.bob], SpecialFolder::Inbox) },
-        CopyTarget { mailbox: fx.cat_box.clone(), delivered_to: Some(fx.a_team.clone()), users: states(&[&fx.cat], SpecialFolder::Inbox) },
+        CopyTarget { mailbox: fx.bob_box.clone(), delivered_to: Some(fx.a_team.clone()), state: state(SpecialFolder::Inbox) },
+        CopyTarget { mailbox: fx.cat_box.clone(), delivered_to: Some(fx.a_team.clone()), state: state(SpecialFolder::Inbox) },
     ];
     let mut copies = copies;
     copies.sort_by(|a, b| a.mailbox.cmp(&b.mailbox));
@@ -352,18 +352,14 @@ async fn one_copy_per_mailbox() {
     assert_eq!(ann.delivered_to.as_deref(), Some(fx.a_alias.as_str()), "the first recipient in RCPT order");
 
     let copies = targets(&system, &[], &fx.recipients(&["ann@example.test", "team@example.test"]), Verdict::Junk).expect("the targets");
-    let users: Vec<&StateTarget> = copies.iter().flat_map(|copy| &copy.users).collect();
-    assert_eq!(users.len(), 3, "{copies:?}");
-    assert!(users.iter().all(|state| state.folder == SpecialFolder::Junk && !state.seen && !state.flagged), "{users:?}");
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    assert!(copies.iter().all(|copy| copy.state == state(SpecialFolder::Junk)), "{copies:?}");
 
+    // A shared mailbox with four users and a guest member gets one copy with one shared state target.
     let copies = targets(&system, &[], &fx.recipients(&["zed@example.test"]), Verdict::Accept).expect("the targets");
     assert_eq!(copies.len(), 1, "{copies:?}");
-    let users: Vec<&str> = copies[0].users.iter().map(|state| state.user.as_str()).collect();
-    // eve has a member row of support, but a guest has no mail (spec 11.3): she gets no state target.
-    let expected = BTreeSet::from([fx.ann.as_str(), fx.bob.as_str(), fx.cat.as_str(), fx.fay.as_str()]);
-    assert_eq!(users.len(), expected.len(), "one state target for each user: {users:?}");
-    assert_eq!(users.into_iter().collect::<BTreeSet<_>>(), expected, "no state target for the guest");
-    assert!(copies[0].users.iter().all(|state| state.folder == SpecialFolder::Inbox && !state.seen));
+    assert_eq!(copies[0].mailbox, fx.support);
+    assert_eq!(copies[0].state, state(SpecialFolder::Inbox));
 }
 
 /// T5: who may send as an address. An owner or a member may; a reader, a guest, an ex-member and a non-member may not; a
@@ -429,10 +425,9 @@ async fn quota_room() {
     assert_eq!(room(&system, &fx.settings, &fx.support, u64::MAX), Ok(QuotaRoom::Fits), "0: no quota");
 }
 
-/// The special folders of `user` in `mailbox`, by `special`.
-fn special_rows(fx: &Fx, user: &str, mailbox: &str) -> Vec<Row> {
+/// The special folders of `mailbox`, by `special`.
+fn special_rows(fx: &Fx, mailbox: &str) -> Vec<Row> {
     let filter = Expr::And(vec![
-        Expr::Eq(Box::new(Expr::Field("user".into())), Box::new(Expr::Value(Scalar::Text(user.into())))),
         Expr::Eq(Box::new(Expr::Field("mailbox".into())), Box::new(Expr::Value(Scalar::Text(mailbox.into())))),
         Expr::Not(Box::new(Expr::IsNull(Box::new(Expr::Field("special".into()))))),
     ]);
@@ -451,9 +446,9 @@ fn by_special(ids: &SpecialIds) -> BTreeMap<&'static str, String> {
     ])
 }
 
-/// Asserts that the special rows of `user` in `mailbox` are exactly `ids`, one row for each special.
-fn assert_one_set(fx: &Fx, user: &str, mailbox: &str, ids: &SpecialIds) {
-    let rows = special_rows(fx, user, mailbox);
+/// Asserts that the special rows of `mailbox` are exactly `ids`, one row for each special.
+fn assert_one_set(fx: &Fx, mailbox: &str, ids: &SpecialIds) {
+    let rows = special_rows(fx, mailbox);
     assert!(!rows.is_empty(), "the folders exist");
     let stored: BTreeMap<&'static str, String> = rows
         .iter()
@@ -481,39 +476,39 @@ async fn special_folders_once() {
     let fx = fixture().await;
     let system = fx.system();
     let ids = ClockIds::new(fx.h.cx().clock());
-    let first = ensure_special(&system, &ids, &fx.ann, &fx.ann_box).expect("the first call");
-    let again = ensure_special(&system, &ids, &fx.ann, &fx.ann_box).expect("the second call");
+    let first = ensure_special(&system, &ids, &fx.ann_box).expect("the first call");
+    let again = ensure_special(&system, &ids, &fx.ann_box).expect("the second call");
     assert_eq!(first, again);
     assert_eq!(by_special(&first).values().collect::<BTreeSet<_>>().len(), 6, "six ids");
-    assert_one_set(&fx, &fx.ann, &fx.ann_box, &first);
+    assert_one_set(&fx, &fx.ann_box, &first);
 
-    let stale = ensure_special_after_stale_read(&system, &ids, &fx.ann, &fx.ann_box);
+    let stale = ensure_special_after_stale_read(&system, &ids, &fx.ann_box);
     assert_eq!(stale, Ok(first.clone()), "the loser reads the winner's rows");
-    assert_one_set(&fx, &fx.ann, &fx.ann_box, &first);
+    assert_one_set(&fx, &fx.ann_box, &first);
 
     let barrier = Arc::new(Barrier::new(2));
     let race: Vec<_> = (0..2)
         .map(|_| {
-            let (system, barrier, bob, support) = (fx.system(), Arc::clone(&barrier), fx.bob.clone(), fx.support.clone());
+            let (system, barrier, sales) = (fx.system(), Arc::clone(&barrier), fx.sales.clone());
             let ids = ids.clone();
             ferrobase_spawn::spawn_thread(move || {
                 barrier.wait();
-                ensure_special(&system, &ids, &bob, &support)
+                ensure_special(&system, &ids, &sales)
             })
         })
         .collect();
     let answers: Vec<SpecialIds> = race.into_iter().map(|thread| thread.join().expect("the thread").expect("ensure_special")).collect();
     assert_eq!(answers[0], answers[1], "one set");
-    assert_one_set(&fx, &fx.bob, &fx.support, &answers[0]);
+    assert_one_set(&fx, &fx.sales, &answers[0]);
 
-    let junk = test_id("cat-junk");
-    let fields = [("id", text(&junk)), ("user", text(&fx.cat)), ("mailbox", text(&fx.support)), ("name", text("Junk"))];
-    fx.h.as_user(&fx.cat).insert(FOLDERS, row(&fields)).expect("cat makes a folder named Junk");
-    let answer = ensure_special(&system, &ids, &fx.cat, &fx.support);
+    let junk = test_id("ann-junk");
+    let fields = [("id", text(&junk)), ("mailbox", text(&fx.support)), ("name", text("Junk"))];
+    fx.h.as_user(&fx.ann).insert(FOLDERS, row(&fields)).expect("ann (the owner) makes a folder named Junk");
+    let answer = ensure_special(&system, &ids, &fx.support);
     assert!(answer.is_ok(), "a taken name does not stop the special: {answer:?}");
-    let made = answer.expect("the specials of cat");
+    let made = answer.expect("the specials of support");
     assert_ne!(made.junk, junk, "the special is another row");
-    assert_one_set(&fx, &fx.cat, &fx.support, &made);
+    assert_one_set(&fx, &fx.support, &made);
 }
 
 /// The time part of a ULID (its first 10 characters, Crockford base 32), in milliseconds.
@@ -542,11 +537,11 @@ async fn special_folder_ids_come_from_the_caller() {
     let system = fx.system();
     const AT: i64 = 1_234_567_890_123;
     fx.h.clock().set(AT);
-    let made = ensure_special(&system, &ClockIds::new(fx.h.cx().clock()), &fx.ann, &fx.ann_box).expect("the folders");
+    let made = ensure_special(&system, &ClockIds::new(fx.h.cx().clock()), &fx.ann_box).expect("the folders");
     for id in by_special(&made).values() {
         assert_eq!(ulid_time(id), AT.cast_unsigned(), "the time part of {id} is the package clock");
     }
-    let made = ensure_special(&system, &CountedIds(0.into()), &fx.bob, &fx.bob_box).expect("the folders");
+    let made = ensure_special(&system, &CountedIds(0.into()), &fx.bob_box).expect("the folders");
     let expected: BTreeSet<String> = (0..6).map(|count| test_id(&format!("seed-{count}"))).collect();
     assert_eq!(by_special(&made).into_values().collect::<BTreeSet<_>>(), expected, "the ids of the seed source");
 }

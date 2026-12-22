@@ -1,7 +1,7 @@
 //! The instance and the thread summaries (plan mail-2, Task 8a; spec 7.4, 15.4; rulings 6 and 50; security T2).
 //!
 //! Each test starts a `MailHarness`. The shared mailbox `support` has the owner `ann` (a direct row) and the group `team`
-//! (a `member` row of the group); `dan` is a user who is not in `team`.
+//! (a `member` row of the group); `bob` is a user who is not in `team`.
 //!
 //! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD`, on a failure path only. Each
 //! "refused" case has a twin that passes.
@@ -18,7 +18,7 @@ use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
 use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
-use ferrobase_pkg_mailproto::threads::{thread_states_for, thread_states_of_user};
+use ferrobase_pkg_mailproto::threads::{THREADS_PER_BATCH, thread_states_for, thread_states_of_mailbox};
 use ferrobase_pkg_mailproto::{Mail, MailInstance, MailSettings};
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -36,7 +36,7 @@ const T0: i64 = 1_800_000_000_000;
 
 /// The messages of `support` in I7, and the messages of one thread.
 const MESSAGE_COUNT: usize = 1200;
-const PER_THREAD: usize = 3;
+const PER_THREAD: usize = 2;
 
 fn text(value: &str) -> Value {
     Value::Text(value.to_string())
@@ -69,7 +69,6 @@ struct Fx {
     ids: ClockIds,
     ann: String,
     bob: String,
-    dan: String,
     support: String,
     team: String,
 }
@@ -91,20 +90,18 @@ impl Fx {
         self.system().find(collection, Some(&filter), &[], None).expect("the rows")
     }
 
-    /// A read inbox state row of `user` for each message of [`Fx::fill`] (`messages`, in number order). The rows are
+    /// A read inbox state row (shared) for each message of [`Fx::fill`] (`messages`, in number order). The rows are
     /// fixtures, written in one batch with no summary; the test is of the recompute, not of the delivery.
-    fn read_states(&self, user: &str, messages: &[String]) {
-        let inbox = ensure_special(&self.system(), &self.ids, user, &self.support).expect("the folders").inbox;
+    fn read_states(&self, messages: &[String]) {
+        let inbox = ensure_special(&self.system(), &self.ids, &self.support).expect("the folders").inbox;
         let mut ops = Vec::new();
         for (number, message) in messages.iter().enumerate() {
             let fields = [
                 ("id", text(&test_id(&format!("s{number:04}")))),
                 ("message", text(message)),
-                ("user", text(user)),
                 ("mailbox", text(&self.support)),
                 ("thread", text(&test_id(&format!("t{:04}", number / PER_THREAD)))),
                 ("folder", text(&inbox)),
-                ("user_mailbox", text(&format!("{user}:{}", self.support))),
                 ("seen", Value::Bool(true)),
                 ("received_at", Value::Int(T0 + i64::try_from(number).expect("a small number"))),
             ];
@@ -113,12 +110,12 @@ impl Fx {
         self.system().batch(ops).expect("the state rows");
     }
 
-    /// The `thread_states` rows of `user`.
-    fn summaries(&self, user: &str) -> Vec<Row> {
-        let user = user.to_string();
+    /// The `thread_states` rows of `mailbox`.
+    fn summaries(&self, mailbox: &str) -> Vec<Row> {
+        let mailbox = mailbox.to_string();
         let rows = self.h.database().with_writer(move |conn| {
-            let mut statement = conn.prepare("SELECT id FROM mailproto_thread_states WHERE user = ?1")?;
-            let rows = statement.query_map([user], |row| row.get::<_, String>(0))?;
+            let mut statement = conn.prepare("SELECT id FROM mailproto_thread_states WHERE mailbox = ?1")?;
+            let rows = statement.query_map([mailbox], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, rusqlite::Error>>()
         });
         let ids = rows.expect("the writer").expect("the ids");
@@ -167,7 +164,6 @@ async fn fixture() -> Fx {
     let fx = Fx {
         ann: h.make_user("ann", "member"),
         bob: h.make_user("bob", "member"),
-        dan: h.make_user("dan", "member"),
         h,
         ids,
         support: test_id("box-support"),
@@ -244,93 +240,100 @@ fn meta(id: &str, received_at: i64) -> CopyMeta {
     }
 }
 
-/// I3: `thread_states_for` computes the summary again from the state rows: `seen`, `flagged` and a move written with
-/// `system()` (no summary change) reach it; a pair with no state row left loses its row; a summary that holds already
-/// is not written.
-#[tokio::test]
-async fn a_recompute_is_exact() {
-    let fx = fixture().await;
-    let member = test_id("bob-support");
-    fx.insert(MEMBERS, &[("id", text(&member)), ("mailbox", text(&fx.support)), ("user", text(&fx.bob)), ("role", text("member"))]);
+/// Stores `raw` in `support` as `copy_meta` in `folder`; it gives the outcome.
+async fn store_in(fx: &Fx, raw: &[u8], folder: SpecialFolder, copy_meta: &CopyMeta) -> CopyOutcome {
     let settings = MailSettings::from_context(fx.h.cx()).expect("the settings");
     let files = fx.h.cx().files().expect("the files service");
     let system = fx.system();
     let store = Store { data: &system, files: &files, settings: &settings, ids: &fx.ids };
-    let target = CopyTarget {
-        mailbox: fx.support.clone(),
-        delivered_to: None,
-        users: vec![StateTarget { user: fx.bob.clone(), folder: SpecialFolder::Inbox, seen: false, flagged: false }],
-    };
+    let target = CopyTarget { mailbox: fx.support.clone(), delivered_to: None, state: StateTarget { folder, seen: false, flagged: false } };
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::copy_from_slice(raw)), LIMIT).await.expect("the blob");
+    store_copy(store, &blob, &parse_message(raw, &LIMITS), &target, copy_meta, &[]).expect("the copy")
+}
+
+/// Bob is a direct `member` of `support`.
+fn add_bob(fx: &Fx) {
+    let member = test_id("bob-support");
+    fx.insert(MEMBERS, &[("id", text(&member)), ("mailbox", text(&fx.support)), ("user", text(&fx.bob)), ("role", text("member"))]);
+}
+
+/// The first message of the thread of [`a_recompute_is_exact`] and its reply.
+const PLAN: &[u8] = b"Message-ID: <a@x.test>\r\nSubject: plan\r\n\r\none\r\n";
+const REPLY: &[u8] = b"Message-ID: <b@x.test>\r\nIn-Reply-To: <a@x.test>\r\nSubject: Re: plan\r\n\r\ntwo\r\n";
+
+/// TS1 (I3): `thread_states_for` computes the one summary of a thread again from its shared state rows: `seen`,
+/// `flagged` and a move that bob writes through `as_user` (an ordinary write: no summary change until the recompute)
+/// reach it; a thread with no state row left loses its row; a summary that holds already is not written; the full
+/// recompute of the mailbox gives the same rows.
+#[tokio::test]
+async fn a_recompute_is_exact() {
+    let fx = fixture().await;
+    add_bob(&fx);
     let mut thread = String::new();
-    for (number, raw) in [
-        b"Message-ID: <a@x.test>\r\nSubject: plan\r\n\r\none\r\n".as_slice(),
-        b"Message-ID: <b@x.test>\r\nIn-Reply-To: <a@x.test>\r\nSubject: Re: plan\r\n\r\ntwo\r\n".as_slice(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let blob = put_raw(&files, None, RawSource::Bytes(Bytes::copy_from_slice(raw)), LIMIT).await.expect("the blob");
+    for (number, raw) in [PLAN, REPLY].into_iter().enumerate() {
         let at = T0 + i64::try_from(number).expect("a small number");
-        let outcome =
-            store_copy(store, &blob, &parse_message(raw, &LIMITS), &target, &meta(&format!("m{number}"), at), &[]).expect("the copy");
-        let CopyOutcome::Stored { thread: stored, .. } = outcome else { panic!("a stored copy: {outcome:?}") };
+        let outcome = store_in(&fx, raw, SpecialFolder::Inbox, &meta(&format!("m{number}"), at)).await;
+        let CopyOutcome::Stored { thread: Some(stored), .. } = outcome else { panic!("a stored copy: {outcome:?}") };
         thread = stored;
     }
-    let pairs = vec![(fx.bob.clone(), thread.clone())];
-    let summary = || fx.rows(THREAD_STATES, Expr::And(vec![eq("user", &fx.bob), eq("thread", &thread)]));
+    let threads = vec![thread.clone()];
+    let summary = || fx.rows(THREAD_STATES, eq("thread", &thread));
     assert_eq!(int_of(&summary()[0], "unread"), 2, "the copies are unread");
 
     // A recompute of a summary that holds already writes nothing.
-    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| false).expect("the recompute"), 0);
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &threads, &|| false).expect("the recompute"), 0);
 
-    let states = fx.rows(STATES, Expr::And(vec![eq("user", &fx.bob), eq("thread", &thread)]));
-    assert_eq!(states.len(), 2);
-    let folders = ensure_special(&fx.system(), &fx.ids, &fx.bob, &fx.support).expect("the folders");
+    let states = fx.rows(STATES, eq("thread", &thread));
+    assert_eq!(states.len(), 2, "one state row for each message");
+    let folders = ensure_special(&fx.system(), &fx.ids, &fx.support).expect("the folders");
     let first = text_of(&states[0], "id").to_string();
     let second = text_of(&states[1], "id").to_string();
+    let bob = fx.h.as_user(&fx.bob);
     for id in [&first, &second] {
-        fx.system().update(STATES, id, row(&[("seen", Value::Bool(true))]), None).expect("seen");
+        bob.update(STATES, id, row(&[("seen", Value::Bool(true))]), None).expect("bob sets seen");
     }
-    fx.system()
-        .update(STATES, &first, row(&[("flagged", Value::Bool(true)), ("folder", text(&folders.archive))]), None)
-        .expect("a flag and a move");
-    assert_eq!(int_of(&summary()[0], "unread"), 2, "a system() write of a state does not change the summary");
+    bob.update(STATES, &first, row(&[("flagged", Value::Bool(true)), ("folder", text(&folders.archive))]), None)
+        .expect("bob flags and moves");
+    assert_eq!(int_of(&summary()[0], "unread"), 2, "a write of a state does not change the summary at once");
 
-    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| true).expect("a stopped recompute"), 0, "a stop writes nothing");
-    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| false).expect("the recompute"), 1);
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &threads, &|| true).expect("a stopped recompute"), 0, "a stop writes nothing");
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &threads, &|| false).expect("the recompute"), 1);
     let rows = summary();
     assert_eq!(rows.len(), 1);
     assert_eq!((int_of(&rows[0], "unread"), int_of(&rows[0], "total"), int_of(&rows[0], "flagged")), (0, 2, 1));
     assert_eq!(text_of(&rows[0], "folders"), "inbox archive");
     assert_eq!(int_of(&rows[0], "latest_at"), T0 + 1);
+    assert_eq!(text_of(&rows[0], "mailbox"), fx.support);
 
-    // The full recompute of a user gives the same rows.
-    assert_eq!(thread_states_of_user(&fx.system(), &fx.ids, &fx.bob, &|| false).expect("the recompute"), 0);
+    // The full recompute of the mailbox gives the same rows.
+    assert_eq!(thread_states_of_mailbox(&fx.system(), &fx.ids, &fx.support, &|| false).expect("the recompute"), 0);
 
     // No state row left: the summary row is deleted.
     for id in [&first, &second] {
         fx.system().delete(STATES, id, None).expect("the delete");
     }
     assert_eq!(summary().len(), 1, "a delete of a state does not change the summary");
-    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &pairs, &|| false).expect("the recompute"), 1);
-    assert!(summary().is_empty(), "a pair with no state row has no summary");
+    assert_eq!(thread_states_for(&fx.system(), &fx.ids, &threads, &|| false).expect("the recompute"), 1);
+    assert!(summary().is_empty(), "a thread with no state row has no summary");
 }
 
-/// I7: the full recompute of a user reads the user's rows in pages (1,200 state rows, more than one page) and gives each
+/// I7: the full recompute of a mailbox reads its threads in pages (600 threads, more than one page) and gives each
 /// thread its summary; a stopped recompute writes nothing (twin).
 #[tokio::test]
-async fn a_full_recompute_of_a_user_reads_pages() {
+async fn a_full_recompute_of_a_mailbox_reads_pages() {
+    // The threads are more than one page.
+    const _: () = assert!(MESSAGE_COUNT / PER_THREAD > THREADS_PER_BATCH);
     let fx = fixture().await;
     let ids = fx.fill().await;
-    fx.read_states(&fx.dan, &ids);
-    assert!(fx.summaries(&fx.dan).is_empty(), "the fixture rows have no summary");
-    assert_eq!(thread_states_of_user(&fx.system(), &fx.ids, &fx.dan, &|| true).expect("a stopped recompute"), 0);
-    assert!(fx.summaries(&fx.dan).is_empty(), "a stopped recompute writes nothing");
-    let written = thread_states_of_user(&fx.system(), &fx.ids, &fx.dan, &|| false).expect("the recompute");
+    fx.read_states(&ids);
+    assert!(fx.summaries(&fx.support).is_empty(), "the fixture rows have no summary");
+    assert_eq!(thread_states_of_mailbox(&fx.system(), &fx.ids, &fx.support, &|| true).expect("a stopped recompute"), 0);
+    assert!(fx.summaries(&fx.support).is_empty(), "a stopped recompute writes nothing");
+    let written = thread_states_of_mailbox(&fx.system(), &fx.ids, &fx.support, &|| false).expect("the recompute");
     assert_eq!(written, MESSAGE_COUNT / PER_THREAD);
-    let summaries = fx.summaries(&fx.dan);
+    let summaries = fx.summaries(&fx.support);
     assert_eq!(summaries.len(), MESSAGE_COUNT / PER_THREAD);
     for summary in &summaries {
-        assert_eq!((int_of(summary, "total"), int_of(summary, "unread")), (3, 0));
+        assert_eq!((int_of(summary, "total"), int_of(summary, "unread")), (2, 0));
     }
 }

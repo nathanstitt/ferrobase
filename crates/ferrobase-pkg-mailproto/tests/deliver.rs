@@ -161,13 +161,13 @@ impl Fx {
         self.get(MAILBOXES, id).expect("the mailbox")
     }
 
-    fn specials(&self, user: &str, mailbox: &str) -> SpecialIds {
-        ensure_special(&self.system(), &self.ids, user, mailbox).expect("the special folders")
+    fn specials(&self, mailbox: &str) -> SpecialIds {
+        ensure_special(&self.system(), &self.ids, mailbox).expect("the special folders")
     }
 
     fn thread_of(&self, outcome: &CopyOutcome) -> String {
         match outcome {
-            CopyOutcome::Stored { thread, .. } => thread.clone(),
+            CopyOutcome::Stored { thread: Some(thread), .. } => thread.clone(),
             other => panic!("a stored copy: {other:?}"),
         }
     }
@@ -193,11 +193,14 @@ impl Fx {
     }
 }
 
-/// The target of a copy to `mailbox` with one unread inbox state for each of `users`.
-fn inbox(mailbox: &str, users: &[&str]) -> CopyTarget {
-    let users =
-        users.iter().map(|user| StateTarget { user: (*user).to_string(), folder: SpecialFolder::Inbox, seen: false, flagged: false });
-    CopyTarget { mailbox: mailbox.to_string(), delivered_to: None, users: users.collect() }
+/// The target of a copy to `mailbox` in `folder`.
+fn target_in(mailbox: &str, folder: SpecialFolder, seen: bool) -> CopyTarget {
+    CopyTarget { mailbox: mailbox.to_string(), delivered_to: None, state: StateTarget { folder, seen, flagged: false } }
+}
+
+/// The target of a copy to `mailbox` with one unread inbox state.
+fn inbox(mailbox: &str) -> CopyTarget {
+    target_in(mailbox, SpecialFolder::Inbox, false)
 }
 
 /// The meta of an inbound copy with the id `id` at `received_at`.
@@ -248,9 +251,9 @@ async fn a_copy_has_its_rows() {
     let parsed: ParsedMessage = parse_message(&raw, &LIMITS);
     let blob = fx.put(&raw).await;
     let meta = CopyMeta { reasons: vec!["spf_pass".into(), "bayes_ham".into()], ..meta("m1", T0) };
-    let outcome = fx.copy_blob(&blob, &raw, &inbox(&fx.ann_box, &[&fx.ann]), &meta, &[]).expect("the copy");
+    let outcome = fx.copy_blob(&blob, &raw, &inbox(&fx.ann_box), &meta, &[]).expect("the copy");
     let thread = fx.thread_of(&outcome);
-    assert_eq!(outcome, CopyOutcome::Stored { message: meta.id.clone(), thread: thread.clone() });
+    assert_eq!(outcome, CopyOutcome::Stored { message: meta.id.clone(), thread: Some(thread.clone()) });
 
     let message = fx.get(MESSAGES, &meta.id).expect("the message row");
     assert_eq!(text_of(&message, "mailbox"), fx.ann_box);
@@ -287,15 +290,15 @@ async fn a_copy_has_its_rows() {
     assert_eq!(text_of(&thread_row, "subject"), "the plan");
 
     let state = fx.one(STATES, eq("message", &meta.id));
-    assert_eq!(text_of(&state, "user"), fx.ann);
-    assert_eq!(text_of(&state, "folder"), fx.specials(&fx.ann, &fx.ann_box).inbox);
-    assert_eq!(text_of(&state, "user_mailbox"), format!("{}:{}", fx.ann, fx.ann_box));
+    assert_eq!(state.get("user"), Some(&Value::Null), "a received copy is shared: no user");
+    assert_eq!(text_of(&state, "folder"), fx.specials(&fx.ann_box).inbox);
+    assert_eq!(text_of(&state, "mailbox"), fx.ann_box);
     assert_eq!(text_of(&state, "thread"), thread);
     assert_eq!(int_of(&state, "received_at"), T0);
     assert_eq!(state.get("seen"), Some(&Value::Bool(false)));
 
     let summary = fx.one(THREAD_STATES, eq("thread", &thread));
-    assert_eq!(text_of(&summary, "user"), fx.ann);
+    assert_eq!(text_of(&summary, "mailbox"), fx.ann_box);
     assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total"), int_of(&summary, "flagged")), (1, 1, 0));
     assert_eq!(text_of(&summary, "folders"), "inbox");
     assert_eq!(int_of(&summary, "latest_at"), T0);
@@ -309,7 +312,7 @@ async fn a_copy_has_its_rows() {
 #[tokio::test]
 async fn threading() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let copy = |raw: Vec<u8>, id: &'static str, at: i64| {
         let target = target.clone();
         let fx = &fx;
@@ -355,7 +358,7 @@ async fn threading() {
 #[tokio::test]
 async fn a_retry_is_a_duplicate() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let first = message("dup@x", "Hello", None, &[], "the first bytes");
     let stored = fx.copy(&first, &target, &meta("d1", T0)).await.expect("the first copy");
     assert!(matches!(stored, CopyOutcome::Stored { .. }));
@@ -368,7 +371,7 @@ async fn a_retry_is_a_duplicate() {
     let mailbox = fx.mailbox(&fx.ann_box);
     assert_eq!(int_of(&mailbox, "message_count"), 2, "the duplicate counted nothing");
 
-    let bob = inbox(&fx.bob_box, &[&fx.bob]);
+    let bob = inbox(&fx.bob_box);
     let original = message("cap@x", "Many", None, &[], "the original");
     fx.copy(&original, &bob, &meta("c0", T0)).await.expect("the original");
     for number in 1..64 {
@@ -397,7 +400,7 @@ fn plain_number(number: usize) -> Vec<u8> {
 #[tokio::test]
 async fn counters_are_exact_under_concurrency() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let mut work = Vec::new();
     for number in 0..16 {
         let raw = plain_number(number);
@@ -437,7 +440,7 @@ async fn counters_are_exact_under_concurrency() {
 #[tokio::test]
 async fn quota_modes() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let set = |quota: i64, used: i64| {
         let fields = row(&[("quota_bytes", Value::Int(quota)), ("used_bytes", Value::Int(used))]);
         fx.system().update(MAILBOXES, &fx.ann_box, fields, None).expect("the update");
@@ -463,26 +466,22 @@ async fn quota_modes() {
     assert!(fx.attached(&blob.id));
 }
 
-/// S6: a delete gives the bytes back: the row and its states go, the counters and the thread go down, the summaries of
-/// its users are computed again; the last message of a thread deletes the thread.
+/// S6: a delete gives the bytes back: the row and its state go, the counters and the thread go down, the summary of the
+/// thread is computed again; the last message of a thread deletes the thread.
 #[tokio::test]
 async fn delete_gives_the_bytes_back() {
     let fx = fixture().await;
-    fx.insert(
-        MEMBERS,
-        &[("id", text(&test_id("bob-in-ann"))), ("mailbox", text(&fx.ann_box)), ("user", text(&fx.bob)), ("role", text("member"))],
-    );
-    let target = inbox(&fx.ann_box, &[&fx.ann, &fx.bob]);
+    let target = inbox(&fx.ann_box);
     let first_raw = message("x1@x", "Delete", None, &[], "first");
     let first = fx.put(&first_raw).await;
     let thread = fx.thread_of(&fx.copy_blob(&first, &first_raw, &target, &meta("x1", T0), &[]).expect("the first"));
-    let mut seen = target.clone();
-    seen.users.iter_mut().for_each(|user| user.seen = true);
+    let seen = target_in(&fx.ann_box, SpecialFolder::Inbox, true);
     let second_raw = message("x2@x", "Re: Delete", Some("x1@x"), &[], "second message, longer");
     let second = fx.put(&second_raw).await;
     fx.copy_blob(&second, &second_raw, &seen, &meta("x2", T0 + MINUTE_MS), &[]).expect("the second");
     assert_eq!(int_of(&fx.get(THREADS, &thread).expect("the thread"), "message_count"), 2);
-    assert_eq!(fx.rows(THREAD_STATES, eq("thread", &thread)).len(), 2, "a summary for ann and bob");
+    let summary = fx.one(THREAD_STATES, eq("thread", &thread));
+    assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total")), (1, 2), "one summary of the thread");
 
     delete_message(&fx.system(), &test_id("x2")).expect("the delete");
     assert!(fx.get(MESSAGES, &test_id("x2")).is_none(), "the row is gone");
@@ -492,11 +491,8 @@ async fn delete_gives_the_bytes_back() {
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size_i64(&first), 1));
     let thread_row = fx.get(THREADS, &thread).expect("the thread stays");
     assert_eq!((int_of(&thread_row, "message_count"), int_of(&thread_row, "latest_at")), (1, T0));
-    let summaries = fx.rows(THREAD_STATES, eq("thread", &thread));
-    assert_eq!(summaries.len(), 2);
-    for summary in &summaries {
-        assert_eq!((int_of(summary, "unread"), int_of(summary, "total"), int_of(summary, "latest_at")), (1, 1, T0), "{summary:?}");
-    }
+    let summary = fx.one(THREAD_STATES, eq("thread", &thread));
+    assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total"), int_of(&summary, "latest_at")), (1, 1, T0), "{summary:?}");
 
     delete_message(&fx.system(), &test_id("x1")).expect("the last delete");
     assert!(fx.get(THREADS, &thread).is_none(), "the last message deletes the thread");
@@ -513,9 +509,9 @@ async fn two_mailboxes_one_blob() {
     let fx = fixture().await;
     let raw = fixture_bytes("alternative.eml");
     let blob = fx.put(&raw).await;
-    fx.copy_blob(&blob, &raw, &inbox(&fx.ann_box, &[&fx.ann]), &meta("a1", T0), &[]).expect("ann's copy");
+    fx.copy_blob(&blob, &raw, &inbox(&fx.ann_box), &meta("a1", T0), &[]).expect("ann's copy");
     let duplicate = fx.files.duplicate(&blob).expect("the duplicate");
-    fx.copy_blob(&duplicate, &raw, &inbox(&fx.bob_box, &[&fx.bob]), &meta("b1", T0), &[]).expect("bob's copy");
+    fx.copy_blob(&duplicate, &raw, &inbox(&fx.bob_box), &meta("b1", T0), &[]).expect("bob's copy");
     assert_ne!(duplicate.id, blob.id, "two file rows");
     assert_eq!(duplicate.hash, blob.hash, "one hash");
     assert!(fx.attached(&blob.id) && fx.attached(&duplicate.id));
@@ -529,20 +525,15 @@ async fn two_mailboxes_one_blob() {
 #[tokio::test]
 async fn junk_and_sent_folders() {
     let fx = fixture().await;
-    let mut junk = inbox(&fx.ann_box, &[&fx.ann]);
-    junk.users[0].folder = SpecialFolder::Junk;
+    let junk = target_in(&fx.ann_box, SpecialFolder::Junk, false);
     let junk_meta = CopyMeta { verdict: Verdict::Junk, ..meta("j1", T0) };
     let thread = fx.thread_of(&fx.copy(&message("j1@x", "Offer", None, &[], "junk"), &junk, &junk_meta).await.expect("the junk copy"));
-    let sent = CopyTarget {
-        mailbox: fx.ann_box.clone(),
-        delivered_to: None,
-        users: vec![StateTarget { user: fx.ann.clone(), folder: SpecialFolder::Sent, seen: true, flagged: false }],
-    };
+    let sent = target_in(&fx.ann_box, SpecialFolder::Sent, true);
     let sent_meta = CopyMeta { direction: Direction::Out, sent_by: Some(fx.ann.clone()), auth: None, ..meta("s1", T0 + 1) };
     let reply = fx.copy(&message("s1@x", "Re: Offer", Some("j1@x"), &[], "sent"), &sent, &sent_meta).await.expect("the sent copy");
     assert_eq!(fx.thread_of(&reply), thread);
 
-    let specials = fx.specials(&fx.ann, &fx.ann_box);
+    let specials = fx.specials(&fx.ann_box);
     let junk_state = fx.one(STATES, eq("message", &test_id("j1")));
     assert_eq!((text_of(&junk_state, "folder"), junk_state.get("seen")), (specials.junk.as_str(), Some(&Value::Bool(false))));
     let sent_state = fx.one(STATES, eq("message", &test_id("s1")));
@@ -560,11 +551,7 @@ async fn junk_and_sent_folders() {
 #[tokio::test]
 async fn recent_sent_copy_window() {
     let fx = fixture().await;
-    let sent = CopyTarget {
-        mailbox: fx.ann_box.clone(),
-        delivered_to: None,
-        users: vec![StateTarget { user: fx.ann.clone(), folder: SpecialFolder::Sent, seen: true, flagged: false }],
-    };
+    let sent = target_in(&fx.ann_box, SpecialFolder::Sent, true);
     let sent_meta = CopyMeta { direction: Direction::Out, sent_by: Some(fx.ann.clone()), auth: None, ..meta("m1", T0) };
     fx.copy(&message("sent1@x", "Report", None, &[], "sent"), &sent, &sent_meta).await.expect("the sent copy");
     let system = fx.system();
@@ -580,7 +567,7 @@ async fn recent_sent_copy_window() {
 #[tokio::test]
 async fn extra_rows_commit_with_the_copy() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let raw = message("e1@x", "Extra", None, &[], "one");
     let blob = fx.put(&raw).await;
     let first = meta("e1", T0);
@@ -677,7 +664,7 @@ async fn the_blob_is_the_stripped_bytes() {
 #[tokio::test]
 async fn keywords_are_at_most_32() {
     let fx = fixture().await;
-    fx.copy(&message("k1@x", "Keywords", None, &[], "one"), &inbox(&fx.ann_box, &[&fx.ann]), &meta("k1", T0)).await.expect("the copy");
+    fx.copy(&message("k1@x", "Keywords", None, &[], "one"), &inbox(&fx.ann_box), &meta("k1", T0)).await.expect("the copy");
     let state = text_of(&fx.one(STATES, eq("message", &test_id("k1"))), "id").to_string();
     let names = |count: usize| (0..count).map(|number| format!("$label{number}")).collect::<Vec<_>>();
     let ann = fx.h.as_user(&fx.ann);
@@ -698,7 +685,7 @@ async fn keywords_are_at_most_32() {
 #[tokio::test]
 async fn reasons_are_checked() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let long = "a".repeat(MAX_REASON_CHARS);
     let cases: [(&str, Vec<String>); 5] = [
         ("17 codes", (0..=MAX_REASONS).map(|number| format!("code_{number}")).collect()),
@@ -729,7 +716,7 @@ async fn reasons_are_checked() {
 #[tokio::test]
 async fn the_retry_bound_holds() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let raw = message("bound@x", "Bound", None, &[], "body");
     let blob = fx.put(&raw).await;
     let parsed = parse_message(&raw, &LIMITS);
@@ -758,7 +745,7 @@ async fn the_retry_bound_holds() {
 #[tokio::test]
 async fn a_retry_finds_a_duplicate_of_the_last_try() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let raw = message("race@x", "Race", None, &[], "the same bytes");
     let blob = fx.put(&raw).await;
     let other_blob = fx.put(&raw).await;
@@ -785,7 +772,7 @@ async fn a_retry_finds_a_duplicate_of_the_last_try() {
 #[tokio::test]
 async fn a_retry_finds_a_thread_of_the_last_try() {
     let fx = fixture().await;
-    let target = inbox(&fx.ann_box, &[&fx.ann]);
+    let target = inbox(&fx.ann_box);
     let reply = message("reply@x", "Re: Plans", None, &[], "the reply");
     let blob = fx.put(&reply).await;
     let first = message("first@x", "Plans", None, &[], "the first");
@@ -807,4 +794,181 @@ async fn a_retry_finds_a_thread_of_the_last_try() {
     let threads = fx.rows(THREADS, eq("subject", "plans"));
     assert_eq!(threads.len(), 1, "one thread: {threads:?}");
     assert_eq!(int_of(&threads[0], "message_count"), 2);
+}
+
+/// Bob is a `member` of ann's mailbox: the mailbox has two members and one shared state.
+fn add_bob_to_ann(fx: &Fx) {
+    let fields = [("id", text(&test_id("bob-in-ann"))), ("mailbox", text(&fx.ann_box)), ("user", text(&fx.bob)), ("role", text("member"))];
+    fx.insert(MEMBERS, &fields);
+}
+
+/// The meta of a draft `id` of `author` at `received_at`.
+fn draft_meta(id: &str, author: &str, received_at: i64) -> CopyMeta {
+    CopyMeta {
+        direction: Direction::Draft,
+        sent_by: Some(author.to_string()),
+        auth: None,
+        quota: QuotaMode::Strict,
+        ..meta(id, received_at)
+    }
+}
+
+/// Whether `user` reads the row `id` of `collection` through `as_user`.
+fn reads(fx: &Fx, user: &str, collection: &str, id: &str) -> bool {
+    fx.h.as_user(user).get(collection, id).ok().flatten().is_some()
+}
+
+/// DS1: a copy to a mailbox with two members writes one state row (no `user`) and one `thread_states` row; both members
+/// read that one row. A reply in the thread adds one state row, and the thread keeps one summary.
+#[tokio::test]
+async fn a_copy_writes_one_state_and_one_summary() {
+    let fx = fixture().await;
+    add_bob_to_ann(&fx);
+    let first = fx.copy(&message("o1@x", "One", None, &[], "one"), &inbox(&fx.ann_box), &meta("o1", T0)).await.expect("the copy");
+    let thread = fx.thread_of(&first);
+    let state = fx.one(STATES, eq("message", &test_id("o1")));
+    assert_eq!(state.get("user"), Some(&Value::Null), "a shared row has no user");
+    let state_id = text_of(&state, "id").to_string();
+    for user in [&fx.ann, &fx.bob] {
+        assert!(reads(&fx, user, STATES, &state_id), "each member reads the one state row");
+    }
+    let summary = fx.one(THREAD_STATES, eq("thread", &thread));
+    assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total")), (1, 1));
+
+    let reply = message("o2@x", "Re: One", Some("o1@x"), &[], "two");
+    let joined = fx.copy(&reply, &target_in(&fx.ann_box, SpecialFolder::Inbox, true), &meta("o2", T0 + 1)).await.expect("the reply");
+    assert_eq!(fx.thread_of(&joined), thread);
+    assert_eq!(fx.rows(STATES, eq("thread", &thread)).len(), 2, "one state row for each message");
+    let summary = fx.one(THREAD_STATES, eq("thread", &thread));
+    assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total"), int_of(&summary, "latest_at")), (1, 2, T0 + 1));
+    assert_eq!(fx.rows(THREAD_STATES, eq("mailbox", &fx.ann_box)).len(), 1, "one summary for each thread");
+}
+
+/// DS2: a draft is its author's: its state has `user` = the author, it is in Drafts, and it has no thread. The quota
+/// counts it. A received copy of the same bytes is not a duplicate of the draft; a second draft of the same bytes by its
+/// author is; a draft of another member is not.
+#[tokio::test]
+async fn a_draft_is_its_authors_and_has_no_thread() {
+    let fx = fixture().await;
+    add_bob_to_ann(&fx);
+    let raw = message("dr1@x", "Draft", None, &[], "a draft");
+    let blob = fx.put(&raw).await;
+    let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    let outcome = fx.copy_blob(&blob, &raw, &drafts, &draft_meta("dr1", &fx.ann, T0), &[]).expect("the draft");
+    assert_eq!(outcome, CopyOutcome::Stored { message: test_id("dr1"), thread: None });
+    let row = fx.get(MESSAGES, &test_id("dr1")).expect("the draft row");
+    assert_eq!((row.get("thread"), text_of(&row, "direction")), (Some(&Value::Null), "draft"));
+    let state = fx.one(STATES, eq("message", &test_id("dr1")));
+    assert_eq!(text_of(&state, "user"), fx.ann, "the state of a draft is its author's");
+    assert_eq!(state.get("thread"), Some(&Value::Null));
+    assert_eq!(text_of(&state, "folder"), fx.specials(&fx.ann_box).drafts);
+    assert!(fx.rows(THREADS, eq("mailbox", &fx.ann_box)).is_empty(), "a draft makes no thread");
+    let mailbox = fx.mailbox(&fx.ann_box);
+    assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size_i64(&blob), 1));
+    assert!(reads(&fx, &fx.ann, MESSAGES, &test_id("dr1")), "the author reads the draft");
+    assert!(!reads(&fx, &fx.bob, MESSAGES, &test_id("dr1")), "another member does not");
+
+    let received = fx.copy(&raw, &inbox(&fx.ann_box), &meta("in1", T0 + 1)).await.expect("a received copy");
+    assert!(matches!(&received, CopyOutcome::Stored { message, .. } if *message == test_id("in1")), "{received:?}");
+    let again = fx.copy(&raw, &drafts, &draft_meta("dr2", &fx.ann, T0 + 2)).await.expect("the same draft again");
+    assert_eq!(again, CopyOutcome::Duplicate { message: test_id("dr1") });
+    let bobs = fx.copy(&raw, &drafts, &draft_meta("dr3", &fx.bob, T0 + 3)).await.expect("bob's draft");
+    assert_eq!(bobs, CopyOutcome::Stored { message: test_id("dr3"), thread: None }, "a draft of another author is not a duplicate");
+}
+
+/// DS3: a draft writes no thread and no summary, also when it replies to a message of a thread.
+#[tokio::test]
+async fn a_draft_writes_no_summary() {
+    let fx = fixture().await;
+    let first = fx.copy(&message("p1@x", "Plan", None, &[], "one"), &inbox(&fx.ann_box), &meta("p1", T0)).await.expect("the copy");
+    let thread = fx.thread_of(&first);
+    let reply = message("p2@x", "Re: Plan", Some("p1@x"), &["p1@x"], "my answer");
+    let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    let draft = fx.copy(&reply, &drafts, &draft_meta("p2", &fx.ann, T0 + 1)).await.expect("the draft");
+    assert_eq!(draft, CopyOutcome::Stored { message: test_id("p2"), thread: None });
+    let thread_row = fx.get(THREADS, &thread).expect("the thread");
+    assert_eq!((int_of(&thread_row, "message_count"), int_of(&thread_row, "latest_at")), (1, T0), "the draft did not join");
+    let summaries = fx.rows(THREAD_STATES, eq("mailbox", &fx.ann_box));
+    assert_eq!(summaries.len(), 1, "no summary for the draft: {summaries:?}");
+    assert_eq!((int_of(&summaries[0], "total"), int_of(&summaries[0], "unread")), (1, 1), "the draft is in no summary");
+}
+
+/// DS4: a draft with no author, a draft that is not in Drafts and a copy in Drafts that is not a draft are refused, and
+/// write nothing (the twin of each is DS2 and DS1).
+#[tokio::test]
+async fn a_draft_needs_its_author_and_drafts() {
+    let fx = fixture().await;
+    let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    let cases = [
+        ("no author", drafts.clone(), CopyMeta { sent_by: None, ..draft_meta("n1", &fx.ann, T0) }),
+        ("a draft in the inbox", inbox(&fx.ann_box), draft_meta("n2", &fx.ann, T0)),
+        ("a received copy in Drafts", drafts, meta("n3", T0)),
+    ];
+    for (number, (case, target, copy_meta)) in cases.into_iter().enumerate() {
+        let raw = message(&format!("n{number}@x"), "Refused", None, &[], case);
+        let refused = fx.copy(&raw, &target, &copy_meta).await;
+        assert!(matches!(refused, Err(StoreError::Draft)), "{case}: {refused:?}");
+        assert!(fx.get(MESSAGES, &copy_meta.id).is_none(), "{case}: no row");
+    }
+    let mailbox = fx.mailbox(&fx.ann_box);
+    assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (0, 0), "nothing was counted");
+}
+
+/// DS5: a delete by one member removes the message for each member and frees the quota at once; the summary of the
+/// thread is computed again from the rows that stay (with bob's flag, an ordinary write of bob). A draft delete frees its
+/// bytes and touches no thread.
+#[tokio::test]
+async fn a_delete_by_one_member_frees_the_quota() {
+    let fx = fixture().await;
+    add_bob_to_ann(&fx);
+    let first_raw = message("q1@x", "Shared", None, &[], "first");
+    let first = fx.put(&first_raw).await;
+    let thread = fx.thread_of(&fx.copy_blob(&first, &first_raw, &inbox(&fx.ann_box), &meta("q1", T0), &[]).expect("the first"));
+    let second = message("q2@x", "Re: Shared", Some("q1@x"), &[], "second, a longer body");
+    fx.copy(&second, &inbox(&fx.ann_box), &meta("q2", T0 + 1)).await.expect("the second");
+    let state = text_of(&fx.one(STATES, eq("message", &test_id("q1"))), "id").to_string();
+    fx.h.as_user(&fx.bob).update(STATES, &state, row(&[("flagged", Value::Bool(true))]), None).expect("bob flags the first");
+
+    // Bob expunges the second message; the caller checked his right, the store deletes it for each member.
+    delete_message(&fx.system(), &test_id("q2")).expect("the delete");
+    for user in [&fx.ann, &fx.bob] {
+        assert!(!reads(&fx, user, MESSAGES, &test_id("q2")), "the message is gone for each member");
+    }
+    assert!(fx.rows(STATES, eq("message", &test_id("q2"))).is_empty());
+    let mailbox = fx.mailbox(&fx.ann_box);
+    assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size_i64(&first), 1), "the quota is free at once");
+    let summary = fx.one(THREAD_STATES, eq("thread", &thread));
+    let counts = (int_of(&summary, "total"), int_of(&summary, "unread"), int_of(&summary, "flagged"), int_of(&summary, "latest_at"));
+    assert_eq!(counts, (1, 1, 1, T0), "the summary of the rows that stay");
+
+    let draft_raw = message("q3@x", "Draft", None, &[], "a draft");
+    let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    fx.copy(&draft_raw, &drafts, &draft_meta("q3", &fx.bob, T0 + 2)).await.expect("bob's draft");
+    assert!(int_of(&fx.mailbox(&fx.ann_box), "used_bytes") > size_i64(&first));
+    delete_message(&fx.system(), &test_id("q3")).expect("the draft delete");
+    let mailbox = fx.mailbox(&fx.ann_box);
+    assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size_i64(&first), 1), "the draft bytes are free");
+    assert_eq!(fx.one(THREAD_STATES, eq("thread", &thread)), summary, "a draft delete changes no summary");
+}
+
+/// DS6 (S2 review F4): on each store path (a delivery, a Sent copy, a draft) `states.user` is `sent_by` exactly when the
+/// message is a draft, and null otherwise.
+#[tokio::test]
+async fn the_state_user_is_the_author_only_of_a_draft() {
+    let fx = fixture().await;
+    let received = fx.copy(&message("v1@x", "In", None, &[], "in"), &inbox(&fx.ann_box), &meta("v1", T0)).await;
+    assert!(matches!(received, Ok(CopyOutcome::Stored { .. })), "{received:?}");
+    let sent_meta = CopyMeta { direction: Direction::Out, sent_by: Some(fx.ann.clone()), auth: None, ..meta("v2", T0 + 1) };
+    let sent = target_in(&fx.ann_box, SpecialFolder::Sent, true);
+    fx.copy(&message("v2@x", "Out", None, &[], "out"), &sent, &sent_meta).await.expect("the Sent copy");
+    let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    fx.copy(&message("v3@x", "Draft", None, &[], "draft"), &drafts, &draft_meta("v3", &fx.ann, T0 + 2)).await.expect("the draft");
+
+    let states = fx.rows(STATES, eq("mailbox", &fx.ann_box));
+    assert_eq!(states.len(), 3, "a state row for each path: {states:?}");
+    for state in &states {
+        let message = fx.get(MESSAGES, text_of(state, "message")).expect("the message");
+        let expected = if text_of(&message, "direction") == "draft" { message.get("sent_by").cloned() } else { Some(Value::Null) };
+        assert_eq!(state.get("user").cloned(), expected, "{message:?}");
+    }
 }

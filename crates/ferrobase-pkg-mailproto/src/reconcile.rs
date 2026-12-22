@@ -507,7 +507,7 @@ impl World {
             self.personal.insert(user_id.clone(), mailbox.clone());
             count.mailboxes += 1;
         }
-        ensure_special(data, ids, &user_id, &mailbox).map_err(code)?;
+        ensure_special(data, ids, &mailbox).map_err(code)?;
         Ok(())
     }
 
