@@ -446,7 +446,7 @@ mod tests {
             ddl.push_str(&statement);
             ddl.push('\n');
         }
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(&dir.path().join("data"), schema, super::super::Options::default()).expect("open");
         db.with_writer(move |conn| -> rusqlite::Result<()> {
             conn.execute_batch(&ddl)?;

@@ -232,7 +232,7 @@ fn model(db: &Database, who: &User, field: &str, values: &[RowId]) -> Vec<Row> {
 
 fn run(case: &Case, coverage: &Coverage) -> Result<(), TestCaseError> {
     let count = |counter: &AtomicUsize, hit: bool| counter.fetch_add(usize::from(hit), Ordering::Relaxed);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = schema(&case.shape);
     let db = Database::open(&dir.path().join("data"), schema.clone(), Options::default()).unwrap();
     let ddl = support::ddl(&schema);

@@ -81,7 +81,7 @@ fn row(number: usize) -> Op {
 
 fn open(wal_ceiling: u64, timer: Option<Arc<dyn HookTimer>>) -> Fx {
     events::start();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let mut options = Options {
         durability: Durability::Off,
         wal_ceiling,

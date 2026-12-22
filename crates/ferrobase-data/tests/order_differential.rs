@@ -353,7 +353,7 @@ fn open(dir: &Path) -> Database {
 
 #[test]
 fn the_sql_window_equals_the_in_memory_model() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let schema = schema();
     let collection = schema.collections[&rows()].clone();

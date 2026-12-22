@@ -81,7 +81,7 @@ fn open_with(dir: &Path, options: Options) -> Database {
 fn median_ms(mut run: impl FnMut(&Database) -> f64) -> f64 {
     let mut times: Vec<f64> = (0..5)
         .map(|_| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ferrobase_testlog::private_tempdir();
             run(&open_with(dir.path(), Options::default()))
         })
         .collect();
@@ -242,7 +242,7 @@ fn delete(collection: &str, id: &str) -> Op {
 
 #[test]
 fn each_insert_update_cascade_and_set_null_row_gets_the_commit_number_and_each_delete_a_tombstone() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, clock, commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     let first =
@@ -275,7 +275,7 @@ fn each_insert_update_cascade_and_set_null_row_gets_the_commit_number_and_each_d
 
 #[test]
 fn now_ms_is_the_clock_of_the_options() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, clock, _) = open_clocked(dir.path(), 1_765_065_600_000);
     assert_eq!(db.now_ms(), 1_765_065_600_000);
     clock.set(1_765_065_600_000 + 90_000);
@@ -284,7 +284,7 @@ fn now_ms_is_the_clock_of_the_options() {
 
 #[test]
 fn a_failed_batch_leaves_no_seq_change_and_no_tombstone() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1"), child("c1", "p1"), tag("t1", "p1"), parent("p2")]).unwrap();
@@ -304,7 +304,7 @@ fn a_failed_batch_leaves_no_seq_change_and_no_tombstone() {
 
 #[test]
 fn a_delete_then_an_insert_of_one_id_in_one_batch_leaves_the_row_and_a_tombstone() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1")]).unwrap();
@@ -316,7 +316,7 @@ fn a_delete_then_an_insert_of_one_id_in_one_batch_leaves_the_row_and_a_tombstone
 
 #[test]
 fn an_insert_then_a_delete_of_one_id_in_one_batch_makes_no_commit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
     // No net change: no number, no row, no tombstone, no commit (as an empty batch).
     assert_eq!(db.write(&alice(), vec![parent("p1"), delete("parents", "p1")]).unwrap(), 0);
@@ -331,7 +331,7 @@ fn an_insert_then_a_delete_of_one_id_in_one_batch_makes_no_commit() {
 /// raises it.
 #[test]
 fn a_delete_and_a_later_insert_of_one_id_keep_the_tombstone_and_a_later_delete_raises_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, clock, _commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1")]).unwrap();
@@ -383,7 +383,7 @@ fn tombstone_version(db: &Database, id: &str) -> Option<i64> {
 /// of the id starts above it.
 #[test]
 fn an_id_that_is_deleted_and_inserted_again_continues_its_version() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1"), parent("p2")]).unwrap();
@@ -407,7 +407,7 @@ fn an_id_that_is_deleted_and_inserted_again_continues_its_version() {
 /// starts above the version of the row that the same commit deleted.
 #[test]
 fn a_delete_and_an_insert_of_one_id_in_one_commit_continue_its_version() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1"), child("c1", "p1")]).unwrap();
@@ -436,7 +436,7 @@ fn a_delete_and_an_insert_of_one_id_in_one_commit_continue_its_version() {
 /// before the delete.
 #[test]
 fn after_the_trim_of_its_tombstone_an_id_starts_at_version_1_again() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
     let user = alice();
     db.write(&user, vec![parent("p1")]).unwrap();
@@ -480,7 +480,7 @@ impl HookSession for RecordingHooks {
 
 #[test]
 fn seq_is_never_in_a_snapshot_row_a_change_row_or_a_hook_input() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
@@ -509,7 +509,7 @@ fn seq_is_never_in_a_snapshot_row_a_change_row_or_a_hook_input() {
 
 #[test]
 fn a_client_cannot_write_or_filter_by_seq() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1")]).unwrap();
@@ -547,7 +547,7 @@ fn a_schema_field_named_seq_is_refused() {
 /// number and their tombstones.
 #[test]
 fn the_stamping_pass_covers_rows_that_raw_sql_writes_inside_a_batch() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1"), parent("old"), tag("t1", "p1")]).unwrap();
@@ -575,7 +575,7 @@ fn the_stamping_pass_covers_rows_that_raw_sql_writes_inside_a_batch() {
 
 #[test]
 fn the_horizon_of_a_new_database_is_0_and_raise_horizon_sets_it_to_the_current_number() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     assert_eq!(db.horizon().unwrap(), 0);
     db.write(&alice(), vec![parent("p1")]).unwrap();
@@ -588,7 +588,7 @@ fn the_horizon_of_a_new_database_is_0_and_raise_horizon_sets_it_to_the_current_n
 
 #[test]
 fn a_database_of_a_binary_before_2a_gets_its_sequence_number_as_its_horizon_at_open() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     {
         let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
         db.write(&alice(), vec![parent("p1")]).unwrap();
@@ -641,7 +641,7 @@ fn write_keys(db: &Database) -> Vec<String> {
 
 #[test]
 fn the_trim_removes_tombstones_and_write_keys_past_their_retention_and_raises_the_horizon_to_the_largest_deleted_number() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
     let user = alice();
     db.write(&user, vec![parent("a"), parent("b"), parent("c")]).unwrap();
@@ -669,7 +669,7 @@ fn the_trim_removes_tombstones_and_write_keys_past_their_retention_and_raises_th
 
 #[test]
 fn a_clock_that_goes_back_never_lowers_the_horizon() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
     let user = alice();
     db.write(&user, vec![parent("a"), parent("b")]).unwrap();
@@ -690,7 +690,7 @@ fn a_clock_that_goes_back_never_lowers_the_horizon() {
 
 #[test]
 fn a_raised_horizon_is_never_lowered_by_a_trim() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
     let user = alice();
     db.write(&user, vec![parent("a"), parent("b")]).unwrap();
@@ -704,7 +704,7 @@ fn a_raised_horizon_is_never_lowered_by_a_trim() {
 #[test]
 fn the_writer_trims_before_a_write_batch_at_most_once_in_the_trim_interval() {
     const HOUR_MS: i64 = 3600 * 1000;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::default();
     clock.set(10 * DAY_MS);
     let options = Options { clock: Arc::new(clock.clone()), tombstone_retention: Duration::from_secs(24 * 3600), ..Options::default() };
@@ -744,7 +744,7 @@ fn the_writer_trims_before_a_write_batch_at_most_once_in_the_trim_interval() {
 
 #[test]
 fn with_writer_row_writes_get_no_seq_and_raise_the_horizon_themselves() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     assert_eq!(db.horizon().unwrap(), 0);
@@ -756,7 +756,7 @@ fn with_writer_row_writes_get_no_seq_and_raise_the_horizon_themselves() {
 #[test]
 fn a_with_writer_closure_that_updates_or_deletes_a_collection_row_raises_the_horizon() {
     for sql in ["UPDATE demo_parents SET title = 'x' WHERE id = ?1", "DELETE FROM demo_parents WHERE id = ?1"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
         db.write(&alice(), vec![parent("p1")]).unwrap();
         db.with_writer(move |conn| conn.execute(sql, [test_id("p1")]).unwrap()).unwrap();
@@ -768,7 +768,7 @@ fn a_with_writer_closure_that_updates_or_deletes_a_collection_row_raises_the_hor
 /// cursor at the old number gets a full read and not an empty delta.
 #[test]
 fn a_raw_change_in_with_writer_refuses_a_delta_from_the_old_number() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     assert_eq!(db.seq().unwrap(), 1);
@@ -787,7 +787,7 @@ fn a_raw_change_in_with_writer_refuses_a_delta_from_the_old_number() {
 /// and not the raised number (2), which no commit has.
 #[test]
 fn a_raise_calls_on_raise_and_a_write_with_no_change_answers_the_last_commit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let raises = Arc::new(Mutex::new(Vec::new()));
     let (commit_sink, raise_sink) = (commits.clone(), raises.clone());
@@ -810,7 +810,7 @@ fn a_raise_calls_on_raise_and_a_write_with_no_change_answers_the_last_commit() {
 /// A closure that changes no collection row leaves the number and the horizon as they are.
 #[test]
 fn a_read_only_closure_moves_neither_the_number_nor_the_horizon() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     db.with_writer(|conn| conn.query_row("SELECT count(*) FROM demo_parents", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
@@ -821,7 +821,7 @@ fn a_read_only_closure_moves_neither_the_number_nor_the_horizon() {
 
 #[test]
 fn a_core_table_such_as_users_counts_as_a_collection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     // The test database has only the tables of the test schema: this one stands for core's `users`.
@@ -833,7 +833,7 @@ fn a_core_table_such_as_users_counts_as_a_collection() {
 
 #[test]
 fn a_with_writer_closure_that_reads_or_changes_only_bookkeeping_does_not_raise_the_horizon() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     db.with_writer(|conn| conn.query_row("SELECT count(*) FROM demo_parents", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
@@ -844,7 +844,7 @@ fn a_with_writer_closure_that_reads_or_changes_only_bookkeeping_does_not_raise_t
 
 #[test]
 fn a_failed_with_writer_closure_that_changed_rows_still_raises_the_horizon() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     let panicked = db.with_writer(|conn| {
@@ -865,7 +865,7 @@ fn dirty_marker(dir: &Path) -> Option<i64> {
 /// moves the number up by 1, raises the horizon to it and clears the marker.
 #[test]
 fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_the_current_number() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     {
         let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
         db.write(&alice(), vec![parent("p1")]).unwrap();
@@ -892,7 +892,7 @@ fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_
 /// or panicked; a closure that only reads does not raise the horizon.
 #[test]
 fn a_with_writer_closure_sets_the_marker_while_it_runs_and_leaves_none() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     let inside = db
@@ -911,7 +911,7 @@ fn a_with_writer_closure_sets_the_marker_while_it_runs_and_leaves_none() {
 /// and a delete event) and the new id is an insert (with the commit's number, and an insert event).
 #[test]
 fn raw_sql_that_changes_an_id_in_a_batch_gives_a_tombstone_to_the_old_id_and_the_number_to_the_new() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1"), tag("t1", "p1")]).unwrap();

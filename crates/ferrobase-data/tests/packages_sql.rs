@@ -89,7 +89,7 @@ fn open(with_trigger: bool) -> Fx {
 
 /// A database of `schema` with the SQL `extra` (triggers) after its tables.
 fn open_with(schema: Schema, extra: &'static str) -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let access = access_of(&schema);
     let options = Options { durability: ferrobase_data::Durability::Off, packages: Some(access.clone()), ..Options::default() };
     let ddl = support::ddl(&schema);
@@ -396,7 +396,7 @@ fn chain_fixture(search: bool, extra: &'static str) -> Fx {
     let schema = chain_schema(search);
     let packages = [(name("notes"), Peers::default()), (name("crm"), crm_peers()), (name("sales"), sales_peers())];
     let access = Arc::new(PackageAccess::new(packages.into()).with_relations_of(&schema));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options { durability: ferrobase_data::Durability::Off, packages: Some(access.clone()), ..Options::default() };
     let ddl = support::ddl(&schema);
     let db = Database::open(&dir.path().join("data"), schema, options).unwrap();

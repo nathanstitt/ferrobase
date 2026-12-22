@@ -73,7 +73,7 @@ struct Fx {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let schema = schema();
     let db = Database::open(
         &dir.path().join("data"),

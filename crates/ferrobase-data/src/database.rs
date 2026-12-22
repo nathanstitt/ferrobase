@@ -8647,7 +8647,7 @@ mod tests {
 
     #[test]
     fn the_open_mark_commits_with_full_before_the_connection_changes_to_normal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let mut conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
         assert_eq!(mark_open(&mut conn, Durability::Normal).unwrap(), None, "a new database was not open");
@@ -8667,7 +8667,7 @@ mod tests {
     /// event `transaction_left_open` is absent), so the function itself is tested here with one left open.
     #[test]
     fn close_open_transaction_closes_a_transaction_that_an_end_path_left_open_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let conn = open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap();
         assert_eq!(close_open_transaction(&conn, "unit"), Ok(false), "nothing to close");
         conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO _meta (key, value) VALUES ('left', 1);").unwrap();
@@ -8681,7 +8681,7 @@ mod tests {
     #[test]
     fn a_commit_waits_for_the_disk_by_the_durability_of_the_options() {
         let synchronous = |options: Options| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = ferrobase_testlog::private_tempdir();
             let schema =
                 Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
             let db = Database::open(dir.path(), schema, options).unwrap();
@@ -8694,7 +8694,7 @@ mod tests {
 
     #[test]
     fn the_writer_and_each_reader_enforce_foreign_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), 1);
         assert_eq!(pragma(&open_reader(dir.path()).unwrap().conn), 1);
@@ -8704,7 +8704,7 @@ mod tests {
     #[test]
     fn the_writer_and_each_reader_have_double_quoted_text_off() {
         use rusqlite::config::DbConfig;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let quotes = |conn: &Connection| {
             (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
         };
@@ -8717,7 +8717,7 @@ mod tests {
 
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
@@ -8730,7 +8730,7 @@ mod tests {
     #[test]
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
@@ -8757,7 +8757,7 @@ mod tests {
     fn the_readers_of_the_options_size_the_pool() {
         use std::os::unix::fs::PermissionsExt as _;
         const BURST: usize = 20;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let readers = Readers { open: 3, max_idle: 5 };
@@ -8783,13 +8783,13 @@ mod tests {
     /// caller can report it. The second call has nothing to wait for.
     #[test]
     fn shutdown_reports_a_writer_thread_that_panicked() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.kill_writer_for_tests();
         assert!(matches!(db.shutdown(), Err(WriterPanicked)));
         assert!(db.shutdown().is_ok(), "the second call");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.shutdown().is_ok(), "a writer that did not panic");
@@ -8799,7 +8799,7 @@ mod tests {
     /// after it still works, on a connection that closes when the read ends.
     #[test]
     fn shutdown_waits_for_a_reader_in_use_and_leaves_no_connection_open() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.open_connections() >= 2, "the writer and the readers of the pool are open");
@@ -8986,7 +8986,7 @@ mod tests {
     /// whole table. A field with no index scans the table once in each statement.
     #[test]
     fn a_window_on_an_indexed_field_reads_the_index_and_not_the_whole_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
         let name = CollectionName::parse("demo/items").unwrap();
@@ -9057,7 +9057,7 @@ mod tests {
     /// source. With no index on the field, the children query scans the table (which `expand_plan` refuses).
     #[test]
     fn an_expansion_reads_a_forward_node_by_primary_key_and_a_back_node_by_the_index_on_its_field() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
@@ -9116,7 +9116,7 @@ mod tests {
     /// the table, whatever the number of values.
     #[test]
     fn a_key_read_searches_the_primary_key_or_the_index_of_its_relation_and_never_scans_the_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
@@ -9169,7 +9169,7 @@ mod tests {
             CREATE TABLE "dep_tasks" ("id" TEXT PRIMARY KEY, "note" TEXT NOT NULL REFERENCES "dep_notes"("id") ON DELETE CASCADE,
                 "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
             CREATE INDEX "ix_dep_tasks:note" ON "dep_tasks" ("note");"#;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let mut schema = Schema::from_compiled(&crate::PackageName::parse("dep").unwrap(), SCHEMA).unwrap();
         schema.validate().unwrap();
         let tasks = CollectionName::parse("dep/tasks").unwrap();
@@ -9213,7 +9213,7 @@ mod tests {
     /// from the `(collection, seq)` index. Neither reads the whole table.
     #[test]
     fn a_delta_reads_the_seq_index_and_the_tombstone_index() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
         let name = CollectionName::parse("demo/items").unwrap();
@@ -9246,7 +9246,7 @@ mod tests {
     /// comes before its parent (a fault of the server, never `UnknownSegment`).
     #[test]
     fn check_plan_refuses_an_unindexed_back_field_and_a_parent_after_its_node() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();

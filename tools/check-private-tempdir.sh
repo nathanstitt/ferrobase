@@ -21,7 +21,6 @@ root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 pending="
 ferrobase
 ferrobase-build
-ferrobase-data
 "
 
 is_pending() {

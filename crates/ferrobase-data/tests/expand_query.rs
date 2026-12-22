@@ -123,7 +123,7 @@ fn id_filter(id: &str) -> Expr {
 
 #[test]
 fn a_forward_node_holds_the_readable_targets_once_and_hides_a_target_that_its_rule_hides() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let answer = expand(&db, "alice", &["author"], 2);
@@ -139,7 +139,7 @@ fn a_forward_node_holds_the_readable_targets_once_and_hides_a_target_that_its_ru
 
 #[test]
 fn a_field_that_a_field_rule_hides_is_absent_from_a_node_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let answer = expand(&db, "bob", &["author"], 2);
@@ -156,7 +156,7 @@ fn a_field_that_a_field_rule_hides_is_absent_from_a_node_row() {
 /// read with its `exists` rule.
 #[test]
 fn a_dependent_node_is_left_out_with_every_node_under_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let paths = ["author.team.members_via_team", "comments_via_note"];
@@ -175,7 +175,7 @@ fn a_dependent_node_is_left_out_with_every_node_under_it() {
 
 #[test]
 fn a_back_node_keeps_the_first_cap_readable_children_by_id_and_marks_a_parent_with_more() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let answer = expand(&db, "alice", &["comments_via_note"], 2);
@@ -197,7 +197,7 @@ fn a_back_node_keeps_the_first_cap_readable_children_by_id_and_marks_a_parent_wi
 
 #[test]
 fn nodes_nest_to_depth_3_and_a_row_can_be_in_two_nodes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let answer = expand(&db, "alice", &["parent.parent.parent", "comments_via_note.author"], 2);
@@ -222,7 +222,7 @@ fn nodes_nest_to_depth_3_and_a_row_can_be_in_two_nodes() {
 
 #[test]
 fn a_null_link_gives_no_key_and_two_parents_with_one_target_give_one_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -236,7 +236,7 @@ fn a_null_link_gives_no_key_and_two_parents_with_one_target_give_one_row() {
 
 #[test]
 fn an_ordered_root_expands_the_rows_of_its_window() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -260,7 +260,7 @@ fn an_ordered_root_expands_the_rows_of_its_window() {
 /// root rows; `only` keeps the nodes under the named forward fields of the root (a `change` with `update`).
 #[test]
 fn expand_rows_reads_the_nodes_of_given_rows_and_only_keeps_the_nodes_under_the_named_forward_fields() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -294,7 +294,7 @@ fn expand_rows_reads_the_nodes_of_given_rows_and_only_keeps_the_nodes_under_the_
 /// it, and a back node keeps `back_relation_rows` children of each parent.
 #[test]
 fn expand_rows_leaves_out_a_node_above_its_limits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -322,7 +322,7 @@ fn expand_rows_leaves_out_a_node_above_its_limits() {
 /// it, and a smaller node after them is read with what remains.
 #[test]
 fn the_byte_budget_is_shared_by_the_nodes_and_a_later_smaller_node_uses_what_remains() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -356,7 +356,7 @@ fn comments_plan(paths: &[&str]) -> ExpandPlan {
 /// transaction, equal to `query_keys` (or the delta) and `expand_rows` of its rows.
 #[test]
 fn a_key_read_and_a_delta_with_a_plan_expand_their_rows() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -416,7 +416,7 @@ fn a_key_read_and_a_delta_with_a_plan_expand_their_rows() {
 
 #[test]
 fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
@@ -430,7 +430,7 @@ fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
 /// node under it; it is not an error. Before Part B it was `TooManyRows`.
 #[test]
 fn a_node_of_more_than_max_snapshot_rows_is_left_out_with_every_node_under_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let notes = 11;
     let note = |index: usize| {
@@ -471,7 +471,7 @@ fn a_node_of_more_than_max_snapshot_rows_is_left_out_with_every_node_under_it() 
 /// child makes it capped, and the node keeps the first 1000 by id.
 #[test]
 fn at_the_real_cap_1000_children_are_complete_and_1001_are_capped() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let note = |key: &str| vec![("id", id(Some(key))), ("owner", id(Some("alice"))), ("private", Scalar::Bool(false))];
     put(&db, "notes", vec![note("full"), note("over")]);
@@ -498,7 +498,7 @@ fn at_the_real_cap_1000_children_are_complete_and_1001_are_capped() {
 /// keys and the back node 10 000 parents, each in chunks, and both stay in id order across the chunks.
 #[test]
 fn a_root_of_max_snapshot_rows_with_distinct_links_reads_its_nodes_in_chunks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let count = MAX_SNAPSHOT_ROWS;
     // Every 7th author is bob's and private: alice does not read it.
@@ -552,7 +552,7 @@ fn the_byte_cap_of_an_expanded_answer_is_16_mib() {
 /// not count. No expanded answer is refused for its size.
 #[test]
 fn a_node_that_would_pass_max_expanded_bytes_is_left_out_and_the_root_does_not_count() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     // Bodies of 4 KiB less than 4 MiB: `MAX_EXPANDED_BYTES / 4 MiB` children fit in the cap, one more passes it.
     let body = "x".repeat(4 * 1_048_576 - 4096);
@@ -609,7 +609,7 @@ fn row(cells: &[(&str, Value)]) -> Row {
 /// node `comments_via_note` = `c1` to `c{s}`. A read that mixed two states would break one of these.
 #[test]
 fn the_root_and_every_node_are_the_state_at_their_seq_while_a_writer_commits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let alice = user("alice");
     let author = |id: &str| row(&[("id", tv(id)), ("owner", tv("alice")), ("private", Value::Bool(false))]);

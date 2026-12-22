@@ -48,6 +48,7 @@ chacha20 = "0.10"
 rusqlite = { workspace = true, features = ["trace"] }
 proptest.workspace = true
 tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The probe of fact B3 (part 1e-2).
 percent-encoding.workspace = true
 

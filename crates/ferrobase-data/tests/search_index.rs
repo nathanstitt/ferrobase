@@ -468,7 +468,7 @@ fn a_transaction_that_did_not_commit_before_a_crash_leaves_the_index_equal() {
         tx.execute(r#"INSERT INTO "demo_notes" ("id", "title") VALUES (?1, 'crash word')"#, [id]).expect("insert");
     }
     let image = |name: &str| {
-        let copy = tempfile::tempdir().expect("dir");
+        let copy = ferrobase_testlog::private_tempdir();
         let data = copy.path().join("data");
         std::fs::create_dir_all(&data).expect("data dir");
         for suffix in ["", "-wal"] {
