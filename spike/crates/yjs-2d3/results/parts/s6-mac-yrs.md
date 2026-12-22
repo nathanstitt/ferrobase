@@ -60,8 +60,8 @@ The S4 typing load alone (100 rooms, a batch each 20 ms each), 10 s warm-up, 60 
 - PRAGMA synchronous before the load: 2
 - PRAGMA synchronous after the load: 2
 
-FULL/NORMAL: p50 x0.95, p99 x0.42, mean x0.65, max x1.23 (means of the 2 runs: NORMAL p50 5.446 ms p99 85.505 ms; FULL p50 5.201 ms p99 35.752 ms)
+Marked by hand in fix round 1 (controller ruling): these runs are not valid under R5 (other lanes built on the Mac), and they measured only the latency from the scheduled tick, which hides the commit time. The FULL/NORMAL ratio line and the verdict "(a number for the owner)" are removed; no ratio comes from these runs.
 
-VERDICT	S6 synchronous=FULL cost on the append path (mac)	yrs	FULL/NORMAL: p50 x0.95, p99 x0.42, mean x0.65, max x1.23 (means of the 2 runs: NORMAL p50 5.446 ms p99 85.505 ms; FULL p50 5.201 ms p99 35.752 ms) (a number for the owner)
+VERDICT	S6 synchronous=FULL cost on the append path (mac)	yrs	not valid (R5: other builds ran); numbers, information only: latency from the tick p50 NORMAL 5.446 ms FULL 5.201 ms
 
 - Load at the end: 22:13  up 4 days, 45 mins, 1 user, load averages: 112.12 49.32 34.75

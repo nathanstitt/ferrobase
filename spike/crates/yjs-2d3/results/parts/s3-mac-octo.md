@@ -35,7 +35,9 @@ Checks: none failed
 
 Wall time 392 s.
 
-VERDICT	S3 largest append latency, import runs vs baseline + 70 ms (mac)	octo	pass: max 64.288 ms <= baseline max 67.751 ms + 70 ms
-VERDICT	S3 stale expectSeq refused atomically (mac)	octo	pass (3 of 3)
+Marked by hand in fix round 1 (controller ruling): this run is not valid under R5 (other lanes built on the Mac), and it measured the latency from the scheduled tick. The verdict below replaces "pass: max 64.288 ms <= baseline max 67.751 ms + 70 ms".
+
+VERDICT	S3 largest append latency, import runs vs baseline + 70 ms (mac)	octo	not valid (R5: other builds ran); numbers, information only: import max 64.288 ms, baseline max 67.751 ms (from the tick)
+VERDICT	S3 stale expectSeq refused atomically (a result check, not timed) (mac)	octo	pass (3 of 3)
 
 - Load at the end: 21:54  up 4 days, 25 mins, 1 user, load averages: 7.73 15.48 38.55

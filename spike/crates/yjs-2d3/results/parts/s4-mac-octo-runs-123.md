@@ -27,7 +27,7 @@
 - PRAGMA synchronous at the open: 1
 - PRAGMA synchronous after the load: 1
 
-VERDICT	S4 p99 / max append latency per run (mac)	octo	run 1: 23.366 ms / 195.810 ms
+VERDICT	S4 p99 / max append latency per run (mac)	octo	not valid (R5: other builds ran); numbers, information only: run 1: 23.366 ms / 195.810 ms (from the tick)
 #### run 2
 
 - Appends: count 600000, p50 5.141 ms, p99 19.749 ms, p99.9 45.168 ms, max 83.942 ms, mean 5.527 ms (sent 650000, mean update 189 bytes)
@@ -43,7 +43,7 @@ VERDICT	S4 p99 / max append latency per run (mac)	octo	run 1: 23.366 ms / 195.81
 - PRAGMA synchronous at the open: 1
 - PRAGMA synchronous after the load: 1
 
-VERDICT	S4 p99 / max append latency per run (mac)	octo	run 2: 19.749 ms / 83.942 ms
+VERDICT	S4 p99 / max append latency per run (mac)	octo	not valid (R5: other builds ran); numbers, information only: run 2: 19.749 ms / 83.942 ms (from the tick)
 #### run 3
 
 - Appends: count 600000, p50 5.153 ms, p99 78.101 ms, p99.9 191.108 ms, max 248.058 ms, mean 7.426 ms (sent 650000, mean update 189 bytes)
@@ -59,7 +59,10 @@ VERDICT	S4 p99 / max append latency per run (mac)	octo	run 2: 19.749 ms / 83.942
 - PRAGMA synchronous at the open: 1
 - PRAGMA synchronous after the load: 1
 
-VERDICT	S4 p99 / max append latency per run (mac)	octo	run 3: 78.101 ms / 248.058 ms
-VERDICT	S4 worst p99 <= 100 ms and WAL < 256 MiB (mac)	octo	pass: worst p99 78.101 ms <= 100 ms; WAL max 19.79 MiB < 256 MiB
+VERDICT	S4 p99 / max append latency per run (mac)	octo	not valid (R5: other builds ran); numbers, information only: run 3: 78.101 ms / 248.058 ms (from the tick)
+
+Marked by hand in fix round 1 (controller ruling): these runs are not valid under R5 (other lanes built on the Mac), and they measured the latency from the scheduled tick. The verdict below replaces "pass: worst p99 78.101 ms <= 100 ms; WAL max 19.79 MiB < 256 MiB".
+
+VERDICT	S4 worst p99 <= 100 ms and WAL < 256 MiB (mac)	octo	not valid (R5: other builds ran); numbers, information only: worst p99 78.101 ms (from the tick); WAL max 19.79 MiB
 
 - Load at the end: 22:08  up 4 days, 40 mins, 1 user, load averages: 11.32 14.48 24.37

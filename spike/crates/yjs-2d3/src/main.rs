@@ -5,12 +5,16 @@
 //!   yjs-2d3 child <engine> <case>      (a child process of `engines`: one decode, its time and peak memory)
 //!   yjs-2d3 s5 <tinycld pb_data> [--out <result file>]   (S5, task 3: the tinycld checkpoints in both engines)
 //!   yjs-2d3 s1 <append|compact|apply|version|notified>   (S1: crash recovery of one operation)
+//!   yjs-2d3 s1 compact-split                             (S1 mutation check: a deliberate split compaction)
 //!   yjs-2d3 s1-child <op> <db dir> <k>                   (a child process of `s1`)
 //!   yjs-2d3 s2                                           (S2: backup copy, restore and power loss, both engines)
-//!   yjs-2d3 s3 <yrs|octo>                                (S3: a 5 MB import into a 17 MB document under typing)
-//!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>]                (S4: mixed load on the writer)
-//!   yjs-2d3 s6 <yrs|octo>                                (S6: synchronous=NORMAL against FULL)
+//!   yjs-2d3 s3 <yrs|octo> [--smoke]                      (S3: a 5 MB import into a 17 MB document under typing)
+//!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>] [--smoke]      (S4: mixed load on the writer)
+//!   yjs-2d3 s6 <yrs|octo> [--smoke]                      (S6: synchronous=NORMAL against FULL)
 //!   yjs-2d3 report <s1|s2|s3|s4|s6>                      (joins the part files into results/<spike>.md)
+//!
+//! `--smoke`: short windows that only prove that the code paths work; no part file is written.
+//! `YJS_2D3_REQUIRE_IDLE=1`: a timed part (s3, s4, s6) prints `busy` and stops when another build process runs.
 #![forbid(unsafe_code)]
 mod apifit;
 mod backup;
@@ -22,6 +26,7 @@ mod client;
 mod crash;
 mod engine;
 mod load;
+mod machine_load;
 mod peer;
 mod report;
 mod room;
@@ -35,14 +40,19 @@ use std::process::ExitCode;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: yjs-2d3 engines [--node-modules <dir>] [--node <path>] [--out <file>] | yjs-2d3 child <engine> <case> | yjs-2d3 s5 <pb_data> [--out <file>]\n\
-         | yjs-2d3 s1 <append|compact|apply|version|notified> | yjs-2d3 s2 | yjs-2d3 s3 <yrs|octo> | yjs-2d3 s4 <yrs|octo> [--run <n>]\n\
-         | yjs-2d3 s6 <yrs|octo> | yjs-2d3 report <s1|s2|s3|s4|s6>"
+         | yjs-2d3 s1 <append|compact|apply|version|notified|compact-split> | yjs-2d3 s2 | yjs-2d3 s3 <yrs|octo> [--smoke]\n\
+         | yjs-2d3 s4 <yrs|octo> [--run <n>] [--smoke] | yjs-2d3 s6 <yrs|octo> [--smoke] | yjs-2d3 report <s1|s2|s3|s4|s6>"
     );
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--smoke` (s3, s4, s6): short windows that prove the code paths work; no part file.
+    if matches!(args.first().map(String::as_str), Some("s3" | "s4" | "s6")) && args.iter().any(|a| a == "--smoke") {
+        args.retain(|a| a != "--smoke");
+        report::set_smoke();
+    }
     let arg = |i: usize| args.get(i).map(String::as_str);
     match arg(0) {
         Some("engines") => {
@@ -92,6 +102,7 @@ fn main() -> ExitCode {
         },
         Some("s4") => {
             let runs: Option<Vec<u32>> = match &args[1..] {
+                [_] if report::smoke() => Some(vec![1]),
                 [_] => Some(vec![1, 2, 3]),
                 [_, flag, n] if flag == "--run" => n.parse().ok().filter(|n| (1..=3).contains(n)).map(|n| vec![n]),
                 _ => None,

@@ -227,6 +227,58 @@ pub fn compact(db: &Database, document: &str, seq: i64, state: Vec<u8>, steps: O
     .map_err(|e| format!("compact: {e}"))
 }
 
+/// A DELIBERATE FAULT, only for the S1 mutation check (`s1 compact-split`): the compaction of [`compact`] split into
+/// two transactions (the checkpoint, then the prune and the counters). A kill between the two leaves a checkpoint with
+/// no prune, which S1 must find. Never use it for a measurement.
+pub fn compact_split_mutation(
+    db: &Database,
+    document: &str,
+    seq: i64,
+    state: Vec<u8>,
+    steps: Option<Arc<Steps>>,
+) -> Result<Compacted, String> {
+    let first = document.to_string();
+    let first_steps = steps.clone();
+    db.system_write(Vec::new(), move |tx| {
+        let current: Option<i64> =
+            tx.query_row("SELECT seq FROM _yjs_documents WHERE id = ?1", [&first], |r| r.get(0)).optional().map_err(storage)?;
+        match current {
+            Some(current) if current >= seq => {}
+            _ => return Err(WriteError::Storage("compaction past the document sequence, or no document".into())),
+        }
+        tx.execute(
+            "INSERT INTO _yjs_checkpoints (document, seq, state, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (document) DO UPDATE SET seq = excluded.seq, state = excluded.state, created_at = excluded.created_at",
+            params![first, seq, state, now_ms()],
+        )
+        .map_err(storage)?;
+        step(first_steps.as_ref());
+        Ok(())
+    })
+    .map_err(|e| format!("compact (split, first): {e}"))?;
+    step(steps.as_ref());
+    let document = document.to_string();
+    db.system_write(Vec::new(), move |tx| {
+        let pruned_rows =
+            tx.execute("DELETE FROM _yjs_updates WHERE document = ?1 AND seq <= ?2", params![document, seq]).map_err(storage)?;
+        step(steps.as_ref());
+        tx.execute(
+            "UPDATE _yjs_documents SET checkpoint_seq = ?2,
+                 log_bytes = (SELECT coalesce(sum(length(data)), 0) FROM _yjs_updates WHERE document = ?1),
+                 log_rows = (SELECT count(*) FROM _yjs_updates WHERE document = ?1)
+             WHERE id = ?1",
+            params![document, seq],
+        )
+        .map_err(storage)?;
+        step(steps.as_ref());
+        let log_rows_after: i64 =
+            tx.query_row("SELECT log_rows FROM _yjs_documents WHERE id = ?1", [&document], |r| r.get(0)).map_err(storage)?;
+        Ok(Compacted { pruned_rows, log_rows_after })
+    })
+    .map(|(_, done)| done)
+    .map_err(|e| format!("compact (split, second): {e}"))
+}
+
 /// A version row (kind `manual`): a full state at `seq`.
 pub fn write_version(db: &Database, id: &str, document: &str, seq: i64, state: Vec<u8>, steps: Option<Arc<Steps>>) -> Result<(), String> {
     let (id, document) = (id.to_string(), document.to_string());

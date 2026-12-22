@@ -6,8 +6,9 @@
 //! - The Yjs writer task is one thread: it takes every waiting batch of ALL documents and commits them in one append
 //!   transaction (`store::append`), then answers each batch. A job of other work (a compaction) runs between two
 //!   append transactions. The answer goes out only after the commit returned (checklist row 6).
-//! - The latency of a batch is measured by the caller, from its arrival at the room (before the room lock) to the
-//!   answer, so the lock wait (an encode or an apply of another task) and the commit are in it.
+//! - The latency of a batch is measured by the caller, from its arrival at the room (the call of `Room::send`, before
+//!   the room lock) to the answer, so the lock wait (an encode or an apply of another task), the queue and the commit
+//!   are in it. The writer also records the time of each append transaction (`WriterStats::commit_micros`).
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -28,8 +29,10 @@ pub enum Job {
 }
 
 /// The counts of the writer task.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct WriterStats {
+    /// The time of each append transaction (the `store::append` call on the writer thread), in microseconds.
+    pub commit_micros: Vec<u64>,
     pub transactions: u64,
     pub batches: u64,
     pub largest_transaction: usize,
@@ -96,6 +99,7 @@ fn writer_loop(db: &Database, jobs: &mpsc::Receiver<Job>) -> WriterStats {
                 let appended = store::append(db, batches, None);
                 let took = started.elapsed();
                 stats.longest_transaction = stats.longest_transaction.max(took);
+                stats.commit_micros.push(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
                 stats.transactions_over_50_ms += u64::from(took > Duration::from_millis(50));
                 match appended {
                     Ok(results) => {

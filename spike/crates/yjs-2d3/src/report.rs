@@ -123,8 +123,28 @@ pub fn verdict(row: &str, engine: &str, value: &str) -> String {
     format!("VERDICT\t{row} ({})\t{engine}\t{value}\n", machine_kind())
 }
 
-/// Writes `results/parts/<spike>-<machine kind>-<part>.md` and prints its text.
+static SMOKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--smoke`: short windows that only prove that the code paths work; no part file is written.
+pub fn set_smoke() {
+    SMOKE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn smoke() -> bool {
+    SMOKE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `normal`, or `short` in a smoke run.
+pub fn window(normal: Duration, short: Duration) -> Duration {
+    if smoke() { short } else { normal }
+}
+
+/// Writes `results/parts/<spike>-<machine kind>-<part>.md` and prints its text (a smoke run prints only).
 pub fn write_part(spike: &str, part: &str, text: &str) -> Result<PathBuf, String> {
+    if smoke() {
+        println!("{text}\n(smoke run: no part file written; these numbers are not a result)");
+        return Ok(PathBuf::new());
+    }
     let dir = results_dir().join("parts");
     std::fs::create_dir_all(&dir).map_err(|e| format!("results dir: {}", e.kind()))?;
     let path = dir.join(format!("{spike}-{}-{part}.md", machine_kind()));

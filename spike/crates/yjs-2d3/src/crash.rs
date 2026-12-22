@@ -38,6 +38,13 @@ use crate::scratch::Scratch;
 use crate::store::{self, Appended, Batch, Steps};
 
 pub const OPS: [&str; 5] = ["append", "compact", "apply", "version", "notified"];
+/// The mutation check: `compact` with [`store::compact_split_mutation`] (a deliberate fault that S1 must find).
+pub const MUTATION_OP: &str = "compact-split";
+
+/// The operation that a name runs, and whether it is the mutation.
+fn base_op(op: &str) -> (&str, bool) {
+    if op == MUTATION_OP { ("compact", true) } else { (op, false) }
+}
 const SELF_KILLS: u64 = 1_000;
 const PARENT_KILLS: u64 = 200;
 const ROUNDS: u64 = 400;
@@ -55,6 +62,7 @@ fn committed(result: Result<Vec<Appended>, String>, want: usize) -> Result<Vec<i
 }
 
 fn child_rounds(op: &str, db: &Database, steps: &Arc<Steps>) -> Result<(), String> {
+    let (op, mutation) = base_op(op);
     let client = MapClient::new(501);
     let other = MapClient::new(502);
     // Its updates are refused (stale), so they never join the history of `client`.
@@ -89,7 +97,11 @@ fn child_rounds(op: &str, db: &Database, steps: &Arc<Steps>) -> Result<(), Strin
                 if op == "compact" && i % 3 == 0 {
                     let state = server.encode_state().map_err(|e| format!("encode: {}", e.code()))?;
                     steps.step();
-                    store::compact(db, D1, seq, state, some())?;
+                    if mutation {
+                        store::compact_split_mutation(db, D1, seq, state, some())?;
+                    } else {
+                        store::compact(db, D1, seq, state, some())?;
+                    }
                     steps.step();
                     println!("ack compact {seq}");
                     steps.step();
@@ -243,6 +255,7 @@ fn state_holds<E: Engine>(state: &[u8], key: &str) -> Result<bool, String> {
 /// The checks after a run. `seen` gets the states that the run left, so the result shows which recovery paths the
 /// kill points reached (a check that passes only because its state never came is no proof).
 fn check(op: &str, dir: &Path, acks: &Acks, seen: &mut Vec<&'static str>) -> Vec<String> {
+    let (op, _) = base_op(op);
     let mut failures = Vec::new();
     let db = match Database::open(dir, Schema::default(), Options::default()) {
         Ok(db) => db,
@@ -437,8 +450,8 @@ impl Tally {
 }
 
 pub fn run(op: &str) -> ExitCode {
-    if !OPS.contains(&op) {
-        eprintln!("s1: unknown operation {op}; one of {OPS:?}");
+    if !OPS.contains(&op) && op != MUTATION_OP {
+        eprintln!("s1: unknown operation {op}; one of {OPS:?} or {MUTATION_OP}");
         return ExitCode::from(2);
     }
     match run_op(op) {
@@ -492,8 +505,16 @@ fn run_op(op: &str) -> Result<(), String> {
     let failed = self_kill.failed + parent_kill.failed;
     let counted = self_kill.runs + parent_kill.runs;
     let signal = self_kill.by_signal + parent_kill.by_signal;
+    let mutation = base_op(op).1;
     let value = if counted == 0 {
         "no data".to_string()
+    } else if mutation {
+        // The mutation must be found: failures here are the expected result.
+        if failed > 0 {
+            format!("detected: {failed} of {counted} runs fail (the deliberate split compaction is found)")
+        } else {
+            format!("NOT detected: 0 of {counted} runs fail (S1 does not find a split compaction)")
+        }
     } else if failed == 0 && signal == counted {
         format!("pass ({counted} runs, {signal} by SIGKILL, 0 failures)")
     } else {
@@ -501,7 +522,12 @@ fn run_op(op: &str) -> Result<(), String> {
     };
     // S1 is store-level: one result for both engines (each reload is checked in yrs and in y-octo).
     text.push('\n');
-    text.push_str(&report::verdict(&format!("S1 {op}"), "yrs + y-octo (reload in both)", &value));
+    let row = if mutation {
+        "S1 mutation check: compaction split into two transactions (must be detected)".to_string()
+    } else {
+        format!("S1 {op}")
+    };
+    text.push_str(&report::verdict(&row, "yrs + y-octo (reload in both)", &value));
     report::write_part("s1", op, &text)?;
     Ok(())
 }
