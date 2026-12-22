@@ -65,12 +65,13 @@ pub struct TlsaRecord {
     pub data: Vec<u8>,
 }
 
-/// The TLSA records of a name, and whether DNSSEC validated each of them.
+/// The TLSA records of a name, and whether DNSSEC validated each record of the answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsaAnswer {
     /// The records.
     pub records: Vec<TlsaRecord>,
-    /// True only when DNSSEC validation is on and each record is `Secure`.
+    /// True only when DNSSEC validation is on, each record of the answer is `Secure` (the CNAME and DNAME steps
+    /// included, the RRSIG records excepted), and the answer has a TLSA record.
     pub secure: bool,
 }
 
@@ -78,6 +79,9 @@ pub struct TlsaAnswer {
 ///
 /// A name is ASCII: an internationalized name is given in its punycode form (`xn--…`). A name that is not ASCII gives
 /// `Failed("bad_name")`.
+///
+/// With DANE on, `Failed("dns_dnssec_bogus")` and `Failed("dns_nsec")` of a TLSA lookup are indeterminate: the delivery
+/// is deferred (RFC 7672, section 2.2). Only [`DnsError::NxDomain`] and [`DnsError::NoRecords`] mean "no DANE".
 pub trait Dns: Send + Sync + 'static {
     /// The MX records of `name`.
     fn mx(&self, name: &str) -> DnsFuture<'_, Vec<MxRecord>>;
