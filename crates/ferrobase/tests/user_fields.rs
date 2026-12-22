@@ -400,7 +400,7 @@ fn setup_invite_and_create_user_make_users_with_extra_fields() {
          })\n",
     )
     .expect("users.ts");
-    let generated = crate::common::ferrobase(&[
+    let generated = crate::common::guarded_output(&mut crate::common::ferrobase(&[
         "migrate",
         "generate",
         "--app",
@@ -409,9 +409,7 @@ fn setup_invite_and_create_user_make_users_with_extra_fields() {
         "app",
         "--name",
         "fields",
-    ])
-    .output()
-    .expect("generate");
+    ]));
     assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
     let settings = ["--set", "auth.roles=admin,member,guest", "--set", "auth.managerRoles=admin"];
 
@@ -471,7 +469,20 @@ const MANAGER_SETTINGS: [&str; 4] = ["--set", "auth.roles=admin,member,guest", "
 fn migrate_app(command: &str, app: &Path, more: &[&str]) -> std::process::Output {
     let mut args = vec!["migrate", command, "--app", app.to_str().expect("path")];
     args.extend_from_slice(more);
-    crate::common::ferrobase(&args).output().expect("migrate")
+    crate::common::guarded_output(&mut crate::common::ferrobase(&args))
+}
+
+/// Makes the user `name` with the role `admin` (a manager role of [`MANAGER_SETTINGS`]) through the control socket of
+/// the server on `data`, and gives its token.
+fn admin_token(data: &Path, name: &str) -> String {
+    let (id, email) = (test_id(name), format!("{name}@example.test"));
+    let created = crate::common::auth_json(
+        data,
+        &["create-user", "--id", &id, "--email", &email, "--role", "admin", "--password-stdin"],
+        "a long password of a test admin\n",
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    crate::common::token_for(data, name)
 }
 
 /// Asserts that `output` ended with `code`, and gives its stdout and stderr.
@@ -602,7 +613,8 @@ async fn an_avatar_file_on_users_is_uploaded_read_replaced_and_freed() {
     let refused = alice.write("w3", set_users_field("alice", "avatar", &text_file)).await;
     assert_eq!(refused["ok"], false, "{refused}");
     assert_eq!(refused["error"]["code"], "invalid_row", "{refused}");
-    assert!(refused["error"]["message"].as_str().unwrap_or_default().contains("type"), "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("field \"avatar\": the type text/plain is not one of image/png"), "{refused}");
     assert_eq!(
         users_refs(data.path(), "avatar"),
         BTreeSet::from([(second.clone(), test_id("alice"))]),
@@ -622,7 +634,22 @@ async fn an_avatar_file_on_users_is_uploaded_read_replaced_and_freed() {
     assert_eq!(get(&url, &thumb_path, None).0, 404, "no bearer reads the thumbnail of the private file");
     assert_eq!(get(&url, &file_path, Some(&alice_token)), (200, private_bytes));
     assert_eq!(get(&url, &thumb_path, Some(&alice_token)).0, 200, "alice reads the thumbnail of her private file");
-    drop((alice, bob, server));
+
+    // A manager (carol, an admin) reads the private file, but its write rule lets only the user of the row write it.
+    let carol_token = admin_token(data.path(), "carol");
+    assert_eq!(get(&url, &file_path, Some(&carol_token)), (200, png(3)), "a manager reads the private file");
+    assert_eq!(get(&url, &thumb_path, Some(&carol_token)).0, 200, "a manager reads the thumbnail of the private file");
+    let (mut carol, _) = crate::common::connect_as(server.port(), data.path(), "carol", None).await;
+    let other = upload(&url, &carol_token, "o.png", "image/png", &png(5));
+    let refused = carol.write("w5", set_users_field("alice", "private_avatar", &other)).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "rule_denied", "{refused}");
+    assert_eq!(
+        users_refs(data.path(), "private_avatar"),
+        BTreeSet::from([(private.clone(), test_id("alice"))]),
+        "the refused write changed the field"
+    );
+    drop((alice, bob, carol, server));
 
     let down = migrate_app("down", app.path(), &["--data", data.path().to_str().expect("path"), "--package", "app", "--to", "none"]);
     let (stdout, _) = ended_with(&down, 0);
