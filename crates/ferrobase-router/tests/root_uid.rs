@@ -22,7 +22,7 @@ use std::{
 };
 
 use ferrobase_router::{
-    admin::{self, ADMIN_SOCKET, Admin, NoHooks},
+    admin::{self, ADMIN_SOCKET, Admin, NoAdminHooks},
     cgroup::Limits,
     child::RunEvent,
     forms::SpawnForm,
@@ -97,7 +97,7 @@ async fn ru5_admin_sock_refuses_a_range_uid() {
     let root = Root::check(&root_path, PrivMode::Direct).unwrap();
     let store = Store::open(&root).unwrap();
     let settings = RouterSettings::load(root.path()).unwrap();
-    let admin = Admin::start(store, &settings, Arc::new(NoHooks), Arc::new(SystemTimer)).await.unwrap();
+    let admin = Admin::start(store, &settings, Arc::new(NoAdminHooks), Arc::new(SystemTimer)).await.unwrap();
     let listener = admin::bind(&root).unwrap();
     for dir in [parent.path(), root.path(), &root.path().join("control")] {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711)).unwrap();

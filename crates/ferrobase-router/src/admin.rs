@@ -9,7 +9,7 @@
 //! The ops of this part change only the store (the status, the flags or the plan, with its event in the same write) and
 //! then call a hook of [`AdminHooks`], all under the lock of the slug; the store checks no move of a status, so the ops
 //! do (ruling 5). The hooks are no-ops here
-//! ([`NoHooks`]): Task 6 fills the close and the change of owner, Task 9 the delete of a purge (ruling 51). An answer
+//! ([`NoAdminHooks`]): Task 6 fills the close and the change of owner, Task 9 the delete of a purge (ruling 51). An answer
 //! never holds a secret: the one-time link of `org create` (Task 9) is the only exception (ruling 21).
 use std::{
     collections::{BTreeSet, HashMap},
@@ -295,9 +295,9 @@ pub trait AdminHooks: Send + Sync {
 
 /// The hooks of this part: each does nothing.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct NoHooks;
+pub struct NoAdminHooks;
 
-impl AdminHooks for NoHooks {
+impl AdminHooks for NoAdminHooks {
     fn on_suspend<'a>(&'a self, _org: &'a OrgRow) -> HookFuture<'a> {
         Box::pin(std::future::ready(Ok(())))
     }
