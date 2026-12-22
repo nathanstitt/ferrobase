@@ -7,11 +7,12 @@
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
 //! run-time path for most core components), then strips Flow types from React Native's source, then
 //! runs the Reanimated worklets transform (only when the app has `react-native-worklets`; on app code and
-//! on each package that ships worklets, not on React, React Native or a Flow spec), and it
-//! lowers block scoping in the final chunk (`render_chunk`), because Hermes
-//! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
-//! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `packages/<p>/server/`, and a
-//! package's `server.*` until the old hook path goes).
+//! on each package that ships worklets, not on React, React Native or a Flow spec), and in the final
+//! chunk (`render_chunk`) it lowers async functions and generators, because Hermes has no async
+//! generators, and block scoping, because Hermes gives a loop one binding for all its turns. The guards
+//! of the web build stay: the read rule (`crate::sources`), and the refusal of server code
+//! (`ferrobase:server`, a file under `packages/<p>/server/`, and a package's `server.*` until the old
+//! hook path goes).
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -933,7 +934,8 @@ impl Plugin for NativePlugin {
         Ok(())
     }
 
-    /// Lowers block scoping in the one chunk of a production build: Hermes gives a loop one binding for all its turns.
+    /// Lowers async functions and generators (Hermes has no async generators) and block scoping (Hermes gives a loop
+    /// one binding for all its turns) in the one chunk of a production build (`swc::lower_block_scoping`).
     /// A dev build does not lower here: the dev engine lowers the chunk at a bundle request and each patch when it is
     /// made (`dev::lower`).
     async fn render_chunk(&self, _ctx: &PluginContext, args: &HookRenderChunkArgs<'_>) -> HookRenderChunkReturn {

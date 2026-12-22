@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
     BYTECODE_VERSION, BuildError, Bytecode, Cancel, HERMES_COMMIT, HERMES_TAG, HermesCompiler, KnownBytecode, NativeOptions, NativeOutput,
-    Platform, build_native, bytecode_version, read_native_manifest,
+    Platform, build_native, bytecode_version, hermes_compile_for_tests, read_native_manifest,
 };
 use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
 
@@ -442,6 +442,45 @@ async fn compiler_stderr_is_cut_and_drained() {
     assert!(reason.contains("MARKER_FIRST_LINE"), "{}", &reason[..reason.len().min(300)]);
     assert!(reason.len() < 10_000, "the reason has {} bytes", reason.len());
     assert!(reason.contains("stderr cut"), "the reason does not say that stderr was cut: {}", &reason[reason.len().saturating_sub(300)..]);
+}
+
+/// G39: warnings never hide the error. A minified bundle is strict code on few long lines, and hermesc warns on each
+/// undeclared global of strict code (`the variable "performance" was not declared`) with a copy of its long line; those
+/// warnings filled the kept stderr before the error line. Without `"use strict"` hermesc gives no such warning.
+#[tokio::test]
+async fn a_compiler_error_after_many_warnings_keeps_its_line() {
+    let work = ferrobase_testlog::private_tempdir();
+    let js = work.path().join("bundle.js");
+    let globals: String = (0..400).map(|i| format!("u{i};")).collect();
+    std::fs::write(&js, format!("\"use strict\";{globals}async function* g(){{}}")).unwrap();
+    let error = hermes_compile_for_tests(&hermesc(), &js, &work.path().join("bundle.hbc")).await.unwrap_err();
+    let BuildError::Hermes { reason } = &error else { panic!("{error}") };
+    assert!(reason.contains("async generators are unsupported"), "{reason}");
+}
+
+/// G39 (ruling R7): the flags `-w` and `-max-diagnostic-width=80` change only the warnings, not the bytecode. Reuse of
+/// known bytecode depends on it: bytecode from a compile without them stays valid. The input is strict code with
+/// undeclared globals, so hermesc warns on it.
+#[tokio::test]
+async fn the_warning_flags_keep_the_bytecode() {
+    let work = ferrobase_testlog::private_tempdir();
+    let js = work.path().join("bundle.js");
+    let globals: String = (0..400).map(|i| format!("u{i};")).collect();
+    std::fs::write(&js, format!("\"use strict\";function f(){{{globals}}}globalThis.f = f;")).unwrap();
+    let flagged = work.path().join("flagged.hbc");
+    hermes_compile_for_tests(&hermesc(), &js, &flagged).await.unwrap();
+    // The production compile names the file relative to its directory; this one does too, so only the flags differ.
+    let plain = work.path().join("plain.hbc");
+    let run = std::process::Command::new(hermesc().path)
+        .current_dir(work.path())
+        .args(["-emit-binary", "-O", "-out"])
+        .arg(&plain)
+        .arg("bundle.js")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("was not declared"), "the input gives no warning, so the test proves nothing");
+    assert!(std::fs::read(&flagged).unwrap() == std::fs::read(&plain).unwrap(), "the warning flags changed the bytecode");
 }
 
 #[tokio::test]
