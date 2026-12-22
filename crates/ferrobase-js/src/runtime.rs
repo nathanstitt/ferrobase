@@ -582,6 +582,27 @@ pub(crate) fn set_process_flag_for_tests(name: &str, on: bool) {
     }
 }
 
+/// The process flag of [`time_interrupts_off_for_tests`].
+#[cfg(feature = "test-support")]
+const TIME_INTERRUPTS_OFF: &str = "ferrobase:time-interrupts-off";
+
+/// Turns off (`off`) or on again the time ends of the interrupt handler of each runtime of the process: the load limit,
+/// the deadline of a call and the turn limit then never stop the JS, and only the host's wait of the limit plus
+/// [`THREAD_GRACE`] ends it. The stop flag and a cut still stop the JS. A test of the host's abandon of a native loop
+/// uses it, so that the JS before the loop never stops at the limit when the machine is busy: the result then does
+/// not depend on the load of the machine.
+#[cfg(feature = "test-support")]
+pub fn time_interrupts_off_for_tests(off: bool) {
+    set_process_flag_for_tests(TIME_INTERRUPTS_OFF, off);
+}
+
+/// True when [`time_interrupts_off_for_tests`] turned the time ends off. It reads only the process flags, not the state
+/// of a `Control`, because the interrupt handler calls it.
+#[cfg(feature = "test-support")]
+pub(crate) fn time_interrupts_off() -> bool {
+    process_flags().lock().unwrap_or_else(PoisonError::into_inner).contains(TIME_INTERRUPTS_OFF)
+}
+
 /// A thread whose runtimes and their `Persistent` values must never be dropped (a drop after a panic can abort). The
 /// values of `__test.leak` are forgotten at the end of the thread too.
 struct Forgotten;

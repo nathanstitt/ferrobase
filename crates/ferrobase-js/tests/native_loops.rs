@@ -77,10 +77,13 @@ fn start_counted(
 /// A native loop that never polls the interrupt handler: `join` of a sparse array of 2^30 holes.
 const NATIVE_LOOP: &str = "const a = []\na.length = 2 ** 30\nglobalThis.a = a\n";
 
+/// The JS before the native loop must not stop at the limit of 50 ms, also when the machine is busy: the child turns
+/// the time ends of the interrupt handler off, so only the host's wait (the limit plus the grace) ends the load.
 #[test]
 fn a_load_in_a_native_loop_past_the_limit_abandons_the_thread() {
     const NAME: &str = "a_load_in_a_native_loop_past_the_limit_abandons_the_thread";
     if in_child(NAME) {
+        ferrobase_js::time_interrupts_off_for_tests(true);
         let counts = EngineCounts::new();
         let result = start_counted(&bundle(&format!("{NATIVE_LOOP}a.join('')\n")), &short_limit(), &counts);
         let code = result.err().map_or("loaded", |error| error.code());
@@ -91,10 +94,12 @@ fn a_load_in_a_native_loop_past_the_limit_abandons_the_thread() {
     assert!(stdout.contains("RESULT timeout 1"), "{stdout}");
 }
 
+/// As above: the evaluation before the native loop must not stop at its limit of 50 ms on a busy machine.
 #[test]
 fn dropping_a_runtime_that_does_not_answer_abandons_its_thread() {
     const NAME: &str = "dropping_a_runtime_that_does_not_answer_abandons_its_thread";
     if in_child(NAME) {
+        ferrobase_js::time_interrupts_off_for_tests(true);
         let counts = EngineCounts::new();
         let (runtime, _) = start_counted(&bundle(NATIVE_LOOP), &short_limit(), &counts).unwrap();
         let answer = runtime.eval_for_tests("a.join('')");

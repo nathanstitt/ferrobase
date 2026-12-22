@@ -110,6 +110,10 @@ fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bo
     if ends.earliest().is_none() {
         return false;
     }
+    #[cfg(feature = "test-support")]
+    if crate::runtime::time_interrupts_off() {
+        return false;
+    }
     let now = if ends.real_clock { Instant::now() } else { timer.now() };
     ends.fired = ends.past(now);
     ends.fired.is_some()
