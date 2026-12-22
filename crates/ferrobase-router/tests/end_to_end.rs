@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 
-use crate::org_ops::{Mode, OWNER, World, dechunk, token_of};
+use crate::org_ops::{Mode, OWNER, World, dechunk, start_of, token_of};
 
 /// The orgs of the shared plan `basic`: one shard.
 const SHARED: [&str; 3] = ["a1", "a2", "a3"];
@@ -452,12 +452,15 @@ async fn e4_orgs_with_other_packages_share_a_shard_and_serve_other_routes() {
     world.run(package_op("a1", PackageCommand::Install, &[&spec])).await.unwrap();
     assert_eq!(world.hello("a1").await, "extra 1.0.0");
     write_note(&world, "a2", "r-a2").await;
-    // The 404 of a2 comes from its shard: its body is not the router's 404 page of an org that does not exist.
+    // The 404 of a2 comes from its shard: the `/api/{*rest}` answer of the shard's org is the JSON error `not_found` "no
+    // route has this path" (`ferrobase-auth` http), and the router's 404 page of an org that does not exist is HTML.
     let (status, shard_404) = world.http("a2", "GET", "/api/extra/hello", None).await;
     assert_eq!(status, 404, "the org without the package has no such route: {shard_404}");
+    let answer: Value = serde_json::from_str(&dechunk(&shard_404)).unwrap_or_else(|_| panic!("the 404 of a2 is JSON: {shard_404}"));
+    assert_eq!(answer, json!({ "error": { "code": "not_found", "message": "no route has this path" } }), "the 404 of a2 is the shard's");
     let (status, router_404) = world.http("nosuch", "GET", "/api/extra/hello", None).await;
     assert_eq!(status, 404, "{router_404}");
-    assert_ne!(dechunk(&shard_404), dechunk(&router_404), "the 404 of a2 is the shard's, not the router's");
+    assert!(serde_json::from_str::<Value>(&dechunk(&router_404)).is_err(), "the router's 404 is not JSON: {router_404}");
     let (one, two) = (handle_of(&world, "a1"), handle_of(&world, "a2"));
     assert_eq!(one.generation, two.generation, "the two orgs share a shard");
     assert_ne!(world.build_key("a1").await, world.build_key("a2").await, "each org opens its own build");
@@ -470,13 +473,6 @@ async fn stop_world(world: &World) {
     let stop = ferrobase_router::serve::stop(&world.front, &world.shards, &world.placement, &*world.timer);
     let stopped = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ended");
     assert!(stopped.shards_left.is_empty() && stopped.orgs_left.is_empty(), "{stopped:?}");
-}
-
-/// The start time of the process `pid` (field 22 of `/proc/<pid>/stat`); `None` with no such file (also on a system with
-/// no `/proc`).
-fn start_of(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// Each process (but this one) whose command line names `root`.
@@ -679,7 +675,9 @@ impl Router {
 /// kills only the router, and each shard and each job leads a process group of its own. So the drop kills the router,
 /// then each process of a pid file below `run/` (`run/<shard>/<generation>.pid` and `run/jobs/<pid>.pid`) that still
 /// has the start time of its file, with its group, and waits for their end: a poll of `/proc` with `HANG_GUARD` as its
-/// bound, with no panic (a panic in a drop during a panic ends the process).
+/// bound, with no panic (a panic in a drop during a panic ends the process). A window stays between the start-time check
+/// and the kill: a process can end and its pid can go to a new process in it. The test accepts that window. A pidfd
+/// would close it, but `nix` 0.30 has no pidfd call, and the tests add no new dependency for it.
 #[cfg(target_os = "linux")]
 impl Drop for Router {
     fn drop(&mut self) {
@@ -809,7 +807,7 @@ fn e5_a_job_at_sigterm_is_reaped_and_restored_at_the_next_start() {
         let mut line = String::new();
         tokio::time::timeout(HANG_GUARD, started.read_line(&mut line)).await.expect("the command started").unwrap();
         let job: u32 = line.trim().parse().unwrap();
-        let _clean_up = crate::org_ops::KillAtDrop(job);
+        let _clean_up = crate::org_ops::KillAtDrop(job, start_of(job));
         // The command can start before the router writes its pid file: the router logs the file.
         router.wait_log(&["a job started", &job.to_string()]).await;
         let pid_file = root.join("run/jobs").join(format!("{job}.pid"));
@@ -874,10 +872,10 @@ fn x1_a_shard_of_the_router_binary_holds_no_inherited_descriptor() {
         let shard_fds = descriptors(shard.pid);
         assert_ne!(shard_fds.get(&9), Some(&("/dev/null".to_string(), false)), "the shard holds the inherited fd 9: {shard_fds:?}");
         // A descriptor that the shard opened itself has close-on-exec (Rust and tokio open each so); one that it
-        // inherited with no close-on-exec keeps that flag. The shard holds none of the router's control directory either.
-        let control = root.join("control");
-        let foreign: Vec<_> =
-            shard_fds.iter().filter(|(_, (target, cloexec))| !cloexec || Path::new(target).starts_with(&control)).collect();
+        // inherited with no close-on-exec keeps that flag. That covers the router's `control/` too: a descriptor of the
+        // router below `control/` that has close-on-exec cannot reach a shard (the exec closes it), and one without the
+        // flag is in this list.
+        let foreign: Vec<_> = shard_fds.iter().filter(|(_, (_, cloexec))| !cloexec).collect();
         assert!(foreign.is_empty(), "the shard holds {foreign:?}, not its own (shard {shard_fds:?}, router {router_fds:?})");
 
         let (status, log) = router.stop().await;
@@ -895,9 +893,37 @@ async fn e6_e1_and_e5_over_the_root_helper() {
     let scene = scene(Mode::Helper).await;
     each_org_at_its_own_host(&scene, Mode::Helper).await;
     let world = &scene.world;
-    // A package job runs before the stop, so the check of `run/` below covers the jobs in `Helper` mode too.
+    // A package job runs before the stop, so the check of `run/` below covers the jobs in `Helper` mode too. In this mode
+    // the router writes no job pid file (`jobs.rs`, ruling 40: the helper ends each child of its session when the router
+    // dies), so while a held job runs, `run/jobs/` has no file. A kill ends the held job; then an install passes.
     let spec = world.spec("extra-1.0.0");
-    world.run(crate::org_ops::package_op("a1", ferrobase_router::admin::PackageCommand::Install, &[&spec])).await.unwrap();
+    let install = || crate::org_ops::package_op("a1", ferrobase_router::admin::PackageCommand::Install, &[&spec]);
+    std::fs::write(world.gates.join("hang-package"), "").unwrap();
+    let started = crate::org_ops::fifo(&world.gates.join("package-started"));
+    let mut started = tokio::io::BufReader::new(tokio::net::unix::pipe::Receiver::from_file(started).unwrap());
+    let held = world.run(install());
+    tokio::pin!(held);
+    let mut line = String::new();
+    tokio::select! {
+        ended = &mut held => panic!("the held job ended: {ended:?}"),
+        read = tokio::time::timeout(HANG_GUARD, tokio::io::AsyncBufReadExt::read_line(&mut started, &mut line)) => {
+            read.expect("the job started").unwrap();
+        }
+    }
+    let job: u32 = line.trim().parse().unwrap();
+    let job_start = start_of(job);
+    let clean_up = crate::org_ops::KillAtDrop(job, job_start);
+    assert!(!crate::org_ops::gone(job, job_start), "the held job runs");
+    let job_files: Vec<PathBuf> =
+        std::fs::read_dir(world.root.join("run/jobs")).map(|names| names.flatten().map(|entry| entry.path()).collect()).unwrap_or_default();
+    assert_eq!(job_files, Vec::<PathBuf>::new(), "Helper mode writes no job pid file");
+    // The test ends the held job with SIGKILL (the drop of its guard), not with the time limit: the router arms the
+    // limit after the helper's answer to the spawn, so a move of the clock can come before it.
+    drop(clean_up);
+    let failed = tokio::time::timeout(HANG_GUARD, held).await.expect("the held operation ended").unwrap_err();
+    assert!(failed.message.contains("command"), "{failed}");
+    std::fs::remove_file(world.gates.join("hang-package")).unwrap();
+    world.run(install()).await.unwrap();
     assert_eq!(world.hello("a1").await, "extra 1.0.0");
     let (shared, solo) = placement_of(world);
     let pids = [(shared.pid, start_of(shared.pid)), (solo.pid, start_of(solo.pid))];

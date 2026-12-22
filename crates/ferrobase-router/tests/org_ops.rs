@@ -99,7 +99,7 @@ pub(crate) enum Mode {
 pub(crate) struct World {
     parent: Arc<tempfile::TempDir>,
     pub(crate) root: PathBuf,
-    gates: PathBuf,
+    pub(crate) gates: PathBuf,
     pub(crate) clock: TestClock,
     pub(crate) timer: Arc<dyn Timer>,
     settings: Arc<RouterSettings>,
@@ -787,7 +787,7 @@ async fn g15_the_reap_ends_when_each_killed_job_is_gone() {
         .output()
         .unwrap();
     let job: u32 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
-    let _clean_up = KillAtDrop(job);
+    let _clean_up = KillAtDrop(job, start_of(job));
     let stat = std::fs::read_to_string(format!("/proc/{job}/stat")).unwrap();
     let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().to_string();
     let jobs = world.root.join("run/jobs");
@@ -817,7 +817,7 @@ async fn g15_the_reap_kills_and_waits_for_a_shard_that_does_not_answer() {
         .spawn()
         .unwrap();
     let pid = shard.id();
-    let _clean_up = KillAtDrop(pid);
+    let _clean_up = KillAtDrop(pid, start_of(pid));
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().to_string();
     let shard_run = world.root.join("run/shard-0123456789ab-1");
@@ -840,7 +840,7 @@ async fn g15_the_reap_leaves_a_process_that_leads_no_group() {
     let world = World::start(Mode::Direct).await;
     let mut other = std::process::Command::new("sleep").arg("600").spawn().unwrap();
     let pid = other.id();
-    let clean_up = KillAtDrop(pid);
+    let clean_up = KillAtDrop(pid, start_of(pid));
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().to_string();
     let shard_run = world.root.join("run/shard-0123456789ab-1");
@@ -862,7 +862,7 @@ async fn g15_the_reap_leaves_a_process_with_another_start_time() {
     let world = World::start(Mode::Direct).await;
     let mut other = std::process::Command::new("sleep").arg("600").process_group(0).spawn().unwrap();
     let pid = other.id();
-    let clean_up = KillAtDrop(pid);
+    let clean_up = KillAtDrop(pid, start_of(pid));
     let shard_run = world.root.join("run/shard-0123456789ab-1");
     std::fs::create_dir_all(shard_run.join("7")).unwrap();
     private_file(&shard_run.join("7.pid"), &format!("{pid} 1"));
@@ -949,14 +949,23 @@ pub(crate) fn alive(pid: u32) -> bool {
     !matches!(state, Some('Z' | 'X'))
 }
 
-/// Kills the process of its pid at its drop (the clean-up of a test that fails with the process alive).
+/// The start time of the process `pid` (field 22 of `/proc/<pid>/stat`); `None` with no such file (also on a system with
+/// no `/proc`).
+pub(crate) fn start_of(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Kills the process of its pid at its drop (the clean-up of a test that fails with the process alive), only while the
+/// pid still has the start time (the second field), read when the test got the pid: so a pid that a new process took
+/// is not killed. With no start time, only a pid that is not gone (see [`gone`]) is killed.
 #[cfg(target_os = "linux")]
-pub(crate) struct KillAtDrop(pub(crate) u32);
+pub(crate) struct KillAtDrop(pub(crate) u32, pub(crate) Option<u64>);
 
 #[cfg(target_os = "linux")]
 impl Drop for KillAtDrop {
     fn drop(&mut self) {
-        if alive(self.0) {
+        if !gone(self.0, self.1) {
             let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(i32::try_from(self.0).unwrap()), nix::sys::signal::Signal::SIGKILL);
         }
     }
@@ -1008,7 +1017,7 @@ fn g6_a_killed_router_leaves_no_job_at_the_next_start() {
         let mut line = String::new();
         tokio::time::timeout(HANG_GUARD, started.read_line(&mut line)).await.expect("the command started").unwrap();
         let job = line.trim().parse::<u32>().unwrap();
-        let clean_up = KillAtDrop(job);
+        let clean_up = KillAtDrop(job, start_of(job));
         // The command can start before the router writes its pid file: the kill comes after the router's line of it.
         let written = async {
             let mut text = String::new();
