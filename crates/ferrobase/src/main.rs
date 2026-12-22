@@ -1453,6 +1453,11 @@ impl Command {
 ///
 /// With `deliver`, the delivery layer joins the subscriber with its filter OFF (the start of `serve` turns it on) and
 /// is given back for the settings.
+///
+/// No `RUST_LOG` lifts the hold (`ferrobase_log::held`): only the targets of Ferrobase log at `trace`. Each target of
+/// a dependency writes `debug` at most, `lettre` `info` at most, and `rustls` `error` at most, because their lower lines
+/// can hold bytes of a connection (a frame, a request, a host name, an SMTP command). The bridge of the `log` crate
+/// asks with the real target, so the hold applies to its records too.
 fn init_tracing(default: &str, format: ferrobase::LogFormat, deliver: bool) -> Option<ferrobase_log::layer::Delivery> {
     use std::io::IsTerminal;
     use tracing_subscriber::util::SubscriberInitExt;
@@ -1482,11 +1487,10 @@ where
 {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::{Layer, filter::FilterExt};
-    let capped = capped(filter);
     let registry = tracing_subscriber::registry().with(delivery);
     match format {
-        ferrobase::LogFormat::Text => Box::new(
-            registry.with(
+        ferrobase::LogFormat::Text => {
+            let inner = registry.with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(writer)
                     .log_internal_errors(false)
@@ -1494,9 +1498,11 @@ where
                     // The message of server code is a quoted field, never the bare message of a line (`log_format`).
                     .fmt_fields(ferrobase::log_format::LogFields)
                     .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-                    .with_filter(AskEachTime(capped)),
-            ),
-        ),
+                    .with_filter(AskEachTime(filter)),
+            );
+            let hold = ferrobase_log::held::Hold::over(&inner);
+            Box::new(inner.with(hold))
+        }
         ferrobase::LogFormat::Json => {
             let spans = tracing_subscriber::filter::filter_fn(is_span);
             let layer = tracing_subscriber::fmt::layer()
@@ -1508,8 +1514,10 @@ where
                 .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
                 .with_writer(writer)
                 .log_internal_errors(false)
-                .with_filter(AskEachTime(capped.or(spans)));
-            Box::new(registry.with(layer))
+                .with_filter(AskEachTime(filter.or(spans)));
+            let inner = registry.with(layer);
+            let hold = ferrobase_log::held::Hold::over(&inner);
+            Box::new(inner.with(hold))
         }
     }
 }
@@ -1562,18 +1570,6 @@ impl<S, F: tracing_subscriber::layer::Filter<S>> tracing_subscriber::layer::Filt
 
     fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
         self.0.on_close(id, ctx);
-    }
-}
-
-/// `filter` with the target `rustls` held at `error`, also under `RUST_LOG=debug` or `RUST_LOG=rustls=trace`. Its debug
-/// records of a handshake hold the host name of the SMTP server (plan 1e-3, Task 4), and its `warn` records of a failed
-/// server handshake hold bytes of the client (an illegal SNI host name; spec 8.1: a failed handshake of a package
-/// listener is one `debug` line of the listen layer). Its `error` records (rustls 0.23.48: "traffic keys exhausted")
-/// hold no byte of a connection.
-fn capped(filter: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
-    match "rustls=error".parse::<tracing_subscriber::filter::Directive>() {
-        Ok(directive) => filter.add_directive(directive),
-        Err(_) => filter,
     }
 }
 
@@ -2179,14 +2175,17 @@ mod tests {
     fn written_with(filter: tracing_subscriber::EnvFilter) -> String {
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt().with_writer(buffer.writer()).with_ansi(false).with_env_filter(filter).finish();
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(target: "rustls::client::hs", "rustls-debug-marker");
-            tracing::info!(target: "rustls::client::hs", "rustls-info-marker");
-            tracing::warn!(target: "rustls::msgs::handshake", "rustls-warn-marker");
-            tracing::error!(target: "rustls::common_state", "rustls-error-marker");
-            tracing::debug!(target: "other", "other-debug-marker");
-        });
+        tracing::subscriber::with_default(subscriber, rustls_records);
         buffer.text()
+    }
+
+    /// One debug, info, warn and error record of `rustls`, and one debug record of another target.
+    fn rustls_records() {
+        tracing::debug!(target: "rustls::client::hs", "rustls-debug-marker");
+        tracing::info!(target: "rustls::client::hs", "rustls-info-marker");
+        tracing::warn!(target: "rustls::msgs::handshake", "rustls-warn-marker");
+        tracing::error!(target: "rustls::common_state", "rustls-error-marker");
+        tracing::debug!(target: "other", "other-debug-marker");
     }
 
     /// A shared buffer that a subscriber writes to.
@@ -2217,20 +2216,122 @@ mod tests {
     /// Task 7 of 1e-3 and Task 5 of mail-1a: the debug records of `rustls` hold the host name and its warn records hold
     /// bytes of a client, so no `RUST_LOG` shows them; its error records pass; the other targets keep the level that
     /// `RUST_LOG` gives (the twin: without the cap the debug and warn records are written).
+    /// The longer directive `rustls::client::hs=trace` is tried before a shorter one (fact F3), so the hold is a layer and
+    /// not a directive.
     #[test]
     fn rustls_is_held_at_error() {
         let uncapped = written_with(tracing_subscriber::EnvFilter::new("debug"));
         assert!(uncapped.contains("rustls-debug-marker"), "the twin sees the debug record: {uncapped}");
         assert!(uncapped.contains("rustls-warn-marker"), "the twin sees the warn record: {uncapped}");
-        for given in ["debug", "trace", "info", "warn", "rustls=trace,debug", "rustls=debug", "rustls=warn"] {
-            let text = written_with(capped(tracing_subscriber::EnvFilter::new(given)));
+        let givens = [
+            "debug",
+            "trace",
+            "info",
+            "warn",
+            "rustls=trace,debug",
+            "rustls=debug",
+            "rustls=warn",
+            "rustls::client::hs=trace,error",
+            "rustls::msgs=warn,debug",
+        ];
+        for given in givens {
+            let (text, _) = new_output(ferrobase::LogFormat::Text, given, None, rustls_records);
             assert!(!text.contains("rustls-debug-marker"), "{given}: {text}");
             assert!(!text.contains("rustls-info-marker"), "{given}: {text}");
             assert!(!text.contains("rustls-warn-marker"), "{given}: {text}");
             assert!(text.contains("rustls-error-marker"), "{given}: {text}");
         }
-        let other = written_with(capped(tracing_subscriber::EnvFilter::new("debug")));
+        // Only the longer directive: no other target is on.
+        let (text, _) = new_output(ferrobase::LogFormat::Text, "rustls::client::hs=trace", None, rustls_records);
+        assert!(!text.contains("rustls-debug-marker") && !text.contains("rustls-info-marker"), "{text}");
+        let (other, _) = new_output(ferrobase::LogFormat::Text, "debug", None, rustls_records);
         assert!(other.contains("other-debug-marker"), "{other}");
+    }
+
+    /// The hold refuses only; it asks for no level. The level hint of the subscriber (which sets `LevelFilter::current()`
+    /// and the level of the `log` bridge at `init`) stays the hint of the stderr filter while the delivery is off, as
+    /// before the hold. With the delivery on, the delivery's own hint (`TRACE`) raises it, so the hold hides no record.
+    #[test]
+    fn the_hold_raises_no_level_hint() {
+        use tracing::level_filters::LevelFilter;
+        for (given, want) in [("warn", LevelFilter::WARN), ("info,rolldown=warn", LevelFilter::INFO), ("debug", LevelFilter::DEBUG)] {
+            let off = subscriber_of(
+                tracing_subscriber::EnvFilter::new(given),
+                ferrobase::LogFormat::Text,
+                Buffer::default().writer(),
+                false,
+                None,
+            );
+            assert_eq!(off.max_level_hint(), Some(want), "{given}, no delivery");
+            let (delivery, parts) = delivery();
+            let with = subscriber_of(
+                tracing_subscriber::EnvFilter::new(given),
+                ferrobase::LogFormat::Text,
+                Buffer::default().writer(),
+                false,
+                Some(parts),
+            );
+            assert_eq!(with.max_level_hint(), Some(want), "{given}, delivery off");
+            // The other way: a delivery that opens after the build raises the hint (its spans pass at each level), and
+            // the hint that the hold took at the build does not keep it low.
+            let data = data_dir();
+            delivery.open_database(data.path(), database(LevelFilter::INFO)).expect("the log database opens");
+            assert_eq!(with.max_level_hint(), Some(LevelFilter::TRACE), "{given}, delivery on");
+            delivery.stop();
+        }
+    }
+
+    /// A record of the `log` crate through the bridge, the form in which `rustls` and `tungstenite` log.
+    fn bridge(level: tracing_log::log::Level, target: &str, marker: &str) {
+        tracing_log::format_trace(&tracing_log::log::Record::builder().args(format_args!("{marker}")).level(level).target(target).build())
+            .expect("traced");
+    }
+
+    /// The hold (`ferrobase_log::held`) in the subscriber of the binary, under each `RUST_LOG` that names `TRACE`:
+    /// `tungstenite` (each frame with its payload at `TRACE`) and a target that no table names are held above `DEBUG` on
+    /// stderr and in the log database at `TRACE`; our own targets keep `TRACE`. Bridged and native records, text and JSON.
+    /// The record right after the held ones is an allowed one on the same thread: a refusal of the outer layer leaves no
+    /// stale answer of a per-layer filter (`AskEachTime`).
+    #[test]
+    fn tungstenite_frames_are_held_at_every_filter() {
+        use tracing_log::log::Level;
+        let held = ["frame-trace-held", "native-frame-trace-held", "foreign-trace-held", "native-foreign-trace-held"];
+        let kept = [
+            "after-held-kept",
+            "frame-debug-kept",
+            "foreign-debug-kept",
+            "native-foreign-debug-kept",
+            "own-trace-kept",
+            "native-own-trace-kept",
+        ];
+        for format in [ferrobase::LogFormat::Text, ferrobase::LogFormat::Json] {
+            for given in ["trace", "tungstenite=trace", "tungstenite::protocol=trace"] {
+                let (text, rows) = new_output(format, given, Some(tracing::level_filters::LevelFilter::TRACE), || {
+                    bridge(Level::Trace, "tungstenite::protocol", "frame-trace-held");
+                    tracing::trace!(target: "tungstenite::protocol", "native-frame-trace-held");
+                    bridge(Level::Trace, "some_foreign_crate::module", "foreign-trace-held");
+                    tracing::trace!(target: "some_foreign_crate::native", "native-foreign-trace-held");
+                    tracing::error!(target: "ferrobase::held_test", "after-held-kept");
+                    bridge(Level::Debug, "tungstenite::protocol", "frame-debug-kept");
+                    bridge(Level::Debug, "some_foreign_crate::module", "foreign-debug-kept");
+                    tracing::debug!(target: "some_foreign_crate::native", "native-foreign-debug-kept");
+                    bridge(Level::Trace, "ferrobase_sync::server", "own-trace-kept");
+                    tracing::trace!(target: "ferrobase::held_test", "native-own-trace-kept");
+                });
+                for marker in held {
+                    assert!(!text.contains(marker), "{format:?} {given}: {marker} on stderr: {text}");
+                    assert!(!rows.iter().any(|row| row == marker), "{format:?} {given}: {marker} in the rows: {rows:?}");
+                }
+                for marker in kept {
+                    assert!(rows.iter().any(|row| row == marker), "{format:?} {given}: {marker} not in the rows: {rows:?}");
+                }
+                // `RUST_LOG=tungstenite=trace` lets only tungstenite through to stderr.
+                let on_stderr: &[&str] = if given == "trace" { &kept } else { &["frame-debug-kept"] };
+                for marker in on_stderr {
+                    assert!(text.contains(marker), "{format:?} {given}: {marker} not on stderr: {text}");
+                }
+            }
+        }
     }
 
     /// The line without its time stamp (the first word) and with the elapsed times of a span replaced by `X`.
@@ -2294,7 +2395,7 @@ mod tests {
             .log_internal_errors(false)
             .with_ansi(false)
             .fmt_fields(ferrobase::log_format::LogFields)
-            .with_env_filter(capped(tracing_subscriber::EnvFilter::new("info")))
+            .with_env_filter(tracing_subscriber::EnvFilter::new("info,rustls=error"))
             .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
             .finish();
         tracing::subscriber::with_default(subscriber, work);
@@ -2314,7 +2415,7 @@ mod tests {
             .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
             .with_writer(buffer.writer())
             .log_internal_errors(false)
-            .with_filter(capped(tracing_subscriber::EnvFilter::new("info")).or(tracing_subscriber::filter::filter_fn(is_span)));
+            .with_filter(tracing_subscriber::EnvFilter::new("info,rustls=error").or(tracing_subscriber::filter::filter_fn(is_span)));
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), work);
         buffer.text()
     }

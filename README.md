@@ -45,7 +45,7 @@ Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser k
 
 A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server/index.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 
-The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`.
+The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`. No `RUST_LOG` lifts the fixed levels of the dependencies: only the log targets of Ferrobase (`ferrobase…`) write `trace` lines. Each other target writes `debug` at most, `lettre` writes `info` at most, and `rustls` writes `error` at most, because their lower lines can hold bytes of a connection (a frame, a request, a host name, an SMTP command).
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
@@ -1699,7 +1699,7 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 - The counts (`ListenerCounts`: `open`, `accepted`, `refused_open`, `refused_peer`, `refused_throttle`, `closed_idle`, `closed_handshake`, `closed_stop`, `dropped_before_tls`) are read with `Listener::counts`.
 - **The places of the handshakes.** A listener has 256 places for handshakes, for all its sockets. An `Implicit` listener takes a place before each accept. `start_tls` of a `StartTls` connection takes a place after it wrote its reply, and it waits when each place is taken. A handshake that lasts more than 10 s closes the connection. A failed handshake is one `debug` line with a fixed reason and the peer address, and no text of the client. A silent client holds a place for 10 s at most.
 - **Idle.** The handler sets the idle limit and the closing text with `Conn::read_idle(limit, close)` (for example `421 4.4.2 idle`), and reads with `Conn::read_line(max)`. A read that waits past the limit writes the text and closes the connection. The limit is for each wait of a read: a client that sends one byte in each period keeps the connection open. A handler that cancels a raw read (`AsyncRead`) must call `read_idle` again.
-- **No log line holds a byte of a connection.** The peer address is in `debug` lines only. The server holds the log target `rustls` at `error`, because a `warn` line of `rustls` can hold text that the client sent (a server name).
+- **No log line holds a byte of a connection.** The peer address is in `debug` lines only. The server holds the log targets of its dependencies at fixed levels, whatever `RUST_LOG` or `log.sqliteLevel` says. `rustls` is held at `error`, because a `warn` line of `rustls` can hold text that the client sent (a server name). `lettre` is held at `info`, because its `debug` lines hold the SMTP commands. Each other dependency is held at `debug`, because its `trace` lines can hold the payload of a frame or a request. Only the targets of Ferrobase write `trace` lines.
 - **`stop`.** At a stop the layer stops accepting, tells each handler (`Conn::stopping`), waits 5 s, and aborts the connections that are still open. No write of a handler has a time limit of the layer, the reply of `start_tls` included: a client that does not read holds its connection until the stop. The caps bound the number of such connections, and a protocol handler sets a time limit on its own writes.
 
 **STARTTLS and the injection rule.** A client can send bytes after the STARTTLS command in the same packet, and a server that keeps them reads them as commands inside TLS (the fault of CVE-2011-0411). `Conn::start_tls(reply)` stops this. The handler gives the reply of its protocol (for example `220 go\r\n`) and does not write it. The layer checks the mode (`NotStartTls`, `AlreadyTls` and `NoTls` are refusals that write nothing), then drops the bytes of the read buffer of the `Conn` and each byte that the socket has ready (at most 64 KiB), counts them in `dropped_before_tls`, then writes the reply, then runs the handshake. A byte that the client sends after it reads the reply (its ClientHello) is never dropped. The limit: the layer can see its own buffer only. A handler that reads with its own buffer, and not with `Conn::read_line`, must drop that buffer itself before it calls `start_tls`. After the handshake, the `Conn` is a TLS connection with an empty buffer, and `Conn::tls()` gives the server name, the version and the cipher suite.
@@ -3629,7 +3629,7 @@ Each key is a deployment value (see "Configuration"). A key has no flag. A bad v
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `log.sqliteLevel` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The lowest level that goes to the log database. `off` makes no log database |
+| `log.sqliteLevel` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The lowest level that goes to the log database. `off` makes no log database. At `trace`, the held targets of dependencies stay held (`debug` at most; `lettre` `info`, `rustls` `error`) |
 | `log.keepDays` | 14 | 1 to 3 650 | How long a line stays in the log database |
 | `log.sentry.dsn` | none | a secret | The DSN of the Sentry project. With no DSN, there is no Sentry |
 | `log.sentry.environment` | `production` | 1 to 64 characters of `A-Z a-z 0-9 _ . -` | The environment that Sentry shows |
@@ -4490,7 +4490,7 @@ The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sectio
 
 `log.debug`, `log.info`, `log.warn` and `log.error` take a context (a short, stable text), a message and an optional `extra` value. The server writes one event for each call, and a span for each guard, hook and job run, with the package (`app`), the kind, the outcome and the request id. The log goes to stderr. A thrown error has its stack mapped to your TypeScript source.
 
-`--log-format json` writes one JSON object for each event, with the current span and the list of spans. The default, `text`, writes one line for each event. `RUST_LOG` sets the filter.
+`--log-format json` writes one JSON object for each event, with the current span and the list of spans. The default, `text`, writes one line for each event. `RUST_LOG` sets the filter. No `RUST_LOG` lifts the fixed levels of the dependencies: only the targets of Ferrobase write `trace` lines. Each other target writes `debug` at most, `lettre` `info` at most, and `rustls` `error` at most, because their lower lines can hold bytes of a connection (a frame, a request, a host name, an SMTP command).
 
 ### `SIGHUP`
 
