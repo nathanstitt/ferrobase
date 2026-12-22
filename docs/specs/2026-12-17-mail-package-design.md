@@ -125,6 +125,7 @@ The owner answered the items of section 31 on 2026-12-17. These answers are bind
 | `required` | `hostname`, `outbound` (section 6.3) |
 | `listeners` | `smtp` (25, STARTTLS), `submission` (587, STARTTLS), `submissions` (465, implicit TLS), `imaps` (993, implicit TLS) **[hard]** |
 | `top_level_paths` | `/.well-known/mta-sts.txt`, `/.well-known/autoconfig`, `/mail/config-v1.1.xml`, `/autodiscover/autodiscover.xml`, `/Autodiscover/Autodiscover.xml` **[hard]** |
+| `exact_paths` | `/.well-known/mta-sts.txt`, `/mail/config-v1.1.xml`, `/autodiscover/autodiscover.xml`, `/Autodiscover/Autodiscover.xml`: each takes only itself, so a path below it goes to the app (plan mail-2, ruling 62) |
 | `capabilities` | `fetch: ["*"]` (MX hosts, MTA-STS policy hosts, the provider, rspamd); `listen` the four names |
 | `has_seed` | `true`: a seed with two domains, three users, a shared mailbox, a group and a small set of messages (section 28.6) |
 

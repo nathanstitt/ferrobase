@@ -566,7 +566,8 @@ async fn a_profile_with_no_email_name_gets_one() {
         .expect("no email name");
     let count = fx.run(ReconcileReason::Changes).await;
     assert_eq!((count.added, count.moved, count.removed), (0, 0, 0), "{count:?}");
-    assert_eq!(fx.email_names().get(&fx.bob).map(String::as_str), Some("bob"));
+    let named = fx.system().get(PROFILES, text_of(&profile, "id")).expect("the read").expect("the profile");
+    assert_eq!(named.get("email_name"), Some(&Value::Text("bob".to_string())), "the profile gets its name again");
     assert_eq!(fx.rule_addresses(), rules);
 }
 

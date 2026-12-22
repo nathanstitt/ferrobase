@@ -65,7 +65,7 @@ pub enum RustRoute {
 pub struct RustRoutes {
     by_name: Arc<BTreeMap<String, RustRoute>>,
     /// Each declared top-level path with the package that declared it.
-    top_level: Arc<Vec<(String, String)>>,
+    top_level: Arc<Vec<DeclaredPath>>,
     /// Each installed Rust package of the start, active or inactive, in dependency order: the packages whose claimed paths
     /// the top-level dispatch reads (plan dav-1c, ruling 9).
     claimers: Arc<Claimers>,
@@ -82,12 +82,39 @@ pub(crate) fn belongs(path: &str, declared: &str) -> bool {
     path.strip_prefix(declared).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// True when the request `path` goes to the package that declared the top-level path `declared` (ruling 62): a declared
-/// path whose last segment has a dot names one file (`/mail/config-v1.1.xml`) and takes only itself, so the paths below
-/// it go to the app; each other declared path takes itself and the paths below it ([`belongs`]).
-fn served_by(path: &str, declared: &str) -> bool {
-    let file = declared.rsplit('/').next().is_some_and(|last| last.contains('.'));
-    if file { path == declared } else { belongs(path, declared) }
+/// One declared top-level path of a Rust package (ruling 13). An `exact` path (`PackageDecl::exact_paths`, ruling 62 of
+/// plan mail-2) takes only itself; each other path takes itself and the paths below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredPath {
+    /// The path, such as `/.well-known/caldav`.
+    pub path: String,
+    /// The package that declared it.
+    pub package: String,
+    /// True when the path takes only itself.
+    pub exact: bool,
+}
+
+impl DeclaredPath {
+    /// The declared top-level paths of `decl`, for the package `package`.
+    #[must_use]
+    pub fn of(package: &str, decl: &PackageDecl) -> Vec<DeclaredPath> {
+        decl.top_level_paths
+            .iter()
+            .map(|path| DeclaredPath { path: (*path).to_string(), package: package.to_string(), exact: decl.exact_paths.contains(path) })
+            .collect()
+    }
+}
+
+/// True when the request `path` goes to the declared top-level path `declared`: an exact path takes only itself, and each
+/// other path takes itself and the paths below it ([`belongs`]).
+pub(crate) fn served_by(path: &str, declared: &str, exact: bool) -> bool {
+    if exact { path == declared } else { belongs(path, declared) }
+}
+
+/// True when one request path can go to both paths: each path takes the paths below it unless it is exact. So an exact
+/// path overlaps another path only when that path is equal to it, or takes the paths below it and lies above it.
+pub(crate) fn overlaps_declared(a: &str, a_exact: bool, b: &str, b_exact: bool) -> bool {
+    served_by(a, b, b_exact) || served_by(b, a, a_exact)
 }
 
 /// `path` with its dot segments removed (RFC 3986, section 5.2.4). A segment that is `.` or `..` after the decoding of
@@ -173,7 +200,7 @@ fn uri_with_path(uri: &axum::http::Uri, path: &str) -> Option<axum::http::Uri> {
 
 /// True when one of the paths belongs to the other.
 pub(crate) fn overlaps(a: &str, b: &str) -> bool {
-    belongs(a, b) || belongs(b, a)
+    overlaps_declared(a, false, b, false)
 }
 
 impl RustRoutes {
@@ -186,13 +213,12 @@ impl RustRoutes {
     /// The route of the declared top-level path that serves `path` ([`served_by`]).
     #[must_use]
     pub fn top_level(&self, path: &str) -> Option<&RustRoute> {
-        let (_, package) = self.top_level.iter().find(|(declared, _)| served_by(path, declared))?;
-        self.by_name.get(package)
+        self.by_name.get(self.top_level_owner(path)?)
     }
 
     /// The package whose declared top-level path serves `path` ([`served_by`]).
     fn top_level_owner(&self, path: &str) -> Option<&str> {
-        self.top_level.iter().find(|(declared, _)| served_by(path, declared)).map(|(_, package)| package.as_str())
+        self.top_level.iter().find(|declared| served_by(path, &declared.path, declared.exact)).map(|declared| declared.package.as_str())
     }
 
     /// The packages whose claims these routes serve.
@@ -206,7 +232,7 @@ impl RustRoutes {
     }
 
     /// Each declared top-level path with the package that declared it.
-    pub(crate) fn declared(&self) -> &[(String, String)] {
+    pub(crate) fn declared(&self) -> &[DeclaredPath] {
         &self.top_level
     }
 
@@ -225,15 +251,15 @@ impl RustRoutes {
     /// is inactive with `restart_needed` until the next start, and each package of `removed` has no route and no claim. A
     /// package of `installed` claims no path until the next start (plan dav-1c, ruling 9).
     #[must_use]
-    pub fn after_operation(&self, installed: &[(String, Vec<String>)], removed: &[String]) -> RustRoutes {
+    pub fn after_operation(&self, installed: &[(String, Vec<DeclaredPath>)], removed: &[String]) -> RustRoutes {
         let mut by_name: BTreeMap<String, RustRoute> =
             self.by_name.iter().filter(|(name, _)| !removed.contains(name)).map(|(name, route)| (name.clone(), route.clone())).collect();
-        let mut top_level: Vec<(String, String)> =
-            self.top_level.iter().filter(|(_, package)| !removed.contains(package)).cloned().collect();
+        let mut top_level: Vec<DeclaredPath> =
+            self.top_level.iter().filter(|declared| !removed.contains(&declared.package)).cloned().collect();
         for (name, paths) in installed {
             by_name.insert(name.clone(), RustRoute::Inactive { missing: Vec::new(), restart_needed: true });
-            top_level.retain(|(_, package)| package != name);
-            top_level.extend(paths.iter().map(|path| (path.clone(), name.clone())));
+            top_level.retain(|declared| &declared.package != name);
+            top_level.extend(paths.iter().cloned());
         }
         let claimers: Claimers = self.claimers.iter().filter(|(name, _)| !removed.contains(name)).cloned().collect();
         RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: self.peers.clone() }
@@ -528,23 +554,26 @@ impl RustRunning {
 /// # Errors
 /// `path_conflict` with the two paths and their owners.
 pub fn check_paths(app: &App) -> anyhow::Result<()> {
-    let mut taken: Vec<(&str, &str)> = CORE_PATH_PREFIXES.iter().map(|prefix| (*prefix, "the core")).collect();
+    let mut taken: Vec<(&str, &str, bool)> = CORE_PATH_PREFIXES.iter().map(|prefix| (*prefix, "the core", false)).collect();
     for package in app.packages.iter().filter_map(|package| package.rust()) {
         let decl = package.decl();
         for path in decl.top_level_paths {
+            let exact = decl.exact_paths.contains(path);
             if is_refused_path(path) || is_bundle_path(path) {
                 bail!(
                     "path_conflict: the path {path} of the package {} is a path that `dev` answers for the native client of React Native",
                     decl.name
                 );
             }
-            if let Some((other, owner)) = taken.iter().find(|(other, _)| overlaps(path, other)) {
+            if let Some((other, owner, _)) =
+                taken.iter().find(|(other, _, other_exact)| overlaps_declared(path, exact, other, *other_exact))
+            {
                 bail!(
                     "path_conflict: the path {path} of the package {} and the path {other} of {owner} overlap: a path and each path below it belong to one owner",
                     decl.name
                 );
             }
-            taken.push((path, decl.name));
+            taken.push((path, decl.name, exact));
         }
     }
     Ok(())
@@ -886,7 +915,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             state.state.as_str(),
             if state.missing.is_empty() { String::new() } else { format!("; no value for {}", state.missing.join(", ")) }
         );
-        top_level.extend(decl.top_level_paths.iter().map(|path| ((*path).to_owned(), package.name.to_string())));
+        top_level.extend(DeclaredPath::of(&package.name.to_string(), decl));
         if state.missing.is_empty() {
             let scope = PackageScope {
                 package: package.name.clone(),
@@ -1072,8 +1101,8 @@ mod tests {
 
     use super::RustFunctions;
     use super::{
-        Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name, normalize_dot_segments,
-        start_rust_packages,
+        Activity, DeclaredPath, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name,
+        normalize_dot_segments, start_rust_packages,
     };
     use super::{ChannelPublisher, RustChannels};
     use crate::app::App;
@@ -1095,11 +1124,17 @@ mod tests {
             required: &[],
             listeners: &[],
             top_level_paths: paths,
+            exact_paths: &[],
             capabilities: CapabilitiesDecl { fetch: &[], sql: false },
             has_seed: false,
             client: None,
             wrapped_tables: &[],
         }
+    }
+
+    /// `decl` with the paths `exact` taken as exact paths.
+    const fn decl_exact(name: &'static str, paths: &'static [&'static str], exact: &'static [&'static str]) -> PackageDecl {
+        PackageDecl { exact_paths: exact, ..decl(name, paths) }
     }
 
     /// A publisher with no hub: the tests of this module publish nothing.
@@ -1681,6 +1716,56 @@ mod tests {
         check_paths(&app).expect("a name that starts like a core path is no conflict");
     }
 
+    // A fictional package: `/feeds` is exact with no dot in it, and `/files.d` takes the paths below it with a dot in it.
+    const FEEDS: PackageDecl = decl_exact("feeds", &["/feeds", "/files.d"], &["/feeds"]);
+    const FEEDS_BELOW: PackageDecl = decl("feedsbelow", &["/feeds/news"]);
+    const FEEDS_ABOVE: PackageDecl = decl_exact("feedsabove", &["/hub"], &["/hub"]);
+    const FEEDS_UNDER: PackageDecl = decl("feedsunder", &["/hub/feed"]);
+    const FEEDS_TOO: PackageDecl = decl_exact("feedstoo", &["/feeds"], &["/feeds"]);
+    const FILES_BELOW: PackageDecl = decl_exact("filesbelow", &["/files.d/x"], &["/files.d/x"]);
+
+    /// Ruling 62 of plan mail-2: each declared path goes by its flag, not by its form. The exact path `/feeds` takes only
+    /// itself; the path `/files.d` (a dot, no flag) takes itself and the paths below it.
+    #[test]
+    fn an_exact_path_takes_only_itself() {
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("feeds".to_string(), RustRoute::Active(axum::Router::new()))])),
+            top_level: Arc::new(DeclaredPath::of("feeds", &FEEDS)),
+            ..Default::default()
+        };
+        for (path, owner) in [
+            ("/feeds", Some("feeds")),
+            ("/feeds/news", None),
+            ("/feedsx", None),
+            ("/files.d", Some("feeds")),
+            ("/files.d/x", Some("feeds")),
+            ("/files.dx", None),
+        ] {
+            assert_eq!(routes.top_level_owner(path), owner, "{path}");
+            assert_eq!(routes.top_level(path).is_some(), owner.is_some(), "{path}");
+        }
+    }
+
+    /// The start check of the paths (ruling 62 of plan mail-2): an exact path overlaps another path only when that path is
+    /// equal to it, or takes the paths below it and lies above it. The twins: a path below an exact path, and an exact
+    /// path above a path, are no conflict.
+    #[tokio::test]
+    async fn an_exact_path_overlaps_only_itself_and_the_paths_above_it() {
+        for (pair, conflict) in [
+            ([&FEEDS, &FEEDS_BELOW], false),
+            ([&FEEDS_ABOVE, &FEEDS_UNDER], false),
+            ([&FEEDS, &FEEDS_TOO], true),
+            ([&FEEDS, &FILES_BELOW], true),
+        ] {
+            let (_dir, app) = app_with(&pair).await;
+            let names = (pair[0].name, pair[1].name);
+            match check_paths(&app) {
+                Ok(()) => assert!(!conflict, "{names:?} must be a conflict"),
+                Err(error) => assert!(conflict && format!("{error:#}").contains("path_conflict"), "{names:?}: {error:#}"),
+            }
+        }
+    }
+
     /// A caller source whose throttle refuses each request (429), as a client that is over the limit of 1c.
     struct Throttled;
 
@@ -1705,7 +1790,7 @@ mod tests {
 
         let routes = RustRoutes {
             by_name: Arc::new(BTreeMap::from([("crm".to_string(), RustRoute::Active(axum::Router::new()))])),
-            top_level: Arc::new(vec![("/hook".to_string(), "crm".to_string())]),
+            top_level: Arc::new(DeclaredPath::of("crm", &decl("crm", &["/hook"]))),
             ..Default::default()
         };
         let source: RoutesSource = Arc::new(move || routes.clone());
@@ -2052,7 +2137,7 @@ mod tests {
     async fn a_declared_path_is_matched_and_given_without_dot_segments() {
         let routes = RustRoutes {
             by_name: Arc::new(BTreeMap::from([("echo".to_string(), RustRoute::Active(echo_router()))])),
-            top_level: Arc::new(vec![("/drive".to_string(), "echo".to_string())]),
+            top_level: Arc::new(DeclaredPath::of("echo", &decl("echo", &["/drive"]))),
             ..Default::default()
         };
         let top = TopLevel::new(Arc::new(move || routes.clone()), Arc::new(routes_http::NoCallers), PlainHttpPeers::loopback_only());

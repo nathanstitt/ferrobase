@@ -95,8 +95,12 @@ pub struct PackageDecl {
     pub required: &'static [&'static str],
     /// The listener names; `compile_rust` copies them to `capabilities.listen`.
     pub listeners: &'static [ListenerDecl],
-    /// Such as `/.well-known/caldav` (ruling 13).
+    /// Such as `/.well-known/caldav` (ruling 13). A request goes to the package when its path is one of these paths or is
+    /// below one, except for a path of `exact_paths`.
     pub top_level_paths: &'static [&'static str],
+    /// The paths of `top_level_paths` that take only themselves, such as `/mail/config-v1.1.xml` (ruling 62 of plan
+    /// mail-2): a path below one goes to the app.
+    pub exact_paths: &'static [&'static str],
     /// For the operator's view (spec 16.4); no grant.
     pub capabilities: CapabilitiesDecl,
     /// True when `RustPackage::seed` gives a seed (plan 4d, ruling 24). The decl says it because the binary reads it before
@@ -542,6 +546,15 @@ fn check_paths(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
         }
         if !seen.insert(*path) {
             return Err(fail(format!("\"{}\" is given two times", clip(path))));
+        }
+    }
+    let mut exact = BTreeSet::new();
+    for path in decl.exact_paths {
+        if !seen.contains(path) {
+            return Err(ctx.err("manifest_path", "exactPaths", format!("\"{}\" is not in topLevelPaths", clip(path))));
+        }
+        if !exact.insert(*path) {
+            return Err(ctx.err("manifest_path", "exactPaths", format!("\"{}\" is given two times", clip(path))));
         }
     }
     Ok(())

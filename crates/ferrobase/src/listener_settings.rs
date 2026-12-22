@@ -931,6 +931,7 @@ mod tests {
             ListenerDecl { name: "secure", port: 7071, tls: ListenerTls::StartTls },
         ],
         top_level_paths: &[],
+        exact_paths: &[],
         capabilities: CapabilitiesDecl { fetch: &[], sql: false },
         has_seed: false,
         client: None,

@@ -234,6 +234,11 @@ fn the_decl_compiles() {
             "/Autodiscover/Autodiscover.xml"
         ])
     );
+    // Ruling 62: each path that names one file takes only itself; `/.well-known/autoconfig` takes the paths below it.
+    assert_eq!(
+        set(DECL.exact_paths.iter().copied()),
+        set(["/.well-known/mta-sts.txt", "/mail/config-v1.1.xml", "/autodiscover/autodiscover.xml", "/Autodiscover/Autodiscover.xml"])
+    );
     assert_eq!(
         set(DECL.private_tables.iter().copied()),
         set([

@@ -15,7 +15,7 @@ use ferrobase_packages::shared_path::{SharedPath, SharedPredicate};
 
 use crate::dev::native::{is_bundle_path, is_refused_path};
 use crate::http::CORE_PATH_PREFIXES;
-use crate::rust_runtime::{RustRoutes, overlaps};
+use crate::rust_runtime::{DeclaredPath, RustRoutes, overlaps, overlaps_declared};
 
 /// One accepted claim.
 #[derive(Clone)]
@@ -186,8 +186,8 @@ impl ClaimCache {
     }
 }
 
-/// The claims of each claimer, in order, checked against `declared` (path, package).
-fn compute(claimers: &Claimers, declared: &[(String, String)], pool: &PackagePool) -> ClaimTable {
+/// The claims of each claimer, in order, checked against `declared`.
+fn compute(claimers: &Claimers, declared: &[DeclaredPath], pool: &PackagePool) -> ClaimTable {
     let mut claims = Vec::new();
     for (package, rust) in claimers {
         // `claimed_paths` is package code that runs on the path of a request: a panic is caught, logged, and gives no claim.
@@ -200,8 +200,7 @@ fn compute(claimers: &Claimers, declared: &[(String, String)], pool: &PackagePoo
             ),
         }
     }
-    let declared: Vec<(String, String)> = declared.iter().map(|(path, package)| (package.clone(), path.clone())).collect();
-    check_claims(&declared, claims)
+    check_claims(declared, claims)
 }
 
 /// The check of ruling 5. `declared` is each declared top-level path with its package. `claims` is each claim with its
@@ -211,7 +210,7 @@ fn compute(claimers: &Claimers, declared: &[(String, String)], pool: &PackagePoo
 /// earlier claim. A declared path comes before a core path because the core prefix `/.well-known/acme-challenge` lies below
 /// `/.well-known`, which a package may also have a declared path below.
 #[must_use]
-pub(crate) fn check_claims(declared: &[(String, String)], claims: Vec<(String, SharedPath)>) -> ClaimTable {
+pub(crate) fn check_claims(declared: &[DeclaredPath], claims: Vec<(String, SharedPath)>) -> ClaimTable {
     let mut table = ClaimTable { accepted: Vec::new(), refused: Vec::new() };
     for (package, shared) in claims {
         match refusal_of(&shared.path, declared, &table.accepted) {
@@ -222,11 +221,12 @@ pub(crate) fn check_claims(declared: &[(String, String)], claims: Vec<(String, S
     table
 }
 
-fn refusal_of(path: &str, declared: &[(String, String)], accepted: &[Claim]) -> Option<ClaimRefusal> {
+fn refusal_of(path: &str, declared: &[DeclaredPath], accepted: &[Claim]) -> Option<ClaimRefusal> {
     if !is_top_level_path(path) {
         return Some(ClaimRefusal::NotTopLevel);
     }
-    if declared.iter().any(|(_, other)| overlaps(path, other)) {
+    // A claim takes the paths below it; a declared exact path takes only itself.
+    if declared.iter().any(|other| overlaps_declared(path, false, &other.path, other.exact)) {
         return Some(ClaimRefusal::Declared);
     }
     if CORE_PATH_PREFIXES.iter().any(|prefix| overlaps(path, prefix)) {
@@ -254,8 +254,12 @@ mod tests {
         SharedPath { path: path.to_string(), predicate: Arc::new(|_, _| true) }
     }
 
-    fn declared() -> Vec<(String, String)> {
-        vec![("dav".to_string(), "/dav".to_string()), ("other".to_string(), "/.well-known/caldav".to_string())]
+    fn path(package: &str, path: &str) -> DeclaredPath {
+        DeclaredPath { path: path.to_string(), package: package.to_string(), exact: false }
+    }
+
+    fn declared() -> Vec<DeclaredPath> {
+        vec![path("dav", "/dav"), path("other", "/.well-known/caldav")]
     }
 
     fn refusals(table: &ClaimTable) -> Vec<(&str, &str, ClaimRefusal)> {
@@ -299,7 +303,7 @@ mod tests {
     // `/.well-known/acme-challenge` below it, so it is a core path (the core check must see a path above a core prefix).
     #[test]
     fn a_path_above_a_core_path_is_refused() {
-        let declared = vec![("dav".to_string(), "/dav".to_string())];
+        let declared = vec![path("dav", "/dav")];
         let table = check_claims(&declared, vec![("dav".to_string(), claim("/.well-known"))]);
         assert!(table.accepted.is_empty(), "/.well-known is accepted");
         assert_eq!(refusals(&table), vec![("dav", "/.well-known", ClaimRefusal::Core)]);

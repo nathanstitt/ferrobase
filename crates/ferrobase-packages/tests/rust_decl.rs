@@ -45,6 +45,7 @@ const GOOD: PackageDecl = PackageDecl {
     required: &["token"],
     listeners: &[ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None }],
     top_level_paths: &["/.well-known/demo"],
+    exact_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,
@@ -344,6 +345,13 @@ fn each_field_has_its_code() {
         ("path with ..", PackageDecl { top_level_paths: &["/x/../y"], ..GOOD }, "manifest_path", "topLevelPaths"),
         ("path with a trailing slash", PackageDecl { top_level_paths: &["/x/"], ..GOOD }, "manifest_path", "topLevelPaths"),
         ("path twice", PackageDecl { top_level_paths: &["/x", "/x"], ..GOOD }, "manifest_path", "topLevelPaths"),
+        ("exact path not declared", PackageDecl { exact_paths: &["/x"], ..GOOD }, "manifest_path", "exactPaths"),
+        (
+            "exact path twice",
+            PackageDecl { exact_paths: &["/.well-known/demo", "/.well-known/demo"], ..GOOD },
+            "manifest_path",
+            "exactPaths",
+        ),
         (
             "migration name",
             PackageDecl { migrations: &[EmbeddedMigration { name: "1_init.sql", sql: HEADER }], ..GOOD },
@@ -607,6 +615,8 @@ fn a_key_below_another_key_is_refused() {
 fn an_upper_case_path_is_a_path() {
     let manifest = compile_rust(&PackageDecl { top_level_paths: &["/Autodiscover/Autodiscover.xml"], ..GOOD }).expect("compiles");
     assert_eq!(manifest.name, "demo");
+    // The twin of the two `exactPaths` refusals: a declared path that is exact one time.
+    compile_rust(&PackageDecl { exact_paths: &["/.well-known/demo"], ..GOOD }).expect("an exact path that is declared compiles");
     static CASES: [([&str; 1], [&str; 1]); 3] = [(["/a b"], ["/a-b"]), (["/x/"], ["/x"]), (["/../x"], ["/x/.y"])];
     for (bad, twin) in &CASES {
         let error = refused(&PackageDecl { top_level_paths: bad, ..GOOD });

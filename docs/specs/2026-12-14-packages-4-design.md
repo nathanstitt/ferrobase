@@ -381,6 +381,7 @@ pub struct PackageDecl {
     pub required: &'static [&'static str],              // keys that make it active
     pub listeners: &'static [ListenerDecl],             // names; the core binds them
     pub top_level_paths: &'static [&'static str],       // such as `/.well-known/caldav`
+    pub exact_paths: &'static [&'static str],           // of `top_level_paths`; each takes only itself (plan mail-2, ruling 62)
     pub capabilities: Capabilities,                     // for the operator's view (section 16.4)
 }
 

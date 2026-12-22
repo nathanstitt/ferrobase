@@ -175,6 +175,8 @@ pub const DECL: PackageDecl = PackageDecl {
         "/autodiscover/autodiscover.xml",
         "/Autodiscover/Autodiscover.xml",
     ],
+    // Each path that names one file takes only itself; the paths below it go to the app (ruling 62).
+    exact_paths: &["/.well-known/mta-sts.txt", "/mail/config-v1.1.xml", "/autodiscover/autodiscover.xml", "/Autodiscover/Autodiscover.xml"],
     capabilities: CapabilitiesDecl { fetch: &["*"], sql: false },
     has_seed: true,
     client: None,

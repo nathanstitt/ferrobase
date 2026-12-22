@@ -118,6 +118,7 @@ pub const DECL: PackageDecl = PackageDecl {
         ListenerDecl { name: "secure", port: 7071, tls: ListenerTls::StartTls },
     ],
     top_level_paths: &["/.well-known/fbtest"],
+    exact_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: true,
     // The nine test files that install `fbtest` need no companion (ruling 40 of plan 4e): `fbclient` has the client part.
@@ -149,6 +150,7 @@ pub const PUT_PROBE_DECL: PackageDecl = PackageDecl {
     required: &[],
     listeners: &[],
     top_level_paths: &[],
+    exact_paths: &[],
     // Said here, not only inherited: each probe that copies this decl with `..` must have no client part (ruling 40).
     client: None,
     // A probe has no private table, so it has no wrapped table.

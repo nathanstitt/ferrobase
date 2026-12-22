@@ -993,6 +993,7 @@ mod tests {
         required: &[],
         listeners: &[],
         top_level_paths: &[],
+        exact_paths: &[],
         has_seed: false,
         wrapped_tables: &[],
         ..ferrobase_pkg_fbtest::DECL
