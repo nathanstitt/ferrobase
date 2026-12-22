@@ -885,6 +885,11 @@ fn the_session_route_takes_an_email_only() {
     server.end_stdin();
 }
 
+/// The `day` and the `startMs` of the `seed` of a ready line.
+fn day_of(ready: &Value) -> Value {
+    json!({ "day": ready["seed"]["day"], "startMs": ready["seed"]["startMs"] })
+}
+
 /// T5: the ready line of a start that seeds has `seed.day` and `seed.startMs`: the day of `seed.clock` and its noon in UTC.
 /// With no `seed.clock` it is the fixed start, `2026-01-01` at midnight.
 #[test]
@@ -892,23 +897,26 @@ fn the_ready_line_has_the_day_of_the_seed() {
     let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let stderr = Stdio::from(std::fs::File::create(logs.path().join("day.log")).unwrap());
     let mut day = start_test_server_with(app.path(), seeded_web(), tmp.path(), &[("FERROBASE_SEED_CLOCK", "2026-03-15")], &[], stderr);
-    assert_eq!(day.ready["seed"], json!({ "day": "2026-03-15", "startMs": 1_773_576_000_000_i64 }), "{}", day.ready);
+    assert_eq!(day_of(&day.ready), json!({ "day": "2026-03-15", "startMs": 1_773_576_000_000_i64 }), "{}", day.ready);
     day.end_stdin();
     let mut fixed = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("fixed.log"));
-    assert_eq!(fixed.ready["seed"], json!({ "day": "2026-01-01", "startMs": 1_767_225_600_000_i64 }), "{}", fixed.ready);
+    assert_eq!(day_of(&fixed.ready), json!({ "day": "2026-01-01", "startMs": 1_767_225_600_000_i64 }), "{}", fixed.ready);
     fixed.end_stdin();
 }
 
-/// T5b: the other input of `seed.clock` of `test-server` (it has no `--set`, no configuration file and no `.env`, as its data
-/// directory is new): `ferrobase.seed.clock` of the app's `package.json`.
+/// T5b: the other inputs of `seed.clock` of `test-server` (it has no configuration file and no `.env`, as its data directory
+/// is new): `ferrobase.seed.clock` of the app's `package.json`, and `--set` (ruling 6), which wins over it.
 #[test]
 fn the_package_json_gives_the_day_of_the_seed() {
     let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     common::seed::set_package_clock(app.path(), common::seed::CLOCK_DAY);
     let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("package.log"));
     let want = json!({ "day": common::seed::CLOCK_DAY, "startMs": common::seed::CLOCK_DAY_NOON_MS });
-    assert_eq!(server.ready["seed"], want, "{}", server.ready);
+    assert_eq!(day_of(&server.ready), want, "{}", server.ready);
     server.end_stdin();
+    let mut set = start_seeded(app.path(), tmp.path(), &["--set", "seed.clock=2026-04-01"], &logs.path().join("set.log"));
+    assert_eq!(set.ready["seed"]["day"], "2026-04-01", "{}", set.ready);
+    set.end_stdin();
 }
 
 /// T6: a `seed.clock` that is no day stops the start: the exit status is not 0 and stderr names the key.
@@ -1042,7 +1050,7 @@ fn a_reset_goes_back_to_the_seed_snapshot_under_the_same_url() {
     server.control("/_test/clock", &json!({"advanceMs": 86_400_000}));
 
     let (status, answer) = reset_of(&server);
-    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    assert_eq!((status, &answer["seed"]), (200, &server.ready["seed"]), "{answer}");
 
     let closed = rt.block_on(socket.read_close());
     assert_eq!(closed.map(|(code, _)| code), Some(1012), "the open socket of the old instance closes with 1012");
@@ -1086,8 +1094,10 @@ fn two_resets_at_once_both_answer_and_a_request_during_a_reset_waits_for_the_new
         assert_eq!(closed.map(|(code, _)| code), Some(1012), "the close of the old instance has begun");
         let during = answer_of(ureq::get(&format!("{}/api/notes/mark/gate-x1", server.url)).call());
         assert_eq!(during, (200, json!({"value": null})), "the request waits and answers from a new instance");
-        assert_eq!(first.join().unwrap(), (200, json!({})));
-        assert_eq!(second.join().unwrap(), (200, json!({})));
+        for (status, answer) in [first.join().unwrap(), second.join().unwrap()] {
+            assert_eq!(status, 200, "{answer}");
+            setup_token_in(&answer);
+        }
     });
     assert_eq!(server.get("/api/notes/mark/gate-x1")["value"], Value::Null);
     let now = now_of(&server);
@@ -1122,7 +1132,8 @@ fn a_reset_during_the_stop_ends_in_order_and_leaves_no_data_directory() {
     assert!(entries_of(tmp.path()).is_empty(), "no data directory is left: {:?}", entries_of(tmp.path()));
     let (status, body) = reset.join().unwrap();
     if status.is_some() {
-        assert_eq!((status, body.as_str()), (Some(200), "{}"), "the reset ended before the close, never with a failure");
+        assert_eq!(status, Some(200), "the reset ended before the close, never with a failure: {body}");
+        setup_token_in(&serde_json::from_str(&body).unwrap());
     }
 }
 
@@ -1157,6 +1168,132 @@ fn the_reset_route_is_behind_the_control_guard() {
         answer_of(ureq::post(&url).set("Content-Type", "application/json").set("Host", "evil.example").send_string("{}"));
     assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
     assert_eq!(server.get("/api/notes/ping")["pong"], true);
+}
+
+/// R21 (`POST /api/auth/setup`) with `token`: the status and the answer.
+fn setup_with(server: &TestServer, token: &str) -> (u16, Value) {
+    let body = json!({"token": token, "id": ferrobase_sync::test_support::test_id("first root"), "email": "root@example.test", "name": "Root", "password": "Correct-Horse-Battery-9-Staple"});
+    answer_of(ureq::post(&format!("{}/api/auth/setup", server.url)).set("Content-Type", "application/json").send_string(&body.to_string()))
+}
+
+/// The keys of a JSON object, as a set.
+fn keys_of(value: &Value) -> std::collections::BTreeSet<String> {
+    value.as_object().unwrap_or_else(|| panic!("not an object: {value}")).keys().cloned().collect()
+}
+
+/// The setup token of a ready line or of a reset answer: the bare token, never a link.
+fn setup_token_in(value: &Value) -> String {
+    let token = value["setupToken"].as_str().unwrap_or_else(|| panic!("no setupToken: {value}")).to_string();
+    assert!(token.starts_with("fb_setup_") && !token.contains('/'), "the bare token: {token}");
+    token
+}
+
+/// `HANG_GUARD` in ms.
+fn hang_guard_ms() -> i64 {
+    i64::try_from(HANG_GUARD.as_millis()).unwrap()
+}
+
+/// Task 3 of plan test-e2e (rulings 4, 5, 7): the ready line of a seeded test server has `seed` with `env`, `key`, `day`
+/// and `startMs` (the key is the snapshot in the cache), and the setup token of a seed with no superuser, which R21 takes.
+/// The clock starts at `seed.startMs`. A reset answers the same `seed` and a new setup token (the old one is refused). The
+/// token is never on stderr (ruling 5: test-server gives it on stdout only).
+#[test]
+fn the_ready_line_and_the_reset_answer_carry_the_seed_and_the_setup_token() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let log = logs.path().join("one.log");
+    let mut server = start_seeded(app.path(), tmp.path(), &[], &log);
+    let seed = server.ready["seed"].clone();
+    let want: std::collections::BTreeSet<String> = ["day", "startMs", "env", "key"].into_iter().map(String::from).collect();
+    assert_eq!(keys_of(&seed), want, "{seed}");
+    assert_eq!(seed["env"], "test", "{seed}");
+    let key = seed["key"].as_str().unwrap();
+    assert!(app.path().join(".ferrobase/cache/seed").join(key).is_dir(), "the key {key} names the snapshot in the cache");
+    let start_ms = seed["startMs"].as_i64().unwrap();
+    let now = now_of(&server);
+    assert!(now >= start_ms && now < start_ms + hang_guard_ms(), "the clock {now} starts at the seed start {start_ms}");
+    let first = setup_token_in(&server.ready);
+
+    let (status, answer) = reset_of(&server);
+    assert_eq!(status, 200, "{answer}");
+    let want: std::collections::BTreeSet<String> = ["seed", "setupToken"].into_iter().map(String::from).collect();
+    assert_eq!(keys_of(&answer), want, "{answer}");
+    assert_eq!(answer["seed"], seed, "the reset answers the seed of the ready line");
+    let again = setup_token_in(&answer);
+    assert_ne!(again, first, "a new instance has a new setup token");
+    let (status, refused) = setup_with(&server, &first);
+    assert_eq!((status, &refused["error"]["code"]), (400, &json!("invalid_token")), "the token of the old instance: {refused}");
+    let (status, made) = setup_with(&server, &again);
+    assert_eq!(status, 200, "R21 takes the token of the reset answer: {made}");
+    assert_eq!(made["user"]["superuser"], true, "{made}");
+
+    let status = server.end_stdin();
+    assert!(status.success(), "{status}");
+    let text = read_log(&log);
+    for token in [&first, &again] {
+        assert!(!text.contains(&token["fb_setup_".len()..]), "a setup token is on stderr: {text}");
+    }
+}
+
+/// Ruling 6a: `--set` of a link template with a leading `{origin}` gives the links of the test server's own origin, which is
+/// the origin of `http.publicUrl` (the issuer of its access tokens). With `auth.urls.setup` set, the ready line has the bare
+/// setup token, not the link, and R21 takes it.
+#[test]
+fn set_with_the_origin_token_gives_links_on_the_port_of_the_test_server() {
+    let harness = harness();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let more = ["--set", "auth.urls.invite={origin}/invite#token={token}", "--set", "auth.urls.setup={origin}/setup#token={token}"];
+    let server = start_test_server_with(&harness.app, &harness.web, tmp.path(), &[], &more, Stdio::inherit());
+    let setup = setup_token_in(&server.ready);
+    let (status, made) = setup_with(&server, &setup);
+    assert_eq!(status, 200, "{made}");
+
+    let (status, admin) = post_user(&server, "{\"role\":\"admin\",\"superuser\":true}");
+    assert_eq!(status, 200, "{admin}");
+    let token = admin["token"].as_str().unwrap();
+    let claims = token.split('.').nth(1).unwrap_or_else(|| panic!("not a JWT: {token}"));
+    let claims: Value = serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(claims.as_bytes()).unwrap()).unwrap();
+    assert_eq!(claims["iss"], server.url.as_str(), "the origin of http.publicUrl is the URL of the ready line");
+
+    let body = json!({"id": ferrobase_sync::test_support::test_id("invited"), "email": "invited@example.test", "role": "member", "sendMail": true});
+    let (status, invited) = answer_of(
+        ureq::post(&format!("{}/api/auth/admin/users", server.url))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string()),
+    );
+    assert_eq!(status, 200, "{invited}");
+    let link = invited["invite"]["link"].as_str().unwrap_or_else(|| panic!("no link: {invited}"));
+    let prefix = format!("{}/invite#token=fb_invite_", server.url);
+    assert!(link.starts_with(&prefix), "{link} is not on {prefix}");
+}
+
+/// Rulings 6 and 6a: a link template of another origin stops the start (`Template::parse` is unchanged), and `--set` of a
+/// key that test-server owns (`mail.*`, `push.*`, `tls.*`, `http.publicUrl`, `listeners.*`) is refused with
+/// `invalid_config` and the key.
+#[test]
+fn set_refuses_a_link_of_another_origin_and_the_keys_that_test_server_owns() {
+    let harness = harness();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let start = |set: &str| {
+        let mut command = ferrobase(&["test-server", "--app", harness.app.to_str().unwrap(), "--prebuilt", harness.web.to_str().unwrap()]);
+        command.args(["--set", set]).env("TMPDIR", tmp.path()).stdin(Stdio::null());
+        let output = exit_output(&mut command);
+        assert!(!output.status.success(), "{set}: {:?}", output.status);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let stderr = start("auth.urls.invite=https://other.example/x#t={token}");
+    assert!(stderr.contains("auth.urls.invite") && stderr.contains("origin of the public URL"), "{stderr}");
+    for (set, key) in [
+        ("mail.transport=smtp", "mail.transport"),
+        ("push.transport=capture", "push.transport"),
+        ("tls.mode=acme", "tls.mode"),
+        ("http.publicUrl=http://127.0.0.1:1", "http.publicUrl"),
+        ("listeners.bind=notes.hello=127.0.0.1:1/plain", "listeners.bind"),
+    ] {
+        let stderr = start(set);
+        assert!(stderr.contains("invalid_config") && stderr.contains(key) && stderr.contains("test-server"), "{set}: {stderr}");
+    }
+    assert!(entries_of(tmp.path()).is_empty(), "a refused start leaves no data directory");
 }
 
 /// `serve` has no `/_test/reset`: its static-file fallback answers a POST with 405, as for the other control routes.

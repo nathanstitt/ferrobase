@@ -376,3 +376,28 @@ export default defineSeed(async (ctx) => {
 `server.signInAs(email)` gives `{ id, token, fetch }` for a user that exists, with no password. It is for tests that run in Node. A native e2e test signs in with the password of the seed through the sign-in screen of the app. See "Seed data" in the main README.
 
 The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address. `serve` and `dev` have no control route. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
+
+`server.seed` is `{ day, startMs, env, key }` for an app that has a seed: the UTC day and the start of the seed clock, the seed environment, and the key of the snapshot. `server.setupToken` is the setup token while no user is a superuser: `POST /api/auth/setup` with it makes the first superuser. It is the bare token, also when `auth.urls.setup` is set.
+
+`server.reset()` puts the server back at its start under the same URL: the seed snapshot (or an empty database), and a new setup token. Open sync sockets close with 1012. It gives `{ seed, setupToken }` of the new database, and `server.seed` and `server.setupToken` give them from then on:
+
+```ts
+afterEach(async () => {
+    await server.reset()
+})
+```
+
+`settings` gives settings to the server, each one as `--set <key>=<value>`. The server sets `mail.*`, `push.*`, `tls.*`, `http.publicUrl` and `listeners.*` itself, and refuses them. A link template must have the origin of the server, and its port is not known before the start. Write `{origin}` at the start of the template, and the server puts in `http://127.0.0.1:<port>`. This works in `auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup` and `oauthReturn`:
+
+```ts
+const server = await startServer({ app, settings: { 'auth.urls.invite': '{origin}/invite#token={token}' } })
+// The invite mail has the link http://127.0.0.1:<port>/invite#token=fb_invite_…
+```
+
+The clocks:
+
+- At the start and at each reset, the clock of the server is at `server.seed.startMs`. With no seed, it is at the real time. Rows that the seed wrote through the auth service (users, sessions) have the real time of the make of the snapshot, which is later than `startMs`.
+- A snapshot with `seed.clock` `fixed` keeps its day for ever. With `today`, the day is in the key, so a new day makes a new snapshot.
+- Auth stays on the real clock, so the expiry of a token agrees with the clock of a browser that the test does not change.
+- `server.clock.now()` gives the time of the server. The harness does not change the clock of the browser. A test that needs the browser to agree with the server sets it: `page.clock.setSystemTime(await server.clock.now())`. The token refresh of the client then reads the moved time too.
+- Files stay on the clock of the server. A test that mixes the "today" of the server and of the browser must set the browser clock.

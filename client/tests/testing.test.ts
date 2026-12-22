@@ -176,20 +176,52 @@ it('ready_line_listeners_are_read', async () => {
     await quiet.stop()
 })
 
-// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock); a line with no seed (an app with
-// no seed) gives `undefined`, and a seed of another shape is refused.
+// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock, the environment and the key of
+// the snapshot), and its `setupToken` is `server.setupToken`; a line with neither (an app with no seed, a superuser exists)
+// gives `undefined`, and a seed of another shape is refused.
 it('ready_line_seed_is_read', async () => {
-    const ready = '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":1773576000000}}'
+    const ready =
+        '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":1773576000000,"env":"test","key":"k1"},"setupToken":"fb_setup_x"}'
     const seeded = await startServer({ app, binary: readyStub('seeded-server.sh', ready) })
-    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000 })
+    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000, env: 'test', key: 'k1' })
+    expect(seeded.setupToken).toBe('fb_setup_x')
     await seeded.stop()
     const plain = await startServer({ app, binary: readyStub('plain-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}') })
     expect(plain.seed).toBeUndefined()
+    expect(plain.setupToken).toBeUndefined()
     await plain.stop()
-    const bad = readyStub('bad-seed-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":"1"}}')
+    const bad = readyStub('bad-seed-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":"1","env":"test","key":"k1"}}')
     await expect(startServer({ app, binary: bad })).rejects.toThrow(/seed/)
-    const badDay = readyStub('bad-day-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-3-15","startMs":1773576000000}}')
+    const badDay = readyStub('bad-day-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-3-15","startMs":1773576000000,"env":"test","key":"k1"}}')
     await expect(startServer({ app, binary: badDay })).rejects.toThrow(/seed/)
+    const noKey = readyStub('no-key-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":1773576000000,"env":"test"}}')
+    await expect(startServer({ app, binary: noKey })).rejects.toThrow(/seed/)
+})
+
+// Task 3 of plan test-e2e: `settings` reach the server as `--set` (a link template with `{origin}` is valid only when the
+// server replaced it with its own origin), `setupToken` makes the first superuser, `clock.now()` reads the clock, and
+// `reset()` gives a new setup token (which `setupToken` gives from then on) and puts the clock back to the real time.
+it('settings, setupToken, clock.now and reset', async () => {
+    const server = await startServer({ app, prebuilt: web, binary, settings: { 'auth.urls.setup': '{origin}/setup#token={token}' } })
+    started.push(server)
+    const first = server.setupToken
+    expect(first).toMatch(/^fb_setup_[A-Za-z0-9_-]+$/)
+    const before = await server.clock.now()
+    const moved = await server.clock.advance(86_400_000)
+    expect(moved).toBeGreaterThanOrEqual(before + 86_400_000)
+    expect(await server.clock.now()).toBeGreaterThanOrEqual(moved)
+    const answer = await server.reset()
+    expect(answer.seed).toBeUndefined()
+    expect(answer.setupToken).toMatch(/^fb_setup_/)
+    expect(answer.setupToken).not.toBe(first)
+    expect(server.setupToken).toBe(answer.setupToken)
+    expect(await server.clock.now()).toBeLessThan(moved)
+    const made = await server.fetch('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: server.setupToken, id: '01JFZ9Q7X8K2M3N4P5R6S7T8V9', email: 'root@example.test', name: 'Root', password: 'Correct-Horse-Battery-9-Staple' }),
+    })
+    expect(made.status, await made.clone().text()).toBe(200)
 })
 
 // A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.

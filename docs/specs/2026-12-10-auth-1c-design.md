@@ -689,6 +689,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 ### 16.2 First-run setup (D20)
 
 - At each start, while no user has `superuser` true, the server makes a new setup token and writes it to stderr directly, not through the logger, so it is not in Sentry and not in the log database. It writes the link of `auth.urls.setup` when the app set that template, else the bare token.
+- **`ferrobase test-server` only (owner answer, 2026-12-22; plan test-e2e, ruling 5).** test-server writes no setup line to stderr. It puts the bare token (also when `auth.urls.setup` is set) in its ready line on stdout, as `setupToken`, and in the answer of `/_test/reset` for the new database. Its stdout is the pipe of the test that started it, and `/_test/reset` is behind the control guard; the token is the token of a temporary database that test-server makes and removes. `serve` and `dev` are unchanged: stderr only.
 - R1 has `setupRequired: true` in this state.
 - R21 with the token makes the first user: `superuser` true, the role `auth.firstRole`, the password from the body. The write checks "no superuser exists" inside its transaction, so two requests cannot both pass. The user is signed in.
 - 5 wrong tokens from one client address lock R21 for that address for 10 minutes (class S; the address of section 4, /32 or /64 for IPv6). The check comes before the compare, so a locked address tests no token. After the first superuser, R21 answers `not_found` and the server makes no setup token.

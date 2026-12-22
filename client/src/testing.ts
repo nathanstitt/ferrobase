@@ -14,11 +14,24 @@ export interface TestServer {
      */
     readonly listeners: Readonly<Record<string, ListenerAddress>>
     /**
-     * The start of the seed clock, when the app has a seed (else `undefined`): `day` is its UTC day `YYYY-MM-DD` and
-     * `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day; midnight of
-     * `2026-01-01` for `fixed`). A test anchors its expected dates on it.
+     * The seed of the server, when the app has a seed (else `undefined`): `day` is the UTC day `YYYY-MM-DD` of the seed
+     * clock and `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day;
+     * midnight of `2026-01-01` for `fixed`); `env` is the seed environment and `key` the key of the snapshot. The clock of
+     * the server starts at `startMs`. A test anchors its expected dates on it.
      */
     readonly seed?: SeedStart
+    /**
+     * The setup token of the server while no user is a superuser (else `undefined`): `POST /api/auth/setup` with it makes
+     * the first superuser. It is the bare token, also when `auth.urls.setup` is set. After `reset()` it is the token of the
+     * new database.
+     */
+    readonly setupToken?: string
+    /**
+     * Puts the server back at its start under the same URL: the seed snapshot (or an empty database), the clock at the seed
+     * start (or the real time), a new setup token. Open sync sockets close with 1012. The result is the seed and the setup
+     * token of the new database, which `seed` and `setupToken` give from then on.
+     */
+    reset(): Promise<ResetAnswer>
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
@@ -32,6 +45,11 @@ export interface TestServer {
     readonly clock: {
         /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
         advance(ms: number): Promise<number>
+        /**
+         * The time of the server now, in ms since the Unix epoch. The browser clock does not follow it: a test that needs
+         * the browser to agree calls `page.clock.setSystemTime(await server.clock.now())`.
+         */
+        now(): Promise<number>
     }
     /**
      * Makes a user (a role of `options.role`, `member` when absent) and a session of it, with the code of the auth service,
@@ -60,6 +78,14 @@ export interface ListenerAddress {
 export interface SeedStart {
     readonly day: string
     readonly startMs: number
+    readonly env: string
+    readonly key: string
+}
+
+/** What `TestServer.reset` gives: the seed and the setup token of the new database, as the ready line has them. */
+export interface ResetAnswer {
+    readonly seed?: SeedStart
+    readonly setupToken?: string
 }
 
 /** A user that `TestServer.signIn` made. */
@@ -115,8 +141,8 @@ function listenersOf(event: object): Record<string, ListenerAddress> {
 }
 
 /**
- * The `seed` of a ready line (`"seed": {"day": "YYYY-MM-DD", "startMs": ms}`), or `undefined` when the line has none. A
- * value of another shape throws: the harness does not guess the day of a seed.
+ * The `seed` of a ready line or of a reset answer (`"seed": {"day": "YYYY-MM-DD", "startMs": ms, "env": name, "key":
+ * key}`), or `undefined` when it has none. A value of another shape throws: the harness does not guess the day of a seed.
  */
 function seedOf(event: object): SeedStart | undefined {
     if (!('seed' in event) || event.seed === undefined) return undefined
@@ -129,11 +155,22 @@ function seedOf(event: object): SeedStart | undefined {
         !/^\d{4}-\d{2}-\d{2}$/.test(given.day) ||
         !('startMs' in given) ||
         typeof given.startMs !== 'number' ||
-        !Number.isSafeInteger(given.startMs)
+        !Number.isSafeInteger(given.startMs) ||
+        !('env' in given) ||
+        typeof given.env !== 'string' ||
+        !('key' in given) ||
+        typeof given.key !== 'string'
     ) {
-        throw new Error(`the ready line has a seed that is not {day, startMs}: ${JSON.stringify(given)}`)
+        throw new Error(`the seed is not {day, startMs, env, key}: ${JSON.stringify(given)}`)
     }
-    return { day: given.day, startMs: given.startMs }
+    return { day: given.day, startMs: given.startMs, env: given.env, key: given.key }
+}
+
+/** The `setupToken` of a ready line or of a reset answer, or `undefined` when it has none; another value throws. */
+function setupTokenOf(event: object): string | undefined {
+    if (!('setupToken' in event) || event.setupToken === undefined) return undefined
+    if (typeof event.setupToken !== 'string') throw new Error(`the setupToken is not a text: ${JSON.stringify(event.setupToken)}`)
+    return event.setupToken
 }
 
 /** What `launch` gives once the child printed its ready line. */
@@ -142,6 +179,7 @@ interface Launched {
     url: string
     listeners: Record<string, ListenerAddress>
     seed: SeedStart | undefined
+    setupToken: string | undefined
     exited: Promise<Exit>
     stderr: () => string
 }
@@ -185,15 +223,17 @@ function launch(binary: string, args: string[]): Promise<Launched> {
             if (!isReady(event)) return
             let listeners: Record<string, ListenerAddress>
             let seed: SeedStart | undefined
+            let setupToken: string | undefined
             try {
                 listeners = listenersOf(event)
                 seed = seedOf(event)
+                setupToken = setupTokenOf(event)
             } catch (error) {
                 child.kill('SIGTERM')
                 rejectStart(error)
                 return
             }
-            resolveStart({ child, url: event.url, listeners, seed, exited, stderr: () => stderr })
+            resolveStart({ child, url: event.url, listeners, seed, setupToken, exited, stderr: () => stderr })
         })
     })
 }
@@ -235,18 +275,49 @@ async function control(url: string, path: string, body: unknown): Promise<unknow
  * Starts `ferrobase test-server` for `app`. The binary is `binary`, else `FERROBASE_BIN`, else `ferrobase` on the PATH. A
  * test gives `binary`, so that it does not change the environment of its own process. `env` is the seed environment
  * (`--env`; left out: the setting `seed.env`, else `test`): an app that a package seeds starts with the seeded rows of that
- * environment.
+ * environment. `settings` are settings of the server, each one passed as `--set <key>=<value>` (`mail.*`, `push.*`,
+ * `tls.*`, `http.publicUrl` and `listeners.*` are the server's own and are refused). In a link template
+ * (`auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup`, `oauthReturn`) a leading `{origin}` is the origin of the
+ * server, whose port is not known before the start: `{ 'auth.urls.invite': '{origin}/invite#token={token}' }`.
  */
-export async function startServer(options: { app: string; prebuilt?: string; env?: string; binary?: string }): Promise<TestServer> {
+export async function startServer(options: {
+    app: string
+    prebuilt?: string
+    env?: string
+    settings?: Readonly<Record<string, string>>
+    binary?: string
+}): Promise<TestServer> {
     const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
-    const { child, url, listeners, seed, exited, stderr } = await launch(binary, args)
+    for (const [key, value] of Object.entries(options.settings ?? {})) args.push('--set', `${key}=${value}`)
+    const launched = await launch(binary, args)
+    const { child, url, listeners, exited, stderr } = launched
+    // The seed and the setup token of the current database: a reset replaces them.
+    let current: ResetAnswer = { seed: launched.seed, setupToken: launched.setupToken }
+    const advanceClock = async (ms: number) => {
+        const answer = await control(url, '/_test/clock', { advanceMs: ms })
+        if (typeof answer !== 'object' || answer === null || !('now' in answer) || typeof answer.now !== 'number') {
+            throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
+        }
+        return answer.now
+    }
     return {
         url,
         listeners,
-        seed,
+        get seed() {
+            return current.seed
+        },
+        get setupToken() {
+            return current.setupToken
+        },
+        async reset() {
+            const answer = await control(url, '/_test/reset', {})
+            if (typeof answer !== 'object' || answer === null) throw new Error(`/_test/reset answered ${JSON.stringify(answer)}`)
+            current = { seed: seedOf(answer), setupToken: setupTokenOf(answer) }
+            return current
+        },
         fetch: (path, init) => fetch(new URL(path, url), init),
         jobs: {
             async idle() {
@@ -259,13 +330,8 @@ export async function startServer(options: { app: string; prebuilt?: string; env
             },
         },
         clock: {
-            async advance(ms) {
-                const answer = await control(url, '/_test/clock', { advanceMs: ms })
-                if (typeof answer !== 'object' || answer === null || !('now' in answer) || typeof answer.now !== 'number') {
-                    throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
-                }
-                return answer.now
-            },
+            advance: (ms) => advanceClock(ms),
+            now: () => advanceClock(0),
         },
         async signIn(options) {
             return signedIn(url, '/_test/user', await control(url, '/_test/user', { role: options?.role ?? 'member' }))

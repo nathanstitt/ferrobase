@@ -342,7 +342,9 @@ enum Command {
     /// It is `serve` on 127.0.0.1 with a free port, a temporary data directory that it makes and removes at its end (there
     /// is no option for a data directory), a clock that tests move, and the control routes below `/_test/`: they
     /// answer only a loopback peer that sends JSON to this server's own host. Stdout has one ready line,
-    /// `{"event":"ready","url":...,"buildId":...}`. It stops at the end of its stdin, at SIGTERM and at SIGINT.
+    /// `{"event":"ready","url":...,"buildId":...}`, with "seed" (day, startMs, env, key) for an app with a seed and
+    /// "setupToken" while no superuser exists. That token is on stdout only, not on stderr. It stops at the end of its
+    /// stdin, at SIGTERM and at SIGINT.
     TestServer {
         /// The app directory.
         #[arg(long)]
@@ -361,6 +363,12 @@ enum Command {
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
         listeners: ferrobase::listener_settings::ListenerFlags,
+        /// A setting, such as --set seed.clock=2026-03-15. Any number of times. A flag wins over the environment and
+        /// package.json. In auth.urls.reset, verify, emailChange, invite, setup and oauthReturn a leading {origin} is
+        /// http://127.0.0.1:<port> of this server, such as --set 'auth.urls.invite={origin}/invite#token={token}'.
+        /// test-server sets mail.*, push.*, tls.*, http.publicUrl and listeners.* itself: --set of one is refused.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -2017,9 +2025,9 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, routes, listeners } => {
+        Command::TestServer { app, prebuilt, env, routes, listeners, set } => {
             let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
-            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code, listeners })
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, env, server_code, listeners, set })
                 .await
                 .map(done)
         }

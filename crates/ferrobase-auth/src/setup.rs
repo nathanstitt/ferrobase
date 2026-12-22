@@ -1,6 +1,7 @@
 //! First-run setup (spec 16.2, D20). While no user has `superuser` true, each start makes a new setup token,
 //! `fb_setup_` and 16 random bytes. The server keeps only its SHA-256, in memory; the binary writes the token (or the link
-//! of `auth.urls.setup`) to stderr directly, never through the logger. R21 with the token makes the first superuser,
+//! of `auth.urls.setup`) to stderr directly, never through the logger; `ferrobase test-server` puts the bare token in its
+//! ready line on stdout and in its reset answer in place of that line. R21 with the token makes the first superuser,
 //! with the role `auth.firstRole`, and signs it in (through the pending step of spec 19.1). Its write checks "no superuser exists" in its transaction, so two
 //! requests cannot both pass. 5 wrong tokens from one client address lock R21 for that address for 10 minutes (class
 //! S); another address is not locked, so a stranger cannot keep the first setup closed. After the first superuser, R21
@@ -67,13 +68,20 @@ impl Drop for SetupArgs {
     }
 }
 
-/// The setup token of this start: its hash, and the line for stderr until the binary takes it.
+/// The setup token of this start: its hash, and the line for stderr (or the bare token for `ferrobase test-server`) until
+/// the binary takes one of them.
 #[derive(Default)]
 pub(crate) struct SetupSlot(Mutex<Option<SetupToken>>);
 
 struct SetupToken {
     hash: [u8; 32],
-    line: Option<Zeroizing<String>>,
+    shown: Option<Shown>,
+}
+
+/// What the binary takes one time: the line, or the bare token. The take of one drops both.
+struct Shown {
+    line: Zeroizing<String>,
+    token: Zeroizing<String>,
 }
 
 /// True when no user has `superuser` true.
@@ -100,11 +108,12 @@ impl SetupSlot {
             (None, None) => token.clone(),
         };
         let line = Zeroizing::new(format!("{SETUP_LINE_PREFIX}{}", shown.as_str()));
-        Ok(SetupSlot(Mutex::new(Some(SetupToken { hash: random::sha256(&token), line: Some(line) }))))
+        let hash = random::sha256(&token);
+        Ok(SetupSlot(Mutex::new(Some(SetupToken { hash, shown: Some(Shown { line, token }) }))))
     }
 
-    fn take_line(&self) -> Option<Zeroizing<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|token| token.line.take())
+    fn take_shown(&self) -> Option<Shown> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|token| token.shown.take())
     }
 
     /// True when `token` is the setup token of this start (a constant-time compare of the hashes).
@@ -136,7 +145,15 @@ impl Auth {
     ///
     /// `storage`.
     pub fn setup_token_line(&self) -> AuthResult<Option<String>> {
-        Ok(self.setup.take_line().map(|line| line.to_string()))
+        Ok(self.setup.take_shown().map(|shown| shown.line.to_string()))
+    }
+
+    /// The bare setup token of this start, in the place of [`Auth::setup_token_line`]: once, and `None` when no setup token
+    /// exists or the line or the token was taken. Only `ferrobase test-server` takes it, for its ready line on stdout and its
+    /// reset answer (plan test-e2e, ruling 5); the token is the bare token also when `auth.urls.setup` is set.
+    #[must_use]
+    pub fn take_setup_token(&self) -> Option<String> {
+        self.setup.take_shown().map(|shown| shown.token.to_string())
     }
 
     /// R21: the first superuser, with the setup token (spec 16.2), signed in; or, with `requireMfa` on, a pending step

@@ -93,13 +93,56 @@ pub struct TestServerArgs {
     /// gives comes from the layers, as for `serve`. Each JS listener that no `--listen` names is bound on 127.0.0.1 with a
     /// free port (ruling 5).
     pub listeners: crate::listener_settings::ListenerFlags,
+    /// Each `--set <key>=<value>` (ruling 6): any key except those that test-server owns ([`OWNED_KEYS`]). In the value of
+    /// a link template ([`ORIGIN_KEYS`]) a leading `{origin}` is the origin of the test server (ruling 6a).
+    pub set: Vec<(String, String)>,
 }
 
-/// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
-/// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
-/// {"<package>.<name>": port}` when a listener is bound, and `"seed": {"day": "YYYY-MM-DD", "startMs": ms}` when the app
-/// has a seed) and stops at the end of its stdin or at SIGTERM or SIGINT, then removes its data directory and its build
-/// directory. It binds its listener itself and serves the instance through a [`Slot`]; SIGHUP is ignored (plan test-e2e,
+/// The keys that test-server sets itself (ruling 6): a `--set` of one of them, or of a key below one, is refused with
+/// `invalid_config`. Mail and push are captured, TLS is off, the public URL is the address of the listener, and the
+/// listeners have their own flags.
+const OWNED_KEYS: [&str; 5] = ["mail", "push", "tls", "http.publicUrl", "listeners"];
+
+/// The link templates whose leading [`ORIGIN`] the test server replaces with its own origin (ruling 6a). A test cannot
+/// know the port before the start, and `Template::parse` takes no relative URL. `auth.urls.oauthReturnNative` has a
+/// scheme of the app, not an origin.
+const ORIGIN_KEYS: [&str; 6] =
+    ["auth.urls.reset", "auth.urls.verify", "auth.urls.emailChange", "auth.urls.invite", "auth.urls.setup", "auth.urls.oauthReturn"];
+
+/// The token of the origin of the test server in a link template of `--set`.
+const ORIGIN: &str = "{origin}";
+
+/// The `--set` pairs as the layers take them: a key that test-server owns is refused, and a leading [`ORIGIN`] in the value
+/// of a link template becomes `origin`.
+fn set_flags(set: Vec<(String, String)>, origin: &str) -> anyhow::Result<Vec<(String, String)>> {
+    set.into_iter()
+        .map(|(key, value)| {
+            let owned = OWNED_KEYS.iter().any(|owned| key.strip_prefix(owned).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+            if owned {
+                anyhow::bail!(
+                    "invalid_config: test-server sets mail.*, push.*, tls.*, http.publicUrl and listeners.* itself, so --set cannot give them (key {key}); a listener has --listen and the --listeners-* flags"
+                );
+            }
+            let value = match value.strip_prefix(ORIGIN) {
+                Some(rest) if ORIGIN_KEYS.contains(&key.as_str()) => format!("{origin}{rest}"),
+                _ => value,
+            };
+            Ok((key, value))
+        })
+        .collect()
+}
+
+/// What the ready line of test-server and its reset answer take from the ready value of an instance (ruling 4): `seed`
+/// (`{day, startMs, env, key}`, when the app has a seed) and `setupToken` (while no superuser exists).
+fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    ["seed", "setupToken"].into_iter().filter_map(|key| line.get(key).map(|value| (key.to_string(), value.clone()))).collect()
+}
+
+/// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--set <key>=<value>]...`: `serve` with a temporary data
+/// directory, the shifted clock and the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}`
+/// (with `"listeners": {"<package>.<name>": port}` when a listener is bound, `"seed": {"day": "YYYY-MM-DD", "startMs": ms,
+/// "env": name, "key": key}` when the app has a seed, and `"setupToken"` while no superuser exists) and stops at the end of
+/// its stdin or at SIGTERM or SIGINT, then removes its data directory and its build directory. It binds its listener itself and serves the instance through a [`Slot`]; SIGHUP is ignored (plan test-e2e,
 /// rulings 1a and 1b). `/_test/reset` opens a new instance on a new data directory under the same listener (rulings 1-3,
 /// 1d, 1e); a reset that fails stops it with an error.
 ///
@@ -125,19 +168,26 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         if let Some(listeners) = line.get("listeners") {
             ready["listeners"] = listeners.clone();
         }
-        if let Some(seed) = line.get("seed") {
-            ready["seed"] = seed.clone();
+        if let Some(fields) = ready.as_object_mut() {
+            fields.extend(instance_fields(line));
         }
+        // The setup token is in this line on stdout and in the reset answer only, never in the log (ruling 5).
         print!("{}", json_line(&ready));
         std::io::stdout().flush()?;
         Ok(())
     };
-    // As `dev` (1c spec 24): the public URL is the server's own address, with no port; a local origin may open a socket on
-    // any port. The URLs of files must be exact: the open gives them the port of the listener.
-    let mut flags = vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())];
+    // The one listener of the process (ruling 1a): each instance opens under it, so the URL stays. It is bound before the
+    // settings are read, so that the public URL and the link templates have its port (ruling 6a).
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("cannot listen on 127.0.0.1")?;
+    let origin = format!("http://127.0.0.1:{}", tcp.local_addr().context("cannot read the port of the listener")?.port());
+    // The public URL is the server's own address with its port: the links of the mails reach the server. A local origin may
+    // still open a socket and call `/api/auth` on any port (1c spec 24).
+    let mut flags = vec![("http.publicUrl".to_string(), origin.clone())];
     // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
     flags.extend(args.listeners.flags());
-    let auth = crate::AuthStart { flags, no_config: true, ..crate::AuthStart::default() };
+    crate::serve_settings::refuse_doubled(&crate::serve_settings::ServeGiven::default(), &args.server_code, &args.set)?;
+    let set = set_flags(args.set, &origin)?;
+    let auth = crate::AuthStart { flags, set, no_config: true, ..crate::AuthStart::default() };
     // The environment of the seed (ruling 20): `--env`, else `seed.env`, else `test`. The start seeds only an app that a
     // package seeds; an app with no seed writes no cache. The layers are the start's own, read one time here.
     let registry = crate::serve_settings::registry().context("cannot make the registry of the settings")?;
@@ -160,8 +210,6 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         seed_on_start: Some(seed_on_start),
         ..Settings::default()
     };
-    // The one listener of the process (ruling 1a): each instance opens under it, so the URL stays.
-    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("cannot listen on 127.0.0.1")?;
     // Without `--prebuilt`, one build for the life of the process, outside the data directory (ruling 1c).
     let web = match &args.prebuilt {
         Some(dir) => Web::Prebuilt(dir.clone()),
@@ -587,18 +635,18 @@ impl Slot {
     /// that runs, so it waits for each such request to answer. A request that never answers holds the reset for ever.
     /// Server code that fetches the URL of its own test server while a reset waits deadlocks against it: the reset waits
     /// for the request that fetches, and the fetch waits behind the reset. This is so in test-server only.
-    async fn reset(self: Arc<Self>) -> Result<(), ResetError> {
+    async fn reset(self: Arc<Self>) -> Result<serde_json::Map<String, serde_json::Value>, ResetError> {
         let Some(reopen) = &self.reopen else { return Err(ResetError::Stopped) };
         let mut router = self.router.write().await;
         let mut held = self.instance.lock().await;
         let Some(old) = held.take() else { return Err(ResetError::Stopped) };
         match reopen.open_again(old).await {
-            Ok(instance) => {
+            Ok((instance, line)) => {
                 *router = Some(instance.router());
                 *held = Some(instance);
                 self.state.send_modify(|state| state.generation += 1);
                 tracing::info!(event = "reset", "the test server is back at its start");
-                Ok(())
+                Ok(instance_fields(&line))
             }
             Err(error) => {
                 *router = None;
@@ -669,8 +717,8 @@ impl Reopen {
     /// Closes `old` and opens the new instance (ruling 2): the old data directory is removed once its instance has
     /// closed (no file of it is open then), and the new one is made and held before the open, so that `run` removes it
     /// whatever the open does. A close that fails keeps the old directory: its database could still commit, and `run`
-    /// removes it at the stop.
-    async fn open_again(&self, old: crate::Instance) -> anyhow::Result<crate::Instance> {
+    /// removes it at the stop. The result has the ready value of the new instance.
+    async fn open_again(&self, old: crate::Instance) -> anyhow::Result<(crate::Instance, serde_json::Value)> {
         old.close(ferrobase_sync::server::CLOSE_SERVICE_RESTART).await.context("the close of the old instance failed")?;
         if let Some(dir) = self.dirs.take() {
             dir.close().context("cannot remove the data directory of the old instance")?;
@@ -690,8 +738,8 @@ impl Reopen {
             engine_counts: self.engine_counts.clone(),
             embedding: crate::Embedding::Bound { port: self.port },
         };
-        let crate::Opened { instance, ready: _ } = crate::Instance::open(spec).await?;
-        Ok(instance)
+        let crate::Opened { instance, ready } = crate::Instance::open(spec).await?;
+        Ok((instance, ready))
     }
 }
 
@@ -700,7 +748,8 @@ impl Reopen {
 struct ResetBody {}
 
 /// `/_test/reset` with the body `{}`: the test server goes back to its start (the seed snapshot, or an empty database) under
-/// the same URL, and answers `{}` when the new instance serves. The reset runs on a task of its own, so a client that goes
+/// the same URL, and answers when the new instance serves, with the `seed` and the `setupToken` of the new instance as the
+/// ready line has them (ruling 4; `{}` when it has neither). The reset runs on a task of its own, so a client that goes
 /// away does not stop it half way. A reset that fails answers 500 `reset_failed` and stops the test server; a reset after
 /// the stop answers 503 `server_stopped`.
 async fn reset(State(slot): State<Arc<Slot>>, Json(_): Json<ResetBody>) -> Response {
@@ -714,7 +763,7 @@ async fn reset(State(slot): State<Arc<Slot>>, Json(_): Json<ResetBody>) -> Respo
         (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
     };
     match outcome {
-        Ok(Ok(())) => Json(json!({})).into_response(),
+        Ok(Ok(fields)) => Json(serde_json::Value::Object(fields)).into_response(),
         Ok(Err(ResetError::Failed(message))) => failed(message),
         Ok(Err(ResetError::Stopped)) => {
             let body = json!({"error": {"code": "server_stopped", "message": "the test server stops"}});
@@ -1061,7 +1110,46 @@ mod tests {
 
     use std::{cell::Cell, future::Future, pin::Pin};
 
-    use super::{control_guard, data_dir, until_quiet};
+    use super::{control_guard, data_dir, set_flags, until_quiet};
+
+    fn pair(key: &str, value: &str) -> (String, String) {
+        (key.to_string(), value.to_string())
+    }
+
+    /// Ruling 6a: a leading `{origin}` in the value of a link template becomes the origin of the test server; anywhere else,
+    /// and in any other key (`oauthReturnNative` too), it stays as it is.
+    #[test]
+    fn origin_is_replaced_only_at_the_start_of_a_link_template() {
+        let origin = "http://127.0.0.1:4321";
+        let given = vec![
+            pair("auth.urls.invite", "{origin}/invite#token={token}"),
+            pair("auth.urls.oauthReturn", "{origin}/back#code={token}"),
+            pair("auth.urls.reset", "https://app.example/{origin}#token={token}"),
+            pair("auth.urls.oauthReturnNative", "{origin}x"),
+            pair("auth.otp.enabled", "{origin}"),
+        ];
+        let want = vec![
+            pair("auth.urls.invite", "http://127.0.0.1:4321/invite#token={token}"),
+            pair("auth.urls.oauthReturn", "http://127.0.0.1:4321/back#code={token}"),
+            pair("auth.urls.reset", "https://app.example/{origin}#token={token}"),
+            pair("auth.urls.oauthReturnNative", "{origin}x"),
+            pair("auth.otp.enabled", "{origin}"),
+        ];
+        assert_eq!(set_flags(given, origin).unwrap(), want);
+    }
+
+    /// Ruling 6: a key that test-server owns, or a key below one, is refused with `invalid_config` and the key; a key that
+    /// only starts with the same letters is not.
+    #[test]
+    fn the_keys_that_test_server_owns_are_refused() {
+        for key in ["mail", "mail.transport", "push.apns.keyId", "tls.mode", "http.publicUrl", "listeners.bind", "listeners"] {
+            let refused = set_flags(vec![pair(key, "x")], "http://127.0.0.1:1").unwrap_err().to_string();
+            assert!(refused.starts_with("invalid_config:") && refused.contains(&format!("(key {key})")), "{key}: {refused}");
+        }
+        for key in ["http.port", "http.publicUrlX", "mailbox.size", "seed.clock"] {
+            assert!(set_flags(vec![pair(key, "x")], "http://127.0.0.1:1").is_ok(), "{key}");
+        }
+    }
 
     #[test]
     fn the_temporary_data_directory_is_private() {

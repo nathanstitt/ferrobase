@@ -315,7 +315,7 @@ impl Instance {
             reloader,
             ota,
             updates,
-            seed_start_ms,
+            seed,
             auth,
             files,
             mailer,
@@ -334,17 +334,25 @@ impl Instance {
             }
             Embedding::Bound { port } => Some(*port),
         };
-        // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
-        // address of the listener, so that a client of the test server can fetch them.
+        // `ferrobase test-server` listens on a free port: the URLs of its files name the address of the listener (which is
+        // also its public URL, plan test-e2e ruling 6a), so that a client of the test server can fetch them.
         if let (Some(_), Some(port)) = (&harness, listener_port) {
             files.bind_origin(format!("http://127.0.0.1:{port}"));
         }
         opened(&auth);
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through
         // the logger, so it is not in Sentry or in the log database. A supervised instance has none (`Auth::supervise`).
-        if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
-            eprintln!("{line}");
-        }
+        // `ferrobase test-server` takes the bare token in place of the line, for its ready line on stdout and its reset
+        // answer (plan test-e2e, ruling 5): the token of a database that it made and removes.
+        let setup_token = match &harness {
+            Some(_) => auth.take_setup_token(),
+            None => {
+                if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
+                    eprintln!("{line}");
+                }
+                None
+            }
+        };
         // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
         // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
         let plain_http = http::serve_plain_http(&auth);
@@ -377,8 +385,11 @@ impl Instance {
         if !listeners.is_empty() {
             ready["listeners"] = serde_json::json!(listeners);
         }
-        if let Some(start_ms) = seed_start_ms {
-            ready["seed"] = serde_json::json!({"day": ferrobase_data::seed::day_text(start_ms), "startMs": start_ms});
+        if let Some(seed) = &seed {
+            ready["seed"] = seed.to_json();
+        }
+        if let Some(token) = setup_token {
+            ready["setupToken"] = serde_json::json!(token);
         }
         // The hooks of the tests below read stdin. A shard holds many supervised instances on one stdin, so they start only
         // for a standalone instance (plan 9-1, Task 6); a test of a supervised instance calls the seams directly

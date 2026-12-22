@@ -49,6 +49,31 @@ pub struct SeedOnStart {
     pub limit: Duration,
 }
 
+/// The seed of a start that seeded, for the `seed` of its ready line (plan test-e2e, ruling 4): the environment, the start
+/// of the seed clock, and the key of the snapshot that the start restored. The key holds no secret: it is a hash of the
+/// bundle, the environment, the start and the binary.
+#[derive(Debug, Clone)]
+pub(crate) struct SeedReady {
+    pub(crate) env: SeedEnv,
+    pub(crate) start_ms: i64,
+    pub(crate) key: Option<String>,
+}
+
+impl SeedReady {
+    /// `{"day": "YYYY-MM-DD", "startMs": ms, "env": name, "key": key}`; no `key` for a start that restored no snapshot.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let mut seed = serde_json::json!({
+            "day": ferrobase_data::seed::day_text(self.start_ms),
+            "startMs": self.start_ms,
+            "env": self.env.as_str(),
+        });
+        if let Some(key) = &self.key {
+            seed["key"] = serde_json::json!(key);
+        }
+        seed
+    }
+}
+
 /// The seed of a start as its flag and its settings give it: `flag` is the name after `--env` (or none), `default` the
 /// environment of a start with neither the flag nor `seed.env`.
 ///
@@ -564,8 +589,8 @@ pub(crate) fn refuse_key_from_env(env: &EnvValues) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The start path (rulings 16, 17, 21): an empty database gets the snapshot of the environment and gives `None`; a
-/// database with data gives `Some(env)`, and the caller runs an in-place run on its first backend.
+/// The start path (rulings 16, 17, 21): an empty database gets the snapshot of the environment (`key` is the key of the
+/// snapshot); a database with data gives `in_place`, and the caller runs an in-place run on its first backend.
 ///
 /// # Errors
 ///
@@ -577,12 +602,12 @@ pub(crate) async fn seed_at_start(
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
-) -> anyhow::Result<Option<SeedEnv>> {
+) -> anyhow::Result<Started> {
     let started = start_seed(inputs, data, on, auth, server_code, counts, &Seams::default()).await?;
     if let Some(key) = &started.key {
         tracing::info!(event = "seed_snapshot_restored", key = %key, made = started.made, "seed_snapshot_restored: {key}");
     }
-    Ok(started.in_place)
+    Ok(started)
 }
 
 /// [`seed_at_start`] with its result and its seams, for the hidden command of the tests. `server_code` is the operator's
