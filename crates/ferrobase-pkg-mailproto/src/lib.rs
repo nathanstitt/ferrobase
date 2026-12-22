@@ -5,6 +5,7 @@
 
 pub mod dns;
 pub mod folders;
+pub mod ids;
 pub mod members;
 pub mod model;
 pub mod quota;

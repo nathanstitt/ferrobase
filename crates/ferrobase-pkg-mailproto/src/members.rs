@@ -4,7 +4,7 @@
 //! `group_members` row of the user. Each function reads with the handle that it gets: the caller gives a `system()`
 //! handle, because a user handle reads only the rows that its rules show.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ferrobase_data::{Expr, Row};
 use ferrobase_packages::package_data::{DataError, PackageData};
@@ -72,8 +72,22 @@ pub(crate) fn group_users(data: &PackageData, groups: &[String]) -> Result<BTree
     Ok(users)
 }
 
+/// The core role of a guest.
+const GUEST: &str = "guest";
+
+/// The users of `users` whose role is `guest`.
+fn guests(data: &PackageData, users: &[String]) -> Result<BTreeSet<String>, DataError> {
+    Ok(find_in(data, USERS, "id", users)?
+        .iter()
+        .filter(|row| text(row, "role") == Some(GUEST))
+        .filter_map(|row| text(row, "id"))
+        .map(str::to_string)
+        .collect())
+}
+
 /// Each user of `mailbox`, one time, with the highest role of its direct rows and of its groups' rows (ruling 44), in
-/// user id order. A row with a role that is not known is not used.
+/// user id order. A row with a role that is not known is not used. A guest is never a user of a mailbox (spec 11.3: a
+/// guest has no mail), whatever rows name it, so it gets no state row.
 ///
 /// # Errors
 /// The read errors of `data`.
@@ -96,15 +110,20 @@ pub fn mailbox_users(data: &PackageData, mailbox: &str) -> Result<Vec<(String, M
             keep_highest(&mut users, user, role);
         }
     }
-    Ok(users.into_iter().collect())
+    let ids: Vec<String> = users.keys().cloned().collect();
+    let guests = guests(data, &ids)?;
+    Ok(users.into_iter().filter(|(user, _)| !guests.contains(user)).collect())
 }
 
 /// Each mailbox of `user`, one time, with the highest role of the user's direct rows and of its groups' rows, in mailbox
-/// id order.
+/// id order. A guest has none (spec 11.3).
 ///
 /// # Errors
 /// The read errors of `data`.
 pub fn user_mailboxes(data: &PackageData, user: &str) -> Result<Vec<(String, MemberRole)>, DataError> {
+    if !guests(data, &[user.to_string()])?.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut rows = find_all(data, MEMBERS, eq("user", user))?;
     let groups: Vec<String> =
         find_all(data, GROUP_MEMBERS, eq("user", user))?.iter().filter_map(|row| text(row, "group_id")).map(str::to_string).collect();
@@ -138,7 +157,7 @@ pub fn send_as(data: &PackageData, user: &str, address: &str) -> Result<SendAs, 
     }
     // A guest never sends (spec 11.3: a guest has no mail), whatever rows name it.
     let Some(account) = data.get(USERS, user)? else { return Ok(SendAs::Denied) };
-    if text(&account, "role") == Some("guest") {
+    if text(&account, "role") == Some(GUEST) {
         return Ok(SendAs::Denied);
     }
     let Some(domain_row) = find_all(data, DOMAINS, eq("name", &domain))?.into_iter().next() else { return Ok(SendAs::Denied) };

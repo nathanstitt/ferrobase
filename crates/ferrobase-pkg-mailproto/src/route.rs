@@ -61,7 +61,9 @@ pub(crate) struct NormalAddress {
 
 /// `address` in the form of the rows; `None` when it has no `@`, an empty side, or a domain that is not a domain name.
 /// The split is at the last `@`. The whole address is made lower case: the rows hold lower case (spec 9.1), and the
-/// lookups compare exactly, so a stored local part with an upper-case letter never matches.
+/// lookups compare exactly, so a stored local part with an upper-case letter never matches. The local part is made lower
+/// case in ASCII only: Unicode case rules fold other letters to ASCII (the Kelvin sign `K` is `k`), so that another text
+/// would reach a stored ASCII address.
 pub(crate) fn normal_address(address: &str) -> Option<NormalAddress> {
     let (local, domain) = address.rsplit_once('@')?;
     let domain = domain.strip_suffix('.').unwrap_or(domain);
@@ -74,7 +76,7 @@ pub(crate) fn normal_address(address: &str) -> Option<NormalAddress> {
     if ascii.is_empty() || ascii.split('.').any(str::is_empty) {
         return None;
     }
-    Some(NormalAddress { local: local.to_lowercase(), domain: ascii.to_ascii_lowercase() })
+    Some(NormalAddress { local: local.to_ascii_lowercase(), domain: ascii.to_ascii_lowercase() })
 }
 
 /// A failed read: `Lookup` with the code of the failure, never `Unknown` (spec 11.1: `451 4.3.0`).
@@ -124,8 +126,9 @@ fn recipient_of(data: &PackageData, row: &Row) -> Result<Recipient, RouteError> 
 }
 
 /// The recipient of `address` (spec 11.1). Blocking. `address` is any case: the whole address is made lower case, and the
-/// domain is made punycode. The steps: the domain must be a row with `inbound = true`; an exact row; the base of a
-/// sub-address (the part before the first `plusSeparator`); `postmaster@` and `abuse@` with no row; the catch-all.
+/// domain is made punycode. The steps: the domain must be a row with `inbound = true`; a role name (`postmaster`,
+/// `abuse`) or a sub-address of one goes to the row of the role name, else to the admins; an exact row; the base of a
+/// sub-address (the part before the first `plusSeparator`); the catch-all.
 ///
 /// # Errors
 /// See [`RouteError`]. A failed read is `Lookup`, never `Unknown`.
@@ -137,19 +140,24 @@ pub fn resolve(data: &PackageData, settings: &MailSettings, address: &str) -> Re
         return Err(RouteError::NotOurs);
     }
     let Some(domain_id) = text(domain_row, "id") else { return Err(RouteError::NotOurs) };
+    let separator = settings.plus_separator.as_str();
+    let base = if separator.is_empty() { None } else { local.split_once(separator).map(|(base, _)| base) };
+    // RFC 5321 section 4.5.1: `postmaster@` reaches a person for each domain, also when a catch-all exists. Only the row of
+    // the role name itself may take it, and the addresses rule lets only a manager write that name; a row that an owner
+    // writes for a sub-address of it (`postmaster+x`) is never read.
+    if let Some(role) = [Some(local.as_str()), base].into_iter().flatten().find(|name| ROLE_NAMES.contains(name)) {
+        return match address_row(data, role, domain_id)? {
+            Some(row) => recipient_of(data, &row),
+            None => Ok(Recipient::Admins),
+        };
+    }
     if let Some(row) = address_row(data, &local, domain_id)? {
         return recipient_of(data, &row);
     }
-    let separator = settings.plus_separator.as_str();
-    let base = if separator.is_empty() { None } else { local.split_once(separator).map(|(base, _)| base) };
     if let Some(base) = base
         && let Some(row) = address_row(data, base, domain_id)?
     {
         return recipient_of(data, &row);
-    }
-    // RFC 5321 section 4.5.1: `postmaster@` reaches a person for each domain, also when a catch-all exists.
-    if ROLE_NAMES.contains(&local.as_str()) || base.is_some_and(|base| ROLE_NAMES.contains(&base)) {
-        return Ok(Recipient::Admins);
     }
     match address_row(data, CATCH_ALL, domain_id)? {
         Some(row) => recipient_of(data, &row),

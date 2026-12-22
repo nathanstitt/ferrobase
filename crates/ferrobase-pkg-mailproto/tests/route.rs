@@ -7,7 +7,7 @@
 //! - the shared mailbox `support`: ann `owner`, the group `helpers` `member`, bob and cat `reader` (direct rows), eve
 //!   `member` (a direct row); the shared mailbox `sales`: fay `owner`;
 //! - the domains `example.test` (inbound), `xn--bcher-kva.test` (inbound) and `out.test` (`inbound = false`);
-//! - the addresses `ann@` and `ann.alias@` (ann's mailbox), `team@` (group `team`), `lonely@` (group `lonely`),
+//! - the addresses `ann@`, `ann.alias@` and `ken@` (ann's mailbox), `team@` (group `team`), `lonely@` (group `lonely`),
 //!   `support@` and `*@` (support) of `example.test`, `ann@xn--bcher-kva.test` (ann's mailbox), `*@out.test` (support).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Each "refused" case has a twin that passes.
@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Barrier};
 
 use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, test_id};
-use ferrobase_packages::package_data::PackageData;
+use ferrobase_packages::package_data::{DataError, PackageData};
 use ferrobase_pkg_mailproto::MailSettings;
 use ferrobase_pkg_mailproto::folders::{SpecialIds, ensure_special, ensure_special_after_stale_read};
+use ferrobase_pkg_mailproto::ids::{ClockIds, RowIds};
 use ferrobase_pkg_mailproto::members::{SendAs, mailbox_users, send_as, user_mailboxes};
 use ferrobase_pkg_mailproto::model::{MemberRole, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::quota::{QuotaRoom, quota_of, room};
@@ -63,6 +64,8 @@ struct Fx {
     sales: String,
     a_ann: String,
     a_alias: String,
+    /// `ken@example.test`, of ann's mailbox: the target of the Kelvin sign test.
+    a_ken: String,
     a_team: String,
     a_support: String,
     a_catch_all: String,
@@ -148,6 +151,7 @@ async fn fixture() -> Fx {
         sales: test_id("sales"),
         a_ann: test_id("a-ann"),
         a_alias: test_id("a-alias"),
+        a_ken: test_id("a-ken"),
         a_team: test_id("a-team"),
         a_support: test_id("a-support"),
         a_catch_all: test_id("a-catch"),
@@ -188,6 +192,7 @@ async fn fixture() -> Fx {
     fx.member(&test_id("sales-fay"), &fx.sales, Some(&fx.fay), None, "owner");
     fx.address(&fx.a_ann, "ann", &fx.example, Some(&fx.ann_box), None);
     fx.address(&fx.a_alias, "ann.alias", &fx.example, Some(&fx.ann_box), None);
+    fx.address(&fx.a_ken, "ken", &fx.example, Some(&fx.ann_box), None);
     fx.address(&fx.a_team, "team", &fx.example, None, Some(&fx.team));
     fx.address(&test_id("a-lonely"), "lonely", &fx.example, None, Some(&fx.lonely));
     fx.address(&fx.a_support, "support", &fx.example, Some(&fx.support), None);
@@ -220,6 +225,9 @@ async fn exact_plus_catch_all_unknown() {
     assert_eq!(fx.resolve("x@out.test"), Err(RouteError::NotOurs), "a domain with inbound = false");
     assert_eq!(fx.resolve("x@other.test"), Err(RouteError::NotOurs), "a domain with no row");
     assert_eq!(fx.resolve("no-at-sign"), Err(RouteError::NotOurs), "no domain");
+    // The Kelvin sign (U+212A) is `k` in Unicode lower case; the lower case is ASCII only, so it never matches `ken`.
+    assert_eq!(fx.resolve("\u{212A}en@example.test"), Ok(catch_all.clone()), "a non-ASCII letter is not folded");
+    assert_eq!(fx.resolve("KEN@example.test"), Ok(fx.mailbox_of(&fx.ann_box, &fx.a_ken)), "twin: ASCII is folded");
 
     fx.settings.plus_separator = "-".to_string();
     assert_eq!(fx.resolve("ann-news@example.test"), Ok(ann.clone()), "the separator of the setting");
@@ -249,6 +257,24 @@ async fn postmaster_and_abuse() {
     fx.address(&row, "postmaster", &fx.example, Some(&fx.support), None);
     assert_eq!(fx.resolve("Postmaster@example.test"), Ok(fx.mailbox_of(&fx.support, &row)), "the row wins");
     assert_eq!(fx.resolve("abuse@example.test"), Ok(Recipient::Admins), "abuse has no row yet");
+    assert_eq!(fx.resolve("postmaster+x@example.test"), Ok(fx.mailbox_of(&fx.support, &row)), "a sub-address: the role row");
+}
+
+/// A role name and its sub-addresses are decided before each other row: an owner who is not a manager writes a
+/// `postmaster+x` and an `abuse+x` row (the rule refuses only the exact reserved names), and they never take the mail of
+/// the role. Twin: a sub-address row of another name takes its mail.
+#[tokio::test]
+async fn a_sub_address_row_never_takes_a_role() {
+    let fx = fixture().await;
+    let fay = fx.h.as_user(&fx.fay);
+    for (id, local) in [("a-pm-x", "postmaster+x"), ("a-abuse-x", "abuse+x"), ("a-sales-x", "sales+x")] {
+        let fields = [("id", text(&test_id(id))), ("local_part", text(local)), ("domain", text(&fx.example)), ("mailbox", text(&fx.sales))];
+        fay.insert(ADDRESSES, row(&fields)).unwrap_or_else(|error| panic!("a shared owner writes {local}: {error}"));
+    }
+    for address in ["postmaster+x@example.test", "Abuse+X@example.test", "postmaster@example.test"] {
+        assert_eq!(fx.resolve(address), Ok(Recipient::Admins), "{address}");
+    }
+    assert_eq!(fx.resolve("sales+x@example.test"), Ok(fx.mailbox_of(&fx.sales, &test_id("a-sales-x"))), "twin: another name");
 }
 
 /// The security item of Task 6: a stored local part with an upper-case letter never matches. A shared owner who is not a
@@ -333,9 +359,10 @@ async fn one_copy_per_mailbox() {
     let copies = targets(&system, &[], &fx.recipients(&["zed@example.test"]), Verdict::Accept).expect("the targets");
     assert_eq!(copies.len(), 1, "{copies:?}");
     let users: Vec<&str> = copies[0].users.iter().map(|state| state.user.as_str()).collect();
-    let expected = BTreeSet::from([fx.ann.as_str(), fx.bob.as_str(), fx.cat.as_str(), fx.eve.as_str(), fx.fay.as_str()]);
+    // eve has a member row of support, but a guest has no mail (spec 11.3): she gets no state target.
+    let expected = BTreeSet::from([fx.ann.as_str(), fx.bob.as_str(), fx.cat.as_str(), fx.fay.as_str()]);
     assert_eq!(users.len(), expected.len(), "one state target for each user: {users:?}");
-    assert_eq!(users.into_iter().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(users.into_iter().collect::<BTreeSet<_>>(), expected, "no state target for the guest");
     assert!(copies[0].users.iter().all(|state| state.folder == SpecialFolder::Inbox && !state.seen));
 }
 
@@ -364,6 +391,10 @@ async fn send_as_members_only() {
     let ann = SendAs::Allowed { mailbox: fx.ann_box.clone(), address_id: fx.a_ann.clone() };
     assert_eq!(send_as(&system, &fx.ann, "ann@example.test"), Ok(ann));
     assert_eq!(send_as(&system, &fx.bob, "ann@example.test"), Ok(SendAs::Denied), "another user's mailbox");
+    let ken = SendAs::Allowed { mailbox: fx.ann_box.clone(), address_id: fx.a_ken.clone() };
+    assert_eq!(send_as(&system, &fx.ann, "\u{212A}en@example.test"), Ok(SendAs::Denied), "a non-ASCII letter is not folded");
+    assert_eq!(send_as(&system, &fx.ann, "KEN@example.test"), Ok(ken), "twin: ASCII is folded");
+    assert_eq!(user_mailboxes(&system, &fx.eve), Ok(Vec::new()), "a guest has no mailbox");
 
     let bob: BTreeMap<String, MemberRole> = user_mailboxes(&system, &fx.bob).expect("bob's mailboxes").into_iter().collect();
     assert_eq!(bob, BTreeMap::from([(fx.bob_box.clone(), MemberRole::Owner), (fx.support.clone(), MemberRole::Member)]));
@@ -449,13 +480,14 @@ fn assert_one_set(fx: &Fx, user: &str, mailbox: &str, ids: &SpecialIds) {
 async fn special_folders_once() {
     let fx = fixture().await;
     let system = fx.system();
-    let first = ensure_special(&system, &fx.ann, &fx.ann_box).expect("the first call");
-    let again = ensure_special(&system, &fx.ann, &fx.ann_box).expect("the second call");
+    let ids = ClockIds::new(fx.h.cx().clock());
+    let first = ensure_special(&system, &ids, &fx.ann, &fx.ann_box).expect("the first call");
+    let again = ensure_special(&system, &ids, &fx.ann, &fx.ann_box).expect("the second call");
     assert_eq!(first, again);
     assert_eq!(by_special(&first).values().collect::<BTreeSet<_>>().len(), 6, "six ids");
     assert_one_set(&fx, &fx.ann, &fx.ann_box, &first);
 
-    let stale = ensure_special_after_stale_read(&system, &fx.ann, &fx.ann_box);
+    let stale = ensure_special_after_stale_read(&system, &ids, &fx.ann, &fx.ann_box);
     assert_eq!(stale, Ok(first.clone()), "the loser reads the winner's rows");
     assert_one_set(&fx, &fx.ann, &fx.ann_box, &first);
 
@@ -463,9 +495,10 @@ async fn special_folders_once() {
     let race: Vec<_> = (0..2)
         .map(|_| {
             let (system, barrier, bob, support) = (fx.system(), Arc::clone(&barrier), fx.bob.clone(), fx.support.clone());
+            let ids = ids.clone();
             ferrobase_spawn::spawn_thread(move || {
                 barrier.wait();
-                ensure_special(&system, &bob, &support)
+                ensure_special(&system, &ids, &bob, &support)
             })
         })
         .collect();
@@ -476,11 +509,86 @@ async fn special_folders_once() {
     let junk = test_id("cat-junk");
     let fields = [("id", text(&junk)), ("user", text(&fx.cat)), ("mailbox", text(&fx.support)), ("name", text("Junk"))];
     fx.h.as_user(&fx.cat).insert(FOLDERS, row(&fields)).expect("cat makes a folder named Junk");
-    let answer = ensure_special(&system, &fx.cat, &fx.support);
+    let answer = ensure_special(&system, &ids, &fx.cat, &fx.support);
     assert!(answer.is_ok(), "a taken name does not stop the special: {answer:?}");
-    let ids = answer.expect("the specials of cat");
-    assert_ne!(ids.junk, junk, "the special is another row");
-    assert_one_set(&fx, &fx.cat, &fx.support, &ids);
+    let made = answer.expect("the specials of cat");
+    assert_ne!(made.junk, junk, "the special is another row");
+    assert_one_set(&fx, &fx.cat, &fx.support, &made);
+}
+
+/// The time part of a ULID (its first 10 characters, Crockford base 32), in milliseconds.
+fn ulid_time(id: &str) -> u64 {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    id.bytes().take(10).fold(0, |time, byte| {
+        let digit = ALPHABET.iter().position(|letter| *letter == byte).expect("a ULID character");
+        time * 32 + u64::try_from(digit).expect("a small number")
+    })
+}
+
+/// The ids of a seed run, as a test makes them: a count, so that each run gives the same ids.
+struct CountedIds(std::sync::atomic::AtomicUsize);
+
+impl RowIds for CountedIds {
+    fn new_id(&self) -> Result<String, DataError> {
+        let count = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(test_id(&format!("seed-{count}")))
+    }
+}
+
+/// The ids of new folders come from the id source of the caller: the package clock (ruling 13), or the seed source.
+#[tokio::test]
+async fn special_folder_ids_come_from_the_caller() {
+    let fx = fixture().await;
+    let system = fx.system();
+    const AT: i64 = 1_234_567_890_123;
+    fx.h.clock().set(AT);
+    let made = ensure_special(&system, &ClockIds::new(fx.h.cx().clock()), &fx.ann, &fx.ann_box).expect("the folders");
+    for id in by_special(&made).values() {
+        assert_eq!(ulid_time(id), AT.cast_unsigned(), "the time part of {id} is the package clock");
+    }
+    let made = ensure_special(&system, &CountedIds(0.into()), &fx.bob, &fx.bob_box).expect("the folders");
+    let expected: BTreeSet<String> = (0..6).map(|count| test_id(&format!("seed-{count}"))).collect();
+    assert_eq!(by_special(&made).into_values().collect::<BTreeSet<_>>(), expected, "the ids of the seed source");
+}
+
+/// A read crosses one `In` chunk (more than 100 groups) and one page (more than 1000 rows): the mailbox `big` has 101
+/// group rows; the first group has 1001 users, each other group one user.
+#[tokio::test]
+async fn reads_cross_a_chunk_and_a_page() {
+    let fx = fixture().await;
+    let big = test_id("big");
+    fx.insert(MAILBOXES, &[("id", text(&big)), ("kind", text("shared")), ("name", text("big"))]);
+    let groups: Vec<String> = (0..101).map(|n| test_id(&format!("g{n}"))).collect();
+    let mut users: Vec<String> = (0..1001).map(|n| test_id(&format!("u{n}"))).collect();
+    let mut core = Vec::new();
+    let mut in_groups = Vec::new();
+    for (n, group) in groups.iter().enumerate() {
+        core.push(op("user_groups", &[("id", text(group)), ("name", text(&format!("g{n}")))]));
+        if n > 0 {
+            users.push(test_id(&format!("v{n}")));
+        }
+    }
+    for (n, user) in users.iter().enumerate() {
+        core.push(op("users", &[("id", text(user)), ("name", text(&format!("user {n}"))), ("role", text("member"))]));
+        let group = if n < 1001 { &groups[0] } else { &groups[n - 1000] };
+        in_groups.push(op("group_members", &[("id", text(&test_id(&format!("gm{n}")))), ("group_id", text(group)), ("user", text(user))]));
+    }
+    core.extend(in_groups);
+    for ops in core.chunks(500) {
+        fx.h.database().write_as(&Authority::Full, ops.to_vec()).expect("the core rows");
+    }
+    for (n, group) in groups.iter().enumerate() {
+        fx.member(&test_id(&format!("bm{n}")), &big, None, Some(group), "member");
+    }
+    let found = mailbox_users(&fx.system(), &big).expect("the users of big");
+    assert!(!found.is_empty(), "the users of big");
+    let found: BTreeSet<String> = found.into_iter().map(|(user, _)| user).collect();
+    assert_eq!(found, users.into_iter().collect::<BTreeSet<_>>(), "1001 users of one group and 100 of other groups");
+}
+
+/// One core insert with full authority.
+fn op(collection: &str, fields: &[(&str, Value)]) -> Op {
+    Op::Insert { collection: CollectionName::parse(collection).expect("a core collection"), row: row(fields) }
 }
 
 /// T8: a read that fails is `Lookup`, never `Unknown`: when each read fails, and when the read of the addresses fails
@@ -525,9 +633,8 @@ async fn duplicate_member_rows() {
         (fx.ann.clone(), MemberRole::Owner),
         (fx.bob.clone(), MemberRole::Member),
         (fx.cat.clone(), MemberRole::Reader),
-        (fx.eve.clone(), MemberRole::Member),
         (fx.fay.clone(), MemberRole::Member),
     ];
     expected.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(support, expected, "in user id order; a direct reader row and a member group row give member");
+    assert_eq!(support, expected, "in user id order; a direct reader row and a member group row give member; no guest");
 }

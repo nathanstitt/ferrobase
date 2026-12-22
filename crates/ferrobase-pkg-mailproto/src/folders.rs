@@ -5,11 +5,11 @@
 //! one set in, and the other caller reads that set.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use ferrobase_data::{Expr, Row, Value, new_ulid};
+use ferrobase_data::{Expr, Row, Value};
 use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
 
+use crate::ids::RowIds;
 use crate::model::SpecialFolder;
 use crate::rows::{FOLDERS, eq, field, find_all, text};
 
@@ -73,18 +73,10 @@ fn complete(found: &Found) -> Option<SpecialIds> {
     })
 }
 
-/// A new row id: a ULID of the time and 10 random bytes.
-fn new_id() -> Result<String, DataError> {
-    let mut random = [0_u8; 10];
-    getrandom::fill(&mut random).map_err(|_| DataError::Storage("the system gave no random bytes for a row id".to_string()))?;
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
-    Ok(new_ulid(now_ms, random))
-}
-
-/// The insert of the special folder `special` with the name `name`.
-fn insert(user: &str, mailbox: &str, special: SpecialFolder, name: &str) -> Result<DataOp, DataError> {
+/// The insert of the special folder `special` with the name `name`, with an id of `ids`.
+fn insert(ids: &dyn RowIds, user: &str, mailbox: &str, special: SpecialFolder, name: &str) -> Result<DataOp, DataError> {
     let row: Row = [
-        ("id", Value::Text(new_id()?)),
+        ("id", Value::Text(ids.new_id()?)),
         ("user", Value::Text(user.to_string())),
         ("mailbox", Value::Text(mailbox.to_string())),
         ("name", Value::Text(name.to_string())),
@@ -111,13 +103,14 @@ fn conflict_is_fine(written: Result<Vec<Row>, DataError>) -> Result<(), DataErro
 }
 
 /// The six special folders of `user` in `mailbox`; it makes the ones that do not exist. Two calls give the same ids, also
-/// at one time: the loser of a race reads the winner's rows. Blocking.
+/// at one time: the loser of a race reads the winner's rows. A new row gets its id from `ids`: [`crate::ids::ClockIds`]
+/// of the package clock, or the `SeedContext` in a seed run. Blocking.
 ///
 /// # Errors
-/// The read and write errors of `data`; `Conflict` when a special cannot get a free name.
-pub fn ensure_special(data: &PackageData, user: &str, mailbox: &str) -> Result<SpecialIds, DataError> {
+/// The read and write errors of `data`, the errors of `ids`; `Conflict` when a special cannot get a free name.
+pub fn ensure_special(data: &PackageData, ids: &dyn RowIds, user: &str, mailbox: &str) -> Result<SpecialIds, DataError> {
     let found = read_special(data, user, mailbox)?;
-    make_missing(data, user, mailbox, &found)
+    make_missing(data, ids, user, mailbox, &found)
 }
 
 /// [`ensure_special`] as the loser of a race runs it (feature `test-support`): its first read saw no folder, and another
@@ -126,22 +119,23 @@ pub fn ensure_special(data: &PackageData, user: &str, mailbox: &str) -> Result<S
 /// # Errors
 /// As [`ensure_special`].
 #[cfg(feature = "test-support")]
-pub fn ensure_special_after_stale_read(data: &PackageData, user: &str, mailbox: &str) -> Result<SpecialIds, DataError> {
-    make_missing(data, user, mailbox, &Found::new())
+pub fn ensure_special_after_stale_read(data: &PackageData, ids: &dyn RowIds, user: &str, mailbox: &str) -> Result<SpecialIds, DataError> {
+    make_missing(data, ids, user, mailbox, &Found::new())
 }
 
 /// Makes the specials that `found` does not have: all in one batch first; after a refusal, the rows that exist are read
 /// again, and each special that is still missing gets the first free name.
-fn make_missing(data: &PackageData, user: &str, mailbox: &str, found: &Found) -> Result<SpecialIds, DataError> {
-    if let Some(ids) = complete(found) {
-        return Ok(ids);
+fn make_missing(data: &PackageData, ids: &dyn RowIds, user: &str, mailbox: &str, found: &Found) -> Result<SpecialIds, DataError> {
+    if let Some(done) = complete(found) {
+        return Ok(done);
     }
-    let ops = missing(found).into_iter().map(|special| insert(user, mailbox, special, name_of(special))).collect::<Result<_, _>>()?;
+    let insert = |special: SpecialFolder, name: &str| insert(ids, user, mailbox, special, name);
+    let ops = missing(found).into_iter().map(|special| insert(special, name_of(special))).collect::<Result<_, _>>()?;
     conflict_is_fine(data.batch(ops))?;
     let mut found = read_special(data, user, mailbox)?;
     for special in missing(&found) {
         for name in (1..=NAME_TRIES).map(|try_number| numbered(name_of(special), try_number)) {
-            conflict_is_fine(data.batch(vec![insert(user, mailbox, special, &name)?]))?;
+            conflict_is_fine(data.batch(vec![insert(special, &name)?]))?;
             found = read_special(data, user, mailbox)?;
             if found.contains_key(special.as_str()) {
                 break;
