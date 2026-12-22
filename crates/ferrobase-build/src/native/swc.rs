@@ -452,7 +452,37 @@ pub(crate) fn flow_strip_sources(id: &str, code: &str) -> Result<Vec<String>, Bu
 /// `View` for a type). SWC's type strip alone would drop such an import, as TypeScript does.
 fn strip_flow_types(unresolved: Mark, top_level: Mark) -> impl Pass {
     let config = swc_ecma_transforms_typescript::Config { no_empty_export: true, verbatim_module_syntax: true, ..Default::default() };
-    (swc_ecma_visit::visit_mut_pass(BabelFlowImports), swc_ecma_transforms_typescript::typescript(config, unresolved, top_level))
+    (
+        swc_ecma_visit::visit_mut_pass(BabelFlowImports),
+        swc_ecma_visit::visit_mut_pass(BabelFlowClassFields),
+        swc_ecma_transforms_typescript::typescript(config, unresolved, top_level),
+    )
+}
+
+/// The message of a `declare` class field, which Metro's Flow strip refuses.
+const DECLARE_FIELD: &str = "a `declare` class field is not allowed in Flow: Metro's Flow strip (allowDeclareFields off) refuses it";
+
+/// The class-field rule of Babel's Flow strip (`@babel/plugin-transform-flow-strip-types` lib/index.js:73-96, with
+/// `allowDeclareFields` off, as Metro's preset sets it in main.js:259-264 next to `preserveClasses`): a `declare`
+/// field is an error, and a field with no value and no decorator goes. SWC's type strip keeps such a field, so the
+/// class transform defines it as `undefined`, and React Native's `VirtualizedList` throws "property is not
+/// configurable". Private fields, accessors and methods stay. This pass runs before the type strip, which clears
+/// `declare`.
+struct BabelFlowClassFields;
+
+impl swc_ecma_visit::VisitMut for BabelFlowClassFields {
+    fn visit_mut_class_members(&mut self, members: &mut Vec<swc_ecma_ast::ClassMember>) {
+        use swc_ecma_ast::ClassMember;
+        for member in members.iter() {
+            if let ClassMember::ClassProp(prop) = member
+                && prop.declare
+            {
+                HANDLER.with(|handler| handler.struct_span_err(prop.span, DECLARE_FIELD).emit());
+            }
+        }
+        members.retain(|member| !matches!(member, ClassMember::ClassProp(prop) if prop.value.is_none() && prop.decorators.is_empty()));
+        members.visit_mut_children_with(self);
+    }
 }
 
 /// Removes the imports that Babel's Flow strip removes (its `ImportDeclaration` visitor and `Flow` node removal).
@@ -1043,6 +1073,52 @@ mod tests {
         let out = codegen_and_strip_flow(id, code).unwrap();
         assert!(out.contains("function codegenNativeComponent(name)"), "{out}");
         assert!(!out.contains("__flow_spread"), "{out}");
+    }
+
+    /// G41: Babel's Flow strip removes a class field with a type and no value. Kept, the class transform defines it
+    /// as `undefined`, and React Native's `VirtualizedList` throws "property is not configurable".
+    #[test]
+    fn the_flow_strip_removes_a_typed_field_with_no_value() {
+        let code = "// @flow\nclass A { state: State; static s: number; [k]: T; n: number = 1; m = 2; #p: string; #q: number = 3; get g(): number { return 1 } }\nconst B = class { x: T; y: T = 1 };\n";
+        let out = strip_flow("x.js", code).unwrap();
+        for removed in ["state", "static s", "[k]", "x;"] {
+            assert!(!out.contains(removed), "`{removed}` stays: {out}");
+        }
+        for kept in ["n = 1", "m = 2", "#p", "#q = 3", "get g()", "y = 1"] {
+            assert!(out.contains(kept), "`{kept}` is gone: {out}");
+        }
+    }
+
+    #[test]
+    fn a_declare_field_is_an_error_with_its_place() {
+        let error = strip_flow("x.js", "// @flow\nclass A {\n  declare x: number;\n}\n").unwrap_err().to_string();
+        assert!(error.contains("declare"), "{error}");
+        assert!(error.contains("line 3"), "{error}");
+    }
+
+    /// Babel keeps a field with a decorator. The Flow parse refuses decorators today, so the test builds the AST.
+    #[test]
+    fn a_field_with_a_decorator_stays() {
+        use swc_ecma_ast::{ClassMember, Decorator};
+        GLOBALS.set(&Globals::new(), || {
+            let cm: Lrc<SourceMap> = Lrc::default();
+            let source = cm.new_source_file(FileName::Custom("x.js".to_string()).into(), "class A { x: T; }".to_string());
+            let mut module = parse_file_as_module(&source, flow_syntax(), EsVersion::latest(), None, &mut Vec::new()).unwrap();
+            let ModuleItem::Stmt(Stmt::Decl(Decl::Class(class))) = &mut module.body[0] else { panic!("not a class") };
+            let ClassMember::ClassProp(prop) = &mut class.class.body[0] else { panic!("not a field") };
+            prop.decorators.push(Decorator { span: DUMMY_SP, expr: Box::new(Expr::Ident(Ident::new_no_ctxt("d".into(), DUMMY_SP))) });
+            module.visit_mut_with(&mut BabelFlowClassFields);
+            let Stmt::Decl(Decl::Class(class)) = &module.body[0].as_stmt().unwrap() else { panic!("not a class") };
+            assert_eq!(class.class.body.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_flow_spec_keeps_the_rule() {
+        let code = "// @flow\nexport type T<P extends {...}> = P;\nfunction codegenNativeComponent<Props extends {...}>(name: string): Props { return (name: any) }\nexport default codegenNativeComponent;\nclass C { f: string; }\n";
+        let id = "node_modules/react-native/Libraries/Utilities/codegenNativeComponent.js";
+        let out = codegen_and_strip_flow(id, code).unwrap();
+        assert!(!out.contains("f;"), "{out}");
     }
 
     /// Spec 8 (ESM form): the text of a dev chunk for Hermes. The statements before the marker stay at script scope;
